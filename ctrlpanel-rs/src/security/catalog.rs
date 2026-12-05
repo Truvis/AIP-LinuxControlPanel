@@ -1,0 +1,549 @@
+//! The hardening checks. Benchmark references were taken from the ComplianceAsCode
+//! control files (github.com/ComplianceAsCode/content, commit fa922b1, 2026-11-20):
+//! controls/cis_ubuntu2404.yml, controls/stig_ubuntu2404.yml, controls/cis_debian12.yml,
+//! products/rhel9/controls/cis_rhel9.yml and products/rhel9/controls/stig_rhel9.yml.
+//! KSPP is the Kernel Self Protection Project's recommended settings
+//! (kspp.github.io/Recommended_Settings).
+//!
+//! How to read an entry: `Check::new(id, title, category, severity, kind, why)`, then builder
+//! calls. `.risk` says what the fix can break (shown first in the preview); `.single` keeps
+//! the fix out of bulk fixes because it can lock someone out or break something; `.only`
+//! limits it to some families; `.guard` makes it N/A on a machine that needs the setting;
+//! `.refs` gives the benchmark references. The `why` and `risk` strings are what the person
+//! reads in the panel and the CLI, so they are the explanation of each check and aren't
+//! repeated as comments. The list's order is the audit's order.
+
+use super::checks::*;
+use super::Category as C;
+use super::Kind::*;
+use super::Severity::*;
+use super::Want::*;
+use super::{Check, Refs};
+use crate::distro::Family;
+
+/// References in the order of the tables in the docs: ComplianceAsCode rule, CIS Ubuntu 24.04,
+/// DISA STIG Ubuntu 24.04, CIS Debian 12, CIS RHEL 9, DISA STIG RHEL 9. An empty string means
+/// that source has no matching control.
+const fn r(cac: &'static str, cis_u24: &'static str, stig_u24: &'static str, cis_d12: &'static str, cis_r9: &'static str, stig_r9: &'static str) -> Refs {
+    Refs { cac, cis_u24, stig_u24, cis_r9, stig_r9, cis_d12, other: "" }
+}
+
+impl Refs {
+    /// Add a note on other sources (KSPP, man pages, ATT&CK techniques, vendor detection rules).
+    const fn also(mut self, other: &'static str) -> Refs {
+        self.other = other;
+        self
+    }
+}
+
+/// Weak algorithms: those OpenSSH supports that are not on the CIS-approved lists
+/// (ComplianceAsCode sshd_strong_ciphers/macs/kex values for cis_ubuntu2404). Post-quantum
+/// hybrids added after those lists (mlkem768x25519-sha256) are deliberately not weak.
+const WEAK_CIPHERS: &[&str] = &[
+    "3des-cbc", "aes128-cbc", "aes192-cbc", "aes256-cbc", "blowfish-cbc", "cast128-cbc", "arcfour", "arcfour128", "arcfour256",
+    "rijndael-cbc@lysator.liu.se",
+];
+/// MACs that aren't on the CIS-approved list: MD5, SHA-1 and RIPEMD-160 in every form, UMAC,
+/// and the truncated ones.
+const WEAK_MACS: &[&str] = &[
+    "hmac-md5", "hmac-md5-96", "hmac-md5-etm@openssh.com", "hmac-md5-96-etm@openssh.com", "hmac-ripemd160", "hmac-ripemd160@openssh.com",
+    "hmac-ripemd160-etm@openssh.com", "hmac-sha1", "hmac-sha1-96", "hmac-sha1-etm@openssh.com", "hmac-sha1-96-etm@openssh.com",
+    "umac-64@openssh.com", "umac-64-etm@openssh.com", "umac-128@openssh.com", "umac-128-etm@openssh.com",
+];
+/// Key exchanges that aren't on the CIS-approved list: the SHA-1 Diffie-Hellman groups.
+const WEAK_KEX: &[&str] = &["diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1", "diffie-hellman-group-exchange-sha1"];
+
+/// The families whose sshd algorithm lists are set in sshd_config. On the RHEL family the
+/// system-wide crypto policy governs them (see upd-crypto-policy).
+const NOT_RHEL: &[Family] = &[Family::Debian, Family::Arch, Family::Other];
+/// The RHEL family only.
+const RHEL: &[Family] = &[Family::Rhel];
+
+/// Every check, in audit order; the section comments match the categories.
+pub fn all() -> Vec<Check> {
+    vec![
+        // ------------------------------------------------------------------ kernel
+        Check::new("kernel-kptr-restrict", "Hide kernel pointers from unprivileged users", C::Kernel, Medium,
+            Sysctl { keys: &["kernel.kptr_restrict"], want: Ge(1), set: "1" },
+            "Kernel addresses in /proc/kallsyms and similar files are hidden from normal users, so an exploit can't read where the kernel sits in memory and step around KASLR.")
+            .refs(r("sysctl_kernel_kptr_restrict", "", "", "", "", "RHEL-09-213025").also("KSPP recommends 2")),
+        Check::new("kernel-dmesg-restrict", "Restrict the kernel log to privileged users", C::Kernel, Low,
+            Sysctl { keys: &["kernel.dmesg_restrict"], want: Eq("1"), set: "1" },
+            "The kernel log leaks addresses, hardware details and driver errors that help exploit development; only root (CAP_SYSLOG) can read it with this on.")
+            .risk("normal users need sudo to run dmesg")
+            .refs(r("sysctl_kernel_dmesg_restrict", "", "UBTU-24-600140", "", "", "RHEL-09-213010").also("KSPP")),
+        Check::new("kernel-ptrace-scope", "Limit ptrace to parent processes (Yama)", C::Kernel, Medium,
+            Sysctl { keys: &["kernel.yama.ptrace_scope"], want: Ge(1), set: "1" },
+            "Without it, any process can attach to every other process of the same user and read its memory: one compromised app can lift SSH agent keys, browser sessions and passwords.")
+            .risk("debuggers (gdb -p, strace -p) need sudo to attach to a process they didn't start")
+            .refs(r("sysctl_kernel_yama_ptrace_scope", "1.5.2", "", "1.5.2", "1.5.2", "RHEL-09-213080").also("KSPP recommends 3")),
+        Check::new("kernel-aslr", "Full address space layout randomization", C::Kernel, Medium,
+            Sysctl { keys: &["kernel.randomize_va_space"], want: Eq("2"), set: "2" },
+            "Stack, heap, libraries and the program break land at random addresses, which turns many memory-corruption bugs from reliable exploits into crashes.")
+            .refs(r("sysctl_kernel_randomize_va_space", "1.5.1", "UBTU-24-700310", "1.5.1", "1.5.1", "RHEL-09-213070")),
+        Check::new("kernel-suid-dumpable", "No core dumps from setuid programs", C::Kernel, Medium,
+            Sysctl { keys: &["fs.suid_dumpable"], want: Eq("0"), set: "0" },
+            "A setuid program that crashes could otherwise write its memory, including secrets it read as root, to a core file.")
+            .refs(r("sysctl_fs_suid_dumpable", "1.5.3", "", "1.5.3", "", "")),
+        Check::new("kernel-protected-links", "Protect symlinks and hardlinks in shared directories", C::Kernel, Medium,
+            Sysctl { keys: &["fs.protected_symlinks", "fs.protected_hardlinks"], want: Eq("1"), set: "1" },
+            "Blocks the classic /tmp race where an attacker plants a link so a root process overwrites or reads a file of the attacker's choosing.")
+            .refs(r("sysctl_fs_protected_symlinks, sysctl_fs_protected_hardlinks", "", "", "", "", "RHEL-09-213035, RHEL-09-213030").also("KSPP")),
+        Check::new("kernel-protected-fifos", "Protect FIFOs and regular files in shared directories", C::Kernel, Low,
+            Sysctl { keys: &["fs.protected_fifos", "fs.protected_regular"], want: Eq("2"), set: "2" },
+            "Stops processes from opening FIFOs or files in sticky world-writable directories (/tmp) that another user created first, closing data spoofing attacks.")
+            .risk("programs that share FIFOs or files between users in /tmp can get 'permission denied'")
+            .refs(r("sysctl_fs_protected_fifos, sysctl_fs_protected_regular", "", "", "", "", "").also("KSPP")),
+        Check::new("kernel-unpriv-bpf", "Disable unprivileged eBPF", C::Kernel, Medium,
+            Sysctl { keys: &["kernel.unprivileged_bpf_disabled"], want: Ge(1), set: "1" },
+            "Unprivileged eBPF has been the entry point for a long line of kernel privilege-escalation bugs; with this on only privileged processes can load BPF programs.")
+            .risk("can't be switched back until reboot; tools that load BPF as a normal user need root")
+            .refs(r("sysctl_kernel_unprivileged_bpf_disabled", "", "", "", "", "RHEL-09-213075").also("KSPP")),
+        Check::new("kernel-bpf-jit-harden", "Harden the BPF JIT compiler", C::Kernel, Medium,
+            Sysctl { keys: &["net.core.bpf_jit_harden"], want: Eq("2"), set: "2" },
+            "Blinds constants in JIT-compiled BPF so attackers can't use it to plant executable gadgets in kernel memory (JIT spraying).")
+            .risk("BPF programs run slightly slower")
+            .refs(r("sysctl_net_core_bpf_jit_harden", "", "", "", "", "RHEL-09-251045").also("KSPP")),
+        Check::new("kernel-kexec", "Disable kexec", C::Kernel, Medium,
+            Sysctl { keys: &["kernel.kexec_load_disabled"], want: Eq("1"), set: "1" },
+            "kexec replaces the running kernel without a reboot, which lets an attacker with root boot an unsigned kernel and get around Secure Boot.")
+            .risk("can't be undone until reboot; kexec fast reboots stop working, and a kdump crash kernel must be loaded before this is set")
+            .single()
+            .refs(r("sysctl_kernel_kexec_load_disabled", "", "", "", "", "RHEL-09-213020").also("KSPP")),
+        Check::new("kernel-perf-paranoid", "Restrict perf events for normal users", C::Kernel, Low,
+            Sysctl { keys: &["kernel.perf_event_paranoid"], want: Ge(2), set: "2" },
+            "Performance counters expose kernel activity to unprivileged users, a source of side channels and of kernel bugs.")
+            .risk("profiling as a normal user is limited to user-space measurements of its own processes")
+            .refs(r("sysctl_kernel_perf_event_paranoid", "", "", "", "", "RHEL-09-213015").also("KSPP recommends 3")),
+        Check::new("kernel-ldisc-autoload", "Don't autoload TTY line disciplines", C::Kernel, Low,
+            Sysctl { keys: &["dev.tty.ldisc_autoload"], want: Eq("0"), set: "0" },
+            "Normal users could make the kernel load rarely used line-discipline modules, several of which had exploitable bugs.")
+            .refs(r("", "", "", "", "", "").also("KSPP")),
+        Check::new("kernel-tiocsti", "Block TIOCSTI terminal input injection", C::Kernel, Low,
+            Sysctl { keys: &["dev.tty.legacy_tiocsti"], want: Eq("0"), set: "0" },
+            "TIOCSTI lets a program push keystrokes into a terminal, the classic way to break out of su or sudo into the caller's shell (kernel 6.2+).")
+            .risk("very old tools that type into terminals (some screen readers) stop working")
+            .refs(r("", "", "", "", "", "").also("KSPP")),
+        Check::new("kernel-userfaultfd", "Disable unprivileged userfaultfd", C::Kernel, Low,
+            Sysctl { keys: &["vm.unprivileged_userfaultfd"], want: Eq("0"), set: "0" },
+            "userfaultfd lets a user pause the kernel mid-copy, a standard way to win the race in use-after-free exploits.")
+            .risk("live-migration tools such as CRIU need root")
+            .refs(r("", "", "", "", "", "").also("KSPP")),
+        Check::new("kernel-mac", "Mandatory access control (AppArmor or SELinux)", C::Kernel, Medium,
+            Custom { detect: mac_detect, fix: None },
+            "Confines services to the files and capabilities their policy allows, so a compromised daemon can't read the rest of the system.")
+            .refs(r("package_apparmor_installed, grub2_enable_apparmor, all_apparmor_profiles_enforced, selinux_state, selinux_policytype", "1.3.1.1-1.3.1.4", "UBTU-24-100500, UBTU-24-100510", "1.3.1.1-1.3.1.4", "1.3.1.2, 1.3.1.3, 1.3.1.5", "RHEL-09-431010, RHEL-09-431015")),
+        Check::new("kernel-coredumps", "Disable core dumps", C::Kernel, Medium,
+            Custom { detect: coredump_detect, fix: Some(coredump_fix) },
+            "Core dumps hold whatever the crashed program had in memory (keys, passwords, session tokens) and can fill the disk.")
+            .risk("developers lose crash dumps for debugging")
+            .refs(r("disable_users_coredumps, coredump_disable_storage, coredump_disable_backtraces", "1.5.3", "", "1.5.3", "1.5.3, 1.5.4", "RHEL-09-213085, RHEL-09-213090, RHEL-09-213095")),
+        // ------------------------------------------------------------------ network
+        Check::new("net-ip-forward", "IP forwarding off (not a router)", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"], want: Eq("0"), set: "0" },
+            "A host that forwards packets can be used to reach networks behind it.")
+            .risk("containers, VMs and VPN gateways need forwarding; ctrlpanel marks this check N/A when it finds them")
+            .guard(guard_router)
+            .single()
+            .refs(r("sysctl_net_ipv4_ip_forward, sysctl_net_ipv6_conf_all_forwarding", "3.3.1", "", "3.3.1", "3.3.1", "RHEL-09-253075, RHEL-09-254025")),
+        Check::new("net-rp-filter", "Strict reverse-path filtering", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.conf.all.rp_filter", "net.ipv4.conf.default.rp_filter"], want: Eq("1"), set: "1" },
+            "Drops packets whose source address couldn't have arrived on that interface, which defeats most IP spoofing.")
+            .risk("strict mode drops legitimate traffic on multi-homed hosts and with asymmetric or policy routing (some VPNs); Ubuntu ships loose mode (2) for that reason")
+            .single()
+            .refs(r("sysctl_net_ipv4_conf_all_rp_filter, sysctl_net_ipv4_conf_default_rp_filter", "3.3.7", "", "3.3.7", "3.3.7", "RHEL-09-253035, RHEL-09-253050")),
+        Check::new("net-accept-redirects", "Ignore ICMP redirects", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.conf.all.accept_redirects", "net.ipv4.conf.default.accept_redirects", "net.ipv6.conf.all.accept_redirects", "net.ipv6.conf.default.accept_redirects"], want: Eq("0"), set: "0" },
+            "A forged redirect can reroute this host's traffic through an attacker's machine.")
+            .refs(r("sysctl_net_ipv4_conf_all_accept_redirects (+3 more)", "3.3.5", "", "3.3.5", "3.3.5", "RHEL-09-253015, RHEL-09-253040, RHEL-09-254015, RHEL-09-254035")),
+        Check::new("net-secure-redirects", "Ignore 'secure' ICMP redirects", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.conf.all.secure_redirects", "net.ipv4.conf.default.secure_redirects"], want: Eq("0"), set: "0" },
+            "Redirects claiming to come from a known gateway are just as easy to forge.")
+            .refs(r("sysctl_net_ipv4_conf_all_secure_redirects, sysctl_net_ipv4_conf_default_secure_redirects", "3.3.6", "", "3.3.6", "3.3.6", "")),
+        Check::new("net-send-redirects", "Don't send ICMP redirects", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.conf.all.send_redirects", "net.ipv4.conf.default.send_redirects"], want: Eq("0"), set: "0" },
+            "Only routers need to send redirects; a host that does can help an attacker map or misroute the network.")
+            .refs(r("sysctl_net_ipv4_conf_all_send_redirects, sysctl_net_ipv4_conf_default_send_redirects", "3.3.2", "", "3.3.2", "3.3.2", "RHEL-09-253065, RHEL-09-253070")),
+        Check::new("net-source-route", "Refuse source-routed packets", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.conf.all.accept_source_route", "net.ipv4.conf.default.accept_source_route", "net.ipv6.conf.all.accept_source_route", "net.ipv6.conf.default.accept_source_route"], want: Eq("0"), set: "0" },
+            "Source routing lets the sender pick the path, which can carry traffic around firewalls.")
+            .refs(r("sysctl_net_ipv4_conf_all_accept_source_route (+3 more)", "3.3.8", "", "3.3.8", "3.3.8", "RHEL-09-253020, RHEL-09-253045, RHEL-09-254020, RHEL-09-254040")),
+        Check::new("net-syncookies", "TCP SYN cookies", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.tcp_syncookies"], want: Eq("1"), set: "1" },
+            "Keeps the host accepting connections during a SYN flood instead of running out of half-open connection slots.")
+            .refs(r("sysctl_net_ipv4_tcp_syncookies", "3.3.10", "UBTU-24-600190", "3.3.10", "3.3.10", "RHEL-09-253010")),
+        Check::new("net-icmp-broadcast", "Ignore broadcast pings", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.icmp_echo_ignore_broadcasts"], want: Eq("1"), set: "1" },
+            "Stops the host from joining smurf amplification attacks.")
+            .refs(r("sysctl_net_ipv4_icmp_echo_ignore_broadcasts", "3.3.4", "", "3.3.4", "3.3.4", "RHEL-09-253055")),
+        Check::new("net-icmp-bogus", "Ignore bogus ICMP error responses", C::Network, Low,
+            Sysctl { keys: &["net.ipv4.icmp_ignore_bogus_error_responses"], want: Eq("1"), set: "1" },
+            "Keeps malformed ICMP errors from filling the kernel log.")
+            .refs(r("sysctl_net_ipv4_icmp_ignore_bogus_error_responses", "3.3.3", "", "3.3.3", "3.3.3", "RHEL-09-253060")),
+        Check::new("net-log-martians", "Log packets with impossible addresses", C::Network, Low,
+            Sysctl { keys: &["net.ipv4.conf.all.log_martians", "net.ipv4.conf.default.log_martians"], want: Eq("1"), set: "1" },
+            "Spoofed or misrouted packets show up in the kernel log, which is often the first sign of spoofing or a routing mistake.")
+            .risk("noisy on networks with misconfigured neighbours")
+            .refs(r("sysctl_net_ipv4_conf_all_log_martians, sysctl_net_ipv4_conf_default_log_martians", "3.3.9", "", "3.3.9", "3.3.9", "RHEL-09-253025, RHEL-09-253030")),
+        Check::new("net-accept-ra", "Ignore IPv6 router advertisements", C::Network, Medium,
+            Sysctl { keys: &["net.ipv6.conf.all.accept_ra", "net.ipv6.conf.default.accept_ra"], want: Eq("0"), set: "0" },
+            "Anyone on the local network can send router advertisements and make this host route IPv6 traffic through them.")
+            .risk("hosts that get their IPv6 address or default route from router advertisements (SLAAC) lose IPv6; systemd-networkd handles advertisements itself and isn't affected. Check how the network is configured first")
+            .single()
+            .refs(r("sysctl_net_ipv6_conf_all_accept_ra, sysctl_net_ipv6_conf_default_accept_ra", "3.3.11", "", "3.3.11", "3.3.11", "RHEL-09-254010, RHEL-09-254030")),
+        // ------------------------------------------------------------------ ssh
+        Check::new("ssh-root-login", "No root logins over SSH", C::Ssh, Medium,
+            Sshd { key: "PermitRootLogin", want: Eq("no"), set: "no" },
+            "Admins log in as themselves and use sudo, so every action is tied to a person, and root's password or keys can't be attacked over the network.")
+            .risk("refused automatically unless another sudo/wheel account can log in; anything that logs in as root (backup jobs, Ansible as root) must switch to a named account")
+            .single()
+            .refs(r("sshd_disable_root_login", "5.1.20", "", "5.1.20", "5.1.20", "RHEL-09-255045")),
+        Check::new("ssh-empty-passwords", "No SSH logins with empty passwords", C::Ssh, High,
+            Sshd { key: "PermitEmptyPasswords", want: Eq("no"), set: "no" },
+            "An account with an empty password would otherwise be open to anyone who can reach the SSH port.")
+            .refs(r("sshd_disable_empty_passwords", "5.1.19", "UBTU-24-300031", "5.1.19", "5.1.19", "RHEL-09-255040")),
+        Check::new("ssh-x11", "X11 forwarding off", C::Ssh, Medium,
+            Sshd { key: "X11Forwarding", want: Eq("no"), set: "no" },
+            "A forwarded X display gives the remote host access to the client's screen and keyboard.")
+            .risk("ssh -X and ssh -Y stop working")
+            .refs(r("sshd_disable_x11_forwarding", "", "UBTU-24-300022", "", "", "RHEL-09-255155")),
+        Check::new("ssh-max-auth-tries", "At most 4 authentication attempts per connection", C::Ssh, Medium,
+            Sshd { key: "MaxAuthTries", want: Le(4), set: "4" },
+            "Slows password guessing: each connection gets a few tries before it is dropped and logged.")
+            .risk("clients with many keys loaded in their agent can hit the limit before the right key; use IdentitiesOnly or -i")
+            .refs(r("sshd_set_max_auth_tries", "5.1.16", "", "5.1.16", "5.1.16", "")),
+        Check::new("ssh-login-grace", "60-second login grace time", C::Ssh, Medium,
+            Sshd { key: "LoginGraceTime", want: Between(1, 60), set: "60" },
+            "Unauthenticated connections are cut after a minute, so they can't pile up and exhaust MaxStartups.")
+            .refs(r("sshd_set_login_grace_time", "5.1.13", "", "5.1.13", "5.1.14", "")),
+        Check::new("ssh-alive-interval", "Idle SSH sessions are checked (ClientAliveInterval)", C::Ssh, Medium,
+            Sshd { key: "ClientAliveInterval", want: Between(1, 600), set: "300" },
+            "sshd probes idle clients and drops dead or abandoned sessions instead of leaving them open.")
+            .refs(r("sshd_set_idle_timeout", "5.1.7", "UBTU-24-600010", "5.1.7", "5.1.9", "RHEL-09-255100")),
+        Check::new("ssh-alive-count", "Unanswered keepalives end the session (ClientAliveCountMax)", C::Ssh, Medium,
+            Sshd { key: "ClientAliveCountMax", want: Between(1, 3), set: "3" },
+            "Together with ClientAliveInterval this bounds how long an unresponsive session stays open. CIS allows up to 3; the DISA STIGs require 1.")
+            .refs(r("sshd_set_keepalive", "5.1.7", "UBTU-24-600000", "5.1.7", "5.1.9", "RHEL-09-255095")),
+        Check::new("ssh-ignore-rhosts", "Ignore .rhosts files", C::Ssh, Medium,
+            Sshd { key: "IgnoreRhosts", want: Eq("yes"), set: "yes" },
+            ".rhosts trust lets one host log in to another without a password, based on spoofable host names.")
+            .refs(r("sshd_disable_rhosts", "5.1.11", "", "5.1.11", "5.1.13", "RHEL-09-255145")),
+        Check::new("ssh-hostbased", "Host-based authentication off", C::Ssh, Medium,
+            Sshd { key: "HostbasedAuthentication", want: Eq("no"), set: "no" },
+            "Trusting whole hosts means one compromised machine can log in as its users everywhere.")
+            .refs(r("disable_host_auth", "5.1.10", "", "5.1.10", "5.1.12", "RHEL-09-255080")),
+        Check::new("ssh-loglevel", "SSH logs at VERBOSE or INFO", C::Ssh, Medium,
+            Sshd { key: "LogLevel", want: OneOf(&["VERBOSE", "INFO"]), set: "VERBOSE" },
+            "VERBOSE also logs the fingerprint of the key used for each login, which is what an investigation needs.")
+            .refs(r("sshd_set_loglevel_verbose, sshd_set_loglevel_info", "5.1.14", "", "5.1.14", "5.1.15", "RHEL-09-255030")),
+        Check::new("ssh-ciphers", "No weak SSH ciphers", C::Ssh, Medium,
+            SshdAlgos { key: "Ciphers", weak: WEAK_CIPHERS },
+            "CBC-mode, RC4 and other legacy ciphers are open to plaintext-recovery and downgrade attacks. The fix keeps every strong cipher sshd offers now.")
+            .only(NOT_RHEL)
+            .refs(r("sshd_use_strong_ciphers", "5.1.6", "", "5.1.6", "", "").also("RHEL family: governed by the system-wide crypto policy (see upd-crypto-policy)")),
+        Check::new("ssh-macs", "No weak SSH MACs", C::Ssh, Medium,
+            SshdAlgos { key: "MACs", weak: WEAK_MACS },
+            "MD5, SHA-1, RIPEMD-160, 64-bit UMAC and truncated MACs are off the CIS-approved list. The fix keeps the SHA-2 MACs.")
+            .only(NOT_RHEL)
+            .refs(r("sshd_use_strong_macs", "5.1.15", "", "5.1.15", "", "").also("RHEL family: governed by the system-wide crypto policy")),
+        Check::new("ssh-kex", "No weak SSH key exchange", C::Ssh, Medium,
+            SshdAlgos { key: "KexAlgorithms", weak: WEAK_KEX },
+            "SHA-1 Diffie-Hellman groups are weak against well-funded attackers. The fix keeps everything else, including post-quantum hybrids such as mlkem768x25519-sha256.")
+            .only(NOT_RHEL)
+            .refs(r("sshd_use_strong_kex", "5.1.12", "", "5.1.12", "", "").also("RHEL family: governed by the system-wide crypto policy")),
+        Check::new("ssh-max-startups", "Limit concurrent unauthenticated connections", C::Ssh, Medium,
+            Sshd { key: "MaxStartups", want: MaxStartups(10, 30, 60), set: "10:30:60" },
+            "Beyond 10 pending logins sshd starts refusing new ones (30% at first, all at 60), which blunts connection floods.")
+            .refs(r("sshd_set_maxstartups", "5.1.18", "", "5.1.18", "5.1.17", "")),
+        Check::new("ssh-max-sessions", "At most 10 sessions per connection", C::Ssh, Medium,
+            Sshd { key: "MaxSessions", want: Le(10), set: "10" },
+            "Caps how many shells and channels one authenticated connection can multiplex.")
+            .refs(r("sshd_set_max_sessions", "5.1.17", "", "5.1.17", "5.1.18", "")),
+        Check::new("ssh-gssapi", "GSSAPI authentication off", C::Ssh, Medium,
+            Sshd { key: "GSSAPIAuthentication", want: Eq("no"), set: "no" },
+            "Removes an authentication method and its code path unless the host really uses Kerberos.")
+            .risk("Kerberos / Active Directory single sign-on over SSH stops working")
+            .refs(r("sshd_disable_gssapi_auth", "5.1.9", "", "5.1.9", "5.1.11", "RHEL-09-255135")),
+        Check::new("ssh-user-env", "Users can't set environment variables for sshd", C::Ssh, Medium,
+            Sshd { key: "PermitUserEnvironment", want: Eq("no"), set: "no" },
+            "~/.ssh/environment could set LD_PRELOAD and similar variables to get around restrictions such as forced commands.")
+            .refs(r("sshd_do_not_permit_user_env", "5.1.21", "UBTU-24-300031", "5.1.21", "5.1.21", "RHEL-09-255085")),
+        Check::new("ssh-config-perms", "sshd configuration readable by root only", C::Ssh, Medium,
+            Files { paths: &["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*.conf"], max: 0o600, groups: &["root"] },
+            "The config reveals which users and methods are allowed; only root needs to read or change it.")
+            .refs(r("file_permissions_sshd_config", "5.1.1", "", "5.1.1", "5.1.1", "RHEL-09-255115")),
+        Check::new("ssh-hostkey-private", "SSH host private keys readable by root only", C::Ssh, Medium,
+            Files { paths: &["/etc/ssh/ssh_host_*_key"], max: 0o600, groups: &["root", "ssh_keys"] },
+            "Anyone who can read a host key can impersonate this server.")
+            .refs(r("file_permissions_sshd_private_key", "5.1.2", "", "5.1.2", "5.1.2", "RHEL-09-255120")),
+        Check::new("ssh-hostkey-public", "SSH host public keys not writable by others", C::Ssh, Medium,
+            Files { paths: &["/etc/ssh/ssh_host_*_key.pub"], max: 0o644, groups: &["root"] },
+            "A replaced public key breaks host verification for clients.")
+            .refs(r("file_permissions_sshd_pub_key", "5.1.3", "", "5.1.3", "5.1.3", "RHEL-09-255125")),
+        // ------------------------------------------------------------------ files
+        Check::new("files-passwd", "/etc/passwd permissions", C::Files, Medium,
+            Files { paths: &["/etc/passwd", "/etc/passwd-"], max: 0o644, groups: &["root"] },
+            "Only root may change the account database.")
+            .refs(r("file_permissions_etc_passwd, file_permissions_backup_etc_passwd", "7.1.1, 7.1.2", "", "7.1.1, 7.1.2", "7.1.1, 7.1.2", "RHEL-09-232075, RHEL-09-232080")),
+        Check::new("files-group", "/etc/group permissions", C::Files, Medium,
+            Files { paths: &["/etc/group", "/etc/group-"], max: 0o644, groups: &["root"] },
+            "Only root may change group membership.")
+            .refs(r("file_permissions_etc_group", "7.1.3", "", "7.1.3", "7.1.3", "RHEL-09-232055")),
+        Check::new("files-shadow", "/etc/shadow permissions", C::Files, Medium,
+            Files { paths: &["/etc/shadow", "/etc/shadow-"], max: 0o640, groups: &["root", "shadow"] },
+            "Password hashes can be cracked offline by anyone who can read them.")
+            .refs(r("file_permissions_etc_shadow, file_owner_etc_shadow, file_groupowner_etc_shadow, file_permissions_backup_etc_shadow", "7.1.5, 7.1.6", "", "7.1.5, 7.1.6", "7.1.5, 7.1.6", "RHEL-09-232270, RHEL-09-232150, RHEL-09-232155, RHEL-09-232085")),
+        Check::new("files-gshadow", "/etc/gshadow permissions", C::Files, Medium,
+            Files { paths: &["/etc/gshadow", "/etc/gshadow-"], max: 0o640, groups: &["root", "shadow"] },
+            "Group password hashes need the same protection as /etc/shadow.")
+            .refs(r("file_permissions_etc_gshadow", "7.1.7", "", "7.1.7", "7.1.7", "RHEL-09-232065")),
+        Check::new("files-crontab", "/etc/crontab readable by root only", C::Files, Medium,
+            Files { paths: &["/etc/crontab"], max: 0o600, groups: &["root"] },
+            "Scheduled root jobs tell an attacker what runs as root and when.")
+            .refs(r("file_permissions_crontab", "2.4.1.2", "", "2.4.1.2", "2.4.1.2", "")),
+        Check::new("files-cron-dirs", "cron directories accessible by root only", C::Files, Medium,
+            Files { paths: &["/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/etc/cron.d"], max: 0o700, groups: &["root"] },
+            "Everything in these directories runs as root; nobody else should be able to read or add to them.")
+            .refs(r("file_permissions_cron_hourly, _daily, _weekly, _monthly, file_permissions_cron_d", "2.4.1.3-2.4.1.7", "", "2.4.1.3-2.4.1.7", "2.4.1.3-2.4.1.7", "")),
+        Check::new("files-world-writable", "No world-writable files", C::Files, Medium,
+            Custom { detect: ww_files_detect, fix: Some(ww_files_fix) },
+            "Any user can change a world-writable file; if root ever reads or runs it, that is a privilege escalation.")
+            .risk("removes write access for 'other' on the listed files; check that nothing relies on it")
+            .single()
+            .refs(r("file_permissions_unauthorized_world_writable", "7.1.11", "", "7.1.11", "7.1.11", "")),
+        Check::new("files-sticky", "World-writable directories have the sticky bit", C::Files, Medium,
+            Custom { detect: sticky_detect, fix: Some(sticky_fix) },
+            "Without the sticky bit, any user can delete or rename other users' files in a shared directory.")
+            .refs(r("dir_perms_world_writable_sticky_bits", "", "UBTU-24-600150", "", "7.1.11", "RHEL-09-232245")),
+        Check::new("files-suid", "Setuid and setgid programs (inventory)", C::Files, Low,
+            Custom { detect: suid_detect, fix: None },
+            "Every setuid program runs with its owner's rights, usually root. An unexpected one is a backdoor or a forgotten risk.")
+            .refs(r("file_permissions_unauthorized_suid, file_permissions_unauthorized_sgid", "", "", "", "", "")),
+        // ------------------------------------------------------------------ modules
+        Check::new("mod-legacy-fs", "Block unneeded filesystem modules", C::Modules, Low,
+            Modules { names: &["cramfs", "freevxfs", "hfs", "hfsplus", "jffs2"] },
+            "Mounting a crafted image exercises rarely tested filesystem code in the kernel; blocking the module removes that attack surface.")
+            .risk("those filesystems can no longer be mounted")
+            .refs(r("kernel_module_cramfs_disabled (+4 more)", "1.1.1.1-1.1.1.5", "", "1.1.1.1-1.1.1.5", "1.1.1.1-1.1.1.5", "RHEL-09-231195")),
+        Check::new("mod-udf", "Block the udf filesystem module", C::Modules, Low,
+            Modules { names: &["udf"] },
+            "udf is only needed to read DVD/Blu-ray media; blocking it removes kernel attack surface.")
+            .risk("DVD and Blu-ray discs can't be mounted")
+            .guard(guard_azure)
+            .refs(r("kernel_module_udf_disabled", "1.1.1.8", "", "1.1.1.8", "1.1.1.7", "")),
+        Check::new("mod-usb-storage", "Block USB storage", C::Modules, Medium,
+            Modules { names: &["usb-storage"] },
+            "Stops data being copied off to, or malware brought in on, USB drives.")
+            .risk("USB drives, card readers and phones in storage mode stop working")
+            .single()
+            .refs(r("kernel_module_usb-storage_disabled", "1.1.1.9", "UBTU-24-300039", "1.1.1.9", "1.1.1.8", "RHEL-09-291010")),
+        Check::new("mod-net-protocols", "Block rare network protocols (DCCP, SCTP, RDS, TIPC)", C::Modules, Medium,
+            Modules { names: &["dccp", "sctp", "rds", "tipc"] },
+            "These protocols load on demand when any program opens a socket for them, and each has had remotely or locally exploitable bugs.")
+            .risk("software that uses SCTP (telecom signalling, some clustering) or TIPC stops working")
+            .refs(r("kernel_module_dccp_disabled, _sctp_, _rds_, _tipc_", "3.2.1-3.2.4", "", "3.2.1-3.2.4", "3.2.1-3.2.4", "RHEL-09-213060, RHEL-09-213065")),
+        Check::new("mod-autoload-helper", "Module autoloading runs the real modprobe", C::Modules, High,
+            Custom { detect: autoload_helper_detect, fix: None },
+            "The kernel runs kernel.modprobe as root whenever a program asks for a socket type or filesystem it hasn't loaded. Pointed at another program, that is root code execution on demand; kernel exploits overwrite the same path for that reason.")
+            .refs(r("", "", "", "", "", "").also("Documentation/admin-guide/sysctl/kernel.rst (modprobe); ATT&CK T1547.006")),
+        Check::new("mod-install-hooks", "modprobe.d runs no commands of its own", C::Modules, Medium,
+            Custom { detect: install_hooks_detect, fix: None },
+            "An install or remove line makes modprobe run a shell command as root instead of loading the module, every time anything asks for it. Blocking (/bin/false) and chaining to modprobe are the normal uses; anything else is a quiet persistence spot.")
+            .refs(r("", "", "", "", "", "").also("modprobe.d(5); ATT&CK T1547.006; Elastic rule Loadable Kernel Module Configuration File Creation")),
+        Check::new("mod-hidden", "Every loaded module is visible", C::Modules, High,
+            Custom { detect: hidden_modules_detect, fix: None },
+            "Kernel rootkits unlink themselves from the module list that lsmod and /proc/modules read. Comparing it with /sys/module, and the kernel's taint flags with the modules that should account for them, catches the ones that leave either behind.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1547.006 (Reptile, Skidmap, Drovorub); kernel/module/main.c; admin-guide/tainted-kernels.rst")),
+        Check::new("mod-files", "Module files came from packages", C::Modules, Medium,
+            Custom { detect: module_files_detect, fix: None },
+            "Packages run depmod, so every module file they install is in modules.dep. A file depmod doesn't know, or a loaded module with no file at all, was put there by hand (insmod from elsewhere).")
+            .refs(r("", "", "", "", "", "").also("depmod(8); ATT&CK T1547.006; Elastic rule Kernel Module Load from Unusual Location")),
+        Check::new("mod-rare-buses", "Block FireWire, CAN and ATM", C::Modules, Low,
+            Modules { names: &["firewire-core", "can", "atm"] },
+            "FireWire allows DMA attacks on memory; CAN and ATM are rarely needed and add attack surface.")
+            .risk("FireWire devices, CAN bus (automotive, industrial) and ATM stop working")
+            .refs(r("kernel_module_firewire-core_disabled, _can_, _atm_", "", "", "", "", "RHEL-09-213055, RHEL-09-213050, RHEL-09-213045")),
+        // ------------------------------------------------------------------ services
+        Check::new("svc-firewall", "Host firewall active", C::Services, Medium,
+            Custom { detect: firewall_detect, fix: Some(firewall_fix) },
+            "Only the ports you allow are reachable, so a service that listens by accident (a debug port, a database) isn't exposed.")
+            .risk("everything except SSH is blocked from outside until allowed; you get 180 seconds to confirm, and a timer undoes it if this session drops")
+            .single()
+            .refs(r("package_ufw_installed, check_ufw_active, set_ufw_default_rule, service_firewalld_enabled", "4.2.1, 4.2.3, 4.2.7", "UBTU-24-100300, UBTU-24-100310", "4.2.1, 4.2.3, 4.2.7", "4.1.2", "RHEL-09-251015")),
+        Check::new("svc-avahi", "Avahi (mDNS) off", C::Services, Medium,
+            ServiceOff { units: &["avahi-daemon.socket", "avahi-daemon.service"] },
+            "Avahi announces the host and its services on the local network and has had remotely exploitable bugs; servers rarely need it.")
+            .risk(".local name lookups and printer/service discovery stop working")
+            .refs(r("service_avahi-daemon_disabled", "2.1.2", "", "2.1.2", "2.1.2", "")),
+        Check::new("svc-cups", "CUPS printing off", C::Services, Low,
+            ServiceOff { units: &["cups.socket", "cups.path", "cups.service"] },
+            "A print server on a machine that doesn't print is attack surface (cups-browsed was remotely exploitable in 2024).")
+            .risk("printing from this machine stops")
+            .refs(r("service_cups_disabled", "2.1.11", "", "2.1.11", "2.1.11", "")),
+        Check::new("svc-rpcbind", "rpcbind off", C::Services, Low,
+            ServiceOff { units: &["rpcbind.socket", "rpcbind.service"] },
+            "rpcbind exposes RPC services and is a reflection-attack amplifier; only NFSv3 and NIS need it.")
+            .risk("NFSv3 mounts and exports stop working (NFSv4 doesn't need rpcbind)")
+            .refs(r("service_rpcbind_disabled", "2.1.12", "", "2.1.12", "2.1.12", "")),
+        Check::new("svc-snmpd", "SNMP daemon off", C::Services, Low,
+            ServiceOff { units: &["snmpd.service"] },
+            "SNMP v1/v2c uses clear-text community strings and leaks detailed system information.")
+            .risk("SNMP monitoring of this host stops")
+            .refs(r("service_snmpd_disabled", "2.1.15", "", "2.1.15", "", "")),
+        Check::new("svc-legacy-servers", "Legacy clear-text servers removed (telnet, rsh, NIS, xinetd)", C::Services, High,
+            PkgAbsent { debian: &["telnetd", "inetutils-telnetd", "telnetd-ssl", "rsh-server", "rsh-redone-server", "xinetd", "nis"], rhel: &["telnet-server", "rsh-server", "ypserv", "xinetd", "tftp-server"], arch: &["xinetd"] },
+            "These servers send passwords in clear text or trust host names; SSH replaces all of them.")
+            .refs(r("package_telnetd_removed, package_rsh-server_removed, package_xinetd_removed, package_nis_removed, package_telnet-server_removed", "2.1.19, 2.2.1", "UBTU-24-100030, UBTU-24-100040", "2.1.19, 2.2.1", "2.1.15", "RHEL-09-215040")),
+        Check::new("svc-time-sync", "One time synchronization service running", C::Services, Medium,
+            Custom { detect: timesync_detect, fix: Some(timesync_fix) },
+            "Correct time keeps log timelines, certificate checks and Kerberos working; two services at once fight over the clock.")
+            .refs(r("service_chronyd_enabled, service_systemd-timesyncd_enabled", "2.3.1.1", "", "2.3.1.1", "2.3.1", "").also("the DISA STIGs require chrony specifically (UBTU-24-100700, RHEL-09-252010, RHEL-09-252015)")),
+        // ------------------------------------------------------------------ logging
+        Check::new("log-auditd", "auditd installed and running", C::Logging, Medium,
+            Custom { detect: auditd_detect, fix: Some(auditd_fix) },
+            "The kernel audit trail records who changed accounts, sudo rules, the clock or kernel modules, independent of application logs.")
+            .refs(r("package_audit_installed, service_auditd_enabled", "6.2.1.1, 6.2.1.2", "UBTU-24-100400, UBTU-24-100410", "6.2.1.1, 6.2.1.2", "6.3.1.1, 6.3.1.4", "RHEL-09-653010, RHEL-09-653015")),
+        Check::new("log-audit-rules", "Audit rules for accounts, sudo, time, modules and logins", C::Logging, Medium,
+            Custom { detect: audit_rules_detect, fix: Some(audit_rules_fix) },
+            "auditd records nothing useful without rules. These cover the CIS 6.2.3 groups: identity files, sudoers, clock and host name changes, module loading, login and session records, MAC policy.")
+            .refs(r("audit_rules_usergroup_modification_*, audit_rules_sysadmin_actions, audit_rules_time_*, audit_rules_kernel_module_loading_*, audit_rules_login_events_*, audit_rules_session_events", "6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19", "UBTU-24-200280-200320, UBTU-24-900250, UBTU-24-900260, UBTU-24-900340, UBTU-24-900350, UBTU-24-500010", "6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19", "6.3.3.1, 6.3.3.3-6.3.3.5, 6.3.3.8, 6.3.3.12, 6.3.3.14, 6.3.3.19", "RHEL-09-654225-654245, RHEL-09-654255, RHEL-09-654075, RHEL-09-654080")),
+        Check::new("log-journald-persistent", "Journal kept across reboots", C::Logging, Medium,
+            Custom { detect: journald_storage_detect, fix: Some(journald_storage_fix) },
+            "With volatile storage, the logs that explain a crash or an intrusion are gone after the next reboot.")
+            .refs(r("journald_storage", "6.1.2.4", "", "6.1.2.4", "6.2.2.4", "")),
+        Check::new("log-journald-compress", "Journal compression on", C::Logging, Low,
+            Custom { detect: journald_compress_detect, fix: Some(journald_compress_fix) },
+            "Compressed journals keep more history in the same disk space, so the size limit doesn't throw evidence away early.")
+            .refs(r("journald_compress", "6.1.2.3", "", "6.1.2.3", "6.2.2.3", "")),
+        Check::new("log-sudo-logfile", "sudo keeps its own log file", C::Logging, Low,
+            Custom { detect: sudo_log_detect, fix: Some(sudo_log_fix) },
+            "A dedicated log of every sudo command is easy to review and to watch with audit rules.")
+            .refs(r("sudo_custom_logfile", "5.2.3", "", "5.2.3", "5.2.3", "")),
+        // ------------------------------------------------------------------ accounts
+        Check::new("acct-empty-passwords", "No accounts with empty passwords", C::Accounts, High,
+            Custom { detect: empty_pw_detect, fix: Some(empty_pw_fix) },
+            "An empty password lets anyone log in on the console, and over any service that allows it.")
+            .refs(r("no_empty_passwords_etc_shadow", "7.2.2", "UBTU-24-300027", "7.2.2", "7.2.2", "RHEL-09-611155")),
+        Check::new("acct-uid0", "Only root has UID 0", C::Accounts, High,
+            Custom { detect: uid0_detect, fix: None },
+            "Any account with UID 0 is root under another name, a common way to hide a backdoor.")
+            .refs(r("accounts_no_uid_except_zero", "5.4.2.1", "", "5.4.2.1", "5.4.2.1", "RHEL-09-411100")),
+        Check::new("acct-sudo-pty", "sudo runs commands in a pseudo-terminal", C::Accounts, Medium,
+            Custom { detect: sudo_pty_detect, fix: Some(sudo_pty_fix) },
+            "Without use_pty, a program started with sudo can keep running after the command ends and type into the user's terminal.")
+            .refs(r("sudo_add_use_pty", "5.2.2", "", "5.2.2", "5.2.2", "")),
+        Check::new("acct-pass-max-days", "Passwords expire within a year", C::Accounts, Medium,
+            LoginDefs { key: "PASS_MAX_DAYS", want: Between(1, 365), set: "365" },
+            "Limits how long a leaked password stays useful. CIS allows 365 days; the DISA STIGs require 60.")
+            .risk("users are asked to change their password once a year")
+            .refs(r("accounts_maximum_age_login_defs", "5.4.1.1", "UBTU-24-400310", "5.4.1.1", "5.4.1.1", "RHEL-09-411010")),
+        Check::new("acct-pass-min-days", "Passwords can't be changed again immediately", C::Accounts, Medium,
+            LoginDefs { key: "PASS_MIN_DAYS", want: Ge(1), set: "1" },
+            "Stops users cycling through the password history in one sitting to get back to an old password.")
+            .refs(r("accounts_minimum_age_login_defs", "5.4.1.2", "UBTU-24-400300", "5.4.1.2", "5.4.1.2", "RHEL-09-611075")),
+        Check::new("acct-pass-warn-age", "Users are warned 7 days before a password expires", C::Accounts, Low,
+            LoginDefs { key: "PASS_WARN_AGE", want: Ge(7), set: "7" },
+            "Gives people time to choose a good new password instead of being locked out.")
+            .refs(r("accounts_password_warn_age_login_defs", "5.4.1.3", "", "5.4.1.3", "5.4.1.3", "")),
+        Check::new("acct-umask", "Default umask 027", C::Accounts, Medium,
+            LoginDefs { key: "UMASK", want: UmaskAtLeast(0o027), set: "027" },
+            "New files aren't readable by every user on the system by default. CIS allows 027; the DISA STIGs require 077.")
+            .risk("files users create are no longer world-readable; shared directories need group permissions instead")
+            .refs(r("accounts_umask_etc_login_defs", "5.4.3.3", "UBTU-24-300030", "5.4.3.3", "5.4.3.3", "RHEL-09-412065")),
+        Check::new("acct-tmout", "Idle shells time out after 15 minutes", C::Accounts, Medium,
+            Custom { detect: tmout_detect, fix: Some(tmout_fix) },
+            "An unattended root shell is an open door; TMOUT closes idle interactive shells.")
+            .risk("idle shells, including ones inside tmux or screen, exit after 15 minutes")
+            .single()
+            .refs(r("accounts_tmout", "5.4.3.2", "UBTU-24-200060", "5.4.3.2", "5.4.3.2", "RHEL-09-412035")),
+        Check::new("acct-system-shells", "System accounts can't log in", C::Accounts, Medium,
+            Custom { detect: sys_shells_detect, fix: Some(sys_shells_fix) },
+            "Service accounts with a real shell can be used for interactive logins if their credentials leak.")
+            .risk("`su - ACCOUNT` stops working for those accounts")
+            .single()
+            .refs(r("no_shelllogin_for_systemaccounts", "5.4.2.7", "", "5.4.2.7", "5.4.2.7", "RHEL-09-411035")),
+        // ------------------------------------------------------------------ mounts
+        Check::new("mnt-tmp", "/tmp is a separate nodev,nosuid,noexec mount", C::Mounts, Medium,
+            Custom { detect: tmp_detect, fix: None },
+            "A separate /tmp can't fill the root filesystem, and the mount options stop device files, setuid programs and executables planted there.")
+            .refs(r("partition_for_tmp, mount_option_tmp_nodev, mount_option_tmp_nosuid, mount_option_tmp_noexec", "1.1.2.1.1-1.1.2.1.4", "", "1.1.2.1.1-1.1.2.1.4", "1.1.2.1.1-1.1.2.1.4", "RHEL-09-231015, RHEL-09-231125, RHEL-09-231135, RHEL-09-231130")),
+        Check::new("mnt-dev-shm", "/dev/shm mounted nodev,nosuid,noexec", C::Mounts, Medium,
+            Custom { detect: shm_detect, fix: Some(shm_fix) },
+            "Shared memory is world-writable; without these options it's a place to stage executables and setuid binaries.")
+            .risk("software that executes code from shared memory can fail with noexec")
+            .single()
+            .refs(r("mount_option_dev_shm_nodev, mount_option_dev_shm_nosuid, mount_option_dev_shm_noexec", "1.1.2.2.2-1.1.2.2.4", "", "1.1.2.2.2-1.1.2.2.4", "1.1.2.2.2-1.1.2.2.4", "RHEL-09-231110, RHEL-09-231120, RHEL-09-231115")),
+        // ------------------------------------------------------------------ boot
+        Check::new("boot-grub-password", "Boot loader password", C::Boot, High,
+            Custom { detect: grub_pw_detect, fix: None },
+            "Without it, anyone at the console can add init=/bin/sh to the kernel command line and get a root shell.")
+            .refs(r("grub2_password, grub2_uefi_password", "1.4.1", "UBTU-24-102000", "1.4.1", "1.4.1", "RHEL-09-212010")),
+        Check::new("boot-grub-perms", "grub.cfg readable by root only", C::Boot, Medium,
+            Files { paths: &["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"], max: 0o600, groups: &["root"] },
+            "The boot configuration can contain the boot loader password hash and reveals the kernel command line.")
+            .risk("grub-mkconfig may reset the mode when it regenerates the file; re-run the audit after kernel updates")
+            .refs(r("file_permissions_grub2_cfg", "1.4.2", "", "1.4.2", "1.4.2", "")),
+        // ------------------------------------------------------------------ updates
+        Check::new("upd-auto", "Security updates install automatically", C::Updates, Medium,
+            Custom { detect: auto_updates_detect, fix: Some(auto_updates_fix) },
+            "Most compromises use known, already-fixed vulnerabilities; automatic security updates close that window without waiting for someone to log in.")
+            .refs(r("dnf-automatic_apply_updates, timer_dnf-automatic_enabled", "", "", "", "", "")),
+        Check::new("upd-pending-security", "No pending security updates", C::Updates, High,
+            Custom { detect: pending_sec_detect, fix: Some(pending_sec_fix) },
+            "A published security fix that isn't installed is a documented way in.")
+            .risk("package upgrades can restart services and aren't rolled back automatically"),
+        Check::new("upd-crypto-policy", "System-wide crypto policy isn't LEGACY", C::Updates, Medium,
+            Custom { detect: crypto_policy_detect, fix: Some(crypto_policy_fix) },
+            "On the RHEL family, one policy sets the allowed algorithms for SSH, TLS, Kerberos and more; LEGACY re-enables SHA-1 and small keys.")
+            .risk("old clients and servers that only speak SHA-1 or small keys can no longer connect")
+            .only(RHEL)
+            .refs(r("configure_custom_crypto_policy_cis", "", "", "", "1.6.1", "")),
+        // ------------------------------------------------------------------ integrity
+        Check::new("preload-file", "No system-wide preload library (/etc/ld.so.preload)", C::Integrity, High,
+            Custom { detect: preload_file_detect, fix: Some(preload_file_fix) },
+            "glibc loads every library in /etc/ld.so.preload into every program, setuid ones included. It is the classic userland rootkit spot (TeamTNT, Rocke, Hildegard, HiddenWasp); legitimate uses are rare.")
+            .risk("a security agent or memory allocator that relies on the file stops loading into programs started from now on")
+            .single()
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1574.006; ld.so(8); glibc elf/rtld.c; Elastic rule Modification of Dynamic Linker Preload Shared Object")),
+        Check::new("preload-env", "No LD_PRELOAD or LD_AUDIT in login, shell or service settings", C::Integrity, Medium,
+            Custom { detect: preload_env_detect, fix: None },
+            "A preload set in /etc/environment, a shell startup file, a systemd unit, systemd's manager environment or a user's dotfiles loads into everything started that way. Allocators (jemalloc, tcmalloc) and profilers do this legitimately; a library in a writable place is a hijack.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1574.006 (APT41, Ebury); ld.so(8); systemd.exec(5); pam_env.conf(5)")),
+        Check::new("preload-running", "Running programs started with a preload library (inventory)", C::Integrity, Low,
+            Custom { detect: preload_running_detect, fix: None },
+            "Each process's starting environment (/proc/PID/environ) shows LD_PRELOAD and LD_AUDIT whatever set them, and its memory map shows code running from temporary directories. Needs root to see other users' processes.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1574.006 analytic AN1209; proc_pid_environ(5); proc_pid_maps(5)")),
+        Check::new("sudo-ld-env", "sudo doesn't pass LD_PRELOAD to the commands it runs", C::Integrity, High,
+            Custom { detect: sudo_env_detect, fix: None },
+            "sudo removes loader variables by default. env_keep naming them, Defaults setenv, or a SETENV tag on a rule for specific commands lets a sudo user run their own library as root.")
+            .refs(r("", "", "", "", "", "").also("sudoers(5) env_keep, setenv, SETENV; ATT&CK T1574.006, T1548.003")),
+        Check::new("ld-search-path", "Only root can add libraries to the search path", C::Integrity, Medium,
+            Custom { detect: lib_path_detect, fix: None },
+            "ldconfig caches libraries from every directory in /etc/ld.so.conf and its includes. A directory or file there that another user can write lets them replace a library root's programs load.")
+            .refs(r("", "", "", "", "", "").also("ldconfig(8); ATT&CK T1574.006; Elastic rule Dynamic Linker Modification (ld.so.conf)")),
+        Check::new("hidden-processes", "No processes hidden from /proc listings", C::Integrity, High,
+            Custom { detect: hidden_procs_detect, fix: None },
+            "A preloaded library that hooks readdir() hides processes from ps and top. This reads /proc twice, through libc and with direct system calls, and also checks for a preloaded library in this program itself.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1574.006 (libprocesshider used by TeamTNT)")),
+    ]
+}
+
+/// The catalog's own invariants.
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    /// Ids are unique, lower-case words with hyphens (they are typed on the command line), every
+    /// check says why it matters, and nothing was lost by accident (at least 80 checks).
+    #[test]
+    fn ids_are_unique_and_documented() {
+        let all = super::all();
+        let mut ids = HashSet::new();
+        for c in &all {
+            assert!(ids.insert(c.id), "duplicate id {}", c.id);
+            assert!(!c.why.is_empty(), "{} has no rationale", c.id);
+            assert!(c.id.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'), "{}", c.id);
+        }
+        assert!(all.len() >= 80, "catalog has {} checks", all.len());
+    }
+}

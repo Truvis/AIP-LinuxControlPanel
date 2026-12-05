@@ -1,0 +1,121 @@
+---
+# Deploy ctrlpanel from an unpacked release to many hosts with Ansible.
+#
+#   ansible-playbook -i inventory.ini packaging/ansible/ctrlpanel.yml
+#   ansible-playbook -i inventory.ini packaging/ansible/ctrlpanel.yml -e ctrlpanel_state=absent
+#
+# ctrlpanel_state: present (install or upgrade), absent (remove, keep the change history), or
+# purged (remove it and /var/lib/ctrlpanel). The binary is checked against SHA256SUMS on the
+# controller, skipped on hosts that already have it, and checked again by packaging/install.sh on
+# the host, which also installs the man page and the bash, zsh and fish completions.
+- name: Deploy ctrlpanel
+  # every host in the inventory, unless -e ctrlpanel_hosts=GROUP names fewer
+  hosts: "{{ ctrlpanel_hosts | default('all') }}"
+  # root on the hosts (sudo by default): install.sh writes under the prefix and /var/lib
+  become: true
+  vars:
+    # the unpacked release: this playbook is its packaging/ansible/ctrlpanel.yml
+    ctrlpanel_release: "{{ playbook_dir }}/../.."
+    ctrlpanel_state: present
+    # where install.sh puts the binary, the man page and the completions
+    ctrlpanel_prefix: /usr/local
+    # where the release files are copied on each host; removed at the end
+    ctrlpanel_stage: /var/tmp/ctrlpanel-deploy
+    # the binary's line of SHA256SUMS (the file lists every file of the release)
+    # (lookup reads the file on the controller; sha256sum writes "HASH  NAME", or "HASH *NAME" in
+    # binary mode, hence the [ *])
+    ctrlpanel_sha256: "{{ (lookup('ansible.builtin.file', ctrlpanel_release + '/dist/SHA256SUMS').splitlines() | select('search', '[ *]ctrlpanel-x86_64-linux-gnu$') | first).split()[0] }}"
+  tasks:
+    - name: Check the release binary on the controller against SHA256SUMS
+      ansible.builtin.command:
+        cmd: sha256sum -c SHA256SUMS
+        chdir: "{{ ctrlpanel_release }}/dist"
+      # on the controller, once per run, as the user running Ansible; it changes nothing
+      delegate_to: localhost
+      become: false
+      run_once: true
+      changed_when: false
+      when: ctrlpanel_state == 'present'
+
+    - name: Refuse hosts the release binary can't run on
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['system'] == 'Linux'
+          - ansible_facts['architecture'] == 'x86_64'
+        fail_msg: "the release binary is for x86_64 Linux with glibc 2.17+; build from source on {{ ansible_facts['architecture'] }}"
+      when: ctrlpanel_state == 'present'
+
+    - name: See what is installed
+      ansible.builtin.stat:
+        path: "{{ ctrlpanel_prefix }}/bin/ctrlpanel"
+        # so the checksum compares with the SHA256SUMS line
+        checksum_algorithm: sha256
+      register: ctrlpanel_current
+
+    - name: Create the staging directory
+      ansible.builtin.file:
+        path: "{{ ctrlpanel_stage }}/{{ item }}"
+        state: directory
+        mode: '0700'
+      loop: [dist, packaging]
+      changed_when: false
+      # Only when there is something to do: a removal, no binary yet, or a different one (the next
+      # task has the same condition). >- folds the lines into one expression.
+      when: >-
+        ctrlpanel_state != 'present'
+        or not ctrlpanel_current.stat.exists
+        or ctrlpanel_current.stat.checksum != ctrlpanel_sha256
+
+    - name: Stage the release on the host
+      ansible.builtin.copy:
+        src: "{{ ctrlpanel_release }}/{{ item.path }}"
+        dest: "{{ ctrlpanel_stage }}/{{ item.path }}"
+        mode: "{{ item.mode }}"
+      loop:
+        # the binary, its checksums (install.sh checks them again on the host) and the installer
+        - { path: dist/ctrlpanel-x86_64-linux-gnu, mode: '0755' }
+        - { path: dist/SHA256SUMS, mode: '0644' }
+        - { path: packaging/install.sh, mode: '0755' }
+      when: >-
+        ctrlpanel_state != 'present'
+        or not ctrlpanel_current.stat.exists
+        or ctrlpanel_current.stat.checksum != ctrlpanel_sha256
+
+    - name: Install or upgrade
+      ansible.builtin.command:
+        # install.sh checks the binary against SHA256SUMS beside it, then installs it with the man page
+        # and the completions
+        cmd: sh {{ ctrlpanel_stage }}/packaging/install.sh --prefix {{ ctrlpanel_prefix }}
+      register: ctrlpanel_install
+      when: >-
+        ctrlpanel_state == 'present'
+        and (not ctrlpanel_current.stat.exists or ctrlpanel_current.stat.checksum != ctrlpanel_sha256)
+
+    - name: Remove
+      ansible.builtin.command:
+        cmd: >-
+          sh {{ ctrlpanel_stage }}/packaging/install.sh --prefix {{ ctrlpanel_prefix }}
+          {{ '--purge --yes' if ctrlpanel_state == 'purged' else '--uninstall' }}
+      register: ctrlpanel_remove
+      # changed only if install.sh reports removing or deleting something
+      changed_when: "'removed' in ctrlpanel_remove.stdout or 'deleted' in ctrlpanel_remove.stdout"
+      when: ctrlpanel_state in ['absent', 'purged']
+
+    # every run, not counted as a change
+    - name: Clean up the staging directory
+      ansible.builtin.file:
+        path: "{{ ctrlpanel_stage }}"
+        state: absent
+      changed_when: false
+
+    - name: Read the installed version
+      ansible.builtin.command:
+        cmd: "{{ ctrlpanel_prefix }}/bin/ctrlpanel --version"
+      register: ctrlpanel_version
+      changed_when: false
+      when: ctrlpanel_state == 'present'
+
+    - name: Report
+      ansible.builtin.debug:
+        # install.sh's output and the version, or what the removal printed
+        msg: "{{ ctrlpanel_install.stdout_lines | default([]) + [ctrlpanel_version.stdout | default('')] if ctrlpanel_state == 'present' else ctrlpanel_remove.stdout_lines }}"

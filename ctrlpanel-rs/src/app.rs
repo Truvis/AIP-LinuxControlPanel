@@ -1,0 +1,1275 @@
+//! The TUI shell: header, section sidebar, status line and key hints; dialogs for previews,
+//! input, details and help; and changes applied in a background thread so the screen stays
+//! live during long package operations.
+//!
+//! Each pass of the event loop: leave if SIGTERM arrived or the terminal went away; add the
+//! apps discovery found; let every view pick up the results of its background work; advance
+//! the dialogs that change on their own; tick once a second; draw; wait up to 80 ms for a key
+//! or mouse event; then run a queued editor session. Views never block the loop: slow work runs
+//! on threads ([`Loader`]) and is picked up in [`View::poll`].
+
+use std::cell::RefCell;
+use std::io::{self, stdout};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::distro::Distro;
+use crate::engine::{Engine, Keep, Pk, Plan, PreviewLine, Record, Undo};
+use crate::fsys::Root;
+use crate::ui::*;
+use crate::util::{fmt_duration, run, sanitize};
+
+// ------------------------------------------------------------------------------- shared state
+
+/// Figures that one view finds out and another shows: the dashboard's summary panel reads
+/// what Security, Packages and Services found.
+#[derive(Default)]
+pub struct Summary {
+    /// The security score, once the audit has run.
+    pub score: Option<u32>,
+    /// How many audit checks fail.
+    pub failing: usize,
+    /// Pending updates as (all, security), once counted.
+    pub updates: Option<(usize, usize)>,
+    /// Failed systemd units, once listed.
+    pub failed_units: Option<usize>,
+}
+
+/// What every view can read: the system, whether changes can be made, and the shared
+/// figures. Views run on the UI thread only, so a `RefCell` is enough for the figures.
+pub struct Shared {
+    /// The running distribution.
+    pub distro: Distro,
+    /// Running as root; without it the panel is read-only.
+    pub is_root: bool,
+    /// `--dry-run`: previews work, nothing is applied.
+    pub dry_run: bool,
+    /// The figures views share.
+    pub summary: RefCell<Summary>,
+}
+
+impl Shared {
+    /// An engine for the real system that honours `--dry-run`.
+    pub fn engine(&self) -> Engine {
+        Engine::new(Root::default(), self.dry_run)
+    }
+}
+
+/// How a status message is coloured.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// Plain information.
+    Info,
+    /// Something finished well (green).
+    Ok,
+    /// Read this (yellow).
+    Warn,
+    /// Something failed (red).
+    Err,
+}
+
+impl Level {
+    /// The status line colour for this level.
+    fn color(self) -> Color {
+        match self {
+            Level::Info => FG,
+            Level::Ok => GREEN,
+            Level::Warn => YELLOW,
+            Level::Err => RED,
+        }
+    }
+}
+
+/// What a view asks the shell to do after a key press.
+pub enum Act {
+    /// Nothing to do.
+    None,
+    /// Show a message on the status line.
+    Status(String, Level),
+    /// Preview a plan, and apply it if the person confirms.
+    Confirm(Plan),
+    /// Show what rolling a change back does, and do it if the person confirms.
+    Rollback(Record),
+    /// Show a titled, scrollable text pane.
+    Detail(String, Vec<Line<'static>>),
+    /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
+    Input { prompt: String, initial: String, tag: &'static str },
+    /// A form of labelled fields; the values go to [`View::form`] in order.
+    Form { title: String, fields: Vec<Field>, tag: &'static str },
+    /// Switch to a section, passing an optional target to its [`View::goto`].
+    Goto(usize, Option<String>),
+    /// Open a file in the user's editor; `initial` is the content for a new file (None: the
+    /// file as it is). The result goes to [`View::edited`].
+    Edit { path: String, initial: Option<String> },
+}
+
+/// One line of a form: a label, the value being edited, and a hint shown for it.
+#[derive(Clone, Debug)]
+pub struct Field {
+    /// Shown before the value, right-aligned with the other labels.
+    pub label: String,
+    /// The text being edited; it starts as the current value, if there is one.
+    pub value: String,
+    /// Shown under the form while this field has the focus.
+    pub hint: String,
+}
+
+impl Field {
+    /// A field with its label, starting value and hint.
+    pub fn new(label: &str, value: impl Into<String>, hint: &str) -> Field {
+        Field { label: label.into(), value: value.into(), hint: hint.into() }
+    }
+}
+
+impl Act {
+    /// An informational status message.
+    pub fn info(s: impl Into<String>) -> Act {
+        Act::Status(s.into(), Level::Info)
+    }
+    /// A warning status message.
+    pub fn warn(s: impl Into<String>) -> Act {
+        Act::Status(s.into(), Level::Warn)
+    }
+    /// Preview a plan, or say why there is none (the builder's error).
+    pub fn plan(r: Result<Plan, String>) -> Act {
+        match r {
+            Ok(p) => Act::Confirm(p),
+            Err(e) => Act::warn(e),
+        }
+    }
+}
+
+/// Runs a closure on a thread; poll() hands over the result once.
+pub struct Loader<T> {
+    /// The channel the result arrives on; None when idle or once the result was taken.
+    rx: Option<Receiver<T>>,
+}
+
+impl<T> Default for Loader<T> {
+    fn default() -> Self {
+        Loader { rx: None }
+    }
+}
+
+impl<T: Send + 'static> Loader<T> {
+    /// Run `f` on a new thread. Starting again replaces the channel, so a result still on its
+    /// way from an earlier start is dropped.
+    pub fn start<F: FnOnce() -> T + Send + 'static>(&mut self, f: F) {
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        self.rx = Some(rx);
+    }
+
+    /// Whether a result is still to come.
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// The result, the first time it is there. None while the closure runs, and for good after
+    /// one that panicked (its thread dropped the sender).
+    pub fn poll(&mut self) -> Option<T> {
+        let r = self.rx.as_ref()?.try_recv();
+        match r {
+            Ok(v) => {
+                self.rx = None;
+                Some(v)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.rx = None;
+                None
+            }
+        }
+    }
+}
+
+/// A section of the panel. The shell calls `activate` on the first visit (and on R), `poll`
+/// every frame, `tick` once a second while the view is shown (the dashboard always, so its
+/// graphs keep their history), `draw` every frame while shown, and `key` for each key press;
+/// the [`Act`] returned says what the shell should do next. Slow work runs on threads
+/// ([`Loader`]), so none of these calls blocks.
+pub trait View {
+    /// The section's name, for the sidebar, the help heading and status messages.
+    fn name(&self) -> &'static str;
+    /// The sidebar label: the name, or for a discovered app its title.
+    fn label(&self) -> String {
+        self.name().to_string()
+    }
+    /// First visit, or R: (re)load data.
+    fn activate(&mut self, sh: &Shared);
+    /// Called every frame: pick up finished background work.
+    fn poll(&mut self, sh: &Shared);
+    /// Once a second while visible.
+    fn tick(&mut self, _sh: &Shared) {}
+    /// Draw the view into `area`.
+    fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared);
+    /// A key press that no dialog, filter or global key took.
+    fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act;
+    /// The view's keys, for the hint bar and the help dialog.
+    fn hints(&self) -> Vec<(&'static str, &'static str)>;
+    /// The table that `/` filters, if any.
+    fn table(&mut self) -> Option<&mut TableView> {
+        None
+    }
+    /// The answer to an [`Act::Input`] prompt, trimmed.
+    fn input(&mut self, _tag: &str, _value: String, _sh: &Shared) -> Act {
+        Act::None
+    }
+    /// A form was submitted; an error keeps it open with the message.
+    fn form(&mut self, _tag: &str, _values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        Ok(Act::None)
+    }
+    /// A change started from this view finished (applied, failed or rolled back).
+    fn applied(&mut self, sh: &Shared) {
+        self.activate(sh);
+    }
+    /// Another view sent the person here ([`Act::Goto`]), with an optional target to select.
+    fn goto(&mut self, _arg: Option<String>, _sh: &Shared) {}
+    /// The `/` filter (or the selection while filtering) changed.
+    fn on_filter(&mut self) {}
+    /// A short coloured marker after the sidebar label (a count of failures, say).
+    fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
+        None
+    }
+    /// The editor closed on a file this view asked to edit: `existed` tells a new file from a
+    /// changed one. Usually returns the plan that writes it.
+    fn edited(&mut self, _path: &str, _content: String, _existed: bool, _sh: &Shared) -> Act {
+        Act::None
+    }
+}
+
+/// Hand the terminal to another program (the editor) and take it back.
+fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
+    use ratatui::crossterm::cursor::Show;
+    use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+    // Undo what the TUI set up (mouse capture, the alternate screen, the hidden cursor, raw
+    // mode), so the editor gets an ordinary terminal; afterwards set it all up again.
+    execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show)?;
+    disable_raw_mode()?;
+    let r = f();
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, Clear(ClearType::All))?;
+    // Terminal::clear() would ask the terminal where the cursor is, and some terminals (and
+    // terminal emulators in tests) never answer: an empty frame instead makes ratatui's idea of
+    // the screen blank, so the next frame is drawn in full.
+    t.draw(|_| {})?;
+    Ok(r)
+}
+
+// ------------------------------------------------------------------------------- dialogs
+
+/// The dialog on top of the screen, if any. It takes every key while it is open.
+enum Dialog {
+    /// A plan's preview, worked out once when the dialog opens; y applies it.
+    Confirm { plan: Plan, lines: Vec<PreviewLine>, scroll: u16 },
+    /// What rolling a change back does (see `undo_lines`); y does it.
+    Rollback { rec: Record, lines: Vec<String>, scroll: u16 },
+    /// A change being applied or rolled back on a background thread: `rx` brings the result,
+    /// `keep` is the plan's lockout guard, `verb` is "Applying" or "Rolling back".
+    Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str },
+    /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
+    /// deadline passing. `unit` is the timer that would undo it if this session dropped.
+    Keep { rec: Record, unit: String, deadline: Instant },
+    /// A titled, scrollable text pane.
+    Detail { title: String, pane: TextPane },
+    /// A one-line prompt; Enter hands the value to the view that asked, with `tag`.
+    Input { prompt: String, value: String, tag: &'static str },
+    /// Labelled fields: `focus` is the field being edited, `error` the view's last objection.
+    Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String },
+    /// The key help.
+    Help { pane: TextPane },
+}
+
+/// The running TUI: the views, the dialog on top, and the status line.
+pub struct App {
+    /// What every view can read.
+    sh: Shared,
+    /// The fixed sections, then the discovered apps.
+    views: Vec<Box<dyn View>>,
+    /// The view on screen.
+    cur: usize,
+    /// Per view: data loaded and still fresh. A finished change clears it for the other views,
+    /// so they reload when shown next.
+    activated: Vec<bool>,
+    /// The open dialog.
+    dialog: Option<Dialog>,
+    /// The view that opened the dialog: its answer, and the news that a change finished, go back
+    /// to that view even if another one is shown by then.
+    origin: usize,
+    /// The status message, its level and when it was set (it dims after 12 seconds).
+    status: Option<(String, Level, Instant)>,
+    /// Typing edits the current table's filter.
+    filtering: bool,
+    /// Where the sidebar was last drawn, for mouse clicks.
+    sidebar: Rect,
+    /// First sidebar row shown when the sections don't fit.
+    side_offset: usize,
+    /// Leave the event loop.
+    quit: bool,
+    /// The fixed sections; discovered apps follow them.
+    fixed: usize,
+    /// App discovery, started in the background at start-up.
+    apps: Loader<Vec<crate::sys::apps::App>>,
+    /// (view, path, content, existed): an edit to run once the terminal can be handed over.
+    pending_edit: Option<(usize, String, String, bool)>,
+}
+
+/// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
+/// restored, and a change being applied finishes first.
+static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The SIGTERM handler: it only stores to an atomic, which is async-signal-safe.
+extern "C" fn on_term(_: libc::c_int) {
+    TERMINATE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Run the TUI until the person quits, the terminal goes away or SIGTERM arrives.
+/// `ratatui::run` sets the terminal up (raw mode, alternate screen) and restores it on the way
+/// out, after a panic too; mouse capture is added here.
+pub fn run_tui(sh: Shared) -> io::Result<()> {
+    // SAFETY: sigaction with initialized structs; the handler only stores to an atomic.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        // Only when SIGTERM has its default action: if whoever started the panel ignores or handles
+        // it, that stays as it is.
+        if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_DFL {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_term as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        }
+    }
+    // ratatui's restore doesn't turn mouse capture off; without this, a panic would leave the
+    // terminal typing escape sequences for every mouse movement.
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), DisableMouseCapture);
+        prev(info);
+    }));
+    ratatui::run(|terminal| {
+        execute!(stdout(), EnableMouseCapture)?;
+        let mut app = App::new(sh);
+        let r = app.main_loop(terminal);
+        let _ = execute!(stdout(), DisableMouseCapture);
+        r
+    })
+}
+
+impl App {
+    /// The fixed views, with app discovery started in the background.
+    pub fn new(sh: Shared) -> App {
+        let views = crate::views::all(&sh);
+        let n = views.len();
+        let mut apps = Loader::default();
+        // Discovery works from systemd units and takes a moment, so it runs on a thread and the
+        // apps join the sidebar when it is done. Without systemctl there are no units to work from.
+        if crate::util::which("systemctl") {
+            let fam = sh.distro.family;
+            apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
+        }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, filtering: false, sidebar: Rect::default(), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+    }
+
+    /// The event loop, then, however it ended, a wait for a change in flight.
+    fn main_loop(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
+        let r = self.event_loop(t);
+        self.finish_busy();
+        r
+    }
+
+    /// Leaving because the terminal went away (an SSH session dropped) or SIGTERM arrived: let
+    /// a change that is being applied or rolled back finish, so it is complete and recorded.
+    fn finish_busy(&mut self) {
+        if let Some(Dialog::Busy { rx, .. }) = &self.dialog {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Draw and handle events until the person quits. A terminal that went away returns an
+    /// error; ratatui still restores what it can, and `main_loop` lets a running change finish.
+    fn event_loop(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
+        // Start on the dashboard with one start-up message: read-only, a change that was cut off,
+        // or the dry run (set last, so it wins).
+        self.switch(0);
+        if !self.sh.is_root {
+            self.set_status("read-only: some details and every change need root (sudo ctrlpanel)", Level::Warn);
+        } else if let Some(r) = self.sh.engine().history().into_iter().find(|r| r.interrupted.is_some() && r.undoable()) {
+            self.set_status(format!("a change was cut off part-way: {} (Security > history: u rolls it back)", r.title), Level::Warn);
+        }
+        if self.sh.dry_run {
+            self.set_status("dry run: previews work, nothing is changed", Level::Warn);
+        }
+        // In the past, so the first pass ticks at once.
+        let mut last_tick = Instant::now() - Duration::from_secs(5);
+        while !self.quit {
+            // SIGTERM: leave as q does; `main_loop` then lets a change in flight finish.
+            if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            // A terminal that hung up reads as end-of-file forever (a hang-up during a change
+            // is held off until the change is done, or the panel may run under nohup): leave.
+            // SAFETY: isatty on a standard descriptor.
+            if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
+                return Err(io::Error::other("the terminal went away"));
+            }
+            // Discovered apps become sections after the fixed ones.
+            if let Some(found) = self.apps.poll() {
+                for a in found {
+                    self.views.push(Box::new(crate::views::AppView::new(a)));
+                    self.activated.push(false);
+                }
+            }
+            // Every view, shown or not, picks up the results of its background work.
+            for v in &mut self.views {
+                v.poll(&self.sh);
+            }
+            // A change reported back, or a confirmation countdown ran out.
+            self.poll_dialog();
+            // Once a second: the dashboard always (its graphs keep their history while hidden), and the
+            // view on screen.
+            if last_tick.elapsed() >= Duration::from_secs(1) {
+                last_tick = Instant::now();
+                self.views[0].tick(&self.sh);
+                if self.cur != 0 {
+                    self.views[self.cur].tick(&self.sh);
+                }
+            }
+            t.draw(|f| self.draw(f))?;
+            // Wait at most 80 ms for input, so spinners and countdowns keep moving.
+            if event::poll(Duration::from_millis(80))? {
+                match event::read()? {
+                    // Presses only: a terminal with keyboard enhancement turned on also reports releases and
+                    // repeats.
+                    Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
+                    Event::Mouse(m) => match m.kind {
+                        MouseEventKind::ScrollDown => self.scroll(true),
+                        MouseEventKind::ScrollUp => self.scroll(false),
+                        // A click on a sidebar row, inside its borders, switches to that section.
+                        MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
+                            let s = self.sidebar;
+                            if m.column >= s.x && m.column < s.x + s.width && m.row > s.y && m.row < s.y + s.height.saturating_sub(1) {
+                                let row = (m.row - s.y - 1) as usize + self.side_offset;
+                                if let Some(Some(i)) = self.side_rows().get(row) {
+                                    self.switch(*i);
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            // The editor runs here, between frames: it needs the terminal itself, which only this loop
+            // holds.
+            if let Some((v, path, initial, existed)) = self.pending_edit.take() {
+                let r = suspend(t, || crate::editor::edit(&path, &initial))?;
+                match r {
+                    Ok(Some(new)) => {
+                        let a = self.views[v].edited(&path, new, existed, &self.sh);
+                        self.handle(a);
+                    }
+                    Ok(None) => self.set_status(format!("{path}: no changes"), Level::Info),
+                    Err(e) => self.set_status(e, Level::Warn),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sidebar rows: a section index, or None for the line that starts the apps.
+    fn side_rows(&self) -> Vec<Option<usize>> {
+        let mut v: Vec<Option<usize>> = (0..self.fixed).map(Some).collect();
+        if self.views.len() > self.fixed {
+            v.push(None);
+            v.extend((self.fixed..self.views.len()).map(Some));
+        }
+        v
+    }
+
+    /// Show view `i`, loading its data on the first visit (or the first since a change made it
+    /// stale). Leaving a view ends filtering.
+    fn switch(&mut self, i: usize) {
+        self.cur = i;
+        self.filtering = false;
+        if !self.activated[i] {
+            self.activated[i] = true;
+            self.views[i].activate(&self.sh);
+        }
+    }
+
+    /// Set the status message. It is sanitized, as it can quote file content or command output.
+    fn set_status(&mut self, s: impl Into<String>, l: Level) {
+        self.status = Some((sanitize(&s.into()), l, Instant::now()));
+    }
+
+    /// The mouse wheel: three lines in a scrollable dialog, or three Up or Down presses for the
+    /// view.
+    fn scroll(&mut self, down: bool) {
+        let code = if down { KeyCode::Down } else { KeyCode::Up };
+        match &mut self.dialog {
+            Some(Dialog::Detail { pane, .. } | Dialog::Help { pane }) => {
+                for _ in 0..3 {
+                    pane.nav(code);
+                }
+            }
+            Some(Dialog::Confirm { scroll, .. } | Dialog::Rollback { scroll, .. }) => *scroll = if down { scroll.saturating_add(3) } else { scroll.saturating_sub(3) },
+            Some(_) => {}
+            None => {
+                for _ in 0..3 {
+                    let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
+                    self.handle(a);
+                }
+            }
+        }
+    }
+
+    /// Carry out what a view asked for.
+    fn handle(&mut self, a: Act) {
+        match a {
+            Act::None => {}
+            Act::Status(s, l) => self.set_status(s, l),
+            // Root only. The snapshot records the files the plan touches, so apply refuses if one of
+            // them changes between this preview and the y. `origin` remembers who asked.
+            Act::Confirm(mut plan) => {
+                if !self.sh.is_root {
+                    self.set_status("read-only: run ctrlpanel with sudo to make changes", Level::Warn);
+                    return;
+                }
+                let engine = self.sh.engine();
+                engine.snapshot(&mut plan);
+                let lines = engine.preview(&plan);
+                self.origin = self.cur;
+                self.dialog = Some(Dialog::Confirm { plan, lines, scroll: 0 });
+            }
+            Act::Rollback(rec) => {
+                if !self.sh.is_root {
+                    self.set_status("read-only: run ctrlpanel with sudo to roll back changes", Level::Warn);
+                    return;
+                }
+                let lines = undo_lines(&rec);
+                self.origin = self.cur;
+                self.dialog = Some(Dialog::Rollback { rec, lines, scroll: 0 });
+            }
+            Act::Detail(title, lines) => {
+                let mut pane = TextPane::default();
+                pane.set(lines);
+                self.dialog = Some(Dialog::Detail { title, pane });
+            }
+            Act::Input { prompt, initial, tag } => {
+                self.origin = self.cur;
+                self.dialog = Some(Dialog::Input { prompt, value: initial, tag });
+            }
+            Act::Form { title, fields, tag } => {
+                self.origin = self.cur;
+                self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new() });
+            }
+            Act::Goto(i, arg) => {
+                if i < self.views.len() {
+                    self.switch(i);
+                    self.views[i].goto(arg, &self.sh);
+                }
+            }
+            // The file is read here, as root, before the terminal is handed over; the editor only ever
+            // sees a copy (see editor.rs). `existed` tells the view whether it is creating the file.
+            Act::Edit { path, initial } => {
+                if !self.sh.is_root {
+                    self.set_status("read-only: run ctrlpanel with sudo to edit files", Level::Warn);
+                    return;
+                }
+                let root = Root::default();
+                let (content, existed) = match initial {
+                    Some(c) => (c, root.exists(&path)),
+                    None => match root.read(&path) {
+                        Ok(b) => match String::from_utf8(b) {
+                            Ok(t) => (t, true),
+                            Err(_) => return self.set_status(format!("{path} isn't UTF-8 text; ctrlpanel edits text files only"), Level::Warn),
+                        },
+                        Err(e) => return self.set_status(format!("{path}: {e}"), Level::Warn),
+                    },
+                };
+                // Checked now, so the screen isn't torn down for nothing.
+                if crate::editor::editor_argv().is_none() {
+                    return self.set_status("no editor found: set EDITOR (or install nano or vi)", Level::Warn);
+                }
+                self.origin = self.cur;
+                self.pending_edit = Some((self.cur, path, content, existed));
+            }
+        }
+    }
+
+    /// Apply a plan on a background thread, with the Busy dialog up until it reports back.
+    fn start_apply(&mut self, plan: Plan) {
+        let (tx, rx) = channel();
+        let engine = self.sh.engine();
+        let title = plan.title.clone();
+        let keep = plan.keep.clone();
+        thread::spawn(move || {
+            let _ = tx.send(engine.apply(&plan));
+        });
+        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep, verb: "Applying" });
+    }
+
+    /// Roll a change back on a background thread. `stop_unit` is the lockout guard's timer (when
+    /// rolling back from the confirmation dialog or after its countdown): it is stopped once the
+    /// rollback has run, so it stays armed until then.
+    fn start_rollback(&mut self, rec: Record, stop_unit: Option<String>) {
+        let (tx, rx) = channel();
+        let engine = self.sh.engine();
+        let title = rec.title.clone();
+        thread::spawn(move || {
+            let r = engine.rollback(&rec.id);
+            if let Some(u) = stop_unit.filter(|u| !u.is_empty()) {
+                let _ = run(&["systemctl", "stop", &u]);
+            }
+            let _ = tx.send(r);
+        });
+        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep: None, verb: "Rolling back" });
+    }
+
+    /// Advance the dialogs that change by themselves: a background change reporting back, and a
+    /// confirmation countdown running out.
+    fn poll_dialog(&mut self) {
+        // Some(new dialog) when it changes; Some(None) closes it, which means a change finished.
+        let mut next: Option<Option<Dialog>> = None;
+        match &mut self.dialog {
+            Some(Dialog::Busy { rx, keep, verb, title, .. }) => match rx.try_recv() {
+                Ok(Ok(rec)) => {
+                    // A guarded change that was really applied goes on to the confirmation countdown;
+                    // a dry run or a rollback just reports.
+                    if let (Some(k), false) = (keep.clone(), rec.id == "dry-run" || *verb == "Rolling back") {
+                        next = Some(Some(Dialog::Keep { rec, unit: k.unit, deadline: Instant::now() + Duration::from_secs(k.secs) }));
+                    } else {
+                        let msg = if rec.id == "dry-run" {
+                            format!("dry run: {title} was not applied")
+                        } else if *verb == "Rolling back" {
+                            format!("rolled back: {title}")
+                        } else {
+                            format!("done: {title}  (change {}; undo it from Security > history)", rec.id)
+                        };
+                        self.status = Some((msg, Level::Ok, Instant::now()));
+                        next = Some(None);
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.status = Some((sanitize(&format!("{verb} failed: {e}")), Level::Err, Instant::now()));
+                    next = Some(None);
+                }
+                Err(TryRecvError::Empty) => {}
+                // The thread ended without sending anything: it panicked.
+                Err(TryRecvError::Disconnected) => {
+                    self.status = Some(("the background task stopped unexpectedly".into(), Level::Err, Instant::now()));
+                    next = Some(None);
+                }
+            },
+            // Not confirmed in time: roll back, as if r had been pressed.
+            Some(Dialog::Keep { rec, unit, deadline }) if Instant::now() >= *deadline => {
+                let (rec, unit) = (rec.clone(), unit.clone());
+                self.start_rollback(rec, Some(unit));
+                self.set_status("not confirmed in time: rolling the change back", Level::Warn);
+                return;
+            }
+            _ => {}
+        }
+        if let Some(d) = next {
+            let finished = d.is_none();
+            self.dialog = d;
+            if finished {
+                self.changed();
+            }
+        }
+    }
+
+    /// A change finished (applied, kept, failed or rolled back). The view it started from reloads
+    /// now; every other view reloads the next time it is shown, because the change can show there
+    /// too: the firewall fix on Network's Firewall tab, a fix that disables a unit in Services.
+    fn changed(&mut self) {
+        self.views[self.origin].applied(&self.sh);
+        for (i, seen) in self.activated.iter_mut().enumerate() {
+            if i != self.origin {
+                *seen = false;
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------- keys
+
+    /// A key press. Ctrl-C quits; otherwise the open dialog, the filter, the section keys or the
+    /// global keys take it, and anything else goes to the view.
+    fn on_key(&mut self, k: KeyEvent) {
+        // In raw mode Ctrl-C is a key press, not SIGINT. It doesn't quit while a change runs or
+        // waits for confirmation: the panel has to see that through.
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            if !matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) {
+                self.quit = true;
+            }
+            return;
+        }
+        // Ctrl and Alt with a character are no key of the panel's: without this, Ctrl-Y would
+        // confirm a change and Ctrl-Q (or Ctrl-S, which raw mode passes through) act as q and s.
+        // The one exception: Ctrl-U clears the field being edited in a form, as in a shell.
+        let clear = k.code == KeyCode::Char('u') && k.modifiers == KeyModifiers::CONTROL && matches!(self.dialog, Some(Dialog::Form { .. }));
+        if matches!(k.code, KeyCode::Char(_)) && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !clear {
+            return;
+        }
+        if self.dialog.is_some() {
+            self.dialog_key(k);
+            return;
+        }
+        // While filtering, characters edit the filter and other keys still move the selection.
+        if self.filtering {
+            if let Some(t) = self.views[self.cur].table() {
+                match k.code {
+                    KeyCode::Esc => {
+                        t.set_filter(String::new());
+                        self.filtering = false;
+                    }
+                    KeyCode::Enter => self.filtering = false,
+                    KeyCode::Backspace => {
+                        let mut f = t.filter.clone();
+                        f.pop();
+                        t.set_filter(f);
+                    }
+                    KeyCode::Char(c) => {
+                        let f = format!("{}{c}", t.filter);
+                        t.set_filter(f);
+                    }
+                    code => {
+                        t.nav(code);
+                    }
+                }
+                self.views[self.cur].on_filter();
+            } else {
+                self.filtering = false;
+            }
+            return;
+        }
+        // 1-9, 0, - and = jump to the first twelve sections, which are the fixed ones; apps are
+        // reached with Tab or a click.
+        let idx = match k.code {
+            KeyCode::Char(c @ '1'..='9') => Some(c as usize - '1' as usize),
+            KeyCode::Char('0') => Some(9),
+            KeyCode::Char('-') => Some(10),
+            KeyCode::Char('=') => Some(11),
+            _ => None,
+        };
+        if let Some(i) = idx
+            && i < self.views.len()
+        {
+            self.switch(i);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Tab => self.switch((self.cur + 1) % self.views.len()),
+            KeyCode::BackTab => self.switch((self.cur + self.views.len() - 1) % self.views.len()),
+            KeyCode::Char('?') => {
+                let mut pane = TextPane::default();
+                pane.set(self.help_lines());
+                self.dialog = Some(Dialog::Help { pane });
+            }
+            KeyCode::Char('/') => {
+                if self.views[self.cur].table().is_some() {
+                    self.filtering = true;
+                } else {
+                    self.set_status("nothing to filter here", Level::Info);
+                }
+            }
+            KeyCode::Char('R') => {
+                self.views[self.cur].activate(&self.sh);
+                self.set_status(format!("refreshing {}", self.views[self.cur].name()), Level::Info);
+            }
+            // Esc first clears an active filter; otherwise the view gets it.
+            KeyCode::Esc => {
+                if let Some(t) = self.views[self.cur].table()
+                    && !t.filter.is_empty()
+                {
+                    t.set_filter(String::new());
+                    self.views[self.cur].on_filter();
+                } else {
+                    let a = self.views[self.cur].key(k, &self.sh);
+                    self.handle(a);
+                }
+            }
+            _ => {
+                let a = self.views[self.cur].key(k, &self.sh);
+                self.handle(a);
+            }
+        }
+    }
+
+    /// A key while a dialog is open. The dialog is taken out and put back, unless the key closes
+    /// it.
+    fn dialog_key(&mut self, k: KeyEvent) {
+        let Some(d) = self.dialog.take() else { return };
+        match d {
+            Dialog::Confirm { plan, lines, mut scroll } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.start_apply(plan),
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.set_status("cancelled: nothing was changed", Level::Info),
+                code => {
+                    scroll = scroll_code(scroll, code, lines.len());
+                    self.dialog = Some(Dialog::Confirm { plan, lines, scroll });
+                }
+            },
+            Dialog::Rollback { rec, lines, mut scroll } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.start_rollback(rec, None),
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.set_status("cancelled", Level::Info),
+                code => {
+                    scroll = scroll_code(scroll, code, lines.len());
+                    self.dialog = Some(Dialog::Rollback { rec, lines, scroll });
+                }
+            },
+            // Nothing to do while a change runs.
+            d @ Dialog::Busy { .. } => self.dialog = Some(d),
+            Dialog::Keep { rec, unit, deadline } => match k.code {
+                // Keep it: stop the revert timer, then note the confirmation in the history. If the timer
+                // won't stop it could still undo the change, so the person is told how to stop it.
+                KeyCode::Char('k') | KeyCode::Char('y') | KeyCode::Char('K') => {
+                    let o = if unit.is_empty() { crate::util::Output::default() } else { run(&["systemctl", "stop", &unit]) };
+                    let noted = self.sh.engine().confirm(&rec.id);
+                    if !o.ok() {
+                        self.set_status(format!("kept, but stopping {unit} failed: {} (stop it with systemctl stop {unit})", o.reason()), Level::Warn);
+                    } else if let Err(e) = noted {
+                        self.set_status(format!("kept: {} (the automatic revert is cancelled), but the history doesn't say so: {e}", rec.title), Level::Warn);
+                    } else {
+                        self.set_status(format!("kept: {} (the automatic revert is cancelled)", rec.title), Level::Ok);
+                    }
+                    self.changed();
+                }
+                KeyCode::Char('r') | KeyCode::Char('n') | KeyCode::Esc => self.start_rollback(rec, Some(unit)),
+                _ => self.dialog = Some(Dialog::Keep { rec, unit, deadline }),
+            },
+            Dialog::Detail { title, mut pane } => match k.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+                code => {
+                    pane.nav(code);
+                    self.dialog = Some(Dialog::Detail { title, pane });
+                }
+            },
+            Dialog::Help { mut pane } => match k.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
+                code => {
+                    pane.nav(code);
+                    self.dialog = Some(Dialog::Help { pane });
+                }
+            },
+            Dialog::Input { prompt, mut value, tag } => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let a = self.views[self.origin].input(tag, value.trim().to_string(), &self.sh);
+                    self.handle(a);
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    self.dialog = Some(Dialog::Input { prompt, value, tag });
+                }
+                // At most 200 bytes; control characters never get in.
+                KeyCode::Char(c) if !c.is_control() && value.len() < 200 => {
+                    value.push(c);
+                    self.dialog = Some(Dialog::Input { prompt, value, tag });
+                }
+                _ => self.dialog = Some(Dialog::Input { prompt, value, tag }),
+            },
+            Dialog::Form { title, mut fields, mut focus, tag, mut error } => {
+                let n = fields.len().max(1);
+                match k.code {
+                    KeyCode::Esc => return,
+                    // The trimmed values go to the view that asked, which returns what to do next, or
+                    // an error that keeps the form open.
+                    KeyCode::Enter => {
+                        let values = fields.iter().map(|f| f.value.trim().to_string()).collect();
+                        match self.views[self.origin].form(tag, values, &self.sh) {
+                            Ok(a) => {
+                                self.handle(a);
+                                return;
+                            }
+                            Err(e) => error = e,
+                        }
+                    }
+                    KeyCode::Tab | KeyCode::Down => focus = (focus + 1) % n,
+                    KeyCode::BackTab | KeyCode::Up => focus = (focus + n - 1) % n,
+                    KeyCode::Backspace => {
+                        if let Some(f) = fields.get_mut(focus) {
+                            f.value.pop();
+                        }
+                    }
+                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if let Some(f) = fields.get_mut(focus) {
+                            f.value.clear();
+                        }
+                    }
+                    // At most 300 bytes a field.
+                    KeyCode::Char(c) if !c.is_control() => {
+                        if let Some(f) = fields.get_mut(focus).filter(|f| f.value.len() < 300) {
+                            f.value.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Form { title, fields, focus, tag, error });
+            }
+        }
+    }
+
+    /// The help dialog: the global keys, the current view's keys, and how changes work.
+    fn help_lines(&self) -> Vec<Line<'static>> {
+        let mut v = vec![heading("Everywhere")];
+        for (k, d) in [
+            ("1-9 0 - =", "jump to a section (or click it)"),
+            ("Tab / Shift-Tab", "next / previous section"),
+            ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel)"),
+            ("/", "filter the list; Esc clears"),
+            ("R", "refresh this section"),
+            ("?", "this help"),
+            ("q / Ctrl-C", "quit"),
+        ] {
+            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+        }
+        v.push(Line::from(""));
+        v.push(heading(self.views[self.cur].name()));
+        for (k, d) in self.views[self.cur].hints() {
+            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+        }
+        v.push(Line::from(""));
+        v.push(heading("Changes"));
+        for l in [
+            "Every change opens a preview first: the exact commands and a diff for every file.",
+            "y applies it, n cancels. Files are backed up and the change is recorded in",
+            "/var/lib/ctrlpanel/changes and the system journal (tag ctrlpanel), so it can be",
+            "rolled back later from Security > history (z), or with `ctrlpanel rollback`.",
+        ] {
+            v.push(Line::from(Span::styled(format!("  {l}"), fg(MUTED))));
+        }
+        v
+    }
+
+    // --------------------------------------------------------------------------- drawing
+
+    /// Draw one frame: header, sidebar, the current view, status and key hints, then the dialog.
+    fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        f.render_widget(Block::new().style(Style::new().bg(BG).fg(FG)), area);
+        // Below this size the layout doesn't fit: say so rather than draw a broken screen. (`fit`
+        // relies on the 17 rows too.)
+        if area.width < 60 || area.height < 17 {
+            f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
+            return;
+        }
+        // Rows: header, body, status line, key hints. The body is a 22-column sidebar and the view.
+        let [header, body, status, hints] = Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        let [side, main] = Layout::horizontal([Constraint::Length(22), Constraint::Min(30)]).areas(body);
+        // Remembered for mouse clicks.
+        self.sidebar = side;
+        self.draw_header(f, header);
+        self.draw_sidebar(f, side);
+        self.views[self.cur].draw(f, main, &self.sh);
+        self.draw_status(f, status);
+        self.draw_hints(f, hints);
+        if self.dialog.is_some() {
+            self.draw_dialog(f, area);
+        }
+    }
+
+    /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
+    /// and uptime on the left; the dry-run and root markers and the local time on the right.
+    fn draw_header(&self, f: &mut Frame, area: Rect) {
+        let host = crate::util::read_trim("/proc/sys/kernel/hostname");
+        let kernel = crate::util::read_trim("/proc/sys/kernel/osrelease");
+        let up = fmt_duration(crate::sys::proc::uptime_secs());
+        let fam = self.sh.distro.family;
+        let mut spans = vec![
+            Span::styled(" ◆ ctrlpanel ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
+            // sethostname(2) accepts any bytes, escape sequences included, so the name is sanitized.
+            Span::styled(format!("  {}", sanitize(&host)), bold(FG)),
+            Span::styled(format!("  {}", self.sh.distro.name), fg(MUTED)),
+        ];
+        if let Some(note) = fam.test_note() {
+            spans.push(Span::styled(format!(" ({}: {note})", fam.label()), fg(YELLOW)));
+        }
+        spans.push(Span::styled(format!("  {kernel}  up {up}"), fg(MUTED)));
+        let right = vec![
+            if self.sh.dry_run { Span::styled(" DRY RUN ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)) } else { Span::raw("") },
+            if self.sh.is_root { Span::styled(" root ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)) } else { Span::styled(" read-only ", Style::new().fg(BG).bg(MUTED)) },
+            Span::styled(format!(" {} ", local_time()), fg(MUTED)),
+        ];
+        let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
+        let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
+        f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
+        f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
+    }
+
+    /// The section list with each one's key and badge, scrolled to keep the current section in
+    /// view; the discovered apps follow an "Apps" separator.
+    fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
+        const KEYS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+        let w = area.width.saturating_sub(2) as usize;
+        let rows = self.side_rows();
+        let height = area.height.saturating_sub(2) as usize;
+        // keep the current section in view
+        let pos = rows.iter().position(|r| *r == Some(self.cur)).unwrap_or(0);
+        if pos < self.side_offset {
+            self.side_offset = pos;
+        } else if height > 0 && pos >= self.side_offset + height {
+            self.side_offset = pos + 1 - height;
+        }
+        self.side_offset = self.side_offset.min(rows.len().saturating_sub(height));
+        let lines: Vec<Line> = rows
+            .iter()
+            .skip(self.side_offset)
+            .take(height)
+            .map(|r| {
+                let Some(i) = *r else {
+                    let label = " Apps ";
+                    return Line::from(Span::styled(format!("{label}{}", "─".repeat(w.saturating_sub(label.len()))), fg(DIM)));
+                };
+                let v = &self.views[i];
+                let sel = i == self.cur;
+                let base = if sel { Style::new().bg(SEL).fg(FG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
+                let badge = v.badge(&self.sh);
+                let bw = badge.as_ref().map_or(0, |(b, _)| b.chars().count() + 1);
+                // The label's room: the width minus the key column and the badge. A longer label is cut, with
+                // an ellipsis as its last character.
+                let room = w.saturating_sub(4 + bw);
+                let full = v.label();
+                let label: String = if full.chars().count() > room && room > 1 { full.chars().take(room - 1).chain(['…']).collect() } else { full.chars().take(room).collect() };
+                let name = format!(" {} {label}", KEYS.get(i).unwrap_or(&" "));
+                let mut spans = vec![Span::styled(name.clone(), base)];
+                let pad = w.saturating_sub(name.chars().count() + bw);
+                spans.push(Span::styled(" ".repeat(pad), base));
+                if let Some((b, c)) = badge {
+                    spans.push(Span::styled(format!("{b} "), if sel { base.fg(c) } else { Style::new().fg(c) }));
+                }
+                Line::from(spans)
+            })
+            .collect();
+        // When the list scrolls, the title says where the current section is.
+        let title = if rows.len() > height { format!("Sections {}/{}", self.cur + 1, self.views.len()) } else { "Sections".to_string() };
+        f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
+    }
+
+    /// The status line: help while filtering, else the last message, dimmed after 12 seconds.
+    fn draw_status(&self, f: &mut Frame, area: Rect) {
+        let line = if self.filtering {
+            Line::from(vec![Span::styled(" filter: ", bold(ACCENT)), Span::styled("type to narrow the list, Enter keeps it, Esc clears", fg(MUTED))])
+        } else {
+            match &self.status {
+                Some((s, l, t)) => {
+                    let c = if t.elapsed() > Duration::from_secs(12) { DIM } else { l.color() };
+                    Line::from(Span::styled(format!(" {s}"), fg(c)))
+                }
+                None => Line::from(""),
+            }
+        };
+        f.render_widget(Paragraph::new(line).style(Style::new().bg(BG)), area);
+    }
+
+    /// The bottom bar: the keys that work right now (the dialog's, or the view's and the global
+    /// ones).
+    fn draw_hints(&self, f: &mut Frame, area: Rect) {
+        let hints: Vec<(&str, &str)> = match &self.dialog {
+            Some(Dialog::Confirm { .. }) => vec![("y", "apply"), ("n/Esc", "cancel"), ("↑↓ PgUp PgDn", "scroll")],
+            Some(Dialog::Rollback { .. }) => vec![("y", "roll back"), ("n/Esc", "cancel")],
+            Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
+            Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
+            Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
+            Some(Dialog::Form { .. }) => vec![("Tab ↑↓", "field"), ("Ctrl-U", "clear"), ("Enter", "preview"), ("Esc", "cancel")],
+            Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
+            None => {
+                let mut h = self.views[self.cur].hints();
+                h.extend([("/", "filter"), ("?", "help"), ("q", "quit")]);
+                h
+            }
+        };
+        let mut spans = vec![Span::raw(" ")];
+        for (k, d) in hints {
+            if !k.is_empty() {
+                spans.push(Span::styled(format!(" {k} "), Style::new().fg(BG).bg(MUTED)));
+            }
+            spans.push(Span::styled(format!(" {d}  "), fg(MUTED)));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), area);
+    }
+
+    /// Draw the open dialog, centred over a cleared area; the large ones shrink to their content.
+    fn draw_dialog(&mut self, f: &mut Frame, area: Rect) {
+        let big = area.centered(Constraint::Percentage(84), Constraint::Percentage(80));
+        match &mut self.dialog {
+            Some(Dialog::Confirm { plan, lines, scroll }) => {
+                let mut text: Vec<Line> = vec![Line::from(Span::styled(plan.title.clone(), bold(FG))), Line::from("")];
+                text.extend(lines.iter().map(|l| {
+                    let c = match l.kind {
+                        Pk::Add => GREEN,
+                        Pk::Del => RED,
+                        Pk::Cmd => CYAN,
+                        Pk::Warn => YELLOW,
+                        Pk::Ctx => DIM,
+                        Pk::Info => FG,
+                    };
+                    Line::from(Span::styled(l.text.clone(), fg(c)))
+                }));
+                text.push(Line::from(""));
+                text.push(Line::from(vec![
+                    Span::styled(" y ", Style::new().fg(BG).bg(GREEN).add_modifier(Modifier::BOLD)),
+                    Span::styled(" apply     ", fg(FG)),
+                    Span::styled(" n ", Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD)),
+                    Span::styled(" cancel", fg(FG)),
+                ]));
+                let r = fit(big, &text);
+                dialog_box(f, r, "Preview: nothing has changed yet", text, *scroll, ACCENT);
+            }
+            Some(Dialog::Rollback { rec, lines, scroll }) => {
+                let mut text = vec![Line::from(Span::styled(format!("Roll back: {}", rec.title), bold(FG))), Line::from(Span::styled(format!("change {} applied {} by {}", rec.id, rec.time, rec.actor), fg(MUTED))), Line::from("")];
+                text.extend(lines.iter().map(|l| Line::from(Span::styled(l.clone(), fg(if l.starts_with('!') { YELLOW } else { CYAN })))));
+                text.push(Line::from(""));
+                text.push(Line::from(vec![Span::styled(" y ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(" roll back     ", fg(FG)), Span::styled(" n ", Style::new().fg(BG).bg(MUTED)), Span::styled(" cancel", fg(FG))]));
+                let r = fit(big, &text);
+                dialog_box(f, r, "Roll back a change", text, *scroll, YELLOW);
+            }
+            Some(Dialog::Busy { title, since, verb, .. }) => {
+                let r = area.centered(Constraint::Length(70.min(area.width)), Constraint::Length(7));
+                let text = vec![
+                    Line::from(Span::styled(format!("{} {verb}: {title}", spinner()), bold(FG))),
+                    Line::from(""),
+                    Line::from(Span::styled(format!("running for {}s; package operations can take a few minutes", since.elapsed().as_secs()), fg(MUTED))),
+                ];
+                dialog_box(f, r, "Working", text, 0, ACCENT);
+            }
+            Some(Dialog::Keep { rec, deadline, unit }) => {
+                let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+                let r = area.centered(Constraint::Length(78.min(area.width)), Constraint::Length(11));
+                let text = vec![
+                    Line::from(Span::styled(format!("Applied: {}", rec.title), bold(FG))),
+                    Line::from(""),
+                    Line::from(Span::styled("Check that you can still connect: open a NEW ssh session now.", fg(YELLOW))),
+                    Line::from(Span::styled(if unit.is_empty() { format!("If nothing is confirmed it is rolled back in {left}s. Without systemd, nothing undoes it if this session drops.") } else { format!("If nothing is confirmed it is rolled back in {left}s. If this session drops, {unit} undoes it on its own.") }, fg(FG))),
+                    Line::from(""),
+                    Line::from(vec![Span::styled(" k ", Style::new().fg(BG).bg(GREEN).add_modifier(Modifier::BOLD)), Span::styled(" keep it     ", fg(FG)), Span::styled(" r ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)), Span::styled(" roll back now", fg(FG))]),
+                ];
+                dialog_box(f, r, &format!("Confirm within {left}s"), text, 0, YELLOW);
+            }
+            Some(Dialog::Detail { title, pane }) => {
+                f.render_widget(Clear, big);
+                pane.render(f, big, title, true);
+            }
+            Some(Dialog::Help { pane }) => {
+                f.render_widget(Clear, big);
+                pane.render(f, big, "Help", true);
+            }
+            Some(Dialog::Form { title, fields, focus, error, .. }) => {
+                // Labels right-aligned to the longest; the focused field is bold with a block cursor, and its
+                // hint shows below the fields.
+                let w = fields.iter().map(|f| f.label.chars().count()).max().unwrap_or(0);
+                let mut text: Vec<Line> = Vec::new();
+                for (i, f) in fields.iter().enumerate() {
+                    let on = i == *focus;
+                    let mut spans = vec![Span::styled(format!("{:>w$}  ", f.label), if on { bold(ACCENT) } else { fg(MUTED) }), Span::styled(f.value.clone(), if on { bold(FG) } else { fg(FG) })];
+                    if on {
+                        spans.push(Span::styled("█", fg(ACCENT)));
+                    }
+                    text.push(Line::from(spans));
+                }
+                text.push(Line::from(""));
+                if let Some(f) = fields.get(*focus) {
+                    text.push(Line::from(Span::styled(f.hint.clone(), fg(MUTED))));
+                }
+                if !error.is_empty() {
+                    text.push(Line::from(Span::styled(error.clone(), fg(RED))));
+                }
+                let h = (text.len() as u16 + 4).min(area.height);
+                let r = area.centered(Constraint::Length(84.min(area.width)), Constraint::Length(h));
+                dialog_box(f, r, title, text, 0, ACCENT);
+            }
+            Some(Dialog::Input { prompt, value, .. }) => {
+                let r = area.centered(Constraint::Length(70.min(area.width)), Constraint::Length(5));
+                let text = vec![Line::from(Span::styled(prompt.clone(), fg(MUTED))), Line::from(vec![Span::styled(format!("> {value}"), bold(FG)), Span::styled("█", fg(ACCENT))])];
+                dialog_box(f, r, "Input", text, 0, ACCENT);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Shrink a large dialog area to fit `lines` (each wrapped to the inner width).
+fn fit(r: Rect, lines: &[Line]) -> Rect {
+    let w = r.width.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
+    // Content plus borders, at least 8 rows. clamp panics if 8 > r.height; the 17-row minimum in
+    // `draw` keeps the large area taller than that.
+    let h = (rows as u16 + 2).clamp(8, r.height);
+    Rect { y: r.y + (r.height - h) / 2, height: h, ..r }
+}
+
+/// A cleared, bordered box with a coloured title and wrapped, scrollable text.
+fn dialog_box(f: &mut Frame, r: Rect, title: &str, text: Vec<Line>, scroll: u16, color: Color) {
+    f.render_widget(Clear, r);
+    let b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(color))
+        .title(Span::styled(format!(" {title} "), bold(color)))
+        .style(Style::new().bg(PANEL).fg(FG));
+    f.render_widget(Paragraph::new(Text::from(text)).block(b).wrap(Wrap { trim: false }).scroll((scroll, 0)), r);
+}
+
+/// The scroll position after a key in the preview and rollback dialogs: by 1 or by 15,
+/// between 0 and the line count.
+fn scroll_code(scroll: u16, code: KeyCode, len: usize) -> u16 {
+    let max = len as u16;
+    match code {
+        KeyCode::Down | KeyCode::Char('j') => (scroll + 1).min(max),
+        KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+        KeyCode::PageDown => (scroll + 15).min(max),
+        KeyCode::PageUp => scroll.saturating_sub(15),
+        KeyCode::Home => 0,
+        _ => scroll,
+    }
+}
+
+/// What a rollback will do, from the record's undo list.
+/// Newest first, the order they run in, then the `after` commands.
+pub fn undo_lines(rec: &Record) -> Vec<String> {
+    let mut v: Vec<String> = rec
+        .undo
+        .iter()
+        .rev()
+        .map(|u| match u {
+            Undo::File { path, existed: true, .. } => format!("restore {path} from the backup"),
+            Undo::File { path, .. } => format!("remove {path} (it didn't exist before)"),
+            Undo::Mode { path, mode } => format!("chmod {mode:04o} {path}"),
+            Undo::Owner { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
+            Undo::Sysctl { key, value } => format!("sysctl -w {key}={value}"),
+            Undo::Run { argv } => format!("$ {}", crate::engine::shell_quote(argv)),
+            Undo::Rmdir { path } => format!("rmdir {path} (if empty)"),
+            Undo::Unsymlink { path, .. } => format!("remove the link {path}"),
+            Undo::Resymlink { path, target } => format!("ln -s {target} {path}"),
+            Undo::Rename { from, to } => format!("mv {from} {to}"),
+            Undo::Irreversible { what } => format!("! can't undo: {what}"),
+        })
+        .collect();
+    for a in &rec.after {
+        v.push(format!("$ {}   (afterwards)", crate::engine::shell_quote(a)));
+    }
+    v
+}
+
+/// The local time of day for the header, from localtime_r(3), which follows TZ and
+/// /etc/localtime.
+fn local_time() -> String {
+    let now = crate::util::now_epoch() as libc::time_t;
+    // SAFETY: localtime_r writes into the provided tm; both pointers are valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return String::new();
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}

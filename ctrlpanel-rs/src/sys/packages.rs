@@ -1,0 +1,219 @@
+//! Package manager adapters for the three supported families. Only Debian/Ubuntu (apt)
+//! is exercised against a real system in the test suite; dnf and pacman follow their docs.
+
+use std::collections::HashSet;
+
+use crate::distro::Family;
+use crate::util::{run, run_timeout, sanitize, which};
+
+/// One pending update.
+#[derive(Clone, Debug, Default)]
+pub struct Update {
+    /// The package name.
+    pub name: String,
+    /// The installed version (empty where dnf doesn't say).
+    pub from: String,
+    /// The version on offer.
+    pub to: String,
+    /// It comes from a security pocket or fixes a security advisory.
+    pub security: bool,
+}
+
+/// The package manager's name, for messages.
+pub fn manager(f: Family) -> &'static str {
+    match f {
+        Family::Debian => "apt",
+        Family::Rhel => "dnf",
+        Family::Arch => "pacman",
+        Family::Other => "unknown",
+    }
+}
+
+/// Installed packages as (name, version).
+pub fn installed(f: Family) -> Result<Vec<(String, String)>, String> {
+    let Some(argv) = installed_argv(f) else { return Err("no supported package manager".into()) };
+    let o = run(&argv);
+    if !o.ok() {
+        return Err(o.reason());
+    }
+    Ok(parse_installed(f, &o.out))
+}
+
+/// The command that lists installed packages. dpkg's lines start with a status (ii means
+/// installed); rpm has none, so it prints "ii" itself and one parser reads both.
+pub fn installed_argv(f: Family) -> Option<Vec<&'static str>> {
+    match f {
+        Family::Debian => Some(vec!["dpkg-query", "-W", "-f", "${db:Status-Abbrev}\t${binary:Package}\t${Version}\n"]),
+        Family::Rhel => Some(vec!["rpm", "-qa", "--qf", "ii \t%{NAME}\t%{VERSION}-%{RELEASE}\n"]),
+        Family::Arch => Some(vec!["pacman", "-Q"]),
+        Family::Other => None,
+    }
+}
+
+/// (name, version) pairs, sorted. A dpkg line counts only with status ii: rc (removed,
+/// configuration kept) and the others don't. Names keep the :arch suffix dpkg adds to
+/// multi-arch packages (libc6:amd64).
+pub fn parse_installed(f: Family, out: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = if f == Family::Arch {
+        out.lines().filter_map(|l| l.split_once(' ')).map(|(n, ver)| (sanitize(n), sanitize(ver))).collect()
+    } else {
+        out.lines()
+            .filter_map(|l| {
+                let mut p = l.split('\t');
+                if !p.next()?.starts_with("ii") {
+                    return None;
+                }
+                Some((sanitize(p.next()?), sanitize(p.next()?)))
+            })
+            .collect()
+    };
+    v.sort();
+    v
+}
+
+/// Pending updates. Uses whatever metadata is cached; `refresh_argv` updates it.
+pub fn updates(f: Family) -> Result<Vec<Update>, String> {
+    match f {
+        Family::Debian => {
+            let o = run(&["apt", "list", "--upgradable"]);
+            if !o.ok() {
+                return Err(o.reason());
+            }
+            Ok(parse_apt_upgradable(&o.out))
+        }
+        Family::Rhel => {
+            let o = run_timeout(&["dnf", "-q", "check-update"], std::time::Duration::from_secs(180));
+            // exit 100 means "updates available"
+            if o.code != 0 && o.code != 100 {
+                return Err(o.reason());
+            }
+            // Security advisories name a full NEVRA (openssl-1:3.0.7-27.el9.x86_64): the package name is
+            // what is left before the last two hyphens.
+            let sec: HashSet<String> = run(&["dnf", "-q", "updateinfo", "list", "--security"])
+                .out
+                .lines()
+                .filter_map(|l| l.split_whitespace().nth(2))
+                .map(|p| p.rsplitn(3, '-').last().unwrap_or(p).to_string())
+                .collect();
+            Ok(o.out
+                .lines()
+                // One "name.arch version repository" line per update; continuation lines start with a space,
+                // and the Obsoleting section and the metadata note aren't updates.
+                .filter(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with("Obsoleting") && !l.starts_with("Last metadata"))
+                .filter_map(|l| {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    (f.len() >= 3).then(|| {
+                        let name = f[0].rsplit_once('.').map(|(n, _)| n).unwrap_or(f[0]);
+                        Update { security: sec.iter().any(|s| s == name), name: sanitize(name), to: sanitize(f[1]), from: String::new() }
+                    })
+                })
+                .collect())
+        }
+        Family::Arch => {
+            if !which("checkupdates") {
+                return Err("checkupdates not found: install pacman-contrib (it checks updates without touching the system's package database)".into());
+            }
+            let o = run_timeout(&["checkupdates"], std::time::Duration::from_secs(180));
+            // exit 2 means "no updates"
+            if o.code == 2 {
+                return Ok(vec![]);
+            }
+            if !o.ok() {
+                return Err(o.reason());
+            }
+            Ok(o.out
+                .lines()
+                .filter_map(|l| {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    (f.len() >= 4).then(|| Update { name: sanitize(f[0]), from: sanitize(f[1]), to: sanitize(f[3]), security: false })
+                })
+                .collect())
+        }
+        Family::Other => Err("no supported package manager".into()),
+    }
+}
+
+/// `apt list --upgradable` lines: name/suite version arch [upgradable from: old]
+/// An update counts as a security one when one of its suites ends in -security.
+pub fn parse_apt_upgradable(out: &str) -> Vec<Update> {
+    out.lines()
+        .filter(|l| l.contains("[upgradable from"))
+        .filter_map(|l| {
+            let (name_suite, rest) = l.split_once(' ')?;
+            let (name, suite) = name_suite.split_once('/')?;
+            let to = rest.split_whitespace().next()?;
+            let from = l.rsplit("upgradable from: ").next()?.trim_end_matches(']');
+            Some(Update { name: sanitize(name), to: sanitize(to), from: sanitize(from), security: suite.split(',').any(|s| s.ends_with("-security")) })
+        })
+        .collect()
+}
+
+/// The command that refreshes the package metadata (None on Arch, see below).
+pub fn refresh_argv(f: Family) -> Option<Vec<&'static str>> {
+    match f {
+        Family::Debian => Some(vec!["apt-get", "update"]),
+        Family::Rhel => Some(vec!["dnf", "-q", "makecache"]),
+        _ => None, // Arch: checkupdates syncs a private database copy itself
+    }
+}
+
+/// The full or security-only upgrade. apt keeps changed configuration files (--force-confold)
+/// and may install new dependencies (--with-new-pkgs); security-only uses unattended-upgrade
+/// there. Arch has only full upgrades, as partial upgrades aren't supported on Arch.
+pub fn upgrade_argv(f: Family, security_only: bool) -> Option<Vec<&'static str>> {
+    match (f, security_only) {
+        (Family::Debian, false) => Some(vec!["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "--with-new-pkgs", "upgrade"]),
+        (Family::Debian, true) if which("unattended-upgrade") => Some(vec!["unattended-upgrade", "-v"]),
+        (Family::Rhel, false) => Some(vec!["dnf", "-y", "upgrade"]),
+        (Family::Rhel, true) => Some(vec!["dnf", "-y", "upgrade", "--security"]),
+        (Family::Arch, false) => Some(vec!["pacman", "-Syu", "--noconfirm"]),
+        _ => None,
+    }
+}
+
+/// Install packages without prompting; pacman's --needed skips those already up to date.
+pub fn install_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
+    let mut a: Vec<String> = match f {
+        Family::Debian => vec!["apt-get".into(), "-y".into(), "install".into()],
+        Family::Rhel => vec!["dnf".into(), "-y".into(), "install".into()],
+        Family::Arch => vec!["pacman".into(), "-S".into(), "--noconfirm".into(), "--needed".into()],
+        Family::Other => return None,
+    };
+    a.extend(pkgs.iter().map(|s| s.to_string()));
+    Some(a)
+}
+
+/// Remove packages without prompting; their dependencies stay installed.
+pub fn remove_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
+    let mut a: Vec<String> = match f {
+        Family::Debian => vec!["apt-get".into(), "-y".into(), "remove".into()],
+        Family::Rhel => vec!["dnf".into(), "-y".into(), "remove".into()],
+        Family::Arch => vec!["pacman".into(), "-R".into(), "--noconfirm".into()],
+        Family::Other => return None,
+    };
+    a.extend(pkgs.iter().map(|s| s.to_string()));
+    Some(a)
+}
+
+/// Output parsers.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Security and ordinary updates from apt's list.
+    #[test]
+    fn apt_upgradable_lines() {
+        let out = "Listing...\nopenssl/noble-updates,noble-security 3.0.13-0ubuntu3.5 amd64 [upgradable from: 3.0.13-0ubuntu3.4]\nvim/noble-updates 2:9.1.0016-1ubuntu7.2 amd64 [upgradable from: 2:9.1.0016-1ubuntu7.1]\n";
+        let u = parse_apt_upgradable(out);
+        assert_eq!(u.len(), 2);
+        assert_eq!((u[0].name.as_str(), u[0].security, u[0].to.as_str(), u[0].from.as_str()), ("openssl", true, "3.0.13-0ubuntu3.5", "3.0.13-0ubuntu3.4"));
+        assert!(!u[1].security);
+    }
+
+    /// Only installed (ii) packages count; the :arch suffix stays.
+    #[test]
+    fn dpkg_status_filter() {
+        let v = parse_installed(Family::Debian, "ii \tbash\t5.2\nrc \told\t1.0\nii \tlibc6:amd64\t2.39\n");
+        assert_eq!(v, vec![("bash".to_string(), "5.2".to_string()), ("libc6:amd64".to_string(), "2.39".to_string())]);
+    }
+}

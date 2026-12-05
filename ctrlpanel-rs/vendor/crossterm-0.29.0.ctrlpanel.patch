@@ -1,0 +1,88 @@
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/crossterm-0.29.0/src/event/sys/unix/parse.rs	2006-07-23 21:21:28.000000000 -0400
++++ vendor/crossterm-0.29.0/src/event/sys/unix/parse.rs	2026-11-23 03:33:48.931550360 -0500
+@@ -134,6 +134,14 @@
+     KeyEvent::new(code, modifiers)
+ }
+ 
++/// ctrlpanel patch: longer than any report or key a terminal sends.
++const MAX_REPORT: usize = 128;
++
++/// ctrlpanel patch: the parameter bytes of a mouse or terminal report.
++fn only_params(bytes: &[u8]) -> bool {
++    bytes.iter().all(|b| b.is_ascii_digit() || *b == b';' || *b == b':')
++}
++
+ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
+     assert!(buffer.starts_with(b"\x1B[")); // ESC [
+ 
+@@ -180,7 +188,11 @@
+         b'?' => match buffer[buffer.len() - 1] {
+             b'u' => return parse_csi_keyboard_enhancement_flags(buffer),
+             b'c' => return parse_csi_primary_device_attributes(buffer),
+-            _ => None,
++            // ctrlpanel patch: a report has only digits and ';' before its final byte. Anything
++            // else is not one, and is dropped now rather than holding back every key that
++            // follows until a u or c arrives.
++            _ if buffer.len() <= MAX_REPORT && only_params(&buffer[3..]) => None,
++            _ => return Err(could_not_parse_event_error()),
+         },
+         b'0'..=b'9' => {
+             // Numbered escape code.
+@@ -191,7 +203,15 @@
+                 // let's keep reading anything else.
+                 let last_byte = buffer[buffer.len() - 1];
+                 if !(64..=126).contains(&last_byte) {
+-                    None
++                    // ctrlpanel patch: keep reading parameter and intermediate bytes (and the
++                    // text of a bracketed paste); a control character, DEL or a non-ASCII byte
++                    // can't be part of the sequence, which is dropped instead of swallowing
++                    // the keys that follow.
++                    if buffer.starts_with(b"\x1B[200~") || ((0x20..=0x3F).contains(&last_byte) && buffer.len() <= MAX_REPORT) {
++                        None
++                    } else {
++                        return Err(could_not_parse_event_error());
++                    }
+                 } else {
+                     #[cfg(feature = "bracketed-paste")]
+                     if buffer.starts_with(b"\x1B[200~") {
+@@ -721,6 +741,10 @@
+     assert!(buffer.starts_with(b"\x1B[<")); // ESC [ <
+ 
+     if !buffer.ends_with(b"m") && !buffer.ends_with(b"M") {
++        // ctrlpanel patch: as above, only digits and ';' come before the M or m.
++        if buffer.len() > MAX_REPORT || !only_params(&buffer[3..]) {
++            return Err(could_not_parse_event_error());
++        }
+         return Ok(None);
+     }
+ 
+@@ -1503,4 +1527,29 @@
+             )))),
+         );
+     }
++
++    #[test]
++    fn ctrlpanel_patch_malformed_reports_do_not_swallow_input() {
++        // A report cut off by a byte that can't be in it is an error (the parser drops it).
++        assert!(parse_event(b"\x1B[<\xFF", true).is_err());
++        assert!(parse_event(b"\x1B[<abc", true).is_err());
++        assert!(parse_event(b"\x1B[<1;2;3X", true).is_err());
++        assert!(parse_event(b"\x1B[?x", true).is_err());
++        assert!(parse_event(b"\x1B[1\x1B", true).is_err());
++        assert!(parse_event(b"\x1B[1\xC3", true).is_err());
++        let mut long = b"\x1B[<".to_vec();
++        long.extend(std::iter::repeat(b'1').take(200));
++        assert!(parse_event(&long, true).is_err());
++        // Partial reports still wait for the rest.
++        assert!(parse_event(b"\x1B[<", true).unwrap().is_none());
++        assert!(parse_event(b"\x1B[<35;1", true).unwrap().is_none());
++        assert!(parse_event(b"\x1B[?1;2", true).unwrap().is_none());
++        assert!(parse_event(b"\x1B[1;5", true).unwrap().is_none());
++        assert!(parse_event(b"\x1B[200~text\nwith \xC3\xA9", true).unwrap().is_none());
++        // And complete ones parse as before.
++        assert!(parse_event(b"\x1B[<0;20;10M", false).unwrap().is_some());
++        assert!(parse_event(b"\x1B[?1;2c", false).unwrap().is_some());
++        assert!(parse_event(b"\x1B[1;5A", false).unwrap().is_some());
++        assert!(parse_event(b"\x1B[200~p\x1B[201~", false).unwrap().is_some());
++    }
+ }

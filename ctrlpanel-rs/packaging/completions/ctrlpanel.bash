@@ -1,0 +1,256 @@
+# bash completion for ctrlpanel(1)                                 -*- shell-script -*-
+#
+# Install as "ctrlpanel" in a bash-completion directory, which loads it the first time ctrlpanel
+# is completed: /usr/share/bash-completion/completions (packages), or
+# /usr/local/share/bash-completion/completions (a local install), or
+# ~/.local/share/bash-completion/completions (one user). Or source it from ~/.bashrc.
+# `ctrlpanel completions bash` prints this file. Needs bash 4.2 or newer; bash-completion is
+# optional.
+
+# ctrlpanel's own listings, quietly: nothing when they fail (no root, no systemd).
+_ctrlpanel_run() {
+    command ctrlpanel "$@" 2>/dev/null
+}
+
+# Ids printed as "  id X" lines; stop at a section header (a line that starts with a letter)
+# matching $1, if given.
+_ctrlpanel_ids() {
+    local stop=$1
+    shift
+    # awk: given a stop header, quit at the first line that starts with it; on an "id" line, strip
+    # the "id " and anything after two spaces (the description), leaving the bare id.
+    _ctrlpanel_run "$@" | awk -v stop="$stop" '
+        stop != "" && index($0, stop) == 1 { exit }
+        $1 == "id" { sub(/^[ \t]*id /, ""); sub(/  .*/, ""); print }'
+}
+
+# The function bash calls to complete ctrlpanel's arguments (complete -F, at the end). It reads
+# the line up to the cursor rather than COMP_WORDS, collects every candidate for the word being
+# typed in cand, and hands back those that start with it in COMPREPLY.
+_ctrlpanel() {
+    local line=${COMP_LINE:0:COMP_POINT} cur=""
+    local -a words=() args=() cand=()
+    # Split on blanks only: COMP_WORDS also splits at ":", which ids contain.
+    read -r -a words <<< "$line"
+    # The line doesn't end in a blank, so the cursor is in a word: that word is cur, the one to
+    # complete, and it leaves the list. (A lone word is the command name itself.)
+    if [[ $line != *[[:space:]] ]] && ((${#words[@]} > 1)); then
+        cur=${words[${#words[@]}-1]}
+        unset "words[${#words[@]}-1]"
+    fi
+    # Start after the word that runs ctrlpanel (it may follow sudo or a path).
+    local w i start=1 ended=0
+    for ((i = 0; i < ${#words[@]}; i++)); do
+        if [[ ${words[i]##*/} == ctrlpanel ]]; then
+            start=$((i + 1))
+            break
+        fi
+    done
+    # The words after it with options left out; after a lone "--" every word counts, even one that
+    # starts with a dash. args[0] is the command and args[1] its subcommand.
+    for ((i = start; i < ${#words[@]}; i++)); do
+        w=${words[i]}
+        if ((ended)) || [[ $w != -* ]]; then
+            args+=("$w")
+        elif [[ $w == -- ]]; then
+            ended=1
+        fi
+    done
+    # n: how many words are complete before the one being typed
+    local cmd=${args[0]-} sub=${args[1]-} n=${#args[@]}
+
+    # A word that starts with a dash: the options every command takes, plus those of this command
+    # and subcommand.
+    if [[ $cur == -* ]] && ((!ended)); then
+        cand=(-n --dry-run -y --yes -h --help -V --version --)
+        case $cmd in
+            audit) cand+=(--json --fail-only) ;;
+            fix) cand+=(--failed) ;;
+            history | cleanup) cand+=(--json) ;;
+            preload) [[ -z $sub ]] && cand+=(--json) ;;
+            modules) [[ -z $sub ]] && cand+=(--all --json) ;;
+            apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
+            net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
+            fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
+            fw) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
+            pkg) [[ $sub == search ]] && cand+=(--json) ;;
+            checks) cand+=(--markdown) ;;
+            startup)
+                case $sub in
+                    "") cand+=(--all --json) ;;
+                    boot | guests | entries) cand+=(--json) ;;
+                    enable | disable) cand+=(--now) ;;
+                esac
+                ;;
+        esac
+    # the first word: a command
+    elif ((n == 0)); then
+        cand=(audit fix rollback history cleanup checks startup apps net user group fstab pkg fw preload modules completions manpage)
+    # A later word, by command and position: subcommands, or names read from the system or from
+    # ctrlpanel's own listings.
+    else
+        case $cmd in
+            # check ids: the first column of the check list
+            fix)
+                mapfile -t cand < <(_ctrlpanel_run checks | awk '{ print $1 }')
+                ;;
+            rollback)
+                if ((n == 1)); then
+                    # change ids: the history's second column where it looks like one (a UTC time,
+                    # ...T...Z-, then a slug)
+                    mapfile -t cand < <(_ctrlpanel_run history | awk '$2 ~ /T[0-9]+Z-/ { print $2 }')
+                    cand+=(latest)
+                fi
+                ;;
+            cleanup)
+                if ((n == 1)); then
+                    cand=(run)
+                elif ((n == 2)) && [[ $sub == run ]]; then
+                    cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions)
+                fi
+                ;;
+            completions)
+                ((n == 1)) && cand=(bash zsh fish)
+                ;;
+            preload)
+                ((n == 1)) && cand=(off)
+                ;;
+            apps)
+                if ((n == 1)); then
+                    cand=(show check edit reload)
+                elif ((n == 2)); then
+                    # app ids: the first column of the app list
+                    mapfile -t cand < <(_ctrlpanel_run apps | awk '{ print $1 }')
+                elif ((n == 3)) && [[ $sub == edit ]]; then
+                    # The file: lines of the app's details whose last field is an absolute path (a
+                    # configuration file, or a link's target), the path being field 2. A unit line whose
+                    # command ends in an absolute path gets through as well and offers its state word.
+                    mapfile -t cand < <(_ctrlpanel_run apps show "${args[2]}" | awk '$NF ~ /^\// && $1 != "listening:" { print $2 }')
+                fi
+                ;;
+            user)
+                if ((n == 1)); then
+                    cand=(add del groups shell)
+                elif ((n == 2)) && [[ $sub != add ]]; then
+                    # accounts with regular-user ids, 1000 up to 60000 (login.defs' default UID_MIN and
+                    # UID_MAX)
+                    mapfile -t cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
+                elif ((n >= 3)) && [[ $sub == add ]]; then
+                    # the keywords that may follow a new account's name
+                    cand=(shell groups name admin)
+                elif ((n == 3)) && [[ $sub == shell ]]; then
+                    # login shells: the paths in /etc/shells
+                    mapfile -t cand < <(grep '^/' /etc/shells)
+                elif ((n == 3)) && [[ $sub == groups ]]; then
+                    # every group, or none for no supplementary groups at all
+                    mapfile -t cand < <(cut -d: -f1 /etc/group)
+                    cand+=(none)
+                fi
+                ;;
+            group)
+                if ((n == 1)); then
+                    cand=(add del)
+                elif ((n == 2)) && [[ $sub == del ]]; then
+                    # groups in the same id range; system groups are left alone
+                    mapfile -t cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/group)
+                fi
+                ;;
+            fstab)
+                if ((n == 1)); then
+                    cand=(list add remove edit mount umount)
+                elif ((n == 2)) && [[ $sub == remove || $sub == mount || $sub == umount ]]; then
+                    # fstab entries by mount point, or by device for swap, which has none; comment lines
+                    # skipped
+                    mapfile -t cand < <(awk '$1 !~ /^#/ && NF >= 3 { print ($3 == "swap" ? $1 : $2) }' /etc/fstab)
+                elif ((n == 4)) && [[ $sub == add ]]; then
+                    # the filesystem type, after the device and the mount point
+                    cand=(ext4 xfs btrfs vfat nfs cifs tmpfs swap)
+                fi
+                ;;
+            pkg)
+                ((n == 1)) && cand=(search install remove)
+                ;;
+            fw)
+                if ((n == 1)); then
+                    cand=(list add delete)
+                elif ((n == 2)) && [[ $sub == add ]]; then
+                    # the action of a new rule; after the port, a protocol or the from keyword
+                    cand=(allow deny reject limit)
+                elif ((n >= 4)) && [[ $sub == add ]]; then
+                    cand=(tcp udp any from)
+                fi
+                ;;
+            net)
+                if ((n == 1)); then
+                    cand=(list show set add edit remove up down)
+                elif ((n == 2)) && [[ $sub != list ]]; then
+                    # interface names: the entries of /sys/class/net without the path
+                    cand=(/sys/class/net/*)
+                    cand=("${cand[@]##*/}")
+                elif ((n == 3)) && [[ $sub == set || $sub == add ]]; then
+                    cand=(dhcp static)
+                elif ((n >= 4)) && [[ $sub == set || $sub == add ]]; then
+                    # after the method and address: the keywords for gateway, DNS servers and MTU
+                    cand=(gw dns mtu)
+                fi
+                ;;
+            modules)
+                if ((n == 1)); then
+                    cand=(block unblock)
+                elif ((n == 2)) && [[ $sub == block ]]; then
+                    # modules from the full list whose state column says loaded, can (load) or blacklisted
+                    mapfile -t cand < <(_ctrlpanel_run modules --all | awk 'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }')
+                elif ((n == 2)) && [[ $sub == unblock ]]; then
+                    # what ctrlpanel's own modprobe.d file blacklists: the only blocks it lifts
+                    mapfile -t cand < <(awk '$1 == "blacklist" { print $2 }' /etc/modprobe.d/60-ctrlpanel-hardening.conf 2>/dev/null)
+                fi
+                ;;
+            startup)
+                if ((n == 1)); then
+                    cand=(boot enable disable mask unmask on off target timeout param entries default guests guest order)
+                elif ((n == 2)); then
+                    case $sub in
+                        enable | disable | mask | unmask)
+                            # every unit file: systemctl's first column, with no legend, pager or bullets
+                            mapfile -t cand < <(systemctl list-unit-files --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }')
+                            ;;
+                        # startup entries: the ids ctrlpanel's startup report lists, up to its VMs and
+                        # containers part
+                        on | off) mapfile -t cand < <(_ctrlpanel_ids "VMs and containers" startup) ;;
+                        target) cand=(graphical multi-user) ;;
+                        param) cand=(add remove) ;;
+                        default)
+                            # boot menu entries by id (a number from the list works too)
+                            mapfile -t cand < <(_ctrlpanel_ids "" startup entries)
+                            ;;
+                        guest) cand=(on off) ;;
+                        # guests by id
+                        order) mapfile -t cand < <(_ctrlpanel_ids "" startup guests) ;;
+                    esac
+                elif ((n == 3)) && [[ $sub == guest ]]; then
+                    mapfile -t cand < <(_ctrlpanel_ids "" startup guests)
+                fi
+                ;;
+        esac
+    fi
+
+    # Keep the candidates that start with cur, each quoted for the shell (printf %q) so a name with
+    # spaces or special characters goes in safely.
+    COMPREPLY=()
+    local c q
+    for c in "${cand[@]}"; do
+        [[ -n $c && $c == "$cur"* ]] || continue
+        printf -v q '%q' "$c"
+        COMPREPLY+=("$q")
+    done
+    # bash replaces only the text after the last ":" (it is in COMP_WORDBREAKS), so offer the rest.
+    if [[ $cur == *:* && $COMP_WORDBREAKS == *:* ]]; then
+        local done_part=${cur%"${cur##*:}"}
+        for i in "${!COMPREPLY[@]}"; do
+            COMPREPLY[i]=${COMPREPLY[i]#"$done_part"}
+        done
+    fi
+}
+
+# complete ctrlpanel's arguments with _ctrlpanel
+complete -F _ctrlpanel ctrlpanel

@@ -1,0 +1,24 @@
+# /etc/sudoers.d/ctrlpanel-audit: members of the group "secaudit" may run ctrlpanel's read-only
+# commands as root (the audit sees root-only files that way), and nothing else.
+#
+#   sudo groupadd -f secaudit
+#   sudo install -m 0440 -o root -g root sudoers-ctrlpanel-audit /etc/sudoers.d/ctrlpanel-audit
+#   sudo visudo -c
+#
+# sudo matches the arguments exactly: only these command lines are allowed. Any other use of
+# ctrlpanel through sudo (the panel, fix, rollback, startup changes) runs as root and changes the
+# system, so give that only to administrators. Packages install the binary as /usr/bin/ctrlpanel;
+# change the path if that is how you installed it.
+# A command alias: each entry is the program's full path and its arguments, matched exactly. A
+# backslash at the end of a line continues the alias on the next one.
+Cmnd_Alias CTRLPANEL_READ = /usr/local/bin/ctrlpanel audit, \
+                            /usr/local/bin/ctrlpanel audit --json, \
+                            /usr/local/bin/ctrlpanel audit --fail-only, \
+                            /usr/local/bin/ctrlpanel audit --json --fail-only, \
+                            /usr/local/bin/ctrlpanel history, \
+                            /usr/local/bin/ctrlpanel history --json, \
+                            /usr/local/bin/ctrlpanel startup, \
+                            /usr/local/bin/ctrlpanel startup --json
+# Who, where, as whom, what (sudoers(5)): members of group secaudit, on any host, as root,
+# without a password prompt, the commands above.
+%secaudit ALL = (root) NOPASSWD: CTRLPANEL_READ

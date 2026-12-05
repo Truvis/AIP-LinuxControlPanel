@@ -1,0 +1,37 @@
+# The crate. The name is also the binary's; the version is the release number, which doc_tests
+# checks the man page, the packages and the docs against; rust-version is the oldest compiler
+# it builds with.
+[package]
+name = "ctrlpanel"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Linux control panel: system internals, management, hardening and clean-up, in the terminal (Ratatui)"
+license = "MIT"
+# not for crates.io: it ships as a binary and as packages
+publish = false
+
+# ratatui draws the panel (on crossterm, patched below); serde and serde_json read and write
+# JSON (the change records and the JSON output); libc reaches the system calls std doesn't
+# wrap; sha2 hashes file contents, so a rollback can tell whether a file still holds what the
+# change wrote.
+[dependencies]
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+sha2 = "0.10"
+
+# Release builds: link-time optimisation across every crate and one codegen unit (a smaller,
+# faster binary for a longer build), with symbols stripped.
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+
+# crossterm 0.29.0 with a small parser fix (vendor/crossterm-0.29.0, "ctrlpanel patch"): a
+# malformed mouse or terminal report (ESC [ < or ESC [ ? followed by a byte that can't be in
+# it) held back every key that followed, so the panel stopped answering, q included. Upstream
+# master parses the same way; drop this when a release fixes it.
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm-0.29.0" }

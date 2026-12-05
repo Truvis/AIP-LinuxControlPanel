@@ -1,0 +1,95 @@
+# Binary RPM of the prebuilt release: no compiler needed. Build with packaging/rpm/build-rpm.sh.
+# The package header. Version must match Cargo.toml (doc_tests checks it). Release counts builds
+# of one version, followed by the distribution's tag (the dist macro; empty where it isn't set).
+Name:           ctrlpanel
+Version:        0.6.0
+Release:        1%{?dist}
+Summary:        Linux control panel for the terminal
+License:        MIT
+# the prebuilt binary is for x86-64 only
+ExclusiveArch:  x86_64
+# The files build-rpm.sh puts in SOURCES: the release binary, the man page, the three
+# completions, the licenses and the README.
+Source0:        ctrlpanel-x86_64-linux-gnu
+Source1:        ctrlpanel.1
+Source2:        ctrlpanel.bash
+Source3:        _ctrlpanel
+Source4:        ctrlpanel.fish
+Source5:        LICENSE
+Source6:        THIRD-PARTY-LICENSES.txt
+Source7:        README.md
+
+# The binary comes stripped and built already: no debuginfo package.
+%global debug_package %{nil}
+
+%description
+One full-screen terminal panel for processes, services, what starts at boot,
+the journal, network, storage, users, packages, a hardening audit, the kernel
+and clean-up tasks. Every change is previewed (commands and diffs), applied
+with backups, recorded and can be rolled back. The same changes are available
+as commands for scripts.
+
+Removing the package keeps /var/lib/ctrlpanel, the change history and the
+backups it holds; delete it by hand once nothing needs rolling back.
+
+%prep
+# Nothing to unpack or build: the files are installed as they come.
+
+%build
+
+%install
+# Into the build root: the binary, the man page, the completions where bash-completion, zsh and
+# fish look for them, and the state directory (0700: the change history is root's alone). The
+# licenses and the README are copied into the build directory, where the license and doc
+# entries of the file list pick them up.
+install -Dpm 0755 %{SOURCE0} %{buildroot}%{_bindir}/ctrlpanel
+install -Dpm 0644 %{SOURCE1} %{buildroot}%{_mandir}/man1/ctrlpanel.1
+install -Dpm 0644 %{SOURCE2} %{buildroot}%{_datadir}/bash-completion/completions/ctrlpanel
+install -Dpm 0644 %{SOURCE3} %{buildroot}%{_datadir}/zsh/site-functions/_ctrlpanel
+install -Dpm 0644 %{SOURCE4} %{buildroot}%{_datadir}/fish/vendor_completions.d/ctrlpanel.fish
+install -dm 0700 %{buildroot}/var/lib/ctrlpanel
+cp -p %{SOURCE5} %{SOURCE6} %{SOURCE7} .
+
+%files
+# What the package owns: the files installed above.
+%license LICENSE THIRD-PARTY-LICENSES.txt
+%doc README.md
+%{_bindir}/ctrlpanel
+# with whatever suffix compression gave it (rpmbuild gzips man pages)
+%{_mandir}/man1/ctrlpanel.1*
+%{_datadir}/bash-completion/completions/ctrlpanel
+%{_datadir}/zsh/site-functions/_ctrlpanel
+%{_datadir}/fish/vendor_completions.d/ctrlpanel.fish
+# The state directory itself, with its mode and owner, but not what ctrlpanel writes into it:
+# that stays when the package is removed.
+%dir %attr(0700,root,root) /var/lib/ctrlpanel
+
+%changelog
+* Tue Nov 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.0-1
+- Release 0.6.0: network interfaces are traced to the tool that configures them
+  (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) and changed through
+  it: IPv4 method, addresses, gateway, DNS and MTU in a form, the file behind an
+  interface in the editor, add, remove, up and down; every change waits to be kept,
+  with a systemd timer that undoes it; Proxmox VE's pending interfaces.new locks them.
+- Accounts (add, delete, groups, shell; groups), /etc/fstab (add with findmnt --verify,
+  remove, edit, mount, unmount, swap), packages (search, install, remove with a dry-run
+  preview) and firewall rules (ufw, firewalld; add and delete with the keep timer).
+- Forms in the panel; the net, user, group, fstab, pkg and fw commands.
+
+* Tue Nov 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.5.0-1
+- Release 0.5.0: installed server software is discovered from what systemd runs and
+  gets a section each, with its configuration files (from the package data, plus local
+  files), its own configuration check, and edits in your editor that are checked,
+  reloaded and undone on failure (sshd edits wait for confirmation); the apps commands.
+- Kernel: every module that could load and what decides it (modprobe.d precedence,
+  install hooks, the autoload helper, command line blocks), block and unblock; preload
+  libraries and LD_PRELOAD/LD_AUDIT in settings and running programs, read through libc
+  and with direct system calls; hidden processes and modules; the preload and modules
+  commands; ten new checks.
+
+* Tue Nov 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.4.3-1
+- Release 0.4.3: after a change, the other sections reload when next shown, so the
+  Network Firewall tab no longer shows the state from before a firewall fix.
+
+* Mon Nov 23 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.4.2-1
+- Release 0.4.2: shell completions, man page, packages and the deployment guide.

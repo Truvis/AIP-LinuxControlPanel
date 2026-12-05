@@ -1,0 +1,1708 @@
+//! The change engine. Every write the program makes, from restarting a service to a
+//! hardening fix, is a [`Plan`] of [`Step`]s:
+//!
+//! 1. preview: the exact commands, a diff for every file, and the risk notes;
+//! 2. apply: each step backs up what it touches, then acts; if any step (or a validation
+//!    `Check`, or a reload in `after`) fails, the completed steps are undone in reverse;
+//! 3. record: an undo manifest in `/var/lib/ctrlpanel/changes/<id>/` plus an audit line in
+//!    changes.log and the journal (`logger -t ctrlpanel`), so a change can be rolled back
+//!    later from the Security view or with `ctrlpanel rollback <id>`.
+//!
+//! One change at a time: apply and rollback hold a lock. The manifest is saved before every
+//! step, naming the step in progress, so a change cut off part-way (process killed, power
+//! lost) shows up in the history as interrupted and can still be rolled back. While a change
+//! is applied, a hang-up (the SSH session dropping) doesn't stop it half-way, and Ctrl-C stops
+//! it between steps and rolls back what was done.
+
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::fsys::Root;
+use crate::util::{actor, compact_utc, iso_utc, now_epoch, run_owned, which};
+
+/// One action in a [`Plan`]. Each kind knows how to describe itself in the preview, how to
+/// apply itself, and what to record so that a rollback can reverse it (an [`Undo`]). Paths are
+/// absolute paths in the managed system and go through [`Root::p`], so the unit tests can run
+/// whole plans inside a temporary directory.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Step {
+    /// Atomically write a text file; the old content is backed up. `mode` applies to new files.
+    Write { path: String, content: String, mode: u32 },
+    /// Remove a file, keeping a backup.
+    Remove { path: String },
+    /// Save a file that a later step's tool rewrites itself (useradd, userdel and friends edit
+    /// /etc/passwd and /etc/shadow): rollback puts the saved copy back, or removes the file if
+    /// there was none. Nothing is written.
+    Snapshot { path: String },
+    /// Delete a file for good (clean-up). Not reversible.
+    Delete { path: String },
+    /// Change a file's permission bits; the old mode is recorded.
+    Chmod { path: String, mode: u32 },
+    /// Change a file's owner and group (numeric ids); the old ones are recorded.
+    Chown { path: String, uid: u32, gid: u32 },
+    /// Set a kernel parameter at runtime via /proc/sys; the old value is recorded.
+    Sysctl { key: String, value: String },
+    /// Run a command. `undo`, if given, reverses it during rollback.
+    Run { argv: Vec<String>, undo: Option<Vec<String>> },
+    /// Validation: a non-zero exit aborts the plan and rolls back what was done.
+    Check { argv: Vec<String> },
+    /// Verification: the command must print a line equal to `expect` (case-insensitive),
+    /// e.g. `sshd -T` reporting the effective value after a config change.
+    Verify { argv: Vec<String>, expect: String },
+    /// Create a directory if it is missing; rollback removes it again only if it is empty.
+    Mkdir { path: String, mode: u32 },
+    /// Create a symbolic link (e.g. `/etc/modules-load.d/x.conf -> /dev/null` to disable a
+    /// vendor file). Refuses if something already exists at `path`.
+    Symlink { path: String, target: String },
+    /// Remove a symbolic link, remembering its target so rollback can recreate it.
+    Unlink { path: String },
+    /// Rename a file within the same file system (e.g. `foo.sh` to `foo.sh.ctrlpanel-off`, which
+    /// /etc/profile no longer sources). Refuses if `to` exists; rollback renames it back. The
+    /// inode moves, so owner, mode and content are kept, binary files included.
+    Rename { from: String, to: String },
+    /// A safety net started before a risky change (e.g. a timer that undoes a firewall change
+    /// on its own); nothing to undo, and a failure aborts the plan.
+    Guard { argv: Vec<String> },
+    /// `start` is the process start time (clock ticks after boot) seen when the plan was
+    /// made; if the PID now belongs to a different process the signal isn't sent.
+    Signal {
+        /// The process to signal.
+        pid: i32,
+        /// The signal number (15 is SIGTERM, 9 SIGKILL, 1 SIGHUP; see signal(7)).
+        sig: i32,
+        /// The process's command name, for the preview and the record.
+        label: String,
+        /// Missing in serialized input means 0, which skips the start-time check.
+        #[serde(default)]
+        start: u64,
+    },
+}
+
+impl Step {
+    /// A command with no inverse. It makes the plan only partly reversible (the preview says so);
+    /// reloads that should also run after a rollback belong in [`Plan::after`] instead.
+    pub fn run(argv: &[&str]) -> Step {
+        Step::Run { argv: owned(argv), undo: None }
+    }
+
+    /// A command and the command that reverses it, e.g. `systemctl enable --now x.timer` and
+    /// `systemctl disable --now x.timer`.
+    pub fn run_undo(argv: &[&str], undo: &[&str]) -> Step {
+        Step::Run { argv: owned(argv), undo: Some(owned(undo)) }
+    }
+
+    /// A validation command such as `visudo -c` or `netplan generate`: a non-zero exit rolls back
+    /// every step before it, so a broken configuration is never left in place.
+    pub fn check(argv: &[&str]) -> Step {
+        Step::Check { argv: owned(argv) }
+    }
+
+    /// Whether a rollback can reverse this step. A deletion and a signal can't be undone, and a
+    /// command only when it came with an inverse; every other kind records what it replaced.
+    fn reversible(&self) -> bool {
+        match self {
+            Step::Delete { .. } | Step::Signal { .. } => false,
+            Step::Run { undo, .. } => undo.is_some(),
+            _ => true,
+        }
+    }
+
+    /// A one-line, shell-like description. The manifest's "step in progress", error messages and
+    /// the audit log all use it.
+    pub fn describe(&self) -> String {
+        match self {
+            Step::Write { path, .. } => format!("write {path}"),
+            Step::Remove { path } | Step::Delete { path } => format!("remove {path}"),
+            Step::Snapshot { path } => format!("save {path}"),
+            Step::Chmod { path, mode } => format!("chmod {mode:04o} {path}"),
+            Step::Chown { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
+            Step::Sysctl { key, value } => format!("sysctl {key}={value}"),
+            Step::Run { argv, .. } | Step::Check { argv } | Step::Guard { argv } => argv.join(" "),
+            Step::Verify { argv, expect } => format!("{} reports \"{expect}\"", argv.join(" ")),
+            Step::Mkdir { path, .. } => format!("mkdir {path}"),
+            Step::Symlink { path, target } => format!("ln -s {target} {path}"),
+            Step::Unlink { path } => format!("unlink {path}"),
+            Step::Rename { from, to } => format!("mv {from} {to}"),
+            Step::Signal { pid, sig, .. } => format!("kill -{sig} {pid}"),
+        }
+    }
+}
+
+/// rename(2) that fails instead of replacing an existing `to` (renameat2 RENAME_NOREPLACE,
+/// called through syscall(2) so the binary still loads on glibc older than 2.28). File systems
+/// without the flag get a check-then-rename fallback.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let f = CString::new(from.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    let t = CString::new(to.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    // The flag's value from <linux/fs.h>; see rename(2).
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    // SAFETY: both paths are valid NUL-terminated strings that live across the call.
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    // EINVAL: the file system doesn't support the flag. ENOSYS: the kernel has no renameat2
+    // (it arrived in Linux 3.15). Either way, check and then rename: a small race, acceptable
+    // for the root-owned configuration directories this is used on.
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            fs::rename(from, to)
+        }
+        _ => Err(e),
+    }
+}
+
+/// Turn a borrowed argument list into the owned form that steps store.
+pub fn owned(argv: &[&str]) -> Vec<String> {
+    argv.iter().map(|s| s.to_string()).collect()
+}
+
+/// A change to the system: what it is called, the steps that make it, and what the preview
+/// warns about. [`Engine::apply`] applies it as one unit: either every step (and every `after`
+/// command) succeeds, or the completed steps are undone in reverse order.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Plan {
+    /// What the change does, for the preview, the history and the audit log; the change id is
+    /// made from it.
+    pub title: String,
+    /// Where the plan came from: a check id, a clean-up task, or a view.
+    pub source: String,
+    /// The actions, in order.
+    pub steps: Vec<Step>,
+    /// Commands run after a successful apply and again after a rollback (e.g. reloads).
+    pub after: Vec<Vec<String>>,
+    /// Risk and side-effect notes shown in the preview.
+    pub notes: Vec<String>,
+    /// Lockout guard: after applying, the change must be confirmed within `secs` or it is
+    /// rolled back. `unit` is a transient systemd timer that reverts on its own if this
+    /// session is cut off; confirming stops it.
+    #[serde(default)]
+    pub keep: Option<Keep>,
+    /// Content hashes of the files the plan touches, taken when it was previewed
+    /// ([`Engine::snapshot`]); apply refuses to run if any of them changed since.
+    #[serde(default)]
+    pub base: Vec<(String, String)>,
+}
+
+/// A lockout guard, see [`Plan::keep`]. It is stored in the change record too, so the history
+/// can tell a confirmed change from one that its timer undid.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Keep {
+    /// How long the person has to confirm, in seconds.
+    pub secs: u64,
+    /// The transient `.timer` unit (started with systemd-run) that reverts the change on its own;
+    /// empty when systemd isn't running, which leaves only the countdown in this session.
+    pub unit: String,
+}
+
+impl Plan {
+    /// An empty plan; add to it with [`Plan::step`] and [`Plan::note`].
+    pub fn new(title: impl Into<String>, source: impl Into<String>) -> Plan {
+        Plan { title: title.into(), source: source.into(), ..Default::default() }
+    }
+
+    /// Append a step (builder style).
+    pub fn step(mut self, s: Step) -> Plan {
+        self.steps.push(s);
+        self
+    }
+
+    /// Append a preview note. An empty one is dropped, so a caller can pass a note that only
+    /// sometimes applies without checking it first.
+    pub fn note(mut self, n: impl Into<String>) -> Plan {
+        let n = n.into();
+        if !n.is_empty() {
+            self.notes.push(n);
+        }
+        self
+    }
+
+    /// True when every step can be undone; otherwise the preview warns, and the record says the
+    /// change is only partly undoable.
+    pub fn reversible(&self) -> bool {
+        self.steps.iter().all(Step::reversible)
+    }
+}
+
+/// The kind of a preview line. It picks the colour, in the TUI and in the command-line
+/// preview alike: green additions, red removals, cyan commands, yellow warnings, dim context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pk {
+    /// A heading or a plain statement ("edit /etc/x", "already up to date").
+    Info,
+    /// A command that will run, or an attribute change shown as one (`chmod 0600 /etc/x`).
+    Cmd,
+    /// A line the change adds to a file.
+    Add,
+    /// A line or a file the change removes.
+    Del,
+    /// Context: unchanged lines around an edit, folded-line markers, undo commands.
+    Ctx,
+    /// A risk or side effect to read before applying.
+    Warn,
+}
+
+/// One line of a change preview.
+#[derive(Clone, Debug)]
+pub struct PreviewLine {
+    /// How to colour it.
+    pub kind: Pk,
+    /// The text, already made safe for the terminal by `pl`.
+    pub text: String,
+}
+
+/// Preview text is drawn on the terminal, and old file content can contain anything:
+/// tabs are expanded and control characters neutralized.
+fn pl(kind: Pk, text: impl Into<String>) -> PreviewLine {
+    PreviewLine { kind, text: crate::util::sanitize(&text.into().replace('\t', "    ")) }
+}
+
+/// What a rollback has to do to reverse one completed step. The list is written to the
+/// change's manifest before each following step starts, and at the end, so it outlives the
+/// process that applied the change.
+///
+/// `File` covers writes, removals and snapshots: `existed` says whether the file was there
+/// before; `backup` names the saved copy in the change directory (`<step number>.orig`);
+/// `mode`, `uid` and `gid` are what it had then; `sha256_after` is the hash of what the step
+/// wrote, so a rollback can warn when the file was edited again afterwards (empty for removals
+/// and snapshots, which have nothing to compare).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Undo {
+    /// Put a file back as it was, or remove it if the change created it (see above).
+    File { path: String, existed: bool, backup: Option<String>, mode: u32, uid: u32, gid: u32, sha256_after: String },
+    /// Restore a file's permission bits.
+    Mode { path: String, mode: u32 },
+    /// Restore a file's owner and group.
+    Owner { path: String, uid: u32, gid: u32 },
+    /// Write a kernel parameter's old value back.
+    Sysctl { key: String, value: String },
+    /// Run a step's inverse command.
+    Run { argv: Vec<String> },
+    /// Remove a directory this change created, if it is still empty.
+    Rmdir { path: String },
+    /// Remove a link this change created, if it still points where we left it.
+    Unsymlink { path: String, target: String },
+    /// Recreate a link this change removed.
+    Resymlink { path: String, target: String },
+    /// Move a renamed file back (`from` is where it is now).
+    Rename { from: String, to: String },
+    /// A step that can't be undone (a deletion, a signal, a command without an inverse). It is
+    /// kept so the history can say what was one-way.
+    Irreversible { what: String },
+}
+
+/// One applied change, as saved in `/var/lib/ctrlpanel/changes/<id>/manifest.json` next to its
+/// backups. It is rewritten before every step while the change is applied (write-ahead), once
+/// more when it completes, and again when it is confirmed or rolled back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Record {
+    /// The change id and directory name: compact UTC time plus a slug of the title (`new_id`).
+    pub id: String,
+    /// When it was applied, ISO 8601 UTC.
+    pub time: String,
+    /// The plan's title.
+    pub title: String,
+    /// The plan's source (check id, clean-up task, or view).
+    pub source: String,
+    /// Who applied it: the human behind sudo when known, see [`crate::util::actor`].
+    pub actor: String,
+    /// What a rollback does, in the order the steps ran; it is replayed in reverse.
+    pub undo: Vec<Undo>,
+    /// The plan's `after` commands, run again after a rollback.
+    pub after: Vec<Vec<String>>,
+    /// Whether every step could be undone when it was applied.
+    pub reversible: bool,
+    /// When it was rolled back (ISO 8601 UTC), if it was.
+    pub rolled_back: Option<String>,
+    /// Creation time in nanoseconds: orders changes made within the same second (the id has
+    /// one-second resolution). Records written before 0.3 have 0 and sort by id.
+    #[serde(default)]
+    pub created_ns: u64,
+    /// While the change is being applied: the step in progress. A record that still names one
+    /// when its process is gone was cut off part-way (killed, crashed, power lost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<String>,
+    /// The applying process (PID and start time, clock ticks after boot) while it runs.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pid: u64,
+    /// Its start time: a PID alone could belong to another process by now.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pid_start: u64,
+    /// Set by [`Engine::history`]: that process is still applying it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
+    /// The plan's lockout guard, when it had one: the change had to be confirmed within `secs`,
+    /// or the timer `unit` undid it (records before 0.4.3 don't say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Keep>,
+    /// When a guarded change was confirmed ([`Engine::confirm`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+}
+
+/// How long after a guarded change starts its confirmation is overdue: the guard's own time,
+/// plus room for a slow apply. By then it was kept, rolled back, or undone by its timer.
+const KEEP_GRACE_SECS: u64 = 60;
+
+/// For `skip_serializing_if`: a finished change's manifest leaves out `pid` and `pid_start`.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Record {
+    /// Not rolled back yet, not being applied, and at least one step can be undone (or it was
+    /// interrupted: rolling it back undoes what was done and closes it).
+    pub fn undoable(&self) -> bool {
+        self.rolled_back.is_none() && !self.running && (self.interrupted.is_some() || self.undo.iter().any(|u| !matches!(u, Undo::Irreversible { .. })))
+    }
+
+    /// A short human-readable state for the history list, as of now.
+    pub fn state(&self) -> String {
+        self.state_at(crate::util::now_epoch())
+    }
+
+    /// [`Record::state`] at a given time (seconds since the epoch).
+    pub fn state_at(&self, now: u64) -> String {
+        // The first arm that matches wins, so the order is the priority: a rollback is final; an
+        // interrupted record is either still running or was cut off; a confirmed change stays
+        // confirmed; a guarded one is overdue once its time plus the grace period has passed.
+        match (&self.rolled_back, &self.interrupted) {
+            (Some(t), _) => format!("rolled back {t}"),
+            (None, Some(_)) if self.running => "being applied now".into(),
+            (None, Some(s)) => format!("interrupted during: {s} (roll it back, then check that step)"),
+            (None, None) if self.kept.is_some() => "applied, confirmed".into(),
+            (None, None) if self.keep.as_ref().is_some_and(|k| now > self.created_ns / 1_000_000_000 + k.secs + KEEP_GRACE_SECS) => {
+                "not confirmed: its safety timer undid it (roll back to finish)".into()
+            }
+            (None, None) if self.keep.is_some() => "applied, waiting for confirmation".into(),
+            (None, None) if self.undo.iter().all(|u| matches!(u, Undo::Irreversible { .. })) => "applied (can't be undone)".into(),
+            (None, None) if !self.reversible => "applied (partly undoable)".into(),
+            (None, None) => "applied".into(),
+        }
+    }
+}
+
+/// Set when SIGINT arrives while a change is applied; apply stops before the next step.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// The signals that arrived while they were held (bit n for signal n).
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// The handler that `Signals::hold` installs. It only stores to atomics, which is
+/// async-signal-safe (see signal-safety(7)); `& 63` keeps the shift inside the 64-bit mask.
+extern "C" fn on_signal(sig: libc::c_int) {
+    RECEIVED.fetch_or(1 << (sig & 63), Ordering::SeqCst);
+    if sig == libc::SIGINT {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// While a change is applied or rolled back: SIGHUP (the terminal or SSH session went away)
+/// and SIGTERM wait until it is complete and recorded, then end the program as they would
+/// have; SIGINT (Ctrl-C) stops it between steps and rolls back what was done. Handlers,
+/// unlike ignoring, are reset in the commands started meanwhile, so they still get the
+/// signal. Signals the program already ignores or handles are left alone.
+struct Signals {
+    /// The signals whose handlers were replaced, with the dispositions to put back.
+    saved: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl Signals {
+    /// Install the handlers for SIGHUP, SIGINT and SIGTERM, forgetting what an earlier hold
+    /// recorded.
+    fn hold() -> Signals {
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        RECEIVED.store(0, Ordering::SeqCst);
+        let mut saved = Vec::new();
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: sigaction with valid pointers to initialized structs; the handler only
+            // stores to an atomic, which is async-signal-safe.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                // Only a signal at its default action is taken over. One that is ignored (SIGHUP under
+                // nohup(1)) or that already has a handler keeps its behaviour.
+                if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 || old.sa_sigaction != libc::SIG_DFL {
+                    continue;
+                }
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                // SA_RESTART: a system call the signal interrupts (a read from a command's pipe, a wait) is
+                // restarted rather than failing with EINTR in the middle of a step; see signal(7).
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                if libc::sigaction(sig, &sa, std::ptr::null_mut()) == 0 {
+                    saved.push((sig, old));
+                }
+            }
+        }
+        Signals { saved }
+    }
+}
+
+impl Drop for Signals {
+    /// Put the saved dispositions back, then deliver a hang-up or termination that arrived while
+    /// they were held.
+    fn drop(&mut self) {
+        for (sig, old) in &self.saved {
+            // SAFETY: restores the disposition saved by hold().
+            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
+        }
+        // The change is complete and recorded: a hang-up or termination that arrived meanwhile
+        // now takes effect (Ctrl-C already did, by stopping the change).
+        let got = RECEIVED.swap(0, Ordering::SeqCst);
+        for (sig, _) in &self.saved {
+            if *sig != libc::SIGINT && got & (1 << sig) != 0 {
+                // SAFETY: raise(3) with a signal number whose default action was just restored.
+                unsafe { libc::raise(*sig) };
+            }
+        }
+    }
+}
+
+/// Start time (clock ticks after boot) of a running process, if it exists.
+///
+/// It is field 22 (starttime) of /proc/PID/stat, see proc_pid_stat(5). A PID is reused once
+/// its process is gone, so a PID together with its start time is what identifies a process.
+fn process_start(pid: u64) -> Option<u64> {
+    fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| s.6)
+}
+
+/// Applies, records and rolls back plans against a [`Root`].
+pub struct Engine {
+    /// The file system the changes go to: `/` normally, a temporary directory in the tests.
+    pub root: Root,
+    /// `--dry-run`: preview and report, but change nothing (apply returns a "dry-run" record).
+    pub dry_run: bool,
+}
+
+/// Lower-case hex SHA-256, used to notice files that changed under a plan or after a change.
+pub fn sha256(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The /proc/sys file of a sysctl key (kernel.kptr_restrict is /proc/sys/kernel/kptr_restrict).
+/// Every dot becomes a slash, which is right for the fixed keys of the hardening catalog. A key
+/// naming an interface with a dot in its name (a VLAN such as eth0.100) would need the slash
+/// rule of sysctl.d(5), which this doesn't implement.
+pub fn sysctl_path(key: &str) -> String {
+    format!("/proc/sys/{}", key.replace('.', "/"))
+}
+
+impl Engine {
+    /// An engine for `root`; with `dry_run` it changes nothing.
+    pub fn new(root: Root, dry_run: bool) -> Engine {
+        Engine { root, dry_run }
+    }
+
+    /// /var/lib/ctrlpanel: the lock, changes.log and the change directories. Kept at mode 0700
+    /// because the backups in it can hold secrets.
+    pub fn state_dir(&self) -> PathBuf {
+        self.root.p("/var/lib/ctrlpanel")
+    }
+
+    /// One directory per change, holding its manifest and the backups of the files it touched.
+    fn changes_dir(&self) -> PathBuf {
+        self.state_dir().join("changes")
+    }
+
+    // ------------------------------------------------------------------ preview
+
+    /// Remember what the files look like now, so apply can detect edits made after the preview.
+    pub fn snapshot(&self, plan: &mut Plan) {
+        plan.base.clear();
+        for s in &plan.steps {
+            if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } = s
+                && !plan.base.iter().any(|(p, _)| p == path)
+            {
+                plan.base.push((path.clone(), self.fingerprint(path)));
+            }
+        }
+    }
+
+    /// The file's content hash, or "absent" when it doesn't exist, so a file that appears after
+    /// the preview counts as a change too.
+    fn fingerprint(&self, path: &str) -> String {
+        self.root.read(path).map(|d| sha256(&d)).unwrap_or_else(|_| "absent".into())
+    }
+
+    /// Everything the plan will do, line by line: a diff for each file written, the commands,
+    /// the current value next to each attribute or kernel parameter it changes, then the `after`
+    /// commands, the lockout guard and the notes. Nothing is changed.
+    pub fn preview(&self, plan: &Plan) -> Vec<PreviewLine> {
+        let mut out = Vec::new();
+        // Content written by earlier steps of this plan, by path: a second write to the same file is
+        // shown as a diff against the first one, not against what is on disk now.
+        let mut pending: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for step in &plan.steps {
+            match step {
+                Step::Write { path, content, mode } => match pending.insert(path, content).map(str::to_string).or_else(|| self.root.read_string(path)) {
+                    Some(old) if old == *content => out.push(pl(Pk::Info, format!("{path}: already up to date"))),
+                    Some(old) => {
+                        out.push(pl(Pk::Info, format!("edit {path}")));
+                        out.extend(diff(&old, content));
+                    }
+                    None => {
+                        out.push(pl(Pk::Info, format!("create {path} (mode {mode:04o})")));
+                        out.extend(content.lines().map(|l| pl(Pk::Add, format!("+ {l}"))));
+                    }
+                },
+                Step::Remove { path } => out.push(pl(Pk::Del, format!("remove {path} (a backup is kept)"))),
+                Step::Snapshot { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now)"))),
+                Step::Delete { path } => out.push(pl(Pk::Del, format!("delete {path} (not reversible)"))),
+                Step::Chmod { path, mode } => {
+                    let now = self.root.stat(path).map(|m| format!("{:04o}", m.mode)).unwrap_or_else(|| "missing".into());
+                    out.push(pl(Pk::Cmd, format!("chmod {mode:04o} {path}   (now {now})")));
+                }
+                Step::Chown { path, uid, gid } => {
+                    let now = self.root.stat(path).map(|m| format!("{}:{}", m.uid, m.gid)).unwrap_or_default();
+                    out.push(pl(Pk::Cmd, format!("chown {uid}:{gid} {path}   (now {now})")));
+                }
+                Step::Sysctl { key, value } => {
+                    let now = self.root.read_string(&sysctl_path(key)).map(|s| s.trim().to_string());
+                    let now = now.unwrap_or_else(|| "not present".into());
+                    out.push(pl(Pk::Cmd, format!("sysctl -w {key}={value}   (now {now})")));
+                }
+                Step::Run { argv, undo } => {
+                    out.push(pl(Pk::Cmd, format!("$ {}", shell_quote(argv))));
+                    if let Some(u) = undo {
+                        out.push(pl(Pk::Ctx, format!("  undo: {}", shell_quote(u))));
+                    }
+                }
+                Step::Check { argv } => out.push(pl(Pk::Cmd, format!("$ {}   (must succeed or everything is rolled back)", shell_quote(argv)))),
+                Step::Guard { argv } => out.push(pl(Pk::Cmd, format!("$ {}   (safety net)", shell_quote(argv)))),
+                Step::Verify { argv, expect } => {
+                    out.push(pl(Pk::Cmd, format!("$ {}   (must report \"{expect}\" or everything is rolled back)", shell_quote(argv))))
+                }
+                // A directory that already exists is left as it is, so there is nothing to show.
+                Step::Mkdir { path, mode } => {
+                    if !self.root.exists(path) {
+                        out.push(pl(Pk::Cmd, format!("mkdir -m {mode:04o} {path}")));
+                    }
+                }
+                Step::Symlink { path, target } => out.push(pl(Pk::Cmd, format!("ln -s {target} {path}"))),
+                Step::Unlink { path } => {
+                    let to = fs::read_link(self.root.p(path)).map(|t| t.to_string_lossy().into_owned()).unwrap_or_else(|_| "?".into());
+                    out.push(pl(Pk::Cmd, format!("remove the link {path} (-> {to}; rollback recreates it)")));
+                }
+                Step::Signal { pid, sig, label, .. } => out.push(pl(Pk::Cmd, format!("kill -{sig} {pid}   ({label})"))),
+                Step::Rename { from, to } => out.push(pl(Pk::Cmd, format!("mv {from} {to}   (rollback renames it back)"))),
+            }
+        }
+        for a in &plan.after {
+            out.push(pl(Pk::Cmd, format!("$ {}   (after applying, and again after a rollback)", shell_quote(a))));
+        }
+        if let Some(k) = &plan.keep {
+            out.push(pl(Pk::Warn, format!("! you will have {}s to confirm that you can still connect; otherwise it is undone (and {} undoes it even if this session drops)", k.secs, k.unit)));
+        }
+        if !plan.reversible() {
+            out.push(pl(Pk::Warn, "! some steps can't be undone automatically"));
+        }
+        for n in &plan.notes {
+            out.push(pl(Pk::Warn, format!("! {n}")));
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------ apply
+
+    /// Apply a plan and record it: take the lock, check that nothing changed since the preview,
+    /// then run the steps in order, saving the manifest before each one. A failed step or `after`
+    /// command, or Ctrl-C, undoes everything done so far and returns the error; the failure is
+    /// logged and no change directory is left behind.
+    pub fn apply(&self, plan: &Plan) -> Result<Record, String> {
+        // The record as it will be saved; the id and the process fields are filled in once the
+        // lock is held.
+        let base = Record {
+            id: String::new(),
+            time: iso_utc(now_epoch()),
+            title: plan.title.clone(),
+            source: plan.source.clone(),
+            actor: actor(),
+            undo: Vec::new(),
+            after: plan.after.clone(),
+            reversible: plan.reversible(),
+            rolled_back: None,
+            created_ns: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64),
+            interrupted: None,
+            pid: 0,
+            pid_start: 0,
+            running: false,
+            keep: plan.keep.clone(),
+            kept: None,
+        };
+        // A dry run stops here: it takes no lock and touches nothing.
+        if self.dry_run {
+            return Ok(Record { id: "dry-run".into(), ..base });
+        }
+        let _lock = self.lock()?;
+        // Signal dispositions are process-wide, so only a change to the real system takes them
+        // over; the unit tests run in parallel threads of one process.
+        let _signals = self.root.is_real().then(Signals::hold);
+        // The preview showed a diff against these contents; applying over a file that someone edited
+        // since could throw that edit away unseen.
+        if let Some((path, _)) = plan.base.iter().find(|(p, h)| self.fingerprint(p) != *h) {
+            return Err(format!("{path} changed after the preview, so nothing was applied; preview the change again"));
+        }
+        let id = self.new_id(&plan.title);
+        let dir = self.changes_dir().join(&id);
+        fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+        // The backups can hold secrets (a copy of /etc/shadow), so the state directory is root-only.
+        let _ = fs::set_permissions(self.state_dir(), fs::Permissions::from_mode(0o700));
+        let pid = u64::from(std::process::id());
+        // The applying process, so `history` can tell a change in progress from one cut off part-way.
+        let mut rec = Record { id, pid, pid_start: process_start(pid).unwrap_or(0), ..base };
+        // Write-ahead: the manifest is saved before each step, naming it, with the undo entries of
+        // every step before it. If the process dies, the record says how far it got.
+        let save = |rec: &Record| -> Result<(), String> {
+            let json = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
+            write_private(&dir.join("manifest.json"), &json).map_err(|e| format!("can't save the undo manifest: {e}"))
+        };
+        // Ctrl-C is checked between steps: the step running when it arrives finishes or fails on its
+        // own (a command gets the signal too), and the next one doesn't start.
+        let stopped = || if INTERRUPTED.load(Ordering::SeqCst) { Err("stopped by Ctrl-C".to_string()) } else { Ok(()) };
+        // `i` names the step's backup file (`<i>.orig`), unique within the change.
+        for (i, step) in plan.steps.iter().enumerate() {
+            rec.interrupted = Some(step.describe());
+            if let Err(e) = stopped().and_then(|_| save(&rec)).and_then(|_| self.do_step(step, &dir, i, &mut rec.undo)) {
+                // Undo what this change did so far, then delete its directory, backups included: the change
+                // never happened, apart from the "failed" log line. Undo problems go into the error (the
+                // backups are deleted even then).
+                let rb = self.undo_all(&rec.undo, &dir);
+                let _ = fs::remove_dir_all(&dir);
+                self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "step": step.describe(), "error": e}));
+                return Err(format!("{}: {e}{rb}", step.describe()));
+            }
+        }
+        // The `after` commands (reloads, daemon-reload) run once every step is done. One that fails
+        // means the new configuration didn't take, so the change is undone like a failed step.
+        for argv in &plan.after {
+            rec.interrupted = Some(argv.join(" "));
+            let o = stopped().and_then(|_| save(&rec)).map(|_| run_owned(argv));
+            let reason = match &o {
+                Ok(o) if o.ok() => continue,
+                Ok(o) => o.reason(),
+                Err(e) => e.clone(),
+            };
+            let rb = self.undo_all(&rec.undo, &dir);
+            // Run them again, so the services pick up the restored configuration.
+            for a in &plan.after {
+                let _ = run_owned(a);
+            }
+            let _ = fs::remove_dir_all(&dir);
+            self.log(&serde_json::json!({"event": "failed", "title": plan.title, "step": argv.join(" "), "error": reason}));
+            return Err(format!("{} failed: {reason}{rb}", argv.join(" ")));
+        }
+        // Ctrl-C during the last `after` command: undone all the same.
+        if let Err(e) = stopped() {
+            let rb = self.undo_all(&rec.undo, &dir);
+            for a in &plan.after {
+                let _ = run_owned(a);
+            }
+            let _ = fs::remove_dir_all(&dir);
+            self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "error": e}));
+            return Err(format!("{e}{rb}"));
+        }
+        // Complete: the final manifest names no step in progress and no process.
+        rec.interrupted = None;
+        rec.pid = 0;
+        rec.pid_start = 0;
+        save(&rec).map_err(|e| format!("the change was applied, but {e}"))?;
+        self.log(&serde_json::json!({"event": "applied", "id": rec.id, "title": rec.title, "source": rec.source, "actor": rec.actor, "reversible": rec.reversible}));
+        Ok(rec)
+    }
+
+    /// An exclusive lock on /var/lib/ctrlpanel/lock for the length of an apply or rollback, so
+    /// two ctrlpanels (or a panel and a command) don't change the system at the same time. The
+    /// kernel releases it when the process ends, however it ends. A file system without locks
+    /// doesn't stop the change.
+    fn lock(&self) -> Result<Option<fs::File>, String> {
+        let _ = fs::create_dir_all(self.state_dir());
+        let _ = fs::set_permissions(self.state_dir(), fs::Permissions::from_mode(0o700));
+        let path = self.state_dir().join("lock");
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+        // Wait up to 15 seconds for a change that is finishing (400 ms in the unit tests).
+        let deadline = Instant::now() + if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(15) };
+        loop {
+            // SAFETY: flock on a descriptor we own.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Some(f));
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EWOULDBLOCK) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Some(libc::EWOULDBLOCK) => return Err("another ctrlpanel is applying or rolling back a change right now; try again when it has finished".into()),
+                // Interrupted by a signal: try again.
+                Some(libc::EINTR) => {}
+                // Any other error: go ahead without the lock, as said above.
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    /// Apply one step and push what undoes it onto `undo` once it has taken effect (or, for a
+    /// command cut short, may have). Backups go to `dir` as `<i>.orig`, written and flushed
+    /// before the file they save is touched.
+    fn do_step(&self, step: &Step, dir: &Path, i: usize, undo: &mut Vec<Undo>) -> Result<(), String> {
+        let io = |e: std::io::Error| e.to_string();
+        match step {
+            Step::Write { path, content, mode } => {
+                // The atomic write renames a new file over the path, which would replace the link itself
+                // with a regular file (/etc/resolv.conf pointing to the systemd-resolved stub, say).
+                if fs::symlink_metadata(self.root.p(path)).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("{path} is a symbolic link; refusing to replace it (edit its target instead)"));
+                }
+                let meta = self.root.stat(path);
+                let backup = match meta {
+                    Some(_) => {
+                        let name = format!("{i}.orig");
+                        write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
+                        Some(name)
+                    }
+                    None => None,
+                };
+                // An existing file keeps its mode and owner; only a new file gets the plan's mode.
+                let (m, owner) = meta.map_or((*mode, None), |mt| (mt.mode, Some((mt.uid, mt.gid))));
+                self.root.write_atomic(path, content.as_bytes(), m, owner).map_err(io)?;
+                undo.push(Undo::File {
+                    path: path.clone(),
+                    existed: meta.is_some(),
+                    backup,
+                    mode: meta.map_or(0, |x| x.mode),
+                    uid: meta.map_or(0, |x| x.uid),
+                    gid: meta.map_or(0, |x| x.gid),
+                    sha256_after: sha256(content.as_bytes()),
+                });
+            }
+            // The same backup as a write, but nothing is written here: a later command rewrites the
+            // file. `sha256_after` stays empty, as that command's result can't be known in advance.
+            Step::Snapshot { path } => match self.root.stat(path) {
+                Some(meta) => {
+                    let name = format!("{i}.orig");
+                    write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new() });
+                }
+                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new() }),
+            },
+            Step::Remove { path } => {
+                let meta = self.root.stat(path).ok_or("file not found")?;
+                let name = format!("{i}.orig");
+                let data = self.root.read(path).map_err(io)?;
+                write_private(&dir.join(&name), &data).map_err(io)?;
+                self.root.remove(path).map_err(io)?;
+                undo.push(Undo::File {
+                    path: path.clone(),
+                    existed: true,
+                    backup: Some(name),
+                    mode: meta.mode,
+                    uid: meta.uid,
+                    gid: meta.gid,
+                    sha256_after: String::new(),
+                });
+            }
+            Step::Delete { path } => {
+                self.root.remove(path).map_err(io)?;
+                undo.push(Undo::Irreversible { what: format!("deleted {path}") });
+            }
+            Step::Chmod { path, mode } => {
+                let meta = self.root.stat(path).ok_or("file not found")?;
+                self.root.chmod(path, *mode).map_err(io)?;
+                undo.push(Undo::Mode { path: path.clone(), mode: meta.mode });
+            }
+            Step::Chown { path, uid, gid } => {
+                let meta = self.root.stat(path).ok_or("file not found")?;
+                self.root.chown(path, *uid, *gid).map_err(io)?;
+                undo.push(Undo::Owner { path: path.clone(), uid: meta.uid, gid: meta.gid });
+            }
+            Step::Sysctl { key, value } => {
+                let p = sysctl_path(key);
+                let old = self.root.read_string(&p).ok_or("parameter not present in this kernel")?;
+                fs::write(self.root.p(&p), format!("{value}\n")).map_err(|e| format!("{e} (read-only /proc/sys in a container?)"))?;
+                // Some parameters print several tab-separated numbers (kernel.printk); written back,
+                // spaces between them work as well.
+                undo.push(Undo::Sysctl { key: key.clone(), value: old.trim().replace('\t', " ") });
+            }
+            Step::Run { argv, undo: inverse } => {
+                // Up to 30 minutes: a step can be a package installation from a slow mirror.
+                let o = run_with_start_limit_retry(argv, std::time::Duration::from_secs(1800));
+                if !o.ok() {
+                    // Cut short (a signal, Ctrl-C, the time limit), it may have done part of its
+                    // work, as a stop job systemd carries on with: the rollback runs its inverse too.
+                    if let (true, Some(u)) = (o.code == 124 || o.code > 128, inverse) {
+                        undo.push(Undo::Run { argv: u.clone() });
+                    }
+                    return Err(o.reason());
+                }
+                undo.push(match inverse {
+                    Some(u) => Undo::Run { argv: u.clone() },
+                    None => Undo::Irreversible { what: argv.join(" ") },
+                });
+            }
+            // Check, Guard and Verify change nothing, so they leave no undo entry.
+            Step::Check { argv } => {
+                let o = run_owned(argv);
+                if !o.ok() {
+                    return Err(format!("validation failed: {}", o.reason()));
+                }
+            }
+            Step::Guard { argv } => {
+                let o = run_owned(argv);
+                if !o.ok() {
+                    return Err(format!("couldn't set up the safety net: {}", o.reason()));
+                }
+            }
+            Step::Verify { argv, expect } => {
+                let o = run_owned(argv);
+                if !o.ok() {
+                    return Err(format!("verification failed: {}", o.reason()));
+                }
+                // The command worked but reports another effective value: an earlier or overriding setting
+                // (for sshd, an Include read first, or a Match block) wins over the one just written.
+                if !o.out.lines().any(|l| l.trim().eq_ignore_ascii_case(expect)) {
+                    return Err(format!("verification failed: the effective value is not \"{expect}\" (an earlier or overriding setting wins)"));
+                }
+            }
+            Step::Symlink { path, target } => {
+                if self.root.exists(path) {
+                    return Err(format!("{path} already exists"));
+                }
+                let p = self.root.p(path);
+                if let Some(dir) = p.parent() {
+                    // Missing parent directories are created; a rollback doesn't remove them again.
+                    fs::create_dir_all(dir).map_err(io)?;
+                }
+                std::os::unix::fs::symlink(target, &p).map_err(io)?;
+                undo.push(Undo::Unsymlink { path: path.clone(), target: target.clone() });
+            }
+            Step::Unlink { path } => {
+                let p = self.root.p(path);
+                if !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("{path} is not a symbolic link"));
+                }
+                let target = fs::read_link(&p).map_err(io)?.to_string_lossy().into_owned();
+                fs::remove_file(&p).map_err(io)?;
+                undo.push(Undo::Resymlink { path: path.clone(), target });
+            }
+            Step::Rename { from, to } => {
+                if fs::symlink_metadata(self.root.p(from)).is_err() {
+                    return Err(format!("{from} isn't there"));
+                }
+                rename_noreplace(&self.root.p(from), &self.root.p(to)).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{to} already exists") } else { io(e) })?;
+                // Reversed: a rollback moves it from `to` back to `from`.
+                undo.push(Undo::Rename { from: to.clone(), to: from.clone() });
+            }
+            // Only a directory this step creates gets an undo entry; an existing one is left alone.
+            Step::Mkdir { path, mode } => {
+                if !self.root.exists(path) {
+                    let p = self.root.p(path);
+                    fs::create_dir_all(&p).map_err(io)?;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(*mode)).map_err(io)?;
+                    undo.push(Undo::Rmdir { path: path.clone() });
+                }
+            }
+            Step::Signal { pid, sig, label, start } => {
+                // The PID may have been reused since the plan was made: signal it only while it still has
+                // the start time seen then.
+                if *start != 0 {
+                    let now = fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| s.6);
+                    if now != Some(*start) {
+                        return Err(format!("process {pid} has exited; the signal was not sent"));
+                    }
+                }
+                // SAFETY: kill(2) with a pid and signal number; failure is reported via errno.
+                if unsafe { libc::kill(*pid, *sig) } != 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                undo.push(Undo::Irreversible { what: format!("signal {sig} to {pid} ({label})") });
+            }
+        }
+        Ok(())
+    }
+
+    /// Undo in reverse order; returns "" on success or a note listing failures.
+    fn undo_all(&self, undo: &[Undo], dir: &Path) -> String {
+        let mut problems = Vec::new();
+        for u in undo.iter().rev() {
+            if let Err(e) = self.undo_one(u, dir) {
+                problems.push(e);
+            }
+        }
+        if problems.is_empty() {
+            "; everything done so far was rolled back".into()
+        } else {
+            format!("; rollback problems: {}", problems.join("; "))
+        }
+    }
+
+    /// Reverse one step. Where something changed in a way it can't safely undo over (a link that
+    /// points elsewhere now, a name that is taken again), it leaves it alone and says so.
+    fn undo_one(&self, u: &Undo, dir: &Path) -> Result<(), String> {
+        match u {
+            Undo::File { path, existed: true, backup: Some(b), mode, uid, gid, .. } => {
+                let data = fs::read(dir.join(b)).map_err(|e| format!("{path}: backup unreadable: {e}"))?;
+                self.root.write_atomic(path, &data, *mode, Some((*uid, *gid))).map_err(|e| format!("{path}: {e}"))
+            }
+            // The change created it: remove it, if it is still there.
+            Undo::File { path, existed: false, .. } => {
+                if self.root.exists(path) {
+                    self.root.remove(path).map_err(|e| format!("{path}: {e}"))?;
+                }
+                Ok(())
+            }
+            // A file that existed but has no backup: the engine never records that, so the manifest
+            // was damaged or edited.
+            Undo::File { path, .. } => Err(format!("{path}: no backup recorded")),
+            Undo::Mode { path, mode } => self.root.chmod(path, *mode).map_err(|e| format!("{path}: {e}")),
+            Undo::Owner { path, uid, gid } => self.root.chown(path, *uid, *gid).map_err(|e| format!("{path}: {e}")),
+            Undo::Sysctl { key, value } => {
+                fs::write(self.root.p(&sysctl_path(key)), format!("{value}\n")).map_err(|e| format!("{key}: {e}"))
+            }
+            Undo::Run { argv } => {
+                // A rollback restores the earlier state now: clear the start rate limit of what it
+                // is about to start first. A service that hits it also fails the socket that
+                // triggers it ("service-start-limit-hit"), which a retry alone wouldn't undo.
+                if let Some(reset) = start_reset(argv) {
+                    let _ = run_owned(&reset);
+                }
+                let o = run_with_start_limit_retry(argv, crate::util::CMD_TIMEOUT);
+                if o.ok() { Ok(()) } else { Err(format!("{}: {}", argv.join(" "), o.reason())) }
+            }
+            // Remove the link only while it still points where this change left it; gone is fine.
+            Undo::Unsymlink { path, target } => {
+                let p = self.root.p(path);
+                match fs::read_link(&p) {
+                    Ok(t) if t.to_string_lossy() == target.as_str() => fs::remove_file(&p).map_err(|e| format!("{path}: {e}")),
+                    Ok(_) => Err(format!("{path} now points somewhere else; left alone")),
+                    Err(_) => Ok(()),
+                }
+            }
+            // Recreate the link unless something has taken its place.
+            Undo::Resymlink { path, target } => {
+                let p = self.root.p(path);
+                if fs::symlink_metadata(&p).is_ok() {
+                    return Err(format!("{path} exists again; left alone"));
+                }
+                std::os::unix::fs::symlink(target, &p).map_err(|e| format!("{path}: {e}"))
+            }
+            Undo::Rename { from, to } => {
+                if fs::symlink_metadata(self.root.p(from)).is_err() {
+                    return Err(format!("{from} is gone; nothing to move back"));
+                }
+                rename_noreplace(&self.root.p(from), &self.root.p(to)).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{to} exists again; {from} left alone") } else { format!("{from}: {e}") }
+                })
+            }
+            Undo::Rmdir { path } => {
+                // Only an empty directory we created is removed; anything else is left alone.
+                let _ = fs::remove_dir(self.root.p(path));
+                Ok(())
+            }
+            Undo::Irreversible { .. } => Ok(()),
+        }
+    }
+
+    // ------------------------------------------------------------------ rollback / history
+
+    /// Roll back a recorded change, or "latest" (the newest one that can be): restore every
+    /// backup and run every inverse in reverse order, then the `after` commands, and mark it
+    /// rolled back. Problems don't stop it: they are collected and returned as the error once the
+    /// rest has been undone.
+    pub fn rollback(&self, id: &str) -> Result<Record, String> {
+        let id = if id == "latest" {
+            self.history().into_iter().find(Record::undoable).map(|r| r.id).ok_or("nothing to roll back")?
+        } else {
+            id.to_string()
+        };
+        // The id becomes a directory name under changes/, so no path tricks.
+        if id.contains('/') || id.contains("..") {
+            return Err("invalid change id".into());
+        }
+        let dir = self.changes_dir().join(&id);
+        let _lock = if self.dry_run { None } else { self.lock()? };
+        let _signals = (self.root.is_real() && !self.dry_run).then(Signals::hold);
+        let mut rec: Record = serde_json::from_slice(&fs::read(dir.join("manifest.json")).map_err(|_| format!("no change {id}"))?)
+            .map_err(|e| format!("manifest unreadable: {e}"))?;
+        // Still being applied: the record names a step in progress and its process is alive. This
+        // process isn't applying anything while it rolls back (one change at a time), so a record
+        // that names it was left by one of its own earlier applies (whose final save failed, say).
+        rec.running = rec.interrupted.is_some() && rec.pid != 0 && process_start(rec.pid) == Some(rec.pid_start) && rec.pid != u64::from(std::process::id());
+        if rec.rolled_back.is_some() {
+            return Err(format!("{id} was already rolled back"));
+        }
+        if rec.running {
+            return Err(format!("{id} is being applied right now (process {}); wait for it to finish", rec.pid));
+        }
+        if !rec.undoable() {
+            return Err(format!("{id} can't be rolled back: every step was one-way (package changes, deletions, signals)"));
+        }
+        if self.dry_run {
+            return Ok(rec);
+        }
+        let mut problems = Vec::new();
+        if let Some(step) = &rec.interrupted {
+            problems.push(format!("this change was cut off during \"{step}\": the steps before it were undone, but check that one by hand"));
+            // A backup that no saved undo entry names belongs to the step that was cut off: the process
+            // died before that step's undo entry reached the manifest. Point the person to it.
+            let kept: Vec<&str> = rec.undo.iter().filter_map(|u| if let Undo::File { backup: Some(b), .. } = u { Some(b.as_str()) } else { None }).collect();
+            let mut orphans: Vec<String> = fs::read_dir(&dir)
+                .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".orig") && !kept.contains(&n.as_str())).collect())
+                .unwrap_or_default();
+            orphans.sort();
+            for o in orphans {
+                problems.push(format!("the original of the file it was changing is saved as {}", dir.join(o).display()));
+            }
+        }
+        for u in rec.undo.iter().rev() {
+            // A file edited again after this change wrote it is still restored from the backup; the
+            // person is told, because that later edit is lost.
+            if let Undo::File { path, sha256_after, existed: true, .. } = u
+                && !sha256_after.is_empty()
+                && self.root.read(path).map(|d| sha256(&d)).ok().as_deref() != Some(sha256_after.as_str())
+            {
+                problems.push(format!("{path} changed after this change was applied; restored the backup anyway"));
+            }
+            if let Err(e) = self.undo_one(u, &dir) {
+                problems.push(e);
+            }
+        }
+        for a in &rec.after {
+            let o = run_owned(a);
+            if !o.ok() {
+                problems.push(format!("{}: {}", a.join(" "), o.reason()));
+            }
+        }
+        // Marked rolled back even when there were problems: everything else was undone, and the
+        // problems are reported for the person to finish by hand.
+        rec.rolled_back = Some(iso_utc(now_epoch()));
+        rec.pid = 0;
+        rec.pid_start = 0;
+        let _ = write_private(&dir.join("manifest.json"), &serde_json::to_vec_pretty(&rec).unwrap_or_default());
+        self.log(&serde_json::json!({"event": "rolled_back", "id": rec.id, "title": rec.title, "actor": actor(), "problems": problems}));
+        if problems.is_empty() { Ok(rec) } else { Err(format!("rolled back with problems: {}", problems.join("; "))) }
+    }
+
+    /// The person confirmed a change that had a lockout guard (they can still connect, so it
+    /// stays). Recorded in its manifest and logged as "kept", so the history and the journal
+    /// tell a kept change from one whose safety timer undid it after the session was lost.
+    pub fn confirm(&self, id: &str) -> Result<Record, String> {
+        if id.contains('/') || id.contains("..") {
+            return Err("invalid change id".into());
+        }
+        let dir = self.changes_dir().join(id);
+        let _lock = self.lock()?;
+        let mut rec: Record = serde_json::from_slice(&fs::read(dir.join("manifest.json")).map_err(|_| format!("no change {id}"))?)
+            .map_err(|e| format!("manifest unreadable: {e}"))?;
+        rec.kept = Some(iso_utc(now_epoch()));
+        write_private(&dir.join("manifest.json"), &serde_json::to_vec_pretty(&rec).unwrap_or_default()).map_err(|e| format!("can't record it: {e}"))?;
+        self.log(&serde_json::json!({"event": "kept", "id": rec.id, "title": rec.title, "source": rec.source, "actor": actor()}));
+        Ok(rec)
+    }
+
+    /// Err when the history exists but this user can't read it: it is root-only, because the
+    /// backups in it can hold secrets (a copy of /etc/shadow, for one).
+    pub fn history_access(&self) -> Result<(), String> {
+        match fs::read_dir(self.changes_dir()) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err("the change history is readable by root only (its backups can hold secrets): run ctrlpanel with sudo".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every recorded change, newest first. Unreadable or damaged manifests are skipped.
+    pub fn history(&self) -> Vec<Record> {
+        let mut recs: Vec<Record> = fs::read_dir(self.changes_dir())
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| fs::read(e.path().join("manifest.json")).ok())
+                    .filter_map(|b| serde_json::from_slice(&b).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Newest first. The id has one-second resolution; created_ns orders changes made within the
+        // same second, and the id orders the old records that have no created_ns.
+        recs.sort_by(|a: &Record, b| b.created_ns.cmp(&a.created_ns).then_with(|| b.id.cmp(&a.id)));
+        for r in &mut recs {
+            // Not stored: worked out each time from whether the applying process is still alive.
+            r.running = r.interrupted.is_some() && r.rolled_back.is_none() && r.pid != 0 && process_start(r.pid) == Some(r.pid_start);
+        }
+        recs
+    }
+
+    /// A new change id: compact UTC time and a slug of the title (lower case, each run of other
+    /// characters as one hyphen, at most 40 characters), with -2, -3... added if it is taken.
+    fn new_id(&self, title: &str) -> String {
+        let slug: String = title
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let slug: String = slug.chars().take(40).collect();
+        let base = format!("{}-{}", compact_utc(now_epoch()), slug);
+        let mut id = base.clone();
+        let mut n = 2;
+        while self.changes_dir().join(&id).exists() {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        id
+    }
+
+    /// Append an event to changes.log (one JSON object per line, root-only) and send it to the
+    /// journal when this is the real system and logger(1) is installed.
+    fn log(&self, event: &serde_json::Value) {
+        let mut line = serde_json::json!({"time": iso_utc(now_epoch())});
+        if let (Some(obj), Some(ev)) = (line.as_object_mut(), event.as_object()) {
+            obj.extend(ev.clone());
+        }
+        let path = self.state_dir().join("changes.log");
+        let _ = fs::create_dir_all(self.state_dir());
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        if self.root.is_real() && which("logger") {
+            self.journal(&line);
+        }
+    }
+
+    /// A readable MESSAGE (key=value, so plain syslog forwarding keeps the facts) plus
+    /// CTRLPANEL_* fields and the full event as JSON for structured searches:
+    /// `journalctl -t ctrlpanel CTRLPANEL_EVENT=applied -o json`.
+    fn journal(&self, line: &serde_json::Value) {
+        // A field as one line of text: each line of the entry is one field, so a value can't hold a
+        // line break.
+        let get = |k: &str| line.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default().replace(['\n', '\r'], " ");
+        let event = get("event");
+        let mut msg = format!("{event}: {}", get("title"));
+        for k in ["id", "source", "actor", "step", "error"] {
+            let v = get(k);
+            if !v.is_empty() {
+                msg.push_str(&format!(" {k}=\"{}\"", v.replace('"', "'")));
+            }
+        }
+        // One FIELD=value per line (see systemd.journal-fields(7)). PRIORITY 4 is warning, for
+        // failures, and 5 notice; SYSLOG_FACILITY 10 is authpriv in RFC 5424's numbering, as sudo uses.
+        let fields = format!(
+            "MESSAGE={msg}\nPRIORITY={}\nSYSLOG_FACILITY=10\nSYSLOG_IDENTIFIER=ctrlpanel\nCTRLPANEL_EVENT={event}\nCTRLPANEL_CHANGE_ID={}\nCTRLPANEL_ACTOR={}\nCTRLPANEL_JSON={}\n",
+            if event == "failed" { 4 } else { 5 },
+            get("id"),
+            get("actor"),
+            line.to_string().replace(['\n', '\r'], " ")
+        );
+        // logger --journald reads the entry from a file (commands run here get no stdin); it is
+        // written in the root-only state directory.
+        let tmp = self.state_dir().join("journal-entry.tmp");
+        let sent = write_private(&tmp, fields.as_bytes()).is_ok() && run_owned(&owned(&["logger", &format!("--journald={}", tmp.display())])).ok();
+        let _ = fs::remove_file(&tmp);
+        // No --journald (a logger built without systemd support, or no journal): plain syslog.
+        if !sent {
+            let _ = run_owned(&owned(&["logger", "-t", "ctrlpanel", "-p", "authpriv.notice", "--", &format!("{msg} {line}")]));
+        }
+    }
+}
+
+/// Write a root-only file atomically: a temporary file (0600 from the start), flushed to disk,
+/// renamed over the old one. A manifest is never left half-written, and a backup is on disk
+/// before the file it saves is replaced.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    // A temporary file left by a crash would make create_new fail.
+    let _ = fs::remove_file(&tmp);
+    let result = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        // On disk before the rename, so after a crash the name never points at unwritten data.
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        if let Some(dir) = path.parent() {
+            // Flush the directory too, which makes the rename itself durable.
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Display-only shell quoting.
+///
+/// A word made only of safe characters is shown as it is; anything else is put in single
+/// quotes, each ' written as '"'"' (close, a quoted quote, reopen). The engine itself runs
+/// commands as argument lists, never through a shell.
+pub fn shell_quote(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            if !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || "-_./:=@%+,".contains(c)) {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', r#"'"'"'"#))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Line diff (longest common subsequence) with context folding, for previews of config edits.
+pub fn diff(old: &str, new: &str) -> Vec<PreviewLine> {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    // The table below has (n+1)(m+1) cells: 3000 lines a side is about 18 MB of u16, and keeps
+    // every count within u16.
+    if a.len() > 3000 || b.len() > 3000 {
+        return vec![pl(Pk::Info, format!("  (large file: {} -> {} lines)", a.len(), b.len()))];
+    }
+    let (n, m) = (a.len(), b.len());
+    // t[i * (m + 1) + j] is the length of the longest common subsequence of a[i..] and b[j..],
+    // filled in from the end.
+    let mut t = vec![0u16; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            t[i * (m + 1) + j] = if a[i] == b[j] {
+                t[(i + 1) * (m + 1) + j + 1] + 1
+            } else {
+                t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1])
+            };
+        }
+    }
+    // Walk the table from the start: equal lines are context; otherwise take the side that keeps
+    // the longer common subsequence, deleting first on a tie, so a replaced line shows - then +.
+    let mut ops: Vec<(Pk, &str)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            ops.push((Pk::Ctx, a[i]));
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1]) {
+            ops.push((Pk::Del, a[i]));
+            i += 1;
+        } else {
+            ops.push((Pk::Add, b[j]));
+            j += 1;
+        }
+    }
+    // Context is kept within two lines of a change; longer unchanged runs fold into a count.
+    let near_change = |k: usize| ops[k.saturating_sub(2)..(k + 3).min(ops.len())].iter().any(|(p, _)| *p != Pk::Ctx);
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for (k, (kind, line)) in ops.iter().enumerate() {
+        if *kind == Pk::Ctx && !near_change(k) {
+            skipped += 1;
+            continue;
+        }
+        if skipped > 0 {
+            out.push(pl(Pk::Ctx, format!("  … {skipped} unchanged line(s)")));
+            skipped = 0;
+        }
+        let mark = match kind {
+            Pk::Add => "+",
+            Pk::Del => "-",
+            _ => " ",
+        };
+        out.push(pl(*kind, format!("{mark} {line}")));
+    }
+    if skipped > 0 {
+        out.push(pl(Pk::Ctx, format!("  … {skipped} unchanged line(s)")));
+    }
+    out
+}
+
+/// Run a command; when it is a `systemctl start`/`restart`/`enable --now` that systemd refused
+/// because the unit hit its start rate limit (StartLimitBurst within StartLimitIntervalSec, five
+/// starts in ten seconds by default), clear the counter with `systemctl reset-failed` and try once
+/// more. Quick apply-and-roll-back cycles hit that limit, and a rollback must still restart the
+/// unit.
+fn run_with_start_limit_retry(argv: &[String], timeout: std::time::Duration) -> crate::util::Output {
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let o = crate::util::run_timeout(&refs, timeout);
+    match start_limit_reset(argv, &o) {
+        Some(reset) => {
+            let _ = run_owned(&reset);
+            crate::util::run_timeout(&refs, timeout)
+        }
+        None => o,
+    }
+}
+
+/// The `systemctl reset-failed` to run before retrying `argv`, if it failed on the start limit.
+fn start_limit_reset(argv: &[String], o: &crate::util::Output) -> Option<Vec<String>> {
+    if o.ok() {
+        return None;
+    }
+    let text = format!("{}\n{}", o.err, o.out);
+    if !text.contains("attempted too often") && !text.contains("start-limit-hit") {
+        return None;
+    }
+    start_reset(argv)
+}
+
+/// `systemctl reset-failed -- UNITS` for a systemctl command that starts units (start, restart,
+/// `enable --now`), or None for anything else.
+fn start_reset(argv: &[String]) -> Option<Vec<String>> {
+    if !argv.first().is_some_and(|a| a == "systemctl" || a.ends_with("/systemctl")) {
+        return None;
+    }
+    let starts = argv.iter().any(|a| a == "start" || a == "restart" || a == "try-restart" || a == "reload-or-restart") || (argv.iter().any(|a| a == "enable") && argv.iter().any(|a| a == "--now"));
+    // Unit names carry a type suffix (ssh.service, ssh.socket), so the arguments with a dot that
+    // aren't options are the units.
+    let units: Vec<String> = argv.iter().skip(1).filter(|a| !a.starts_with('-') && a.contains('.') && !matches!(a.as_str(), "start" | "restart" | "enable")).cloned().collect();
+    (starts && !units.is_empty()).then(|| ["systemctl", "reset-failed", "--"].iter().map(|s| s.to_string()).chain(units).collect())
+}
+
+/// Whole plans run against a temporary root, so files, modes, links and the change history
+/// are real; the commands they run are harmless ones (true, false, grep, sleep).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh, empty directory to use as the managed system, unique to this test and process.
+    fn temp_root(tag: &str) -> Root {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-engine-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Root(dir)
+    }
+
+    /// The basic promise: after a rollback, file contents, modes, a new file and a kernel
+    /// parameter are all as they were, and a second rollback is refused.
+    #[test]
+    fn apply_and_rollback_restores_files_modes_and_sysctls() {
+        let root = temp_root("rb");
+        root.write_atomic("/etc/ssh/sshd_config", b"Port 22\n", 0o644, None).unwrap();
+        root.write_atomic("/proc/sys/kernel/kptr_restrict", b"0\n", 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let plan = Plan::new("Harden test", "test")
+            .step(Step::Write { path: "/etc/ssh/sshd_config".into(), content: "Port 22\nPermitRootLogin no\n".into(), mode: 0o600 })
+            .step(Step::Write { path: "/etc/sysctl.d/99-zz-ctrlpanel-hardening.conf".into(), content: "kernel.kptr_restrict = 1\n".into(), mode: 0o644 })
+            .step(Step::Chmod { path: "/etc/ssh/sshd_config".into(), mode: 0o600 })
+            .step(Step::Sysctl { key: "kernel.kptr_restrict".into(), value: "1".into() });
+        let rec = e.apply(&plan).unwrap();
+        assert!(rec.reversible);
+        assert_eq!(root.read_string("/proc/sys/kernel/kptr_restrict").unwrap().trim(), "1");
+        assert_eq!(root.stat("/etc/ssh/sshd_config").unwrap().mode, 0o600);
+        assert_eq!(e.history().len(), 1);
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(root.read_string("/etc/ssh/sshd_config").unwrap(), "Port 22\n");
+        assert_eq!(root.stat("/etc/ssh/sshd_config").unwrap().mode, 0o644);
+        assert!(!root.exists("/etc/sysctl.d/99-zz-ctrlpanel-hardening.conf"));
+        assert_eq!(root.read_string("/proc/sys/kernel/kptr_restrict").unwrap().trim(), "0");
+        assert!(e.rollback(&rec.id).is_err(), "second rollback must be refused");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A guarded change reads "waiting" until confirmed and "undone by its timer" once overdue,
+    /// but "confirmed" for good once kept; plain and pre-0.4.3 records are unaffected.
+    #[test]
+    fn a_guarded_change_shows_whether_it_was_confirmed_or_undone_by_its_timer() {
+        let root = temp_root("keep");
+        root.write_atomic("/etc/fw.conf", b"off\n", 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let mut plan = Plan::new("Fix: Host firewall active", "svc-firewall").step(Step::Write { path: "/etc/fw.conf".into(), content: "on\n".into(), mode: 0o644 });
+        plan.keep = Some(Keep { secs: 180, unit: "ctrlpanel-fw-revert-1.timer".into() });
+
+        let rec = e.apply(&plan).unwrap();
+        let started = rec.created_ns / 1_000_000_000;
+        assert_eq!(rec.keep.as_ref().map(|k| k.secs), Some(180), "the guard is kept in the record");
+        assert_eq!(rec.state_at(started + 10), "applied, waiting for confirmation");
+        assert_eq!(rec.state_at(started + 180 + KEEP_GRACE_SECS + 1), "not confirmed: its safety timer undid it (roll back to finish)");
+        assert!(rec.undoable(), "rolling back still finishes what the timer didn't undo");
+
+        let kept = e.confirm(&rec.id).unwrap();
+        assert!(kept.kept.is_some());
+        let rec = e.history().into_iter().next().unwrap();
+        assert_eq!(rec.state_at(started + 10_000), "applied, confirmed", "a confirmed change never reads as undone");
+        let log = fs::read_to_string(root.p("/var/lib/ctrlpanel/changes.log")).unwrap();
+        assert!(log.lines().any(|l| l.contains("\"event\":\"kept\"") && l.contains(&rec.id)), "the log says it was kept: {log}");
+        assert!(e.confirm("../x").is_err() && e.confirm("no-such-change").is_err());
+
+        // A change without a guard, and records from before 0.4.3, read as they always did.
+        let plain = e.apply(&Plan::new("Plain", "test").step(Step::Write { path: "/etc/fw.conf".into(), content: "x\n".into(), mode: 0o644 })).unwrap();
+        assert!(plain.keep.is_none());
+        assert_eq!(plain.state_at(u64::MAX / 2), "applied");
+        let old: Record = serde_json::from_str(r#"{"id":"20250101T000000Z-old","time":"2025-01-01T00:00:00Z","title":"Old","source":"t","actor":"uid 0","undo":[],"after":[],"reversible":true,"rolled_back":null}"#).unwrap();
+        assert!(old.keep.is_none() && old.kept.is_none());
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Write-ahead: while step 2 runs, the manifest on disk already holds step 1's undo entry and
+    /// names step 2; at the end it names nothing.
+    #[test]
+    fn the_manifest_names_the_step_in_progress_and_is_complete_at_the_end() {
+        let root = temp_root("wal");
+        root.write_atomic("/etc/a.conf", b"old\n", 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        // Step 2 looks at the manifest while it runs: step 1's undo is in it, and it names step 2.
+        let probe = format!("grep -q '\"interrupted\": \"sh -c' {0}/var/lib/ctrlpanel/changes/*/manifest.json && grep -q '\"/etc/a.conf\"' {0}/var/lib/ctrlpanel/changes/*/manifest.json", root.0.display());
+        let plan = Plan::new("Write-ahead", "test").step(Step::Write { path: "/etc/a.conf".into(), content: "new\n".into(), mode: 0o644 }).step(Step::check(&["sh", "-c", &probe]));
+        let rec = e.apply(&plan).unwrap();
+        assert!(rec.interrupted.is_none() && rec.pid == 0);
+        let text = fs::read_to_string(root.p(&format!("/var/lib/ctrlpanel/changes/{}/manifest.json", rec.id))).unwrap();
+        assert!(!text.contains("interrupted") && !text.contains("\"pid\""), "{text}");
+        assert_eq!(e.history()[0].state(), "applied");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A record cut off part-way (its process gone) shows as interrupted, rolls back what it
+    /// recorded, and points to the backup of the step it was in.
+    #[test]
+    fn an_interrupted_change_is_shown_and_rolled_back_with_a_warning() {
+        let root = temp_root("cut");
+        root.write_atomic("/etc/a.conf", b"old\n", 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let rec = e.apply(&Plan::new("Two files", "test").step(Step::Write { path: "/etc/a.conf".into(), content: "new\n".into(), mode: 0o644 })).unwrap();
+        // Make it look cut off during a second step, by a process that is gone, with that step's backup on disk.
+        let dir = root.p(&format!("/var/lib/ctrlpanel/changes/{}", rec.id));
+        let mut cut = rec.clone();
+        cut.interrupted = Some("write /etc/b.conf".into());
+        cut.pid = 999_999_999;
+        cut.pid_start = 1;
+        write_private(&dir.join("manifest.json"), &serde_json::to_vec_pretty(&cut).unwrap()).unwrap();
+        fs::write(dir.join("1.orig"), "b before\n").unwrap();
+        let h = &e.history()[0];
+        assert!(!h.running && h.undoable(), "{h:?}");
+        assert!(h.state().starts_with("interrupted during: write /etc/b.conf"), "{}", h.state());
+        let err = e.rollback(&rec.id).unwrap_err();
+        assert!(err.contains("cut off during \"write /etc/b.conf\"") && err.contains("1.orig"), "{err}");
+        assert_eq!(root.read_string("/etc/a.conf").unwrap(), "old\n", "the recorded step is undone");
+        assert!(e.history()[0].rolled_back.is_some());
+        // Cut off before any step finished: nothing to undo, but rolling back closes it.
+        let rec2 = e.apply(&Plan::new("Nothing done", "test").step(Step::check(&["true"]))).unwrap();
+        let mut cut2 = rec2.clone();
+        cut2.interrupted = Some("systemctl start x.service".into());
+        write_private(&root.p(&format!("/var/lib/ctrlpanel/changes/{}/manifest.json", rec2.id)), &serde_json::to_vec_pretty(&cut2).unwrap()).unwrap();
+        assert!(e.rollback(&rec2.id).unwrap_err().contains("check that one by hand"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A record whose process is alive is "being applied" and can't be rolled back, not even as
+    /// "latest"; once that process is gone it can.
+    #[test]
+    fn a_change_still_being_applied_is_not_rolled_back() {
+        let root = temp_root("busy");
+        let e = Engine::new(root.clone(), false);
+        let rec = e.apply(&Plan::new("Busy", "test").step(Step::Mkdir { path: "/etc/busy.d".into(), mode: 0o755 })).unwrap();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut cut = rec.clone();
+        cut.interrupted = Some("mkdir /etc/busy.d".into());
+        cut.pid = u64::from(child.id());
+        cut.pid_start = process_start(cut.pid).unwrap();
+        write_private(&root.p(&format!("/var/lib/ctrlpanel/changes/{}/manifest.json", rec.id)), &serde_json::to_vec_pretty(&cut).unwrap()).unwrap();
+        let h = &e.history()[0];
+        assert!(h.running && !h.undoable() && h.state() == "being applied now", "{h:?}");
+        assert!(e.rollback(&rec.id).unwrap_err().contains("being applied right now"));
+        assert!(e.rollback("latest").is_err(), "latest skips it");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(e.history()[0].undoable(), "once that process is gone it is interrupted");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// While another holds the lock, an apply fails cleanly with nothing done; a dry run doesn't
+    /// need the lock.
+    #[test]
+    fn one_change_at_a_time() {
+        let root = temp_root("lock");
+        let e = Engine::new(root.clone(), false);
+        let held = e.lock().unwrap().expect("lock taken");
+        let err = e.apply(&Plan::new("Second", "test").step(Step::Mkdir { path: "/etc/x.d".into(), mode: 0o755 })).unwrap_err();
+        assert!(err.contains("another ctrlpanel"), "{err}");
+        assert!(!root.exists("/etc/x.d"));
+        drop(held);
+        e.apply(&Plan::new("Second", "test").step(Step::Mkdir { path: "/etc/x.d".into(), mode: 0o755 })).unwrap();
+        assert!(Engine::new(root.clone(), true).apply(&Plan::new("Dry", "test")).is_ok(), "a dry run needs no lock");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Rewriting a file, and rolling the rewrite back, keep its POSIX ACL and (where the kernel
+    /// stores one) its SELinux label.
+    #[test]
+    fn rewriting_a_file_keeps_its_acl_and_label() {
+        let root = temp_root("xattr");
+        root.write_atomic("/etc/crontab", b"0 * * * * root true\n", 0o644, None).unwrap();
+        let path = std::ffi::CString::new(root.p("/etc/crontab").to_string_lossy().as_bytes()).unwrap();
+        // A POSIX ACL (user:1234:r--), as setfacl stores it: version 2, then (tag, perm, id) entries.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(0x01u16, 6u16, u32::MAX), (0x02, 4, 1234), (0x04, 4, u32::MAX), (0x10, 4, u32::MAX), (0x20, 4, u32::MAX)] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        // SAFETY: valid path, name and buffer.
+        let set = unsafe { libc::lsetxattr(path.as_ptr(), c"system.posix_acl_access".as_ptr(), acl.as_ptr().cast(), acl.len(), 0) };
+        if set != 0 {
+            eprintln!("skipped: this file system doesn't take ACLs ({})", std::io::Error::last_os_error());
+            return;
+        }
+        // An SELinux label too, where this kernel stores one without SELinux (needs root).
+        let label = b"system_u:object_r:system_cron_spool_t:s0\0";
+        // SAFETY: valid path, name and buffer.
+        let labeled = unsafe { libc::lsetxattr(path.as_ptr(), c"security.selinux".as_ptr(), label.as_ptr().cast(), label.len(), 0) } == 0;
+        let e = Engine::new(root.clone(), false);
+        let rec = e.apply(&Plan::new("Cron", "test").step(Step::Write { path: "/etc/crontab".into(), content: "#0 * * * * root true\n".into(), mode: 0o644 })).unwrap();
+        let get = |name: &std::ffi::CStr| {
+            let mut buf = vec![0u8; 256];
+            // SAFETY: valid path, name and buffer.
+            let n = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            buf.truncate(n.max(0) as usize);
+            buf
+        };
+        assert_eq!(get(c"system.posix_acl_access"), acl, "the ACL survives the rewrite");
+        assert!(!labeled || get(c"security.selinux") == label, "so does the label");
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(get(c"system.posix_acl_access"), acl, "and the rollback");
+        assert!(!labeled || get(c"security.selinux") == label);
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A failing Check undoes the write before it, and a failed change leaves no record.
+    #[test]
+    fn failed_check_rolls_back_earlier_steps() {
+        let root = temp_root("fail");
+        root.write_atomic("/etc/a.conf", b"old\n", 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let plan = Plan::new("Will fail", "test")
+            .step(Step::Write { path: "/etc/a.conf".into(), content: "new\n".into(), mode: 0o644 })
+            .step(Step::check(&["false"]));
+        let err = e.apply(&plan).unwrap_err();
+        assert!(err.contains("validation failed"), "{err}");
+        assert_eq!(root.read_string("/etc/a.conf").unwrap(), "old\n");
+        assert!(e.history().is_empty());
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A replaced line shows as - then +, and an appended line as +.
+    #[test]
+    fn diff_marks_changes() {
+        let d = diff("a\nb\nc\n", "a\nB\nc\nd\n");
+        let text: Vec<String> = d.iter().map(|l| l.text.clone()).collect();
+        let pos = |s: &str| text.iter().position(|t| t == s).unwrap_or_else(|| panic!("{s} missing from {text:?}"));
+        assert!(pos("- b") < pos("+ B"), "deletions come first: {text:?}");
+        pos("+ d");
+    }
+
+    /// Symlink and Unlink roll back: a created link is removed, a removed one comes back with its
+    /// target.
+    #[test]
+    fn symlinks_are_created_removed_and_restored() {
+        let root = temp_root("links");
+        let e = Engine::new(root.clone(), false);
+        let rec = e.apply(&Plan::new("mask vendor file", "t").step(Step::Symlink { path: "/etc/modules-load.d/v.conf".into(), target: "/dev/null".into() })).unwrap();
+        assert_eq!(fs::read_link(root.p("/etc/modules-load.d/v.conf")).unwrap().to_string_lossy(), "/dev/null");
+        e.rollback(&rec.id).unwrap();
+        assert!(!root.exists("/etc/modules-load.d/v.conf"));
+        std::os::unix::fs::symlink("/dev/null", root.p("/etc/modules-load.d/w.conf")).unwrap();
+        let rec = e.apply(&Plan::new("unmask", "t").step(Step::Unlink { path: "/etc/modules-load.d/w.conf".into() })).unwrap();
+        assert!(!root.exists("/etc/modules-load.d/w.conf"));
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(fs::read_link(root.p("/etc/modules-load.d/w.conf")).unwrap().to_string_lossy(), "/dev/null");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Only a systemctl command that starts units and failed on the start limit earns a
+    /// reset-failed and a retry; rollbacks reset before starting anything.
+    #[test]
+    fn start_limit_hits_are_retried_after_reset_failed() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let hit = crate::util::Output { code: 1, out: String::new(), err: "Job for ssh.service failed because start of the service was attempted too often.".into() };
+        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "ssh.service"]), &hit), Some(a(&["systemctl", "reset-failed", "--", "ssh.service"])));
+        assert_eq!(start_limit_reset(&a(&["/usr/bin/systemctl", "enable", "--now", "ssh.socket"]), &hit), Some(a(&["systemctl", "reset-failed", "--", "ssh.socket"])));
+        assert_eq!(start_limit_reset(&a(&["systemctl", "stop", "ssh.service"]), &hit), None, "only starts");
+        let other = crate::util::Output { code: 1, out: String::new(), err: "Unit x.service not found.".into() };
+        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "x.service"]), &other), None);
+        assert_eq!(start_limit_reset(&a(&["docker", "start", "web"]), &hit), None);
+        assert_eq!(start_reset(&a(&["systemctl", "start", "ssh.service"])), Some(a(&["systemctl", "reset-failed", "--", "ssh.service"])), "rollbacks reset first");
+        assert_eq!(start_reset(&a(&["systemctl", "disable", "ssh.socket"])), None);
+    }
+
+    /// A rename keeps binary content and mode, previews as mv, refuses when the source is gone,
+    /// and rolls back.
+    #[test]
+    fn renames_keep_the_inode_and_roll_back() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/profile.d")).unwrap();
+        let root = Root(dir.clone());
+        root.write_atomic("/etc/profile.d/proxy.sh", &[0xff, 0x00, b'x'], 0o640, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let plan = Plan::new("off", "t").step(Step::Rename { from: "/etc/profile.d/proxy.sh".into(), to: "/etc/profile.d/proxy.sh.ctrlpanel-off".into() });
+        assert!(e.preview(&plan).iter().any(|l| l.text.contains("mv /etc/profile.d/proxy.sh /etc/profile.d/proxy.sh.ctrlpanel-off")));
+        let rec = e.apply(&plan).unwrap();
+        assert!(!root.exists("/etc/profile.d/proxy.sh"));
+        assert_eq!(root.read("/etc/profile.d/proxy.sh.ctrlpanel-off").unwrap(), vec![0xff, 0x00, b'x'], "binary content kept");
+        assert_eq!(root.stat("/etc/profile.d/proxy.sh.ctrlpanel-off").unwrap().mode, 0o640);
+        assert!(e.apply(&plan).unwrap_err().contains("isn't there"));
+        e.rollback(&rec.id).unwrap();
+        assert!(root.exists("/etc/profile.d/proxy.sh") && !root.exists("/etc/profile.d/proxy.sh.ctrlpanel-off"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Changes made within the same second list newest first, however their ids would sort.
+    #[test]
+    fn history_keeps_creation_order_within_one_second() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-hist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let e = Engine::new(Root(dir.clone()), false);
+        // titles chosen so that their ids sort the other way round
+        for t in ["Zulu change", "Mike change", "Alpha change"] {
+            e.apply(&Plan::new(t, "test").step(Step::Mkdir { path: format!("/tmp-{}", t.len()), mode: 0o755 })).unwrap();
+        }
+        let titles: Vec<String> = e.history().into_iter().map(|r| r.title).collect();
+        assert_eq!(titles, vec!["Alpha change", "Mike change", "Zulu change"], "newest first");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An apply over a file edited after the preview is refused and changes nothing; a fresh
+    /// snapshot lets it through. Writing through a symbolic link is refused too.
+    #[test]
+    fn apply_refuses_when_a_file_changed_after_the_preview() {
+        let root = temp_root("stale");
+        root.write_atomic("/etc/a.conf", b"one\n", 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let mut plan = Plan::new("t", "t").step(Step::Write { path: "/etc/a.conf".into(), content: "two\n".into(), mode: 0o644 });
+        e.snapshot(&mut plan);
+        root.write_atomic("/etc/a.conf", b"edited elsewhere\n", 0o644, None).unwrap();
+        let err = e.apply(&plan).unwrap_err();
+        assert!(err.contains("changed after the preview"), "{err}");
+        assert_eq!(root.read_string("/etc/a.conf").unwrap(), "edited elsewhere\n");
+        e.snapshot(&mut plan);
+        e.apply(&plan).unwrap();
+        std::os::unix::fs::symlink("/etc/a.conf", root.p("/etc/link.conf")).unwrap();
+        let link = Plan::new("t", "t").step(Step::Write { path: "/etc/link.conf".into(), content: "x\n".into(), mode: 0o644 });
+        assert!(e.apply(&link).unwrap_err().contains("symbolic link"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Old content with escape sequences and tabs previews inert: no ESC reaches the terminal,
+    /// and tabs become spaces.
+    #[test]
+    fn preview_neutralizes_terminal_escapes() {
+        let root = temp_root("esc");
+        root.write_atomic("/etc/x.conf", b"KEY\tvalue\n\x1b]0;owned\x07\n", 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), true);
+        let plan = Plan::new("t", "t").step(Step::Write { path: "/etc/x.conf".into(), content: "KEY\tnew\n".into(), mode: 0o644 });
+        let lines = e.preview(&plan);
+        assert!(lines.iter().all(|l| !l.text.contains('\x1b') && !l.text.contains('\t')), "{lines:?}");
+        assert!(lines.iter().any(|l| l.text == "+ KEY    new"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+}

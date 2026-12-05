@@ -1,0 +1,16 @@
+## /etc/audit/rules.d/ctrlpanel.rules: auditd records who runs ctrlpanel, who replaces it, and
+## who writes to its change history outside it. Load with: sudo augenrules --load
+## The syscall form below is what auditctl(8) recommends over -w watches. For a package install,
+## use /usr/bin/ctrlpanel. For 32-bit programs too, repeat each rule with arch=b32.
+## The dir= rule fails to load while /var/lib/ctrlpanel doesn't exist (the installer and the
+## packages create it; otherwise: sudo install -d -m 0700 /var/lib/ctrlpanel).
+## The fields: -a always,exit records the call when it returns, every time; arch=b64 is the
+## 64-bit system call table; perm is x (execute), w (write), a (attribute change); key tags
+## the records, so ausearch -k KEY (or aureport -k) finds them.
+## Rule 1, who runs ctrlpanel (an execve of the file):
+-a always,exit -F arch=b64 -F path=/usr/local/bin/ctrlpanel -F perm=x -F key=ctrlpanel-exec
+## Rule 2, who writes to the binary or changes its attributes (a replaced or tampered binary):
+-a always,exit -F arch=b64 -F path=/usr/local/bin/ctrlpanel -F perm=wa -F key=ctrlpanel-binary
+## Rule 3, writes and attribute changes anywhere under the change history (dir= takes in the
+## whole tree). ctrlpanel's own writes are recorded too: the ones to look at have another exe=.
+-a always,exit -F arch=b64 -F dir=/var/lib/ctrlpanel -F perm=wa -F key=ctrlpanel-state

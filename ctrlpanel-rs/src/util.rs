@@ -1,0 +1,524 @@
+//! Shared helpers: sanitizing untrusted text, running commands, formatting, time.
+//!
+//! Every command runs from an argument list (never a shell), with stdin closed, a
+//! timeout, and a fixed locale so the output parses the same everywhere.
+//!
+//! Why these rules:
+//! - An argument list instead of `sh -c` means a unit name, file name or user name that
+//!   contains spaces, quotes or `;` is passed as one argument and can never become shell syntax.
+//! - Closed stdin means a tool that would prompt (a pager, `apt` asking "Do you want to
+//!   continue?", `systemctl` asking for a password) gets end-of-file and fails fast instead of
+//!   hanging the panel while it waits for input nobody can type.
+//! - The timeout ([`CMD_TIMEOUT`]) bounds every call, so one stuck tool (a hung NFS mount
+//!   under `df`, an unreachable D-Bus) can't freeze a view.
+//! - `LC_ALL=C.UTF-8` keeps number formats, dates and messages in one language, because
+//!   callers parse the output (a German `systemctl` says "aktiv", not "active").
+//! - Anything that came from the system and will be drawn on screen goes through
+//!   [`sanitize`] first: file names, unit descriptions and log lines are attacker-controlled
+//!   text on a shared machine, and a terminal executes escape sequences inside them.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long any one external command may run before it is killed. 30 seconds is long enough
+/// for slow but healthy tools (`apt-get -s` on a big system, `journalctl` over weeks of logs)
+/// and short enough that a hung one is noticed. [`run_timeout`] takes a different limit when
+/// a caller needs one.
+pub const CMD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Replace control characters (Unicode Cc: C0, DEL, C1) and bidi controls with U+FFFD, so
+/// an escape sequence hidden in a unit description, log line or file name is drawn as
+/// inert text instead of being interpreted by the terminal. Tabs become spaces.
+pub fn sanitize(s: &str) -> String {
+    // Character by character, so multi-byte UTF-8 (accents, CJK, emoji) passes through intact;
+    // only the dangerous code points are replaced.
+    s.chars()
+        .map(|c| match c {
+            // A tab would move the cursor to the next tab stop and misalign table columns.
+            '\t' => ' ',
+            // is_control() covers C0 (0x00-0x1F, which includes ESC 0x1B, the start of every escape
+            // sequence), DEL (0x7F) and C1 (0x80-0x9F, which includes the single-byte CSI 0x9B that
+            // some terminals accept). The ranges are the bidi embedding/override (U+202A-U+202E) and
+            // isolate (U+2066-U+2069) controls, which reorder how text is displayed and can make a
+            // file name read as something else ("Trojan Source", CVE-2021-42574).
+            c if c.is_control() || matches!(c as u32, 0x202A..=0x202E | 0x2066..=0x2069) => '\u{FFFD}',
+            c => c,
+        })
+        .collect()
+}
+
+/// Split command output into lines, drop the blank ones, and sanitize each, ready to show in a
+/// text pane.
+pub fn sanitize_lines(s: &str) -> Vec<String> {
+    s.lines().filter(|l| !l.trim().is_empty()).map(sanitize).collect()
+}
+
+/// The result of one external command: its exit code and everything it printed.
+/// Output is decoded lossily, so a tool printing invalid UTF-8 (a file name in Latin-1, say)
+/// can't make the panel fail; bad bytes become U+FFFD.
+#[derive(Debug, Clone, Default)]
+pub struct Output {
+    /// Exit code, with the conventions shells use for the cases where there is none:
+    /// 127 the command wasn't found, 126 it couldn't be started, 124 it timed out (as
+    /// `timeout(1)` reports), 128+N it was killed by signal N, and 1 when waiting for it failed.
+    pub code: i32,
+    /// Everything written to stdout.
+    pub out: String,
+    /// Everything written to stderr, or a message ctrlpanel wrote in its place (timed out,
+    /// stopped by a signal, not found).
+    pub err: String,
+}
+
+impl Output {
+    /// Did the command succeed (exit code 0)?
+    pub fn ok(&self) -> bool {
+        self.code == 0
+    }
+
+    /// First non-empty line of stderr (or stdout), sanitized, for status messages.
+    pub fn reason(&self) -> String {
+        // stderr first: that's where tools explain a failure. stdout second, for tools that print
+        // their errors there (`ufw`, some `firewall-cmd` messages).
+        self.err
+            .lines()
+            .chain(self.out.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(sanitize)
+            // Nothing printed at all: the exit code is the only clue.
+            .unwrap_or_else(|| format!("exit {}", self.code))
+    }
+}
+
+/// Run a command with the standard timeout. `argv[0]` is the program (looked up on PATH),
+/// the rest are its arguments, passed as-is with no shell in between.
+pub fn run(argv: &[&str]) -> Output {
+    run_timeout(argv, CMD_TIMEOUT)
+}
+
+/// [`run`] for an argument list made of owned strings (plans store their commands that way,
+/// because they are serialized into the change record).
+pub fn run_owned(argv: &[String]) -> Output {
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    run_timeout(&refs, CMD_TIMEOUT)
+}
+
+/// Run argv with a timeout, capturing stdout and stderr (lossy UTF-8).
+///
+/// stdout and stderr are each read on their own thread while the main thread waits: a
+/// program that fills one pipe's buffer (64 KiB on Linux) blocks until someone reads it, so
+/// reading them one after the other could deadlock with a chatty program. When the timeout
+/// passes the child is killed and reaped, so no zombie is left behind.
+pub fn run_timeout(argv: &[&str], timeout: Duration) -> Output {
+    // Nothing to run: report failure rather than panicking on argv[0].
+    if argv.is_empty() {
+        return Output { code: 1, ..Default::default() };
+    }
+    // The environment is the caller's, plus overrides that make output stable and
+    // non-interactive:
+    // - LC_ALL=C.UTF-8: one language and number format, but still UTF-8 so non-ASCII file names
+    //   and descriptions survive (plain "C" would turn them into escapes or question marks).
+    // - SYSTEMD_COLORS=0, NO_COLOR=1: no ANSI colour codes in output that gets parsed or drawn.
+    // - SYSTEMD_PAGER="" and PAGER=cat: systemctl, journalctl and git would otherwise start
+    //   `less` when they think a human is reading.
+    // - DEBIAN_FRONTEND=noninteractive: apt and dpkg never open a debconf dialog; they take the
+    //   default answers instead of waiting on a closed stdin.
+    let spawned = Command::new(argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LC_ALL", "C.UTF-8")
+        .env("SYSTEMD_COLORS", "0")
+        .env("SYSTEMD_PAGER", "")
+        .env("PAGER", "cat")
+        .env("NO_COLOR", "1")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .spawn();
+    // Spawning fails before anything runs. Map the two common cases to the exit codes a shell
+    // would give, so callers can tell "not installed" (127) from "couldn't run" (126).
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Output { code: 127, out: String::new(), err: format!("{}: command not found", argv[0]) };
+        }
+        Err(e) => return Output { code: 126, out: String::new(), err: format!("{}: {e}", argv[0]) },
+    };
+    // Take ownership of the pipe ends so each reader thread can own one. The expect can't fire:
+    // both were set to Stdio::piped() above.
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let out_t = thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stdout.read_to_end(&mut b);
+        b
+    });
+    let err_t = thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        b
+    });
+    // Poll every 10 ms instead of blocking in wait(): a blocking wait couldn't be interrupted
+    // when the deadline passes. 10 ms adds no noticeable delay to commands that finish quickly.
+    let deadline = Instant::now() + timeout;
+    let code = loop {
+        match child.try_wait() {
+            // Ended by a signal: 128 + its number, as shells report it.
+            Ok(Some(status)) => break status.code().unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0)),
+            // Too slow: kill it (SIGKILL), then wait() to reap it so it doesn't stay a zombie.
+            // 124 is what timeout(1) exits with, a convention scripts and people recognise.
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break 124;
+            }
+            // Still running and still within the deadline.
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            // waitpid itself failed (should not happen for our own child): report a plain failure.
+            Err(_) => break 1,
+        }
+    };
+    // The reader threads finish once the child's end of each pipe closes (it exited or was
+    // killed). A thread that panicked yields an empty buffer instead of taking the panel down.
+    let out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
+    let mut err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
+    // Replace whatever the killed program had written with a clear reason; for a signal, add
+    // one only when the program said nothing itself.
+    if code == 124 {
+        err = format!("{}: timed out after {}s", argv[0], timeout.as_secs());
+    } else if code > 128 && err.trim().is_empty() {
+        err = format!("{}: stopped by signal {}", argv[0], code - 128);
+    }
+    Output { code, out, err }
+}
+
+/// Is `cmd` an executable on PATH (or in the sbin directories a non-root PATH may lack)?
+///
+/// Used to decide which tools a host has (ufw or firewalld, apt or dnf, netplan) before
+/// offering anything that needs them. The extra directories matter because `sudo` and
+/// non-root shells on Debian don't put /usr/sbin and /sbin on PATH, where most
+/// administration tools live.
+pub fn which(cmd: &str) -> bool {
+    let path = std::env::var("PATH").unwrap_or_default();
+    path.split(':')
+        .chain(["/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/bin", "/bin"])
+        .any(|dir| is_executable(&Path::new(dir).join(cmd)))
+}
+
+/// Absolute path of `cmd` from PATH or the sbin directories, or `cmd` unchanged if not found.
+/// Used for commands that must not depend on the caller's PATH (sshd under sudo, systemd-run).
+///
+/// Only absolute PATH entries count: a relative entry (".", "bin") would make the result
+/// depend on the current directory, which an attacker can choose when sudo keeps PATH.
+pub fn bin_path(cmd: &str) -> String {
+    // Already a path (absolute or relative): the caller chose it on purpose.
+    if cmd.contains('/') {
+        return cmd.to_string();
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    path.split(':')
+        .filter(|d| d.starts_with('/'))
+        .chain(["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
+        .map(|d| Path::new(d).join(cmd))
+        .find(|p| is_executable(p))
+        .map(|p| p.to_string_lossy().into_owned())
+        // Not found anywhere: return the bare name, so running it fails with a normal
+        // "command not found" instead of a confusing empty path.
+        .unwrap_or_else(|| cmd.to_string())
+}
+
+/// A regular file with at least one execute bit set. Directories and broken symlinks don't
+/// count; metadata() follows symlinks, so a link to an executable does.
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+/// The whole file as text, or "" when it is missing or unreadable. For /proc and /sys
+/// files and optional configuration, where "not there" simply means "nothing to show".
+pub fn read(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// [`read`] without the leading and trailing whitespace (most /proc and /sys values end with
+/// a newline).
+pub fn read_trim(path: &str) -> String {
+    read(path).trim().to_string()
+}
+
+/// The container this runs in, if any. systemd-detect-virt answers when it is installed;
+/// otherwise the same markers it reads (systemd's src/basic/virt.c): the `container`
+/// variable that nspawn, Podman and LXC pass to the payload (also in PID 1's environment,
+/// which sudo can't strip), /run/host/container-manager and /run/systemd/container, the
+/// WSL kernel release, OpenVZ's /proc/vz, and the files Docker and Podman leave in the image.
+pub fn container_kind() -> Option<String> {
+    // Exit code 127 means systemd-detect-virt isn't installed (minimal images, Alpine), in which
+    // case its answer is ignored and the markers are read directly.
+    let c = run(&["systemd-detect-virt", "--container"]);
+    let read = |p: &str| std::fs::read(p).ok();
+    let exists = |p: &str| Path::new(p).exists();
+    container_from((c.code != 127).then(|| (c.code, c.out.trim())), std::env::var("container").ok().as_deref(), &read, &exists)
+}
+
+/// [`container_kind`] without the system: `detect` is systemd-detect-virt --container's
+/// (exit code, output) when it ran.
+///
+/// Split out so the unit test can feed it any combination of answers, variables and files
+/// without touching the real system. The order matches how much each source is trusted:
+/// systemd-detect-virt, then the `container` variable, then the files.
+fn container_from(detect: Option<(i32, &str)>, var: Option<&str>, read: &dyn Fn(&str) -> Option<Vec<u8>>, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    // A usable answer: trimmed, sanitized (it ends up on screen), and neither empty nor "none".
+    let clean = |k: &str| Some(sanitize(k.trim())).filter(|k| !k.is_empty() && k != "none");
+    // Older systemd (before the image-file checks) misses Docker and Podman images.
+    let image = || exists("/.dockerenv").then(|| "docker".to_string()).or_else(|| exists("/run/.containerenv").then(|| "podman".to_string()));
+    // systemd-detect-virt exits 0 with the container kind on stdout, or prints "none" and
+    // exits non-zero on bare metal and in VMs. Any other result (timed out, crashed) falls
+    // through to the markers.
+    match detect {
+        Some((0, kind)) if clean(kind).is_some() => return clean(kind),
+        Some((_, "none")) => return image(),
+        _ => {}
+    }
+    // A file's content as text, for the marker files below.
+    let text = |p: &str| read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
+    // PID 1's environment: NUL-separated KEY=VALUE pairs. Container managers set container=...
+    // for the payload's init, and unlike our own environment it can't have been cleaned by sudo.
+    let pid1 = read("/proc/1/environ").and_then(|b| b.split(|c| *c == 0).find_map(|kv| kv.strip_prefix(b"container=")).map(|v| String::from_utf8_lossy(v).into_owned()));
+    var.and_then(clean)
+        .or_else(|| text("/run/host/container-manager").as_deref().and_then(clean))
+        .or_else(|| text("/run/systemd/container").as_deref().and_then(clean))
+        .or_else(|| pid1.as_deref().and_then(clean))
+        // WSL kernels carry "microsoft-standard-WSL2" (or "Microsoft" on WSL1) in their release.
+        .or_else(|| text("/proc/sys/kernel/osrelease").filter(|r| r.contains("Microsoft") || r.contains("WSL")).map(|_| "wsl".to_string()))
+        // /proc/vz exists both inside OpenVZ containers and on the OpenVZ host; only the host has
+        // /proc/bc, so "vz without bc" means a container.
+        .or_else(|| (exists("/proc/vz") && !exists("/proc/bc")).then(|| "openvz".to_string()))
+        .or_else(image)
+}
+
+/// systemd-detect-virt's answer ("none" on bare metal), the container kind when it isn't
+/// installed, or "" when nothing tells.
+///
+/// Shown on the dashboard, and used by checks that don't apply in containers (kernel
+/// parameters a container can't change, boot settings it doesn't have).
+pub fn virt() -> String {
+    let v = run(&["systemd-detect-virt"]);
+    if v.code == 127 {
+        return container_kind().unwrap_or_default();
+    }
+    sanitize(v.out.trim())
+}
+
+/// Is the effective user root? Changes need root; the panel still runs read-only without it.
+/// The effective UID is what the kernel checks for permissions, so it is the right one even
+/// when the binary is started through sudo.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The human behind sudo, for audit records.
+pub fn actor() -> String {
+    // sudo sets SUDO_USER to the invoking user. It is only a hint (a root shell can set it to
+    // anything), which is fine for a log line that says who asked for a change; it is never
+    // used for an access decision.
+    let user = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty());
+    // SAFETY: getuid has no preconditions and can't fail. The real UID, not the effective one:
+    // for a setuid binary it is the caller's.
+    let uid = unsafe { libc::getuid() };
+    match user {
+        Some(u) => format!("{} (via sudo)", sanitize(&u)),
+        None => format!("uid {uid}"),
+    }
+}
+
+/// A byte count for people: "512 B", "1.5 KiB", "3.2 GiB". Binary units (1024), as `df -h`
+/// and `du -h` use, so the numbers match what an administrator sees elsewhere.
+pub fn fmt_bytes(n: u64) -> String {
+    let mut f = n as f64;
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if f < 1024.0 || unit == "TiB" {
+            return if unit == "B" { format!("{n} B") } else { format!("{f:.1} {unit}") };
+        }
+        f /= 1024.0;
+    }
+    // The loop always returns on its last unit ("TiB"), so this line is never reached.
+    unreachable!()
+}
+
+/// A duration for people, with the two most significant units: "5m", "3h 12m", "4d",
+/// "4d 6h". Used for uptime and for how long ago something happened.
+pub fn fmt_duration(secs: u64) -> String {
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    match (d, h) {
+        (0, 0) => format!("{m}m"),
+        (0, _) => format!("{h}h {m}m"),
+        (_, 0) => format!("{d}d"),
+        _ => format!("{d}d {h}h"),
+    }
+}
+
+/// Seconds since 1970-01-01 UTC. A clock set before 1970 yields 0 rather than a panic.
+pub fn now_epoch() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Civil date from a Unix timestamp (UTC), Howard Hinnant's algorithm.
+/// Returns (year, month 1-12, day 1-31, hour, minute, second).
+///
+/// Done here instead of pulling in a date crate: the panel only needs UTC timestamps for
+/// change records and file names, and this algorithm (days-from-civil, inverted) is exact
+/// for every date in the proleptic Gregorian calendar. Reference:
+/// <https://howardhinnant.github.io/date_algorithms.html#civil_from_days>
+pub fn civil(epoch: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (epoch / 86400) as i64;
+    let rem = epoch % 86400;
+    // Shift the epoch to 0000-03-01, so leap days fall at the end of the (March-based) year.
+    let z = days + 719_468;
+    // 400-year eras of 146097 days each, the length of the Gregorian cycle.
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    // Year of era (0-399), correcting for the leap years skipped every 100 years and kept every 400.
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    // Month index counted from March (0 = March ... 11 = February); 153 days span five months.
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    // January and February belong to the next calendar year in the March-based count.
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, (rem / 3600) as u32, (rem % 3600 / 60) as u32, (rem % 60) as u32)
+}
+
+/// ISO 8601 UTC timestamp, like 2026-11-24T18:00:00Z, for change records and JSON output.
+pub fn iso_utc(epoch: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil(epoch);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// The same timestamp without separators (20261124T180000Z), safe in file and directory names.
+pub fn compact_utc(epoch: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil(epoch);
+    format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
+}
+
+/// Keep at most `max` chars, ending with an ellipsis when cut.
+///
+/// Counts characters, not bytes, so it never cuts a multi-byte character in half. The
+/// ellipsis takes one of the `max` places.
+pub fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Recursive size of a path in bytes, staying on one filesystem; bounded by `budget` entries.
+///
+/// The disk-usage browser uses it to size each entry of a directory. Sizes are allocated
+/// blocks (st_blocks × 512, as `du` reports), not apparent sizes, so sparse files count for
+/// what they really occupy. Other filesystems are skipped (as `du -x` does), so sizing /
+/// doesn't descend into /proc, /sys or a mounted NAS. The budget caps how many entries are
+/// examined, so one huge tree can't keep the background thread busy for minutes; it is
+/// shared and decremented across calls, which bounds a whole listing.
+pub fn du(path: &Path, budget: &mut usize) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    // symlink_metadata: a symlink counts as itself (a few bytes) and is never followed, so a
+    // link to / can't make the walk loop or leave the starting filesystem.
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.blocks() * 512;
+    }
+    let dev = meta.dev();
+    let mut total = meta.blocks() * 512;
+    // An explicit stack instead of recursion: deep trees (node_modules) can't overflow the
+    // thread's stack.
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            // Out of budget: return the partial total; the caller shows it as a lower bound.
+            if *budget == 0 {
+                return total;
+            }
+            *budget -= 1;
+            let Ok(m) = e.metadata() else { continue };
+            // A mount point: another filesystem, not counted.
+            if m.dev() != dev {
+                continue;
+            }
+            total += m.blocks() * 512;
+            // DirEntry::metadata doesn't follow symlinks, so the is_symlink check is belt and braces.
+            if m.is_dir() && !m.file_type().is_symlink() {
+                stack.push(e.path());
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every way container_from can learn the container kind, and the precedence between them.
+    #[test]
+    fn containers_are_found_without_systemd_detect_virt() {
+        use std::collections::HashMap;
+        let check = |detect: Option<(i32, &str)>, var: Option<&str>, files: &[(&str, &str)]| {
+            let f: HashMap<String, Vec<u8>> = files.iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect();
+            container_from(detect, var, &|p| f.get(p).cloned(), &|p| f.contains_key(p))
+        };
+        // systemd-detect-virt answers when installed; "none" still yields to image files.
+        assert_eq!(check(Some((0, "lxc\n")), None, &[]).as_deref(), Some("lxc"));
+        assert_eq!(check(Some((1, "none")), Some("lxc"), &[]), None);
+        assert_eq!(check(Some((1, "none")), None, &[("/.dockerenv", "")]).as_deref(), Some("docker"));
+        // Not installed (or failing): the markers it reads.
+        assert_eq!(check(None, None, &[]), None);
+        assert_eq!(check(None, Some("systemd-nspawn"), &[]).as_deref(), Some("systemd-nspawn"));
+        assert_eq!(check(None, Some(""), &[("/run/host/container-manager", "systemd-nspawn\n")]).as_deref(), Some("systemd-nspawn"));
+        assert_eq!(check(Some((124, "")), None, &[("/run/systemd/container", "lxc\n")]).as_deref(), Some("lxc"));
+        assert_eq!(check(None, None, &[("/proc/1/environ", "PATH=/bin\0container=podman\0HOME=/")]).as_deref(), Some("podman"));
+        assert_eq!(check(None, None, &[("/proc/1/environ", "PATH=/bin\0HOME=/")]), None);
+        assert_eq!(check(None, None, &[("/proc/sys/kernel/osrelease", "5.15.167.4-microsoft-standard-WSL2\n")]).as_deref(), Some("wsl"));
+        assert_eq!(check(None, None, &[("/proc/sys/kernel/osrelease", "6.12.0-arch1\n")]), None);
+        assert_eq!(check(None, None, &[("/proc/vz", "")]).as_deref(), Some("openvz"));
+        assert_eq!(check(None, None, &[("/proc/vz", ""), ("/proc/bc", "")]), None);
+        assert_eq!(check(None, None, &[("/run/.containerenv", "")]).as_deref(), Some("podman"));
+        // Escape sequences in a marker are drawn inert.
+        assert_eq!(check(None, Some("x\u{1b}[2J"), &[]).as_deref(), Some("x\u{FFFD}[2J"));
+    }
+
+    use super::*;
+
+    /// An OSC title-setting sequence, a tab, a right-to-left override and a C1 CSI are all made
+    /// inert, while ordinary non-ASCII text is kept.
+    #[test]
+    fn sanitize_neutralizes_escapes_and_bidi() {
+        assert_eq!(
+            sanitize("a\x1b]0;PWNED\x07b\tc\u{202e}d\u{9b}e"),
+            "a\u{fffd}]0;PWNED\u{fffd}b c\u{fffd}d\u{fffd}e"
+        );
+        assert_eq!(sanitize("café → ok"), "café → ok");
+    }
+
+    /// The epoch, an arbitrary timestamp, and a leap day in a year divisible by 400.
+    #[test]
+    fn civil_dates() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    /// Byte and duration formatting at unit boundaries, and cutting with an ellipsis.
+    #[test]
+    fn formatting() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(1536), "1.5 KiB");
+        assert_eq!(fmt_duration(3 * 86400 + 7200), "3d 2h");
+        assert_eq!(ellipsize("abcdef", 4), "abc…");
+    }
+}

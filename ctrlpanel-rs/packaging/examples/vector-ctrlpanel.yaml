@@ -1,0 +1,40 @@
+# Vector (vector.dev): send ctrlpanel's audit events from the journal to a SIEM.
+# Each applied, kept, failed or rolled back change is one journal entry with SYSLOG_IDENTIFIER=ctrlpanel
+# and the CTRLPANEL_* fields; CTRLPANEL_JSON holds the whole event.
+#   vector validate packaging/examples/vector-ctrlpanel.yaml
+sources:
+  ctrlpanel_journal:
+    type: journald
+    # only entries whose SYSLOG_IDENTIFIER is ctrlpanel, as journalctl -t ctrlpanel shows them
+    include_matches:
+      SYSLOG_IDENTIFIER:
+        - ctrlpanel
+    # entries from earlier boots too; Vector keeps its place in the journal (a checkpoint), so
+    # nothing is sent twice after a restart
+    current_boot_only: false
+
+transforms:
+  ctrlpanel_events:
+    # remap runs the VRL program in source on each event
+    type: remap
+    inputs:
+      - ctrlpanel_journal
+    # Parse the whole event out of CTRLPANEL_JSON (?? {} gives an empty object when it isn't valid
+    # JSON, so one bad entry doesn't stop the pipeline), and copy three fields to short names.
+    source: |
+      .ctrlpanel = parse_json(.CTRLPANEL_JSON) ?? {}
+      .event = .CTRLPANEL_EVENT
+      .change_id = .CTRLPANEL_CHANGE_ID
+      .actor = .CTRLPANEL_ACTOR
+
+sinks:
+  # Replace with your SIEM's sink: http, splunk_hec_logs, datadog_logs, azure_monitor_logs,
+  # aws_s3, kafka ...
+  siem:
+    # console prints each event, as a JSON line, to standard output: a stand-in until the SIEM's
+    # sink goes here
+    type: console
+    inputs:
+      - ctrlpanel_events
+    encoding:
+      codec: json

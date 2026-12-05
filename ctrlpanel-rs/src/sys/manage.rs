@@ -1,0 +1,784 @@
+//! Changes to accounts, /etc/fstab, packages and firewall rules, each through the system's own
+//! tool (useradd, gpasswd, mount, apt-get/dnf/pacman, ufw/firewall-cmd), as plans with undo.
+//! Tools that rewrite /etc/passwd and friends themselves get a snapshot of those files first,
+//! so a rollback puts them back exactly.
+
+use std::collections::BTreeSet;
+
+use crate::distro::Family;
+use crate::engine::{Plan, Step};
+use crate::security::Ctx;
+use crate::sys::keep;
+
+/// `&[&str]` to owned strings.
+fn owned(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+/// A list typed as words separated by commas or spaces.
+fn list(s: &str) -> Vec<String> {
+    s.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
+}
+
+// ------------------------------------------------------------------------------- accounts
+
+/// The files useradd, userdel, groupdel and friends rewrite, snapshotted before them.
+const ACCOUNT_FILES: [&str; 6] = ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/subuid", "/etc/subgid"];
+
+/// A login or group name useradd accepts everywhere (the Debian default NAME_REGEX, which is
+/// stricter than shadow-utils itself).
+pub fn valid_name(n: &str) -> bool {
+    let mut c = n.chars();
+    n.len() <= 32 && c.next().is_some_and(|f| f.is_ascii_lowercase() || f == '_') && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '_' || x == '-')
+}
+
+/// Snapshot the account files that exist, so a rollback restores them byte for byte, whatever
+/// the tools wrote (gshadow and subuid included).
+fn snapshot(plan: &mut Plan, ctx: &Ctx) {
+    for f in ACCOUNT_FILES {
+        if ctx.exists(f) {
+            plan.steps.push(Step::Snapshot { path: f.into() });
+        }
+    }
+}
+
+/// Every group name in /etc/group.
+fn group_names(ctx: &Ctx) -> BTreeSet<String> {
+    ctx.file("/etc/group").unwrap_or_default().lines().filter_map(|l| l.split(':').next()).filter(|n| !n.is_empty()).map(str::to_string).collect()
+}
+
+/// A user's /etc/passwd fields.
+fn user_line(ctx: &Ctx, name: &str) -> Option<Vec<String>> {
+    ctx.file("/etc/passwd")?.lines().map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>()).find(|f| f.len() >= 7 && f[0] == name)
+}
+
+/// The group that gives sudo rights here: sudo on Debian and Ubuntu, wheel elsewhere.
+pub fn admin_group(ctx: &Ctx) -> String {
+    let g = group_names(ctx);
+    // Debian's sudo group if it exists; elsewhere wheel, unless only sudo exists.
+    if ctx.family == Family::Debian && g.contains("sudo") || !g.contains("wheel") && g.contains("sudo") { "sudo".into() } else { "wheel".into() }
+}
+
+/// The login shells /etc/shells allows.
+pub fn shells(ctx: &Ctx) -> Vec<String> {
+    ctx.file("/etc/shells").unwrap_or_default().lines().map(str::trim).filter(|l| l.starts_with('/')).map(str::to_string).collect()
+}
+
+/// The supplementary groups of `user` from /etc/group.
+pub fn groups_of(ctx: &Ctx, user: &str) -> Vec<String> {
+    ctx.file("/etc/group")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f.len() >= 4 && f[3].split(',').any(|m| m == user)).then(|| f[0].to_string())
+        })
+        .collect()
+}
+
+/// Plan useradd for a new account: a home directory, a shell from /etc/shells, a full name,
+/// supplementary groups (plus the admin group with `admin`). No password is set; that is
+/// passwd's job, so ctrlpanel never handles one.
+pub fn add_user(ctx: &Ctx, name: &str, full: &str, shell: &str, groups: &str, admin: bool) -> Result<Plan, String> {
+    if !valid_name(name) {
+        return Err(format!("{name:?} isn't a valid user name: lower-case letters, digits, _ and -, starting with a letter or _"));
+    }
+    if user_line(ctx, name).is_some() {
+        return Err(format!("{name} already exists"));
+    }
+    // A : would break the passwd line, and a , separates the comment field's subfields.
+    if full.contains([':', ',', '\n']) {
+        return Err("the full name can't contain : or ,".into());
+    }
+    let shell = if shell.is_empty() { "/bin/bash" } else { shell };
+    if !shells(ctx).iter().any(|s| s == shell) {
+        return Err(format!("{shell} isn't in /etc/shells"));
+    }
+    let known = group_names(ctx);
+    let mut gs = list(groups);
+    if admin {
+        gs.push(admin_group(ctx));
+    }
+    gs.sort();
+    gs.dedup();
+    if let Some(g) = gs.iter().find(|g| !known.contains(*g)) {
+        return Err(format!("there is no group {g}"));
+    }
+    let mut plan = Plan::new(format!("Add the user {name}"), "users");
+    snapshot(&mut plan, ctx);
+    let mut argv = owned(&["useradd", "--create-home", "--shell", shell]);
+    if !full.is_empty() {
+        argv.extend(["--comment".into(), full.to_string()]);
+    }
+    if !gs.is_empty() {
+        argv.extend(["--groups".into(), gs.join(",")]);
+    }
+    argv.extend(["--".into(), name.to_string()]);
+    // The undo also removes the home directory useradd created.
+    plan.steps.push(Step::Run { argv, undo: Some(owned(&["userdel", "--remove", "--", name])) });
+    plan.notes.push(format!("{name} has no password yet: set one with `passwd {name}`, or add an SSH key; until then password logins are refused"));
+    if admin {
+        plan.notes.push(format!("{name} can run commands as root with sudo (group {})", admin_group(ctx)));
+    }
+    Ok(plan)
+}
+
+/// Plan userdel for a regular account; root, system accounts and the user running this through
+/// sudo are refused. The home directory stays, so a rollback (the snapshot) brings the account
+/// back whole.
+pub fn delete_user(ctx: &Ctx, name: &str) -> Result<Plan, String> {
+    let f = user_line(ctx, name).ok_or_else(|| format!("no user {name}"))?;
+    let uid: u32 = f[2].parse().unwrap_or(0);
+    if uid == 0 {
+        return Err("the root account (UID 0) can't be deleted here".into());
+    }
+    if uid < ctx.uid_min() {
+        return Err(format!("{name} is a system account (UID {uid}): packages rely on it"));
+    }
+    if std::env::var("SUDO_USER").is_ok_and(|u| u == name) {
+        return Err(format!("{name} is running this ctrlpanel through sudo"));
+    }
+    let mut plan = Plan::new(format!("Delete the user {name}"), "users");
+    snapshot(&mut plan, ctx);
+    plan.steps.push(Step::run(&["userdel", "--", name]));
+    plan.notes.push(format!("the home directory {} and the files {name} owns elsewhere stay; a rollback brings the account back with the same UID ({uid})", f[5]));
+    Ok(plan)
+}
+
+/// Make the user's supplementary groups exactly `groups`: gpasswd adds and deletes the
+/// differences, each with its inverse.
+pub fn set_groups(ctx: &Ctx, name: &str, groups: &str) -> Result<Plan, String> {
+    user_line(ctx, name).ok_or_else(|| format!("no user {name}"))?;
+    let known = group_names(ctx);
+    let want: BTreeSet<String> = list(groups).into_iter().collect();
+    if let Some(g) = want.iter().find(|g| !known.contains(*g)) {
+        return Err(format!("there is no group {g}"));
+    }
+    let have: BTreeSet<String> = groups_of(ctx, name).into_iter().collect();
+    if want == have {
+        return Err("nothing changes".into());
+    }
+    let mut plan = Plan::new(format!("Groups of {name}: {}", if want.is_empty() { "none".into() } else { want.iter().cloned().collect::<Vec<_>>().join(", ") }), "users");
+    for g in want.difference(&have) {
+        plan.steps.push(Step::run_undo(&["gpasswd", "--add", name, g], &["gpasswd", "--delete", name, g]));
+    }
+    for g in have.difference(&want) {
+        plan.steps.push(Step::run_undo(&["gpasswd", "--delete", name, g], &["gpasswd", "--add", name, g]));
+    }
+    let admin = admin_group(ctx);
+    if have.contains(&admin) && !want.contains(&admin) && std::env::var("SUDO_USER").is_ok_and(|u| u == name) {
+        plan.notes.insert(0, format!("you are taking yourself out of {admin}: your next sudo will be refused (this session keeps root)"));
+    }
+    plan.notes.push("group changes apply at the user's next login".into());
+    Ok(plan)
+}
+
+/// Change the login shell: one from /etc/shells, or nologin or /bin/false to stop interactive
+/// logins.
+pub fn set_shell(ctx: &Ctx, name: &str, shell: &str) -> Result<Plan, String> {
+    let f = user_line(ctx, name).ok_or_else(|| format!("no user {name}"))?;
+    let ok = shells(ctx).iter().any(|s| s == shell) || shell.ends_with("/nologin") || shell == "/bin/false";
+    if !ok || !shell.starts_with('/') {
+        return Err(format!("{shell} isn't in /etc/shells (or a nologin shell)"));
+    }
+    if f[6] == shell {
+        return Err("nothing changes".into());
+    }
+    Ok(Plan::new(format!("Shell of {name}: {shell}"), "users").step(Step::run_undo(&["usermod", "--shell", shell, "--", name], &["usermod", "--shell", &f[6], "--", name])))
+}
+
+/// Plan groupadd.
+pub fn add_group(ctx: &Ctx, name: &str) -> Result<Plan, String> {
+    if !valid_name(name) {
+        return Err(format!("{name:?} isn't a valid group name"));
+    }
+    if group_names(ctx).contains(name) {
+        return Err(format!("{name} already exists"));
+    }
+    Ok(Plan::new(format!("Add the group {name}"), "users").step(Step::run_undo(&["groupadd", "--", name], &["groupdel", "--", name])))
+}
+
+/// Plan groupdel for a regular group that is nobody's primary group (groupdel(8) refuses those
+/// too).
+pub fn delete_group(ctx: &Ctx, name: &str) -> Result<Plan, String> {
+    let line = ctx.file("/etc/group").unwrap_or_default().lines().find(|l| l.split(':').next() == Some(name)).map(str::to_string).ok_or_else(|| format!("no group {name}"))?;
+    let gid = line.split(':').nth(2).unwrap_or("");
+    if gid.parse::<u32>().unwrap_or(0) < ctx.uid_min() {
+        return Err(format!("{name} is a system group (GID {gid})"));
+    }
+    if let Some(u) = ctx.file("/etc/passwd").unwrap_or_default().lines().find(|l| l.split(':').nth(3) == Some(gid)) {
+        return Err(format!("{name} is the primary group of {}", u.split(':').next().unwrap_or("")));
+    }
+    let mut plan = Plan::new(format!("Delete the group {name}"), "users");
+    snapshot(&mut plan, ctx);
+    plan.steps.push(Step::run(&["groupdel", "--", name]));
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- fstab
+
+/// One /etc/fstab entry.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Entry {
+    /// Its line in the file, counted from 0, so exactly that line can be removed.
+    pub line: usize,
+    /// The device: a path, UUID=, LABEL=, or host:/path.
+    pub spec: String,
+    /// The mount point ("none" for swap).
+    pub target: String,
+    /// The file system type.
+    pub fstype: String,
+    /// The mount options ("defaults" when the field is missing).
+    pub options: String,
+    /// The dump field (0 when missing).
+    pub dump: String,
+    /// The fsck order: 1 for /, 2 for the others, 0 never (0 when missing).
+    pub pass: String,
+    /// Mounted now (for swap: active).
+    pub mounted: bool,
+}
+
+/// fstab(5): six whitespace-separated fields, `\040` for a space, `#` comments.
+pub fn fstab(text: &str, mounted: &BTreeSet<String>) -> Vec<Entry> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .filter_map(|(n, l)| {
+            let f: Vec<String> = l.split_whitespace().map(|x| x.replace("\\040", " ")).collect();
+            if f.len() < 3 {
+                return None;
+            }
+            let target = f[1].clone();
+            // Swap counts as mounted when its device or file is in /proc/swaps.
+            Some(Entry { line: n, mounted: mounted.contains(&target) || f[2] == "swap" && mounted.contains(&f[0]), spec: f[0].clone(), fstype: f[2].clone(), options: f.get(3).cloned().unwrap_or_else(|| "defaults".into()), dump: f.get(4).cloned().unwrap_or_else(|| "0".into()), pass: f.get(5).cloned().unwrap_or_else(|| "0".into()), target })
+        })
+        .collect()
+}
+
+/// /etc/fstab as it is now, with what is mounted.
+pub fn fstab_now() -> Vec<Entry> {
+    // What is mounted (/proc/self/mounts) and which swap areas are on (/proc/swaps).
+    let mut m: BTreeSet<String> = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(1)).map(|t| t.replace("\\040", " ")).collect();
+    m.extend(std::fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1).filter_map(|l| l.split_whitespace().next()).map(str::to_string));
+    fstab(&std::fs::read_to_string("/etc/fstab").unwrap_or_default(), &m)
+}
+
+/// Mount points that hold the running system: never removed or unmounted from here.
+const SYSTEM_MOUNTS: [&str; 9] = ["/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/proc", "/sys", "/dev"];
+
+/// `findmnt --verify` errors (parse errors count too), from its summary line
+/// "N parse errors, M errors, K warnings".
+fn fstab_errors(out: &str) -> Option<u32> {
+    let l = out.lines().rev().find(|l| l.contains("parse error"))?;
+    let mut parts = l.split(',').map(|p| p.split_whitespace().next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0));
+    Some(parts.next()? + parts.next().unwrap_or(0))
+}
+
+/// Writes /etc/fstab, checked by `findmnt --verify` (it may not report more errors than the
+/// file had before), and reloads systemd's mount units.
+fn fstab_write(ctx: &Ctx, plan: &mut Plan, content: String) {
+    plan.steps.push(Step::Write { path: "/etc/fstab".into(), content, mode: 0o644 });
+    if ctx.have("findmnt") {
+        // The error count now: the check fails only if the new file has more, so a file that already
+        // had errors can still be edited. On failure it prints the [E] lines with their entries.
+        let base = fstab_errors(&ctx.cmd(&["findmnt", "--verify"]).out).unwrap_or(0);
+        // findmnt prints each entry's problems on stdout and the summary on stderr
+        let script = format!(
+            r#"n=$(findmnt --verify 2>&1 >/dev/null | awk -F', ' '/parse error/ {{ split($1, a, " "); split($2, b, " "); n = a[1] + b[1] }} END {{ print n + 0 }}'); [ "$n" -le {base} ] || {{ findmnt --verify 2>/dev/null | awk '/^[^ ]/ {{ t = $0 }} /\[E\]/ {{ sub(/^ *\[E\] */, ""); print t ": " $0 }}' >&2; exit 1; }}"#
+        );
+        plan.steps.push(Step::Check { argv: vec!["sh".into(), "-c".into(), script] });
+    }
+    if ctx.have("systemctl") {
+        plan.after.push(owned(&["systemctl", "daemon-reload"]));
+    }
+}
+
+/// Add an entry (creating the mount point), and mount it now if asked. pass is 2 for local
+/// file systems and 0 for swap, network file systems and tmpfs. Without nofail a failed mount
+/// stops the boot, so that gets a warning.
+pub fn fstab_add(ctx: &Ctx, spec: &str, target: &str, fstype: &str, options: &str, mount: bool) -> Result<Plan, String> {
+    let options = if options.trim().is_empty() { "defaults" } else { options.trim() };
+    if spec.is_empty() || fstype.is_empty() || spec.contains(char::is_whitespace) || fstype.contains(char::is_whitespace) || options.contains(char::is_whitespace) {
+        return Err("give the device (or UUID=, LABEL=, host:/path), the mount point and the type, with no spaces in them".into());
+    }
+    let swap = fstype == "swap";
+    let target = if swap { "none" } else { target.trim() };
+    if !swap && (!target.starts_with('/') || target.contains("..")) {
+        return Err("the mount point is an absolute path".into());
+    }
+    let text = ctx.file("/etc/fstab").unwrap_or_default();
+    let entries = fstab(&text, &BTreeSet::new());
+    if !swap && entries.iter().any(|e| e.target == target) {
+        return Err(format!("/etc/fstab already has {target}"));
+    }
+    let pass = if swap || fstype.starts_with("nfs") || fstype == "cifs" || fstype == "tmpfs" { "0" } else { "2" };
+    // fstab(5) writes a space inside a field as \040.
+    let line = format!("{spec} {} {fstype} {options} 0 {pass}", target.replace(' ', "\\040"));
+    let mut content = text.clone();
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&line);
+    content.push('\n');
+    let mut plan = Plan::new(format!("Add {} to /etc/fstab", if swap { spec } else { target }), "storage");
+    if !swap && !ctx.exists(target) {
+        plan.steps.push(Step::Mkdir { path: target.to_string(), mode: 0o755 });
+    }
+    fstab_write(ctx, &mut plan, content);
+    if mount {
+        plan.steps.push(if swap { Step::run_undo(&["swapon", spec], &["swapoff", spec]) } else { Step::run_undo(&["mount", "--target", target], &["umount", target]) });
+    }
+    if !options.split(',').any(|o| o == "nofail") && !swap && !fstype.starts_with("nfs") {
+        plan.notes.push("without nofail, the machine stops in emergency mode at boot if this can't be mounted".into());
+    }
+    Ok(plan)
+}
+
+/// Remove an entry's line, unmounting it (or turning swap off) first; the system's own mounts
+/// are refused.
+pub fn fstab_remove(ctx: &Ctx, e: &Entry) -> Result<Plan, String> {
+    if SYSTEM_MOUNTS.contains(&e.target.as_str()) {
+        return Err(format!("{} holds the system: edit /etc/fstab (e) if you really mean it", e.target));
+    }
+    let text = ctx.file("/etc/fstab").unwrap_or_default();
+    let content: String = text.lines().enumerate().filter(|(n, _)| *n != e.line).map(|(_, l)| format!("{l}\n")).collect();
+    let mut plan = Plan::new(format!("Remove {} from /etc/fstab", if e.fstype == "swap" { &e.spec } else { &e.target }), "storage");
+    if e.mounted {
+        plan.steps.push(if e.fstype == "swap" { Step::run_undo(&["swapoff", &e.spec], &["swapon", &e.spec]) } else { Step::run_undo(&["umount", &e.target], &["mount", "--target", &e.target]) });
+    }
+    fstab_write(ctx, &mut plan, content);
+    Ok(plan)
+}
+
+/// Write an edited /etc/fstab, with the same check.
+pub fn fstab_edit(ctx: &Ctx, content: &str) -> Plan {
+    let mut plan = Plan::new("Edit /etc/fstab", "storage");
+    fstab_write(ctx, &mut plan, content.to_string());
+    plan
+}
+
+/// Mount or unmount an entry (swapon or swapoff for swap), with the opposite as the undo. The
+/// system's mounts aren't unmounted.
+pub fn mount_toggle(e: &Entry) -> Result<Plan, String> {
+    if SYSTEM_MOUNTS.contains(&e.target.as_str()) && e.mounted {
+        return Err(format!("{} holds the system", e.target));
+    }
+    let swap = e.fstype == "swap";
+    let (on, off): (Vec<String>, Vec<String>) = if swap { (owned(&["swapon", &e.spec]), owned(&["swapoff", &e.spec])) } else { (owned(&["mount", "--target", &e.target]), owned(&["umount", &e.target])) };
+    let what = if swap { e.spec.clone() } else { e.target.clone() };
+    Ok(if e.mounted {
+        Plan::new(format!("{} {what}", if swap { "Turn off swap" } else { "Unmount" }), "storage").step(Step::Run { argv: off, undo: Some(on) })
+    } else {
+        Plan::new(format!("{} {what}", if swap { "Turn on swap" } else { "Mount" }), "storage").step(Step::Run { argv: on, undo: Some(off) })
+    })
+}
+
+// ------------------------------------------------------------------------------- packages
+
+/// Search, install and remove commands, and the dry run that previews them.
+struct Pm {
+    /// The search command.
+    search: Vec<&'static str>,
+    /// Install, without prompting.
+    install: Vec<&'static str>,
+    /// Remove, without prompting.
+    remove: Vec<&'static str>,
+    /// The dry run of an install.
+    sim_install: Vec<&'static str>,
+    /// The dry run of a removal.
+    sim_remove: Vec<&'static str>,
+}
+
+/// The commands of the package manager that is installed: apt, dnf or pacman, in that order.
+/// `--` ends the options, so a package name is never taken for one.
+fn pm(ctx: &Ctx) -> Option<Pm> {
+    if ctx.have("apt-get") {
+        Some(Pm { search: vec!["apt-cache", "search", "--names-only"], install: vec!["apt-get", "install", "-y", "--"], remove: vec!["apt-get", "remove", "-y", "--"], sim_install: vec!["apt-get", "-s", "install", "--"], sim_remove: vec!["apt-get", "-s", "remove", "--"] })
+    } else if ctx.have("dnf") {
+        Some(Pm { search: vec!["dnf", "-q", "search"], install: vec!["dnf", "install", "-y", "--"], remove: vec!["dnf", "remove", "-y", "--"], sim_install: vec!["dnf", "install", "--assumeno", "--"], sim_remove: vec!["dnf", "remove", "--assumeno", "--"] })
+    } else if ctx.have("pacman") {
+        Some(Pm { search: vec!["pacman", "-Ss"], install: vec!["pacman", "-S", "--noconfirm", "--needed", "--"], remove: vec!["pacman", "-R", "--noconfirm", "--"], sim_install: vec!["pacman", "-S", "--print", "--print-format", "%n %v", "--"], sim_remove: vec!["pacman", "-R", "--print", "--print-format", "%n %v", "--"] })
+    } else {
+        None
+    }
+}
+
+/// A package name the three managers accept: letters, digits and + - . _ : @, starting with a
+/// letter or a digit (never an option), at most 128 characters.
+pub fn valid_package(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 128 && p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && p.chars().all(|c| c.is_ascii_alphanumeric() || "+-._:@".contains(c))
+}
+
+/// (name, summary) pairs for a search term.
+pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
+    if term.trim().is_empty() || term.contains(char::is_control) {
+        return Err("type something to search for".into());
+    }
+    let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
+    let mut argv = pm.search.clone();
+    argv.push(term.trim());
+    let o = ctx.cmd(&argv);
+    let mut out = Vec::new();
+    let lines: Vec<&str> = o.out.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        if argv[0] == "pacman" {
+            // core/bash 5.2.037-5 [installed]\n    The GNU Bourne Again shell
+            if !l.starts_with(' ') && let Some(name) = l.split_whitespace().next().and_then(|n| n.rsplit('/').next()) {
+                out.push((name.to_string(), lines.get(i + 1).map(|s| s.trim().to_string()).unwrap_or_default()));
+            }
+        } else if let Some((n, s)) = l.split_once(" - ").or_else(|| l.split_once(" : ")) {
+            // apt prints "name - summary"; dnf prints "name.arch : summary", and the arch is dropped.
+            let name = n.trim().split('.').next().filter(|_| argv[0] == "dnf").unwrap_or(n.trim());
+            if valid_package(name) {
+                out.push((name.to_string(), s.trim().to_string()));
+            }
+        }
+        i += 1;
+    }
+    // A broad term matches thousands; the first 500 are enough to choose from.
+    out.truncate(500);
+    Ok(out)
+}
+
+/// What the package manager's dry run says it would install or remove; Err with its reason
+/// when the dry run itself fails (so the real run would too).
+fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<Vec<String>, String> {
+    let mut argv = sim.to_vec();
+    argv.push(pkg);
+    let o = ctx.cmd(&argv);
+    // dnf's --assumeno answers no and exits 1 after listing the transaction
+    if !o.ok() && !(sim[0] == "dnf" && o.out.contains("Transaction Summary")) {
+        return Err(o.err.lines().chain(o.out.lines()).find(|l| l.starts_with("E:") || l.starts_with("error") || l.starts_with("Error")).map(crate::util::sanitize).unwrap_or_else(|| o.reason()));
+    }
+    let text = format!("{}\n{}", o.out, o.err);
+    // apt: the Inst or Remv lines; pacman --print: "name version" lines; dnf: the indented package
+    // lines of its transaction table.
+    let mut v: Vec<String> = match sim[0] {
+        "apt-get" => text.lines().filter_map(|l| l.strip_prefix(if install { "Inst " } else { "Remv " })).map(|l| l.split(' ').next().unwrap_or("").to_string()).collect(),
+        "pacman" => text.lines().filter(|l| l.split_whitespace().count() == 2).map(|l| l.split(' ').next().unwrap_or("").to_string()).collect(),
+        _ => text.lines().filter(|l| l.starts_with(' ') && l.split_whitespace().count() >= 4).map(|l| l.split_whitespace().next().unwrap_or("").to_string()).filter(|n| valid_package(n)).collect(),
+    };
+    v.retain(|n| !n.is_empty());
+    Ok(v)
+}
+
+/// Plan installing a package. The preview lists what the dry run says comes with it; the undo
+/// removes the package again (what it pulled in stays).
+pub fn install(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
+    if !valid_package(pkg) {
+        return Err(format!("{pkg:?} isn't a package name"));
+    }
+    let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
+    let mut inst = pm.install.clone();
+    inst.push(pkg);
+    let mut rm = pm.remove.clone();
+    rm.push(pkg);
+    let mut plan = Plan::new(format!("Install {pkg}"), "packages").step(Step::run_undo(&inst, &rm));
+    match simulated(ctx, &pm.sim_install, pkg, true) {
+        Ok(pulled) if !pulled.is_empty() => plan.notes.push(format!("installs {} package(s): {}", pulled.len(), pulled.join(" "))),
+        Ok(_) => plan.notes.push(format!("the dry run installs nothing: {pkg} may be installed already, or unknown")),
+        Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
+    }
+    plan.notes.push("a rollback removes the package again; packages it pulled in stay until autoremove".into());
+    Ok(plan)
+}
+
+/// Plan removing a package. The preview lists what else the dry run says goes with it; the undo
+/// installs it again.
+pub fn remove(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
+    if !valid_package(pkg) {
+        return Err(format!("{pkg:?} isn't a package name"));
+    }
+    let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
+    let mut rm = pm.remove.clone();
+    rm.push(pkg);
+    let mut inst = pm.install.clone();
+    inst.push(pkg);
+    let mut plan = Plan::new(format!("Remove {pkg}"), "packages").step(Step::run_undo(&rm, &inst));
+    match simulated(ctx, &pm.sim_remove, pkg, false) {
+        Ok(gone) => {
+            let others: Vec<&str> = gone.iter().map(String::as_str).filter(|g| *g != pkg).collect();
+            if !others.is_empty() {
+                plan.notes.insert(0, format!("also removes what depends on it: {}", others.join(" ")));
+            }
+        }
+        Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
+    }
+    plan.notes.push("a rollback installs it again (the latest version, from the configured repositories); its configuration files stay on disk meanwhile".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- firewall rules
+
+/// One firewall rule, with the commands that add and delete it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Rule {
+    /// as the tool shows it
+    pub text: String,
+    /// the command that adds it, and the one that deletes it
+    pub add: Vec<Vec<String>>,
+    /// the commands that delete it
+    pub del: Vec<Vec<String>>,
+}
+
+/// `ufw show added` prints each rule as the command that added it.
+/// Deleting one is the same command with `delete` after `ufw` (ufw(8)).
+pub fn ufw_rules(out: &str) -> Vec<Rule> {
+    out.lines()
+        .filter_map(|l| l.trim().strip_prefix("ufw "))
+        .map(|r| {
+            let words: Vec<String> = r.split_whitespace().map(str::to_string).collect();
+            let mut add = vec!["ufw".to_string()];
+            add.extend(words.iter().cloned());
+            let mut del = vec!["ufw".to_string(), "delete".to_string()];
+            del.extend(words);
+            Rule { text: r.to_string(), add: vec![add], del: vec![del] }
+        })
+        .collect()
+}
+
+/// firewalld's ports, services and rich rules in the default zone, each as a runtime and a
+/// permanent command.
+pub fn firewalld_rules(ports: &str, services: &str, rich: &str) -> Vec<Rule> {
+    let both = |flag: &str, v: &str| -> Vec<Vec<String>> { vec![vec!["firewall-cmd".into(), format!("{flag}={v}")], vec!["firewall-cmd".into(), "--permanent".into(), format!("{flag}={v}")]] };
+    let mut out = Vec::new();
+    for p in ports.split_whitespace() {
+        out.push(Rule { text: format!("port {p}"), add: both("--add-port", p), del: both("--remove-port", p) });
+    }
+    for s in services.split_whitespace() {
+        out.push(Rule { text: format!("service {s}"), add: both("--add-service", s), del: both("--remove-service", s) });
+    }
+    for r in rich.lines().map(str::trim).filter(|r| !r.is_empty()) {
+        out.push(Rule { text: r.to_string(), add: both("--add-rich-rule", r), del: both("--remove-rich-rule", r) });
+    }
+    out
+}
+
+/// The rules added to the firewall in use (ufw first, then firewalld's default zone), with the
+/// tool's name.
+pub fn fw_rules(ctx: &Ctx) -> Result<(String, Vec<Rule>), String> {
+    if ctx.have("ufw") {
+        let o = ctx.cmd(&["ufw", "show", "added"]);
+        return if o.ok() { Ok(("ufw".into(), ufw_rules(&o.out))) } else { Err(o.reason()) };
+    }
+    if ctx.have("firewall-cmd") {
+        let p = ctx.cmd(&["firewall-cmd", "--list-ports"]);
+        if !p.ok() {
+            return Err(p.reason());
+        }
+        return Ok(("firewalld".into(), firewalld_rules(&p.out, &ctx.cmd(&["firewall-cmd", "--list-services"]).out, &ctx.cmd(&["firewall-cmd", "--list-rich-rules"]).out)));
+    }
+    Err("no ufw or firewalld here".into())
+}
+
+/// The rule for `action` (allow, deny, reject, limit) on `port` (a number, a range like
+/// 6000:6007, or a service name), `proto` (tcp, udp or any) and `from` (any, an address or a
+/// network).
+pub fn fw_rule(tool: &str, action: &str, port: &str, proto: &str, from: &str) -> Result<Rule, String> {
+    let action = action.trim().to_ascii_lowercase();
+    let port = port.trim();
+    let proto = match proto.trim().to_ascii_lowercase().as_str() {
+        "" | "any" => "any".to_string(),
+        p @ ("tcp" | "udp") => p.to_string(),
+        p => return Err(format!("protocol is tcp, udp or any, not {p:?}")),
+    };
+    let from = from.trim();
+    let from = if from.is_empty() || from == "any" { String::new() } else { from.to_string() };
+    // An address, or an address with a prefix length.
+    if !from.is_empty() && from.parse::<std::net::IpAddr>().is_err() && !from.split_once('/').is_some_and(|(a, p)| a.parse::<std::net::IpAddr>().is_ok() && p.parse::<u8>().is_ok_and(|n| n <= 128)) {
+        return Err(format!("{from} isn't an address or a network like 192.0.2.0/24"));
+    }
+    // A port, or a range written low:high (ufw's syntax; firewalld's low-high is made from it).
+    let numeric = port.split(':').all(|p| p.parse::<u16>().is_ok_and(|n| n > 0)) && !port.is_empty();
+    let service = !numeric && !port.is_empty() && port.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !numeric && !service {
+        return Err(format!("{port:?} isn't a port, a range like 6000:6007, or a service name"));
+    }
+    if port.contains(':') && proto == "any" {
+        return Err("a port range needs a protocol (tcp or udp)".into());
+    }
+    match tool {
+        "ufw" => {
+            if !matches!(action.as_str(), "allow" | "deny" | "reject" | "limit") {
+                return Err("the action is allow, deny, reject or limit".into());
+            }
+            let mut words: Vec<String> = vec![action.clone()];
+            if from.is_empty() {
+                words.push(if proto == "any" { port.to_string() } else { format!("{port}/{proto}") });
+            } else {
+                // the order `ufw show added` prints, so the rule is recognized as the same one
+                words.extend(["from".into(), from.clone(), "to".into(), "any".into(), "port".into(), port.to_string()]);
+                if proto != "any" {
+                    words.extend(["proto".into(), proto.clone()]);
+                }
+            }
+            let text = words.join(" ");
+            Ok(ufw_rules(&format!("ufw {text}")).remove(0))
+        }
+        "firewalld" => {
+            if !matches!(action.as_str(), "allow" | "accept" | "deny" | "drop" | "reject") {
+                return Err("the action is allow, deny or reject".into());
+            }
+            // A plain allow becomes ports or a service in the zone; anything with a source address, or a
+            // deny or reject, becomes a rich rule (firewalld.richlanguage(5)).
+            if from.is_empty() && matches!(action.as_str(), "allow" | "accept") {
+                let protos: Vec<&str> = if proto == "any" { vec!["tcp", "udp"] } else { vec![proto.as_str()] };
+                return Ok(if service {
+                    firewalld_rules("", port, "").remove(0)
+                } else {
+                    let ps: Vec<String> = protos.iter().map(|p| format!("{}/{p}", port.replace(':', "-"))).collect();
+                    let mut r = firewalld_rules(&ps.join(" "), "", "");
+                    let first = r.remove(0);
+                    // Protocol "any" is two firewalld ports, tcp and udp, kept together as one rule.
+                    r.into_iter().fold(first, |mut acc, x| {
+                        acc.text = format!("{}, {}", acc.text, x.text);
+                        acc.add.extend(x.add);
+                        acc.del.extend(x.del);
+                        acc
+                    })
+                });
+            }
+            let verdict = match action.as_str() {
+                "allow" | "accept" => "accept",
+                "deny" | "drop" => "drop",
+                _ => "reject",
+            };
+            let fam = if from.contains(':') { "ipv6" } else { "ipv4" };
+            let src = if from.is_empty() { String::new() } else { format!(" source address=\"{from}\"") };
+            let what = if service { format!("service name=\"{port}\"") } else { format!("port port=\"{}\" protocol=\"{}\"", port.replace(':', "-"), if proto == "any" { "tcp" } else { &proto }) };
+            Ok(firewalld_rules("", "", &format!("rule family=\"{fam}\"{src} {what} {verdict}")).remove(0))
+        }
+        t => Err(format!("{t}: rules are managed with ufw or firewalld")),
+    }
+}
+
+/// Add or delete a rule, with the keep timer: a rule can cut off the session.
+pub fn fw_plan(rule: &Rule, add: bool, systemd: bool) -> Plan {
+    let (go, back) = if add { (&rule.add, &rule.del) } else { (&rule.del, &rule.add) };
+    let mut plan = Plan::new(format!("{} the firewall rule {}", if add { "Add" } else { "Delete" }, rule.text), "firewall");
+    // The keep timer runs the opposite commands as shell lines.
+    let revert: Vec<String> = back.iter().map(|a| keep::line(a)).collect();
+    keep::commands(&mut plan, "firewall", &revert, &format!("the firewall rule change ({})", rule.text), systemd);
+    // Each command with its opposite as the undo (for firewalld: runtime and permanent).
+    for (g, b) in go.iter().zip(back) {
+        plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
+    }
+    plan
+}
+
+/// Account, fstab, package and firewall plans against temporary trees and scripted output.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsys::Root;
+
+    /// A temporary root holding these files, unique to this test and process.
+    fn tree(tag: &str, files: &[(&str, &str)]) -> Root {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-manage-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = Root(dir);
+        for (p, c) in files {
+            root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
+        }
+        root
+    }
+
+    /// Two regular users, root and a system account.
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/sh\n";
+    /// alice is in sudo and adm, bob in adm; team has no members.
+    const GROUP: &str = "root:x:0:\nsudo:x:27:alice\nadm:x:4:alice,bob\nalice:x:1000:\nbob:x:1001:\nteam:x:1500:\n";
+
+    /// A Debian context with the account files above.
+    fn users() -> Ctx {
+        let root = tree("users", &[("/etc/passwd", PASSWD), ("/etc/group", GROUP), ("/etc/shadow", "root:*:1::::::\n"), ("/etc/shells", "/bin/sh\n/bin/bash\n/usr/bin/fish\n"), ("/etc/login.defs", "UID_MIN 1000\n")]);
+        Ctx::fake(root, Family::Debian, &[])
+    }
+
+    /// Name rules, the admin group, useradd's exact command and undo, refusals, gpasswd's
+    /// differences, shells and groups.
+    #[test]
+    fn accounts() {
+        let ctx = users();
+        assert!(valid_name("carol") && valid_name("_svc") && !valid_name("Carol") && !valid_name("1x") && !valid_name("a b") && !valid_name(""));
+        assert_eq!(admin_group(&ctx), "sudo");
+        assert_eq!(groups_of(&ctx, "alice"), ["sudo", "adm"]);
+        let p = add_user(&ctx, "carol", "Carol C", "/usr/bin/fish", "adm", true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Snapshot { path } if path == "/etc/passwd"));
+        let Some(Step::Run { argv, undo: Some(u) }) = p.steps.last() else { panic!() };
+        assert_eq!(argv.join(" "), "useradd --create-home --shell /usr/bin/fish --comment Carol C --groups adm,sudo -- carol");
+        assert_eq!(u.join(" "), "userdel --remove -- carol");
+        assert!(add_user(&ctx, "alice", "", "", "", false).is_err() && add_user(&ctx, "dave", "", "/bin/zsh", "", false).is_err() && add_user(&ctx, "dave", "", "", "nope", false).is_err());
+        assert!(delete_user(&ctx, "root").is_err() && delete_user(&ctx, "bin").is_err());
+        assert!(delete_user(&ctx, "bob").unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, undo: None } if argv.join(" ") == "userdel -- bob")));
+        let g = set_groups(&ctx, "alice", "adm, team").unwrap();
+        let cmds: Vec<String> = g.steps.iter().filter_map(|s| if let Step::Run { argv, .. } = s { Some(argv.join(" ")) } else { None }).collect();
+        assert_eq!(cmds, ["gpasswd --add alice team", "gpasswd --delete alice sudo"]);
+        assert!(set_groups(&ctx, "alice", "sudo,adm").is_err(), "nothing changes");
+        assert!(set_shell(&ctx, "bob", "/bin/bash").is_ok() && set_shell(&ctx, "bob", "/bin/sh").is_err() && set_shell(&ctx, "bob", "/tmp/x").is_err());
+        assert!(add_group(&ctx, "ops").is_ok() && add_group(&ctx, "team").is_err());
+        assert!(delete_group(&ctx, "team").is_ok() && delete_group(&ctx, "bob").is_err() && delete_group(&ctx, "adm").is_err());
+    }
+
+    /// fstab parsing (\040, swap counted as mounted), an add with mkdir, check, reload and mount,
+    /// refusals, a removal that turns swap off, and findmnt's error counts.
+    #[test]
+    fn fstab_entries_and_plans() {
+        let text = "# /etc/fstab\nUUID=abc / ext4 errors=remount-ro 0 1\n/swap.img none swap sw 0 0\n//nas/share /mnt/my\\040share cifs credentials=/root/c,nofail 0 0\n";
+        let root = tree("fstab", &[("/etc/fstab", text)]);
+        let ctx = Ctx::fake(root, Family::Debian, &[("findmnt --verify", 0, "\n0 parse errors, 0 errors, 1 warning\n"), ("systemctl", 0, "")]);
+        let mounted: BTreeSet<String> = ["/".to_string(), "/swap.img".to_string()].into();
+        let e = fstab(text, &mounted);
+        assert_eq!(e.len(), 3);
+        assert_eq!((e[2].target.as_str(), e[2].fstype.as_str(), e[2].mounted), ("/mnt/my share", "cifs", false));
+        assert!(e[1].mounted, "active swap counts as mounted");
+        let p = fstab_add(&ctx, "tmpfs", "/mnt/scratch", "tmpfs", "size=64m,nofail", true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Mkdir { path, .. } if path == "/mnt/scratch"));
+        assert!(matches!(&p.steps[1], Step::Write { content, .. } if content.ends_with("tmpfs /mnt/scratch tmpfs size=64m,nofail 0 0\n")));
+        assert!(matches!(&p.steps[2], Step::Check { argv } if argv[2].contains("-le 0")));
+        assert!(matches!(p.steps.last(), Some(Step::Run { argv, .. }) if argv.join(" ") == "mount --target /mnt/scratch"));
+        assert_eq!(p.after, [owned(&["systemctl", "daemon-reload"])]);
+        assert!(fstab_add(&ctx, "UUID=x", "/", "ext4", "", false).is_err() && fstab_add(&ctx, "UUID=x", "rel", "ext4", "", false).is_err());
+        assert!(fstab_remove(&ctx, &e[0]).is_err(), "the root file system stays");
+        let r = fstab_remove(&ctx, &e[1]).unwrap();
+        assert!(matches!(&r.steps[0], Step::Run { argv, .. } if argv.join(" ") == "swapoff /swap.img"));
+        assert!(matches!(&r.steps[1], Step::Write { content, .. } if !content.contains("swap.img") && content.contains("my\\040share")));
+        assert_eq!(fstab_errors("findmnt: x\n\n1 parse error, 3 errors, 3 warnings\n"), Some(4));
+        assert_eq!(fstab_errors("\n0 parse errors, 0 errors, 0 warnings\n"), Some(0));
+        assert!(mount_toggle(&e[1]).unwrap().title.starts_with("Turn off swap"));
+    }
+
+    /// Search, install with what comes with it, removal with what depends on it, and package name
+    /// rules.
+    #[test]
+    fn packages() {
+        let ctx = Ctx::fake(Root::default(), Family::Debian, &[("apt-get", 0, ""), ("apt-cache search --names-only sl", 0, "sl - Correct you if you type `sl' by mistake\nslop - select\n"), ("apt-get -s install -- sl", 0, "Inst libgpm2 (1.20)\nInst sl (5.02)\nConf sl (5.02)\n"), ("apt-get -s remove -- cron", 0, "Remv ubuntu-server [1]\nRemv cron [3.0]\n")]);
+        assert_eq!(search(&ctx, "sl").unwrap()[0], ("sl".to_string(), "Correct you if you type `sl' by mistake".to_string()));
+        let p = install(&ctx, "sl").unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "apt-get install -y -- sl" && u.join(" ") == "apt-get remove -y -- sl"));
+        assert!(p.notes[0].contains("libgpm2 sl"));
+        assert!(remove(&ctx, "cron").unwrap().notes[0].contains("ubuntu-server"));
+        assert!(install(&ctx, "-rf").is_err() && install(&ctx, "a b").is_err() && valid_package("libstdc++6") && valid_package("python3.12"));
+    }
+
+    /// ufw rules round-trip through `ufw show added`; firewalld ports, protocol any, and rich rules;
+    /// a delete plan carries the keep timer.
+    #[test]
+    fn firewall_rules() {
+        let r = ufw_rules("Added user rules (see 'ufw status' for running firewall):\nufw allow 22/tcp\nufw allow from 10.0.0.0/8 to any port 9100 proto tcp\n");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1].del[0].join(" "), "ufw delete allow from 10.0.0.0/8 to any port 9100 proto tcp");
+        assert_eq!(fw_rule("ufw", "allow", "8080", "tcp", "").unwrap().add[0].join(" "), "ufw allow 8080/tcp");
+        assert_eq!(fw_rule("ufw", "deny", "22", "tcp", "192.0.2.0/24").unwrap().add[0].join(" "), "ufw deny from 192.0.2.0/24 to any port 22 proto tcp");
+        assert!(fw_rule("ufw", "allow", "6000:6007", "any", "").is_err() && fw_rule("ufw", "allow", "22;rm", "tcp", "").is_err() && fw_rule("ufw", "nuke", "22", "", "").is_err() && fw_rule("ufw", "allow", "22", "tcp", "nothost").is_err());
+        let f = fw_rule("firewalld", "allow", "8080", "any", "").unwrap();
+        assert_eq!(f.add.iter().map(|a| a.join(" ")).collect::<Vec<_>>(), ["firewall-cmd --add-port=8080/tcp", "firewall-cmd --permanent --add-port=8080/tcp", "firewall-cmd --add-port=8080/udp", "firewall-cmd --permanent --add-port=8080/udp"]);
+        let rich = fw_rule("firewalld", "allow", "22", "tcp", "192.0.2.7").unwrap();
+        assert_eq!(rich.add[1].join(" "), r#"firewall-cmd --permanent --add-rich-rule=rule family="ipv4" source address="192.0.2.7" port port="22" protocol="tcp" accept"#);
+        let plan = fw_plan(&r[0], false, true);
+        assert!(plan.keep.is_some());
+        assert!(matches!(plan.steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv.join(" ") == "ufw delete allow 22/tcp" && u.join(" ") == "ufw allow 22/tcp"));
+    }
+}

@@ -1,0 +1,286 @@
+//! systemd services, timers and sockets: state, enablement, sandboxing exposure score,
+//! start/stop/restart/enable/disable through the change engine, and a jump to the logs.
+
+use std::collections::HashMap;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Color;
+use ratatui::text::Line;
+
+use crate::app::{Act, Loader, Shared, View};
+use crate::engine::{Plan, Step};
+use crate::sys::startup::{self, UnitAction, UnitFile};
+use crate::sys::systemd::{self, Timer, Unit};
+use crate::ui::*;
+
+/// The sub-views, cycled with v.
+const SUBS: [&str; 3] = ["Services", "Timers", "Sockets"];
+
+/// The Services section: services, timers or sockets with their state, enablement and
+/// sandboxing exposure, and the actions on them.
+#[derive(Default)]
+pub struct Services {
+    /// Which sub-view is shown (an index into SUBS).
+    sub: usize,
+    /// The table of the current sub-view.
+    table: TableView,
+    /// Loads services or sockets in the background.
+    units: Loader<Result<Vec<Unit>, String>>,
+    /// Loads timers in the background.
+    timers: Loader<Result<Vec<Timer>, String>>,
+    /// Scores every service's sandboxing with `systemd-analyze security`, which is slow, once.
+    expo: Loader<HashMap<String, (f64, String)>>,
+    /// Exposure score (0 to 10, lower is better) and label per service.
+    exposure: HashMap<String, (f64, String)>,
+    /// The services or sockets last loaded.
+    data_units: Vec<Unit>,
+    /// The timers last loaded.
+    data_timers: Vec<Timer>,
+    /// Why nothing can be listed (no systemd, say), shown instead of the table.
+    err: Option<String>,
+    /// f: show only failed units.
+    failed_only: bool,
+    /// How many services have failed, for the sidebar badge.
+    failed: usize,
+}
+
+/// Color for an ACTIVE state: green up, red failed, yellow in between.
+fn active_color(a: &str) -> Color {
+    match a {
+        "active" => GREEN,
+        "failed" => RED,
+        "activating" | "deactivating" | "reloading" => YELLOW,
+        _ => DIM,
+    }
+}
+
+/// Color for systemd-analyze security's exposure labels, from SAFE and OK to EXPOSED and
+/// UNSAFE.
+fn exposure_color(label: &str) -> Color {
+    match label {
+        "OK" | "SAFE" => GREEN,
+        "MEDIUM" => YELLOW,
+        "EXPOSED" | "UNSAFE" => RED,
+        _ => DIM,
+    }
+}
+
+impl Services {
+    /// Load the current sub-view in the background, or say why systemd can't be asked.
+    fn load(&mut self) {
+        self.err = None;
+        if let Err(e) = systemd::available() {
+            self.err = Some(e);
+            return;
+        }
+        let kind = if self.sub == 2 { "socket" } else { "service" };
+        if self.sub == 1 {
+            self.timers.start(systemd::timers);
+        } else {
+            self.units.start(move || systemd::units(kind));
+        }
+    }
+
+    /// Refill the table from the loaded data, honoring the failed-only filter.
+    fn rebuild(&mut self) {
+        if self.sub == 1 {
+            let rows = self.data_timers.iter().map(|t| TRow::new(t.unit.clone(), vec![t.unit.clone(), t.next.clone(), t.last.clone(), t.activates.clone()])).collect();
+            self.table.set_rows(rows);
+            return;
+        }
+        let rows = self
+            .data_units
+            .iter()
+            // units that are only referenced (load state not-found) aren't installed: skip them
+            .filter(|u| u.load != "not-found" && (!self.failed_only || u.active == "failed"))
+            .map(|u| {
+                let (score, label) = self.exposure.get(&u.name).map(|(s, l)| (format!("{s:.1}"), l.clone())).unwrap_or_default();
+                TRow::new(u.name.clone(), vec![u.name.clone(), u.active.clone(), u.sub.clone(), u.enabled.replace("enabled-runtime", "runtime"), if score.is_empty() { String::new() } else { format!("{score} {label}") }, u.description.clone()])
+                    .color(1, active_color(&u.active))
+                    .color(2, active_color(&u.active))
+                    .color(3, if u.enabled.starts_with("enabled") { FG } else { DIM })
+                    .color(4, exposure_color(&label))
+            })
+            .collect();
+        self.table.set_rows(rows);
+    }
+
+    /// The selected row's unit name.
+    fn selected_unit(&self) -> Option<String> {
+        self.table.selected().map(|r| r.key.clone())
+    }
+
+    /// Offer start, stop, restart, enable or disable for the selected unit. A start or stop is
+    /// undone by its opposite; a restart can't be taken back. Enabling and disabling go through
+    /// the Startup section's plans, so both sections follow the same rules.
+    fn action(&self, verb: &str) -> Act {
+        let Some(u) = self.selected_unit() else { return Act::None };
+        if !systemd::valid_unit(&u) {
+            return Act::warn("unexpected unit name");
+        }
+        if verb == "enable" || verb == "disable" {
+            // Same rules as the Startup section: core units, templates, static units, risk notes.
+            // Ask systemd for the current state (the list may be stale), so the undo is right.
+            let uf = match startup::lookup_unit(&u) {
+                Ok(x) => x,
+                Err(e) => match self.data_units.iter().find(|x| x.name == u) {
+                    Some(x) => UnitFile { name: x.name.clone(), kind: u.rsplit('.').next().unwrap_or("").into(), state: x.enabled.clone(), active: x.active.clone(), ..Default::default() },
+                    None => return Act::warn(e),
+                },
+            };
+            return Act::plan(startup::unit_plan(&crate::fsys::Root::default(), &uf, if verb == "enable" { UnitAction::Enable } else { UnitAction::Disable }));
+        }
+        let step = match verb {
+            "start" => Step::run_undo(&["systemctl", "start", &u], &["systemctl", "stop", &u]),
+            "stop" => Step::run_undo(&["systemctl", "stop", &u], &["systemctl", "start", &u]),
+            _ => Step::run(&["systemctl", "restart", &u]),
+        };
+        let mut plan = Plan::new(format!("{} {u}", capitalize(verb)), "services").step(step);
+        if (verb == "stop" || verb == "restart") && (u.starts_with("ssh") || u.starts_with("sshd")) {
+            plan.notes.push("this is the SSH server: open sessions usually survive, but new logins fail while it is stopped".into());
+        }
+        if verb == "stop" && matches!(u.as_str(), "systemd-journald.service" | "dbus.service" | "systemd-logind.service") {
+            plan.notes.push("core system service: stopping it can break logins or logging".into());
+        }
+        Act::Confirm(plan)
+    }
+}
+
+/// The word with its first letter in upper case.
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+impl View for Services {
+    /// The section's name.
+    fn name(&self) -> &'static str {
+        "Services"
+    }
+
+    /// Load the current sub-view, and score sandboxing in the background the first time.
+    fn activate(&mut self, _sh: &Shared) {
+        self.load();
+        if self.exposure.is_empty() && !self.expo.busy() {
+            self.expo.start(systemd::exposure_all);
+        }
+    }
+
+    /// Pick up loaded units, timers or exposure scores; the failed count also goes to the sidebar.
+    fn poll(&mut self, sh: &Shared) {
+        if let Some(r) = self.units.poll() {
+            match r {
+                Ok(v) => {
+                    if self.sub == 0 {
+                        self.failed = v.iter().filter(|u| u.active == "failed").count();
+                        sh.summary.borrow_mut().failed_units = Some(self.failed);
+                    }
+                    self.data_units = v;
+                    self.rebuild();
+                }
+                Err(e) => self.err = Some(e),
+            }
+        }
+        if let Some(r) = self.timers.poll() {
+            match r {
+                Ok(v) => {
+                    self.data_timers = v;
+                    self.rebuild();
+                }
+                Err(e) => self.err = Some(e),
+            }
+        }
+        if let Some(e) = self.expo.poll() {
+            self.exposure = e;
+            self.rebuild();
+        }
+    }
+
+    /// The sub-view tabs and the table, or the reason nothing can be listed.
+    fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
+        let extra = if self.failed_only { "failed only" } else { "" };
+        crate::views::tabs(f, t, &SUBS, self.sub, extra);
+        if let Some(e) = &self.err {
+            placeholder(f, body, SUBS[self.sub], e, RED);
+            return;
+        }
+        let loading = if self.units.busy() || self.timers.busy() { format!(" {}", spinner()) } else { String::new() };
+        if self.sub == 1 {
+            self.table.render(f, body, &format!("Timers{loading}"), &["TIMER", "NEXT", "LAST", "ACTIVATES"], &[Constraint::Percentage(35), Constraint::Length(14), Constraint::Length(14), Constraint::Min(20)], true);
+        } else {
+            let title = format!("{}{}{}", SUBS[self.sub], loading, if self.expo.busy() { "  (scoring sandboxing…)" } else { "" });
+            self.table.render(
+                f,
+                body,
+                &title,
+                &["UNIT", "ACTIVE", "SUB", "ENABLED", "EXPOSURE", "DESCRIPTION"],
+                &[Constraint::Percentage(30), Constraint::Length(10), Constraint::Length(9), Constraint::Length(9), Constraint::Length(13), Constraint::Min(20)],
+                true,
+            );
+        }
+    }
+
+    /// v switches sub-view, f toggles failed-only, s/x/r start, stop and restart (not for timers),
+    /// e/d enable and disable, l jumps to the logs, Enter shows details.
+    fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
+        if self.table.nav(k.code) {
+            return Act::None;
+        }
+        match k.code {
+            KeyCode::Char('v') => {
+                self.sub = (self.sub + 1) % SUBS.len();
+                self.table = TableView::default();
+                self.load();
+                Act::None
+            }
+            KeyCode::Char('f') => {
+                self.failed_only = !self.failed_only;
+                self.rebuild();
+                Act::None
+            }
+            KeyCode::Char('s') if self.sub != 1 => self.action("start"),
+            KeyCode::Char('x') if self.sub != 1 => self.action("stop"),
+            KeyCode::Char('r') if self.sub != 1 => self.action("restart"),
+            KeyCode::Char('e') => self.action("enable"),
+            KeyCode::Char('d') => self.action("disable"),
+            KeyCode::Char('l') => {
+                // for a timer, the logs of the unit it activates
+                let u = if self.sub == 1 { self.table.selected().and_then(|r| r.cells.get(3).cloned()) } else { self.selected_unit() };
+                Act::Goto(crate::views::LOGS, u)
+            }
+            KeyCode::Enter => {
+                let Some(u) = self.selected_unit() else { return Act::None };
+                let mut lines = vec![heading("State")];
+                lines.extend(crate::views::kv_lines(&systemd::show(&u)));
+                if u.ends_with(".service") {
+                    lines.push(Line::from(""));
+                    lines.push(heading("Sandboxing (systemd-analyze security, worst items first)"));
+                    lines.extend(crate::views::plain(&systemd::exposure_detail(&u), YELLOW));
+                }
+                lines.push(Line::from(""));
+                lines.push(heading("Unit file and drop-ins"));
+                lines.extend(crate::views::plain(&systemd::cat(&u), FG));
+                Act::Detail(u, lines)
+            }
+            _ => Act::None,
+        }
+    }
+
+    /// The keys of this section.
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("l", "logs"), ("f", "failed"), ("v", "view")]
+    }
+
+    /// The current table, for the / filter.
+    fn table(&mut self) -> Option<&mut TableView> {
+        Some(&mut self.table)
+    }
+
+    /// The number of failed services, in red, after the sidebar label.
+    fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
+        (self.failed > 0).then(|| (format!("{}✗", self.failed), RED))
+    }
+}
