@@ -1,1 +1,677 @@
-# AIP-LinuxControlPanel
+# AIP Linux Control Panel
+
+**ctrlpanel**: a Linux control panel for the terminal. It shows the system's internals in one
+place and runs every change through a single engine that previews it, validates it, records it
+and can roll it back.
+
+![The Security section: 99 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
+
+| At a glance | |
+|---|---|
+| **Version** | 0.6.0 |
+| **Language** | Rust 2024 edition, Rust 1.88 or newer, [ratatui](https://ratatui.rs) on a patched crossterm |
+| **Runs on** | Linux with systemd (Debian/Ubuntu tested, RHEL family partly tested, Arch untested) |
+| **Footprint** | one binary of about 3 MB; no daemon, no agent, no listening port |
+| **Privilege model** | read-only without root; changes need `sudo` |
+| **License** | MIT |
+
+The source lives in [`ctrlpanel-rs/`](ctrlpanel-rs/). This page explains why the tool exists and
+how it works. The full reference (every key, command, check and limit) is
+[`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md).
+
+## Contents
+
+- [Why this exists](#why-this-exists)
+- [What you get](#what-you-get)
+- [How it works](#how-it-works)
+  - [Architecture](#architecture)
+  - [The read path](#the-read-path)
+  - [The write path: one change engine](#the-write-path-one-change-engine)
+  - [Lockout protection](#lockout-protection)
+  - [Untrusted input](#untrusted-input)
+  - [The hardening audit](#the-hardening-audit)
+  - [Persistence, loader hijacks and rootkit indicators](#persistence-loader-hijacks-and-rootkit-indicators)
+  - [Audit trail and SIEM](#audit-trail-and-siem)
+- [Screenshots](#screenshots)
+- [Quick start](#quick-start)
+- [Platform support](#platform-support)
+- [Known limits](#known-limits)
+- [Repository layout](#repository-layout)
+- [Documentation](#documentation)
+- [License](#license)
+
+## Why this exists
+
+Administering a Linux host well means holding a lot of state in your head, and most of the
+tools that change that state give you no safety net. ctrlpanel was built to close five gaps.
+
+**1. The state is scattered.** "What starts on this machine?" is a question with more than
+twenty answers: systemd units and timers, template instances, SysV scripts, cron, `@reboot`,
+anacron, `at`, `rc.local`, `modules-load.d`, systemd generators, udev rules, `/etc/ld.so.preload`,
+`profile.d`, `sshrc`, motd scripts, NetworkManager dispatcher and cloud-init hooks, lingering
+users, desktop autostart, and VMs and containers with a restart policy. Those are the same places
+MITRE ATT&CK lists under [Persistence (TA0003)](https://attack.mitre.org/tactics/TA0003/), and
+each has its own file format and precedence rules. ctrlpanel reads all of them into one view, and
+does the same for processes, services, sockets, mounts, accounts, packages and the kernel.
+
+**2. Changes are fire-and-forget.** The usual workflow is edit, reload, hope. There is no
+preview, no automatic undo when the new config fails validation, and no record of who changed
+what. On a remote host, one bad `sshd_config` edit or a firewall enabled without the SSH port
+open locks you out.
+
+**3. Audit and remediation live in different tools.** Compliance scanners report and leave the
+fixing to you; configuration management fixes, but needs an inventory, a pipeline and a
+playbook. On a single host over SSH (an incident, a lab, a Proxmox node, a box you just
+inherited) you want both, with the safety guarantees of configuration management.
+
+**4. Web panels add attack surface.** A browser-based control panel is another listening
+service, another session store and another authentication path on every host. ctrlpanel is a
+terminal UI that runs inside the SSH session you already have. Nothing listens, nothing runs
+when you are not using it, and without root it cannot change anything.
+
+**5. The tool has to be trustworthy on a host that may not be.** An admin tool reads attacker-
+controllable text all day: unit descriptions, log lines, file names, process command lines. It
+must not hand that text to a shell or let it drive the terminal, and on a possibly compromised
+host it should not trust libc to tell it the truth.
+
+The design principles that follow from that:
+
+| Principle | How ctrlpanel applies it |
+|---|---|
+| One path for every write | Every change, from restarting a service to a hardening fix, is a `Plan` executed by `src/engine.rs`. Nothing in the collectors (`src/sys/`) changes the system by itself. |
+| Fail safe | A failed validation, verification or reload undoes the completed steps in reverse. Lockout-prone changes revert on their own unless you confirm them. |
+| Least privilege | Read-only without root. Environment variable values are hidden in process details; files that look like private keys are listed but never shown or edited. |
+| Complete audit trail | An undo manifest per change, a JSON-lines log, and a structured journal entry for every applied, kept, failed or rolled back change. |
+| Defense in depth | Validate (`sshd -t`), then verify the effective value (`sshd -T`), then reload; cross-check `/proc` and loader state with direct system calls. |
+| No shell | Commands run as argv vectors; arguments with control characters are refused. |
+
+## What you get
+
+Twelve fixed sections plus one section per piece of server software found on the host. Jump
+with the number keys, cycle with `Tab`, filter any list with `/`, `?` for help.
+
+| Key | Section | What you see | What you can do |
+|---|---|---|---|
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, failed units, recent journal errors, hardening score | set host name, time zone, NTP |
+| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets | TERM, KILL, HUP |
+| 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, jump to logs |
+| 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters |
+| 5 | Logs | the journal, colored by priority | filter by priority, unit, kernel, boot; follow live |
+| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall | edit IPv4 settings through the owning tool, add or delete firewall rules |
+| 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab` | add or remove fstab entries (checked with `findmnt --verify`), mount, swap |
+| 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins | add, delete, lock, unlock, set groups and shell |
+| 9 | Packages | pending updates (security flagged), installed packages, search | refresh, upgrade, security-only upgrade, install, remove |
+| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; change history | fix one, fix a reviewed selection, roll back any change |
+| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
+| = | Clean-up | what each task would free, with candidates | run a task with the distribution's own tool |
+| | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
+
+Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`,
+`startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
+`--json` and `--dry-run`. See [Quick start](#quick-start).
+
+## How it works
+
+### Architecture
+
+```mermaid
+flowchart LR
+    subgraph Host["Linux host"]
+        K["/proc, /sys, /etc<br/>systemd, journal<br/>package database"]
+        T["system tools<br/>systemctl, sshd, ufw,<br/>apt / dnf / pacman, netplan ..."]
+    end
+
+    subgraph CP["ctrlpanel (one process, your SSH session)"]
+        C["Collectors<br/>src/sys/*<br/>read-only"]
+        V["TUI views<br/>src/views/*"]
+        CLI["CLI<br/>src/main.rs"]
+        P["Plan builders<br/>security, startup, apps,<br/>net, users, cleanup"]
+        E["Change engine<br/>src/engine.rs"]
+    end
+
+    subgraph State["Audit state (root only)"]
+        M["/var/lib/ctrlpanel/changes/ID/<br/>undo manifest + backups"]
+        L["/var/lib/ctrlpanel/changes.log<br/>JSON lines"]
+        J["journal<br/>SYSLOG_IDENTIFIER=ctrlpanel"]
+    end
+
+    K --> C
+    T -- "argv, no shell" --> C
+    C --> V
+    C --> CLI
+    V --> P
+    CLI --> P
+    P -- "Plan" --> E
+    E -- "files, sysctls, argv commands" --> Host
+    E --> M
+    E --> L
+    E --> J
+    J -. "Vector, rsyslog, Fluent Bit,<br/>Elastic, Splunk agents" .-> SIEM[("SIEM")]
+```
+
+The binary is split into a read side and a write side, and only the write side can change the
+host. The TUI and the CLI share the same collectors and the same plan builders, so `ctrlpanel fix
+ssh-x11` and pressing `f` on that check in the panel produce the identical plan.
+
+### The read path
+
+Collectors in `src/sys/` read the kernel's own interfaces wherever they can: processes,
+namespaces, capabilities and memory maps from `/proc`; sockets from `/proc/net` (so `ss` isn't
+needed); devices and modules from `/sys`. Where a tool is the authority on effective
+configuration, ctrlpanel asks the tool instead of parsing its files: `sshd -T` for SSH,
+`systemd-analyze security` for unit sandboxing, `modprobe --showconfig` for module blocks,
+`auditctl -l` for loaded audit rules, `nginx -T` and friends for apps. When it does parse files it
+follows the documented precedence, for example [sysctl.d(5)](https://www.freedesktop.org/software/systemd/man/latest/sysctl.d.html):
+`/etc` beats `/run` and `/usr/lib` per file name, the last assignment wins, explicit keys beat
+globs.
+
+External commands run as argument vectors with a 30-second default time limit (so one hung NFS
+mount can't freeze the panel), never through a shell, with a fixed locale, and their output is
+decoded lossily so a Latin-1 file name can't break a view.
+
+### The write path: one change engine
+
+Every write the program makes is a `Plan`: a title, a source (a check id, a view, a clean-up
+task), an ordered list of `Step`s, commands to run after success (reloads), risk notes for the
+preview, an optional keep-or-revert guard, and the content hashes of every file it touches.
+
+```rust
+// src/engine.rs (abridged)
+pub enum Step {
+    Write { path, content, mode },      // atomic, keeps SELinux label and ACL
+    Remove { path }, Delete { path }, Snapshot { path },
+    Chmod { path, mode }, Chown { path, uid, gid },
+    Sysctl { key, value },
+    Run { argv, undo },                  // a command and, optionally, its inverse
+    Check { argv },                      // must succeed: sshd -t, visudo -c, nginx -t
+    Verify { argv, expect },             // must report the intended value: sshd -T
+    Mkdir { .. }, Symlink { .. }, Unlink { .. }, Rename { .. },
+    Guard { argv }, Signal { .. },
+}
+```
+
+Each step kind knows how to describe itself in the preview, how to apply itself, and what to
+record so a rollback can reverse it. The lifecycle:
+
+```mermaid
+flowchart TD
+    A["Preview<br/>exact commands, a diff for every file,<br/>risk notes. Nothing has changed yet."] --> B{"Any file changed<br/>since the preview?"}
+    B -- yes --> R1["Refuse: stale preview"]
+    B -- no --> C["Take the lock<br/>/var/lib/ctrlpanel/lock"]
+    C --> G0{"Guarded change?<br/>firewall, sshd, network"}
+    G0 -- yes --> T["Guard step: arm a transient<br/>systemd timer that reverts<br/>the change on its own"]
+    G0 -- no --> D
+    T --> D["For each step: save the manifest<br/>naming the step, back up, act"]
+    D --> E{"Check and Verify<br/>steps pass?"}
+    E -- no --> U["Undo completed steps<br/>in reverse order"]
+    E -- yes --> F["Run reloads"]
+    F --> G{"Reloads OK?"}
+    G -- no --> U
+    G -- yes --> I["Record: applied"]
+    U --> X["Record: failed"]
+    I --> H{"Guarded?"}
+    H -- no --> Z["Done. Roll back any time<br/>from history or the CLI"]
+    H -- yes --> K["180 s countdown<br/>confirm from a NEW session"]
+    K -- "k: keep it" --> I2["Stop the timer<br/>Record: kept"]
+    K -- "r: roll back now" --> RB["Record: rolled_back"]
+    K -- "timeout or<br/>session lost" --> U2["Timer reverts it without ctrlpanel<br/>history: undone by its safety timer"]
+```
+
+The details that make this trustworthy:
+
+1. **Preview is exact.** The preview shows the literal argv of every command and a unified diff
+   of every file. It is built from the same `Plan` that will be applied, not a separate
+   description. The preview text itself is sanitized (see [Untrusted input](#untrusted-input)).
+2. **Stale-preview guard.** When the preview is built, the engine hashes every file the plan
+   touches. If any of them changed by the time you press `y`, apply refuses.
+3. **One change at a time.** Apply and rollback hold `/var/lib/ctrlpanel/lock`. A second
+   ctrlpanel waits up to 15 seconds, then refuses and changes nothing.
+4. **Atomic writes.** Files are written to a temp file, fsynced, renamed over the original and the
+   directory is fsynced. The SELinux label and POSIX ACL of the replaced file are kept (cron, for
+   one, refuses `/etc/crontab` once it loses its `system_cron_spool_t` label).
+5. **Validate, then verify.** A `Check` step proves the new config parses (`sshd -t`). A `Verify`
+   step proves it took effect (`sshd -T` reports `x11forwarding no`). If an earlier include file
+   overrides the value, the change is undone rather than silently doing nothing.
+6. **Crash-safe record.** The undo manifest in `/var/lib/ctrlpanel/changes/<id>/` (mode 0700) is
+   saved before every step, naming the step in progress. A change cut off by `kill -9` or a power
+   loss shows up in the history as *interrupted* and can still be rolled back.
+7. **Signals.** If the SSH session drops mid-apply (SIGHUP) the change finishes and is recorded
+   before ctrlpanel exits. Ctrl-C stops between steps and undoes what was done.
+8. **Honest rollback.** File undo records carry the SHA-256 of what the change wrote, so rolling
+   back a file that someone edited afterwards tells you so. Steps that are one-way by nature
+   (package upgrades, clean-up deletions, signals, `kexec_load_disabled=1`) are flagged in the
+   preview, and a change made only of those can't be "rolled back".
+
+Here is the preview for a single SSH hardening fix. Note the drop-in file, the validate and verify
+steps, the reload, and the warnings about what will break:
+
+![Fix preview for ssh-x11: drop-in file, sshd -t, sshd -T, reload, and risk notes](ctrlpanel-rs/screenshots/20-fix-preview.png)
+
+### Lockout protection
+
+The changes that can cut off your own session get extra guards:
+
+- **SSH settings** go to `/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf` when `sshd_config`
+  includes that directory, otherwise to a marked block at the top of `sshd_config`. Either way they
+  win, because [sshd uses the first value it reads](https://man.openbsd.org/sshd_config).
+- **`PermitRootLogin no`** is refused unless another sudo/wheel/admin account can actually log in.
+- **The firewall fix** allows SSH's port first, lists the listening ports that will be blocked,
+  then starts a transient systemd timer before enabling ufw or firewalld. You have 180 seconds to
+  confirm from a *new* SSH session. If you don't, or your session drops, the timer turns the
+  firewall back off with no help from ctrlpanel.
+- **sshd config edits** from the Apps section and **stopping SSH or networking** from Startup arm
+  the same kind of timer. **Interface changes** in Network wait to be kept the same way.
+- **Startup refuses** to disable or mask core units (journald, logind, D-Bus, udev).
+- **Bulk fixes never include** anything with lockout or breakage risk: SSH root login, the
+  firewall, USB storage, IP forwarding, strict reverse-path filtering, kexec, `/dev/shm` noexec,
+  world-writable files and others are fixed one at a time.
+- **PAM is never changed.**
+
+![A firewall fix waiting for confirmation, with a systemd timer as the dead man's switch](ctrlpanel-rs/screenshots/hardening/13-firewall-keep-or-roll-back.png)
+
+### Untrusted input
+
+- **No shell anywhere.** Every external command is an argv vector. CLI arguments that contain
+  control characters are refused.
+- **Terminal escape sanitizing.** Unit descriptions, log lines, file names, process command lines
+  and the old file content shown in a diff all pass through `util::sanitize`, which replaces C0
+  and C1 control characters (ESC, DEL, the single-byte CSI `0x9B`) and the Unicode bidi override
+  and isolate controls (U+202A..U+202E, U+2066..U+2069) used in "Trojan Source"
+  ([CVE-2021-42574](https://nvd.nist.gov/vuln/detail/CVE-2021-42574)). A hostile file name can't
+  repaint the screen or make one path read as another.
+- **Hardened terminal input.** crossterm 0.29.0 is vendored with a small parser fix
+  ([`vendor/crossterm-0.29.0.ctrlpanel.patch`](ctrlpanel-rs/vendor/crossterm-0.29.0.ctrlpanel.patch)):
+  a malformed mouse or terminal report no longer swallows every key that follows, `q` included.
+- **sudoedit-style editing.** App config edits open a private copy in your `$EDITOR` as the user
+  who ran sudo, read it back without following links, then go through the normal preview.
+- **Secrets stay hidden.** Environment variable values are not shown; files that look like
+  private keys are listed but never displayed or edited.
+- **Ctrl-letter chords do nothing** (except Ctrl-C and Ctrl-U in a form), so a habitual Ctrl-D or
+  Ctrl-Y can't act as `d` or `y`.
+
+### The hardening audit
+
+The audit comes first; fixing is a separate, explicit step. Each of the 99 checks reports PASS,
+FAIL, WARN (correct now but not pinned for the next boot, or the reverse), INFO, N/A (with the
+reason) or ERROR (couldn't tell, usually needs root). The score weights high, medium and low
+severity 3:2:1, and a warning counts half.
+
+| Area | Checks | Examples |
+|---|---:|---|
+| SSH server | 20 | root login, empty passwords, X11 forwarding, ciphers/MACs/KEX against CIS lists (post-quantum `mlkem768x25519` kept), host key permissions |
+| Kernel | 16 | `kptr_restrict`, Yama ptrace scope, unprivileged eBPF, kexec, TIOCSTI, AppArmor or SELinux |
+| Network stack | 11 | forwarding, ICMP redirects, source routing, reverse-path filtering, SYN cookies, IPv6 router advertisements |
+| Kernel modules | 9 | rare filesystems and protocols, USB storage, autoload helper, modprobe.d hooks, hidden modules |
+| File permissions | 9 | `/etc/passwd`, `/etc/shadow`, cron directories, world-writable files, setuid inventory |
+| Accounts and login | 9 | empty passwords, extra UID 0, password aging, umask, `TMOUT`, system account shells |
+| Services | 7 | host firewall active, Avahi, CUPS, rpcbind, SNMP, legacy clear-text servers, time sync |
+| Loader and rootkit indicators | 6 | `/etc/ld.so.preload`, `LD_PRELOAD` in settings and sudo, library search path, hidden processes |
+| Logging and audit | 5 | auditd running, audit rules, persistent journal, sudo log |
+| Updates | 3 | automatic security updates, pending security updates, crypto policy not LEGACY |
+| Mounts | 2 | `/dev/shm` options, `/tmp` |
+| Boot | 2 | GRUB password, `grub.cfg` permissions |
+
+Things that make it accurate rather than noisy:
+
+- **References are sourced, not invented.** CIS control numbers and DISA STIG IDs come from the
+  [ComplianceAsCode](https://github.com/ComplianceAsCode/content) control files (CIS Ubuntu 24.04,
+  CIS Debian 12, CIS RHEL 9, Ubuntu 24.04 STIG, RHEL 9 STIG) at a pinned commit, plus the
+  [KSPP recommended settings](https://kspp.github.io/Recommended_Settings). Where CIS and the STIG
+  disagree, the check follows CIS and says what the STIG wants.
+- **Running value vs boot value.** sysctl checks compare the live value with what
+  `systemd-sysctl` will apply at boot, so "fixed until the next reboot" shows as WARN.
+- **Container awareness.** Inside a container, kernel, module, audit, MAC and clock settings
+  belong to the host, so those checks are N/A instead of "fixing" the wrong machine.
+- **Router awareness.** IP forwarding is N/A on hosts that route for Docker, Podman, Proxmox,
+  libvirt, LXD, Incus, Kubernetes, Tailscale or WireGuard.
+- **Minimal fixes.** sysctl fixes write only the wrong keys to
+  `/etc/sysctl.d/99-zz-ctrlpanel-hardening.conf` and warn if a later file would override them.
+
+`ctrlpanel audit --json` emits `{root, container, score, checks[]}` where each check carries
+`id`, `title`, `category`, `severity`, `status`, `detail`, `fixable`, `bulk` and `refs` (`cac`,
+`cis_u24`, `cis_d12`, `cis_r9`, `stig_u24`, `stig_r9`, `other`). It exits 2 when anything fails,
+so it works as a CI or golden-image gate.
+
+### Persistence, loader hijacks and rootkit indicators
+
+For incident responders the Startup and Kernel sections double as a live-response triage view.
+
+- **Persistence inventory.** Startup enumerates every location listed in
+  [Why this exists](#why-this-exists), including the less obvious ones that commodity tooling
+  skips: systemd generators, udev `RUN` rules, `sshrc`, motd scripts, NetworkManager dispatcher
+  and cloud-init hooks, lingering users, Podman quadlets and container restart policies. Together they
+  cover the Linux locations behind ATT&CK's
+  [T1543](https://attack.mitre.org/techniques/T1543/) (system services),
+  [T1053](https://attack.mitre.org/techniques/T1053/) (scheduled jobs),
+  [T1037](https://attack.mitre.org/techniques/T1037/) (boot and logon scripts) and
+  [T1546](https://attack.mitre.org/techniques/T1546/) (event-triggered execution). Any listed item
+  can be turned off with a recorded, reversible change.
+- **Dynamic linker hijacking ([T1574.006](https://attack.mitre.org/techniques/T1574/006/)).**
+  A library that hooks libc can hide itself from any program that reads through libc, this one
+  included. So `/etc/ld.so.preload`, ctrlpanel's own memory map and the `/proc` listing are also
+  read with direct system calls and compared against the libc view. `LD_PRELOAD` and `LD_AUDIT`
+  are searched in shell profiles, unit files, `EnvironmentFile=`, sudoers and running processes.
+- **Kernel modules and rootkits ([T1547.006](https://attack.mitre.org/techniques/T1547/006/),
+  [T1014](https://attack.mitre.org/techniques/T1014/)).** Modules missing from `/proc/modules` or
+  `/sys/module`, loaded modules without a file, module files `depmod` doesn't know, modprobe.d
+  `install` and `remove` lines that run commands, a replaced autoload helper (`kernel.modprobe`),
+  and taint flags nothing accounts for. A rootkit that removes itself from both lists (Diamorphine
+  does) still leaves the taint.
+- **Honest wording.** A rootkit that hooks system calls can hide from all of this, so the checks
+  say what they compared rather than declaring the host "clean".
+
+`ctrlpanel preload --json` and `ctrlpanel modules --json` run the same logic headless and exit 2
+on an alert. Each finding carries a `level` (`alert`, `review`, `info`), a `kind`, the location and
+the reason, so they can run from a systemd timer and ship to the same pipeline as the audit.
+
+### Audit trail and SIEM
+
+Every applied, kept, failed or rolled back change becomes a journal entry with
+`SYSLOG_IDENTIFIER=ctrlpanel`, facility authpriv, and structured fields:
+
+| Field | Values |
+|---|---|
+| `CTRLPANEL_EVENT` | `applied`, `kept`, `failed`, `rolled_back` |
+| `CTRLPANEL_CHANGE_ID` | the change id, also the directory name under `/var/lib/ctrlpanel/changes/` |
+| `CTRLPANEL_ACTOR` | `name (via sudo)` or `uid N` |
+| `CTRLPANEL_JSON` | the whole event |
+
+```bash
+journalctl -t ctrlpanel -o json | jq -c '{t: .__REALTIME_TIMESTAMP, ev: .CTRLPANEL_EVENT, who: .CTRLPANEL_ACTOR, id: .CTRLPANEL_CHANGE_ID}'
+```
+
+Shipping and watching it:
+
+- [`packaging/examples/vector-ctrlpanel.yaml`](ctrlpanel-rs/packaging/examples/vector-ctrlpanel.yaml)
+  reads those entries with Vector's journald source and parses `CTRLPANEL_JSON`; swap the console
+  sink for your SIEM's. Any journal shipper works the same way.
+- [`packaging/examples/ctrlpanel.rules`](ctrlpanel-rs/packaging/examples/ctrlpanel.rules) gives
+  auditd three syscall rules: every execution of the binary, writes to the binary, and writes
+  under `/var/lib/ctrlpanel` (tampering with the change history).
+- [`packaging/examples/sudoers-ctrlpanel-audit`](ctrlpanel-rs/packaging/examples/sudoers-ctrlpanel-audit)
+  lets members of a `secaudit` group run the read-only `audit`, `history` and `startup` commands
+  as root, and nothing else.
+
+Detections worth building on top: any `failed` or `rolled_back` event; an `applied` event for a
+guarded change with no matching `kept` for the same `CTRLPANEL_CHANGE_ID` within a few minutes
+(the session was lost and the safety timer undid it); a change outside a maintenance window; an
+actor who isn't an administrator; and writes under `/var/lib/ctrlpanel` by any process other than
+ctrlpanel. Details in [`docs/DEPLOY.md`](ctrlpanel-rs/docs/DEPLOY.md#audit-trail-and-siem).
+
+## Screenshots
+
+All screenshots come from the project's end-to-end test containers (Ubuntu 26.10 and 24.04 under
+systemd-nspawn, with demo entries created for the capture). The full sets are in
+[`ctrlpanel-rs/screenshots/`](ctrlpanel-rs/screenshots/).
+
+### Seeing the system
+
+<table>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/01-dashboard.png" alt="Dashboard"><br><b>Dashboard.</b> Host, load, CPU, memory with PSI, disks, failed units and recent journal errors.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/03-process-internals.png" alt="Process internals"><br><b>Process internals.</b> cgroup, every namespace compared with PID 1, seccomp, NoNewPrivs, capabilities, sockets.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/04-services.png" alt="Services"><br><b>Services.</b> State, enablement and the <code>systemd-analyze security</code> exposure score per unit.</td>
+<td><img src="ctrlpanel-rs/screenshots/06-startup-at-boot.png" alt="Startup at boot"><br><b>Startup, at boot.</b> Every unit that starts at boot with this boot's start time.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/09-startup-scheduled.png" alt="Scheduled startup"><br><b>Startup, scheduled.</b> Timers, cron, anacron, <code>at</code> jobs and cron.daily scripts in one list.</td>
+<td><img src="ctrlpanel-rs/screenshots/10-startup-guests.png" alt="VMs and containers"><br><b>VMs and containers.</b> Proxmox, libvirt, LXC, Incus, Docker and Podman guests that start with the host.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/12-logs.png" alt="Logs"><br><b>Logs.</b> The journal colored by priority, filterable by unit, kernel and boot.</td>
+<td><img src="ctrlpanel-rs/screenshots/13-network-listening.png" alt="Listening sockets"><br><b>Listening sockets.</b> Owner process and whether each port is reachable from the network.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/17-kernel.png" alt="Kernel"><br><b>Kernel.</b> Taint, LSMs, lockdown, Secure Boot, mitigations, modules and sysctls.</td>
+<td><img src="ctrlpanel-rs/screenshots/15-users.png" alt="Users"><br><b>Users.</b> Password state, privileged groups and why they matter, sudo rules, SSH keys.</td>
+</tr>
+</table>
+
+### Changing it safely
+
+<table>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/19-security-check.png" alt="Check detail"><br><b>Check detail.</b> Evidence, why it matters, the fix, and CIS/STIG references.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/21-bulk-preview.png" alt="Bulk fix preview"><br><b>Bulk fix preview.</b> A reviewed selection of low-risk fixes merged into one plan.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png" alt="Stopping SSH preview"><br><b>Stopping SSH from Startup.</b> The preview warns, and a keep timer guards the session.</td>
+<td><img src="ctrlpanel-rs/screenshots/apps/04-app-nginx-edit-preview.png" alt="nginx edit preview"><br><b>App config edit.</b> An nginx edit previewed with its diff, <code>nginx -t</code> and reload.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/net/04-net-form-preview.png" alt="Netplan change preview"><br><b>Network change.</b> A netplan change previewed with its check, apply and keep timer.</td>
+<td><img src="ctrlpanel-rs/screenshots/23-history.png" alt="Change history"><br><b>Change history.</b> Every change with its source, actor and state; Enter rolls one back.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/hardening/17-rollback-preview.png" alt="Rollback preview"><br><b>Rollback preview.</b> Rollbacks are previewed like any other change.</td>
+<td><img src="ctrlpanel-rs/screenshots/24-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> What each task would free, measured before anything runs.</td>
+</tr>
+</table>
+
+### Detection and response views
+
+<table>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/13-kernel-preload.png" alt="Preload"><br><b>Kernel, Preload.</b> Preload libraries and <code>LD_PRELOAD</code> in settings and running programs (planted test artifacts).</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/12-kernel-could-load.png" alt="Could load"><br><b>Kernel, Could load.</b> Every module that could load and what blocks it.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/apps/15-security-loader-checks.png" alt="Loader checks"><br><b>Loader and rootkit checks.</b> The audit's view of the same indicators.</td>
+<td><img src="ctrlpanel-rs/screenshots/hardening/22-audit-json.png" alt="audit --json"><br><b><code>ctrlpanel audit --json</code>.</b> Machine-readable output for a SIEM or CI gate.</td>
+</tr>
+</table>
+
+<details>
+<summary><b>Every screenshot</b> (click to expand)</summary>
+
+**Sections** ([`screenshots/`](ctrlpanel-rs/screenshots/), Ubuntu 26.10)
+
+| | | |
+|---|---|---|
+| ![](ctrlpanel-rs/screenshots/01-dashboard.png) Dashboard | ![](ctrlpanel-rs/screenshots/02-processes.png) Processes | ![](ctrlpanel-rs/screenshots/03-process-internals.png) Process internals |
+| ![](ctrlpanel-rs/screenshots/04-services.png) Services | ![](ctrlpanel-rs/screenshots/05-service-details.png) Service details | ![](ctrlpanel-rs/screenshots/06-startup-at-boot.png) Startup, at boot |
+| ![](ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png) Stop SSH preview | ![](ctrlpanel-rs/screenshots/08-startup-apps.png) Startup, apps and scripts | ![](ctrlpanel-rs/screenshots/09-startup-scheduled.png) Startup, scheduled |
+| ![](ctrlpanel-rs/screenshots/10-startup-guests.png) VMs and containers | ![](ctrlpanel-rs/screenshots/11-startup-boot.png) Boot | ![](ctrlpanel-rs/screenshots/12-logs.png) Logs |
+| ![](ctrlpanel-rs/screenshots/13-network-listening.png) Listening sockets | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage | ![](ctrlpanel-rs/screenshots/15-users.png) Users |
+| ![](ctrlpanel-rs/screenshots/16-packages.png) Packages | ![](ctrlpanel-rs/screenshots/17-kernel.png) Kernel | ![](ctrlpanel-rs/screenshots/18-security.png) Security |
+| ![](ctrlpanel-rs/screenshots/19-security-check.png) Check detail | ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix preview | ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Bulk preview |
+| ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall preview | ![](ctrlpanel-rs/screenshots/23-history.png) History | ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up |
+| ![](ctrlpanel-rs/screenshots/25-help.png) Help | | |
+
+**Network, hardening and audit** ([`screenshots/hardening/`](ctrlpanel-rs/screenshots/hardening/), Ubuntu 24.04)
+
+| | | |
+|---|---|---|
+| ![](ctrlpanel-rs/screenshots/hardening/01-network-interfaces.png) Interfaces | ![](ctrlpanel-rs/screenshots/hardening/02-network-listening.png) Listening | ![](ctrlpanel-rs/screenshots/hardening/03-network-connections.png) Connections |
+| ![](ctrlpanel-rs/screenshots/hardening/04-network-routes-dns.png) Routes and DNS | ![](ctrlpanel-rs/screenshots/hardening/05-network-firewall-off.png) Firewall off | ![](ctrlpanel-rs/screenshots/hardening/06-security-checks.png) Checks |
+| ![](ctrlpanel-rs/screenshots/hardening/07-security-problems.png) Problems only | ![](ctrlpanel-rs/screenshots/hardening/08-check-detail-network.png) Network check | ![](ctrlpanel-rs/screenshots/hardening/09-fix-preview-sysctl.png) sysctl fix preview |
+| ![](ctrlpanel-rs/screenshots/hardening/10-check-detail-ssh.png) SSH check | ![](ctrlpanel-rs/screenshots/hardening/11-bulk-fix-preview.png) Bulk fix preview | ![](ctrlpanel-rs/screenshots/hardening/12-firewall-fix-preview.png) Firewall fix preview |
+| ![](ctrlpanel-rs/screenshots/hardening/13-firewall-keep-or-roll-back.png) Keep or roll back | ![](ctrlpanel-rs/screenshots/hardening/14-firewall-kept.png) Firewall kept | ![](ctrlpanel-rs/screenshots/hardening/15-network-firewall-on.png) Firewall on |
+| ![](ctrlpanel-rs/screenshots/hardening/16-history.png) History | ![](ctrlpanel-rs/screenshots/hardening/17-rollback-preview.png) Rollback preview | ![](ctrlpanel-rs/screenshots/hardening/18-rolled-back.png) Rolled back |
+| ![](ctrlpanel-rs/screenshots/hardening/20-audit.png) `audit` | ![](ctrlpanel-rs/screenshots/hardening/21-audit-fail-only.png) `audit --fail-only` | ![](ctrlpanel-rs/screenshots/hardening/22-audit-json.png) `audit --json` |
+| ![](ctrlpanel-rs/screenshots/hardening/23-history-cli.png) `history` | ![](ctrlpanel-rs/screenshots/hardening/24-journal-record.png) Journal record | ![](ctrlpanel-rs/screenshots/hardening/25-checks-markdown.png) `checks --markdown` |
+
+**Apps, loader and modules** ([`screenshots/apps/`](ctrlpanel-rs/screenshots/apps/), Ubuntu 24.04 with nginx and HAProxy)
+
+| | | |
+|---|---|---|
+| ![](ctrlpanel-rs/screenshots/apps/01-app-nginx-overview.png) nginx overview | ![](ctrlpanel-rs/screenshots/apps/02-app-nginx-config.png) nginx config files | ![](ctrlpanel-rs/screenshots/apps/03-app-nginx-file.png) A config file |
+| ![](ctrlpanel-rs/screenshots/apps/04-app-nginx-edit-preview.png) Edit preview | ![](ctrlpanel-rs/screenshots/apps/05-app-nginx-edit-applied.png) Edit applied | ![](ctrlpanel-rs/screenshots/apps/06-app-nginx-effective.png) `nginx -T` |
+| ![](ctrlpanel-rs/screenshots/apps/07-app-nginx-logs.png) nginx log | ![](ctrlpanel-rs/screenshots/apps/08-app-sshd-overview.png) sshd overview | ![](ctrlpanel-rs/screenshots/apps/09-app-sshd-edit-preview.png) sshd edit preview |
+| ![](ctrlpanel-rs/screenshots/apps/10-app-sshd-keep-or-roll-back.png) sshd keep or roll back | ![](ctrlpanel-rs/screenshots/apps/11-app-sshd-rolled-back.png) sshd rolled back | ![](ctrlpanel-rs/screenshots/apps/12-kernel-could-load.png) Could load |
+| ![](ctrlpanel-rs/screenshots/apps/13-kernel-preload.png) Preload | ![](ctrlpanel-rs/screenshots/apps/14-kernel-preload-detail.png) Preload detail | ![](ctrlpanel-rs/screenshots/apps/15-security-loader-checks.png) Loader checks |
+| ![](ctrlpanel-rs/screenshots/apps/16-history.png) History | ![](ctrlpanel-rs/screenshots/apps/20-apps.png) `apps` | ![](ctrlpanel-rs/screenshots/apps/21-apps-show-nginx.png) `apps show nginx` |
+| ![](ctrlpanel-rs/screenshots/apps/22-apps-check.png) `apps check` | ![](ctrlpanel-rs/screenshots/apps/23-preload.png) `preload` | ![](ctrlpanel-rs/screenshots/apps/24-modules.png) `modules` |
+
+**Network interfaces** ([`screenshots/net/`](ctrlpanel-rs/screenshots/net/), netplan, systemd-networkd and NetworkManager)
+
+| | | |
+|---|---|---|
+| ![](ctrlpanel-rs/screenshots/net/01-net-interfaces.png) Interfaces | ![](ctrlpanel-rs/screenshots/net/02-net-details-netplan.png) netplan details | ![](ctrlpanel-rs/screenshots/net/03-net-form.png) The form |
+| ![](ctrlpanel-rs/screenshots/net/04-net-form-preview.png) Form preview | ![](ctrlpanel-rs/screenshots/net/05-net-keep-or-roll-back.png) Keep or roll back | ![](ctrlpanel-rs/screenshots/net/06-net-kept.png) Kept |
+| ![](ctrlpanel-rs/screenshots/net/07-net-details-networkmanager.png) NetworkManager details | ![](ctrlpanel-rs/screenshots/net/08-net-add-preview.png) Add an interface | ![](ctrlpanel-rs/screenshots/net/09-net-form-error.png) A refused value |
+| ![](ctrlpanel-rs/screenshots/net/20-net.png) `net` | ![](ctrlpanel-rs/screenshots/net/21-net-show.png) `net show` | ![](ctrlpanel-rs/screenshots/net/22-net-set-dry-run.png) `net set --dry-run` |
+
+**Accounts, storage, packages and firewall rules** ([`screenshots/manage/`](ctrlpanel-rs/screenshots/manage/))
+
+| | | |
+|---|---|---|
+| ![](ctrlpanel-rs/screenshots/manage/01-users-new-form.png) New account form | ![](ctrlpanel-rs/screenshots/manage/02-users-new-preview.png) New account preview | ![](ctrlpanel-rs/screenshots/manage/03-storage-fstab.png) fstab |
+| ![](ctrlpanel-rs/screenshots/manage/04-storage-fstab-add-preview.png) fstab add preview | ![](ctrlpanel-rs/screenshots/manage/05-packages-search.png) Package search | ![](ctrlpanel-rs/screenshots/manage/06-packages-install-preview.png) Install preview |
+| ![](ctrlpanel-rs/screenshots/manage/07-network-rules.png) Firewall rules | ![](ctrlpanel-rs/screenshots/manage/08-network-rule-preview.png) Rule preview | ![](ctrlpanel-rs/screenshots/manage/20-user-add-dry-run.png) `user add --dry-run` |
+| ![](ctrlpanel-rs/screenshots/manage/21-fstab.png) `fstab` | ![](ctrlpanel-rs/screenshots/manage/22-pkg-search.png) `pkg search` | ![](ctrlpanel-rs/screenshots/manage/23-fw.png) `fw` |
+
+</details>
+
+## Quick start
+
+### Build
+
+You need Rust 1.88 or newer on Linux (or in a Linux container). The release scripts produce
+binaries and packages into `dist/`, which is not committed: attach it to a GitHub release instead.
+
+```bash
+cd ctrlpanel-rs
+cargo build --release --locked
+cargo test --locked
+sudo sh packaging/install.sh --bin target/release/ctrlpanel
+```
+
+`install.sh` puts the binary, man page and bash/zsh/fish completions under `/usr/local` (or
+`--user`). A binary built this way needs the build machine's glibc or newer; `sh
+packaging/release.sh` builds a portable glibc 2.17 binary with cargo-zigbuild, plus a .deb, an
+.rpm, the Arch source tarball, a CycloneDX SBOM and `SHA256SUMS`. Fleets (Ansible, cloud-init,
+Proxmox `pct push`), signing, verification, upgrades and removal are in
+[`docs/DEPLOY.md`](ctrlpanel-rs/docs/DEPLOY.md).
+
+![Deployment overview: get, verify, install, and what ends up on each host](ctrlpanel-rs/docs/deployment.svg)
+
+### Run
+
+```bash
+sudo ctrlpanel                 # the full-screen panel
+sudo ctrlpanel --dry-run       # the panel; previews only, nothing is ever applied
+ctrlpanel audit                # read-only audit as a normal user (some checks report ERROR)
+```
+
+### Common commands
+
+```bash
+sudo ctrlpanel audit --fail-only                 # what fails, with evidence
+sudo ctrlpanel audit --json > audit.json         # exit 2 if anything fails: a CI gate
+sudo ctrlpanel fix ssh-x11 --dry-run             # preview one fix, change nothing
+sudo ctrlpanel fix --failed                      # every failing check that is safe in bulk
+sudo ctrlpanel history                           # every recorded change
+sudo ctrlpanel rollback latest                   # undo the last one
+sudo ctrlpanel startup                           # everything that starts at boot, login or on a schedule
+sudo ctrlpanel preload --json                    # loader hijack indicators (exit 2 on an alert)
+sudo ctrlpanel modules --json                    # module indicators (exit 2 on an alert)
+sudo ctrlpanel apps edit nginx /etc/nginx/nginx.conf   # edit, nginx -t, reload, undo on failure
+ctrlpanel checks --markdown                      # the full check catalog with references
+```
+
+Exit status: `0` done; `1` refused, failed, cancelled or rolled back; `2` the audit found failing
+checks, or `preload`/`modules` found an alert. Every option is in
+[`docs/OPTIONS.md`](ctrlpanel-rs/docs/OPTIONS.md) and `man ctrlpanel`.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| `1`..`9`, `0`, `-`, `=` | jump to a section (or click it) |
+| `Tab` | next section |
+| `/` | filter the current list |
+| `v` | cycle the views of a section |
+| `Enter` | details |
+| `R`, `?`, `q` | refresh, help, quit |
+| Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
+| Security: `z`, `u` | history (Enter rolls back), undo the last change |
+| Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |
+
+## Platform support
+
+| Family | Status |
+|---|---|
+| Debian, Ubuntu, Proxmox VE | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261) |
+| RHEL, Rocky, Alma, Fedora, Amazon Linux | **Partly tested** on AlmaLinux 9.9 and 10.3; dnf, firewalld, crypto policies, auditd and grubby are implemented from upstream docs and unit-tested only |
+| Arch, CachyOS | **Untested**, implemented from upstream docs |
+| Other Linux | views work; package and some hardening features report "unsupported" |
+
+Linux only (it reads `/proc`, `/sys` and systemd); building for another OS is a compile error.
+Only x86-64 has been built and run. The header shows "untested" or "partly tested" on those
+families. With systemd older than about version 240, some views have less detail.
+
+### Tests
+
+- `cargo test`: 125 unit tests (124 run by default; `sys::modules::real_tree` needs
+  `CTRLPANEL_KROOT` pointing at a real module tree). Whole plans run inside a temporary root
+  directory with scripted command output, so apply and rollback are tested without touching the
+  build machine. Verified on this commit with Rust 1.97: 124 passed, 0 failed, 1 ignored.
+- `src/fuzz_tests.rs`: randomized parser, reader and plan tests.
+- `src/doc_tests.rs`: the man page, completions, `OPTIONS.md` and package versions checked
+  against `--help` and `Cargo.toml`.
+- [`tests/e2e/`](ctrlpanel-rs/tests/e2e/): a systemd-nspawn harness that runs real changes in
+  Ubuntu and AlmaLinux containers, a TUI test and fuzzer driven through a terminal emulator,
+  interruption tests (`kill -9`, SIGHUP, Ctrl-C mid-change), the deployment tests, and the
+  screenshot capture scripts.
+
+## Known limits
+
+The short version; the full list is in
+[`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md#blind-spots-and-limits).
+
+- **PAM is not audited or changed** (faillock, password quality, pam_wheel).
+- **sshd `Match` blocks** are not evaluated (`sshd -T` without `-C` shows global settings).
+- **Syscall-hooking kernel rootkits** can hide from every check here; the loader and module views
+  raise the cost of hiding, they don't prove absence.
+- **Containers**: kernel, module, audit and clock checks are N/A, so audit the host separately.
+- **One-way operations**: package upgrades and clean-ups can't be rolled back; a package rollback
+  reinstalls the current repository version, not necessarily the one removed.
+- **Firewall**: ufw and firewalld are managed; plain nftables is audit-only.
+- **Network form** sets IPv4 only; VLANs, bridges, bonds, Wi-Fi and IPv6 are edited in the file.
+- **Not yet exercised on real hardware**: Proxmox `qm`/`pct`, grubby, update-grub, bootctl and
+  ifupdown2 are implemented from their documentation and unit-tested only. No test ran under an
+  enforcing SELinux policy.
+
+## Repository layout
+
+```text
+.
+├── README.md                  this overview
+├── LICENSE                    MIT
+└── ctrlpanel-rs/              the project
+    ├── Cargo.toml, Cargo.lock
+    ├── README.md              the full reference (compiled into the doc tests; keep it there)
+    ├── src/
+    │   ├── main.rs            CLI and entry point
+    │   ├── app.rs, ui.rs      TUI shell, dialogs, keep-or-revert, theme, tables
+    │   ├── views/             one file per section
+    │   ├── engine.rs          plans, preview and diff, apply with backups, rollback, audit log, lock
+    │   ├── security/          the 99 checks, their fixes, and tests
+    │   ├── sys/               read-only collectors and plan builders (startup/, apps, preload, modules ...)
+    │   ├── cleanup.rs, editor.rs, distro.rs, fsys.rs, util.rs
+    │   └── doc_tests.rs, fuzz_tests.rs
+    ├── tests/e2e/             systemd-nspawn end-to-end harness and screenshot capture
+    ├── docs/                  DEPLOY.md, OPTIONS.md, deployment.svg and its generator
+    ├── packaging/             install.sh, release.sh, man page, completions, deb/, rpm/, arch/,
+    │                          ansible/, examples/ (auditd, sudoers, Vector, cloud-init), SBOM
+    ├── screenshots/           every section, plus apps/, hardening/, manage/, net/
+    └── vendor/                crossterm 0.29.0 with the input parser fix, and the patch
+```
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md) | the full reference: every section, command, key, check (with CIS/STIG IDs), clean-up task, test and limit |
+| [`ctrlpanel-rs/docs/DEPLOY.md`](ctrlpanel-rs/docs/DEPLOY.md) | install, packages, Ansible, Proxmox, cloud-init, verifying a release, audit trail and SIEM, upgrade and removal |
+| [`ctrlpanel-rs/docs/OPTIONS.md`](ctrlpanel-rs/docs/OPTIONS.md) | every command, option, key and file |
+| [`ctrlpanel-rs/tests/e2e/README.md`](ctrlpanel-rs/tests/e2e/README.md) | running the end-to-end tests and capturing screenshots |
+| `man ctrlpanel` | the manual page (`ctrlpanel manpage \| man -l -` before installing) |
+
+## License
+
+MIT. See [`LICENSE`](LICENSE) and [`ctrlpanel-rs/LICENSE`](ctrlpanel-rs/LICENSE). crossterm,
+vendored under `ctrlpanel-rs/vendor/`, keeps its own MIT license.
