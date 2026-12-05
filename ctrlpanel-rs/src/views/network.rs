@@ -1,0 +1,440 @@
+//! Network: interfaces (and who configures them, with changes through that tool), listening
+//! sockets with their process, connections, routes and DNS, the host firewall status, and its
+//! rules (ufw or firewalld), which can be added and deleted.
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::Line;
+
+use crate::app::{Act, Field, Loader, Shared, View};
+use crate::distro::Family;
+use crate::security::Ctx;
+use crate::sys::ifaces::{self, Cfg, Net, Owner};
+use crate::sys::manage::{self, Rule};
+use crate::sys::net::{self, Iface, Listener};
+use crate::ui::*;
+use crate::util::fmt_bytes;
+
+/// The sub-views, cycled with v.
+const SUBS: [&str; 6] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules"];
+
+/// Everything but interface ownership, loaded together in the background.
+struct Data {
+    /// Interfaces with their state, addresses and counters.
+    ifaces: Vec<Iface>,
+    /// Listening sockets with their process.
+    listening: Vec<Listener>,
+    /// Connections with their state and process.
+    conns: Vec<Listener>,
+    /// The routing table, as lines.
+    routes: Vec<String>,
+    /// The resolver configuration, as lines.
+    dns: Vec<String>,
+    /// The firewall in use and its status lines.
+    fw: (String, Vec<String>),
+    /// The tool (ufw or firewalld) and the rules added to it. Err("") means not loaded this time:
+    /// the previous rules are kept.
+    rules: Result<(String, Vec<Rule>), String>,
+}
+
+impl Default for Data {
+    /// Nothing loaded yet; the rules start as an empty Ok (Result has no Default to derive).
+    fn default() -> Self {
+        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), rules: Ok(Default::default()) }
+    }
+}
+
+/// The Network section.
+#[derive(Default)]
+pub struct Network {
+    /// Which sub-view is shown (an index into SUBS).
+    sub: usize,
+    /// The table of the table sub-views (interfaces, listening, connections, rules).
+    table: TableView,
+    /// The text of Routes & DNS and Firewall.
+    text: TextPane,
+    /// Loads `Data` in the background.
+    loader: Loader<Data>,
+    /// What was loaded last.
+    data: Data,
+    /// Works out who configures each interface (netplan, NetworkManager, ...), in the background.
+    disc: Loader<Net>,
+    /// The ownership found last.
+    net: Net,
+    /// Seconds visible so far: paces the refreshes.
+    ticks: u32,
+    /// the interface a form or an edit is for
+    target: String,
+}
+
+/// A context for the real system, for the interface plans.
+fn ctx(sh: &Shared) -> Ctx {
+    Ctx::system(sh.distro.family)
+}
+
+impl Network {
+    /// Whether the current sub-view is a table (else a text pane).
+    fn is_table(&self) -> bool {
+        matches!(self.sub, 0 | 1 | 2 | 5)
+    }
+
+    /// Refill the current sub-view from the loaded data.
+    fn rebuild(&mut self) {
+        let d = &self.data;
+        match self.sub {
+            0 => self.table.set_rows(
+                d.ifaces
+                    .iter()
+                    .map(|i| {
+                        let m = self.net.get(&i.name);
+                        let owner = m.map(|m| if m.via.is_empty() { m.owner.label().to_string() } else { format!("{} → {}", m.owner.label(), m.via) }).unwrap_or_default();
+                        // a locked interface (one ctrlpanel won't change) shows as locked, except loopback
+                        let cfg = m.map(|m| if !m.block.is_empty() && m.name != "lo" { "locked".to_string() } else { m.cfg.as_ref().map(|c| c.summary().to_string()).unwrap_or_else(|| "-".into()) }).unwrap_or_default();
+                        TRow::new(i.name.clone(), vec![i.name.clone(), i.state.clone(), owner, cfg, i.addrs.join("  "), i.mac.clone(), i.mtu.clone(), fmt_bytes(i.rx), fmt_bytes(i.tx)])
+                            .color(1, if i.state == "UP" { GREEN } else if i.state == "DOWN" { RED } else { DIM })
+                            .color(2, if m.is_some_and(|m| m.owner == Owner::None) { DIM } else { FG })
+                    })
+                    .collect(),
+            ),
+            1 | 2 => {
+                let list = if self.sub == 1 { &d.listening } else { &d.conns };
+                self.table.set_rows(
+                    list.iter()
+                        .map(|l| {
+                            let exposed = if l.exposed { "network" } else { "local only" };
+                            let cells = if self.sub == 1 {
+                                vec![l.proto.clone(), l.local.clone(), exposed.into(), l.process.clone()]
+                            } else {
+                                vec![l.proto.clone(), l.local.clone(), l.remote.clone(), l.state.clone(), l.process.clone()]
+                            };
+                            let r = TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), cells);
+                            if self.sub == 1 { r.color(2, if l.exposed { YELLOW } else { GREEN }) } else { r.color(3, if l.state == "ESTAB" { GREEN } else { DIM }) }
+                        })
+                        .collect(),
+                )
+            }
+            5 => self.table.set_rows(match &d.rules {
+                Ok((_, v)) => v.iter().enumerate().map(|(n, r)| TRow::new(n.to_string(), vec![r.text.clone()]).color(0, if r.text.starts_with("deny") || r.text.starts_with("reject") || r.text.contains(" drop") { YELLOW } else { FG })).collect(),
+                Err(e) => vec![TRow::new("err", vec![e.clone()]).color(0, DIM)],
+            }),
+            3 => {
+                let mut lines = vec![heading("Routes")];
+                lines.extend(crate::views::plain(&d.routes, FG));
+                lines.push(Line::from(""));
+                lines.push(heading("DNS"));
+                lines.extend(crate::views::plain(&d.dns, FG));
+                self.text.set(lines);
+            }
+            _ => {
+                let mut lines = vec![heading(&format!("Firewall: {}", d.fw.0))];
+                lines.extend(crate::views::plain(&d.fw.1, FG));
+                self.text.set(lines);
+            }
+        }
+    }
+
+    /// Work out interface ownership in the background, unless that's already running.
+    fn discover(&mut self, sh: &Shared) {
+        if self.disc.busy() {
+            return;
+        }
+        let fam = sh.distro.family;
+        self.disc.start(move || {
+            let names: Vec<String> = net::interfaces().into_iter().map(|i| i.name).collect();
+            ifaces::discover(&Ctx::system(fam), &names)
+        });
+    }
+
+    /// The selected interface with its ownership and settings.
+    fn selected(&self) -> Option<ifaces::Iface> {
+        let name = self.table.selected()?.key.clone();
+        self.net.get(&name).cloned()
+    }
+
+    /// The interface this SSH session runs over, if it does: changes to it get extra care.
+    fn session(&self) -> Option<String> {
+        ifaces::session_iface(&self.data.ifaces.iter().map(|i| (i.name.clone(), i.addrs.clone())).collect::<Vec<_>>())
+    }
+
+    /// The address form for an interface, filled with its current settings (DHCP for a new
+    /// configuration). `tag` is set or add.
+    fn form(&mut self, i: &ifaces::Iface, tag: &'static str) -> Act {
+        let c = i.cfg.clone().unwrap_or(Cfg { dhcp: true, ..Default::default() });
+        self.target = i.name.clone();
+        let title = if tag == "add" {
+            format!(" Configure {} with {} ", i.name, self.net.default.label())
+        } else {
+            format!(" {} ({}) ", i.name, if i.via.is_empty() { i.owner.label().to_string() } else { format!("netplan → {}", i.via) })
+        };
+        Act::Form {
+            title,
+            tag,
+            fields: vec![
+                Field::new("Method", if c.dhcp { "dhcp" } else { "static" }, "dhcp or static"),
+                Field::new("Addresses", c.addrs.join(", "), "IPv4 with prefix length, comma-separated: 192.0.2.10/24 (empty with DHCP)"),
+                Field::new("Gateway", c.gateway, "IPv4 default gateway; empty for none (and with DHCP)"),
+                Field::new("DNS servers", c.dns.join(", "), "IPv4 or IPv6, comma-separated; empty for none"),
+                Field::new("MTU", c.mtu, "empty for the default (usually 1500)"),
+            ],
+        }
+    }
+}
+
+impl View for Network {
+    /// The section's name.
+    fn name(&self) -> &'static str {
+        "Network"
+    }
+
+    /// Load interfaces, sockets, routes, DNS and the firewall in the background.
+    fn activate(&mut self, sh: &Shared) {
+        if self.loader.busy() {
+            return;
+        }
+        let fam: Family = sh.distro.family;
+        // the rules come from ufw or firewall-cmd (both slow to start): only for the views that show them
+        let rules = self.sub >= 4 || self.ticks == 0;
+        self.loader.start(move || Data {
+            ifaces: net::interfaces(),
+            listening: net::sockets(true),
+            conns: net::sockets(false),
+            routes: net::routes(),
+            dns: net::dns(),
+            fw: net::firewall(fam),
+            rules: if rules { manage::fw_rules(&Ctx::system(fam)) } else { Err(String::new()) },
+        });
+    }
+
+    /// After a change: reload everything, ownership included.
+    fn applied(&mut self, sh: &Shared) {
+        self.activate(sh);
+        self.discover(sh);
+    }
+
+    /// Take in finished loads; rules that weren't loaded this time keep their previous value.
+    fn poll(&mut self, _sh: &Shared) {
+        if let Some(mut d) = self.loader.poll() {
+            if d.rules.as_ref().is_err_and(|e| e.is_empty()) {
+                d.rules = std::mem::replace(&mut self.data.rules, Ok(Default::default()));
+            }
+            self.data = d;
+            self.rebuild();
+        }
+        if let Some(n) = self.disc.poll() {
+            self.net = n;
+            self.rebuild();
+        }
+    }
+
+    /// Refresh the first three sub-views every 5 seconds, and ownership at the start and every
+    /// 30 seconds on Interfaces.
+    fn tick(&mut self, sh: &Shared) {
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(5) && self.sub < 3 {
+            self.activate(sh);
+        }
+        if self.ticks == 1 || (self.ticks.is_multiple_of(30) && self.sub == 0) {
+            self.discover(sh);
+        }
+    }
+
+    /// The sub-view tabs, with a note when something is locked or needs root, and the current
+    /// table or text.
+    fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
+        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
+        let note = match self.sub {
+            0 if !self.net.pending.is_empty() => "changes are waiting in Proxmox VE: interfaces are locked",
+            0 if !sh.is_root => "settings need root",
+            1 | 2 if !sh.is_root => "processes of other users need root",
+            _ => "",
+        };
+        crate::views::tabs(f, t, &SUBS, self.sub, note);
+        let title = if self.loader.busy() && self.data.ifaces.is_empty() { format!("{} {}", SUBS[self.sub], spinner()) } else { SUBS[self.sub].to_string() };
+        match self.sub {
+            0 => {
+                let title = if self.net.tools.is_empty() { title } else { format!("{title} · configured by {}", self.net.tools.join(", ")) };
+                self.table.render(
+                    f,
+                    body,
+                    &title,
+                    &["NAME", "STATE", "MANAGED BY", "CONFIG", "ADDRESSES", "MAC", "MTU", "RX", "TX"],
+                    &[Constraint::Length(14), Constraint::Length(8), Constraint::Length(22), Constraint::Length(10), Constraint::Min(22), Constraint::Length(18), Constraint::Length(6), Constraint::Length(9), Constraint::Length(9)],
+                    true,
+                )
+            }
+            1 => self.table.render(f, body, &title, &["PROTO", "ADDRESS", "REACHABLE FROM", "PROCESS"], &[Constraint::Length(6), Constraint::Length(30), Constraint::Length(15), Constraint::Min(20)], true),
+            2 => self.table.render(f, body, &title, &["PROTO", "LOCAL", "REMOTE", "STATE", "PROCESS"], &[Constraint::Length(6), Constraint::Length(28), Constraint::Length(28), Constraint::Length(11), Constraint::Min(16)], true),
+            5 => {
+                let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+                let title = if tool.is_empty() { "Rules".to_string() } else { format!("Rules added to {tool}  (n adds, x deletes; every change waits to be kept)") };
+                self.table.render(f, body, &title, &["RULE"], &[Constraint::Min(20)], true)
+            }
+            _ => self.text.render(f, body, &title, true),
+        }
+    }
+
+    /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
+    /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
+    fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if k.code == KeyCode::Char('v') {
+            self.sub = (self.sub + 1) % SUBS.len();
+            if self.sub == 5 {
+                self.activate(sh);
+            }
+            self.table = TableView::default();
+            self.text = TextPane::default();
+            self.rebuild();
+            return Act::None;
+        }
+        if self.sub == 0 {
+            let sel = self.selected();
+            let session = self.session();
+            match (k.code, sel) {
+                (KeyCode::Enter, Some(i)) => {
+                    let mut lines = vec![heading(&format!("{} ({})", i.name, i.owner.label()))];
+                    let row = |k: &str, v: &str| (!v.is_empty()).then(|| kv(k, v.to_string(), FG));
+                    lines.extend(
+                        [
+                            row("renderer", &i.via),
+                            row(if i.owner == Owner::NetworkManager { "profile" } else { "id" }, &if i.profile.is_empty() { i.id.clone() } else { format!("{} ({})", i.profile, i.id) }),
+                            row("kind", &i.kind),
+                            row("file", &i.file),
+                            row("state", &i.state),
+                            row("IPv4", &i.cfg.as_ref().map(|c| format!("{}  {}  gateway {}  DNS {}  MTU {}", c.summary(), c.addrs.join(", "), if c.gateway.is_empty() { "-" } else { &c.gateway }, if c.dns.is_empty() { "-".into() } else { c.dns.join(", ") }, if c.mtu.is_empty() { "default" } else { &c.mtu })).unwrap_or_default()),
+                            row("locked", &i.block),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    );
+                    lines.extend(i.notes.iter().map(|n| Line::from(format!("  · {n}"))));
+                    if session.as_deref() == Some(i.name.as_str()) {
+                        lines.push(Line::from("  · your SSH session runs over this interface"));
+                    }
+                    lines.push(Line::from(""));
+                    lines.push(heading(match i.owner {
+                        Owner::NetworkManager => "nmcli",
+                        Owner::Netplan => "netplan get",
+                        Owner::Networkd => "networkctl status",
+                        Owner::Ifupdown | Owner::Ifupdown2 => "ifquery",
+                        Owner::None => "ip address",
+                    }));
+                    lines.extend(crate::views::plain(&ifaces::details(&ctx(sh), &i), FG));
+                    lines.push(Line::from(""));
+                    lines.push(Line::from("s: set addresses   e: edit the file   a: add a configuration   x: remove it   u/d: up/down"));
+                    return Act::Detail(format!("Interface {}", i.name), lines);
+                }
+                (KeyCode::Char('s'), Some(i)) => {
+                    return if i.owner == Owner::None {
+                        Act::info(format!("nothing configures {} yet: a adds a configuration ({})", i.name, self.net.default.label()))
+                    } else if !i.block.is_empty() {
+                        Act::warn(i.block.clone())
+                    } else if i.cfg.is_none() {
+                        Act::warn(format!("{}'s settings can't be read: {}", i.name, i.notes.join("; ")))
+                    } else {
+                        self.form(&i, "set")
+                    };
+                }
+                (KeyCode::Char('a'), Some(i)) => {
+                    return if i.owner != Owner::None {
+                        Act::info(format!("{} is configured by {}: s sets its addresses, e edits the file", i.name, i.owner.label()))
+                    } else if self.net.default == Owner::None {
+                        Act::warn("no network configuration tool found (netplan, NetworkManager, systemd-networkd or ifupdown)")
+                    } else if !i.block.is_empty() {
+                        Act::warn(i.block.clone())
+                    } else {
+                        self.form(&i, "add")
+                    };
+                }
+                (KeyCode::Char('e'), Some(i)) => {
+                    return match ifaces::edit_target(&ctx(sh), &i) {
+                        Ok((path, initial)) => {
+                            self.target = i.name.clone();
+                            Act::Edit { path, initial }
+                        }
+                        Err(e) => Act::warn(e),
+                    };
+                }
+                (KeyCode::Char('x'), Some(i)) => return Act::plan(ifaces::remove_plan(&ctx(sh), &self.net, &i, session.as_deref())),
+                (KeyCode::Char('u'), Some(i)) => return Act::plan(ifaces::updown_plan(&self.net, &i, true, session.as_deref())),
+                (KeyCode::Char('d'), Some(i)) => return Act::plan(ifaces::updown_plan(&self.net, &i, false, session.as_deref())),
+                _ => {}
+            }
+        }
+        if self.sub == 5 {
+            let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+            match k.code {
+                KeyCode::Char('n') if !tool.is_empty() => {
+                    return Act::Form {
+                        title: format!(" New {tool} rule "),
+                        tag: "rule",
+                        fields: vec![
+                            Field::new("Action", "allow", if tool == "ufw" { "allow, deny, reject or limit" } else { "allow, deny or reject" }),
+                            Field::new("Port", "", "a number, a range like 6000:6007, or a service name (ssh, http)"),
+                            Field::new("Protocol", "tcp", "tcp, udp or any"),
+                            Field::new("From", "any", "any, an address, or a network like 192.0.2.0/24"),
+                        ],
+                    };
+                }
+                KeyCode::Char('x') => {
+                    let r = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|n| self.data.rules.as_ref().ok().and_then(|(_, v)| v.get(n).cloned()));
+                    if let Some(r) = r {
+                        // every rule change waits to be kept; with systemd-run a timer also undoes
+                        // it by itself if this session is cut off
+                        return Act::Confirm(manage::fw_plan(&r, false, crate::util::which("systemd-run")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.is_table() {
+            self.table.nav(k.code);
+        } else {
+            self.text.nav(k.code);
+        }
+        Act::None
+    }
+
+    /// A submitted form: a new firewall rule (refused if it is already there), or interface
+    /// settings to set or add.
+    fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
+        let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "rule" {
+            let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+            let r = manage::fw_rule(&tool, get(0), get(1), get(2), get(3))?;
+            if self.data.rules.as_ref().is_ok_and(|(_, v)| v.iter().any(|x| x.text == r.text)) {
+                return Err(format!("{tool} already has {}", r.text));
+            }
+            return Ok(Act::Confirm(manage::fw_plan(&r, true, crate::util::which("systemd-run"))));
+        }
+        let cfg = Cfg::parse(get(0), get(1), get(2), get(3), get(4))?;
+        let i = self.net.get(&self.target).cloned().ok_or_else(|| format!("{} is gone", self.target))?;
+        let session = self.session();
+        let c = ctx(sh);
+        let mut plan = if tag == "add" { ifaces::add_plan(&c, &self.net, &i, &cfg, session.as_deref()) } else { ifaces::set_plan(&c, &self.net, &i, &cfg, session.as_deref()) }?;
+        if ifaces::gateway_outside(&cfg) {
+            plan.notes.push(format!("the gateway {} is outside the networks of the addresses: it needs an on-link route", cfg.gateway));
+        }
+        Ok(Act::Confirm(plan))
+    }
+
+    /// The editor closed on an interface's file: the plan that writes it through its tool.
+    fn edited(&mut self, path: &str, content: String, existed: bool, sh: &Shared) -> Act {
+        let Some(i) = self.net.get(&self.target).cloned() else { return Act::warn(format!("{} is gone", self.target)) };
+        Act::plan(ifaces::edit_plan(&ctx(sh), &self.net, &i, path, &content, existed, self.session().as_deref()))
+    }
+
+    /// The keys of the current sub-view.
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        match self.sub {
+            0 => vec![("v", "next view"), ("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
+            5 => vec![("v", "next view"), ("n", "new rule"), ("x", "delete")],
+            _ => vec![("v", "next view")],
+        }
+    }
+
+    /// The table, for the / filter, in the table sub-views.
+    fn table(&mut self) -> Option<&mut TableView> {
+        if self.is_table() { Some(&mut self.table) } else { None }
+    }
+}

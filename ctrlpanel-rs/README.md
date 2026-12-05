@@ -1,0 +1,1073 @@
+# ctrlpanel
+
+A Linux control panel for the terminal, in Rust and ratatui. It shows the system's internals
+in plain views (processes down to namespaces and capabilities, services and their sandboxing
+score, everything that starts at boot or on a schedule, the journal, sockets, mounts, accounts,
+packages, kernel parameters) and runs four kinds of work through one change engine: everyday
+administration, startup changes, a hardening audit with fixes, and disk clean-ups.
+
+![Security view](screenshots/18-security.png)
+
+Every change is previewed (exact commands, a diff for every file), backed up, validated,
+recorded and, where the system allows, reversible. Nothing runs through a shell; untrusted text
+(unit descriptions, log lines, file names, old file content in previews) is stripped of
+terminal escape sequences before it is drawn.
+
+- **Install and deploy**: [docs/DEPLOY.md](docs/DEPLOY.md), with a diagram: install.sh, the
+  .deb and .rpm, Arch, Ansible, Proxmox, cloud-init, verifying a release, the audit trail in a
+  SIEM, upgrades and removal.
+- **Every command, option, key and file**: [docs/OPTIONS.md](docs/OPTIONS.md), and the manual
+  page (`man ctrlpanel` once installed, or `ctrlpanel manpage | man -l -`).
+
+## Sections
+
+| Key | Section | What you see | What you can do |
+|---|---|---|---|
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, failed units, recent journal errors, hardening score | set host name, time zone, NTP |
+| 2 | Processes | CPU, memory, threads, state; Enter shows executable, cgroup, every namespace (marked when it differs from PID 1), effective capabilities, seccomp, NoNewPrivs, open files, sockets (TCP, UDP and unix, with paths), environment variable names (values hidden) | TERM, KILL, HUP |
+| 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, jump to logs |
+| 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
+| 5 | Logs | the journal, colored by priority | filter by priority, unit, kernel, boot; follow live; full entry |
+| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status | set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
+| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off |
+| 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group |
+| 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
+| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; change history | fix one, fix a reviewed selection, roll back |
+| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules, every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
+| = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
+| (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
+
+Screenshots of every section are in [screenshots/](screenshots/) (taken in the Ubuntu 26.10 test
+container; the Startup screens include demo entries, two containers and a GRUB menu created for
+the capture). The network, firewall, hardening and audit screens are in
+[screenshots/hardening/](screenshots/hardening/): every Network tab, check details with their
+CIS and STIG references, fix previews, a firewall fix from preview to the keep-or-roll-back
+countdown to rollback, and the output of `audit`, `audit --json`, `history` and the journal
+(Ubuntu 24.04 test container, with a demo network link and listeners). The app sections and the
+Kernel loader and module views are in [screenshots/apps/](screenshots/apps/): nginx's overview,
+configuration files, an edit previewed (diff, `nginx -t`, reload) and applied, `nginx -T`, the log,
+an sshd edit waiting to be kept, Could load, Preload with planted test artifacts, and the matching
+commands (Ubuntu 24.04 with nginx and HAProxy installed). Network > Interfaces is in
+[screenshots/net/](screenshots/net/): the tool behind each interface, netplan's and
+NetworkManager's view, the form, a netplan change previewed, kept, an interface added, a value
+the form refuses, and the `net` commands (Ubuntu 24.04 with netplan, systemd-networkd and
+NetworkManager, veth pairs standing in for network cards). The new-account form and its
+preview, Storage › fstab, a package search and install preview, and the firewall rules are in
+[screenshots/manage/](screenshots/manage/).
+
+## How changes work
+
+A change is a plan of steps. The engine runs it like this:
+
+1. **Preview.** You see the exact commands, a diff for every file, and notes on what could break.
+   Nothing has changed yet.
+2. **Apply.** Each step backs up what it touches before acting. Files are written atomically
+   (temp file, fsync, rename, fsync the directory), keeping the SELinux label and POSIX ACL of
+   the file they replace: cron, for one, refuses `/etc/crontab` when it loses its
+   `system_cron_spool_t` label. Validation steps such as `sshd -t` and `visudo -c` must pass.
+   Verification steps must see the intended effective value, for example `sshd -T` reporting
+   `x11forwarding no`. Reloads run last. If any step fails, the steps already done are undone in
+   reverse order; a command cut short by a signal or the time limit has its undo run too, since
+   it may have done part of its work.
+3. **Record.** The undo manifest goes to `/var/lib/ctrlpanel/changes/<id>/` (mode 0700). It is
+   saved before every step, naming the step in progress, so a change cut off part-way (the
+   process killed, the machine losing power) shows up in the history as *interrupted* and can
+   still be rolled back; the panel says so when it starts. One line goes to `changes.log` (JSON
+   lines). An entry goes to the journal with a readable message and structured fields:
+   `journalctl -t ctrlpanel CTRLPANEL_EVENT=applied -o json`. Confirming a guarded change (the
+   firewall, a stopped SSH server) logs `kept`; one whose session was lost before it was
+   confirmed is listed as undone by its safety timer, not as applied.
+4. **Roll back** any time from Security › history (`z`) or with `ctrlpanel rollback <id|latest>`.
+   File backups are restored, modes, owners and sysctls reset, undo commands run, and reloads run
+   again. If a file changed after the fix, the rollback says so. Steps that are one-way by nature
+   are marked in the preview, and a change made only of such steps can't be "rolled back":
+   package upgrades, clean-up deletions, signals, and `kexec_load_disabled=1`.
+
+Lockout protection:
+
+- **SSH** settings go to `/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf` when
+  `sshd_config` includes that directory, otherwise to a marked block at the top of
+  `sshd_config`. Either way they win, because sshd uses the first value it reads.
+- `sshd -t` must pass, then `sshd -T` must report each new value. If an earlier file overrides
+  a value, the change is undone rather than silently doing nothing.
+- `PermitRootLogin no` is refused unless another sudo/wheel/admin account can log in, with an
+  SSH key, or with a password while password logins are on.
+- The **firewall** fix starts a transient systemd timer before enabling ufw or firewalld. You get
+  180 seconds to confirm. If you don't, or your session drops, the timer turns the firewall off
+  by itself. SSH's port is allowed first, and the preview lists the listening ports that will be
+  blocked.
+- **Stopping the SSH server or networking now** from Startup (`D`, or `startup disable --now`)
+  gets the same 180-second timer, which starts the unit again unless you confirm. Disabling
+  them for the next boot only warns, because a timer can't watch a reboot.
+- Startup refuses to disable or mask core units (journald, logind, D-Bus, udev).
+- **Bulk fixes** never include changes with lockout or breakage risk: SSH root login, the
+  firewall, USB storage, IP forwarding, strict reverse-path filtering, router advertisements,
+  kexec, TMOUT, `/dev/shm` noexec, system account shells, world-writable files. Those are fixed
+  one at a time.
+- PAM is never changed. It isn't audited yet either (see the limits below).
+
+Interruptions:
+
+- **One change at a time.** Apply and rollback hold a lock (`/var/lib/ctrlpanel/lock`). A
+  second ctrlpanel waits up to 15 seconds, then refuses and changes nothing.
+- **The SSH session drops** (or the terminal closes) while a change is applied: the change
+  finishes and is recorded, then ctrlpanel exits. SIGTERM does the same; in the panel it also
+  restores the terminal.
+- **Ctrl-C** while the command line applies a change stops it before the next step and undoes
+  what was done.
+- **kill -9 or a power cut**: the change is listed as interrupted. Rolling it back undoes the
+  steps that finished and names the one that was running, which you check by hand (its
+  original file, if it was writing one, is kept in the change's directory).
+
+Without root, ctrlpanel is read-only: views work (some details need root), and every change
+asks you to rerun with sudo. `--dry-run` shows previews and changes nothing.
+
+## Build and run
+
+`dist/` holds a prebuilt x86_64 binary that needs only glibc 2.17 or newer, a .deb, an .rpm,
+the source tarball for the Arch PKGBUILD, an SBOM and SHA256SUMS. From the unpacked release:
+
+```bash
+(cd dist && sha256sum -c SHA256SUMS)
+sudo sh packaging/install.sh          # binary, man page and completions under /usr/local
+sudo ctrlpanel                        # the panel
+ctrlpanel audit                       # read-only audit as a normal user (some checks report ERROR)
+```
+
+fish: the same, except the first line, which is `cd dist; and sha256sum -c SHA256SUMS; cd ..`.
+macOS and Windows aren't targets: ctrlpanel reads `/proc`, `/sys` and systemd. Copy the release
+to the Linux machine and run it there. The packages, `--user` installs, fleets and removal are
+in [docs/DEPLOY.md](docs/DEPLOY.md).
+
+To build it yourself you need Rust 1.88 or newer (the declared minimum; built and tested with
+1.97), on Linux or in a Linux container:
+
+```bash
+cargo build --release --locked
+sudo sh packaging/install.sh --bin target/release/ctrlpanel
+```
+
+The fish lines are identical. A binary built this way needs the build machine's glibc or newer
+(2.39 for one built on Ubuntu 24.04); `sh packaging/release.sh` builds the glibc 2.17 one with
+cargo-zigbuild and refuses a binary that needs anything newer. The binary is about 3 MB. It calls
+tools a normal install has: systemctl, journalctl, ip, lsblk, sshd, ufw or firewall-cmd, and apt,
+dnf or pacman. Sockets come from `/proc/net`, so ss isn't needed. With systemd older than about
+version 240, some views have less detail, for example no sandboxing exposure scores.
+
+## Command line
+
+```text
+ctrlpanel [--dry-run]                       the full-screen panel
+ctrlpanel audit [--json] [--fail-only]      hardening audit; exit 2 if anything fails
+ctrlpanel fix ID... [--yes] [--dry-run]     preview and apply fixes for the given checks
+ctrlpanel fix --failed [--yes] [--dry-run]  fix every failing check that is safe in bulk
+ctrlpanel rollback ID|latest [--yes]        undo a recorded change
+ctrlpanel history [--json]                  list recorded changes
+ctrlpanel cleanup [--json]                  what each clean-up task would free
+ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
+ctrlpanel checks [--markdown]               the check catalog with references
+ctrlpanel apps [--json]                     installed server software and where its configuration lives
+ctrlpanel apps show APP [--json]            units, ports, configuration files (package, changed, local)
+ctrlpanel apps check APP                    the app's own configuration check (nginx -t, sshd -t...)
+ctrlpanel apps edit APP FILE                edit in $EDITOR, then check, reload; undone if either fails
+ctrlpanel apps reload APP                   check, then reload (or restart)
+ctrlpanel net [--json]                      interfaces, the tool that configures each, IPv4 settings
+ctrlpanel net show IFACE [--json]           one interface, with its tool's own view
+ctrlpanel net set IFACE dhcp|static [ADDR/PREFIX,...] [gw IP|none] [dns IP,...|none] [mtu N|default]
+                                            change it through its tool; what isn't given stays
+ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
+ctrlpanel net edit IFACE                    edit the file behind it, check, apply
+ctrlpanel net remove IFACE                  remove its configuration
+ctrlpanel net up|down IFACE                 bring it up or down
+ctrlpanel user add NAME [shell PATH] [groups G,...] [name FULL-NAME] [admin]
+ctrlpanel user del NAME                     delete an account (its home directory stays)
+ctrlpanel user groups NAME G,...|none       set its supplementary groups
+ctrlpanel user shell NAME PATH              set its login shell
+ctrlpanel group add|del NAME                add or delete a group
+ctrlpanel fstab [--json]                    /etc/fstab and what is mounted
+ctrlpanel fstab add DEVICE MOUNTPOINT TYPE [OPTIONS] [--now]   checked with findmnt --verify
+ctrlpanel fstab remove|mount|umount MOUNTPOINT|DEVICE
+ctrlpanel fstab edit                        edit /etc/fstab, checked the same way
+ctrlpanel pkg search TERM                   search package names
+ctrlpanel pkg install|remove PACKAGE        previewed with the package manager's dry run
+ctrlpanel fw [--json]                       firewall rules added to ufw or firewalld, numbered
+ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]   wait to be kept, like every firewall change
+ctrlpanel fw delete N
+ctrlpanel preload [--json]                  preload libraries and LD_PRELOAD/LD_AUDIT in settings and
+                                            running programs; hidden processes (exit 2 on an alert)
+ctrlpanel preload off                       turn /etc/ld.so.preload off
+ctrlpanel modules [--all] [--json]          autoload helper, modprobe.d commands, hidden modules, files
+                                            depmod doesn't know, what could load (exit 2 on an alert)
+ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that
+ctrlpanel completions bash|zsh|fish         print the shell completion script
+ctrlpanel manpage                           print the manual page (ctrlpanel manpage | man -l -)
+
+ctrlpanel startup [--all] [--json]          what starts at boot, at login and on a schedule
+ctrlpanel startup boot [--json]             boot time, slowest units, critical chain, boot loader
+ctrlpanel startup enable|disable UNIT [--now]   start at boot or not; --now also starts/stops it
+ctrlpanel startup mask|unmask UNIT          block a unit from starting at all, or lift the block
+ctrlpanel startup on|off ID                 an autostart app, rc.local, a boot module, a generator, a
+                                            login, sshrc or motd script, a udev rule, ld.so.preload, a
+                                            network or cloud-init hook, lingering, a global user unit,
+                                            a cron or anacron line, a cron.* script or an at job
+ctrlpanel startup target graphical|multi-user   what the machine boots into
+ctrlpanel startup timeout SECONDS           GRUB menu timeout
+ctrlpanel startup param add|remove PARAM    kernel command line
+ctrlpanel startup entries [--json]          boot entries, and which one boots by default
+ctrlpanel startup default N|ID              boot this entry by default
+ctrlpanel startup guests [--json]           VMs and containers that start with the host
+ctrlpanel startup guest on|off ID           start a VM or container at boot, or not
+ctrlpanel startup order ID SPEC             startup order: Proxmox order=N[,up=S][,down=S], LXC a number
+```
+
+Put arguments that start with `-` after `--` (`ctrlpanel startup disable -- -.mount`); arguments
+with control characters are refused. Exit status: 0 done; 1 refused, failed, cancelled, rolled
+back, or a question the system can't answer (`startup target` without systemctl); 2 the audit
+found failing checks, or `preload`/`modules` found an alert. Output into a pipe that closes early (`ctrlpanel checks | head`) ends
+quietly, as with other tools.
+
+`audit --json` gives each check's id, status, evidence, references and whether it's fixable,
+so it can feed a SIEM or a CI gate. Firewall fixes, and stopping SSH or networking with
+`startup disable --now`, always wait for an interactive `keep`, even with `--yes`: a run that
+can't confirm is rolled back; so do interface changes from `net`. `ctrlpanel startup` prints an `id` under each item for `on`/`off`,
+and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
+
+## Keys
+
+Everywhere: `1` to `9`, `0`, `-`, `=` jump to sections (or click them), `Tab` cycles, arrows/`j` `k`/PgUp/PgDn/Home/End
+move (mouse wheel too), `/` filters the current list, `R` refreshes, `?` shows help, `q` quits.
+Sections with several views cycle them with `v`. In Security: `f` fixes the selected check,
+`space` selects, `a` selects every low-risk fix, `F` fixes the selection, `o` shows problems only,
+`z` opens the history (Enter rolls back), `u` undoes the last change, `J`/`K` scroll the details.
+In Startup › At boot: `e`/`d` start at boot or not, `E`/`D` the same plus start/stop now, `m`/`M`
+mask/unmask, `a` lists every unit file, `l` opens the unit's logs. In Apps & scripts and Scheduled:
+`e`/`d` on/off, `space` toggles. In VMs & containers: `e`/`d`/`space` start at boot or not, `o` sets
+the startup order (Proxmox and LXC). In Boot: `t` default target, `b` default boot entry, `w` menu
+timeout, `p`/`x` add/remove a kernel parameter. Enter shows details (for items, the file itself).
+In Kernel › Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
+`/etc/ld.so.preload` off. In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
+file, `x` removes a local one, `t` turns a `*-available` file on or off; `c` runs the app's
+check and `r` reloads it from any of its views. In Network › Interfaces: `s` sets the IPv4
+settings in a form (Tab or arrows move between fields, Ctrl-U clears one, Enter previews), `e`
+edits the file behind the interface, `a` configures an unconfigured one, `x` removes a
+configuration, `u`/`d` bring it up or down, Enter shows the details; in Rules, `n` adds a
+firewall rule and `x` deletes one. In Users: `n` adds an account (in Groups, a group), `x`
+deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`
+removes one, `e` edits the file, `m` mounts or unmounts. In Packages: `f` searches, `i`
+installs, `x` removes.
+Ctrl or Alt with a letter does nothing (only Ctrl-C, which quits, and Ctrl-U in a form), so a
+habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y` or `s`.
+
+## Apps
+
+Below the fixed sections, the sidebar lists the server software on the machine, found from what
+systemd runs rather than from a fixed list. Each service that is running, enabled, or started by
+an active socket (ssh on Ubuntu 22.10 and later) is traced to the package that ships its unit
+file (or, for a unit you wrote, the package that owns its program; shells and interpreters
+don't count), and services from one package are one app. Base-system services (systemd's own,
+D-Bus, udev, logins, storage and network plumbing, firewalls, desktop daemons) are left out.
+
+Configuration files come from the package manager, with whether each differs from what the
+package shipped: dpkg's conffiles and their MD5 sums, `rpm -qc` and `rpm -V`, pacman's backup
+list. Added to that: everything in the app's own directory under `/etc` (generated files such as
+`sshd_config`, `sites-enabled` links, what an administrator added), the files the unit reads with
+`EnvironmentFile=` or names on its command line, and its drop-ins. Files that look like private
+keys are listed but never shown or edited.
+
+For 27 well-known programs ctrlpanel also knows the command that checks a configuration
+(`nginx -t`, `apache2ctl configtest`, `sshd -t`, `haproxy -c -f`, `postfix check`,
+`named-checkconf`, `unbound-checkconf`, `testparm -s`, `rsyslogd -N1`, `chronyd -p`,
+`dockerd --validate`, `caddy validate`, `fail2ban-client -t`, `vector validate`, ...), the
+commands that show the configuration as the program reads it, whether it can reload, and, for
+sshd, that a bad change can lock you out.
+
+An edit opens the file in `$SUDO_EDITOR`, `$VISUAL` or `$EDITOR` (else `editor`, `nano`, `vim`
+or `vi`) the way `sudoedit` does: on a private copy, as the user who ran sudo, read back without
+following links. Then the usual preview: the diff, the check, the reload. Applying writes the
+file, runs the check (a failure puts the file back before anything reloads), then reloads or
+restarts the running units and makes sure they stay up (a failure puts the file back and reloads
+again). For an app with no check command, the reload is the test. sshd changes also arm a timer
+that puts the old file back after 180 seconds unless you keep the change, so a session that
+drops can't leave you locked out; the timer first checks the file still holds that change.
+
+![An nginx configuration edit, previewed with its check and reload](screenshots/apps/04-app-nginx-edit-preview.png)
+
+## Network interfaces
+
+Each interface is traced to the tool that configures it, and changes go through that tool, the
+way its documentation says to:
+
+| Tool | How it is found | A change |
+|---|---|---|
+| NetworkManager | `nmcli device` says it manages the device; its profile is the active one, or the one bound to the interface name | `nmcli connection modify` (NetworkManager saves to the profile's own storage: keyfile, ifcfg, or netplan on Ubuntu), then `nmcli connection up` |
+| netplan → systemd-networkd | networkd's file for it is `/run/systemd/network/10-netplan-ID.network`; `netplan get` gives the merged settings | `netplan set` on a staged copy of `/etc/netplan`, written back as a diff, checked with `netplan generate`, then `netplan apply` |
+| systemd-networkd | the `.network` file `networkctl` says it matched | the `[Network]` and `[Link]` keys rewritten, `networkctl reload` and `reconfigure` |
+| ifupdown | an `iface` stanza in `/etc/network/interfaces` or a file it sources | the stanza rewritten (other options kept), checked with `ifquery --list`, then `ifdown` and `ifup` |
+| ifupdown2 (Proxmox VE) | the same, with `ifreload` present | the stanza rewritten, checked with `ifup -a -s`, then `ifreload -a` |
+
+The form edits the IPv4 method, addresses, gateway, name servers and MTU; IPv6 settings, other
+routes, bridge ports and the like stay as they are. `e` opens the file behind the interface
+(netplan YAML, keyfile, `.network` file, interfaces stanza) in your editor, `a` gives an
+unconfigured interface a configuration with the host's usual tool, `x` removes one, `u` and `d`
+bring it up and down. Every change that can take the interface down waits to be kept, and a
+systemd timer puts the files (or the profile) back after 180 seconds unless you keep it, so a
+change that cuts the session making it undoes itself; the preview says when the change touches
+the interface your SSH session uses. A systemd-networkd interface that was up has to come back
+(`systemd-networkd-wait-online`) or the change is undone. On Proxmox VE, changes waiting in
+`/etc/network/interfaces.new` (staged in the web interface) lock the ifupdown interfaces: the
+next boot would replace an edit made underneath them.
+
+![A netplan change from the form, previewed with its check, apply and keep timer](screenshots/net/04-net-form-preview.png)
+
+## Accounts, fstab, packages and firewall rules
+
+Users adds accounts (`useradd --create-home`, with the sudo or wheel group for an admin),
+deletes them (`userdel`, the home directory stays), and sets their groups (`gpasswd`) and
+shell (`usermod`); Groups adds and deletes groups. Before a tool rewrites the account files,
+ctrlpanel saves `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid` and
+`/etc/subgid`, so a rollback puts them back byte for byte (a deleted account comes back with its
+UID and password hash). Root, system accounts and the user running sudo can't be deleted; a new
+account has no password until `passwd` sets one.
+
+Storage › fstab lists `/etc/fstab` with what is mounted. A new entry makes its mount point,
+and `findmnt --verify` checks the file: it may not report more errors than before, so a UUID
+that doesn't exist or a typo in the type is refused with findmnt's reason, while problems the
+file already had don't block a change. systemd reloads its mount units afterwards. Entries can
+be removed (unmounted first), mounted and unmounted (swap turned on and off), and the file edited.
+
+Packages › Search finds packages by name (`apt-cache search --names-only`, `dnf search`,
+`pacman -Ss`); `i` installs and `x` removes, and the preview lists what the package manager's
+dry run (`apt-get -s`, `dnf --assumeno`, `pacman --print`) would pull in or take away with it,
+or says that the dry run fails. A rollback removes or reinstalls the package itself.
+
+Network › Rules lists the rules added to ufw (`ufw show added`) or firewalld's default zone
+(ports, services, rich rules); `n` adds one (allow, deny, reject or limit; a port, a range or a
+service; from anywhere or from an address or network) and `x` deletes one. Like every firewall
+change they wait to be kept, with a systemd timer that undoes them after 180 seconds.
+
+## Loader hijacks and kernel modules
+
+Kernel › Preload, and `ctrlpanel preload`, list everything that makes the dynamic linker load
+extra code: `/etc/ld.so.preload` (read the way glibc reads it: `#` comments, colons or whitespace
+between names), `LD_PRELOAD`, `LD_AUDIT` and `LD_LIBRARY_PATH` in `/etc/environment`, pam_env,
+shell startup files, systemd units, drop-ins, `EnvironmentFile=` files, systemd's manager
+environment (`systemctl set-environment` leaves no file behind), environment.d, users' dotfiles
+and sudoers (`env_keep`, `setenv`, `SETENV`), the starting environment of every running program
+(and whether the library actually got mapped, or secure-execution mode ignored it), executable
+code mapped from temporary directories, memfd files or files deleted since, and the library
+search path. A path in a temporary directory, or one another user can write, is an alert.
+
+A library that hooks libc can hide itself from any program that reads through libc, ctrlpanel
+included. So `/etc/ld.so.preload`, ctrlpanel's own memory map and the `/proc` listing are also
+read with direct system calls (inline `syscall` on x86-64 and arm64) and compared: a process
+missing from libc's listing, or a preloaded library in ctrlpanel itself, is reported.
+
+Kernel › Could load, and `ctrlpanel modules`, show what decides module loading: the autoload
+helper the kernel runs as root (`kernel.modprobe`; anything but modprobe is an alert),
+`modules_disabled`, signature enforcement, lockdown, command line blocks, and every modprobe.d
+line with modprobe.d(5)'s precedence (same-named files in earlier directories win). `install` and
+`remove` lines that run anything but the module tools are alerts: modprobe runs them as root
+whenever the module is asked for. Then every module of the running kernel: loaded, blocked,
+blacklisted (aliases only), built in or free to load, and where it came from (the kernel package,
+DKMS, `extra/`). Problems: module files depmod doesn't know (dropped in by hand), loaded modules
+with no file, a module in `/sys/module` but missing from `/proc/modules` (or the reverse), and
+taint flags (O, E) that no loaded module accounts for. A kernel rootkit that removes itself from
+both lists and hooks system calls can hide from all of this; the checks say what they compare.
+
+## Startup
+
+![Startup, at boot](screenshots/06-startup-at-boot.png)
+
+Five views. **At boot** lists the service, socket and path units that start at boot, slowest
+first (this boot's `systemd-analyze blame`), plus masked ones; `a` shows every unit file.
+**Apps & scripts** and **Scheduled** list everything else that starts by itself, **VMs &
+containers** the guests the host starts, and **Boot** shows boot time, the slowest units, the
+critical chain, the default target, the boot loader, the boot entries and both kernel command
+lines (running and configured). Each mechanism is switched off the way its own documentation
+describes, so turning it back on restores exactly what was there:
+
+| What | Where it is read from | Off means | Source |
+|---|---|---|---|
+| systemd units | `systemctl list-unit-files`, `list-units`, `systemd-analyze blame`, plus the `.wants`/`.requires`/`.upholds` links in /etc/systemd/system | `systemctl disable` (with `--now`: also stop); mask links the unit to /dev/null so nothing can start it. A link someone made by hand (systemctl can't recreate it) is removed as a link and restored as the same link. Enabled template instances are listed, although list-unit-files leaves them out. A transient unit can only be stopped, and the preview says so | systemctl(1), systemd.unit(5) |
+| SysV init scripts | /etc/init.d with rc2-5.d links | up to systemd 259: `systemctl disable`, which runs update-rc.d through systemd-sysv-install (S links become K links). Systemd 260 dropped SysV support: listed as not run, with a note to write a unit | systemd-sysv-generator(8), systemd 260 release notes |
+| Desktop autostart | `/etc/xdg/autostart`, each user's `~/.config/autostart` | `Hidden=true` in the entry (the spec says such an entry MUST be ignored); a user's file of the same name overrides the system one | XDG Autostart spec |
+| /etc/rc.local | the file, its mode, and whether systemd's rc-local generator is installed | not executable; on systemd 260+, where the generator and rc-local.service were removed, turning it on writes and enables a replacement `/etc/systemd/system/rc-local.service` | systemd-rc-local-generator(8), systemd 260 release |
+| systemd generators | system-generators in /etc, /usr/local/lib, /usr/lib | in /etc: not executable (systemd skips such generators); elsewhere: masked by a same-named /dev/null link in /etc; then `daemon-reload` | systemd.generator(7) |
+| Kernel modules at boot | `modules-load.d` in /etc, /run, /usr/local/lib, /usr/lib (symlinks such as Debian's `modules.conf -> ../modules` followed) | a line in /etc gets a `#ctrlpanel-off# ` prefix (a comment); a vendor file is masked with a same-named /dev/null link in /etc | modules-load.d(5) |
+| Login scripts | /etc/profile.d/*.sh, and sh.local on RHEL | renamed to `NAME.ctrlpanel-off`, outside the pattern /etc/profile sources | the distributions' /etc/profile and /etc/bashrc |
+| SSH login scripts | /etc/ssh/sshrc, each user's ~/.ssh/rc (not through a symlink the user controls) | renamed: sshd runs them only when they exist | sshd(8) |
+| motd scripts (Debian, Ubuntu) | /etc/update-motd.d | not executable. pam_motd runs them as root at every SSH and console login with `run-parts --lsbsysinit`; names that skips are marked as never run | pam_motd, run-parts(8) |
+| udev rules that run programs | /etc/udev/rules.d/*.rules with RUN or PROGRAM | renamed (udev reads only *.rules), then `udevadm control --reload` | udev(7) |
+| /etc/ld.so.preload | the file | renamed; programs started afterwards don't preload the libraries | ld.so(8) |
+| Network hooks | ifupdown's if-up.d and if-pre-up.d, NetworkManager's dispatcher.d, networkd-dispatcher | not executable; ifupdown names run-parts skips are marked as never run | NetworkManager-dispatcher(8), run-parts(8) |
+| cloud-init scripts | /var/lib/cloud/scripts/per-boot, per-instance, per-once | not executable | cloud-init documentation |
+| Lingering | `/var/lib/systemd/linger` | `loginctl disable-linger` | loginctl(1) |
+| User units for everyone | `/etc/systemd/user/*.wants` | `systemctl --global disable` | systemctl(1) |
+| Cron | `/etc/crontab`, `/etc/cron.d`, `/var/spool/cron` | the line gets the `#ctrlpanel-off# ` prefix; the file keeps its owner, group and mode, because cron skips a user crontab with the wrong owner ("WRONG FILE OWNER"). Every other byte is kept, CRLF line ends and a missing final newline included | Debian cron(8) |
+| anacron | /etc/anacrontab | the `#ctrlpanel-off# ` prefix | anacrontab(5) |
+| cron.hourly/daily/weekly/monthly | the folders | not executable (run-parts skips it) | run-parts(8) |
+| at and batch jobs | the at spool (/var/spool/cron/atjobs, /var/spool/at) | moved into a hidden folder of the spool, which atd doesn't read, keeping the job's owner, number and time; atd gets SIGHUP to read the spool again, and runs an overdue job as soon as it is back | at(1), atd(8) |
+| systemd timers | the unit list | `systemctl disable --now` | systemctl(1) |
+
+The same places, against MITRE ATT&CK's Linux persistence techniques (v20.1):
+
+| ATT&CK | Covered by |
+|---|---|
+| T1037.004 RC Scripts | /etc/rc.local, SysV init scripts |
+| T1053.002 At, T1053.003 Cron, T1053.006 Systemd Timers | at jobs; crontabs, /etc/cron.d, anacron, cron.* folders; timers |
+| T1543.002 Systemd Service | units (hand-wired links and instances included), generators, user units |
+| T1543.005 Container Service | Docker and Podman restart policies, quadlets; LXC, libvirt, Proxmox and Incus autostart work the same way for system containers and VMs |
+| T1546.004 Unix Shell Configuration Modification | /etc/profile.d (users' own ~/.bashrc and ~/.profile aren't listed) |
+| T1546.017 Udev Rules | rules with RUN or PROGRAM |
+| T1547.006 Kernel Modules and Extensions | modules-load.d |
+| T1547.013 XDG Autostart Entries | desktop autostart |
+| T1574.006 Dynamic Linker Hijacking (Stealth and Execution in v20) | /etc/ld.so.preload (LD_PRELOAD set in a service or a shell isn't) |
+| not covered | T1546.005 Trap, T1546.018 Python Startup Hooks, T1556.003 Pluggable Authentication Modules; T1098.004 SSH Authorized Keys is shown under Users |
+
+sshrc, motd scripts, network and cloud-init hooks have no sub-technique of their own; they are
+listed because they run code at login or on events.
+
+### VMs and containers
+
+![Startup, VMs and containers](screenshots/10-startup-guests.png)
+
+| Manager | Read from | Start at boot means | Order |
+|---|---|---|---|
+| Proxmox VE | /etc/pve/qemu-server and lxc *.conf (main section, not snapshots), /etc/pve/ha/resources.cfg | `qm set` / `pct set ID --onboot 1`; off is `--onboot 0`, and an unset value is restored with `--delete onboot`. Guests the HA stack manages are shown by their HA state and left alone, because pve-guests skips them and onboot doesn't apply | `--startup order=N,up=S,down=S` |
+| libvirt (QEMU/KVM and LXC drivers) | /etc/libvirt/qemu and lxc *.xml, and their autostart/ links | `virsh -c URI autostart` / `autostart --disable` | |
+| LXC | `lxc.lxcpath` from /etc/lxc/lxc.conf (default /var/lib/lxc), */config | `lxc.start.auto = 1`, and only for containers in the BOOTGROUPS that lxc.service starts (/etc/default/lxc or /etc/sysconfig/lxc; default "onboot," means the onboot group, then containers without a group). LXC_AUTO and `OPTIONS="-a"` or `-A` are honored | `lxc.start.order`, lower first |
+| Incus, LXD | `incus list --all-projects --format json` (LXD's `lxc` only when LXD is installed) | `config set NAME boot.autostart=true`; unset means "restore the last state" and comes back as unset | shown (`boot.autostart.priority`) |
+| Docker | `docker inspect` | restart policy `always`. Docker starts at daemon start only containers that ran before (moby restores `ShouldRestart() && HasBeenStartedBefore`), and `unless-stopped` skips one stopped by hand, so those are listed as off | |
+| Podman | `podman inspect` | restart policy `always`, started by podman-restart.service (`--filter should-start-on-boot=true`: never a container that hasn't run, and `unless-stopped` only if not stopped by hand; older Podman starts only `always`). The plan enables podman-restart.service when it is off | |
+| Podman quadlets | /run, /etc and /usr/share containers/systemd, subfolders included, users/ excluded; the first of a name wins | the [Install] WantedBy=/RequiredBy=/UpheldBy= lines, switched with the `#ctrlpanel-off# ` prefix, then `daemon-reload`. ServiceName=, drop-ins and DefaultInstance= are followed; [Install] lines in a drop-in, templates without DefaultInstance= and packaged quadlets are shown with what to edit instead | |
+
+The service that starts guests at boot (docker.service, podman-restart.service, lxc.service, a
+libvirt daemon) must be enabled itself: when it isn't, the guest is listed as off with the reason,
+and starting the guest at boot enables that service too (for libvirt, which has a monolithic and
+a modular daemon, the message names them instead). libvirt-guests.service with ON_BOOT=start
+(upstream's default; Ubuntu 26.10's package ships "ignore") also starts every guest that was
+running at shutdown, which the view notes.
+
+Sockets get special handling, found by the end-to-end tests: a service started through its
+socket keeps the listening descriptor, and systemd refuses to start a socket while its service
+runs ("Socket service ssh.service already active, refusing"). So stopping a socket now also
+stops the services it triggered (listed in the preview), and starting a socket whose service
+runs on its own stops the service, starts the socket and starts the service again through it.
+For ssh.socket both get the 180-second revert timer. Rollbacks and the revert timer clear a unit's
+start rate limit (`systemctl reset-failed`) before starting it again: quick apply-and-undo cycles
+hit systemd's default of five starts in ten seconds, which the Ubuntu 26.10 run showed.
+
+What ctrlpanel refuses, and why: disabling or masking journald, logind, D-Bus or udev; enabling
+or disabling static, generated, transient, alias and template units (systemctl can't do it
+cleanly, and the message says what to do instead); masking a unit whose file is in
+/etc/systemd/system (the mask link would have to go there); writing into a home directory
+through a symbolic link the user controls; editing a modules file that links outside /etc;
+changing `root=`, `init=`, `boot=`, `cryptdevice=` or `rd.luks.*`/`rd.lvm.*` parameters;
+starting at boot a Docker or Podman container that never ran (their daemons wouldn't), an LXC
+container whose group lxc.service doesn't start, or a quadlet whose [Install] lines are in a
+drop-in; turning on a script whose name run-parts skips.
+Per-user units and items are shown, with the command the user can run themselves.
+
+Boot loader changes follow each distribution's documented tool:
+
+| Loader | Detected by | Kernel parameters | Menu timeout | Default entry |
+|---|---|---|---|---|
+| GRUB, Debian/Ubuntu/Proxmox | `/etc/default/grub` and a generated `grub.cfg` | added to `GRUB_CMDLINE_LINUX_DEFAULT` in the file that sets it last (`/etc/default/grub` or `/etc/default/grub.d/*.cfg`; a parameter to remove is also looked for in `GRUB_CMDLINE_LINUX`), `sh -n` check, then `update-grub` (on Proxmox that also runs `proxmox-boot-tool refresh`) | `GRUB_TIMEOUT`, same way | entries from grub.cfg, submenus as `id>id` paths. With `GRUB_DEFAULT=saved`: `grub-editenv grubenv set saved_entry=…` (not grub-set-default, whose script ends in `exit 0` even when grub-editenv failed, and which also clears a pending grub-reboot); otherwise `GRUB_DEFAULT`, then `update-grub` |
+| GRUB, RHEL family | same | `grubby --update-kernel=ALL --args=…` / `--remove-args=…`, with exact undo | `GRUB_TIMEOUT`, then `grub2-mkconfig -o /boot/grub2/grub.cfg` | `grubby --set-default`, back to the kernel `grubby --default-kernel` named |
+| GRUB, Arch | same | `GRUB_CMDLINE_LINUX_DEFAULT`, then `grub-mkconfig -o /boot/grub/grub.cfg` | same | as Debian, with grub-mkconfig |
+| Proxmox VE, either loader | `proxmox-boot-tool` | as above | as above | `proxmox-boot-tool kernel pin VERSION` (undo: the earlier pin, or `unpin`), then `refresh` on hosts it manages |
+| systemd-boot on Proxmox | the `LoaderInfo` EFI variable systemd-boot sets (boot loader interface) | `/etc/kernel/cmdline`, then `proxmox-boot-tool refresh` | not changed | the pin above |
+| other systemd-boot | `LoaderInfo` | shown only | shown only | `bootctl set-default ID` from `bootctl list --json=short` (undo: the earlier `LoaderEntryDefault`, or `""` to unset) |
+| Limine, both GRUB and Limine configured, none | | shown only | shown only | shown only |
+
+Parameters that turn off mitigations, SELinux, AppArmor, audit or lockdown are allowed but
+flagged in the preview. GRUB entry ids name a kernel version: once that kernel is removed, GRUB
+falls back to the first entry, which the preview says. A value that uses shell expansion (`$VAR`) is left for you to edit by
+hand. Every boot change takes effect at the next boot, and the preview says how to get back if
+the machine doesn't come up (pick another entry or press `e` in the menu, then roll back).
+
+## Hardening checks
+
+![A firewall fix waiting for confirmation](screenshots/hardening/13-firewall-keep-or-roll-back.png)
+
+The audit comes first; fixing is a separate, explicit step. Each check reports PASS, FAIL,
+WARN (right now, but not pinned, or pinned but changed after boot), INFO, N/A (with the reason)
+or ERROR (couldn't tell, usually needs root). The score weights high, medium and low severity
+3:2:1, and a warning counts half.
+
+How the references were gathered: CIS control numbers and DISA STIG IDs come from the
+[ComplianceAsCode](https://github.com/ComplianceAsCode/content) control files at commit
+`fa922b1` (2026-11-20):
+
+- `controls/cis_ubuntu2404.yml` (CIS Ubuntu 24.04 v1.0.0)
+- `controls/stig_ubuntu2404.yml` (Ubuntu 24.04 STIG V1R6)
+- `controls/cis_debian12.yml` (CIS Debian 12 v1.1.0)
+- `products/rhel9/controls/cis_rhel9.yml` (CIS RHEL 9 v2.0.0)
+- `products/rhel9/controls/stig_rhel9.yml` (RHEL 9 STIG V2R10)
+
+The benchmark documents themselves weren't read. KSPP refers to the Kernel Self Protection
+Project's [recommended settings](https://kspp.github.io/Recommended_Settings).
+
+Where CIS and the STIGs disagree, the check follows CIS and says what the STIG wants (for
+example ClientAliveCountMax, PASS_MAX_DAYS, UMASK). In the Fix column, "single" means the fix
+is never part of a bulk selection.
+
+Details that matter:
+
+- **sysctl** checks compare the running value with the value `systemd-sysctl` will apply at
+  boot. They follow sysctl.d(5): `/etc` beats `/run` and `/usr/lib` per file name, files are
+  sorted by name, the last assignment wins, explicit keys beat globs, and a `-key` line
+  excludes a key from globs.
+- Fixes write `/etc/sysctl.d/99-zz-ctrlpanel-hardening.conf`, change only the keys that are
+  wrong, and warn if a file applied later would override them.
+- Inside a container, kernel parameters, modules, auditd, AppArmor/SELinux and the clock
+  belong to the host, so those checks report N/A instead of fixing the wrong machine.
+- **SSH algorithm** checks remove what isn't on the CIS-approved lists but keep everything else
+  sshd offers, including post-quantum key exchange (`sntrup761x25519`, `mlkem768x25519`). On the
+  RHEL family, algorithms come from the system-wide crypto policy, so those three checks are
+  N/A there and `upd-crypto-policy` covers it.
+- **`sshd -T`** is how SSH settings are read. On socket-activated sshd (Ubuntu 22.10 and later)
+  it needs `/run/sshd`, which systemd only creates when the service starts, so ctrlpanel
+  creates it the same way (empty, 0755, on tmpfs).
+- **IP forwarding** is N/A on hosts that route for containers, VMs or VPNs: Docker, Podman,
+  Proxmox, libvirt, LXD, Incus, LXC, Kubernetes, or interfaces such as `vmbr0`, `docker0`,
+  `tailscale0`, `wg0`.
+- **Loader and rootkit indicators** look for the places ATT&CK T1574.006 (dynamic linker
+  hijacking) and T1547.006/T1014 (kernel modules, rootkits) use. A library that hooks libc can
+  hide itself from any program that reads through libc, this one included, so
+  `/etc/ld.so.preload`, this program's own memory map and the `/proc` listing are also read
+  with direct system calls and compared. A kernel rootkit that removes itself from both
+  `/proc/modules` and `/sys/module` (Diamorphine does) is only visible through the taint flag it
+  leaves; one that hooks system calls can hide from all of this, which is why the checks say
+  what they compare rather than "clean".
+
+#### Kernel
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `kernel-kptr-restrict` | Hide kernel pointers from unprivileged users | medium | auto |  |  |  |  | RHEL-09-213025 | KSPP recommends 2 |
+| `kernel-dmesg-restrict` | Restrict the kernel log to privileged users | low | auto |  | UBTU-24-600140 |  |  | RHEL-09-213010 | KSPP |
+| `kernel-ptrace-scope` | Limit ptrace to parent processes (Yama) | medium | auto | 1.5.2 |  | 1.5.2 | 1.5.2 | RHEL-09-213080 | KSPP recommends 3 |
+| `kernel-aslr` | Full address space layout randomization | medium | auto | 1.5.1 | UBTU-24-700310 | 1.5.1 | 1.5.1 | RHEL-09-213070 |  |
+| `kernel-suid-dumpable` | No core dumps from setuid programs | medium | auto | 1.5.3 |  | 1.5.3 |  |  |  |
+| `kernel-protected-links` | Protect symlinks and hardlinks in shared directories | medium | auto |  |  |  |  | RHEL-09-213035, RHEL-09-213030 | KSPP |
+| `kernel-protected-fifos` | Protect FIFOs and regular files in shared directories | low | auto |  |  |  |  |  | KSPP |
+| `kernel-unpriv-bpf` | Disable unprivileged eBPF | medium | auto |  |  |  |  | RHEL-09-213075 | KSPP |
+| `kernel-bpf-jit-harden` | Harden the BPF JIT compiler | medium | auto |  |  |  |  | RHEL-09-251045 | KSPP |
+| `kernel-kexec` | Disable kexec | medium | auto, single |  |  |  |  | RHEL-09-213020 | KSPP |
+| `kernel-perf-paranoid` | Restrict perf events for normal users | low | auto |  |  |  |  | RHEL-09-213015 | KSPP recommends 3 |
+| `kernel-ldisc-autoload` | Don't autoload TTY line disciplines | low | auto |  |  |  |  |  | KSPP |
+| `kernel-tiocsti` | Block TIOCSTI terminal input injection | low | auto |  |  |  |  |  | KSPP |
+| `kernel-userfaultfd` | Disable unprivileged userfaultfd | low | auto |  |  |  |  |  | KSPP |
+| `kernel-mac` | Mandatory access control (AppArmor or SELinux) | medium | guidance | 1.3.1.1-1.3.1.4 | UBTU-24-100500, UBTU-24-100510 | 1.3.1.1-1.3.1.4 | 1.3.1.2, 1.3.1.3, 1.3.1.5 | RHEL-09-431010, RHEL-09-431015 |  |
+| `kernel-coredumps` | Disable core dumps | medium | auto | 1.5.3 |  | 1.5.3 | 1.5.3, 1.5.4 | RHEL-09-213085, RHEL-09-213090, RHEL-09-213095 |  |
+
+#### Network stack
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `net-ip-forward` | IP forwarding off (not a router) | medium | auto, single | 3.3.1 |  | 3.3.1 | 3.3.1 | RHEL-09-253075, RHEL-09-254025 |  |
+| `net-rp-filter` | Strict reverse-path filtering | medium | auto, single | 3.3.7 |  | 3.3.7 | 3.3.7 | RHEL-09-253035, RHEL-09-253050 |  |
+| `net-accept-redirects` | Ignore ICMP redirects | medium | auto | 3.3.5 |  | 3.3.5 | 3.3.5 | RHEL-09-253015, RHEL-09-253040, RHEL-09-254015, RHEL-09-254035 |  |
+| `net-secure-redirects` | Ignore 'secure' ICMP redirects | medium | auto | 3.3.6 |  | 3.3.6 | 3.3.6 |  |  |
+| `net-send-redirects` | Don't send ICMP redirects | medium | auto | 3.3.2 |  | 3.3.2 | 3.3.2 | RHEL-09-253065, RHEL-09-253070 |  |
+| `net-source-route` | Refuse source-routed packets | medium | auto | 3.3.8 |  | 3.3.8 | 3.3.8 | RHEL-09-253020, RHEL-09-253045, RHEL-09-254020, RHEL-09-254040 |  |
+| `net-syncookies` | TCP SYN cookies | medium | auto | 3.3.10 | UBTU-24-600190 | 3.3.10 | 3.3.10 | RHEL-09-253010 |  |
+| `net-icmp-broadcast` | Ignore broadcast pings | medium | auto | 3.3.4 |  | 3.3.4 | 3.3.4 | RHEL-09-253055 |  |
+| `net-icmp-bogus` | Ignore bogus ICMP error responses | low | auto | 3.3.3 |  | 3.3.3 | 3.3.3 | RHEL-09-253060 |  |
+| `net-log-martians` | Log packets with impossible addresses | low | auto | 3.3.9 |  | 3.3.9 | 3.3.9 | RHEL-09-253025, RHEL-09-253030 |  |
+| `net-accept-ra` | Ignore IPv6 router advertisements | medium | auto, single | 3.3.11 |  | 3.3.11 | 3.3.11 | RHEL-09-254010, RHEL-09-254030 |  |
+
+#### SSH server
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `ssh-root-login` | No root logins over SSH | medium | auto, single | 5.1.20 |  | 5.1.20 | 5.1.20 | RHEL-09-255045 |  |
+| `ssh-empty-passwords` | No SSH logins with empty passwords | high | auto | 5.1.19 | UBTU-24-300031 | 5.1.19 | 5.1.19 | RHEL-09-255040 |  |
+| `ssh-x11` | X11 forwarding off | medium | auto |  | UBTU-24-300022 |  |  | RHEL-09-255155 |  |
+| `ssh-max-auth-tries` | At most 4 authentication attempts per connection | medium | auto | 5.1.16 |  | 5.1.16 | 5.1.16 |  |  |
+| `ssh-login-grace` | 60-second login grace time | medium | auto | 5.1.13 |  | 5.1.13 | 5.1.14 |  |  |
+| `ssh-alive-interval` | Idle SSH sessions are checked (ClientAliveInterval) | medium | auto | 5.1.7 | UBTU-24-600010 | 5.1.7 | 5.1.9 | RHEL-09-255100 |  |
+| `ssh-alive-count` | Unanswered keepalives end the session (ClientAliveCountMax) | medium | auto | 5.1.7 | UBTU-24-600000 | 5.1.7 | 5.1.9 | RHEL-09-255095 |  |
+| `ssh-ignore-rhosts` | Ignore .rhosts files | medium | auto | 5.1.11 |  | 5.1.11 | 5.1.13 | RHEL-09-255145 |  |
+| `ssh-hostbased` | Host-based authentication off | medium | auto | 5.1.10 |  | 5.1.10 | 5.1.12 | RHEL-09-255080 |  |
+| `ssh-loglevel` | SSH logs at VERBOSE or INFO | medium | auto | 5.1.14 |  | 5.1.14 | 5.1.15 | RHEL-09-255030 |  |
+| `ssh-ciphers` | No weak SSH ciphers | medium | auto | 5.1.6 |  | 5.1.6 |  |  | RHEL family: governed by the system-wide crypto policy (see upd-crypto-policy) |
+| `ssh-macs` | No weak SSH MACs | medium | auto | 5.1.15 |  | 5.1.15 |  |  | RHEL family: governed by the system-wide crypto policy |
+| `ssh-kex` | No weak SSH key exchange | medium | auto | 5.1.12 |  | 5.1.12 |  |  | RHEL family: governed by the system-wide crypto policy |
+| `ssh-max-startups` | Limit concurrent unauthenticated connections | medium | auto | 5.1.18 |  | 5.1.18 | 5.1.17 |  |  |
+| `ssh-max-sessions` | At most 10 sessions per connection | medium | auto | 5.1.17 |  | 5.1.17 | 5.1.18 |  |  |
+| `ssh-gssapi` | GSSAPI authentication off | medium | auto | 5.1.9 |  | 5.1.9 | 5.1.11 | RHEL-09-255135 |  |
+| `ssh-user-env` | Users can't set environment variables for sshd | medium | auto | 5.1.21 | UBTU-24-300031 | 5.1.21 | 5.1.21 | RHEL-09-255085 |  |
+| `ssh-config-perms` | sshd configuration readable by root only | medium | auto | 5.1.1 |  | 5.1.1 | 5.1.1 | RHEL-09-255115 |  |
+| `ssh-hostkey-private` | SSH host private keys readable by root only | medium | auto | 5.1.2 |  | 5.1.2 | 5.1.2 | RHEL-09-255120 |  |
+| `ssh-hostkey-public` | SSH host public keys not writable by others | medium | auto | 5.1.3 |  | 5.1.3 | 5.1.3 | RHEL-09-255125 |  |
+
+#### File permissions
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `files-passwd` | /etc/passwd permissions | medium | auto | 7.1.1, 7.1.2 |  | 7.1.1, 7.1.2 | 7.1.1, 7.1.2 | RHEL-09-232075, RHEL-09-232080 |  |
+| `files-group` | /etc/group permissions | medium | auto | 7.1.3 |  | 7.1.3 | 7.1.3 | RHEL-09-232055 |  |
+| `files-shadow` | /etc/shadow permissions | medium | auto | 7.1.5, 7.1.6 |  | 7.1.5, 7.1.6 | 7.1.5, 7.1.6 | RHEL-09-232270, RHEL-09-232150, RHEL-09-232155, RHEL-09-232085 |  |
+| `files-gshadow` | /etc/gshadow permissions | medium | auto | 7.1.7 |  | 7.1.7 | 7.1.7 | RHEL-09-232065 |  |
+| `files-crontab` | /etc/crontab readable by root only | medium | auto | 2.4.1.2 |  | 2.4.1.2 | 2.4.1.2 |  |  |
+| `files-cron-dirs` | cron directories accessible by root only | medium | auto | 2.4.1.3-2.4.1.7 |  | 2.4.1.3-2.4.1.7 | 2.4.1.3-2.4.1.7 |  |  |
+| `files-world-writable` | No world-writable files | medium | auto, single | 7.1.11 |  | 7.1.11 | 7.1.11 |  |  |
+| `files-sticky` | World-writable directories have the sticky bit | medium | auto |  | UBTU-24-600150 |  | 7.1.11 | RHEL-09-232245 |  |
+| `files-suid` | Setuid and setgid programs (inventory) | low | guidance |  |  |  |  |  |  |
+
+#### Kernel modules
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `mod-legacy-fs` | Block unneeded filesystem modules | low | auto | 1.1.1.1-1.1.1.5 |  | 1.1.1.1-1.1.1.5 | 1.1.1.1-1.1.1.5 | RHEL-09-231195 |  |
+| `mod-udf` | Block the udf filesystem module | low | auto | 1.1.1.8 |  | 1.1.1.8 | 1.1.1.7 |  |  |
+| `mod-usb-storage` | Block USB storage | medium | auto, single | 1.1.1.9 | UBTU-24-300039 | 1.1.1.9 | 1.1.1.8 | RHEL-09-291010 |  |
+| `mod-net-protocols` | Block rare network protocols (DCCP, SCTP, RDS, TIPC) | medium | auto | 3.2.1-3.2.4 |  | 3.2.1-3.2.4 | 3.2.1-3.2.4 | RHEL-09-213060, RHEL-09-213065 |  |
+| `mod-autoload-helper` | Module autoloading runs the real modprobe | high | guidance |  |  |  |  |  | Documentation/admin-guide/sysctl/kernel.rst (modprobe); ATT&CK T1547.006 |
+| `mod-install-hooks` | modprobe.d runs no commands of its own | medium | guidance |  |  |  |  |  | modprobe.d(5); ATT&CK T1547.006; Elastic rule Loadable Kernel Module Configuration File Creation |
+| `mod-hidden` | Every loaded module is visible | high | guidance |  |  |  |  |  | ATT&CK T1014, T1547.006 (Reptile, Skidmap, Drovorub); kernel/module/main.c; admin-guide/tainted-kernels.rst |
+| `mod-files` | Module files came from packages | medium | guidance |  |  |  |  |  | depmod(8); ATT&CK T1547.006; Elastic rule Kernel Module Load from Unusual Location |
+| `mod-rare-buses` | Block FireWire, CAN and ATM | low | auto |  |  |  |  | RHEL-09-213055, RHEL-09-213050, RHEL-09-213045 |  |
+
+#### Services
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `svc-firewall` | Host firewall active | medium | auto, single | 4.2.1, 4.2.3, 4.2.7 | UBTU-24-100300, UBTU-24-100310 | 4.2.1, 4.2.3, 4.2.7 | 4.1.2 | RHEL-09-251015 |  |
+| `svc-avahi` | Avahi (mDNS) off | medium | auto | 2.1.2 |  | 2.1.2 | 2.1.2 |  |  |
+| `svc-cups` | CUPS printing off | low | auto | 2.1.11 |  | 2.1.11 | 2.1.11 |  |  |
+| `svc-rpcbind` | rpcbind off | low | auto | 2.1.12 |  | 2.1.12 | 2.1.12 |  |  |
+| `svc-snmpd` | SNMP daemon off | low | auto | 2.1.15 |  | 2.1.15 |  |  |  |
+| `svc-legacy-servers` | Legacy clear-text servers removed (telnet, rsh, NIS, xinetd) | high | auto | 2.1.19, 2.2.1 | UBTU-24-100030, UBTU-24-100040 | 2.1.19, 2.2.1 | 2.1.15 | RHEL-09-215040 |  |
+| `svc-time-sync` | One time synchronization service running | medium | auto | 2.3.1.1 |  | 2.3.1.1 | 2.3.1 |  | the DISA STIGs require chrony specifically (UBTU-24-100700, RHEL-09-252010, RHEL-09-252015) |
+
+#### Logging and audit
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `log-auditd` | auditd installed and running | medium | auto | 6.2.1.1, 6.2.1.2 | UBTU-24-100400, UBTU-24-100410 | 6.2.1.1, 6.2.1.2 | 6.3.1.1, 6.3.1.4 | RHEL-09-653010, RHEL-09-653015 |  |
+| `log-audit-rules` | Audit rules for accounts, sudo, time, modules and logins | medium | auto | 6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19 | UBTU-24-200280-200320, UBTU-24-900250, UBTU-24-900260, UBTU-24-900340, UBTU-24-900350, UBTU-24-500010 | 6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19 | 6.3.3.1, 6.3.3.3-6.3.3.5, 6.3.3.8, 6.3.3.12, 6.3.3.14, 6.3.3.19 | RHEL-09-654225-654245, RHEL-09-654255, RHEL-09-654075, RHEL-09-654080 |  |
+| `log-journald-persistent` | Journal kept across reboots | medium | auto | 6.1.2.4 |  | 6.1.2.4 | 6.2.2.4 |  |  |
+| `log-journald-compress` | Journal compression on | low | auto | 6.1.2.3 |  | 6.1.2.3 | 6.2.2.3 |  |  |
+| `log-sudo-logfile` | sudo keeps its own log file | low | auto | 5.2.3 |  | 5.2.3 | 5.2.3 |  |  |
+
+#### Accounts and login
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `acct-empty-passwords` | No accounts with empty passwords | high | auto | 7.2.2 | UBTU-24-300027 | 7.2.2 | 7.2.2 | RHEL-09-611155 |  |
+| `acct-uid0` | Only root has UID 0 | high | guidance | 5.4.2.1 |  | 5.4.2.1 | 5.4.2.1 | RHEL-09-411100 |  |
+| `acct-sudo-pty` | sudo runs commands in a pseudo-terminal | medium | auto | 5.2.2 |  | 5.2.2 | 5.2.2 |  |  |
+| `acct-pass-max-days` | Passwords expire within a year | medium | auto | 5.4.1.1 | UBTU-24-400310 | 5.4.1.1 | 5.4.1.1 | RHEL-09-411010 |  |
+| `acct-pass-min-days` | Passwords can't be changed again immediately | medium | auto | 5.4.1.2 | UBTU-24-400300 | 5.4.1.2 | 5.4.1.2 | RHEL-09-611075 |  |
+| `acct-pass-warn-age` | Users are warned 7 days before a password expires | low | auto | 5.4.1.3 |  | 5.4.1.3 | 5.4.1.3 |  |  |
+| `acct-umask` | Default umask 027 | medium | auto | 5.4.3.3 | UBTU-24-300030 | 5.4.3.3 | 5.4.3.3 | RHEL-09-412065 |  |
+| `acct-tmout` | Idle shells time out after 15 minutes | medium | auto, single | 5.4.3.2 | UBTU-24-200060 | 5.4.3.2 | 5.4.3.2 | RHEL-09-412035 |  |
+| `acct-system-shells` | System accounts can't log in | medium | auto, single | 5.4.2.7 |  | 5.4.2.7 | 5.4.2.7 | RHEL-09-411035 |  |
+
+#### Mounts
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `mnt-tmp` | /tmp is a separate nodev,nosuid,noexec mount | medium | guidance | 1.1.2.1.1-1.1.2.1.4 |  | 1.1.2.1.1-1.1.2.1.4 | 1.1.2.1.1-1.1.2.1.4 | RHEL-09-231015, RHEL-09-231125, RHEL-09-231135, RHEL-09-231130 |  |
+| `mnt-dev-shm` | /dev/shm mounted nodev,nosuid,noexec | medium | auto, single | 1.1.2.2.2-1.1.2.2.4 |  | 1.1.2.2.2-1.1.2.2.4 | 1.1.2.2.2-1.1.2.2.4 | RHEL-09-231110, RHEL-09-231120, RHEL-09-231115 |  |
+
+#### Boot
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `boot-grub-password` | Boot loader password | high | guidance | 1.4.1 | UBTU-24-102000 | 1.4.1 | 1.4.1 | RHEL-09-212010 |  |
+| `boot-grub-perms` | grub.cfg readable by root only | medium | auto | 1.4.2 |  | 1.4.2 | 1.4.2 |  |  |
+
+#### Updates
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `upd-auto` | Security updates install automatically | medium | auto |  |  |  |  |  |  |
+| `upd-pending-security` | No pending security updates | high | auto |  |  |  |  |  |  |
+| `upd-crypto-policy` | System-wide crypto policy isn't LEGACY | medium | auto |  |  |  | 1.6.1 |  |  |
+
+#### Loader and rootkit indicators
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `preload-file` | No system-wide preload library (/etc/ld.so.preload) | high | auto, single |  |  |  |  |  | ATT&CK T1574.006; ld.so(8); glibc elf/rtld.c; Elastic rule Modification of Dynamic Linker Preload Shared Object |
+| `preload-env` | No LD_PRELOAD or LD_AUDIT in login, shell or service settings | medium | guidance |  |  |  |  |  | ATT&CK T1574.006 (APT41, Ebury); ld.so(8); systemd.exec(5); pam_env.conf(5) |
+| `preload-running` | Running programs started with a preload library (inventory) | low | guidance |  |  |  |  |  | ATT&CK T1574.006 analytic AN1209; proc_pid_environ(5); proc_pid_maps(5) |
+| `sudo-ld-env` | sudo doesn't pass LD_PRELOAD to the commands it runs | high | guidance |  |  |  |  |  | sudoers(5) env_keep, setenv, SETENV; ATT&CK T1574.006, T1548.003 |
+| `ld-search-path` | Only root can add libraries to the search path | medium | guidance |  |  |  |  |  | ldconfig(8); ATT&CK T1574.006; Elastic rule Dynamic Linker Modification (ld.so.conf) |
+| `hidden-processes` | No processes hidden from /proc listings | high | guidance |  |  |  |  |  | ATT&CK T1014, T1574.006 (libprocesshider used by TeamTNT) |
+
+99 checks.
+
+## Clean-up tasks
+
+Each task measures first and lists its candidates. The plan runs the distribution's own
+tool; the only direct deletions are crash dumps and old rotated logs, and those are listed
+file by file in the preview. All clean-ups are one-way.
+
+| Task | Debian / Ubuntu | RHEL family | Arch family |
+|---|---|---|---|
+| `pkg-cache` | `apt-get clean` | `dnf clean packages` | `paccache -rk2` and `-ruk0` (pacman-contrib), else `pacman -Sc` |
+| `orphans` | `apt-get autoremove` (includes old kernels) | `dnf autoremove` | `pacman -Rns $(pacman -Qdtq)` |
+| `old-kernels` | part of `orphans` | `dnf remove --oldinstallonly` | n/a |
+| `journal` | `journalctl --vacuum-time=4weeks` | same | same |
+| `tmp` | `systemd-tmpfiles --clean` (the estimate reads the tmpfiles.d ages for /tmp and /var/tmp) | same | same |
+| `crash-dumps` | files in /var/lib/systemd/coredump and /var/crash (*.crash) | same | same |
+| `rotated-logs` | compressed, numbered or dated logrotate files under /var/log older than 30 days | same | same |
+| `containers` | `docker system prune -f` or `podman system prune -f` (volumes and tagged images kept) | same | same |
+| `snap-revisions` | `snap remove NAME --revision=N` for disabled revisions | if snap is installed | if snap is installed |
+
+## Distribution support
+
+| Family | Detected from | Status |
+|---|---|---|
+| Debian, Ubuntu, Proxmox VE | `ID`/`ID_LIKE` debian or ubuntu | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261, where SysV and rc.local support are gone), below. GRUB's grub-editenv ran for real; update-grub, Proxmox's qm, pct and proxmox-boot-tool, and Incus are unit-tested only |
+| RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. dnf, firewalld, crypto policies, auditd and grubby are implemented from upstream documentation and untested |
+| Arch, CachyOS | `ID`/`ID_LIKE` arch | **Untested**: implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
+| Other | | views work; package and some hardening features report "unsupported" |
+
+The header shows "untested" or "partly tested" for those families. Linux only: building for
+another system stops with a compile error. The AlmaLinux root filesystems came from AlmaLinux's
+container-images repository; Debian 12 and 13 and Fedora 45 from their official container images,
+which have no systemd, so they test robustness rather than the systemd features. Arch and Rocky
+have no test containers yet, and only x86-64 was built and run: the ARM64 and musl targets
+couldn't be fetched in the build environment.
+
+## Tests
+
+- `cargo test`: 125 unit tests (one of them, against a real kernel module tree, runs only when
+  `CTRLPANEL_KROOT` points at one). The loader tests read /etc/ld.so.preload the way glibc does,
+  scan shell, unit, `EnvironmentFile=`, sudoers and dotfile settings, read a fake /proc with
+  environments, auxv and memory maps, and compare libc's and the kernel's listing of a
+  directory. The module tests cover modprobe.d precedence, which install and remove lines only
+  block or run the module tools (Ubuntu's iwlwifi.conf among them), command line blocks, the
+  autoload helper, unindexed and missing module files, and hidden modules and taint flags. The
+  app tests discover apps from scripted systemctl and package-manager output (socket-activated
+  sshd, a unit an administrator wrote, plumbing left out), parse dpkg, rpm and pacman package
+  data, and check the plans: the check before the reload, a restart where a unit can't reload,
+  sshd's guard timer, removing and toggling. The editor test edits a private copy with a
+  scripted editor and refuses a link put in place of the copy. The security checks run against a temporary root directory with
+  scripted command output: sysctl.d precedence, sshd drop-in versus top-of-file block, the
+  lockout guard, module and service states, login.defs edits, audit rules, sudoers, journald,
+  firewall plans, merging several fixes into one file write. The suite also covers engine
+  apply/rollback (renames keep the inode, start limits are reset before a rollback starts a
+  unit), the stale-preview and symlink guards, history order
+  for changes made within the same second, and the preview's escape-sequence neutralizing.
+  The startup tests build file trees for every item type and check the plans: crontab and
+  anacrontab parsing and byte-exact toggling, at job names and heredocs, desktop entries,
+  modules-load.d with symlinks and /dev/null masks, generators, rc.local with and without the
+  generator (and RHEL's `/etc/rc.d/rc.local` link), hand-wired links, instances and SysV links,
+  run-parts name rules, GRUB variables, menus (submenus, ids, titles) and saved entries, grubby
+  and proxmox-boot-tool listings, `LoaderInfo` decoding, Proxmox (HA-managed guests too), LXC (boot groups, lxcpath),
+  libvirt, Incus, Docker and Podman (never-run containers, unless-stopped) and quadlets (search
+  path, drop-ins, ServiceName=, templates), the unit state rules and the SSH revert timer.
+  The engine tests cover the manifest written before each step, a change cut off part-way (shown
+  as interrupted, rolled back with a warning that names the step and its saved original), one
+  still being applied by another process (not rolled back), the lock between two changes, and
+  ACLs and SELinux labels kept across a rewrite and its rollback. Container detection is tested
+  for each marker systemd-detect-virt reads (nspawn, Podman, Docker, LXC, WSL, OpenVZ). Four
+  documentation tests (`src/doc_tests.rs`) read the commands and options out of `--help` and fail
+  when the man page, a completion script or docs/OPTIONS.md misses one, and fail when the man
+  page, the RPM spec, the PKGBUILD or a package name in the docs, the diagram or the cloud-init
+  example carries another version than Cargo.toml.
+- Randomized tests (`src/fuzz_tests.rs`, seeded): about 70 parsers get text built from real
+  config fragments plus the bytes that break naive code (split UTF-8, unterminated quotes, CRLF,
+  NUL, escape sequences, every ASCII punctuation mark); every reader and plan runs over random
+  file trees for each distribution family, the loader and module readers included. None may
+  panic. `CTRLPANEL_FUZZ_SCALE=10 cargo test --release fuzz` (40,000 parser inputs, 1,200 trees)
+  passes with 0.6.0, scale 25 did with 0.4.x; the runs found and fixed four
+  panics (shell quoting, GRUB_DEFAULT indexes, /proc/PID/stat).
+- `vendor/crossterm-0.29.0`: crossterm's 31 parser tests plus one for the patch, run in that
+  directory with `cargo test --lib event::sys::unix::parse`.
+- Ubuntu 24.04 with real systemd 255, booted with `systemd-nspawn`:
+  - `tests/e2e/e2e.sh`: 97 hardening checks. Each test applies a fix with the CLI, checks the
+    real effect (`sshd -T`, a real SSH handshake, `systemctl`, `findmnt`, `visudo -c`, file
+    modes, the container's own network sysctls), rolls back, and checks that the original state
+    is back. Failure paths are tested on purpose: an overriding sshd drop-in, the root-login
+    lockout guard, non-root.
+  - `tests/e2e/e2e-fw.sh`: 19 firewall checks. No confirmation means it's rolled back. `keep`
+    keeps the rules, stops the timer, and is recorded: the history says "applied, confirmed" and
+    the journal has a `kept` event. `ctrlpanel` killed with SIGKILL right after enabling ufw
+    leaves the timer, which turned ufw off about 180 seconds later; the history then lists the
+    change as undone by its safety timer, not as applied, and a rollback afterwards still removes
+    the SSH rule.
+  - `tests/e2e/e2e-startup.sh`: 119 startup checks. Units are enabled, started, masked and rolled
+    back with `systemctl is-enabled`/`is-active` as the judge; refusals (core, template, static,
+    missing units, a unit file in /etc for mask, non-root) are checked. SSH is switched from a
+    standalone sshd to socket activation and back, and ssh.socket is stopped while sshd runs
+    through it (both stop and port 22 really closes). The revert timer is tested three ways:
+    `keep` keeps the change, no answer rolls it back at once, and with ctrlpanel killed before
+    confirming, the timer re-enabled ssh.socket by itself and port 22 answered again. rc.local is
+    tested with the generator and without it, through the replacement unit, which really runs
+    the script. A user's crontab keeps owner, group and mode, and cron itself proves it re-read
+    the file. Desktop entries (including a planted symlink in a home directory), cron.daily via
+    `run-parts --test`, modules-load.d, lingering, `--global` user units, the default target and
+    GRUB files with a stand-in `update-grub` are checked the same way.
+  - `tests/e2e/e2e-preload.sh`: 24 checks. With inert artifacts planted (a copy of libz preloaded
+    into a sleeping process from /dev/shm, an executable memfd mapping, settings that name
+    libraries that don't exist), `ctrlpanel preload` finds each one, says the preloaded copy was
+    really loaded, exits 2, and the audit fails the right checks. With libz in
+    /etc/ld.so.preload, ctrlpanel also finds it in its own memory map (the name is a symlink to
+    the mapped file). `preload off` and its rollback work, and as nobody it says what it couldn't
+    read. AlmaLinux 9 and 10: 22 (no sudo in those images).
+  - `tests/e2e/e2e-apps.sh`: 31 checks with nginx and HAProxy installed. Discovery (nginx's files
+    come from nginx-common; socket-activated sshd is "on demand"; a oneshot unit an administrator
+    wrote is an app of its own; plumbing is left out), ports from the units' cgroups, the
+    configuration check, and edits through a scripted editor: one `nginx -t` accepts (reloaded,
+    and `nginx -T` shows it), one it refuses (nothing reloaded, the file back), a new file in
+    the empty conf.d, rollbacks, a restart that fails on a bad value (undone, and the service up
+    again), paths outside the app and private keys refused. sshd's guard: kept within the window,
+    then with ctrlpanel killed before confirming, after which the timer put the old file back on
+    its own.
+  - `tests/e2e/e2e-manage.sh`: 47 checks. An account added with groups, sudo, shell and full
+    name (locked until a password is set), its groups and shell changed and rolled back,
+    deleted (home kept) and brought back with the same UID and byte-identical account files;
+    root, a system account and a bad name refused; a group added, deleted and both rolled back.
+    A tmpfs fstab entry added and mounted, unmounted, mounted, removed and rolled back; an entry
+    with a UUID that doesn't exist refused with findmnt's reason and its mount point removed
+    again. A package searched, previewed with apt's dry run, installed from apt's cache (the
+    container has no network) and rolled back. ufw rules added and kept, deleted without keeping
+    (rolled back), deleted and kept, a rule from a network, a duplicate and a bad port refused.
+  - `tests/e2e/e2e-net.sh`: 47 checks in a copy of the container with netplan and
+    NetworkManager installed (veth pairs in its own network namespace): who configures which
+    interface; systemd-networkd set and kept, not kept (rolled back), edited, down and up;
+    netplan set (the address replaced, one default route, the file stays 0600), the keep timer
+    firing on its own after ctrlpanel was killed, an edit with a typo refused by `netplan
+    generate`; NetworkManager set through nmcli (on Ubuntu it saves to netplan) and not kept;
+    an interface added (a netplan file of its own) and removed. And 14 checks with classic
+    ifupdown in another copy: a stanza changed with its other options kept, not kept, a bad
+    method refused by `ifquery`, a stanza added in interfaces.d and removed (with `ifdown` first),
+    and Proxmox VE's pending `interfaces.new` refusing a change.
+  - `tests/e2e/e2e-hooks.sh`: 70 checks of the less common places. A hand-wired `.wants` link is
+    removed and restored as the same link (`systemctl show -p Wants` agrees); an enabled template
+    instance is listed and switched; a SysV script goes through update-rc.d (S links become K
+    links) and back; a transient unit is stopped, one-way. Generators are checked by
+    daemon-reload not running them; profile.d by a login shell; /etc/ssh/sshrc and the motd
+    scripts by real SSH logins (pam_motd's /run/motd.dynamic); ld.so.preload by ldd; ifupdown
+    hooks by `run-parts --test`; udev rules, NetworkManager and cloud-init scripts by name and
+    mode. A CRLF cron.d file without a final newline is edited and rolled back byte for byte.
+- Ubuntu 26.10 with real systemd 261 (no SysV or rc-local generators):
+  - `tests/e2e/e2e-guests.sh`: 100 checks with real Docker 29, Podman 5.8, LXC 7, libvirt 12's LXC
+    driver, at, anacron and grub-common. Restart policies are judged by restarting docker.service
+    and podman-restart.service (what runs at boot): a container set to start comes back, one
+    switched off or stopped by hand stays down, one that never ran is refused. Podman's own
+    `--filter should-start-on-boot=true` agrees. Quadlets are judged by the generator's boot
+    links after daemon-reload, LXC by `lxc-autostart -L` (boot groups, order), libvirt by
+    `virsh dominfo`. A held at job doesn't run past its time and runs once restored; an
+    anacron line switched off is unknown to anacron. The GRUB default entry is written with
+    grub-editenv (a failing grub-editenv is reported, where grub-set-default exits 0), a pending
+    grub-reboot is left alone, and GRUB_DEFAULT mode runs the menu generator. SysV scripts are
+    listed as not run, and rc.local runs through the replacement unit.
+  - `tests/e2e/tui_test.py`: 83 checks of the full-screen panel through a pseudo-terminal and the
+    pyte terminal emulator: enable a unit from Startup and confirm, roll back from Security (`u`)
+    and from the history list (`z`, Enter), cancel a preview, stop ssh.socket and roll back from
+    the keep dialog, start a Docker container at boot from VMs & containers, edit an LXC order and
+    a default boot entry up to the preview, enable the firewall from Security and see it on
+    Network › Firewall without a refresh (and again after the rollback), an ifupdown interface
+    changed through Network › Interfaces' form, kept, a bad value refused in the form, the
+    details, the change rolled back from Security, an account added from the Users form and
+    rolled back, Storage › fstab, Kernel's Could load and
+    Preload views, an app section found at start (a oneshot unit with its own /etc directory):
+    edit its file in a scripted editor, apply, a change that stops it undone, a new file, both
+    rolled back from Security, then help, the 60x17 minimum and quitting. Each step is checked on
+    screen and on the system.
+  - `tests/e2e/e2e-startup.sh` again: 113 checks (the systemd 255 rc.local part doesn't apply).
+- `tests/e2e/e2e-interrupt.py`, 28 checks on Ubuntu 24.04 and 26.10 and AlmaLinux 9 and 10: a
+  change killed with SIGKILL during a slow `systemctl stop` is listed as interrupted, the panel
+  warns at start, and the rollback undoes the finished step and names the cut-off one. Ctrl-C to
+  the process group stops the change and rolls it back. Closing the panel's terminal while it
+  applies a change lets the change finish and be recorded, then the panel exits instead of
+  spinning. A second change waits 15 seconds for the first, then refuses. SIGTERM restores the
+  terminal. Output into a closed pipe ends with SIGPIPE, not a panic.
+- `tests/e2e/cli_matrix.py`: 139 cases, every command-line form with valid, invalid, missing,
+  oversized and hostile arguments (escape sequences, `-` prefixes, 5,000-character ids), run as
+  root and as an unprivileged user in seven systems: Ubuntu 24.04 and 26.10, AlmaLinux 9 and 10,
+  and Debian 12, Debian 13 and Fedora 45 without systemd. No panics, no hangs, the documented exit
+  status, JSON that parses, a reason for every refusal, and nothing recorded in the history.
+- `tests/e2e/tui_fuzz.py`: the full-screen panel under random keys, mouse reports (SGR and
+  X10), broken and truncated escape sequences, invalid UTF-8, pastes, Ctrl and Alt combinations
+  and resize storms down to 1x1, with TERM set to xterm-256color, xterm, linux, screen,
+  tmux-256color and vt100, and LANG to C, POSIX, C.UTF-8 and en_US.UTF-8. As root it runs with
+  `--dry-run`; as nobody without it. 180 sessions (about 100,000 inputs) in the same seven
+  systems and on the build host: no panic, no exit, no spinning, and q still quits. It found two
+  bugs, both fixed: a malformed report (`ESC [ <` followed by a byte that can't be in it) made
+  crossterm hold back every later key, q included (patched, see below), and Ctrl-Q and Ctrl-Y
+  acted as q and y. The interruption tests found a third: a hung-up terminal left the panel
+  spinning.
+- AlmaLinux 9.9 and 10.3: `tests/e2e/e2e-apps-rpm.sh`, 6 checks each. The images have no server
+  software and the mirrors weren't reachable, so a unit running vi stands in: it is traced to
+  vim-minimal with `rpm -qf`, /etc/virc comes from `rpm -qc`, a change to it shows through
+  `rpm -V`, and an edit (no check command: the unit restarts) and its rollback work.
+- AlmaLinux 9.9 with systemd 252: `tests/e2e/e2e-alma.sh`, 55 checks: units, rc.local through
+  `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d,
+  and hardening fixes judged through PAM (`su -` for umask and core limits), login shells
+  (TMOUT), findmnt (/dev/shm, including the fstab it created and removed again),
+  `systemd-analyze cat-config` (journald) and /proc/sys. AlmaLinux 10.3 with systemd 257: the
+  same suite, 50 checks (its image has no su, so the five PAM checks through `su -` are skipped).
+- Without systemd (the Debian 12 and 13 and Fedora 45 container images, run with
+  `systemd-nspawn --as-pid2`): beyond the matrix and the panel fuzz, the audit marks kernel,
+  module and clock checks N/A (the container is found from `container=`, /run/host and PID 1's
+  environment, since systemd-detect-virt isn't there), the dashboard says the platform is
+  unknown rather than bare metal, and `startup target` says it can't tell instead of printing
+  nothing.
+- `tests/e2e/e2e-deploy.sh`: deployment, in all seven systems (58 to 65 checks each). install.sh
+  installs, reinstalls, upgrades from 0.4.1 and downgrades to it, refuses a binary that doesn't
+  match SHA256SUMS and a non-root system install, installs `--user` as nobody, under `--prefix`
+  and into `DESTDIR`, removes what a later run no longer installs, survives being cut short,
+  leaves a planted path in its file list alone, keeps the history on `--uninstall` and deletes it
+  only on `--purge --yes`. The bash completion is loaded and asked for commands, units and check
+  ids; on Ubuntu 24.04 with zsh 5.9 and fish 3.7 installed, so are theirs. The .deb (Ubuntu,
+  Debian 12 and 13) and .rpm (AlmaLinux 9 and 10, Fedora 45) are installed, verified with
+  `dpkg --verify` and `rpm -V`, used for a real change, removed with the history kept, and purged.
+  Fedora 45's RPM 6.1 refuses the unsigned .rpm with `rpm -i` and dnf installs it; a copy signed
+  with a throwaway key installs with plain `rpm -i` on all three RPM systems once the key is
+  imported. Also checked: the PKGBUILD's steps, run the way makepkg does (on Ubuntu), the Ansible
+  playbook against localhost, the sudoers example with sudo, and the auditd rules with auditctl.
+- With the 0.6.0 binary in `dist/`: the unit tests, the CLI matrix, the deployment tests in all
+  seven systems, the TUI test, the interface tests (both containers), the accounts, fstab,
+  packages and firewall-rules test, the firewall test, and the loader, apps and RPM-apps tests.
+  The other suites ran with 0.4.1 to 0.5.0. How to run them:
+  [tests/e2e/README.md](tests/e2e/README.md).
+
+## Blind spots and limits
+
+- Debian/Ubuntu have been exercised against real systems, the RHEL family in part (AlmaLinux 9
+  and 10), Arch not at all, and only on x86-64. Treat the untested parts as a first draft.
+- Deployment: the PKGBUILD hasn't been built with makepkg on Arch, the Vector example hasn't run,
+  nothing ran on a Proxmox host, and no system as old as glibc 2.17 ran the binary (its symbol
+  versions were checked instead). Signing used a throwaway key; publishing needs your own keys.
+- SELinux labels are kept across rewrites (tested with the `security.selinux` attribute on ext4),
+  but no test ran under an enforcing SELinux policy.
+- crossterm 0.29.0 is vendored with a small parser fix (`vendor/crossterm-0.29.0`, every change
+  marked "ctrlpanel patch"; the diff is `vendor/crossterm-0.29.0.ctrlpanel.patch`). Upstream's
+  current code parses mouse reports the same way. Drop the patch when a release fixes it.
+- Inside containers, kernel, module, audit and clock checks are N/A, so the host must be
+  audited separately.
+- Checks read effective configuration where a tool reports it (`sshd -T`, `systemd-sysctl`
+  rules, `modprobe --showconfig`, `auditctl -l`). Match blocks in sshd_config are not evaluated
+  (`sshd -T` without `-C` shows the global settings).
+- The world-writable and setuid scan walks local disk filesystems with a budget of 500,000
+  entries; on bigger systems it says that the results are partial.
+- PAM (faillock, password quality, pam_wheel) isn't covered yet: no checks and no fixes.
+- Apps: discovery, package data and edits ran for real with nginx, HAProxy, cron, auditd,
+  socket-activated sshd and a local unit on Ubuntu 24.04 (dpkg), and on AlmaLinux 9 and 10 with a
+  stand-in unit (`rpm -qf`, `rpm -qc`, `rpm -V`); their images have no server software and their
+  mirrors weren't reachable. pacman's backup list is parsed from its documented output and
+  unit-tested only. Of the 27 profiles' check commands, `nginx -t`, `haproxy -c` and `sshd -t`
+  ran; the others come from each program's manual (Docker's `--validate`, Caddy's `validate`,
+  Fail2Ban's `-t` and Vector's `validate --no-environment` were checked against their current
+  documentation). Apache's `a2ensite`/`a2dissite` toggles are unit-tested, not run. The editor
+  runs as the sudo user when there is one; under `su -` or a root login it runs as root.
+- Loader and module checks: kernel modules couldn't be loaded in the test containers (they share
+  the host's kernel), so the module inventory was run against a real Ubuntu 24.04 module tree
+  (linux-modules-6.8.0-151, depmod run on it) with planted problems, and the hidden-module and
+  taint logic is unit-tested. The cross-view of `/proc` was checked to agree on clean systems; it
+  wasn't tested against a real process-hiding library (that would mean running one).
+- The GRUB password, the /tmp mount, mandatory access control and extra UID 0 accounts are
+  audit-only, with guidance. They need judgment, or a reboot.
+- Package upgrades and clean-ups are one-way. ufw applies `/etc/ufw/sysctl.conf` when enabled
+  and doesn't revert it when disabled (the preview says so).
+- The firewall fix covers ufw and firewalld; plain nftables is audit-only, and so are its rules.
+- Accounts, fstab, packages and firewall rules ran for real on Ubuntu 24.04 (useradd and
+  friends, findmnt, apt, ufw). dnf and pacman searches, dry runs and installs, and firewalld's
+  rules, come from their manuals and are unit-tested only. Passwords aren't set from the panel
+  (type them into `passwd`, not into a form). A package rollback reinstalls the current version
+  from the repositories, not necessarily the one removed, and leaves what it pulled in until
+  autoremove. ufw rules with application profiles, interfaces or routing (`route`, `in on`)
+  are listed and can be deleted, but the form only adds port rules.
+- Network interfaces: netplan in front of systemd-networkd, systemd-networkd on its own and
+  NetworkManager (its netplan storage on Ubuntu) ran for real on Ubuntu 24.04, and classic
+  ifupdown too, with veth pairs; `netplan apply` needs udev, which containers don't run, so the
+  test answers `udevadm control` and `trigger` with a shim. ifupdown2 (and so Proxmox VE) didn't
+  run: Debian's mirror isn't reachable from the test sandbox and Ubuntu doesn't ship it, so its
+  `ifup -a -s` check and `ifreload -a` come from its manual and are unit-tested only; run
+  `tests/e2e/e2e-net.sh` on a Proxmox host to cover it. NetworkManager keyfiles outside netplan
+  (Fedora, RHEL, Arch) and its pre-1.40 versions (no `nmcli --offline` check) weren't run. The
+  form sets IPv4 only; VLANs, bridges, bonds, Wi-Fi and IPv6 are edited in the file (`e`). A
+  change undone by its keep timer after the session dropped still shows as applied in the history
+  (rolling it back then says the file changed since, and restores the backup). netplan rewrites a
+  file it changes in its own layout, so comments in it are lost (the preview says so).
+- Startup: users outside /etc/passwd (LDAP, SSSD) aren't listed. Per-user units, rootless
+  Podman, user quadlets and libvirt session guests are shown or left out, not changed. Users'
+  own shell files (~/.bashrc, ~/.profile) and X session scripts aren't listed. grubby,
+  update-grub, `proxmox-boot-tool`, bootctl, qm, pct and Incus haven't run under ctrlpanel (the
+  containers have no boot loader or Proxmox), so those changes are implemented from their
+  documentation and unit-tested only; GRUB's grub-editenv, Docker, Podman, quadlets, LXC,
+  libvirt's LXC driver, at and anacron ran for real. libvirt's QEMU driver is read the same way
+  as its LXC driver but wasn't exercised. Limine and the kernel command line of systemd-boot
+  outside Proxmox are shown only. Inside a container the "running" kernel command line is the
+  host's.
+
+## Layout
+
+```text
+src/main.rs            CLI and entry point
+src/app.rs             TUI shell: layout, dialogs, background apply/rollback, keep-or-revert
+src/ui.rs              theme, filterable tables, text panes
+src/views/*.rs         one file per section
+src/engine.rs          plans, preview/diff, apply with backups, rollback, audit log, the lock and
+                       the signal handling while a change runs
+src/security/          catalog.rs (the checks), mod.rs (kinds, context, fixes), checks.rs (custom checks), tests.rs
+src/cleanup.rs         clean-up estimates and plans
+src/sys/*.rs           collectors: proc, systemd, net, storage, users, kernel, packages;
+                       apps.rs (discovered apps, their configuration and edit plans), preload.rs
+                       (loader hijacks, direct system calls), modules.rs (what could load)
+src/editor.rs          the sudoedit-style editor hand-off
+src/sys/startup/       units.rs, items.rs, hooks.rs (generators, anacron, at, login and network
+                       hooks), guests.rs (VMs and containers), boot.rs (loader, parameters, entries):
+                       collectors and plan builders; nothing in sys/ changes the system by itself
+src/distro.rs, fsys.rs, util.rs
+src/fuzz_tests.rs      randomized parser, reader and plan tests
+src/doc_tests.rs       the man page, completions and OPTIONS.md against --help
+tests/e2e/             systemd-nspawn harness: agent, e2e scripts, fixtures, the TUI test, the CLI
+                       matrix, the interruption tests, the panel fuzzer, the deployment tests,
+                       screen capture
+docs/                  DEPLOY.md (with deployment.svg and its generator), OPTIONS.md
+packaging/             install.sh, release.sh, the man page, completions, deb/, rpm/, arch/,
+                       ansible/, examples/ (sudoers, auditd, Vector, cloud-init), the SBOM and
+                       license scripts, the source tarball script
+vendor/                crossterm 0.29.0 with the input parser fix, and the patch itself
+dist/                  the release: binary (glibc 2.17 or newer), .deb, .rpm, source tarball,
+                       SBOM, third-party licenses, SHA256SUMS
+.cargo/config.toml     asks the linker for a GNU build id (zig's linker leaves it out)
+LICENSE                MIT
+```
+
+## References
+
+- ComplianceAsCode content, controls and rules: https://github.com/ComplianceAsCode/content
+- sysctl.d(5): https://www.freedesktop.org/software/systemd/man/latest/sysctl.d.html
+- sshd_config(5) (first obtained value wins, Include): https://man.openbsd.org/sshd_config
+- Kernel Self Protection Project, recommended settings: https://kspp.github.io/Recommended_Settings
+- systemd-analyze security: https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html
+- logger(1), `--journald`: https://man7.org/linux/man-pages/man1/logger.1.html
+- CIS Benchmarks: https://www.cisecurity.org/cis-benchmarks ; DISA STIGs: https://public.cyber.mil/stigs/
+- systemctl(1) (enable, disable, mask, `--global`, set-default): https://www.freedesktop.org/software/systemd/man/latest/systemctl.html
+- Desktop Application Autostart Specification (Hidden, user beats system): https://specifications.freedesktop.org/autostart/latest/
+- modules-load.d(5) (/etc overrides, /dev/null masks, comments): https://www.freedesktop.org/software/systemd/man/latest/modules-load.d.html
+- systemd-rc-local-generator(8): https://man7.org/linux/man-pages/man8/systemd-rc-local-generator.8.html ; its removal in systemd 260, quoted from the release notes: https://www.theregister.com/2026/03/18/systemd_260/
+- Boot loader interface (`LoaderInfo`, vendor UUID 4a67b082-0a4c-41cf-b6c7-440b29bb8c4f): https://systemd.io/BOOT_LOADER_INTERFACE/ ; efivarfs attribute prefix: https://docs.kernel.org/filesystems/efivarfs.html
+- Proxmox VE host boot loader (GRUB vs systemd-boot, /etc/kernel/cmdline, proxmox-boot-tool refresh): https://pve.proxmox.com/wiki/Host_Bootloader
+- RHEL 9 kernel command line with grubby: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/managing_monitoring_and_updating_the_kernel/configuring-kernel-command-line-parameters_managing-monitoring-and-updating-the-kernel
+- Debian cron(8) (/etc/cron.d naming, ownership): https://manpages.debian.org/cron
+- MITRE ATT&CK v20.1, Persistence: https://attack.mitre.org/tactics/TA0003/ ; Container Service: https://attack.mitre.org/techniques/T1543/005/ ; Dynamic Linker Hijacking: https://attack.mitre.org/techniques/T1574/006/
+- systemd.generator(7) (directories, /dev/null and empty-file masks, skipped non-executables): https://www.freedesktop.org/software/systemd/man/latest/systemd.generator.html
+- udev(7) (rules files, RUN, PROGRAM): https://www.freedesktop.org/software/systemd/man/latest/udev.html
+- bootctl(1) (`list --json`, `set-default`): https://www.freedesktop.org/software/systemd/man/latest/bootctl.html
+- sshd(8), SSHRC (~/.ssh/rc, /etc/ssh/sshrc): https://man.openbsd.org/sshd
+- ld.so(8) (/etc/ld.so.preload): https://man7.org/linux/man-pages/man8/ld.so.8.html
+- NetworkManager-dispatcher(8): https://networkmanager.dev/docs/api/latest/NetworkManager-dispatcher.html
+- anacrontab(5) (period names, job lines): https://manpages.debian.org/anacrontab.5 ; at(1) and atd(8): https://manpages.debian.org/at.1 , https://manpages.debian.org/atd.8
+- run-parts(8) (default and `--lsbsysinit` names; the `--lsbsysinit` rules were also checked by running it): https://manpages.debian.org/run-parts ; pam_motd: https://manpages.debian.org/pam_motd
+- podman-systemd.unit(5) (search path, [Install], ServiceName=, drop-ins, templates): https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html ; podman-update(1) and `--restart`: https://docs.podman.io/en/latest/markdown/podman-update.1.html
+- Podman's ShouldStartOnBoot (v5.8.6): https://github.com/containers/podman/blob/v5.8.6/libpod/container_api.go
+- Docker restart policies: https://docs.docker.com/engine/containers/start-containers-automatically/ ; moby's daemon restore (`ShouldRestart() && HasBeenStartedBefore`): https://github.com/moby/moby/blob/8b0c45e42959ea5322cfb33bfb97a40ed64d4a07/daemon/daemon.go#L581
+- lxc-autostart(1) (BOOTGROUPS, NULL group, order): https://linuxcontainers.org/lxc/manpages/man1/lxc-autostart.1.html ; lxc.container.conf(5) (`lxc.start.auto`, `lxc.start.order` lower first, `lxc.group`): https://linuxcontainers.org/lxc/manpages/man5/lxc.container.conf.5.html
+- virsh(1) (`autostart`, `--disable`): https://www.libvirt.org/manpages/virsh.html
+- qm(1) and pct(1) (`--onboot`, `--startup`, `--delete`): https://pve.proxmox.com/pve-docs/qm.1.html , https://pve.proxmox.com/pve-docs/pct.1.html ; HA guests skip start on boot and boot order: https://pve.proxmox.com/pipermail/pve-devel/2017-February/025350.html
+- Incus instance options (`boot.autostart`, `boot.autostart.priority`): https://linuxcontainers.org/incus/docs/main/reference/instance_options/
+- GRUB environment block (saved_entry): https://www.gnu.org/software/grub/manual/grub/html_node/Environment-block.html
+- linux-pam pam_umask (UMASK from login.defs; v1.5.1 as in RHEL 9): https://github.com/linux-pam/linux-pam/blob/v1.5.1/modules/pam_umask/pam_umask.c

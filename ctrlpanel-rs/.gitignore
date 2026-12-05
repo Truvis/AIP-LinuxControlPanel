@@ -1,0 +1,17 @@
+# Files the build, the release scripts and the tests make; none of them belong in the repo.
+
+# cargo's build output
+/target/
+
+# what packaging/release.sh builds (binary, packages, SBOM, sums): attach to a release instead
+/dist/
+
+# the source tarball make-source-tarball.sh puts next to the PKGBUILD
+/packaging/arch/*.tar.gz
+
+# the working folders tests/e2e/README.md has you create (work-ubuntu, work-alma, ...)
+/work*/
+
+# Python's bytecode caches
+__pycache__/
+*.pyc

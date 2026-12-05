@@ -1,0 +1,120 @@
+#!/bin/sh
+# Accounts, /etc/fstab, packages and firewall rules through `ctrlpanel user|group|fstab|pkg|fw`,
+# as root in the Ubuntu 24.04 test container: each change checked on the system, rolled back,
+# and checked again. The package test installs bc from apt's cache (the container has no
+# network: put bc's .deb in /var/cache/apt/archives first).
+#   sh e2e-manage.sh [path to ctrlpanel]
+
+# -u: an unset variable is an error. Not -e: a failed check must not end the run.
+set -u
+CP=${1:-/work/ctrlpanel}
+pass=0 fail=0
+ok() { pass=$((pass + 1)); echo "  ok    $1"; }
+bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
+# check DESCRIPTION COMMAND...: the command (not a string to eval) decides, its output hidden.
+check() { d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+section() { echo; echo "== $1"; }
+# back: undo the newest change; keep CMD...: run a change and answer keep to its timer prompt.
+back() { "$CP" rollback latest --yes >/dev/null 2>&1; }
+keep() { printf 'keep\n' | "$CP" "$@" --yes; }
+
+# leftovers of an earlier run
+userdel -r cptest >/dev/null 2>&1; groupdel cptgroup >/dev/null 2>&1
+umount /mnt/cptmp 2>/dev/null; sed -i '\#/mnt/cptmp#d; \#/mnt/cpbad#d' /etc/fstab; rmdir /mnt/cptmp /mnt/cpbad 2>/dev/null
+for r in "allow 8443/tcp" "deny from 192.0.2.0/24 to any port 2222 proto tcp"; do ufw delete $r >/dev/null 2>&1; done
+dpkg -s bc >/dev/null 2>&1 && apt-get remove -y bc >/dev/null 2>&1
+
+section "accounts"
+cp /etc/shadow /tmp/shadow.before
+"$CP" user add cptest shell /bin/sh groups adm name "CP Test" admin --yes >/tmp/m1 2>&1
+check "user add: the account exists, with its home" sh -c 'id cptest && [ -d /home/cptest ]'
+check "with its groups and sudo" sh -c 'id -nG cptest | grep -qw adm && id -nG cptest | grep -qw sudo'
+check "its shell and full name" sh -c 'getent passwd cptest | grep -q ":CP Test:/home/cptest:/bin/sh$"'
+check "no password: locked until passwd sets one" sh -c 'getent shadow cptest | cut -d: -f2 | grep -q "^!"'
+uid=$(id -u cptest)
+"$CP" user groups cptest none --yes >/dev/null 2>&1
+check "user groups none: only its own group" [ "$(id -nG cptest)" = cptest ]
+"$CP" user shell cptest /bin/bash --yes >/dev/null 2>&1
+check "user shell" sh -c 'getent passwd cptest | grep -q ":/bin/bash$"'
+back
+check "rollback: the shell is back" sh -c 'getent passwd cptest | grep -q ":/bin/sh$"'
+back
+check "rollback: the groups are back" sh -c 'id -nG cptest | grep -qw adm && id -nG cptest | grep -qw sudo'
+cp /etc/passwd /tmp/passwd.mid; cp /etc/shadow /tmp/shadow.mid; cp /etc/group /tmp/group.mid
+"$CP" user del cptest --yes >/tmp/m2 2>&1
+check "user del: the account is gone" sh -c '! id cptest'
+check "its home stays" [ -d /home/cptest ]
+back
+check "rollback: the account is back with the same UID" [ "$(id -u cptest 2>/dev/null)" = "$uid" ]
+check "the account files are as they were" sh -c 'cmp /etc/passwd /tmp/passwd.mid && cmp /etc/shadow /tmp/shadow.mid && cmp /etc/group /tmp/group.mid'
+check "root can't be deleted" sh -c "! '$CP' user del root --yes"
+check "nor a system account" sh -c "! '$CP' user del daemon --yes"
+check "a bad name is refused" sh -c "! '$CP' user add 'Bad Name' --yes"
+"$CP" group add cptgroup --yes >/dev/null 2>&1
+check "group add" getent group cptgroup
+"$CP" group del cptgroup --yes >/dev/null 2>&1
+check "group del" sh -c '! getent group cptgroup'
+back
+check "rollback brings the group back" getent group cptgroup
+back
+check "and the rollback of group add removes it" sh -c '! getent group cptgroup'
+back
+check "rolling back user add removes the account and its home" sh -c '! id cptest && [ ! -d /home/cptest ]'
+check "/etc/shadow is as it was before the test" cmp -s /etc/shadow /tmp/shadow.before
+
+section "fstab"
+cp /etc/fstab /tmp/fstab.before
+"$CP" fstab add tmpfs /mnt/cptmp tmpfs size=1m,nofail --now --yes >/tmp/m3 2>&1
+check "fstab add --now: the entry" grep -q '^tmpfs /mnt/cptmp tmpfs size=1m,nofail 0 0$' /etc/fstab
+check "and it is mounted" findmnt /mnt/cptmp
+check "fstab lists it as mounted" sh -c "'$CP' fstab | grep /mnt/cptmp | grep -q 'mounted'"
+"$CP" fstab umount /mnt/cptmp --yes >/dev/null 2>&1
+check "fstab umount" sh -c '! findmnt /mnt/cptmp'
+"$CP" fstab mount /mnt/cptmp --yes >/dev/null 2>&1
+check "fstab mount" findmnt /mnt/cptmp
+"$CP" fstab remove /mnt/cptmp --yes >/dev/null 2>&1
+check "fstab remove: unmounted and gone" sh -c '! findmnt /mnt/cptmp && ! grep -q /mnt/cptmp /etc/fstab'
+back
+check "rollback: back and mounted again" sh -c 'grep -q /mnt/cptmp /etc/fstab && findmnt /mnt/cptmp'
+# a UUID no disk has: findmnt --verify calls it unreachable, and the plan stops before the write
+"$CP" fstab add UUID=00000000-0000-0000-0000-00000000dead /mnt/cpbad ext4 defaults --yes >/tmp/m4 2>&1; rc=$?
+check "an entry findmnt can't resolve is refused, exit 1" [ $rc = 1 ]
+check "the file is unchanged and the mount point gone" sh -c '! grep -q cpbad /etc/fstab && [ ! -d /mnt/cpbad ]'
+check "the reason is shown" grep -q 'unreachable' /tmp/m4
+# undo the remaining fstab changes, newest first
+back; back; back; back
+check "rollbacks bring /etc/fstab back as it was" cmp -s /etc/fstab /tmp/fstab.before
+check "and the mount is gone" sh -c '! findmnt /mnt/cptmp'
+
+section "packages"
+check "pkg search finds bc" sh -c "'$CP' pkg search bc | grep -q '^bc '"
+"$CP" pkg install bc --dry-run >/tmp/m5 2>&1
+check "the preview lists what the dry run installs" grep -q 'installs 1 package(s): bc' /tmp/m5
+"$CP" pkg install bc --yes >/tmp/m6 2>&1
+check "pkg install" sh -c 'dpkg -s bc | grep -q "Status: install ok installed"'
+back
+check "rollback removes it" sh -c '! dpkg -s bc 2>/dev/null | grep -q "Status: install ok installed"'
+check "a name that is an option is refused" sh -c "! '$CP' pkg install -- -y --yes"
+
+section "firewall rules (ufw)"
+keep fw add allow 8443 tcp >/tmp/m7 2>&1
+check "fw add: kept, and ufw has it" sh -c 'grep -q kept /tmp/m7 && ufw show added | grep -qx "ufw allow 8443/tcp"'
+n=$("$CP" fw | awk '/allow 8443\/tcp/ { print $1 }')
+check "fw lists it" [ -n "$n" ]
+# answering anything but keep rolls the change back at once
+printf 'no\n' | "$CP" fw delete "$n" --yes >/tmp/m8 2>&1; rc=$?
+check "fw delete, not kept: rolled back, the rule stays" sh -c "[ $rc = 1 ] && ufw show added | grep -qx 'ufw allow 8443/tcp'"
+keep fw delete "$n" >/tmp/m9 2>&1
+check "fw delete, kept: gone" sh -c '! ufw show added | grep -q 8443'
+keep fw add deny 2222 tcp from 192.0.2.0/24 >/dev/null 2>&1
+check "a rule from a network" sh -c 'ufw show added | grep -qx "ufw deny from 192.0.2.0/24 to any port 2222 proto tcp"'
+check "the same rule twice is refused" sh -c "! printf 'keep\n' | '$CP' fw add deny 2222 tcp from 192.0.2.0/24 --yes"
+n=$("$CP" fw | awk '/192.0.2.0/ { print $1 }')
+keep fw delete "$n" >/dev/null 2>&1
+check "and deleted" sh -c '! ufw show added | grep -q 192.0.2.0'
+check "a bad port is refused" sh -c "! '$CP' fw add allow '22;reboot' --yes"
+check "no keep timer is left" [ "$(systemctl list-timers --all --no-legend 'ctrlpanel-keep-*' | grep -c ctrlpanel-keep)" = 0 ]
+
+echo
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

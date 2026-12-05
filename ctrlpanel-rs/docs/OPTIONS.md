@@ -1,0 +1,299 @@
+# ctrlpanel options reference
+
+Everything ctrlpanel 0.6.0 accepts: commands, options, the keys of the full-screen panel, the
+environment it reads, the files it writes and its exit status. `ctrlpanel --help` is the short
+version and `man ctrlpanel` (or `ctrlpanel manpage | man -l -`) the long one. A unit test fails
+if this page, the man page or a completion script misses a command or option from `--help`.
+
+- [Two ways to run it](#two-ways-to-run-it)
+- [Commands](#commands)
+- [Options](#options)
+- [The panel](#the-panel)
+- [Environment](#environment)
+- [Files and the audit trail](#files-and-the-audit-trail)
+- [Exit status and signals](#exit-status-and-signals)
+
+## Two ways to run it
+
+| | Panel | Commands |
+|---|---|---|
+| Start | `sudo ctrlpanel` | `sudo ctrlpanel COMMAND ...` |
+| Without root | read-only: views work, some details are hidden, every change asks for sudo | listings and the audit work; changes, history and rollback need root |
+| Preview only | `ctrlpanel --dry-run`: every change stops at its preview | `--dry-run` on any change |
+| Needs | a terminal on stdin and stdout, `TERM` other than `dumb` | nothing beyond the tools of the feature |
+
+Every change, from either side, goes through the same engine: preview (commands and diffs),
+apply with backups, record, roll back. See [How changes work](../README.md#how-changes-work).
+
+## Commands
+
+"Root" says what the command needs to do its job; `--dry-run` previews of startup changes and
+clean-up tasks work without it.
+
+### Audit and fixes
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `audit` | Run the 99 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
+| `fix --failed` | The same for every failing check that is safe to fix in bulk | `--yes`, `--dry-run` | yes |
+| `checks` | Every check with its risk and references | `--markdown` | no |
+
+Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kptr-restrict`.
+
+### Change history
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `history` | Recorded changes, newest first: applied, rolled back, interrupted, being applied now; a guarded change (firewall, SSH or network stop) also confirmed, waiting for confirmation, or undone by its safety timer | `--json` | yes (the backups can hold secrets) |
+| `rollback ID` | Undo one change | `--yes`, `--dry-run` | yes |
+| `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
+
+### Clean-up
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `cleanup` | What each task would free | `--json` | no |
+| `cleanup run TASK` | Preview and run one task with the distribution's own tool | `--yes`, `--dry-run` | yes |
+
+Tasks: `pkg-cache`, `orphans`, `old-kernels`, `journal` (older than 4 weeks), `tmp`
+(systemd-tmpfiles), `crash-dumps`, `rotated-logs` (older than 30 days), `containers` (docker or
+podman prune; volumes and tagged images kept), `snap-revisions`.
+
+### Startup
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `startup` | What starts at boot, at login and on a schedule, with the id of each item | `--all` (every unit file), `--json` | no |
+| `startup boot` | Boot time, slowest units, critical chain, boot loader, kernel command line | `--json` | no |
+| `startup enable UNIT` | Start the unit at boot | `--now` (also start it now), `--yes`, `--dry-run` | yes |
+| `startup disable UNIT` | Stop starting it at boot | `--now` (also stop it now), `--yes`, `--dry-run` | yes |
+| `startup mask UNIT` / `unmask UNIT` | Block a unit from starting at all, or lift the block | `--yes`, `--dry-run` | yes |
+| `startup on ID` / `off ID` | Turn a listed item on or off (autostart app, rc.local, boot module, generator, login, sshrc or motd script, udev rule, ld.so.preload, network or cloud-init hook, lingering, cron or anacron line, at job) | `--yes`, `--dry-run` | yes |
+| `startup target` | Print the default target (exit 1 with the reason when there is no systemctl) | | no |
+| `startup target graphical` / `multi-user` | Boot into the desktop or the console (`desktop`, `console`, `text` and the `.target` names work too) | `--yes`, `--dry-run` | yes |
+| `startup timeout SECONDS` | GRUB menu timeout | `--yes`, `--dry-run` | yes |
+| `startup param add PARAM` / `remove PARAM` | Kernel command line: GRUB, grubby, Proxmox systemd-boot (`/etc/kernel/cmdline`) | `--yes`, `--dry-run` | yes |
+| `startup entries` | Boot entries and the default one | `--json` | no |
+| `startup default N` / `default ID` | Boot this entry by default: GRUB (saved or fixed default), grubby, bootctl, proxmox-boot-tool kernel pin | `--yes`, `--dry-run` | yes |
+| `startup guests` | VMs and containers that start with the host: Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets | `--json` | no (Docker and some others need root to answer) |
+| `startup guest on ID` / `off ID` | Start a guest at boot, or not | `--yes`, `--dry-run` | yes |
+| `startup order ID SPEC` | Startup order: Proxmox `order=N,up=S,down=S`, LXC a number (lower first) | `--yes`, `--dry-run` | yes |
+
+Item ids look like `profile:/etc/profile.d/bun.sh` or `cron:/etc/cron.d/e2scrub_all:a5b743e9`,
+guest ids like `pve-lxc:101` or `docker:web`; both are printed by the listing commands.
+
+### Apps
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `apps` | Installed server software found from running, enabled and socket-activated services: state, package, version, configuration files (and how many changed from the package), check command | `--json` | no |
+| `apps show APP` | Units, listening ports, every configuration file with its origin (package, changed, local, named by the unit, drop-in) | `--json` | no |
+| `apps check APP` | Run the app's own configuration check (`nginx -t`, `sshd -t`, `haproxy -c -f ...`, `apache2ctl configtest`, ...) | | for some apps |
+| `apps edit APP FILE` | Edit a configuration file (or a new one in the app's directories) in `$SUDO_EDITOR`/`$VISUAL`/`$EDITOR` as the sudo user on a private copy, then preview, write, check, reload; any failure undoes it; sshd changes need confirmation within 180 s | `--yes`, `--dry-run` | yes |
+| `apps reload APP` | Check, then reload (or restart) the running units | `--yes`, `--dry-run` | yes |
+
+### Network interfaces
+
+Each interface is traced to the tool that configures it (NetworkManager, netplan in front of
+systemd-networkd, systemd-networkd, ifupdown, ifupdown2), and changes go through that tool. Every
+change that can take an interface down needs confirmation within 180 s (`keep`), or a systemd
+timer undoes it, even if the session drops. While `/etc/network/interfaces.new` holds Proxmox VE
+changes that aren't applied, ifupdown interfaces are locked.
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `net` (`net list`) | Interfaces, the tool that configures each one, IPv4 settings, the file behind it, and where a new configuration would go | `--json` | for netplan's settings |
+| `net show IFACE` | One interface, with its tool's own view (`nmcli connection show`, `netplan get`, `networkctl status`, `ifquery`) | `--json` | for netplan's settings |
+| `net set IFACE dhcp\|static [ADDR/PREFIX,...] [gw IP\|none] [dns IP,...\|none] [mtu N\|default]` | Change the IPv4 method, addresses, gateway, name servers and MTU through the interface's tool; what isn't given stays; IPv6 and other options are left alone | `--yes`, `--dry-run` | yes |
+| `net add IFACE dhcp\|static ...` | Configure an interface nothing configures yet, with the host's usual tool | `--yes`, `--dry-run` | yes |
+| `net edit IFACE` | Edit the file behind it (netplan YAML, keyfile, `.network`, interfaces stanza) in the editor, then check (`netplan generate`, `nmcli --offline`, `ifquery --list`, `ifup -a -s`) and apply it | `--yes`, `--dry-run` | yes |
+| `net remove IFACE` | Remove its configuration (profile, definition, file or stanza) | `--yes`, `--dry-run` | yes |
+| `net up IFACE`, `net down IFACE` | Bring it up or down the way its tool does | `--yes`, `--dry-run` | yes |
+
+### Accounts, fstab, packages and firewall rules
+
+Account changes go through useradd, userdel, usermod, gpasswd, groupadd and groupdel, after the
+account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid`,
+`/etc/subgid`) are saved, so a rollback puts them back exactly.
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `user add NAME [shell PATH] [groups G,...] [name FULL-NAME] [admin]` | Add an account with a home directory (`admin`: the sudo or wheel group); it has no password until `passwd` sets one | `--yes`, `--dry-run` | yes |
+| `user del NAME` | Delete an account; its home directory and files stay (not root, system accounts or the sudo user) | `--yes`, `--dry-run` | yes |
+| `user groups NAME G,...\|none` | Set its supplementary groups | `--yes`, `--dry-run` | yes |
+| `user shell NAME PATH` | Set its login shell (from `/etc/shells`, or a nologin shell) | `--yes`, `--dry-run` | yes |
+| `group add NAME`, `group del NAME` | Add or delete a group (not a system group or anyone's primary group) | `--yes`, `--dry-run` | yes |
+| `fstab` | `/etc/fstab` entries and whether each is mounted (swap: on) | `--json` | no |
+| `fstab add DEVICE MOUNTPOINT TYPE [OPTIONS]` | Add an entry (the mount point is made if missing); `findmnt` checks the file, which may not have more errors than before; systemd reloads | `--now` (mount it too), `--yes`, `--dry-run` | yes |
+| `fstab remove MOUNTPOINT\|DEVICE` | Remove an entry, unmounting it first | `--yes`, `--dry-run` | yes |
+| `fstab edit` | Edit `/etc/fstab` in the editor, checked the same way | `--yes`, `--dry-run` | yes |
+| `fstab mount\|umount MOUNTPOINT\|DEVICE` | Mount or unmount an entry (swap: on or off) | `--yes`, `--dry-run` | yes |
+| `pkg search TERM` | Search package names (`apt-cache search --names-only`, `dnf search`, `pacman -Ss`) | `--json` | no |
+| `pkg install PACKAGE`, `pkg remove PACKAGE` | Install or remove a package; the preview lists what the dry run pulls in or takes away | `--yes`, `--dry-run` | yes |
+| `fw` | The rules added to ufw (`ufw show added`) or firewalld's default zone, numbered | `--json` | yes |
+| `fw add ACTION PORT [tcp\|udp\|any] [from ADDRESS]` | Add a rule (allow, deny, reject, or limit with ufw; a port, a range like 6000:6007 or a service name); keep it within 180 s or it is undone | `--yes`, `--dry-run` | yes |
+| `fw delete N` | Delete rule N of `fw`, with the same keep | `--yes`, `--dry-run` | yes |
+
+### Loader and kernel modules
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `preload` | `/etc/ld.so.preload` (read through libc and with direct system calls), LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH in login, shell, systemd and sudo settings and users' dotfiles, systemd's manager environment, every running program's starting environment, executable code from temporary directories, memfd or deleted files, the library search path, and processes hidden from libc's /proc listing; exits 2 on an alert | `--json` | to read every process |
+| `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
+| `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state; exits 2 on an alert | `--all` (every module), `--json` | no |
+| `modules block MODULE` / `unblock MODULE` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`; blocks in other files are named, not changed | `--yes`, `--dry-run` | yes |
+
+### Shell integration
+
+| Command | What it does | Root |
+|---|---|---|
+| `completions bash` / `zsh` / `fish` | Print the completion script for that shell | no |
+| `manpage` | Print the man page as roff | no |
+
+```bash
+ctrlpanel completions bash > ~/.local/share/bash-completion/completions/ctrlpanel
+ctrlpanel completions zsh  > ~/.zfunc/_ctrlpanel        # with fpath=(~/.zfunc $fpath) before compinit
+ctrlpanel manpage | man -l -
+```
+
+```fish
+ctrlpanel completions fish > ~/.config/fish/completions/ctrlpanel.fish
+```
+
+The completions offer commands and options, and look up check ids, unit names, startup items,
+guests, boot entries and change ids as you type (quietly offering nothing where a lookup needs
+root or systemd).
+
+## Options
+
+| Option | Short | With | Effect |
+|---|---|---|---|
+| `--dry-run` | `-n` | the panel, every change | show previews, change nothing |
+| `--yes` | `-y` | every change | don't ask before applying. Firewall changes, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
+| `--now` | | `startup enable`, `startup disable` | also start or stop the unit now |
+| `--all` | | `startup` | list every unit file, not only those that start at boot |
+| `--json` | | `audit`, `history`, `cleanup`, `startup`, `startup boot`, `startup entries`, `startup guests` | machine-readable output |
+| `--fail-only` | | `audit` | only failing checks |
+| `--failed` | | `fix` | every failing check that is safe to fix in bulk |
+| `--markdown` | | `checks` | a Markdown table |
+| `--help` | `-h` | | the summary |
+| `--version` | `-V` | | the version |
+| `--` | | | end of options: `ctrlpanel startup disable -- -.mount` |
+
+Options can go anywhere on the line. Arguments with control characters are refused, and an
+unknown option or command exits 1 with a pointer to `--help`.
+
+## The panel
+
+### Sections
+
+| Key | Section | Views (`v` cycles) | Keys of its own |
+|---|---|---|---|
+| `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off |
+| `2` | Processes | | `s` sort, `x` TERM, `K` KILL, `H` HUP, Enter internals |
+| `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` logs, `f` failed only, Enter details |
+| `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
+| `5` | Logs | | `p` priority, `u` unit, `K` kernel, `b` boots, `f` follow, Enter full entry |
+| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules | Rules: `n` new firewall rule, `x` delete one; Interfaces: `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
+| `7` | Storage | Mounts, Block devices, Disk usage, fstab | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount |
+| `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins | `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell |
+| `9` | Packages | Updates, Installed, Search | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
+| `0` | Security | checks, history | `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` history (Enter rolls back), `u` undo last, `J`/`K` scroll details |
+| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot | Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
+| `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
+| (below) | each discovered app | Overview, Config, Effective, Logs | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; everywhere: `c` check, `r` reload |
+
+Startup:
+
+| View | Keys |
+|---|---|
+| At boot | `e`/`d` start at boot or not, `E`/`D` the same and start/stop now, `m`/`M` mask/unmask, `a` every unit file, `l` logs, Enter details |
+| Apps & scripts | `e`/`d` on/off, `space` toggles, Enter shows the file |
+| Scheduled | `e`/`d` on/off, `space` toggles, `l` logs, Enter details |
+| VMs & containers | `e`/`d`/`space` start at boot or not, `o` startup order, Enter details |
+| Boot | `t` default target, `w` menu timeout, `p`/`x` add/remove a kernel parameter, `b` default entry |
+
+### Everywhere
+
+| Keys | Action |
+|---|---|
+| `1`-`9`, `0`, `-`, `=`, or a click on the tab | jump to a section |
+| `Tab`, `Shift-Tab` | next, previous section |
+| arrows, `j`/`k`, PgUp, PgDn, Home, End, mouse wheel | move |
+| `/` | filter the list (Esc clears) |
+| `R` | refresh |
+| `?` | the keys of this section |
+| `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
+| Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
+
+### Dialogs
+
+| Dialog | Keys |
+|---|---|
+| Preview of a change | Enter or `y` apply, Esc, `n` or `q` cancel, arrows scroll |
+| Roll back | Enter or `y` roll back, Esc, `n` or `q` cancel |
+| Form (interface settings) | Tab, Shift-Tab, arrows move between fields, Ctrl-U clears one, Enter previews the change, Esc cancels; a value that doesn't check out keeps the form open with the reason |
+| Keep this change? (firewall, SSH server, networking) | `k` or `y` keep, `r`, `n` or Esc roll back now; after 180 seconds a timer rolls it back |
+| Details, help | Esc, Enter or `q` close |
+
+## Environment
+
+| Variable | Effect |
+|---|---|
+| `TERM` | `dumb` stops the panel from starting (the commands still work) |
+| `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
+| `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
+| `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the editor for app configuration files, the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |
+| `SUDO_UID`, `SUDO_GID` | the editor runs as this user on a private copy, like `sudoedit`; without them (a root login) it runs as root |
+| `TMPDIR` | where the private copy is made (default /tmp), and where netplan changes are staged |
+| `SSH_CONNECTION` | which interface carries the session, so a change to it says so in the preview |
+| `PATH` | where the tools are found; the sbin directories are searched too |
+| `container` | read, with /run/systemd/container and PID 1's environment, to tell a container where systemd-detect-virt is missing |
+
+The commands ctrlpanel runs get `LC_ALL=C.UTF-8`, `SYSTEMD_COLORS=0`, `PAGER=cat` and
+`NO_COLOR` so their output parses the same everywhere.
+
+## Files and the audit trail
+
+| Path | What |
+|---|---|
+| `/var/lib/ctrlpanel/` | state, mode 0700, root only |
+| `/var/lib/ctrlpanel/changes/ID/manifest.json` | the undo manifest of one change, saved before each step |
+| `/var/lib/ctrlpanel/changes/ID/N.orig` | the original of each file the change replaced (can hold secrets) |
+| `/var/lib/ctrlpanel/changes.log` | one JSON line per applied, kept, failed or rolled back change |
+| `/var/lib/ctrlpanel/lock` | held while a change is applied or rolled back; a second ctrlpanel waits 15 seconds, then refuses |
+| `ctrlpanel-fw-revert-*`, `ctrlpanel-startup-revert-*` | transient systemd timers that undo a firewall change or a stopped SSH server or network service unless it is kept |
+
+Every applied, kept (confirmed), failed or rolled back change is also a journal entry with
+`SYSLOG_IDENTIFIER=ctrlpanel`, facility authpriv (10), priority notice (5) or warning (4) for a
+failure, and these fields:
+
+| Field | Value |
+|---|---|
+| `CTRLPANEL_EVENT` | `applied`, `kept` (a guarded change confirmed in time), `failed` or `rolled_back` |
+| `CTRLPANEL_CHANGE_ID` | the change id, as `history` and `rollback` use it |
+| `CTRLPANEL_ACTOR` | who: `name (via sudo)` or `uid N` |
+| `CTRLPANEL_JSON` | the whole event as one JSON object |
+
+```bash
+journalctl -t ctrlpanel                                   # readable
+journalctl -t ctrlpanel CTRLPANEL_EVENT=failed -o json    # structured
+```
+
+Shipping these to a SIEM, and watching the state directory with auditd, is in
+[DEPLOY.md](DEPLOY.md#audit-trail-and-siem).
+
+## Exit status and signals
+
+| Status | Meaning |
+|---|---|
+| 0 | done |
+| 1 | refused, failed, cancelled, rolled back, or a question the system can't answer |
+| 2 | the audit found failing checks; `preload` or `modules` found an alert |
+
+While a change is applied or rolled back, a hang-up (SSH dropping) or SIGTERM lets it finish and
+be recorded, then ends the program; Ctrl-C stops it before the next step and undoes what was
+done. kill -9 or a power cut leaves it listed as interrupted, and rolling it back undoes the
+finished steps. Output into a pipe that closes early ends with SIGPIPE (exit 141 in a shell),
+as with other tools.

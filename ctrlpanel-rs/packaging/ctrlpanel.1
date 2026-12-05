@@ -1,0 +1,691 @@
+.\" ctrlpanel(1): keep in step with `ctrlpanel --help` (a unit test checks the commands and options)
+.TH CTRLPANEL 1 2026-11-24 "ctrlpanel 0.6.0" "User Commands"
+.SH NAME
+ctrlpanel \- a Linux control panel for the terminal
+.SH SYNOPSIS
+.SY ctrlpanel
+.OP \-\-dry\-run
+.YS
+.SY ctrlpanel
+.I command
+.RI [ arguments ]
+.RI [ options ]
+.YS
+.SH DESCRIPTION
+.B ctrlpanel
+shows a Linux system in one full\-screen terminal panel (processes, services, what starts at
+boot, the journal, network, storage, users, packages, a hardening audit, the kernel and
+clean\-up tasks) and changes it through previewed, recorded and reversible plans.
+The same changes are available as commands for scripts.
+.PP
+Every change is a plan.
+You see the exact commands and a diff for every file before anything happens.
+When applied, each step backs up what it touches; validation and verification steps must
+pass; if one step fails, the steps done so far are undone in reverse order.
+The plan is recorded under
+.I /var/lib/ctrlpanel/changes
+and in the journal, so it can be rolled back later.
+.PP
+Without root,
+.B ctrlpanel
+is read\-only: the views work (some details need root) and every change asks to be run with
+.BR sudo (8).
+.SH COMMANDS
+Without a command,
+.B ctrlpanel
+starts the full\-screen panel.
+.SS Audit and fixes
+.TP
+.BR audit " [" \-\-json "] [" \-\-fail\-only ]
+Run the hardening audit.
+Exits 2 if a check fails.
+.TP
+.BI fix " ID" "\fR...\fP [" \-\-yes "] [" \-\-dry\-run ]
+Preview, then apply, the fixes for the given checks.
+.TP
+.BR "fix \-\-failed" " [" \-\-yes "] [" \-\-dry\-run ]
+Fix every failing check that is safe to fix in bulk.
+.TP
+.BR checks " [" \-\-markdown ]
+List every hardening check with its risk and references.
+.SS Change history
+.TP
+.BR history " [" \-\-json ]
+List recorded changes, newest first, with their state: applied, rolled back,
+interrupted (cut off part\-way) or being applied now.
+A firewall change, or a stopped SSH server or network service, also says whether it was
+confirmed, is waiting for confirmation, or was never confirmed and undone by its safety timer
+(the session was lost); rolling that one back finishes the job.
+.TP
+.BR rollback " " \fIID\fP | latest " [" \-\-yes ]
+Undo a recorded change.
+.B latest
+is the newest change that can still be undone.
+.SS Clean\-up
+.TP
+.BR cleanup " [" \-\-json ]
+Show what each clean\-up task would free.
+.TP
+.BI "cleanup run" " TASK" "\fR [" \-\-yes "\fR]"
+Preview and run one clean\-up task:
+.BR pkg\-cache ,
+.BR orphans ,
+.BR old\-kernels ,
+.BR journal ,
+.BR tmp ,
+.BR crash\-dumps ,
+.BR rotated\-logs ,
+.B containers
+or
+.BR snap\-revisions .
+.SS Startup
+.TP
+.BR startup " [" \-\-all "] [" \-\-json ]
+What starts at boot, at login and on a schedule.
+.B \-\-all
+lists every unit file, not only those that start at boot.
+.TP
+.BR "startup boot" " [" \-\-json ]
+Boot time, the slowest units, the boot loader and the kernel command line.
+.TP
+.BI "startup enable" " UNIT" "\fR [" \-\-now "\fR]"
+Start a unit at boot;
+.B \-\-now
+also starts it now.
+.TP
+.BI "startup disable" " UNIT" "\fR [" \-\-now "\fR]"
+Stop starting a unit at boot;
+.B \-\-now
+also stops it now.
+.TP
+.BR "startup mask" | unmask " \fIUNIT\fP"
+Block a unit from starting at all, or lift the block.
+.TP
+.BR "startup on" | off " \fIID\fP"
+Turn an item from
+.B ctrlpanel startup
+on or off: a desktop autostart app, rc.local, a module loaded at boot, a generator, a login,
+sshrc or motd script, a udev rule, /etc/ld.so.preload, a network or cloud\-init hook,
+lingering, a cron or anacron line, or an at job.
+.TP
+.BR "startup target" " " graphical | multi\-user
+Boot into the desktop or the console.
+Without an argument, print the default target.
+.TP
+.BI "startup timeout" " SECONDS"
+Set the GRUB boot menu timeout.
+.TP
+.BR "startup param" " " add | remove " \fIPARAM\fP"
+Add a kernel command line parameter, or remove one (GRUB, grubby, Proxmox systemd\-boot).
+.TP
+.B startup entries
+List the boot entries and which one boots by default.
+.TP
+.BI "startup default" " N" \fR|\fPID
+Boot this entry by default (GRUB, grubby, bootctl, or a proxmox\-boot\-tool kernel pin).
+.TP
+.BR "startup guests" " [" \-\-json ]
+VMs and containers that start with the host: Proxmox, libvirt, LXC, Incus, Docker, Podman
+and quadlets.
+.TP
+.BR "startup guest" " " on | off " \fIID\fP"
+Start a VM or container at boot, or not.
+.TP
+.BI "startup order" " ID SPEC"
+Set the startup order: for Proxmox
+.BR order=\fIN\fP,up=\fIS\fP,down=\fIS\fP ,
+for LXC a number (lower starts first).
+.SS Apps
+Installed server software is found from what systemd runs, not from a fixed list: every
+service that is running, enabled or started by an active socket is traced to its program,
+the program to its package, and the package to its configuration files (dpkg conffiles with
+their shipped checksums,
+.BR "rpm \-qc" " and " "rpm \-V" ,
+pacman's backup list), plus everything in the app's own directory under
+.IR /etc ,
+the files the unit reads, and its drop\-ins.
+Base\-system services are left out.
+In the panel each app is a section of its own, below the fixed ones.
+.TP
+.BR apps " [" \-\-json ]
+List the apps: state, package and version, number of configuration files and how many differ
+from what the package shipped, and the configuration check command if ctrlpanel knows one.
+.TP
+.BI "apps show" " APP" " \fR[\fP\-\-json\fR]\fP"
+One app: its units, the ports its processes listen on, and each configuration file (from the
+package, changed, local, named by the unit, or a drop\-in).
+.TP
+.BI "apps check" " APP"
+Run the app's own configuration check
+.RB ( "nginx \-t" ,
+.BR "sshd \-t" ,
+.BR "haproxy \-c" ,
+.BR "apache2ctl configtest" ...).
+.TP
+.BI "apps edit" " APP FILE"
+Edit one of the app's configuration files, or a new file in one of its directories, in
+.BR $SUDO_EDITOR ,
+.B $VISUAL
+or
+.B $EDITOR
+(as the user who ran sudo, on a private copy, like
+.BR sudoedit (8)),
+then preview, write, run the check, and reload or restart the running units; a failure at
+any point undoes the change.
+For sshd the change also waits for confirmation and a timer puts the old file back after 180
+seconds unless it is kept, even if the session drops.
+Files that look like private keys are refused.
+.TP
+.BI "apps reload" " APP"
+Check the configuration, then reload (or restart, for apps that can't reload) the running units.
+.SS Network interfaces
+Each interface is traced to the tool that configures it: NetworkManager (its device state and
+profile, whatever storage the profile uses: keyfile, ifcfg, or netplan on Ubuntu),
+systemd\-networkd (the
+.I .network
+file it matched), netplan in front of systemd\-networkd (the generated
+.I 10\-netplan\-ID.network
+file leads back to the netplan definition), ifupdown or ifupdown2 (the stanzas in
+.I /etc/network/interfaces
+and the files it sources).
+Changes go through that tool:
+.B nmcli connection modify
+for NetworkManager,
+.B netplan set
+on a staged copy of
+.I /etc/netplan
+and then
+.B netplan apply
+for netplan,
+.B networkctl reload
+for systemd\-networkd,
+.BR ifdown / ifup
+for ifupdown and
+.B ifreload \-a
+for ifupdown2.
+Every change that can take an interface down waits for confirmation, and a systemd timer
+undoes it after 180 seconds unless it is kept, even if the session drops.
+While
+.I /etc/network/interfaces.new
+holds changes made in the Proxmox VE web interface, ifupdown interfaces are locked.
+.TP
+.BR net " [" list "] [" \-\-json ]
+Interfaces, the tool that configures each one, its IPv4 settings and the file behind it.
+.TP
+.BI "net show" " IFACE" " \fR[\fP\-\-json\fR]\fP"
+One interface, with its tool's own view of it
+.RB ( "nmcli connection show" ,
+.BR "netplan get" ,
+.BR "networkctl status" ,
+.BR ifquery ).
+.TP
+\fBnet set\fP \fIIFACE\fP \fBdhcp\fP|\fBstatic\fP [\fIADDR/PREFIX\fP[,...]] [\fBgw\fP \fIIP\fP|\fBnone\fP] [\fBdns\fP \fIIP\fP[,...]|\fBnone\fP] [\fBmtu\fP \fIN\fP|\fBdefault\fP]
+Change the IPv4 method, addresses, gateway, name servers and MTU; what isn't given stays.
+IPv6 settings and other options are left as they are.
+.TP
+\fBnet add\fP \fIIFACE\fP \fBdhcp\fP|\fBstatic\fP ...
+Configure an interface nothing configures yet, with the host's usual tool (netplan in front of
+systemd\-networkd, NetworkManager, systemd\-networkd, then ifupdown).
+.TP
+.BI "net edit" " IFACE"
+Edit the file behind it in the editor (as for
+.BR "apps edit" ),
+then check it
+.RB ( "netplan generate" ,
+.B nmcli \-\-offline
+for keyfiles,
+.BR "ifquery \-\-list" ,
+.BR "ifup \-a \-s" )
+and apply it.
+A systemd\-networkd file that comes with the system is copied to
+.I /etc/systemd/network
+first.
+.TP
+.BI "net remove" " IFACE"
+Remove its configuration (its profile, definition, file or stanza).
+.TP
+.BI "net up" " IFACE\fR, \fPnet down" " IFACE"
+Bring it up or down the way its tool does.
+.SS Accounts, fstab, packages and firewall rules
+Accounts change through
+.BR useradd ,
+.BR userdel ,
+.BR usermod ,
+.BR gpasswd ,
+.B groupadd
+and
+.BR groupdel ;
+the account files
+.RI ( /etc/passwd ,
+.IR /etc/shadow ,
+.IR /etc/group ,
+.IR /etc/gshadow ,
+.IR /etc/subuid ,
+.IR /etc/subgid )
+are saved first, so a rollback puts them back exactly.
+.TP
+\fBuser add\fP \fINAME\fP [\fBshell\fP \fIPATH\fP] [\fBgroups\fP \fIG\fP,...] [\fBname\fP \fIFULL-NAME\fP] [\fBadmin\fP]
+Add an account with a home directory; \fBadmin\fP adds it to sudo (Debian, Ubuntu) or wheel.
+It has no password until one is set with
+.BR passwd (1).
+.TP
+\fBuser del\fP \fINAME\fP
+Delete an account; its home directory and files stay.
+Root, system accounts and the user running sudo are refused.
+.TP
+\fBuser groups\fP \fINAME\fP \fIG\fP,...|\fBnone\fP
+Set its supplementary groups.
+.TP
+\fBuser shell\fP \fINAME PATH\fP
+Set its login shell (one of
+.IR /etc/shells ,
+or a nologin shell).
+.TP
+\fBgroup add\fP|\fBdel\fP \fINAME\fP
+Add or delete a group (not a system group, nor anyone's primary group).
+.TP
+.BR fstab " [" \-\-json ]
+The entries of
+.I /etc/fstab
+and whether each is mounted (or, for swap, on).
+.TP
+\fBfstab add\fP \fIDEVICE MOUNTPOINT TYPE\fP [\fIOPTIONS\fP] [\fB\-\-now\fP]
+Add an entry, making the mount point if needed;
+.B findmnt
+checks the file, which may not have more errors than before, and systemd reloads its mount
+units.
+.B \-\-now
+mounts it too.
+.TP
+\fBfstab remove\fP \fIMOUNTPOINT\fP|\fIDEVICE\fP
+Remove an entry, unmounting it first.
+.TP
+\fBfstab edit\fP
+Edit
+.I /etc/fstab
+in the editor, checked the same way.
+.TP
+.BR "fstab mount" | "umount " "\fIMOUNTPOINT\fP|\fIDEVICE\fP"
+Mount or unmount an entry, or turn swap on or off.
+.TP
+.BI "pkg search " TERM
+Search package names
+.RB ( "apt\-cache search \-\-names\-only" ,
+.BR "dnf search" ,
+.BR "pacman \-Ss" ).
+.TP
+\fBpkg install\fP|\fBremove\fP \fIPACKAGE\fP
+Install or remove a package; the preview lists what the package manager's dry run would
+install or remove with it.
+.TP
+.BR fw " [" \-\-json ]
+The rules added to ufw
+.RB ( "ufw show added" )
+or firewalld's default zone (ports, services, rich rules), numbered.
+.TP
+\fBfw add\fP \fIACTION PORT\fP [\fBtcp\fP|\fBudp\fP|\fBany\fP] [\fBfrom\fP \fIADDRESS\fP]
+Add a rule: allow, deny, reject (or limit, with ufw) a port, a range like 6000:6007 or a
+service name, from anywhere or from an address or network.
+Like every firewall change it waits to be kept; a timer undoes it after 180 seconds.
+.TP
+\fBfw delete\fP \fIN\fP
+Delete rule
+.I N
+of
+.BR "ctrlpanel fw" ,
+with the same keep timer.
+.SS Loader and kernel modules
+.TP
+.BR preload " [" \-\-json ]
+Libraries loaded into programs besides their own:
+.I /etc/ld.so.preload
+(read through libc and with direct system calls, which a hooking library can't intercept),
+LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH in login, shell, systemd and sudo settings, users'
+dotfiles and systemd's manager environment, the starting environment of every running
+program, executable code mapped from temporary directories, memfd files or deleted files,
+the library search path, and processes that libc's /proc listing leaves out.
+Run as root to read every process.
+Exits 2 when anything is an alert.
+.TP
+.B "preload off"
+Turn
+.I /etc/ld.so.preload
+off by renaming it to
+.IR /etc/ld.so.preload.ctrlpanel\-off ;
+rollback renames it back.
+Programs already running keep what they loaded.
+.TP
+.BR modules " [" \-\-all "] [" \-\-json ]
+The autoload helper (kernel.modprobe), kernel.modules_disabled, signature enforcement,
+lockdown and command line blocks; modprobe.d install and remove lines and what they run;
+module files depmod doesn't know, loaded modules without a file, modules missing from one of
+/proc/modules and /sys/module, and taint flags no loaded module accounts for; then the
+modules that aren't from the kernel package, or every module with
+.BR \-\-all ,
+each loaded, blocked, blacklisted, built in or free to load.
+Exits 2 when anything is an alert.
+.TP
+.BR "modules block" | unblock " \fIMODULE\fP"
+Stop a module from loading
+.RB ( "install \fIMODULE\fP /bin/false"
+and
+.B "blacklist \fIMODULE\fP"
+in
+.IR /etc/modprobe.d/60\-ctrlpanel\-hardening.conf ),
+or take it out of that file again.
+Blocks in other files are named, not changed.
+.SS Shell integration
+.TP
+.BR completions " " bash | zsh | fish
+Print the completion script for a shell, for example
+.EX
+ctrlpanel completions fish > ~/.config/fish/completions/ctrlpanel.fish
+.EE
+.TP
+.B manpage
+Print this manual page (roff), for systems where only the binary was copied:
+.EX
+ctrlpanel manpage | man \-l \-
+.EE
+.SH OPTIONS
+.TP
+.BR \-n ", " \-\-dry\-run
+Show previews but change nothing.
+With the panel, every change stops at its preview.
+.TP
+.BR \-y ", " \-\-yes
+Don't ask before applying.
+Firewall changes, and stopping the SSH server or networking, still need a confirmation
+within 180 seconds, or a timer rolls them back.
+.TP
+.B \-\-now
+With
+.B startup enable
+or
+.BR disable :
+also start or stop the unit now.
+.TP
+.B \-\-all
+With
+.BR startup :
+list every unit file.
+.TP
+.B \-\-json
+Machine\-readable output (audit, history, cleanup, startup, startup boot, startup guests).
+.TP
+.B \-\-fail\-only
+With
+.BR audit :
+show only failing checks.
+.TP
+.B \-\-failed
+With
+.BR fix :
+select every failing check that is safe to fix in bulk.
+.TP
+.B \-\-markdown
+With
+.BR checks :
+print a Markdown table.
+.TP
+.BR \-h ", " \-\-help
+Print a summary of commands and options.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.TP
+.B \-\-
+End of options: what follows is an argument even if it starts with
+.BR \- .
+.PP
+Arguments that contain control characters are refused.
+.SH THE PANEL
+Sections:
+.B 1
+Dashboard,
+.B 2
+Processes,
+.B 3
+Services,
+.B 4
+Startup,
+.B 5
+Logs,
+.B 6
+Network,
+.B 7
+Storage,
+.B 8
+Users,
+.B 9
+Packages,
+.B 0
+Security,
+.B \-
+Kernel,
+.B =
+Clean\-up.
+.PP
+Everywhere: the section keys or a click jump to a section,
+.B Tab
+cycles, the arrows,
+.BR j / k ,
+PgUp, PgDn, Home, End and the mouse wheel move,
+.B /
+filters the list,
+.B R
+refreshes,
+.B ?
+shows the keys of the section,
+.B q
+or Ctrl\-C quits.
+Sections with several views cycle them with
+.BR v .
+In Kernel,
+.B "Could load"
+lists module settings, modprobe.d lines and every module of the running kernel
+.RB ( b
+blocks the selected module,
+.B u
+unblocks it), and
+.B Preload
+lists what
+.B "ctrlpanel preload"
+finds
+.RB ( o
+turns
+.I /etc/ld.so.preload
+off); Enter shows the details of a row.
+In Network, Interfaces shows who configures each interface;
+.B s
+sets its IPv4 settings in a form,
+.B e
+edits the file behind it,
+.B a
+configures an unconfigured interface,
+.B x
+removes its configuration,
+.BR u " and " d
+bring it up and down, and Enter shows the details; Rules lists the firewall rules,
+.B n
+adds one and
+.B x
+deletes one.
+In Users,
+.B n
+adds an account (or, in Groups, a group),
+.B x
+deletes it,
+.B g
+sets its groups and
+.B s
+its shell.
+In Storage, fstab lists
+.IR /etc/fstab :
+.B n
+adds an entry,
+.B x
+removes one,
+.B e
+edits the file and
+.B m
+mounts or unmounts.
+In Packages,
+.B f
+searches, and
+.BR i " and " x
+install and remove.
+An app section has Overview, Config, Effective and Logs views; in Config, Enter shows a file,
+.B e
+edits it,
+.B n
+adds a file in the same directory,
+.B x
+removes a local file,
+.B t
+turns a site, conf or module in a *\-available directory on or off,
+.B c
+runs the check and
+.B r
+reloads.
+Ctrl or Alt with a letter does nothing, so a habitual Ctrl\-D or Ctrl\-Y can't act as
+.B d
+or
+.BR y .
+.PP
+A change opens its preview; Enter or
+.B y
+applies it, Esc,
+.B n
+or
+.B q
+cancels.
+A firewall change, or stopping the SSH server or networking, then asks to be kept:
+.B k
+or
+.B y
+keeps it,
+.BR r ,
+.B n
+or Esc rolls it back now, and 180 seconds without an answer rolls it back.
+.PP
+The panel needs a terminal on standard input and output, and a
+.B TERM
+other than
+.BR dumb .
+.SH FILES
+.TP
+.I /var/lib/ctrlpanel/changes/ID/
+One directory per change (mode 0700, root only): the undo manifest
+.I manifest.json
+and the originals of the files it changed
+.RI ( N .orig).
+They can hold secrets.
+.TP
+.I /var/lib/ctrlpanel/changes.log
+One JSON line per applied, kept (confirmed), failed or rolled back change.
+.TP
+.I /var/lib/ctrlpanel/lock
+Held while a change is applied or rolled back: one change runs at a time, and a second
+ctrlpanel waits up to 15 seconds, then refuses.
+.TP
+.I ctrlpanel\-fw\-revert\-*.timer, ctrlpanel\-startup\-revert\-*.timer
+Transient systemd timers that undo a firewall change, or a stopped SSH server or network
+service, unless it is confirmed within 180 seconds.
+.SH ENVIRONMENT
+.TP
+.B TERM
+The panel refuses to start when it is
+.BR dumb .
+.TP
+.B NO_COLOR
+When set, command output has no color.
+.BR sudo (8)
+drops it unless it is kept with
+.BR env_keep .
+.TP
+.B SSH_CONNECTION
+Tells which interface carries the session, so a change to it says so in the preview.
+.TP
+.B SUDO_USER
+Recorded as the actor of a change
+.RI ( name " (via sudo))" ;
+without it, the actor is the user id.
+.TP
+.BR SUDO_EDITOR ", " VISUAL ", " EDITOR
+The editor for app configuration files: the first one set, split on spaces (no quoting); else
+.BR editor ,
+.BR nano ,
+.B vim
+or
+.BR vi .
+.TP
+.BR SUDO_UID ", " SUDO_GID
+The editor runs as this user, on a private copy in
+.B $TMPDIR
+(default
+.IR /tmp ),
+as
+.BR sudoedit (8)
+does; without them it runs as root.
+.TP
+.B PATH
+Used to find the tools ctrlpanel calls; the sbin directories are searched too.
+.PP
+The commands ctrlpanel runs get
+.BR LC_ALL=C.UTF\-8 ,
+.BR SYSTEMD_COLORS=0 ,
+.B PAGER=cat
+and
+.B NO_COLOR
+so their output can be parsed.
+.SH EXIT STATUS
+.TP
+.B 0
+Done.
+.TP
+.B 1
+Refused, failed, cancelled or rolled back, or a question the system can't answer (such as
+.B startup target
+without systemctl).
+.TP
+.B 2
+The audit found failing checks, or
+.B preload
+or
+.B modules
+found an alert.
+.SH SIGNALS
+While a change is applied or rolled back, a hang\-up (the SSH session dropping) or SIGTERM
+lets it finish and be recorded, then ends the program; Ctrl\-C (SIGINT) stops it before the
+next step and undoes what was done.
+A change cut off another way (kill \-9, power loss) is listed as interrupted by
+.B ctrlpanel history
+and can still be rolled back.
+Output into a pipe that closes early ends quietly with SIGPIPE.
+.SH EXAMPLES
+.EX
+sudo ctrlpanel                          # the panel
+ctrlpanel audit \-\-fail\-only            # read\-only audit as a normal user
+sudo ctrlpanel fix ssh\-x11              # preview, confirm, apply
+sudo ctrlpanel fix \-\-failed \-\-dry\-run  # what a bulk fix would do
+sudo ctrlpanel startup disable cups.service \-\-now
+sudo ctrlpanel net set eth0 static 192.0.2.10/24 gw 192.0.2.1 dns 192.0.2.53
+sudo ctrlpanel rollback latest
+journalctl \-t ctrlpanel CTRLPANEL_EVENT=applied \-o json
+.EE
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1),
+.BR systemd\-run (1),
+.BR nmcli (1),
+.BR netplan (5),
+.BR systemd.network (5),
+.BR interfaces (5),
+.BR sshd_config (5),
+.BR sysctl.d (5),
+.BR sudoers (5),
+.BR sudo (8)
+.PP
+The README and docs/DEPLOY.md in the source tree describe each section, every hardening
+check with its references, installation and the tests.

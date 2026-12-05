@@ -1,0 +1,317 @@
+# End-to-end tests in a real systemd
+
+These scripts run ctrlpanel inside containers booted with systemd-nspawn, so changes meet a real
+systemd, sshd, journald, cron, atd, Docker, Podman, LXC and libvirt. Each test applies a change
+with the CLI (or, in `tui_test.py`, with the keys of the full-screen panel), checks the effect
+with the system's own tools, rolls it back, and checks the original state. Run them on a
+disposable host or VM: the containers are isolated (private network namespace), but you are
+booting full operating systems as root.
+
+| Container | Suites | Checks |
+|---|---|---|
+| Ubuntu 24.04, systemd 255 | `e2e.sh` (hardening), `e2e-fw.sh` (firewall), `e2e-startup.sh`, `e2e-hooks.sh`, `e2e-interrupt.py`, `e2e-preload.sh` (loader hijacks), `e2e-apps.sh` (apps, with nginx and haproxy installed), `e2e-manage.sh` (accounts, fstab, packages, firewall rules) | 97, 19, 119, 70, 28, 24, 31, 47 |
+| Ubuntu 26.10, systemd 261 | `e2e-guests.sh` (after `setup-guests.sh`), `tui_test.py`, `e2e-startup.sh`, `e2e-interrupt.py` | 100, 83, 113, 28 |
+| Ubuntu 24.04 + netplan.io, network-manager (`netnoble`) | `e2e-net.sh` (netplan → systemd-networkd, systemd-networkd, NetworkManager) | 47 |
+| Ubuntu 24.04 + ifupdown (`ifnoble`) | `e2e-net.sh` (classic ifupdown, Proxmox VE's interfaces.new) | 14 |
+| AlmaLinux 9.9, systemd 252 | `e2e-alma.sh`, `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` (the RPM database) | 55, 28, 22, 6 |
+| AlmaLinux 10.3, systemd 257 | `e2e-alma.sh` (no su in the image: the PAM checks are skipped), `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` | 50, 28, 22, 6 |
+| Debian 12, Debian 13, Fedora 45, no systemd | not booted: `cli_matrix.py` and `tui_fuzz.py --wrap` from the host, `e2e-deploy.sh` with `--as-pid2` | 105 each |
+| all seven | `cli_matrix.py` as root and as an unprivileged user, `tui_fuzz.py` (root with `--dry-run`, and nobody) | 105 cases plus the check that none recorded a change (skipped as a user where a change history exists: it is root-only), every session clean |
+| all seven | `e2e-deploy.sh deb` (Ubuntu, Debian) or `rpm` (AlmaLinux, Fedora): install.sh, the package, the completions | Ubuntu 24.04 65 (zsh and fish installed), 26.10 60; AlmaLinux 9 and 10 64; Debian 12 and 13 58; Fedora 45 63 |
+
+## 1. Root filesystems
+
+Ubuntu 24.04 (on a Debian/Ubuntu host with debootstrap):
+
+```bash
+sudo debootstrap --include=systemd,systemd-sysv,systemd-timesyncd,dbus,openssh-server,ufw,auditd,iproute2,procps,util-linux,sudo,python3,cron,kmod,apparmor,nftables,iptables,passwd,login \
+  noble /var/lib/machines/noble http://archive.ubuntu.com/ubuntu
+```
+
+Ubuntu 26.10 (universe is needed for dbus-broker, at and the container tools; crun is what
+Podman runs here, because runc can't create containers without cgroup controllers):
+
+```bash
+sudo debootstrap --components=main,universe \
+  --include=systemd,systemd-sysv,dbus-broker,openssh-server,ufw,iproute2,procps,util-linux,sudo,python3,cron,anacron,at,kmod,iptables,passwd,login \
+  stonking /var/lib/machines/stonking http://archive.ubuntu.com/ubuntu
+sudo chroot /var/lib/machines/stonking apt-get install -y --no-install-recommends \
+  podman crun lxc docker.io grub-common grub2-common networkd-dispatcher ifupdown \
+  libvirt-clients libvirt-daemon-system libvirt-daemon-driver-lxc
+```
+
+AlmaLinux 9 and 10: unpack `default/amd64/almalinux-9-default-amd64.tar.xz` and
+`default/amd64/almalinux-10-default-amd64.tar.xz` from
+https://github.com/AlmaLinux/container-images into `/var/lib/machines/alma9` and `alma10`.
+
+Systems without systemd (for robustness only): the official Debian 12 and 13 and Fedora 45
+container images, unpacked into `/var/lib/machines/deb-bookworm`, `deb-trixie` and `fedora45`
+(for example the `rootfs.tar.xz` files of https://github.com/debuerreotype/docker-debian-artifacts,
+and Fedora's container base image). They have no Python, so their tests run from the host.
+
+## 2. The agent
+
+Each container runs `/work/agent.sh`, which runs scripts dropped into `/work/queue` and leaves
+the output in `/work/done`:
+
+```bash
+for R in /var/lib/machines/noble /var/lib/machines/stonking /var/lib/machines/alma9; do
+sudo tee $R/etc/systemd/system/ctrlpanel-agent.service >/dev/null <<'UNIT'
+[Unit]
+Description=ctrlpanel test agent
+After=basic.target
+[Service]
+ExecStart=/work/agent.sh
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo mkdir -p $R/etc/systemd/system/multi-user.target.wants
+sudo ln -sf /etc/systemd/system/ctrlpanel-agent.service $R/etc/systemd/system/multi-user.target.wants/
+done
+```
+
+## 3. Boot
+
+Give each container its own work directory with the binary and the scripts (it's bind-mounted
+at /work):
+
+```bash
+for d in noble stonking alma9; do
+  mkdir -p work-$d/queue work-$d/done work-$d/out work-$d/shots
+  cp target/release/ctrlpanel tests/e2e/agent.sh work-$d/
+done
+cp tests/e2e/e2e.sh tests/e2e/e2e-fw.sh tests/e2e/e2e-startup.sh tests/e2e/e2e-hooks.sh work-noble/
+cp tests/e2e/e2e-guests.sh tests/e2e/setup-guests.sh tests/e2e/tui_test.py tests/e2e/e2e-startup.sh tests/e2e/capture.py work-stonking/
+cp tests/e2e/e2e-alma.sh work-alma9/
+
+sudo systemd-nspawn -D /var/lib/machines/noble -b --private-network --bind="$PWD/work-noble:/work"
+# systemd 261 refuses the legacy cgroup hierarchy; Docker's runc needs the keyring syscalls
+sudo SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1 systemd-nspawn -D /var/lib/machines/stonking -b --private-network \
+  --bind="$PWD/work-stonking:/work" --system-call-filter='@keyring bpf'
+sudo systemd-nspawn -D /var/lib/machines/alma9 -b --private-network --bind="$PWD/work-alma9:/work"
+sudo systemd-nspawn -D /var/lib/machines/alma10 -b --private-network --bind="$PWD/work-alma10:/work"
+```
+
+The roots without systemd aren't booted: commands run in them with `--as-pid2`, and one work
+directory (`work-nosys`, holding only the binary) serves all three.
+
+On a host whose PID 1 isn't systemd (some CI containers), add `--register=no --keep-unit`.
+`tui_test.py` and `e2e-interrupt.py` need pyte: copy the `pyte` and `wcwidth` packages into
+`pylib` in each work directory that runs them. `tui_fuzz.py` needs nothing beyond Python.
+
+## 4. Run
+
+```bash
+echo 'bash /work/e2e.sh'         > work-noble/queue/a.sh     # about a minute
+echo 'bash /work/e2e-fw.sh'      > work-noble/queue/b.sh     # about 5 minutes (revert timer)
+echo 'bash /work/e2e-startup.sh' > work-noble/queue/c.sh     # about 9 minutes (cron ticks, revert timer)
+echo 'bash /work/e2e-hooks.sh'   > work-noble/queue/d.sh     # about a minute
+echo 'bash /work/setup-guests.sh && bash /work/e2e-guests.sh' > work-stonking/queue/a.sh   # about 3 minutes
+echo 'python3 /work/tui_test.py' > work-stonking/queue/b.sh  # about 2 minutes
+echo 'bash /work/e2e-startup.sh' > work-stonking/queue/c.sh
+echo 'bash /work/e2e-alma.sh'    > work-alma9/queue/a.sh
+echo 'bash /work/e2e-alma.sh'    > work-alma10/queue/a.sh
+for d in noble stonking alma9 alma10; do                   # about 2 minutes each
+  echo 'python3 /work/e2e-interrupt.py' > work-$d/queue/i.sh
+  echo 'python3 /work/tui_fuzz.py --sessions 14 --keys 600 --seed 1; python3 /work/tui_fuzz.py --sessions 8 --keys 600 --seed 2 --user nobody' > work-$d/queue/z.sh
+done
+cat work-*/done/*.out
+```
+
+The command-line matrix runs from the host, inside a target. For a booted container, find its
+init (the child of its systemd-nspawn process) and enter it; the optional third argument is a
+user id to run every case as:
+
+```bash
+pid=$(pgrep -P "$(pgrep -f 'systemd-nspawn -D /var/lib/machines/noble' | head -1)" | head -1)
+sudo python3 tests/e2e/cli_matrix.py noble /work/ctrlpanel -- nsenter -t "$pid" -a
+sudo python3 tests/e2e/cli_matrix.py noble /work/ctrlpanel 65534 -- nsenter -t "$pid" -a
+```
+
+For a root without systemd, `--console=pipe` matters: without it nspawn gives the command a
+terminal, and the prompts the matrix expects to read end-of-file wait instead:
+
+```bash
+for r in deb-bookworm deb-trixie fedora45; do
+  sudo python3 tests/e2e/cli_matrix.py $r /work/ctrlpanel -- systemd-nspawn -q -D /var/lib/machines/$r \
+    --register=no --keep-unit --private-network --as-pid2 --console=pipe --bind="$PWD/work-nosys:/work"
+  sudo python3 tests/e2e/tui_fuzz.py --sessions 8 --keys 500 --wrap "systemd-nspawn -q -D /var/lib/machines/$r \
+    --register=no --keep-unit --private-network --as-pid2 --console=interactive --bind=$PWD/work-nosys:/work"
+done
+```
+
+`tui_fuzz.py --seed S --only N` replays one session; `--gdb` prints every thread's stack when a
+session fails with the panel still running (use a debug build for symbols).
+
+### Loader hijacks and apps
+
+`e2e-preload.sh` plants inert artifacts (a copy of libz preloaded into a sleeping process from
+/dev/shm, an executable memfd mapping, a unit drop-in, a profile.d line, a sudoers `env_keep` and a
+`systemctl set-environment` that name libraries that don't exist, then libz itself in
+/etc/ld.so.preload), checks what `ctrlpanel preload` and the audit report, turns ld.so.preload off
+and back on, and removes everything. Nothing runs code that wasn't already on the system.
+
+`e2e-apps.sh` needs nginx and haproxy in the Ubuntu 24.04 container (the container has no network:
+`apt-get download nginx nginx-common haproxy liblua5.4-0` on an Ubuntu 24.04 host, then `dpkg -i`;
+the sandbox had no IPv6, so the default site's `listen [::]:80` line was removed). It edits through
+a scripted editor (`EDITOR` set to a sed script): an edit nginx -t accepts, one it refuses, a new
+file, rollbacks, a local oneshot service whose restart fails on a bad value, and sshd's guard:
+kept once, and once with ctrlpanel killed before confirming, after which the timer put the file
+back (it takes about four minutes).
+
+`e2e-apps-rpm.sh` covers the RPM side where no server software can be installed: a unit runs the
+installed dnf, so the app is the dnf package, its /etc/dnf files come from `rpm -qc`, and the one
+changed on purpose shows as changed through `rpm -V`.
+
+The screens in `screenshots/apps/` come from `capture_apps.py` in the Ubuntu 24.04 container
+(nginx and haproxy installed): `echo 'python3 /work/capture_apps.py' > work-noble/queue/cap.sh`,
+then `python3 tests/e2e/render.py work-noble/shots-apps screenshots/apps`.
+
+### Accounts, fstab, packages and firewall rules
+
+`e2e-manage.sh` runs in the Ubuntu 24.04 container. Its package test installs bc from apt's
+cache, since the container has no network: `apt-get download bc` on an Ubuntu 24.04 host and
+copy the .deb into the container's `/var/cache/apt/archives`. apt refuses to install anything
+while the package database has broken dependencies (a package forced in with `dpkg -i` earlier,
+say); `apt-get check` in the container shows that.
+
+The screens in `screenshots/manage/` come from `capture_manage.py` in the same container (it
+adds two ufw rules and two demo fstab lines for the screens and removes them again):
+`echo 'python3 /work/capture_manage.py' > work/queue/cap.sh`, then
+`python3 tests/e2e/render.py work/shots-manage screenshots/manage`.
+
+### Network interfaces
+
+`e2e-net.sh` needs a booted container with its own network namespace
+(`systemd-nspawn -b --private-network`, which also gives it CAP_NET_ADMIN): veth pairs stand in
+for network cards (`tnp0` and its peer `xnp0`; no name is part of another, so the filters find
+one). It runs the sections for the tools it finds. The two containers are copies of the Ubuntu
+24.04 one with packages from the Ubuntu archive, installed from the host with `chroot` and
+`apt-get` (a `policy-rc.d` that exits 101 keeps services from starting): `netplan.io
+network-manager` in `netnoble`, `ifupdown` in `ifnoble`. Boot each with its own work directory:
+
+```sh
+for m in netnoble ifnoble; do mkdir -p work-$m/queue work-$m/done; cp work/agent.sh tests/e2e/e2e-net.sh target/debug/ctrlpanel work-$m/
+  systemd-nspawn -q -D /var/lib/machines/$m -b --private-network --register=no --keep-unit --bind=$PWD/work-$m:/work & done
+echo 'sh /work/e2e-net.sh' > work-netnoble/queue/net.sh   # about 2 minutes
+```
+
+`netplan apply` runs `udevadm control --reload` and `udevadm trigger`, which fail without udev
+(containers don't run it); the test puts a shim in /usr/local/sbin that answers those two and
+passes anything else to the real udevadm. The NetworkManager part makes it manage Ethernet (an
+empty `10-globally-managed-devices.conf`, as on Ubuntu Desktop) and leaves the netplan and
+systemd-networkd test interfaces to them. ifupdown2 isn't covered: Debian's mirror wasn't
+reachable from the sandbox and Ubuntu doesn't ship it; on a Proxmox VE host, `sh e2e-net.sh`
+runs nothing (it skips ifupdown2), so for now check `ctrlpanel net` and a `net set ... --dry-run`
+there by hand.
+
+The screens in `screenshots/net/` come from `capture_net.py` in `netnoble` after `e2e-net.sh`:
+`echo 'python3 /work/capture_net.py' > work-netnoble/queue/cap.sh`, then
+`python3 tests/e2e/render.py work-netnoble/shots-net screenshots/net`.
+
+### Deployment
+
+`e2e-deploy.sh` installs from a release unpacked at `/work/rel/ctrlpanel-rs` (its `dist/` and
+`packaging/`), and upgrades from and downgrades to the previous release when its binary and SHA256SUMS are
+in `/work/rel-old/dist`. It changes the container's `/usr/local`, `/usr` and `/var/lib/ctrlpanel`
+and puts them back. Stage it into every work directory:
+
+```bash
+sh packaging/release.sh                   # dist/: binary, .deb, .rpm, tarball, SHA256SUMS
+for w in work-noble work-stonking work-alma9 work-alma10 work-nosys; do
+  rm -rf "$w/rel" && mkdir -p "$w/rel/ctrlpanel-rs" "$w/rel-old/dist"
+  cp -r dist packaging "$w/rel/ctrlpanel-rs/"
+  cp ../ctrlpanel-0.4.3/dist/ctrlpanel-x86_64-linux-gnu ../ctrlpanel-0.4.3/dist/SHA256SUMS "$w/rel-old/dist/"
+  cp tests/e2e/e2e-deploy.sh "$w/"
+done
+```
+
+To test the signed-package path too, sign a copy of the .rpm with a throwaway key and put it,
+with the key, in `/work/signed` of the RPM systems; the test imports the key, installs the copy
+with plain `rpm -i` and removes the key again:
+
+```bash
+export GNUPGHOME=$(mktemp -d)
+gpg --batch --passphrase '' --quick-gen-key 'ctrlpanel test signing (throwaway) <test@ctrlpanel.invalid>' rsa3072 sign 1d
+fpr=$(gpg --with-colons --list-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+mkdir -p signed && cp dist/ctrlpanel-*.x86_64.rpm signed/
+gpg --armor --export "$fpr" > signed/RPM-GPG-KEY-ctrlpanel-test
+rpmsign --addsign --define "_gpg_name $fpr" --define "_gpg_path $GNUPGHOME" signed/ctrlpanel-*.x86_64.rpm
+for w in work-alma9 work-alma10 work-nosys; do cp -r signed "$w/"; done
+```
+
+Then:
+
+```bash
+echo 'sh /work/e2e-deploy.sh deb' > work-noble/queue/dep.sh
+echo 'sh /work/e2e-deploy.sh deb' > work-stonking/queue/dep.sh
+echo 'sh /work/e2e-deploy.sh rpm' > work-alma9/queue/dep.sh
+echo 'sh /work/e2e-deploy.sh rpm' > work-alma10/queue/dep.sh
+for spec in deb-bookworm:deb deb-trixie:deb fedora45:rpm; do
+  sudo systemd-nspawn -q -D /var/lib/machines/${spec%%:*} --register=no --keep-unit --private-network \
+    --as-pid2 --console=pipe --bind="$PWD/work-nosys:/work" sh /work/e2e-deploy.sh ${spec#*:}
+done
+```
+
+The zsh and fish checks run where those shells are installed; the containers above have neither,
+so on Ubuntu 24.04 they were added from the archive's packages (`apt-get download zsh zsh-common
+fish fish-common libpcre2-32-0` on the host, then `dpkg -i` in the container; fish's man page
+helpers were left out with `--force-depends`).
+
+The PKGBUILD runs on a machine without pacman through `makepkg-sim.sh`, which checks the
+tarball against the PKGBUILD's checksum and runs prepare, build, check and package in a scratch
+srcdir and pkgdir, each in a subshell with errexit, the way makepkg does (Arch's `python` is
+python3; elsewhere put a `python` link on PATH):
+
+```bash
+sh packaging/make-source-tarball.sh /tmp/src
+bash tests/e2e/makepkg-sim.sh packaging/arch /tmp/src/ctrlpanel-rs-0.5.0.tar.gz
+```
+
+### fish
+
+In fish the commands are the same, except the `for` loops (`for d in noble stonking alma9 alma10;
+...; end`), `$(...)`, which is `(...)` there, `${spec%%:*}` (use `string split -f1 : $spec`),
+`export GNUPGHOME=...` (`set -gx GNUPGHOME (mktemp -d)`), and the heredoc above, which you write as
+a file and `sudo cp` into place.
+
+## Test setups worth knowing
+
+- Docker and Podman use a local image built from the container's own `/usr/bin/sleep` and its
+  libraries (`setup-guests.sh`), so nothing is pulled. Containers run with `--network none`, and
+  Podman's with `--cgroups=disabled`, because nspawn delegates no cgroup controllers here.
+- "What happens at boot" is checked by restarting what starts guests at boot: docker.service,
+  podman-restart.service, and `lxc-autostart -L` for LXC.
+- grub-editenv probes the device under `/boot/grub/grubenv`, which the 26.10 container can't see;
+  `e2e-guests.sh` first checks that ctrlpanel reports that failure (grub-set-default would have
+  exited 0), then gives it a stand-in device and checks the real write.
+- The AlmaLinux image has no diffutils or procps, so `e2e-alma.sh` compares files with sha256sum
+  and reads sysctls from /proc/sys.
+
+## Screenshots
+
+`echo 'python3 /work/capture.py' > work-stonking/queue/cap.sh` (it adds demo startup entries,
+two Docker containers and a GRUB menu, and removes them afterwards), then on the host
+`python3 tests/e2e/render.py work-stonking/shots screenshots` (needs pyte and rsvg-convert).
+
+The network, firewall, hardening and audit screens (`screenshots/hardening/`) come from
+`capture_hardening.py` in Ubuntu 24.04, booted with a network link instead of
+`--private-network`. Give the host's end an address, set up the container's end and the demo
+listeners, hold a connection open from the host (so Connections shows a remote peer), then
+capture:
+
+```bash
+sudo systemd-nspawn -D /var/lib/machines/noble -b --network-veth --bind="$PWD/work-noble:/work"
+sudo ip addr add 10.42.0.1/24 dev ve-noble && sudo ip link set ve-noble up
+cp tests/e2e/capture_hardening.py work-noble/
+echo 'python3 /work/capture_hardening.py --setup-only' > work-noble/queue/setup.sh
+python3 -c 'import socket, time; s = socket.create_connection(("10.42.0.2", 8443)); time.sleep(900)' &
+echo 'python3 /work/capture_hardening.py' > work-noble/queue/cap.sh
+python3 tests/e2e/render.py work-noble/shots-hardening screenshots/hardening
+```
+
+It turns ufw off first, applies the firewall fix for real, keeps it, rolls it back from the
+history, and runs the audit commands in a pseudo-terminal so their colors show; the renderer
+trims the empty rows under command-line output. In fish, the `&&` lines work as they are; the
+background `python3 ... &` line is the same.

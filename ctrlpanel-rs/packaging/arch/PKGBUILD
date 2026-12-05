@@ -1,0 +1,63 @@
+# Arch Linux and derivatives (CachyOS, EndeavourOS, Manjaro): builds ctrlpanel from source.
+#   sh packaging/make-source-tarball.sh     # writes ctrlpanel-rs-$pkgver.tar.gz here and its sum below
+#   cd packaging/arch && makepkg -si
+# The package: its name, version and release (pkgrel goes up when the same version is rebuilt).
+# doc_tests checks that pkgver matches Cargo.toml.
+pkgname=ctrlpanel
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='Linux control panel for the terminal: system views, startup control, hardening audit and clean-up'
+arch=('x86_64')
+license=('MIT')
+# the C library, and libgcc_s, which Rust binaries link for unwinding
+depends=('glibc' 'gcc-libs')
+# cargo builds it; python writes THIRD-PARTY-LICENSES.txt
+makedepends=('cargo' 'python')
+optdepends=('sudo: run changes as root')
+# The source tarball next to this file, no URL: make-source-tarball.sh writes it and puts its
+# sum in sha256sums.
+source=("ctrlpanel-rs-$pkgver.tar.gz")
+sha256sums=('33481582529eb7cf2d62b6775d9e9eb577b23d7e834129b74956cb44d76a1490')
+
+# prepare() may use the network: fetch every crate Cargo.lock names (--locked), for the host
+# target only, as the Arch Rust package guidelines do. RUSTUP_TOOLCHAIN=stable stops a rustup
+# override from choosing another toolchain.
+prepare() {
+    cd ctrlpanel-rs
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+# build() works offline (--frozen: no network, Cargo.lock as it is). CARGO_TARGET_DIR=target
+# keeps the output in the source tree whatever the builder's environment says.
+build() {
+    cd ctrlpanel-rs
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+    # the licenses of the crates compiled into the binary, as the .deb and .rpm carry them
+    python packaging/third_party_licenses.py target/THIRD-PARTY-LICENSES.txt
+}
+
+# makepkg runs the tests unless it is given --nocheck
+check() {
+    cd ctrlpanel-rs
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --frozen
+}
+
+# Install into $pkgdir, in Arch's usual places: the man page; completions for bash (loaded on
+# first use), zsh (site-functions) and fish (vendor_completions.d); the state directory for
+# the change history (0700: root only); and the licenses, as MIT needs its own copy with the
+# copyright line.
+package() {
+    cd ctrlpanel-rs
+    install -Dm0755 -t "$pkgdir/usr/bin/" target/release/ctrlpanel
+    install -Dm0644 packaging/ctrlpanel.1 "$pkgdir/usr/share/man/man1/ctrlpanel.1"
+    install -Dm0644 packaging/completions/ctrlpanel.bash "$pkgdir/usr/share/bash-completion/completions/ctrlpanel"
+    install -Dm0644 packaging/completions/_ctrlpanel "$pkgdir/usr/share/zsh/site-functions/_ctrlpanel"
+    install -Dm0644 packaging/completions/ctrlpanel.fish "$pkgdir/usr/share/fish/vendor_completions.d/ctrlpanel.fish"
+    install -dm0700 "$pkgdir/var/lib/ctrlpanel"
+    install -Dm0644 LICENSE target/THIRD-PARTY-LICENSES.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+    install -Dm0644 README.md docs/DEPLOY.md docs/OPTIONS.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

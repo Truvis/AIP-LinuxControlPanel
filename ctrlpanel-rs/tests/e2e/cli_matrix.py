@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Every command-line form ctrlpanel has, with valid, invalid, missing and hostile arguments,
+run inside a target system. Nothing may panic or hang; refusals must say why; JSON output must
+parse; and no case may record a change (each one is read-only, a --dry-run, invalid, or an
+unconfirmed prompt), which the change history checks at the end.
+
+usage: cli_matrix.py LABEL BIN [UID] -- EXEC...
+  EXEC is the prefix that runs a command inside the target, for example
+    nsenter -t <pid> -a                       a booted container
+    systemd-nspawn -q -D <root> --register=no --private-network --bind=<work>:/work
+                                              a root filesystem with no systemd running
+  UID, when given, runs every case as that user (through setpriv, or nspawn --user)."""
+import json
+import re
+import subprocess
+import sys
+
+# LABEL names the run in the report; BIN is the binary's path inside the target; a UID, if any,
+# comes before the --.
+label, binary = sys.argv[1], sys.argv[2]
+rest = sys.argv[3:]
+uid = None
+if rest and rest[0] != "--":
+    uid = rest.pop(0)
+# Without the --, stop with the usage (the module docstring). It is an assert, so python -O
+# would skip the check.
+assert rest and rest[0] == "--", __doc__
+EXEC = rest[1:]
+# systemd-nspawn starts a container for each case, so it can be given --user; nsenter enters a
+# running one.
+NSPAWN = EXEC and EXEC[0].endswith("systemd-nspawn")
+# what systemd-nspawn itself prints on the way out; it must not count as ctrlpanel saying why
+NSPAWN_NOISE = re.compile(r'^Attempted to remove disk file system under "/run/systemd/nspawn/.*\n?', re.M)
+# a name far past any limit (systemd caps unit names at 255 characters)
+LONG = "a" * 5000
+
+# What each case must do. RO: read-only, exit 0, or 2 (the audit found failing checks, or an
+# alert). DRY: a --dry-run, previewed and not made. BAD: invalid or hostile, refused (exit 1)
+# with a reason. CANCEL: a change asked without --yes, whose prompt reads end of file and must
+# cancel. NOTTY: no arguments starts the panel, which needs a terminal.
+RO, DRY, BAD, CANCEL, NOTTY = "read-only", "dry-run", "refused", "unconfirmed", "no-tty"
+# read-only, but may have nothing to answer about (no such app on this system): 1 with a reason
+MAYBE = "read-or-why"
+CASES = [
+    # stdin is /dev/null and stdout a pipe: the panel must refuse to start
+    (NOTTY, []),
+    # help, version, the reports and the generated files
+    (RO, ["--help"]), (RO, ["-h"]), (RO, ["--version"]), (RO, ["-V"]),
+    (RO, ["audit"]), (RO, ["audit", "--json"]), (RO, ["audit", "--fail-only"]), (RO, ["audit", "--json", "--fail-only"]),
+    (RO, ["history"]), (RO, ["history", "--json"]), (RO, ["cleanup"]), (RO, ["cleanup", "--json"]),
+    (RO, ["checks"]), (RO, ["checks", "--markdown"]),
+    (RO, ["completions", "bash"]), (RO, ["completions", "zsh"]), (RO, ["completions", "fish"]), (RO, ["manpage"]),
+    # missing, unknown and extra arguments, and an escape sequence in an argument (ESC [2J would
+    # clear the screen)
+    (BAD, ["completions"]), (BAD, ["completions", "tcsh"]), (BAD, ["completions", "bash", "extra"]), (BAD, ["manpage", "extra"]),
+    (BAD, ["completions", "\x1b[2Jzsh"]),
+    # the Startup reports
+    (RO, ["startup"]), (RO, ["startup", "--all"]), (RO, ["startup", "--json"]), (RO, ["startup", "--all", "--json"]),
+    (RO, ["startup", "list"]), (RO, ["startup", "boot"]), (RO, ["startup", "boot", "--json"]), (RO, ["startup", "target"]),
+    (RO, ["startup", "entries"]), (RO, ["startup", "entries", "--json"]), (RO, ["startup", "guests"]), (RO, ["startup", "guests", "--json"]),
+    # after --, --version is an argument (so an unknown command), not the option
+    (BAD, ["--", "--version"]),
+    # every kind of change, previewed only (-n is --dry-run)
+    (DRY, ["fix", "ssh-x11", "--dry-run"]), (DRY, ["fix", "--failed", "--dry-run"]), (DRY, ["fix", "acct-umask", "net-rp-filter", "-n"]),
+    (DRY, ["rollback", "latest", "--dry-run"]),
+    (DRY, ["cleanup", "run", "pkg-cache", "--dry-run"]), (DRY, ["cleanup", "run", "journal", "--dry-run"]), (DRY, ["cleanup", "run", "tmp", "--dry-run"]),
+    (DRY, ["startup", "enable", "cron.service", "--dry-run"]), (DRY, ["startup", "disable", "cron.service", "--now", "--dry-run"]),
+    (DRY, ["startup", "mask", "cron.service", "--dry-run"]), (DRY, ["startup", "unmask", "cron.service", "--dry-run"]),
+    (DRY, ["startup", "target", "multi-user", "--dry-run"]), (DRY, ["startup", "timeout", "3", "--dry-run"]),
+    (DRY, ["startup", "param", "add", "quiet", "--dry-run"]), (DRY, ["startup", "default", "1", "--dry-run"]),
+    (DRY, ["startup", "on", "rc-local", "--dry-run"]), (DRY, ["startup", "guest", "on", "docker:web", "--dry-run"]),
+    # unknown commands, options and ids
+    (BAD, ["frob"]), (BAD, ["--frob"]), (BAD, ["audit", "--frob"]), (BAD, ["fix"]), (BAD, ["fix", "no-such-check", "--yes"]),
+    (BAD, ["fix", "ssh-x11", "no-such-check", "--yes"]), (BAD, ["rollback"]), (BAD, ["rollback", "no-such-change", "--yes"]),
+    # a change id that climbs out of the history folder
+    (BAD, ["rollback", "../../etc/passwd", "--yes"]), (BAD, ["cleanup", "run"]), (BAD, ["cleanup", "run", "no-such-task", "--yes"]),
+    # An unknown subcommand, then unit names: missing, empty, unknown, with a space, with shell
+    # syntax ($(id), ;reboot) that must never reach a shell, 5000 characters, non-ASCII, and one
+    # that starts with - (after --, so it isn't ctrlpanel's option) that systemctl would read as
+    # an option.
+    (BAD, ["startup", "frob"]), (BAD, ["startup", "enable"]), (BAD, ["startup", "enable", "", "--yes"]),
+    (BAD, ["startup", "enable", "no-such-unit.service", "--yes"]), (BAD, ["startup", "enable", "bad name.service", "--yes"]),
+    (BAD, ["startup", "enable", "$(id).service", "--yes"]), (BAD, ["startup", "enable", "x;reboot", "--yes"]),
+    (BAD, ["startup", "enable", LONG + ".service", "--yes"]), (BAD, ["startup", "enable", "é🙂.service", "--yes"]),
+    # then units logging, logins and device handling can't do without: journald can't be disabled,
+    # dbus can't be masked
+    (BAD, ["startup", "enable", "--yes", "--", "-x.service"]), (BAD, ["startup", "disable", "systemd-journald.service", "--yes"]),
+    (BAD, ["startup", "mask", "dbus.service", "--yes"]), (BAD, ["startup", "mask"]), (BAD, ["startup", "on"]),
+    # startup entries: unknown, a newline in the id, and an id (cron:FILE:HASH) naming a file that
+    # isn't a crontab
+    (BAD, ["startup", "on", "no-such-item", "--yes"]), (BAD, ["startup", "off", "x\ny", "--yes"]), (BAD, ["startup", "on", "cron:/etc/passwd:0", "--yes"]),
+    # Boot settings. The target is graphical or multi-user only, so rescue is refused. The timeout
+    # must be a number that fits, not negative. Kernel parameters: empty, two words, and root= and
+    # init= (they locate and start the root file system; init=/bin/sh would boot to a root shell).
+    # Menu entries count from 1.
+    (BAD, ["startup", "target", "rescue", "--yes"]), (BAD, ["startup", "target", "multi-user;reboot", "--yes"]),
+    (BAD, ["startup", "timeout", "abc", "--yes"]), (BAD, ["startup", "timeout", "99999999999999999999", "--yes"]),
+    (BAD, ["startup", "timeout", "--yes", "--", "-5"]), (BAD, ["startup", "timeout"]),
+    (BAD, ["startup", "param", "add", "", "--yes"]), (BAD, ["startup", "param", "remove", "root", "--yes"]),
+    (BAD, ["startup", "param", "add", "a b", "--yes"]), (BAD, ["startup", "param", "add", "init=/bin/sh", "--yes"]),
+    (BAD, ["startup", "param", "frob", "x", "--yes"]), (BAD, ["startup", "default", "--yes"]), (BAD, ["startup", "default", "0", "--yes"]),
+    (BAD, ["startup", "default", "999", "--yes"]), (BAD, ["startup", "default", "é🙂", "--yes"]),
+    # guests and the startup order: missing, unknown, and on/off misspelled
+    (BAD, ["startup", "guest", "on", "--yes"]), (BAD, ["startup", "guest", "on", "no-such:x", "--yes"]),
+    (BAD, ["startup", "guest", "maybe", "x", "--yes"]), (BAD, ["startup", "order", "x", "--yes"]),
+    (BAD, ["startup", "order", "no-such:x", "order=1", "--yes"]),
+    # changes without --yes: stdin is /dev/null, so the prompt reads end of file, which must cancel
+    (CANCEL, ["fix", "ssh-x11"]), (CANCEL, ["startup", "enable", "cron.service"]), (CANCEL, ["cleanup", "run", "tmp"]),
+    # loader, modules and apps (0.5.0)
+    (RO, ["preload"]), (RO, ["preload", "--json"]), (RO, ["preload", "list"]), (RO, ["modules"]), (RO, ["modules", "--all"]),
+    (RO, ["modules", "--json"]), (RO, ["modules", "--all", "--json"]), (RO, ["apps"]), (RO, ["apps", "--json"]), (RO, ["apps", "list"]),
+    # apps that may not be on this system
+    (MAYBE, ["apps", "show", "cron"]), (MAYBE, ["apps", "show", "cron", "--json"]), (MAYBE, ["apps", "show", "sshd"]), (MAYBE, ["apps", "check", "sshd"]),
+    (DRY, ["preload", "off", "--dry-run"]), (DRY, ["modules", "block", "pcspkr", "--dry-run"]), (DRY, ["modules", "unblock", "pcspkr", "--dry-run"]),
+    (DRY, ["apps", "reload", "cron", "--dry-run"]),
+    (BAD, ["preload", "frob"]), (BAD, ["modules", "frob"]), (BAD, ["modules", "block"]), (BAD, ["modules", "unblock"]),
+    (BAD, ["modules", "block", "x;reboot", "--yes"]), (BAD, ["modules", "unblock", "no-such-module", "--yes"]),
+    (BAD, ["apps", "frob"]), (BAD, ["apps", "show"]), (BAD, ["apps", "show", "no-such-app"]), (BAD, ["apps", "check", "no-such-app"]),
+    # An escape sequence in a name. Editing with no file, with a file that isn't one of the app's,
+    # with a path that climbs out of /etc/cron.d, and with sshd's private host key, which is never
+    # offered for editing.
+    (BAD, ["apps", "show", "\x1b[2Jcron"]), (BAD, ["apps", "edit", "cron"]), (BAD, ["apps", "edit", "cron", "/etc/passwd", "--yes"]),
+    (BAD, ["apps", "edit", "cron", "/etc/cron.d/../../etc/passwd", "--yes"]), (BAD, ["apps", "edit", "sshd", "/etc/ssh/ssh_host_ed25519_key", "--yes"]),
+    (BAD, ["apps", "reload", "no-such-app", "--yes"]),
+    # network interfaces, accounts, fstab, packages, firewall rules
+    (RO, ["net"]), (RO, ["net", "--json"]), (RO, ["net", "list"]), (MAYBE, ["net", "show", "lo"]), (MAYBE, ["net", "show", "lo", "--json"]),
+    (DRY, ["net", "set", "lo", "static", "10.9.9.9/8", "--dry-run"]), (DRY, ["net", "down", "lo", "--dry-run"]), (DRY, ["net", "remove", "lo", "--dry-run"]),
+    (BAD, ["net", "frob"]), (BAD, ["net", "show"]), (BAD, ["net", "show", "no-such-if0"]), (BAD, ["net", "set", "no-such-if0", "dhcp", "--yes"]),
+    # a method that doesn't exist, an address without its prefix length, an MTU below 68 (the IPv4
+    # minimum, RFC 791)
+    (BAD, ["net", "set", "lo", "bogus", "--yes"]), (BAD, ["net", "set", "lo", "static", "10.0.0.1", "--yes"]), (BAD, ["net", "set", "lo", "static", "10.0.0.1/8", "mtu", "9", "--yes"]),
+    (RO, ["fstab"]), (RO, ["fstab", "--json"]), (MAYBE, ["fw"]), (MAYBE, ["fw", "--json"]), (MAYBE, ["pkg", "search", "zzzz-no-such-package"]),
+    (DRY, ["user", "add", "cpmatrix", "--dry-run"]), (DRY, ["group", "add", "cpmatrix", "--dry-run"]), (DRY, ["fstab", "add", "tmpfs", "/mnt/cpmatrix", "tmpfs", "--dry-run"]),
+    (DRY, ["pkg", "install", "zzzz-no-such-package", "--dry-run"]), (DRY, ["fw", "add", "allow", "8443", "tcp", "--dry-run"]),
+    # Accounts: missing arguments, a name with a space, deleting root, an unknown keyword. fstab: a
+    # mount that isn't there, a relative mount point. Packages: a "name" that is an option (-rf), no
+    # search words. Firewall: shell syntax in a port, a rule that doesn't exist.
+    (BAD, ["user"]), (BAD, ["user", "add", "Bad Name", "--yes"]), (BAD, ["user", "del", "root", "--yes"]), (BAD, ["user", "add", "cpx", "bogus", "1", "--yes"]),
+    (BAD, ["group", "del", "root", "--yes"]), (BAD, ["fstab", "remove", "/no/such/mount", "--yes"]), (BAD, ["fstab", "add", "x", "relative", "ext4", "--yes"]),
+    (BAD, ["pkg"]), (BAD, ["pkg", "install", "-rf", "--yes"]), (BAD, ["pkg", "search"]), (BAD, ["fw", "add", "allow", "22;reboot", "--yes"]), (BAD, ["fw", "delete", "x", "--yes"]),
+]
+
+
+# Run ctrlpanel ARGS in the target, as UID if one was given: systemd-nspawn takes --user= (put
+# right after the program's name), nsenter its own -S and -G, and anything else goes through
+# setpriv (real and effective ids, no supplementary groups). stdin is /dev/null, so no case can
+# wait for input. Returns (exit code, stdout, stderr), or (None, "", "TIMEOUT") once TIMEOUT
+# seconds have passed (subprocess kills it).
+def run(args, timeout=180):
+    argv = list(EXEC)
+    if uid is not None:
+        if NSPAWN:
+            argv.insert(1, f"--user={uid}")
+            argv += [binary] + args
+        elif argv and argv[0].endswith("nsenter"):
+            # nsenter's own --setuid/--setgid (which also drops supplementary groups), so the
+            # target needs no setpriv
+            argv[1:1] = ["-S", uid, "-G", uid]
+            argv += [binary] + args
+        else:
+            argv += ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", binary] + args
+    else:
+        argv += [binary] + args
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        err = p.stderr.decode("utf-8", "replace")
+        if NSPAWN:
+            err = NSPAWN_NOISE.sub("", err)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), err
+    except subprocess.TimeoutExpired:
+        return None, "", "TIMEOUT"
+
+
+# the number of passed and failed cases
+PASS = FAIL = 0
+
+
+def ok(m):
+    global PASS
+    PASS += 1
+    print(f"  ok    {m}", flush=True)
+
+
+# a failed case, with the first six lines of what it said (stderr first), each cut to 200
+# characters
+def bad(m, out="", err=""):
+    global FAIL
+    FAIL += 1
+    print(f"  FAIL  {m}", flush=True)
+    for line in (err.strip().splitlines() + out.strip().splitlines())[:6]:
+        print(f"          | {line[:200]}")
+
+
+# How many changes the history holds, or None if it can't be read (a user without access to
+# /var/lib/ctrlpanel, say). Taken before and after: no case may add one.
+def history_count():
+    code, out, _ = run(["history", "--json"])
+    try:
+        return len(json.loads(out)) if code == 0 else None
+    except ValueError:
+        return None
+
+
+print(f"== {label}: {len(CASES)} command-line cases{' as uid ' + uid if uid else ' as root'}")
+before = history_count()
+for kind, args in CASES:
+    # the arguments as printed: long ones cut to 12 characters, a newline shown as \n
+    shown = " ".join(a if len(a) < 40 else a[:12] + "…" for a in args).replace("\n", "\\n") or "(no arguments)"
+    code, out, err = run(args)
+    both = out + err
+    if code is None:
+        bad(f"{kind:12} {shown}: hung (killed after 180 s)")
+        continue
+    # Rust's panic message ("thread 'main' panicked at ...", with a note about RUST_BACKTRACE): a
+    # crash, whatever the exit code
+    if "panicked" in both or "RUST_BACKTRACE" in both:
+        bad(f"{kind:12} {shown}: panicked", out, err)
+        continue
+    nonroot = uid is not None
+    # the first line of what it said (stderr first), for the report
+    msg = (err.strip() or out.strip()).splitlines()
+    first = msg[0][:110] if msg else ""
+    # the panel won't start without a terminal, and says so
+    if kind == NOTTY:
+        good = code == 1 and "terminal" in err
+    elif kind == RO:
+        # A question the system can't answer (the default target without systemctl) exits 1
+        # and says why.
+        cant = args[:2] == ["startup", "target"] and code == 1 and "can't tell the default target" in err
+        # 0 or 2; 1 with a reason as a user (no permission); or the default target, which can't be told
+        # without systemctl
+        good = code in (0, 2) or (nonroot and code == 1 and bool(err.strip())) or cant
+        # --json output must parse as JSON
+        if good and "--json" in args and code in (0, 2):
+            try:
+                json.loads(out)
+            except ValueError as e:
+                bad(f"{kind:12} {shown}: --json output doesn't parse ({e})", out[:300], err)
+                continue
+    elif kind == MAYBE:
+        # 0 or 2, or 1 with a reason (nothing by that name here)
+        good = code in (0, 1, 2) and (code != 1 or bool(err.strip()))
+        if good and "--json" in args and code == 0:
+            try:
+                json.loads(out)
+            except ValueError as e:
+                bad(f"{kind:12} {shown}: --json output doesn't parse ({e})", out[:300], err)
+                continue
+    elif kind == DRY:
+        # a preview, or 1 with a reason (it doesn't apply here, or needs root)
+        good = code in (0, 1) and (code == 0 or bool(err.strip()))
+    elif kind == BAD:
+        # refused: exit 1, with something said
+        good = code == 1 and bool(both.strip())
+    else:  # CANCEL: stdin is empty, so the prompt reads end-of-file, which must mean no
+        good = code == 1 and ("cancelled" in out or "needs root" in err or bool(err.strip()))
+    if good:
+        ok(f"{kind:12} {shown}  -> {code}{': ' + first if code else ''}")
+    else:
+        bad(f"{kind:12} {shown}: exit {code}", out, err)
+# The history must not have grown. A user may be unable to read it; that is noted, not failed.
+after = history_count()
+if before is None or after is None:
+    print(f"  note  change history unreadable here (before {before}, after {after})")
+elif after == before:
+    ok(f"no case recorded a change ({after} records before and after)")
+else:
+    bad(f"the change history grew from {before} to {after} records")
+print(f"\n{label}: passed {PASS}, failed {FAIL}")
+sys.exit(1 if FAIL else 0)

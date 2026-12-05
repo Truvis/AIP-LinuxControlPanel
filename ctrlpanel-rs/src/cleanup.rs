@@ -1,0 +1,531 @@
+//! Clean-ups that reclaim disk space with the distribution's own tools: the package cache,
+//! unused packages, old kernels, the journal, aged temporary files, container leftovers and
+//! old snap revisions. Every task first estimates what it would free and lists the
+//! candidates; the plan then runs the distro tool. The only direct deletions are crash dumps
+//! and old rotated logs, and those are listed file by file in the preview.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use crate::distro::Family;
+use crate::engine::{owned, Plan, Step};
+use crate::util::{fmt_bytes, run, run_timeout, sanitize, which};
+
+/// One clean-up task.
+#[derive(Clone, Copy, Debug)]
+pub struct Task {
+    /// Stable id: the plan's source (`cleanup:ID`) and the command line's name for it.
+    pub id: &'static str,
+    /// The task's name in the list.
+    pub title: &'static str,
+    /// What it removes and why that's safe to remove.
+    pub why: &'static str,
+    /// What it can cost; empty when nothing.
+    pub risk: &'static str,
+}
+
+/// What a task would do here, measured before anything runs.
+#[derive(Clone, Debug, Default)]
+pub struct Estimate {
+    /// Bytes the task would free, when it can be known in advance.
+    pub bytes: Option<u64>,
+    /// What was found, in a line.
+    pub detail: String,
+    /// The candidates, when they can be listed (packages, files, revisions).
+    pub items: Vec<String>,
+    /// False when the task doesn't apply here (tool missing, other family).
+    pub available: bool,
+    /// True when there is something to do.
+    pub ready: bool,
+}
+
+impl Estimate {
+    /// The task doesn't apply here, and why.
+    fn unavailable(detail: impl Into<String>) -> Estimate {
+        Estimate { detail: detail.into(), ..Default::default() }
+    }
+
+    /// The task applies, but there's nothing to free.
+    fn nothing(detail: impl Into<String>) -> Estimate {
+        Estimate { detail: detail.into(), available: true, bytes: Some(0), ..Default::default() }
+    }
+
+    /// Something to free: how much if known, what, and the candidates.
+    fn some(bytes: Option<u64>, detail: impl Into<String>, items: Vec<String>) -> Estimate {
+        Estimate { bytes, detail: detail.into(), items, available: true, ready: true }
+    }
+
+    /// The FREES column: - when unavailable, nothing, a size, or ? when the size can't be known
+    /// in advance.
+    pub fn size_label(&self) -> String {
+        match (self.available, self.bytes) {
+            (false, _) => "-".into(),
+            (true, Some(0)) if !self.ready => "nothing".into(),
+            (true, Some(b)) => fmt_bytes(b),
+            (true, None) => "?".into(),
+        }
+    }
+}
+
+/// Every task, in the order the section lists them.
+pub const TASKS: [Task; 9] = [
+    Task { id: "pkg-cache", title: "Package cache", why: "Downloaded package files kept after installation. The package manager downloads them again if it ever needs them.", risk: "" },
+    Task { id: "orphans", title: "Unused packages", why: "Dependencies nothing needs any more (apt autoremove, dnf autoremove, pacman orphans). On Debian/Ubuntu this includes old kernels; apt keeps the running and the previous one.", risk: "review the list: a package you use directly but installed as a dependency would be removed" },
+    Task { id: "old-kernels", title: "Old kernels", why: "Kernel versions beyond the newest and the running one.", risk: "keep at least one known-good kernel to fall back to" },
+    Task { id: "journal", title: "Journal older than 4 weeks", why: "Archived systemd journal files older than four weeks.", risk: "logs are evidence: export them first if you are investigating an incident" },
+    Task { id: "tmp", title: "Aged temporary files", why: "Runs systemd-tmpfiles --clean, which removes files in /tmp, /var/tmp and other directories older than the ages set in tmpfiles.d.", risk: "" },
+    Task { id: "crash-dumps", title: "Crash dumps", why: "Core dumps kept by systemd-coredump and crash reports from apport. They can hold the crashed program's memory, including secrets.", risk: "developers lose the dumps for debugging" },
+    Task { id: "rotated-logs", title: "Rotated logs older than 30 days", why: "Old compressed or numbered log files left by logrotate under /var/log.", risk: "logs are evidence: keep them if you are investigating an incident or must retain them" },
+    Task { id: "containers", title: "Container leftovers", why: "Stopped containers, unused networks, dangling images and build cache (docker/podman system prune). Volumes and tagged images are kept.", risk: "stopped containers are deleted, including any data written inside them" },
+    Task { id: "snap-revisions", title: "Old snap revisions", why: "Snap keeps disabled older revisions of each snap for rollback.", risk: "you can't roll those snaps back to the removed revisions" },
+];
+
+/// A task by id.
+pub fn task(id: &str) -> Option<Task> {
+    TASKS.iter().copied().find(|t| t.id == id)
+}
+
+// ------------------------------------------------------------------------------- helpers
+
+/// Sizes such as "1.2GB" (docker, decimal), "1.5G" (journalctl, binary), "512.0 MiB", "0B".
+pub fn parse_size(s: &str) -> Option<u64> {
+    // "512.0 MiB" -> "512.0MiB" and "1.2GB (40%)" -> "1.2GB(40%)", then cut at the bracket
+    let s = s.split_whitespace().take(2).collect::<String>();
+    let s = s.split('(').next()?.trim();
+    let idx = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let (num, unit) = s.split_at(idx);
+    let n: f64 = num.parse().ok()?;
+    let mult: f64 = match unit.trim() {
+        "" | "B" => 1.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "K" | "KiB" => 1024.0,
+        "M" | "MiB" => 1024.0 * 1024.0,
+        "G" | "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "T" | "TiB" => 1024f64.powi(4),
+        _ => return None,
+    };
+    Some((n * mult) as u64)
+}
+
+/// Space a file takes on disk: allocated 512-byte blocks (stat(2)), so a sparse file counts
+/// what it really uses.
+fn size_on_disk(p: &Path) -> u64 {
+    std::fs::symlink_metadata(p).map(|m| m.blocks() * 512).unwrap_or(0)
+}
+
+/// Neither modified nor read within `age`. systemd-tmpfiles also looks at the change time
+/// (tmpfiles.d(5)), so the estimate can count a few more files than it removes.
+fn older_than(p: &Path, age: Duration) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    let newest = [m.modified().ok(), m.accessed().ok()].into_iter().flatten().max();
+    newest.and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|d| d > age)
+}
+
+/// Regular files under `dir`, `depth` levels down, links not followed; `budget` caps the
+/// entries looked at.
+fn files_in(dir: &str, depth: usize, out: &mut Vec<std::path::PathBuf>, budget: &mut usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() && depth > 0 {
+            files_in(&e.path().to_string_lossy(), depth - 1, out, budget);
+        } else if ft.is_file() {
+            out.push(e.path());
+        }
+    }
+}
+
+/// The size of a directory tree, with a budget of 300 000 entries.
+fn dir_size(dir: &str) -> u64 {
+    let mut budget = 300_000;
+    crate::util::du(Path::new(dir), &mut budget)
+}
+
+// ------------------------------------------------------------------------------- estimate
+
+/// Measure one task: what it would free, what it found, and the candidates.
+pub fn estimate(t: &Task, f: Family) -> Estimate {
+    match t.id {
+        "pkg-cache" => est_pkg_cache(f),
+        "orphans" => est_orphans(f),
+        "old-kernels" => est_old_kernels(f),
+        "journal" => est_journal(),
+        "tmp" => est_tmp(),
+        "crash-dumps" => list_estimate(crash_dumps(), "crash dump"),
+        "rotated-logs" => list_estimate(rotated_logs(), "rotated log file"),
+        "containers" => est_containers(),
+        "snap-revisions" => est_snaps(),
+        _ => Estimate::unavailable("unknown task"),
+    }
+}
+
+/// The package cache: apt's .deb files, dnf's cache, or what paccache would remove (its dry
+/// run prints the space it would save).
+fn est_pkg_cache(f: Family) -> Estimate {
+    match f {
+        Family::Debian => {
+            let mut files = Vec::new();
+            let mut budget = 100_000;
+            files_in("/var/cache/apt/archives", 1, &mut files, &mut budget);
+            let debs: Vec<_> = files.iter().filter(|p| p.extension().is_some_and(|e| e == "deb")).collect();
+            let bytes: u64 = debs.iter().map(|p| size_on_disk(p)).sum();
+            if debs.is_empty() { Estimate::nothing("no cached .deb files") } else { Estimate::some(Some(bytes), format!("{} cached .deb files (apt-get clean)", debs.len()), vec![]) }
+        }
+        Family::Rhel => {
+            let bytes = dir_size("/var/cache/dnf");
+            if bytes < 1024 * 1024 { Estimate::nothing("dnf cache is nearly empty") } else { Estimate::some(None, format!("dnf cache uses {} (dnf clean packages removes the package files)", fmt_bytes(bytes)), vec![]) }
+        }
+        Family::Arch => {
+            let bytes = dir_size("/var/cache/pacman/pkg");
+            if which("paccache") {
+                let saved: u64 = [vec!["paccache", "-d", "-k2"], vec!["paccache", "-d", "-u", "-k0"]]
+                    .iter()
+                    .filter_map(|a| {
+                        let o = run(a);
+                        o.out.lines().chain(o.err.lines()).find_map(|l| l.split("disk space saved:").nth(1).map(|s| s.trim().trim_end_matches(')').to_string())).and_then(|s| parse_size(&s))
+                    })
+                    .sum();
+                if saved == 0 { Estimate::nothing(format!("cache uses {}; nothing beyond the newest 2 versions", fmt_bytes(bytes))) } else { Estimate::some(Some(saved), format!("paccache keeps the newest 2 versions of installed packages (cache: {})", fmt_bytes(bytes)), vec![]) }
+            } else {
+                Estimate::some(None, format!("cache uses {}; install pacman-contrib for paccache, otherwise pacman -Sc removes packages that aren't installed", fmt_bytes(bytes)), vec![])
+            }
+        }
+        Family::Other => Estimate::unavailable("unsupported family"),
+    }
+}
+
+/// What `apt-get autoremove` would remove, from its simulation's `Remv PACKAGE` lines.
+fn apt_autoremove_list() -> Vec<String> {
+    run(&["apt-get", "-s", "autoremove"]).out.lines().filter_map(|l| l.strip_prefix("Remv ")).filter_map(|l| l.split_whitespace().next()).map(sanitize).collect()
+}
+
+/// Packages nothing needs any more: apt's autoremove list, `dnf repoquery --unneeded` (slow:
+/// it can refresh metadata, so 3 minutes), or pacman's unrequired dependencies (-Qdtq).
+fn orphan_list(f: Family) -> Result<Vec<String>, String> {
+    match f {
+        Family::Debian => Ok(apt_autoremove_list()),
+        Family::Rhel => {
+            let o = run_timeout(&["dnf", "-q", "repoquery", "--unneeded"], Duration::from_secs(180));
+            if o.ok() { Ok(o.out.lines().filter(|l| !l.trim().is_empty()).map(sanitize).collect()) } else { Err(o.reason()) }
+        }
+        Family::Arch => {
+            let o = run(&["pacman", "-Qdtq"]);
+            // exit 1 with no output means no orphans
+            Ok(o.out.lines().filter(|l| !l.trim().is_empty()).map(sanitize).collect())
+        }
+        Family::Other => Err("unsupported family".into()),
+    }
+}
+
+/// Unused packages, with their size on Debian (Installed-Size is in KiB).
+fn est_orphans(f: Family) -> Estimate {
+    match orphan_list(f) {
+        Err(e) => Estimate::unavailable(e),
+        Ok(v) if v.is_empty() => Estimate::nothing("no unused packages"),
+        Ok(v) => {
+            let bytes = if f == Family::Debian {
+                let mut argv = vec!["dpkg-query", "-W", "-f", "${Installed-Size}\n"];
+                argv.extend(v.iter().map(String::as_str));
+                Some(run(&argv).out.lines().filter_map(|l| l.trim().parse::<u64>().ok()).sum::<u64>() * 1024)
+            } else {
+                None
+            };
+            Estimate::some(bytes, format!("{} package(s)", v.len()), v)
+        }
+    }
+}
+
+/// RHEL: every installed version of the install-only packages (kernels) but the newest.
+fn est_old_kernels(f: Family) -> Estimate {
+    match f {
+        Family::Rhel => {
+            let o = run_timeout(&["dnf", "-q", "repoquery", "--installonly", "--latest-limit=-1"], Duration::from_secs(180));
+            if !o.ok() {
+                return Estimate::unavailable(o.reason());
+            }
+            let v: Vec<String> = o.out.lines().filter(|l| !l.trim().is_empty()).map(sanitize).collect();
+            if v.is_empty() { Estimate::nothing("only the newest kernel is installed") } else { Estimate::some(None, format!("{} old kernel package(s) (the running kernel is kept)", v.len()), v) }
+        }
+        Family::Debian => Estimate::unavailable("part of 'Unused packages' (apt keeps the running and the previous kernel)"),
+        _ => Estimate::unavailable("one kernel per package on this family"),
+    }
+}
+
+/// The files in /var/log/journal and its machine-id directory.
+fn journal_files() -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    let mut budget = 50_000;
+    files_in("/var/log/journal", 1, &mut v, &mut budget);
+    v
+}
+
+/// Archived journal files (named NAME@...) not touched for 4 weeks, which is what
+/// `journalctl --vacuum-time=4weeks` removes.
+fn est_journal() -> Estimate {
+    if !which("journalctl") {
+        return Estimate::unavailable("no systemd journal");
+    }
+    let usage = run(&["journalctl", "--disk-usage"]);
+    let total = usage.out.split("take up ").nth(1).and_then(|s| s.split(" in ").next()).unwrap_or("?").to_string();
+    let old: Vec<_> = journal_files().into_iter().filter(|p| p.to_string_lossy().contains('@') && older_than(p, Duration::from_secs(28 * 86400))).collect();
+    let bytes: u64 = old.iter().map(|p| size_on_disk(p)).sum();
+    if old.is_empty() {
+        Estimate::nothing(format!("journal uses {total}; nothing older than 4 weeks"))
+    } else {
+        Estimate::some(Some(bytes), format!("{} archived file(s) older than 4 weeks (journal total {total})", old.len()), vec![])
+    }
+}
+
+/// Ages set in tmpfiles.d for /tmp and /var/tmp, from `systemd-tmpfiles --cat-config`.
+pub fn tmp_ages(cat: &str) -> BTreeMap<String, Duration> {
+    let mut m = BTreeMap::new();
+    // TYPE PATH MODE USER GROUP AGE ARGUMENT (tmpfiles.d(5)); type modifiers such as ! or - are
+    // dropped, and a leading ~ on the age (children only) too. Ages use systemd's units;
+    // parse_num reads the common ones (s, m, h, d, w).
+    for l in cat.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() >= 6 && matches!(f[0].trim_end_matches(['!', '-', '=', '~', '^', '+']), "d" | "D" | "q" | "Q" | "v" | "e") && matches!(f[1], "/tmp" | "/var/tmp")
+            && let Some(secs) = crate::security::parse_num(f[5].trim_start_matches('~'))
+                && secs > 0
+            {
+                m.insert(f[1].to_string(), Duration::from_secs(secs as u64));
+            }
+    }
+    m
+}
+
+/// What `systemd-tmpfiles --clean` would remove from /tmp and /var/tmp, by their ages.
+fn est_tmp() -> Estimate {
+    if !which("systemd-tmpfiles") {
+        return Estimate::unavailable("systemd-tmpfiles not found");
+    }
+    let ages = tmp_ages(&run(&["systemd-tmpfiles", "--cat-config"]).out);
+    if ages.is_empty() {
+        return Estimate::nothing("tmpfiles.d sets no age limit for /tmp or /var/tmp (they're cleared at boot instead)");
+    }
+    let (mut bytes, mut count) = (0u64, 0usize);
+    for (dir, age) in &ages {
+        let mut files = Vec::new();
+        let mut budget = 200_000;
+        files_in(dir, 8, &mut files, &mut budget);
+        for p in files.iter().filter(|p| older_than(p, *age)) {
+            bytes += size_on_disk(p);
+            count += 1;
+        }
+    }
+    let rules = ages.iter().map(|(d, a)| format!("{d} after {}", crate::util::fmt_duration(a.as_secs()))).collect::<Vec<_>>().join(", ");
+    if count == 0 { Estimate::nothing(format!("nothing past its age ({rules})")) } else { Estimate::some(Some(bytes), format!("about {count} file(s) past their age ({rules})"), vec![]) }
+}
+
+/// systemd-coredump's dumps and apport's crash reports (.crash, .upload, .uploaded), at most
+/// 500.
+pub fn crash_dumps() -> Vec<(String, u64)> {
+    let mut files = Vec::new();
+    let mut budget = 20_000;
+    files_in("/var/lib/systemd/coredump", 0, &mut files, &mut budget);
+    let mut crash = Vec::new();
+    files_in("/var/crash", 0, &mut crash, &mut budget);
+    files.extend(crash.into_iter().filter(|p| p.extension().is_some_and(|e| e == "crash" || e == "upload" || e == "uploaded")));
+    files.into_iter().take(500).map(|p| (p.to_string_lossy().into_owned(), size_on_disk(&p))).collect()
+}
+
+/// logrotate leftovers: compressed (.gz .xz .bz2 .zst), numbered (.1) or dated (-20251110).
+pub fn is_rotated(name: &str) -> bool {
+    let base = name.trim_end_matches(".gz").trim_end_matches(".xz").trim_end_matches(".bz2").trim_end_matches(".zst");
+    if base.len() != name.len() {
+        return true;
+    }
+    let last = base.rsplit(['.', '-']).next().unwrap_or("");
+    !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()) && (last.len() <= 2 || last.len() == 8) && base.len() > last.len() + 1
+}
+
+/// Rotated logs under /var/log (three levels) older than 30 days, at most 500; the journal
+/// has its own task.
+pub fn rotated_logs() -> Vec<(String, u64)> {
+    let mut files = Vec::new();
+    let mut budget = 50_000;
+    files_in("/var/log", 3, &mut files, &mut budget);
+    files
+        .into_iter()
+        .filter(|p| !p.starts_with("/var/log/journal"))
+        .filter(|p| p.file_name().is_some_and(|n| is_rotated(&n.to_string_lossy())))
+        .filter(|p| older_than(p, Duration::from_secs(30 * 86400)))
+        .take(500)
+        .map(|p| (p.to_string_lossy().into_owned(), size_on_disk(&p)))
+        .collect()
+}
+
+/// An estimate from a list of files and their sizes.
+fn list_estimate(v: Vec<(String, u64)>, what: &str) -> Estimate {
+    if v.is_empty() {
+        return Estimate::nothing(format!("no {what}s"));
+    }
+    let bytes = v.iter().map(|(_, b)| b).sum();
+    Estimate::some(Some(bytes), format!("{} {what}(s)", v.len()), v.into_iter().map(|(p, b)| format!("{}  ({})", sanitize(&p), fmt_bytes(b))).collect())
+}
+
+/// docker or podman, whichever is installed and has its daemon (or service) answering.
+fn container_tool() -> Option<&'static str> {
+    ["docker", "podman"].into_iter().find(|t| which(t) && run(&[t, "info"]).ok())
+}
+
+/// What `system prune` would reclaim, from `system df`; volumes don't count, prune keeps them.
+fn est_containers() -> Estimate {
+    let Some(tool) = container_tool() else { return Estimate::unavailable("no running docker or podman") };
+    let o = run(&[tool, "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"]);
+    if !o.ok() {
+        return Estimate::unavailable(o.reason());
+    }
+    let mut items = Vec::new();
+    let mut total = 0u64;
+    for l in o.out.lines() {
+        if let Some((ty, rec)) = l.split_once('\t') {
+            let b = parse_size(rec).unwrap_or(0);
+            // volumes aren't pruned without --volumes
+            if !ty.eq_ignore_ascii_case("local volumes") && !ty.eq_ignore_ascii_case("volumes") {
+                total += b;
+            }
+            items.push(format!("{}: {} reclaimable", sanitize(ty), sanitize(rec)));
+        }
+    }
+    if total == 0 { Estimate::nothing(format!("{tool}: nothing to prune")) } else { Estimate::some(Some(total), format!("{tool} system prune (images and volumes in use are kept)"), items) }
+}
+
+/// Disabled snap revisions (name, revision): snap keeps them for rollback.
+fn snap_disabled() -> Vec<(String, String)> {
+    run(&["snap", "list", "--all"])
+        .out
+        .lines()
+        .skip(1)
+        .filter(|l| l.split_whitespace().last().is_some_and(|n| n.split(',').any(|x| x == "disabled")))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            Some((sanitize(f.first()?), sanitize(f.get(2)?)))
+        })
+        .collect()
+}
+
+/// Disabled snap revisions, with the size of their .snap files.
+fn est_snaps() -> Estimate {
+    if !which("snap") {
+        return Estimate::unavailable("snap not installed");
+    }
+    let v = snap_disabled();
+    if v.is_empty() {
+        return Estimate::nothing("no disabled snap revisions");
+    }
+    let bytes = v.iter().map(|(n, r)| size_on_disk(Path::new(&format!("/var/lib/snapd/snaps/{n}_{r}.snap")))).sum();
+    Estimate::some(Some(bytes), format!("{} disabled revision(s)", v.len()), v.iter().map(|(n, r)| format!("{n} revision {r}")).collect())
+}
+
+// ------------------------------------------------------------------------------- plans
+
+/// The plan for a task: the distribution's own tool, or for crash dumps and rotated logs a
+/// delete step per file, so the preview lists every file. None of it can be rolled back.
+pub fn plan(t: &Task, f: Family) -> Result<Plan, String> {
+    let mut p = Plan::new(format!("Clean up: {}", t.title), format!("cleanup:{}", t.id));
+    match t.id {
+        "pkg-cache" => match f {
+            Family::Debian => p.steps.push(Step::run(&["apt-get", "clean"])),
+            Family::Rhel => p.steps.push(Step::run(&["dnf", "clean", "packages"])),
+            Family::Arch if which("paccache") => {
+                p.steps.push(Step::run(&["paccache", "-r", "-k2"]));
+                p.steps.push(Step::run(&["paccache", "-r", "-u", "-k0"]));
+            }
+            Family::Arch => p.steps.push(Step::run(&["pacman", "-Sc", "--noconfirm"])),
+            Family::Other => return Err("unsupported family".into()),
+        },
+        "orphans" => {
+            let list = orphan_list(f)?;
+            if list.is_empty() {
+                return Err("no unused packages".into());
+            }
+            match f {
+                Family::Debian => p.steps.push(Step::run(&["apt-get", "-y", "autoremove"])),
+                Family::Rhel => p.steps.push(Step::run(&["dnf", "-y", "autoremove"])),
+                _ => {
+                    let mut a = owned(&["pacman", "-Rns", "--noconfirm"]);
+                    a.extend(list.iter().cloned());
+                    p.steps.push(Step::Run { argv: a, undo: None });
+                }
+            }
+            p.notes.push(format!("removes: {}", list.join(", ")));
+        }
+        "old-kernels" if f == Family::Rhel => p.steps.push(Step::run(&["dnf", "-y", "remove", "--oldinstallonly"])),
+        // --vacuum-time removes archived files only, never the active ones (journalctl(1))
+        "journal" => p.steps.push(Step::run(&["journalctl", "--vacuum-time=4weeks"])),
+        "tmp" => p.steps.push(Step::run(&["systemd-tmpfiles", "--clean"])),
+        "crash-dumps" | "rotated-logs" => {
+            let files = if t.id == "crash-dumps" { crash_dumps() } else { rotated_logs() };
+            if files.is_empty() {
+                return Err("nothing to remove".into());
+            }
+            p.steps.extend(files.into_iter().map(|(path, _)| Step::Delete { path }));
+        }
+        "containers" => {
+            let tool = container_tool().ok_or("no running docker or podman")?;
+            p.steps.push(Step::run(&[tool, "system", "prune", "-f"]));
+        }
+        "snap-revisions" => {
+            let v = snap_disabled();
+            if v.is_empty() {
+                return Err("no disabled snap revisions".into());
+            }
+            for (n, r) in v {
+                p.steps.push(Step::run(&["snap", "remove", &n, &format!("--revision={r}")]));
+            }
+        }
+        _ => return Err("this clean-up doesn't apply here".into()),
+    }
+    if !t.risk.is_empty() {
+        p.notes.insert(0, t.risk.to_string());
+    }
+    Ok(p)
+}
+
+/// Size parsing, rotated log names and tmpfiles ages.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sizes in the forms docker, journalctl and paccache print.
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("1.5G"), Some(1_610_612_736));
+        assert_eq!(parse_size("1.2GB (40%)"), Some(1_200_000_000));
+        assert_eq!(parse_size("0B"), Some(0));
+        assert_eq!(parse_size("512.0 MiB"), Some(536_870_912));
+        assert_eq!(parse_size("12.5kB"), Some(12_500));
+        assert_eq!(parse_size("lots"), None);
+    }
+
+    /// Rotated log names, and current logs whose names merely contain dots or digits.
+    #[test]
+    fn rotated_names() {
+        for n in ["syslog.1", "syslog.2.gz", "messages-20251110", "secure-20251110.gz", "dpkg.log.12.gz", "kern.log.1"] {
+            assert!(is_rotated(n), "{n}");
+        }
+        for n in ["syslog", "auth.log", "boot.log", "lastlog", "Xorg.0.log", "cloud-init.log", "php8.3-fpm.log"] {
+            assert!(!is_rotated(n), "{n}");
+        }
+    }
+
+    /// Ages from tmpfiles.d lines; the last rule for a path wins, and - means no age.
+    #[test]
+    fn tmpfiles_ages() {
+        let cat = "# /usr/lib/tmpfiles.d/tmp.conf\nD /tmp 1777 root root -\nq /var/tmp 1777 root root 30d\n# fedora\nq /tmp 1777 root root 10d\n";
+        let a = tmp_ages(cat);
+        assert_eq!(a.get("/var/tmp"), Some(&Duration::from_secs(30 * 86400)));
+        assert_eq!(a.get("/tmp"), Some(&Duration::from_secs(10 * 86400)));
+        assert!(tmp_ages("D /tmp 1777 root root -\n").is_empty());
+    }
+}

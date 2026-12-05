@@ -1,0 +1,1540 @@
+//! ctrlpanel: a Linux control panel for the terminal. Manage services, what starts at boot,
+//! logs, network, storage, users, packages and the kernel; audit and harden the system; clean
+//! up disk space. Every change is previewed, backed up, logged and reversible where possible.
+//!
+//! With no command it starts the full-screen panel ([`app`]); with one, it runs that command
+//! and exits, so whatever the panel does can be scripted. Commands that change something build
+//! the same plans the panel builds and go through [`apply`] here: preview, confirmation (or
+//! `--yes`), apply, and for a guarded change the keep-or-roll-back prompt.
+
+// ctrlpanel reads /proc, /sys and systemd and changes Linux configuration files; on any other
+// system it would build into something that can only fail, so say so at build time.
+#[cfg(not(target_os = "linux"))]
+compile_error!("ctrlpanel manages Linux systems (systemd, /proc, /sys); build and run it on Linux");
+
+// The full-screen panel: event loop, dialogs, changes applied in the background.
+mod app;
+// Clean-ups that reclaim disk space with the distribution's own tools.
+mod cleanup;
+// Editing a file in the user's editor, the way sudoedit does it.
+mod editor;
+// Which distribution family this is, and what differs between the families.
+mod distro;
+// Plans: preview, apply, roll back, and the change history.
+mod engine;
+// File access through a root directory, so the tests can use a temporary tree.
+mod fsys;
+// The hardening audit: the checks, their catalog and their fixes.
+mod security;
+// Reading the system for every view, and the plan builders for changing it.
+mod sys;
+// The theme and the widgets the views share.
+mod ui;
+// Running commands safely, sanitizing untrusted text, formatting, time.
+mod util;
+// One module per section of the panel.
+mod views;
+
+// Randomized, hostile input for every parser and file reader: none may panic.
+#[cfg(test)]
+mod fuzz_tests;
+// The man page, the completions and docs/OPTIONS.md must keep up with --help.
+#[cfg(test)]
+mod doc_tests;
+
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::process::ExitCode;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use distro::{Distro, Family};
+use engine::{Engine, Pk, Plan};
+use security::{catalog, Ctx, Status};
+
+/// The `--help` text. doc_tests checks that the man page, the completions and
+/// docs/OPTIONS.md name everything it names, so this is the reference for the command line.
+const HELP: &str = "\
+ctrlpanel: a Linux control panel for the terminal
+
+USAGE
+  ctrlpanel [--dry-run]                       start the full-screen panel
+  ctrlpanel audit [--json] [--fail-only]      run the hardening audit (exit 2 if anything fails)
+  ctrlpanel fix ID... [--yes] [--dry-run]     preview and apply fixes for the given checks
+  ctrlpanel fix --failed [--yes] [--dry-run]  fix every failing check that is safe in bulk
+  ctrlpanel rollback ID|latest [--yes]        undo a recorded change
+  ctrlpanel history [--json]                  list recorded changes
+  ctrlpanel cleanup [--json]                  show what each clean-up task would free
+  ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
+  ctrlpanel checks [--markdown]               list every hardening check and its references
+  ctrlpanel completions bash|zsh|fish         print the shell completion script
+  ctrlpanel manpage                           print the manual page (roff: ctrlpanel manpage | man -l -)
+
+  ctrlpanel preload [--json]                  preload libraries, LD_PRELOAD and LD_AUDIT in settings and
+                                              running programs, hidden processes (exit 2 on an alert)
+  ctrlpanel preload off                       turn /etc/ld.so.preload off (rename it; rollback restores it)
+  ctrlpanel modules [--all] [--json]          module settings, problems, modprobe.d commands, modules that
+                                              aren't from the kernel package (--all: every module; exit 2
+                                              on an alert)
+  ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that (ctrlpanel's own
+                                              modprobe.d file only)
+
+  ctrlpanel apps [--json]                     installed server software found from running and enabled
+                                              services, with where its configuration lives
+  ctrlpanel apps show APP [--json]            one app: units, ports, configuration files and whether
+                                              they differ from the package
+  ctrlpanel apps check APP                    run the app's own configuration check (nginx -t, sshd -t...)
+  ctrlpanel apps edit APP FILE                edit a configuration file in $EDITOR, then check, reload,
+                                              and undo the change if either fails
+  ctrlpanel apps reload APP                   check the configuration, then reload (or restart) the app
+
+  ctrlpanel net [--json]                      network interfaces, the tool that configures each one
+                                              (NetworkManager, netplan, systemd-networkd, ifupdown) and
+                                              its IPv4 settings
+  ctrlpanel net show IFACE [--json]           one interface, with its tool's own view of it
+  ctrlpanel net set IFACE dhcp|static [ADDR/PREFIX[,...]] [gw IP|none] [dns IP[,...]|none]
+                                              [mtu N|default]
+                                              change its IPv4 settings through its tool (what isn't given
+                                              stays); keep the change within 180 seconds or it is undone
+  ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
+  ctrlpanel net edit IFACE                    edit the file behind it in $EDITOR, then check and apply it
+  ctrlpanel net remove IFACE                  remove its configuration
+  ctrlpanel net up|down IFACE                 bring it up or down the way its tool does
+
+  ctrlpanel user add NAME [shell PATH] [groups G,...] [name FULL-NAME] [admin]
+                                              add an account (no password: set one with passwd)
+  ctrlpanel user del NAME                     delete an account (its home directory stays)
+  ctrlpanel user groups NAME G,...|none       set its supplementary groups
+  ctrlpanel user shell NAME PATH              set its login shell
+  ctrlpanel group add|del NAME                add or delete a group
+  ctrlpanel fstab [--json]                    /etc/fstab entries and whether they are mounted
+  ctrlpanel fstab add DEVICE MOUNTPOINT TYPE [OPTIONS] [--now]
+                                              add an entry (findmnt checks the file first);
+                                              --now also mounts it
+  ctrlpanel fstab remove MOUNTPOINT|DEVICE    remove an entry (unmounting it first)
+  ctrlpanel fstab edit                        edit /etc/fstab in $EDITOR, then findmnt checks it
+  ctrlpanel fstab mount|umount MOUNTPOINT|DEVICE   mount or unmount an entry (swap: on or off)
+  ctrlpanel pkg search TERM                   search package names (apt-cache, dnf, pacman)
+  ctrlpanel pkg install|remove PACKAGE        install or remove a package, previewed with a dry run
+  ctrlpanel fw [--json]                       the firewall rules added to ufw or firewalld
+  ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
+                                              add a rule (ACTION: allow, deny, reject, limit);
+                                              keep it within 180 seconds or it is undone
+  ctrlpanel fw delete N                       delete rule N of `ctrlpanel fw`, with the same keep
+
+  ctrlpanel startup [--all] [--json]          what starts at boot, at login and on a schedule
+  ctrlpanel startup boot [--json]             boot time, slowest units, boot loader, kernel command line
+  ctrlpanel startup enable UNIT [--now]       start a unit at boot (--now: also start it now)
+  ctrlpanel startup disable UNIT [--now]      stop starting a unit at boot (--now: also stop it now)
+  ctrlpanel startup mask|unmask UNIT          block a unit from starting at all, or lift the block
+  ctrlpanel startup on|off ID                 turn an autostart app, rc.local, a boot module, a generator,
+                                              a login, sshrc or motd script, a udev rule, ld.so.preload,
+                                              a network or cloud-init hook, lingering, a cron or anacron
+                                              line or an at job on or off (IDs come from `ctrlpanel startup`)
+  ctrlpanel startup target graphical|multi-user   boot into the desktop or the console
+  ctrlpanel startup timeout SECONDS           GRUB boot menu timeout
+  ctrlpanel startup param add|remove PARAM    kernel command line (GRUB, grubby, Proxmox systemd-boot)
+  ctrlpanel startup entries [--json]          boot entries, and which one boots by default
+  ctrlpanel startup default N|ID              boot this entry by default (GRUB, grubby, bootctl,
+                                              proxmox-boot-tool kernel pin)
+  ctrlpanel startup guests [--json]           VMs and containers that start with the host
+  ctrlpanel startup guest on|off ID           start a VM or container at boot, or not
+  ctrlpanel startup order ID SPEC             startup order (Proxmox: order=N,up=S,down=S; LXC: N)
+
+OPTIONS
+  -n, --dry-run   show previews but change nothing
+  -y, --yes       don't ask before applying (firewall changes, and stopping the SSH server or
+                  networking, still need a confirmation within 180 seconds, or they are rolled back)
+      --now       with startup enable/disable: also start or stop the unit now; with fstab add:
+                  also mount it
+      --all       with startup: list every unit file, not only those that start at boot
+  -h, --help      this help
+  -V, --version   version
+  --              end of options: what follows is an argument even if it starts with -
+
+EXIT STATUS
+  0 done; 1 refused, failed, cancelled or rolled back; 2 the audit found failing checks
+
+Changes are recorded in /var/lib/ctrlpanel/changes and the journal (journalctl -t ctrlpanel).
+One change runs at a time. A change cut off part-way (killed, power lost) is listed as interrupted
+in the history and can still be rolled back; Ctrl-C stops a change between steps and undoes it.
+Supported: Debian/Ubuntu/Proxmox (tested on Ubuntu 24.04 and 26.10; Proxmox's own tools untested),
+RHEL/Rocky/Alma/Fedora (partly tested on AlmaLinux 9 and 10), Arch/CachyOS (untested). Linux only.
+";
+
+/// The options. They can appear anywhere on the command line, before or after the command.
+struct Opts {
+    /// -n, --dry-run: preview only.
+    dry: bool,
+    /// -y, --yes: apply without asking (a guarded change still needs "keep").
+    yes: bool,
+    /// --json: machine-readable output from the listing commands.
+    json: bool,
+    /// --fail-only: the audit lists only failing and warning checks.
+    fail_only: bool,
+    /// --failed: `fix` picks every failing check that is safe to fix in bulk.
+    failed: bool,
+    /// --markdown: `checks` prints the Markdown tables of the docs, with the references.
+    markdown: bool,
+    /// --now: startup enable or disable also start or stop the unit; fstab add also mounts.
+    now: bool,
+    /// --all: startup lists every unit file, modules lists every module.
+    all: bool,
+}
+
+/// Parse the options, refuse control characters in arguments, detect the distribution, and
+/// run the command (or the panel when there is none).
+fn main() -> ExitCode {
+    // Output into a pipe that closed early (ctrlpanel checks | head) ends the program quietly,
+    // as with other command-line tools, instead of a panic in println!.
+    // SAFETY: setting a signal disposition before any thread starts.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false };
+    let mut pos: Vec<String> = Vec::new();
+    // env::args() panics on an argument that isn't valid Unicode: such an argument ends the
+    // program with a panic message rather than a usage error.
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            // everything after -- is an argument, even if it starts with - (the -.mount unit)
+            "--" => {
+                pos.extend(args.by_ref());
+                break;
+            }
+            "-n" | "--dry-run" => o.dry = true,
+            "-y" | "--yes" => o.yes = true,
+            "--json" => o.json = true,
+            "--fail-only" => o.fail_only = true,
+            "--failed" => o.failed = true,
+            "--markdown" => o.markdown = true,
+            "--now" => o.now = true,
+            "--all" => o.all = true,
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("ctrlpanel {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            // Any other word that starts with - is an unknown option; a lone "-" is an argument.
+            s if s.starts_with('-') && s.len() > 1 => {
+                eprintln!("unknown option {}; see `ctrlpanel --help` (put arguments that start with - after --)", util::sanitize(s));
+                return ExitCode::from(1);
+            }
+            _ => pos.push(a),
+        }
+    }
+    // No legitimate unit, item or entry name contains control characters; refusing them keeps
+    // pasted junk and escape sequences out of plans and out of the messages that echo arguments.
+    if let Some(a) = pos.iter().find(|a| a.chars().any(char::is_control)) {
+        eprintln!("arguments can't contain control characters (newlines, tabs, escape sequences): {}", util::sanitize(a));
+        return ExitCode::from(1);
+    }
+    let d = distro::detect();
+    // The first word left is the command, the rest are its arguments.
+    let rest = pos.get(1..).unwrap_or(&[]);
+    match pos.first().map(String::as_str) {
+        None => tui(d, o.dry),
+        Some("audit") => audit(&d, &o),
+        Some("fix") => fix(&d, rest, &o),
+        Some("rollback") => rollback(rest.first().map(String::as_str), &o),
+        Some("history") => history(&o),
+        Some("cleanup") => clean(&d, rest, &o),
+        Some("checks") => list_checks(&o),
+        Some("startup") => startup_cmd(&d, rest, &o),
+        Some("preload") => preload_cmd(rest, &o),
+        Some("modules") => modules_cmd(&d, rest, &o),
+        Some("apps") => apps_cmd(&d, rest, &o),
+        Some("net") => net_cmd(&d, rest, &o),
+        Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
+        Some("completions") => completions(rest),
+        Some("manpage") => manpage(rest),
+        Some(other) => {
+            eprintln!("unknown command {}; see `ctrlpanel --help`", util::sanitize(other));
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The man page and completion scripts, built in so a copied binary can install them.
+const MANPAGE: &str = include_str!("../packaging/ctrlpanel.1");
+/// The completion scripts by shell name, for `ctrlpanel completions SHELL`.
+const COMPLETIONS: [(&str, &str); 3] = [
+    ("bash", include_str!("../packaging/completions/ctrlpanel.bash")),
+    ("zsh", include_str!("../packaging/completions/_ctrlpanel")),
+    ("fish", include_str!("../packaging/completions/ctrlpanel.fish")),
+];
+
+/// Print the completion script for bash, zsh or fish.
+fn completions(rest: &[String]) -> ExitCode {
+    match rest {
+        [shell] => match COMPLETIONS.iter().find(|(name, _)| name == shell) {
+            Some((_, script)) => {
+                print!("{script}");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("no completions for {}: choose bash, zsh or fish", util::sanitize(shell));
+                ExitCode::from(1)
+            }
+        },
+        [] => {
+            eprintln!("which shell? ctrlpanel completions bash|zsh|fish");
+            ExitCode::from(1)
+        }
+        [_, extra, ..] => {
+            eprintln!("unexpected argument {}; see `ctrlpanel --help`", util::sanitize(extra));
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Print the roff man page (read it with `ctrlpanel manpage | man -l -`).
+fn manpage(rest: &[String]) -> ExitCode {
+    if let Some(extra) = rest.first() {
+        eprintln!("unexpected argument {}; see `ctrlpanel --help`", util::sanitize(extra));
+        return ExitCode::from(1);
+    }
+    print!("{MANPAGE}");
+    ExitCode::SUCCESS
+}
+
+/// Start the panel, after checking that there is a terminal to draw on.
+fn tui(d: Distro, dry: bool) -> ExitCode {
+    // Both must be a terminal: keys are read from stdin and the screen is drawn on stdout.
+    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+        eprintln!("ctrlpanel: the panel needs a terminal; see `ctrlpanel --help` for the command-line interface");
+        return ExitCode::from(1);
+    }
+    // TERM=dumb (Emacs shells, some CI consoles) can't move the cursor or draw the screen
+    if std::env::var("TERM").is_ok_and(|t| t == "dumb") {
+        eprintln!("ctrlpanel: TERM=dumb can't show the panel; use a terminal emulator, or the command line (`ctrlpanel --help`)");
+        return ExitCode::from(1);
+    }
+    // Said before the panel takes the screen, so it is still there after quitting.
+    if d.family == Family::Other {
+        eprintln!("ctrlpanel: {} isn't a supported family; views work, but package and hardening features are limited", d.name);
+    }
+    let sh = app::Shared { distro: d, is_root: util::is_root(), dry_run: dry, summary: Default::default() };
+    match app::run_tui(sh) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ctrlpanel: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------- output
+
+/// Colour only on a terminal, and never when NO_COLOR is set (see no-color.org).
+fn color_on() -> bool {
+    io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// Wrap text in an ANSI SGR code ("32" green, "31;1" bold red...) when colour is on.
+fn paint(s: &str, code: &str) -> String {
+    if color_on() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+}
+
+/// A check status as a five-column coloured label.
+fn status_paint(s: Status) -> String {
+    let code = match s {
+        Status::Pass => "32",
+        Status::Fail => "31;1",
+        Status::Warn => "33",
+        Status::Error => "35",
+        Status::Info => "36",
+        Status::Na => "2",
+    };
+    paint(&format!("{:<5}", s.label()), code)
+}
+
+/// Print a plan's preview, coloured as in the panel.
+fn print_preview(engine: &Engine, plan: &Plan) {
+    println!("{}", paint(&plan.title, "1"));
+    for l in engine.preview(plan) {
+        let code = match l.kind {
+            Pk::Add => "32",
+            Pk::Del => "31",
+            Pk::Cmd => "36",
+            Pk::Warn => "33",
+            Pk::Ctx => "2",
+            Pk::Info => "0",
+        };
+        println!("  {}", paint(&l.text, code));
+    }
+}
+
+/// Ask a yes-or-no question; anything but y or yes, or the end of input, is no.
+fn ask(q: &str) -> bool {
+    print!("{q} [y/N] ");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    io::stdin().lock().read_line(&mut s).is_ok() && matches!(s.trim(), "y" | "Y" | "yes")
+}
+
+/// Apply with confirmation; handle the firewall keep-or-revert prompt.
+///
+/// The plan is snapshotted first, so the apply refuses if a file changes while the person
+/// reads the preview. A guarded change (firewall, SSH, network) then waits `keep.secs` for
+/// "keep" on stdin; anything else, or silence, rolls it back, and the exit status is 1.
+fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
+    let mut plan = plan.clone();
+    engine.snapshot(&mut plan);
+    let plan = &plan;
+    print_preview(engine, plan);
+    if o.dry {
+        println!("{}", paint("dry run: nothing was changed", "33"));
+        return ExitCode::SUCCESS;
+    }
+    if !o.yes && !ask("Apply this change?") {
+        println!("cancelled: nothing was changed");
+        return ExitCode::from(1);
+    }
+    match engine.apply(plan) {
+        Ok(rec) => {
+            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            if let Some(k) = &plan.keep {
+                println!("{}", paint(&format!("Open a NEW session and check that you can still connect. Type 'keep' within {}s or the change is rolled back.", k.secs), "33;1"));
+                print!("> ");
+                let _ = io::stdout().flush();
+                let (tx, rx) = channel();
+                // read_line can't time out, so it runs on a thread and the answer is awaited with a
+                // deadline. After the deadline the thread stays blocked on stdin until the program ends.
+                std::thread::spawn(move || {
+                    let mut s = String::new();
+                    let _ = io::stdin().lock().read_line(&mut s);
+                    let _ = tx.send(s);
+                });
+                let kept = rx.recv_timeout(Duration::from_secs(k.secs)).is_ok_and(|s| matches!(s.trim(), "keep" | "k" | "y" | "yes"));
+                // Kept: stop the timer that would undo it, then note the confirmation in the history.
+                if kept {
+                    let r = if k.unit.is_empty() { util::Output::default() } else { util::run(&["systemctl", "stop", &k.unit]) };
+                    println!("{}", if r.ok() { paint("kept; the automatic revert is cancelled", "32") } else { format!("kept, but stopping {} failed: {}", k.unit, r.reason()) });
+                    if let Err(e) = engine.confirm(&rec.id) {
+                        eprintln!("the change stays, but the history doesn't record that it was kept: {e}");
+                    }
+                } else {
+                    // Not confirmed: roll back now, then stop the timer, which stays armed until the rollback
+                    // has run.
+                    println!("{}", paint("not confirmed: rolling back", "33"));
+                    let r = engine.rollback(&rec.id);
+                    if !k.unit.is_empty() {
+                        let _ = util::run(&["systemctl", "stop", &k.unit]);
+                    }
+                    return match r {
+                        // 1 either way: the change didn't stay.
+                        Ok(_) => ExitCode::from(1),
+                        Err(e) => {
+                            eprintln!("rollback: {e}");
+                            ExitCode::from(1)
+                        }
+                    };
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint("failed:", "31;1"));
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------- commands
+
+/// Run every check and print the results by category, or as JSON. The exit status is 2 when
+/// any check fails, so scripts and CI jobs can act on it; warnings don't count.
+fn audit(d: &Distro, o: &Opts) -> ExitCode {
+    let ctx = Ctx::system(d.family);
+    let cat = catalog::all();
+    let findings = security::audit(&ctx, &cat);
+    if o.json {
+        let v: Vec<serde_json::Value> = cat
+            .iter()
+            .zip(&findings)
+            .filter(|(_, f)| !o.fail_only || matches!(f.status, Status::Fail | Status::Warn))
+            .map(|(c, f)| {
+                serde_json::json!({
+                    "id": c.id, "title": c.title, "category": c.category, "severity": c.severity,
+                    "status": f.status, "detail": f.detail, "items": f.items, "refs": c.refs,
+                    "fixable": security::fixable(c, f), "bulk": c.bulk,
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "host": util::read_trim("/proc/sys/kernel/hostname"), "distro": d.name, "family": d.family,
+            "root": ctx.is_root, "container": ctx.in_container, "score": security::score(&cat, &findings), "checks": v,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("{} on {} ({})", paint("Hardening audit", "1"), d.name, d.family.label());
+        if !ctx.is_root {
+            println!("{}", paint("not root: some checks can't read what they need and report ERROR", "33"));
+        }
+        if ctx.in_container {
+            println!("{}", paint("container: kernel, module, audit and clock checks belong to the host and report N/A", "33"));
+        }
+        let mut last = None;
+        for (c, f) in cat.iter().zip(&findings) {
+            if o.fail_only && !matches!(f.status, Status::Fail | Status::Warn) {
+                continue;
+            }
+            if last != Some(c.category) {
+                println!("\n{}", paint(c.category.title(), "35;1"));
+                last = Some(c.category);
+            }
+            println!("  {} {:<24} {}", status_paint(f.status), c.id, paint(&f.detail, "2"));
+        }
+        let counts = security::checks::status_counts(&findings);
+        let summary: Vec<String> = counts.iter().filter(|(_, n)| *n > 0).map(|(s, n)| format!("{n} {}", s.label())).collect();
+        println!("\n{}  score {}", summary.join(", "), security::score(&cat, &findings).map(|s| format!("{s}%")).unwrap_or_else(|| "-".into()));
+        println!("details and fixes: `ctrlpanel` (Security), or `ctrlpanel fix ID`");
+    }
+    if findings.iter().any(|f| f.status == Status::Fail) { ExitCode::from(2) } else { ExitCode::SUCCESS }
+}
+
+/// Plan and apply the fixes for the named checks, or with --failed for every failing check
+/// marked safe in bulk. The fixes go into one plan, so they are previewed, applied and rolled
+/// back together.
+fn fix(d: &Distro, ids: &[String], o: &Opts) -> ExitCode {
+    let cat = catalog::all();
+    let ctx = Ctx::system(d.family);
+    let selected: Vec<&security::Check> = if o.failed {
+        let findings = security::audit(&ctx, &cat);
+        cat.iter().zip(&findings).filter(|(c, f)| c.bulk && security::fixable(c, f)).map(|(c, _)| c).collect()
+    } else {
+        let mut v = Vec::new();
+        for id in ids {
+            match cat.iter().find(|c| c.id == id) {
+                Some(c) => v.push(c),
+                None => {
+                    eprintln!("unknown check {id} (ctrlpanel checks lists them)");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        v
+    };
+    if selected.is_empty() {
+        eprintln!("nothing to fix: name check IDs, or use --failed");
+        return ExitCode::from(1);
+    }
+    let ctx = Ctx::system(d.family);
+    // A new context above, so the fixes start from fresh readings rather than the audit's
+    // cached ones.
+    match security::plan_fix(&ctx, &selected) {
+        Ok(plan) => apply(&Engine::new(fsys::Root::default(), o.dry), &plan, o),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Show what rolling a change back does, ask, and do it. "latest" is the newest change that
+/// can still be rolled back.
+fn rollback(id: Option<&str>, o: &Opts) -> ExitCode {
+    let Some(id) = id else {
+        eprintln!("usage: ctrlpanel rollback ID|latest");
+        return ExitCode::from(1);
+    };
+    if !util::is_root() && !o.dry {
+        eprintln!("rollback needs root");
+        return ExitCode::from(1);
+    }
+    let engine = Engine::new(fsys::Root::default(), o.dry);
+    if let Err(e) = engine.history_access() {
+        eprintln!("{e}");
+        return ExitCode::from(1);
+    }
+    let rec = if id == "latest" { engine.history().into_iter().find(engine::Record::undoable) } else { engine.history().into_iter().find(|r| r.id == id) };
+    let Some(rec) = rec else {
+        eprintln!("no such change (ctrlpanel history lists them)");
+        return ExitCode::from(1);
+    };
+    println!("{} {}  ({})", paint("Roll back:", "1"), rec.title, rec.id);
+    for l in app::undo_lines(&rec) {
+        println!("  {l}");
+    }
+    if o.dry {
+        println!("{}", paint("dry run: nothing was changed", "33"));
+        return ExitCode::SUCCESS;
+    }
+    if !o.yes && !ask("Roll back?") {
+        println!("cancelled: nothing was changed");
+        return ExitCode::from(1);
+    }
+    match engine.rollback(&rec.id) {
+        Ok(_) => {
+            println!("{}", paint("rolled back", "32"));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// List the recorded changes, newest first, or as JSON.
+fn history(o: &Opts) -> ExitCode {
+    let engine = Engine::new(fsys::Root::default(), false);
+    if let Err(e) = engine.history_access() {
+        eprintln!("{e}");
+        return ExitCode::from(1);
+    }
+    let recs = engine.history();
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&recs).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    if recs.is_empty() {
+        println!("no recorded changes");
+    }
+    for r in recs {
+        let state = if r.rolled_back.is_some() { paint(&r.state(), "2") } else { paint(&r.state(), "32") };
+        println!("{}  {}  {}  {}  [{}]", r.time, paint(&r.id, "36"), r.title, state, r.actor);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Without a task, estimate what each clean-up would free; `run TASK` plans and applies one.
+fn clean(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    match rest.first().map(String::as_str) {
+        None => {
+            let est: Vec<(cleanup::Task, cleanup::Estimate)> = cleanup::TASKS.iter().map(|t| (*t, cleanup::estimate(t, d.family))).collect();
+            if o.json {
+                let v: Vec<serde_json::Value> = est.iter().map(|(t, e)| serde_json::json!({"id": t.id, "title": t.title, "bytes": e.bytes, "available": e.available, "ready": e.ready, "detail": e.detail, "items": e.items})).collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                for (t, e) in &est {
+                    let size = e.size_label();
+                    println!("  {:<16} {:>10}  {}", t.id, if e.ready { paint(&size, "32") } else { paint(&size, "2") }, e.detail);
+                }
+                println!("run one with: ctrlpanel cleanup run TASK");
+            }
+            ExitCode::SUCCESS
+        }
+        Some("run") => {
+            let Some(t) = rest.get(1).and_then(|id| cleanup::task(id)) else {
+                eprintln!("usage: ctrlpanel cleanup run TASK  (tasks: {})", cleanup::TASKS.iter().map(|t| t.id).collect::<Vec<_>>().join(", "));
+                return ExitCode::from(1);
+            };
+            if !util::is_root() && !o.dry {
+                eprintln!("clean-ups need root");
+                return ExitCode::from(1);
+            }
+            match cleanup::plan(&t, d.family) {
+                Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some(x) => {
+            eprintln!("unknown cleanup command {x}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// List the checks; with --markdown, as the tables in the docs, with their CIS and STIG
+/// references.
+fn list_checks(o: &Opts) -> ExitCode {
+    let cat = catalog::all();
+    if o.markdown {
+        let mut last = None;
+        for c in &cat {
+            if last != Some(c.category) {
+                println!("\n### {}\n", c.category.title());
+                println!("| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |");
+                println!("|---|---|---|---|---|---|---|---|---|---|");
+                last = Some(c.category);
+            }
+            let fix = if !c.has_fix() { "guidance" } else if c.bulk { "auto" } else { "auto, single" };
+            let r = &c.refs;
+            // A | inside a reference would end the table cell.
+            let cell = |s: &str| if s.is_empty() { "".to_string() } else { s.replace('|', "/") };
+            println!(
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                c.id,
+                c.title,
+                c.severity.label(),
+                fix,
+                cell(r.cis_u24),
+                cell(r.stig_u24),
+                cell(r.cis_d12),
+                cell(r.cis_r9),
+                cell(r.stig_r9),
+                cell(r.other)
+            );
+        }
+        println!("\n{} checks.", cat.len());
+    } else {
+        for c in &cat {
+            println!("{:<26} {:<7} {}", c.id, c.severity.label(), c.title);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+// ------------------------------------------------------------------------------- startup
+
+/// Apply a plan, or print why there is none and exit 1.
+fn plan_or_fail(r: Result<Plan, String>, o: &Opts) -> ExitCode {
+    match r {
+        Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// A discovered app, named by its id, its package, or one of its units (with or without
+/// ".service").
+fn find_app(d: &Distro, id: Option<&String>) -> Result<sys::apps::App, String> {
+    let id = id.ok_or("name an app: `ctrlpanel apps` lists them")?;
+    let apps = sys::apps::discover(&Ctx::system(d.family));
+    apps.iter()
+        .find(|a| &a.id == id || a.package == *id || a.units.iter().any(|u| u.name == *id || u.name.trim_end_matches(".service") == id))
+        .cloned()
+        .ok_or_else(|| format!("no app {}: `ctrlpanel apps` lists them ({})", util::sanitize(id), apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")))
+}
+
+/// The apps subcommands: list, show, check, reload and edit.
+fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    match rest.first().map(String::as_str) {
+        None | Some("list") => {
+            let apps = sys::apps::discover(&Ctx::system(d.family));
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&apps).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if apps.is_empty() {
+                println!("no apps found (no running or enabled services with their own configuration)");
+            }
+            for a in &apps {
+                let state = match a.state() {
+                    "running" => paint("running  ", "32"),
+                    "on demand" => paint("on demand", "36"),
+                    s => paint(&format!("{s:<9}"), "2"),
+                };
+                let changed = a.confs.iter().filter(|c| c.changed == Some(true)).count();
+                let check = a.profile().filter(|p| !p.validate.is_empty()).map(|p| p.validate.join(" ")).unwrap_or_else(|| "-".into());
+                println!("{:<20} {:<26} {}  {} {}  {} files ({changed} changed)  check: {check}", paint(&a.id, "36"), a.title, state, a.package, a.version, a.confs.len());
+            }
+            ExitCode::SUCCESS
+        }
+        Some("show") => {
+            let a = match find_app(d, rest.get(1)) {
+                Ok(a) => a,
+                Err(e) => return fail(e),
+            };
+            let ports = sys::apps::ports(&a);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"app": a, "ports": ports})).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("{} ({})  {} {}", paint(&a.title, "1"), a.id, a.package, a.version);
+            for u in &a.units {
+                println!("  {:<28} {} ({}) {}  {}", u.name, u.active, u.sub, u.enabled, u.argv);
+            }
+            println!("  listening: {}", if ports.is_empty() { "nothing".to_string() } else { ports.join(", ") });
+            for c in &a.confs {
+                let state = match (c.missing, c.changed) {
+                    (true, _) => paint("missing", "31"),
+                    (_, Some(true)) => paint("changed", "33"),
+                    _ => c.origin.label().to_string(),
+                };
+                let link = c.link.as_ref().map(|t| format!(" -> {t}")).unwrap_or_default();
+                println!("  {:<14} {}{link}", state, c.path);
+            }
+            ExitCode::SUCCESS
+        }
+        Some("check") => {
+            let a = match find_app(d, rest.get(1)) {
+                Ok(a) => a,
+                Err(e) => return fail(e),
+            };
+            let Some(p) = a.profile().filter(|p| !p.validate.is_empty()) else { return fail(format!("{} has no configuration check command", a.title)) };
+            // Some checks need runtime state to exist first (sshd -t needs /run/sshd).
+            sys::apps::prepare(&a);
+            let r = util::run(p.validate);
+            print!("{}", r.out);
+            eprint!("{}", r.err);
+            println!("{}: {}", p.validate.join(" "), if r.ok() { "OK" } else { "FAILED" });
+            if r.ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Some("reload") => {
+            let a = match find_app(d, rest.get(1)) {
+                Ok(a) => a,
+                Err(e) => return fail(e),
+            };
+            if !util::is_root() && !o.dry {
+                return fail("reloading needs root (try --dry-run to preview)".into());
+            }
+            apply(&Engine::new(fsys::Root::default(), o.dry), &sys::apps::service_plan(&a, "reload"), o)
+        }
+        Some("edit") => {
+            let a = match find_app(d, rest.get(1)) {
+                Ok(a) => a,
+                Err(e) => return fail(e),
+            };
+            let Some(path) = rest.get(2) else { return fail("usage: ctrlpanel apps edit APP FILE".into()) };
+            // Only the app's own configuration files, or a new file in one of its directories.
+            let known = a.confs.iter().any(|c| &c.path == path);
+            if !known && a.new_file_path(path, "").is_err() {
+                return fail(format!("{} isn't one of {}'s configuration files or in its directories ({}); `ctrlpanel apps show {}` lists them", util::sanitize(path), a.title, a.dirs.join(", "), a.id));
+            }
+            // Private keys and other secrets are never opened, as they are never shown in the panel.
+            if sys::apps::secret(path) {
+                return fail(format!("{} looks like a private key or secret; edit it outside ctrlpanel", util::sanitize(path)));
+            }
+            if !util::is_root() && !o.dry {
+                return fail("editing needs root (try --dry-run to preview)".into());
+            }
+            let root = fsys::Root::default();
+            let (initial, existed) = match root.read(path) {
+                Ok(b) => match String::from_utf8(b) {
+                    Ok(t) => (t, true),
+                    Err(_) => return fail(format!("{} isn't UTF-8 text", util::sanitize(path))),
+                },
+                Err(_) => (String::new(), false),
+            };
+            match editor::edit(path, &initial) {
+                Ok(Some(new)) => apply(&Engine::new(root, o.dry), &sys::apps::edit_plan(&a, path, &new, existed), o),
+                Ok(None) => {
+                    println!("no changes");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        Some(other) => fail(format!("unknown apps command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    }
+}
+
+/// The settings `net set`/`net add` arguments ask for; what isn't given stays as it is.
+fn net_args(args: &[String], cur: &sys::ifaces::Cfg) -> Result<sys::ifaces::Cfg, String> {
+    let mut it = args.iter().map(String::as_str);
+    let method = it.next().ok_or("give the method: dhcp or static")?;
+    // Both spellings: dhcp or auto, static or manual (the words the tools themselves use).
+    let dhcp = match method {
+        "dhcp" | "auto" => true,
+        "static" | "manual" => false,
+        m => return Err(format!("the method is dhcp or static, not {}", util::sanitize(m))),
+    };
+    let (mut addrs, mut gw, mut dns, mut mtu) = (None::<String>, None::<String>, None::<String>, None::<String>);
+    while let Some(t) = it.next() {
+        let mut val = || it.next().map(str::to_string).ok_or_else(|| format!("{t} needs a value"));
+        match t {
+            "gw" | "gateway" | "via" => gw = Some(val()?),
+            "dns" | "nameservers" => dns = Some(val()?),
+            "mtu" => mtu = Some(val()?),
+            // A word with a / or a . is an address; several are joined with commas.
+            a if a.contains('/') || a.contains('.') => addrs = Some(addrs.map(|x| format!("{x},{a}")).unwrap_or_else(|| a.to_string())),
+            other => return Err(format!("unknown argument {}: give addresses, gw, dns or mtu", util::sanitize(other))),
+        }
+    }
+    // "none" (or "default" for the MTU) clears a setting. What isn't given stays as it is,
+    // except that switching to DHCP drops the static addresses and gateway unless given again.
+    let none = |v: String, word: &str| if v == word || v == "none" { String::new() } else { v };
+    let addrs = if dhcp { addrs.unwrap_or_default() } else { addrs.unwrap_or_else(|| cur.addrs.join(",")) };
+    let gw = if dhcp { gw.map(|g| none(g, "none")).unwrap_or_default() } else { gw.map(|g| none(g, "none")).unwrap_or_else(|| cur.gateway.clone()) };
+    let dns = dns.map(|d| none(d, "none")).unwrap_or_else(|| cur.dns.join(","));
+    let mtu = mtu.map(|m| none(m, "default")).unwrap_or_else(|| cur.mtu.clone());
+    sys::ifaces::Cfg::parse(if dhcp { "dhcp" } else { "static" }, &addrs, &gw, &dns, &mtu)
+}
+
+/// The net subcommands: list, show, set, add, edit, remove, up and down.
+fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::ifaces;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let links = sys::net::interfaces();
+    let names: Vec<String> = links.iter().map(|i| i.name.clone()).collect();
+    let net = ifaces::discover(&ctx, &names);
+    // The interface this SSH session comes in on, if any: a plan that changes it says so first.
+    let session = ifaces::session_iface(&links.iter().map(|i| (i.name.clone(), i.addrs.clone())).collect::<Vec<_>>());
+    let find = |name: Option<&String>| -> Result<ifaces::Iface, String> {
+        let n = name.ok_or("name an interface; `ctrlpanel net` lists them")?;
+        net.get(n).cloned().ok_or_else(|| format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(n)))
+    };
+    let engine = || Engine::new(fsys::Root::default(), o.dry);
+    let verb = rest.first().map(String::as_str);
+    if matches!(verb, Some("set" | "add" | "edit" | "remove" | "up" | "down")) && !util::is_root() && !o.dry {
+        return fail("changing interfaces needs root (try --dry-run to preview)".into());
+    }
+    match verb {
+        None | Some("list") => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&net).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if !net.tools.is_empty() {
+                println!("configured by {}; new configurations go to {}", net.tools.join(", "), net.default.label());
+            }
+            if !net.pending.is_empty() {
+                println!("{}", paint(&net.pending, "33"));
+            }
+            for (l, i) in links.iter().zip(&net.ifaces) {
+                let owner = if i.via.is_empty() { i.owner.label().to_string() } else { format!("{} → {}", i.owner.label(), i.via) };
+                let cfg = i.cfg.as_ref().map(|c| c.summary()).unwrap_or("-");
+                println!("{:<14} {:<8} {:<26} {:<10} {:<36} {}", paint(&i.name, "36"), l.state, owner, cfg, l.addrs.join(" "), i.file);
+            }
+            ExitCode::SUCCESS
+        }
+        Some("show") => {
+            let i = match find(rest.get(1)) {
+                Ok(i) => i,
+                Err(e) => return fail(e),
+            };
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&i).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("{} ({}{})", paint(&i.name, "1"), i.owner.label(), if i.via.is_empty() { String::new() } else { format!(" → {}", i.via) });
+            for (k, v) in [("id", i.id.clone()), ("profile", i.profile.clone()), ("kind", i.kind.clone()), ("file", i.file.clone()), ("state", i.state.clone()), ("locked", i.block.clone())] {
+                if !v.is_empty() && !(k == "id" && v == i.name) {
+                    println!("  {k:<8} {v}");
+                }
+            }
+            if let Some(c) = &i.cfg {
+                println!("  ipv4     {} {} gateway {} dns {} mtu {}", c.summary(), c.addrs.join(","), if c.gateway.is_empty() { "-" } else { &c.gateway }, if c.dns.is_empty() { "-".into() } else { c.dns.join(",") }, if c.mtu.is_empty() { "default" } else { &c.mtu });
+            }
+            for n in &i.notes {
+                println!("  · {n}");
+            }
+            for l in ifaces::details(&ctx, &i) {
+                println!("    {l}");
+            }
+            ExitCode::SUCCESS
+        }
+        Some(v @ ("set" | "add")) => {
+            let i = match find(rest.get(1)) {
+                Ok(i) => i,
+                Err(e) => return fail(e),
+            };
+            let cur = if v == "set" { i.cfg.clone().unwrap_or_default() } else { ifaces::Cfg::default() };
+            let cfg = match net_args(rest.get(2..).unwrap_or(&[]), &cur) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let plan = if v == "set" { ifaces::set_plan(&ctx, &net, &i, &cfg, session.as_deref()) } else { ifaces::add_plan(&ctx, &net, &i, &cfg, session.as_deref()) };
+            match plan {
+                Ok(mut p) => {
+                    if ifaces::gateway_outside(&cfg) {
+                        p.notes.push(format!("the gateway {} is outside the networks of the addresses: it needs an on-link route", cfg.gateway));
+                    }
+                    apply(&engine(), &p, o)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        Some("edit") => {
+            let i = match find(rest.get(1)) {
+                Ok(i) => i,
+                Err(e) => return fail(e),
+            };
+            let (path, initial) = match ifaces::edit_target(&ctx, &i) {
+                Ok(t) => t,
+                Err(e) => return fail(e),
+            };
+            let root = fsys::Root::default();
+            let (text, existed) = match (&initial, root.read(&path)) {
+                // No file behind it yet: start from the configuration edit_target suggests.
+                (Some(t), _) => (t.clone(), false),
+                (None, Ok(b)) => match String::from_utf8(b) {
+                    Ok(t) => (t, true),
+                    Err(_) => return fail(format!("{} isn't UTF-8 text", util::sanitize(&path))),
+                },
+                (None, Err(e)) => return fail(format!("can't read {}: {e}", util::sanitize(&path))),
+            };
+            match editor::edit(&path, &text) {
+                Ok(Some(new)) => match ifaces::edit_plan(&ctx, &net, &i, &path, &new, existed, session.as_deref()) {
+                    Ok(p) => apply(&engine(), &p, o),
+                    Err(e) => fail(e),
+                },
+                // Saved unchanged, but the suggested configuration is new: write it as it is.
+                Ok(None) if initial.is_some() => match ifaces::edit_plan(&ctx, &net, &i, &path, &text, false, session.as_deref()) {
+                    Ok(p) => apply(&engine(), &p, o),
+                    Err(e) => fail(e),
+                },
+                Ok(None) => {
+                    println!("no changes");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        Some("remove") => match find(rest.get(1)).and_then(|i| ifaces::remove_plan(&ctx, &net, &i, session.as_deref())) {
+            Ok(p) => apply(&engine(), &p, o),
+            Err(e) => fail(e),
+        },
+        Some(v @ ("up" | "down")) => match find(rest.get(1)).and_then(|i| ifaces::updown_plan(&net, &i, v == "up", session.as_deref())) {
+            Ok(p) => apply(&engine(), &p, o),
+            Err(e) => fail(e),
+        },
+        Some(other) => fail(format!("unknown net command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    }
+}
+
+/// `key value` pairs and bare flags after the positional arguments of `user add`.
+fn kv_args(args: &[String], flags: &[&str]) -> Result<(std::collections::BTreeMap<String, String>, Vec<String>), String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut set = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if flags.contains(&a.as_str()) {
+            set.push(a.clone());
+        } else {
+            let v = it.next().ok_or_else(|| format!("{} needs a value", util::sanitize(a)))?;
+            map.insert(a.clone(), v.clone());
+        }
+    }
+    Ok((map, set))
+}
+
+/// The user, group, fstab, pkg and fw subcommands. Each builds a plan that goes through
+/// `apply`; the listing and searching ones print and return instead.
+fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::manage as m;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let engine = || Engine::new(fsys::Root::default(), o.dry);
+    let sub = rest.first().map(String::as_str);
+    let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
+    // Listing and searching only read; everything else needs root.
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list")) | ("pkg", Some("search")));
+    if !reads && !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
+    }
+    let plan: Result<Plan, String> = match (cmd, sub) {
+        ("user", Some("add")) => kv_args(rest.get(2..).unwrap_or(&[]), &["admin"]).and_then(|(kv, flags)| {
+            for k in kv.keys() {
+                if !matches!(k.as_str(), "shell" | "groups" | "name") {
+                    return Err(format!("unknown argument {}: give shell, groups, name or admin", util::sanitize(k)));
+                }
+            }
+            let g = |k: &str| kv.get(k).cloned().unwrap_or_default();
+            m::add_user(&ctx, &arg(1), &g("name"), &g("shell"), &g("groups"), !flags.is_empty())
+        }),
+        ("user", Some("del")) => m::delete_user(&ctx, &arg(1)),
+        // "none" empties the supplementary groups.
+        ("user", Some("groups")) => m::set_groups(&ctx, &arg(1), if arg(2) == "none" { "" } else { rest.get(2).map(String::as_str).unwrap_or("") }),
+        ("user", Some("shell")) => m::set_shell(&ctx, &arg(1), &arg(2)),
+        ("group", Some("add")) => m::add_group(&ctx, &arg(1)),
+        ("group", Some("del")) => m::delete_group(&ctx, &arg(1)),
+        ("fstab", None | Some("list")) => {
+            let e = m::fstab_now();
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&e).unwrap_or_default());
+            } else {
+                for x in &e {
+                    println!("{:<36} {:<20} {:<8} {:<30} {} {}  {}", x.spec, x.target, x.fstype, x.options, x.dump, x.pass, if x.mounted { paint("mounted", "32") } else { paint("not mounted", "2") });
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("fstab", Some("add")) => m::fstab_add(&ctx, &arg(1), &arg(2), &arg(3), rest.get(4).map(String::as_str).unwrap_or(""), o.now),
+        // The entry is found by its mount point or its device. mount and umount only act when they
+        // would change something.
+        ("fstab", Some(v @ ("remove" | "mount" | "umount"))) => {
+            let key = arg(1);
+            match m::fstab_now().into_iter().find(|e| e.target == key || e.spec == key) {
+                Some(e) if v == "remove" => m::fstab_remove(&ctx, &e),
+                Some(e) if (v == "mount") != e.mounted => m::mount_toggle(&e),
+                Some(e) => Err(format!("{} is already {}", util::sanitize(&key), if e.mounted { "mounted (or on)" } else { "not mounted" })),
+                None => Err(format!("no /etc/fstab entry for {}; `ctrlpanel fstab` lists them", util::sanitize(&key))),
+            }
+        }
+        ("fstab", Some("edit")) => {
+            // A missing /etc/fstab, or one that can't be read as UTF-8, starts the editor empty.
+            let text = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
+            match editor::edit("/etc/fstab", &text) {
+                Ok(Some(new)) => Ok(m::fstab_edit(&ctx, &new)),
+                Ok(None) => {
+                    println!("no changes");
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => Err(e),
+            }
+        }
+        ("pkg", Some("search")) => {
+            return match m::search(&ctx, &rest.get(1..).unwrap_or(&[]).join(" ")) {
+                Ok(v) if o.json => {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Ok(v) => {
+                    for (n, s) in v {
+                        println!("{:<32} {}", paint(&n, "36"), util::sanitize(&s));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            };
+        }
+        ("pkg", Some("install")) => m::install(&ctx, &arg(1)),
+        ("pkg", Some("remove")) => m::remove(&ctx, &arg(1)),
+        ("fw", None | Some("list")) => {
+            return match m::fw_rules(&ctx) {
+                Ok((tool, v)) if o.json => {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"tool": tool, "rules": v})).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Ok((tool, v)) => {
+                    println!("rules added to {tool}:{}", if v.is_empty() { " none" } else { "" });
+                    for (n, r) in v.iter().enumerate() {
+                        println!("  {n:>3}  {}", r.text);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("can't read the rules: {e}")),
+            };
+        }
+        ("fw", Some("add")) => m::fw_rules(&ctx).and_then(|(tool, have)| {
+            let mut words = rest.get(2..).unwrap_or(&[]).iter();
+            let port = words.next().cloned().unwrap_or_default();
+            let (mut proto, mut from) = (String::new(), String::new());
+            while let Some(w) = words.next() {
+                match w.as_str() {
+                    "from" => from = words.next().cloned().unwrap_or_default(),
+                    p @ ("tcp" | "udp" | "any") => proto = p.to_string(),
+                    other => return Err(format!("unknown argument {}: give tcp, udp, any or from ADDRESS", util::sanitize(other))),
+                }
+            }
+            let r = m::fw_rule(&tool, &arg(1), &port, &proto, &from)?;
+            // A rule the firewall already has is refused: adding it again would change nothing, and
+            // undoing that add would delete the existing rule.
+            if have.iter().any(|x| x.text == r.text) {
+                return Err(format!("{tool} already has {}", r.text));
+            }
+            // With systemd-run, the plan carries the timer that undoes it if the session drops.
+            Ok(m::fw_plan(&r, true, util::which("systemd-run")))
+        }),
+        ("fw", Some("delete")) => m::fw_rules(&ctx).and_then(|(_, have)| {
+            // N is the rule's position in `ctrlpanel fw`, read again just now.
+            let n: usize = arg(1).parse().map_err(|_| "give the rule's number from `ctrlpanel fw`".to_string())?;
+            have.get(n).map(|r| m::fw_plan(r, false, util::which("systemd-run"))).ok_or_else(|| format!("there is no rule {n}"))
+        }),
+        _ => Err(format!("unknown command: ctrlpanel {cmd} {}; see `ctrlpanel --help`", util::sanitize(sub.unwrap_or("")))),
+    };
+    match plan {
+        Ok(p) => apply(&engine(), &p, o),
+        Err(e) => fail(e),
+    }
+}
+
+/// Print preload or module findings: level, kind, place and what, plus the note for alerts
+/// and items to review.
+fn print_hits(hits: &[sys::preload::Hit]) {
+    use sys::preload::Level;
+    for h in hits {
+        let lv = match h.level {
+            Level::Alert => paint("ALERT ", "1;31"),
+            Level::Review => paint("review", "33"),
+            Level::Info => paint("info  ", "2"),
+        };
+        println!("{lv}  {:<12} {}  {}", h.kind, paint(&h.place, "36"), h.what);
+        if h.level != Level::Info {
+            println!("{:20}{}", "", paint(&h.note, "2"));
+        }
+    }
+}
+
+/// Exit status 2 when any finding is an alert, so a monitoring job can act on it.
+fn alert_code(hits: &[&sys::preload::Hit]) -> ExitCode {
+    if hits.iter().any(|h| h.level == sys::preload::Level::Alert) { ExitCode::from(2) } else { ExitCode::SUCCESS }
+}
+
+/// List preload libraries, loader variables and hidden processes; `off` renames
+/// /etc/ld.so.preload out of the way.
+fn preload_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    let root = fsys::Root::default();
+    match rest.first().map(String::as_str) {
+        None | Some("list") => {
+            // The service manager's own environment (systemctl show-environment): an LD_PRELOAD set
+            // there reaches every process it starts.
+            let env = if util::which("systemctl") { Some(util::run(&["systemctl", "show-environment"])).filter(|o| o.ok()).map(|o| o.out) } else { None };
+            let scan = sys::preload::scan(&root, env.as_deref());
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&scan).unwrap_or_default());
+            } else {
+                if scan.hits.is_empty() {
+                    println!("no preload library, loader variable or hidden process found");
+                }
+                print_hits(&scan.hits);
+                if scan.unreadable > 0 {
+                    eprintln!("{} of {} processes couldn't be read; run as root to see them all", scan.unreadable, scan.processes);
+                }
+            }
+            alert_code(&scan.hits.iter().collect::<Vec<_>>())
+        }
+        Some("off") => {
+            if !util::is_root() && !o.dry {
+                eprintln!("turning /etc/ld.so.preload off needs root (try --dry-run to preview)");
+                return ExitCode::from(1);
+            }
+            plan_or_fail(sys::preload::off_plan(&root), o)
+        }
+        Some(other) => {
+            eprintln!("unknown preload command {}; try `ctrlpanel preload` or `ctrlpanel preload off`", util::sanitize(other));
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// List module settings, findings and the modules that aren't from the kernel package
+/// (--all: every module); block and unblock edit ctrlpanel's own modprobe.d file.
+fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    let root = fsys::Root::default();
+    match rest.first().map(String::as_str) {
+        None | Some("list") => {
+            let inv = sys::modules::inventory(&root);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&inv).unwrap_or_default());
+                return alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>());
+            }
+            println!("{} {}  ({})", paint("kernel", "1"), inv.release, inv.dir.as_deref().unwrap_or("no module directory for it"));
+            print_hits(&inv.settings);
+            print_hits(&inv.findings);
+            // modprobe.d lines that count (not hidden by a same-named file in an earlier directory)
+            // and decide something about loading.
+            for dl in inv.config.iter().filter(|x| x.shadowed_by.is_none() && x.verdict.is_some()) {
+                let v = dl.verdict.map(|v| v.label()).unwrap_or_default();
+                let v = if dl.verdict == Some(sys::modules::Verdict::Runs) { paint(v, "1;31") } else { v.to_string() };
+                println!("modprobe.d    {}  {} {} {}  ({v})", paint(&dl.place(), "36"), dl.cmd, dl.module, dl.args);
+            }
+            // By default: the modules from outside the kernel package, and those loaded at boot.
+            let shown: Vec<&sys::modules::Avail> = inv.modules.iter().filter(|m| o.all || m.origin != "in-tree" || !m.at_boot.is_empty()).collect();
+            if !shown.is_empty() {
+                println!();
+            }
+            for m in &shown {
+                let mut extra = String::new();
+                if !m.by.is_empty() {
+                    extra.push_str(&format!("  by {}", m.by));
+                }
+                if !m.at_boot.is_empty() {
+                    extra.push_str(&format!("  at boot ({})", m.at_boot));
+                }
+                println!("{:<28} {:<12} {:<13} {}{extra}", m.name, m.state, m.origin, m.path);
+            }
+            if !o.all {
+                let rest = inv.modules.len() - shown.len();
+                println!("{rest} more modules from the kernel package; --all lists them");
+            }
+            alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>())
+        }
+        Some(verb @ ("block" | "unblock")) => {
+            let Some(name) = rest.get(1) else {
+                eprintln!("usage: ctrlpanel modules {verb} MODULE");
+                return ExitCode::from(1);
+            };
+            if !util::is_root() && !o.dry {
+                eprintln!("changing modprobe.d needs root (try --dry-run to preview)");
+                return ExitCode::from(1);
+            }
+            let ctx = security::Ctx::system(d.family);
+            plan_or_fail(if verb == "block" { security::block_modules_plan(&ctx, &[name.as_str()]) } else { security::unblock_module_plan(&ctx, name) }, o)
+        }
+        Some(other) => {
+            eprintln!("unknown modules command {}; try `ctrlpanel modules`, `modules block MODULE` or `modules unblock MODULE`", util::sanitize(other));
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The startup subcommands; the listing is `startup_list`.
+fn startup_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::startup::{self as st, UnitAction};
+    let root = fsys::Root::default();
+    let fam = d.family;
+    let arg = |i: usize| rest.get(i).map(String::as_str);
+    // Only the subcommands that change something need root; unknown ones fall through to the
+    // usage message below.
+    let change = matches!(arg(0), Some("enable" | "disable" | "mask" | "unmask" | "on" | "off" | "timeout" | "param" | "default" | "guest" | "order"))
+        || (arg(0) == Some("target") && arg(1).is_some());
+    if change && !util::is_root() && !o.dry {
+        eprintln!("changing startup settings needs root (try --dry-run to preview)");
+        return ExitCode::from(1);
+    }
+    match arg(0) {
+        None | Some("list") => startup_list(&root, fam, o),
+        Some("boot") => {
+            let r = st::boot_report(&root, fam);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("{}", paint("Boot", "1"));
+            for (k, v) in &r.facts {
+                println!("  {:<16} {}", k, if k == "Changes" { paint(v, "2") } else { v.clone() });
+            }
+            println!("\n{}", paint("Slowest units this boot", "1"));
+            for (u, s) in &r.blame {
+                println!("  {s:>9.3}s  {u}");
+            }
+            println!("\n{}", paint("Critical chain", "1"));
+            for l in &r.chain {
+                println!("  {l}");
+            }
+            ExitCode::SUCCESS
+        }
+        Some(v @ ("enable" | "disable" | "mask" | "unmask")) => {
+            let Some(name) = arg(1) else {
+                eprintln!("usage: ctrlpanel startup {v} UNIT{}", if v.ends_with("able") { " [--now]" } else { "" });
+                return ExitCode::from(1);
+            };
+            let u = match st::lookup_unit(name) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            // --now makes enable and disable also start or stop the unit.
+            let a = match (v, o.now) {
+                ("enable", false) => UnitAction::Enable,
+                ("enable", true) => UnitAction::EnableNow,
+                ("disable", false) => UnitAction::Disable,
+                ("disable", true) => UnitAction::DisableNow,
+                ("mask", _) => UnitAction::Mask,
+                _ => UnitAction::Unmask,
+            };
+            plan_or_fail(st::unit_plan(&root, &u, a), o)
+        }
+        Some(v @ ("on" | "off")) => {
+            let Some(id) = arg(1) else {
+                eprintln!("usage: ctrlpanel startup {v} ID  (IDs are listed by `ctrlpanel startup`)");
+                return ExitCode::from(1);
+            };
+            match st::find_item(&root, fam, id) {
+                Some(it) => plan_or_fail(st::toggle_plan(&root, &it, v == "on"), o),
+                None => {
+                    eprintln!("no startup item {id} (`ctrlpanel startup` lists them)");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        // With a target, change the default one; without, print it.
+        Some("target") => match arg(1) {
+            Some(t) => plan_or_fail(st::target_plan(t), o),
+            None => match st::default_target_status() {
+                Ok(t) => {
+                    println!("{t}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("can't tell the default target: {e}");
+                    ExitCode::from(1)
+                }
+            },
+        },
+        Some("timeout") => {
+            let Some(secs) = arg(1) else {
+                eprintln!("usage: ctrlpanel startup timeout SECONDS");
+                return ExitCode::from(1);
+            };
+            let b = st::boot_info(&root, fam);
+            plan_or_fail(st::timeout_plan(&root, fam, &b, secs), o)
+        }
+        Some("param") => {
+            let (Some(op @ ("add" | "remove")), Some(p)) = (arg(1), arg(2)) else {
+                eprintln!("usage: ctrlpanel startup param add|remove PARAM");
+                return ExitCode::from(1);
+            };
+            let b = st::boot_info(&root, fam);
+            plan_or_fail(st::param_plan(&root, fam, &b, p, op == "add"), o)
+        }
+        Some("entries") => {
+            let b = st::boot_info(&root, fam);
+            let e = st::boot_entries(&root, fam, &b);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&e).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if e.entries.is_empty() {
+                println!("no boot entries ctrlpanel can change: {}", e.how);
+            }
+            for (i, x) in e.entries.iter().enumerate() {
+                println!("  {:>2}  {}{}", i + 1, x.title, if x.default { paint("  (default)", "32") } else { String::new() });
+                println!("      {}", paint(&format!("id {}", x.id), "2"));
+            }
+            if !e.entries.is_empty() {
+                println!("change with: ctrlpanel startup default N   ({})", e.how);
+            }
+            ExitCode::SUCCESS
+        }
+        Some("default") => {
+            let Some(pick) = arg(1) else {
+                eprintln!("usage: ctrlpanel startup default N|ID  (ctrlpanel startup entries lists them)");
+                return ExitCode::from(1);
+            };
+            let b = st::boot_info(&root, fam);
+            let e = st::boot_entries(&root, fam, &b);
+            plan_or_fail(st::default_entry_plan(&root, fam, &e, &b, pick), o)
+        }
+        Some("guests") => {
+            let (guests, notes) = st::guests(&root);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"guests": guests, "notes": notes})).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            print_guests(&guests, &notes);
+            ExitCode::SUCCESS
+        }
+        Some(v @ "guest") => {
+            let (Some(op @ ("on" | "off")), Some(id)) = (arg(1), arg(2)) else {
+                eprintln!("usage: ctrlpanel startup {v} on|off ID  (IDs are listed by `ctrlpanel startup guests`)");
+                return ExitCode::from(1);
+            };
+            match st::find_guest(&root, id) {
+                Some(g) => plan_or_fail(st::guest_plan(&root, &g, op == "on"), o),
+                None => {
+                    eprintln!("no VM or container {id} (`ctrlpanel startup guests` lists them)");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("order") => {
+            let (Some(id), Some(spec)) = (arg(1), arg(2)) else {
+                eprintln!("usage: ctrlpanel startup order ID SPEC");
+                return ExitCode::from(1);
+            };
+            match st::find_guest(&root, id) {
+                Some(g) => plan_or_fail(st::order_plan(&root, &g, spec), o),
+                None => {
+                    eprintln!("no VM or container {id}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some(x) => {
+            eprintln!("unknown startup command {x}\n\n{HELP}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// What starts at boot, at login and on a schedule, and the guests that start with the
+/// host; or all of it as JSON.
+fn startup_list(root: &fsys::Root, fam: Family, o: &Opts) -> ExitCode {
+    use sys::startup as st;
+    let (units, err) = match st::unit_files() {
+        Ok(u) => (u, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let items = st::autostart_items(root, fam);
+    let sched = st::scheduled_items(root, fam);
+    let timers = sys::systemd::timers().unwrap_or_default();
+    let (guests, guest_notes) = st::guests(root);
+    // Timers are listed under Scheduled. Without --all: the units that start at boot, masked
+    // ones, and the runtime-enabled or generated ones.
+    let shown: Vec<&st::UnitFile> = units.iter().filter(|u| u.kind != "timer" && (o.all || u.at_boot() || u.masked() || matches!(u.state.as_str(), "enabled-runtime" | "generated"))).collect();
+    if o.json {
+        let t: Vec<serde_json::Value> = units
+            .iter()
+            .filter(|u| u.kind == "timer")
+            .map(|u| {
+                let t = timers.iter().find(|t| t.unit == u.name);
+                serde_json::json!({"unit": u.name, "state": u.state, "active": u.active, "activates": t.map(|t| t.activates.clone()), "next": t.map(|t| t.next.clone()), "last": t.map(|t| t.last.clone())})
+            })
+            .collect();
+        let v = serde_json::json!({"default_target": st::default_target_status().ok(), "units": shown, "units_error": err, "autostart": items, "timers": t, "scheduled": sched, "guests": guests, "guest_notes": guest_notes});
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    let mut shown = shown;
+    // At-boot units first, the slowest this boot first, then by name.
+    shown.sort_by(|a, b| b.at_boot().cmp(&a.at_boot()).then(b.boot_secs.unwrap_or(-1.0).total_cmp(&a.boot_secs.unwrap_or(-1.0))).then(a.name.cmp(&b.name)));
+    let target = st::default_target_status().unwrap_or_else(|e| format!("unknown, {e}"));
+    println!("{}  (default target {target}; {})", paint("At boot", "1"), if o.all { "every unit file" } else { "--all lists every unit file" });
+    if let Some(e) = err {
+        println!("  {}", paint(&e, "33"));
+    }
+    for u in &shown {
+        let label = format!("{:<16}", u.boot_label());
+        let state = match u.state.as_str() {
+            "enabled" => paint(&label, "32"),
+            "disabled" => paint(&label, "2"),
+            s if s.starts_with("masked") => paint(&label, "31"),
+            _ => label,
+        };
+        let secs = u.boot_secs.map(|s| format!("{s:>7.2}s")).unwrap_or_else(|| " ".repeat(8));
+        let desc = if u.dropins.is_empty() { u.description.clone() } else { format!("(+drop-in) {}", u.description) };
+        println!("  {state} {:<9} {secs}  {:<40} {}", u.active, u.name, paint(&desc, "2"));
+    }
+    let item_line = |it: &st::Item| {
+        let state = if it.enabled { paint(&format!("{:<4}", "on"), "32") } else { paint(&format!("{:<4}", "off"), "2") };
+        println!("  {state} {:<16} {:<16} {:<14} {}", it.kind.label(), it.when, it.scope, it.name);
+        let mut extra = format!("id {}", it.id);
+        if !it.state.is_empty() && it.state != "on" && it.state != "off" {
+            extra.push_str(&format!("  ({})", it.state));
+        }
+        println!("       {}", paint(&extra, "2"));
+        if !it.note.is_empty() {
+            println!("       {}", paint(&it.note, "33"));
+        }
+    };
+    println!("\n{}", paint("Apps & scripts (desktop autostart, rc.local, boot modules, lingering, user units)", "1"));
+    if items.is_empty() {
+        println!("  none found");
+    }
+    items.iter().for_each(item_line);
+    println!("\n{}", paint("Scheduled (systemd timers, cron, cron.* folders)", "1"));
+    for u in units.iter().filter(|u| u.kind == "timer") {
+        let t = timers.iter().find(|t| t.unit == u.name);
+        let on = u.at_boot() || u.running();
+        let state = if on { paint(&format!("{:<4}", "on"), "32") } else { paint(&format!("{:<4}", "off"), "2") };
+        println!("  {state} {:<16} {:<16} {:<14} {}  {}", "systemd timer", t.map(|t| t.next.clone()).unwrap_or_default(), "system", u.name, paint(&t.map(|t| format!("runs {}", t.activates)).unwrap_or_default(), "2"));
+    }
+    sched.iter().for_each(item_line);
+    print_guests(&guests, &guest_notes);
+    println!("\nchange: ctrlpanel startup enable|disable UNIT [--now], mask|unmask UNIT, on|off ID, guest on|off ID");
+    ExitCode::SUCCESS
+}
+
+/// Print the VMs and containers with their autostart state, then notes about the tools that
+/// couldn't be asked.
+fn print_guests(guests: &[sys::startup::Guest], notes: &[String]) {
+    println!("\n{}", paint("VMs and containers (Proxmox, libvirt, LXC, Incus, Docker, Podman)", "1"));
+    if guests.is_empty() {
+        println!("  none found");
+    }
+    for g in guests {
+        let state = if g.autostart { paint(&format!("{:<4}", "on"), "32") } else { paint(&format!("{:<4}", "off"), "2") };
+        let now = match g.running {
+            Some(true) => "running",
+            Some(false) => "stopped",
+            None => "",
+        };
+        println!("  {state} {:<15} {:<8} {:<24} {}", g.kind.label(), now, g.name, paint(&g.state, "2"));
+        let mut extra = format!("id {}", g.id);
+        if !g.order.is_empty() {
+            extra.push_str(&format!("  order {}", g.order));
+        }
+        println!("       {}", paint(&extra, "2"));
+        if !g.note.is_empty() {
+            println!("       {}", paint(&g.note, "33"));
+        }
+    }
+    for n in notes {
+        println!("  {}", paint(n, "33"));
+    }
+}

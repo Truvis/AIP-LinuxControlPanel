@@ -1,0 +1,262 @@
+#compdef ctrlpanel
+# zsh completion for ctrlpanel(1)
+#
+# Install as "_ctrlpanel" in a directory on $fpath: /usr/share/zsh/site-functions (Fedora, Arch
+# packages), /usr/share/zsh/vendor-completions (Debian and Ubuntu packages) or
+# /usr/local/share/zsh/site-functions (a local install, where zsh has it on $fpath; check with
+# `print -l $fpath`). Then run compinit again, or start a new shell.
+# `ctrlpanel completions zsh` prints this file.
+
+# ctrlpanel's own listings, quietly: nothing when they fail (no root, no systemd).
+# Ids printed as "  id X" lines, up to a section header that starts with $1 (if given).
+# _call_program runs the command through the "command" style for its tag, if one is set, so a
+# user can replace it (zshcompsys(1)).
+_ctrlpanel_ids() {
+  local stop=$1
+  shift
+  # awk: given a stop header, quit at the first line that starts with it; on an "id" line, strip
+  # the "id " and anything after two spaces (the description), leaving the bare id.
+  _call_program ctrlpanel-ids ctrlpanel "$@" 2>/dev/null | awk -v stop="$stop" '
+    stop != "" && index($0, stop) == 1 { exit }
+    $1 == "id" { sub(/^[ \t]*id /, ""); sub(/  .*/, ""); print }'
+}
+
+# Check ids with their titles beside them (_describe takes "name:description" elements).
+# ${(f)"$(...)"} splits the command's output into one element per line.
+_ctrlpanel_checks() {
+  local -a checks
+  # "id risk title" lines become "id:title"
+  checks=(${(f)"$(_call_program ctrlpanel-checks ctrlpanel checks 2>/dev/null | awk '{ id = $1; $1 = ""; $2 = ""; sub(/^ +/, ""); print id ":" $0 }')"})
+  _describe -t checks 'hardening check' checks
+}
+
+# change ids from the history (its second column, where it looks like one: a UTC time,
+# ...T...Z-, then a slug), and latest
+_ctrlpanel_changes() {
+  local -a ids
+  ids=(latest ${(f)"$(_call_program ctrlpanel-history ctrlpanel history 2>/dev/null | awk '$2 ~ /T[0-9]+Z-/ { print $2 }')"})
+  _wanted changes expl 'recorded change' compadd -a ids
+}
+
+# every unit file: systemctl's first column, with no legend, pager or bullets
+_ctrlpanel_units() {
+  local -a units
+  units=(${(f)"$(_call_program systemd-units systemctl list-unit-files --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }')"})
+  _wanted units expl 'unit' compadd -a units
+}
+
+# startup entries: the ids of the startup report, up to its VMs and containers part
+_ctrlpanel_items() {
+  local -a items
+  items=(${(f)"$(_ctrlpanel_ids 'VMs and containers' startup)"})
+  _wanted items expl 'startup item' compadd -a items
+}
+
+# VMs and containers by id
+_ctrlpanel_guests() {
+  local -a guests
+  guests=(${(f)"$(_ctrlpanel_ids '' startup guests)"})
+  _wanted guests expl 'VM or container' compadd -a guests
+}
+
+# boot menu entries by id
+_ctrlpanel_entries() {
+  local -a entries
+  entries=(${(f)"$(_ctrlpanel_ids '' startup entries)"})
+  _wanted entries expl 'boot entry' compadd -a entries
+}
+
+# The startup command's arguments. $common is the caller's local array (zsh locals are visible
+# to the functions a function calls).
+_ctrlpanel_startup() {
+  local curcontext=$curcontext state state_descr line ret=1
+  # -C lets the specs set state: ->sub for the first word, ->arg for the rest. "*::" also cuts
+  # words down to the arguments, so below words[1] is the subcommand and CURRENT counts from it.
+  _arguments -C $common \
+    '--all[list every unit file, not only those that start at boot]' \
+    '--json[JSON output]' \
+    '1:subcommand:->sub' \
+    '*::argument:->arg' && return 0
+  case $state in
+    sub)
+      # "name:description" pairs for _describe
+      local -a subs=(
+        'boot:boot time, slowest units, boot loader, kernel command line'
+        'enable:start a unit at boot'
+        'disable:stop starting a unit at boot'
+        'mask:block a unit from starting at all'
+        'unmask:lift the block on a unit'
+        'on:turn a startup item on'
+        'off:turn a startup item off'
+        'target:boot into the desktop or the console'
+        'timeout:GRUB boot menu timeout'
+        'param:add or remove a kernel command line parameter'
+        'entries:boot entries and the default one'
+        'default:boot this entry by default'
+        'guests:VMs and containers that start with the host'
+        'guest:start a VM or container at boot, or not'
+        'order:startup order of a VM or container'
+      )
+      _describe -t subcommands 'startup subcommand' subs && ret=0
+      ;;
+    arg)
+      # words[1] is the subcommand here
+      case $words[1] in
+        enable | disable)
+          _arguments $common '--now[also start or stop it now]' '1:unit:_ctrlpanel_units' && ret=0 ;;
+        mask | unmask) _arguments $common '1:unit:_ctrlpanel_units' && ret=0 ;;
+        on | off) _arguments $common '1:startup item:_ctrlpanel_items' && ret=0 ;;
+        target) _arguments $common '1:target:(graphical multi-user)' && ret=0 ;;
+        timeout) _arguments $common '1:seconds: ' && ret=0 ;;
+        param) _arguments $common '1:action:(add remove)' '2:kernel parameter: ' && ret=0 ;;
+        default) _arguments $common '1:boot entry:_ctrlpanel_entries' && ret=0 ;;
+        boot | guests | entries) _arguments '--json[JSON output]' && ret=0 ;;
+        guest) _arguments $common '1:action:(on off)' '2:VM or container:_ctrlpanel_guests' && ret=0 ;;
+        order) _arguments $common '1:VM or container:_ctrlpanel_guests' '2:order (Proxmox order=N,up=S,down=S; LXC N): ' && ret=0 ;;
+      esac
+      ;;
+  esac
+  return ret
+}
+
+# The function compinit calls for ctrlpanel (the #compdef line names it).
+_ctrlpanel() {
+  local curcontext=$curcontext state state_descr line ret=1
+  # The options of the commands that change things, one spec per spelling: the list in
+  # parentheses names what can't come after it, so the short and long forms aren't both offered.
+  local -a common=(
+    '(-n --dry-run)'{-n,--dry-run}'[show previews but change nothing]'
+    '(-y --yes)'{-y,--yes}"[don't ask before applying]"
+  )
+  # (- *) after help and version: nothing else may follow them. ->command is the first word and
+  # ->argument the rest; "*::" cuts words down to the arguments, so words[1] is the command below.
+  _arguments -C $common \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(- *)'{-V,--version}'[show the version]' \
+    '1:command:->command' \
+    '*::argument:->argument' && return 0
+  case $state in
+    command)
+      # "name:description" pairs for _describe
+      local -a cmds=(
+        'audit:run the hardening audit'
+        'fix:preview and apply fixes for checks'
+        'rollback:undo a recorded change'
+        'history:list recorded changes'
+        'cleanup:what each clean-up task would free'
+        'checks:list every hardening check'
+        'startup:what starts at boot, at login and on a schedule'
+        'apps:installed server software and its configuration'
+        'net:network interfaces and the tool that configures each one'
+        'user:add, delete or change an account'
+        'group:add or delete a group'
+        'fstab:/etc/fstab entries: list, add, remove, edit, mount, umount'
+        'pkg:search, install or remove a package'
+        'fw:firewall rules: list, add, delete'
+        'preload:preload libraries, loader variables and hidden processes'
+        'modules:kernel modules: settings, problems, what could load'
+        'completions:print a shell completion script'
+        'manpage:print the manual page'
+      )
+      _describe -t commands 'ctrlpanel command' cmds && ret=0
+      ;;
+    argument)
+      # a context per command (...:ctrlpanel-audit:), so zstyle settings can target one command
+      curcontext=${curcontext%:*:*}:ctrlpanel-$words[1]:
+      case $words[1] in
+        audit) _arguments $common '--json[JSON output]' '--fail-only[only failing checks]' && ret=0 ;;
+        fix) _arguments $common '--failed[every failing check that is safe in bulk]' '*:check:_ctrlpanel_checks' && ret=0 ;;
+        rollback) _arguments $common '1:change:_ctrlpanel_changes' && ret=0 ;;
+        history) _arguments '--json[JSON output]' && ret=0 ;;
+        cleanup)
+          _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
+            '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions)' && ret=0 ;;
+        checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
+        completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
+        manpage) ret=0 ;;
+        startup) _ctrlpanel_startup && ret=0 ;;
+        apps)
+          # CURRENT 3 is the word after the subcommand. _ctrlpanel_run is defined only in the bash script,
+          # not here, so this list, the file list below and the module list further down fail with
+          # "command not found" and offer nothing.
+          if (( CURRENT == 3 )) && [[ $words[2] == (show|check|edit|reload) ]]; then
+            local -a ids=(${(f)"$(_ctrlpanel_run apps | awk '{ print $1 }')"})
+            _wanted apps expl 'app' compadd -a ids && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == edit ]]; then
+            local -a files=(${(f)"$(_ctrlpanel_run apps show $words[3] | awk '$NF ~ /^\// && $1 != "listening:" { print $2 }')"})
+            _wanted files expl 'configuration file' compadd -a files && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((show\:"one app" check\:"run its configuration check" edit\:"edit a configuration file" reload\:"check, then reload"))' && ret=0
+          fi
+          ;;
+        user)
+          if (( CURRENT == 3 )) && [[ $words[2] == (del|groups|shell) ]]; then
+            # accounts with regular-user ids, 1000 up to 60000 (login.defs' default UID_MIN and UID_MAX)
+            local -a us=(${(f)"$(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)"})
+            _wanted users expl 'user' compadd -a us && ret=0
+          elif (( CURRENT > 3 )) && [[ $words[2] == add ]]; then
+            # the keywords that may follow a new account's name
+            _values 'setting' 'shell[login shell]' 'groups[extra groups]' 'name[full name]' 'admin[may use sudo]' && ret=0
+          else
+            _arguments $common '1:subcommand:((add\:"add an account" del\:"delete an account" groups\:"set its groups" shell\:"set its shell"))' && ret=0
+          fi
+          ;;
+        group) _arguments $common '1:subcommand:((add\:"add a group" del\:"delete a group"))' && ret=0 ;;
+        fstab)
+          # the filesystem type, after the device and the mount point
+          if (( CURRENT == 5 )) && [[ $words[2] == add ]]; then
+            _values 'type' ext4 xfs btrfs vfat nfs cifs tmpfs swap && ret=0
+          else
+            _arguments $common '--json[JSON output]' '--now[mount it too]' '1:subcommand:((list\:"entries" add\:"add an entry" remove\:"remove an entry" edit\:"edit the file" mount\:"mount an entry" umount\:"unmount an entry"))' && ret=0
+          fi
+          ;;
+        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package"))' && ret=0 ;;
+        fw)
+          # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one
+          # word late: at the action itself only the options are offered. From 5 on, a protocol or the
+          # from keyword.
+          if (( CURRENT == 4 )) && [[ $words[2] == add ]]; then
+            _values 'action' allow deny reject limit && ret=0
+          elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
+            _values 'option' tcp udp any from && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"the rules" add\:"add a rule" delete\:"delete a rule"))' && ret=0
+          fi
+          ;;
+        net)
+          if (( CURRENT == 3 )) && [[ $words[2] == (show|set|add|edit|remove|up|down) ]]; then
+            # interface names: the entries of /sys/class/net; (N) makes no match an empty list, and :t
+            # keeps the last part of each path
+            local -a ifs=(/sys/class/net/*(N:t))
+            _wanted interfaces expl 'interface' compadd -a ifs && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == (set|add) ]]; then
+            _values 'method' dhcp static && ret=0
+          elif (( CURRENT > 4 )) && [[ $words[2] == (set|add) ]]; then
+            _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down"))' && ret=0
+          fi
+          ;;
+        preload) _arguments $common '--json[JSON output]' '1:subcommand:((off\:"turn /etc/ld.so.preload off"))' && ret=0 ;;
+        modules)
+          if (( CURRENT == 3 )) && [[ $words[2] == block ]]; then
+            # modules from the full list whose state column says loaded, can (load) or blacklisted
+            local -a mods=(${(f)"$(_ctrlpanel_run modules --all | awk 'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }')"})
+            _wanted modules expl 'kernel module' compadd -a mods && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == unblock ]]; then
+            # what ctrlpanel's own modprobe.d file blacklists: the only blocks it lifts
+            local -a mods=(${(f)"$(awk '$1 == "blacklist" { print $2 }' /etc/modprobe.d/60-ctrlpanel-hardening.conf 2>/dev/null)"})
+            _wanted modules expl 'blocked module' compadd -a mods && ret=0
+          else
+            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((block\:"stop a module from loading" unblock\:"let a blocked module load again"))' && ret=0
+          fi
+          ;;
+      esac
+      ;;
+  esac
+  return ret
+}
+
+# The first completion loads this file as the body of _ctrlpanel. Running it defines the
+# functions above, the new _ctrlpanel among them, and this line completes the current word.
+_ctrlpanel "$@"

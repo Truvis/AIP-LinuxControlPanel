@@ -1,0 +1,29 @@
+#cloud-config
+# Install ctrlpanel at first boot from a web server you control that hosts the release files
+# (the binary is too big to embed in user data). The checksum is checked before installing.
+# runcmd runs once per instance, late in the first boot: cloud-init writes the items to a script
+# and runs it with sh. Everything below is one string item, so it runs as one script.
+runcmd:
+  - |
+    # -e: stop at the first command that fails, so nothing is installed after a failed download or
+    # check; -u: an unset variable is an error
+    set -eu
+    # the folder on your web server that holds this release's files
+    base=https://repo.example.internal/ctrlpanel/0.6.0
+    d=$(mktemp -d)
+    cd "$d"
+    # -f: fail on an HTTP error rather than save the error page; -sS: quiet, but show errors; -L:
+    # follow redirects; -O: save under the remote file's name
+    curl -fsSLO "$base/ctrlpanel-x86_64-linux-gnu"
+    curl -fsSLO "$base/SHA256SUMS"
+    # SHA256SUMS lists every file of the release; check the one downloaded
+    grep '[ *]ctrlpanel-x86_64-linux-gnu$' SHA256SUMS | sha256sum -c -
+    install -m 0755 ctrlpanel-x86_64-linux-gnu /usr/local/bin/ctrlpanel
+    install -d /usr/local/share/man/man1 /usr/local/share/bash-completion/completions
+    # the binary carries its man page and completion scripts: write them where man and
+    # bash-completion look
+    /usr/local/bin/ctrlpanel manpage > /usr/local/share/man/man1/ctrlpanel.1
+    /usr/local/bin/ctrlpanel completions bash > /usr/local/share/bash-completion/completions/ctrlpanel
+    # leave the temporary directory before deleting it
+    cd /
+    rm -rf "$d"

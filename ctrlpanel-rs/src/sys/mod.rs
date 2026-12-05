@@ -1,0 +1,34 @@
+//! Collectors for every view, and the plan builders for changing things (startup, interfaces,
+//! accounts, fstab, packages, firewall rules, apps, preload). Nothing in here changes the
+//! system: changes are plans that the engine previews and applies. The exceptions are small
+//! and on purpose: `apps::prepare` creates sshd's empty runtime directory (as systemd would) so
+//! its checks can run, and `ifaces` stages a copy of /etc/netplan in a temporary directory.
+
+// Installed server software found from what systemd runs, with its configuration files.
+pub mod apps;
+// Network interface configuration through whichever tool owns each interface.
+pub mod ifaces;
+// The timer that undoes a change by itself unless it is kept in time.
+pub mod keep;
+// Accounts, /etc/fstab, packages and firewall rules, through the system's own tools.
+pub mod manage;
+// Kernel internals: version, command line, taint, security modules, lockdown.
+pub mod kernel;
+// Kernel modules: loaded, loadable, and the configuration that decides it.
+pub mod modules;
+// Interfaces, addresses, routes, DNS and listening sockets.
+pub mod net;
+// Package manager adapters for apt, dnf and pacman.
+pub mod packages;
+// What the dynamic linker loads besides a program's own libraries.
+pub mod preload;
+// /proc readers: CPU, memory, load, processes.
+pub mod proc;
+// Everything that starts automatically, and how to change it.
+pub mod startup;
+// Block devices, mounts and disk usage.
+pub mod storage;
+// Units, timers, unit details and the journal.
+pub mod systemd;
+// Accounts, groups and sudo rules.
+pub mod users;

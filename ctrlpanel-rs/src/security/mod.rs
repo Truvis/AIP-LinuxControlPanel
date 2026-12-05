@@ -1,0 +1,1794 @@
+//! Hardening audit and fixes.
+//!
+//! Every check is audit-first: it reports what it found, why it matters, what a fix could
+//! break, and where the requirement comes from (CIS control numbers, DISA STIG IDs,
+//! ComplianceAsCode rule IDs, KSPP). A fix is a [`Plan`] for the change engine, so it is
+//! previewed with a diff, backed up, validated (`sshd -t`, `visudo -c`), verified
+//! (`sshd -T`), recorded, and can be rolled back.
+//!
+//! Detection goes through [`Ctx`], which caches command output and reads files through a
+//! root directory, so the test suite can run every check against a temporary tree with
+//! scripted command output.
+
+// The checks themselves: id, title, kind, references.
+pub mod catalog;
+// The detectors and fixes of the Custom checks.
+pub mod checks;
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::Serialize;
+
+use crate::distro::Family;
+use crate::engine::{owned, sysctl_path, Plan, Step};
+use crate::fsys::{lookup_id, name_of, Root};
+use crate::sys::packages;
+use crate::util::{bin_path, run, sanitize, which, Output};
+
+// ------------------------------------------------------------------------------- types
+
+/// How much a failing check matters; it also weights the score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+}
+
+impl Severity {
+    /// The name shown in tables and JSON.
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+        }
+    }
+
+    /// The check's weight in the score: low 1, medium 2, high 3.
+    pub fn weight(self) -> u32 {
+        match self {
+            Severity::Low => 1,
+            Severity::Medium => 2,
+            Severity::High => 3,
+        }
+    }
+}
+
+/// The result of one check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// The system does what the check asks.
+    Pass,
+    /// It doesn't.
+    Fail,
+    /// Partly: right now but not at boot (or the reverse), or only some of the items.
+    Warn,
+    /// The check doesn't apply here (another family, not installed, a container's host setting).
+    Na,
+    /// Reported, not judged.
+    Info,
+    /// It couldn't be checked (it needs root, or a tool failed).
+    Error,
+}
+
+impl Status {
+    /// The label shown in the audit list.
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Pass => "PASS",
+            Status::Fail => "FAIL",
+            Status::Warn => "WARN",
+            Status::Na => "N/A",
+            Status::Info => "INFO",
+            Status::Error => "ERROR",
+        }
+    }
+
+    /// How serious it is, for picking the worst of several results: fail, error, warn, info, pass,
+    /// then N/A.
+    pub fn rank(self) -> u8 {
+        match self {
+            Status::Fail => 5,
+            Status::Error => 4,
+            Status::Warn => 3,
+            Status::Info => 2,
+            Status::Pass => 1,
+            Status::Na => 0,
+        }
+    }
+}
+
+/// The groups the audit list is divided into, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Kernel,
+    Network,
+    Ssh,
+    Files,
+    Modules,
+    Services,
+    Logging,
+    Accounts,
+    Mounts,
+    Boot,
+    Updates,
+    Integrity,
+}
+
+impl Category {
+    /// Short name for tables.
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Kernel => "Kernel",
+            Category::Network => "Network",
+            Category::Ssh => "SSH",
+            Category::Files => "Files",
+            Category::Modules => "Modules",
+            Category::Services => "Services",
+            Category::Logging => "Logging",
+            Category::Accounts => "Accounts",
+            Category::Mounts => "Mounts",
+            Category::Boot => "Boot",
+            Category::Updates => "Updates",
+            Category::Integrity => "Integrity",
+        }
+    }
+
+    /// The heading for the group.
+    pub fn title(self) -> &'static str {
+        match self {
+            Category::Kernel => "Kernel",
+            Category::Network => "Network stack",
+            Category::Ssh => "SSH server",
+            Category::Files => "File permissions",
+            Category::Modules => "Kernel modules",
+            Category::Services => "Services",
+            Category::Logging => "Logging and audit",
+            Category::Accounts => "Accounts and login",
+            Category::Mounts => "Mounts",
+            Category::Boot => "Boot",
+            Category::Updates => "Updates",
+            Category::Integrity => "Loader and rootkit indicators",
+        }
+    }
+}
+
+/// Where a requirement comes from. Empty fields mean "no mapping".
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Refs {
+    /// ComplianceAsCode rule ID(s).
+    pub cac: &'static str,
+    /// CIS Ubuntu Linux 24.04 LTS Benchmark v1.0.0 control number.
+    pub cis_u24: &'static str,
+    /// DISA Canonical Ubuntu 24.04 LTS STIG V1R6 ID.
+    pub stig_u24: &'static str,
+    /// CIS Red Hat Enterprise Linux 9 Benchmark v2.0.0 control number.
+    pub cis_r9: &'static str,
+    /// DISA Red Hat Enterprise Linux 9 STIG V2R10 ID.
+    pub stig_r9: &'static str,
+    /// CIS Debian Linux 12 Benchmark v1.1.0 control number.
+    pub cis_d12: &'static str,
+    /// Other sources: KSPP, vendor documentation.
+    pub other: &'static str,
+}
+
+impl Refs {
+    /// The references that are set, each with the name of its source, in display order.
+    pub fn list(&self) -> Vec<(&'static str, &'static str)> {
+        [
+            ("CIS Ubuntu 24.04 v1.0.0", self.cis_u24),
+            ("DISA STIG Ubuntu 24.04 V1R6", self.stig_u24),
+            ("CIS Debian 12 v1.1.0", self.cis_d12),
+            ("CIS RHEL 9 v2.0.0", self.cis_r9),
+            ("DISA STIG RHEL 9 V2R10", self.stig_r9),
+            ("ComplianceAsCode", self.cac),
+            ("Also", self.other),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
+    }
+}
+
+/// What value a setting must have.
+#[derive(Clone, Copy, Debug)]
+pub enum Want {
+    /// Equal, ignoring case.
+    Eq(&'static str),
+    /// Equal to one of these, ignoring case.
+    OneOf(&'static [&'static str]),
+    /// A number (or sshd time) at least this.
+    Ge(i64),
+    /// At most this.
+    Le(i64),
+    /// Within this inclusive range.
+    Between(i64, i64),
+    /// A umask at least as restrictive as this one (all of its bits set).
+    UmaskAtLeast(u32),
+    /// sshd MaxStartups start:rate:full, at most this permissive.
+    MaxStartups(u32, u32, u32),
+}
+
+impl Want {
+    /// Whether a value satisfies the requirement. A value that doesn't parse never does.
+    pub fn ok(&self, v: &str) -> bool {
+        let v = v.trim();
+        match *self {
+            Want::Eq(w) => v.eq_ignore_ascii_case(w),
+            Want::OneOf(ws) => ws.iter().any(|w| v.eq_ignore_ascii_case(w)),
+            Want::Ge(n) => parse_num(v).is_some_and(|x| x >= n),
+            Want::Le(n) => parse_num(v).is_some_and(|x| x <= n),
+            Want::Between(a, b) => parse_num(v).is_some_and(|x| (a..=b).contains(&x)),
+            Want::UmaskAtLeast(m) => u32::from_str_radix(v, 8).is_ok_and(|x| x & m == m),
+            Want::MaxStartups(s, r, f) => {
+                let p: Vec<u32> = v.split(':').filter_map(|x| x.parse().ok()).collect();
+                match p.as_slice() {
+                    // One number is a hard limit with no random early drop (sshd_config(5)): fine
+                    // when it is no larger than both start and full.
+                    [a] => *a <= s.min(f),
+                    [a, b, c] => *a <= s && *b >= r && *c <= f,
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// The requirement in words, for "want ..." in the findings.
+    pub fn describe(&self) -> String {
+        match *self {
+            Want::Eq(w) => w.to_string(),
+            Want::OneOf(ws) => ws.join(" or "),
+            Want::Ge(n) => format!(">= {n}"),
+            Want::Le(n) => format!("<= {n}"),
+            Want::Between(a, b) => format!("{a}..{b}"),
+            Want::UmaskAtLeast(m) => format!("{m:03o} or stricter"),
+            Want::MaxStartups(s, r, f) => format!("{s}:{r}:{f} or stricter"),
+        }
+    }
+}
+
+/// Integer, or an sshd time value such as `1m30s`.
+pub fn parse_num(v: &str) -> Option<i64> {
+    let v = v.trim();
+    if let Ok(n) = v.parse::<i64>() {
+        return Some(n);
+    }
+    // Otherwise sshd's time format (sshd_config(5), TIME FORMATS): numbers each followed by s, m,
+    // h, d or w, added up; a number without a unit at the end is seconds.
+    let (mut total, mut num) = (0i64, String::new());
+    for c in v.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else {
+            let n: i64 = num.parse().ok()?;
+            num.clear();
+            total += n * match c.to_ascii_lowercase() {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86400,
+                'w' => 604_800,
+                _ => return None,
+            };
+        }
+    }
+    if !num.is_empty() {
+        total += num.parse::<i64>().ok()?;
+    }
+    Some(total)
+}
+
+/// A Custom check's detector.
+pub type DetectFn = fn(&Ctx, &Check) -> Finding;
+/// A Custom check's fix: a plan, or why there is none.
+pub type FixFn = fn(&Ctx, &Check, &Finding) -> Result<Plan, String>;
+/// Returns a reason when the check doesn't apply to this machine.
+pub type GuardFn = fn(&Ctx) -> Option<String>;
+
+/// What a check looks at. Most checks are one of the common kinds, which share a detector
+/// and a fix here; the rest are Custom, with their own in checks.rs.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    /// Kernel parameters: each key must satisfy `want` both now (/proc/sys) and at boot
+    /// (sysctl.d); the fix sets `set`.
+    Sysctl { keys: &'static [&'static str], want: Want, set: &'static str },
+    /// One sshd keyword's effective value; the fix sets `set`.
+    Sshd { key: &'static str, want: Want, set: &'static str },
+    /// An sshd algorithm list (Ciphers, MACs, KexAlgorithms...) with none of `weak` enabled; the
+    /// fix removes them from the effective list.
+    SshdAlgos { key: &'static str, weak: &'static [&'static str] },
+    /// Files (wildcards allowed in the last component): owned by root, no mode bits beyond `max`,
+    /// group one of `groups` (any group when it is empty).
+    Files { paths: &'static [&'static str], max: u32, groups: &'static [&'static str] },
+    /// Kernel modules that must not be loadable.
+    Modules { names: &'static [&'static str] },
+    /// Units that must be disabled and stopped, if they are installed.
+    ServiceOff { units: &'static [&'static str] },
+    /// Packages that must not be installed, named per family.
+    PkgAbsent { debian: &'static [&'static str], rhel: &'static [&'static str], arch: &'static [&'static str] },
+    /// A setting in /etc/login.defs; the fix sets `set`.
+    LoginDefs { key: &'static str, want: Want, set: &'static str },
+    /// Anything else: its own detector, and a fix if it has one.
+    Custom { detect: DetectFn, fix: Option<FixFn> },
+}
+
+/// One hardening check, as listed in the catalog.
+#[derive(Clone)]
+pub struct Check {
+    /// The stable name used on the command line (`ctrlpanel fix ID`) and in the change history.
+    pub id: &'static str,
+    /// What a passing system does, in a few words.
+    pub title: &'static str,
+    /// Its group in the audit list.
+    pub category: Category,
+    /// How much a failure matters.
+    pub severity: Severity,
+    /// What it looks at, and so how it is detected and fixed.
+    pub kind: Kind,
+    /// Why it matters, in a sentence or two.
+    pub why: &'static str,
+    /// What the fix could break; shown first in the preview. Empty when nothing is expected to.
+    pub risk: &'static str,
+    /// Where the requirement comes from.
+    pub refs: Refs,
+    /// Empty means every family.
+    pub families: &'static [Family],
+    /// Decides whether the check applies to this machine at all.
+    pub guard: Option<GuardFn>,
+    /// False for fixes with lockout or breakage risk: they are never part of a bulk selection.
+    pub bulk: bool,
+}
+
+impl Check {
+    /// A check with no risk note and no references, for every family, without a guard, and safe
+    /// in bulk; the methods below change that, builder style.
+    pub fn new(id: &'static str, title: &'static str, category: Category, severity: Severity, kind: Kind, why: &'static str) -> Check {
+        Check { id, title, category, severity, kind, why, risk: "", refs: Refs::default(), families: &[], guard: None, bulk: true }
+    }
+
+    /// What the fix could break.
+    pub fn risk(mut self, r: &'static str) -> Check {
+        self.risk = r;
+        self
+    }
+
+    /// Where the requirement comes from.
+    pub fn refs(mut self, r: Refs) -> Check {
+        self.refs = r;
+        self
+    }
+
+    /// Only these families; the others report N/A.
+    pub fn only(mut self, f: &'static [Family]) -> Check {
+        self.families = f;
+        self
+    }
+
+    /// A test that can say the check doesn't apply here.
+    pub fn guard(mut self, g: GuardFn) -> Check {
+        self.guard = Some(g);
+        self
+    }
+
+    /// Keep the fix out of bulk selections (`fix --failed`, "fix all"): it has to be chosen alone.
+    pub fn single(mut self) -> Check {
+        self.bulk = false;
+        self
+    }
+
+    /// Every kind has a fix except a Custom check without one.
+    pub fn has_fix(&self) -> bool {
+        !matches!(self.kind, Kind::Custom { fix: None, .. })
+    }
+}
+
+/// What a check found.
+#[derive(Clone, Debug, Serialize)]
+pub struct Finding {
+    /// The verdict.
+    pub status: Status,
+    /// One line saying why.
+    pub detail: String,
+    /// The specific settings, files or units behind the verdict, one per line.
+    pub items: Vec<String>,
+}
+
+impl Finding {
+    /// A finding. Its text is sanitized: it often quotes file content or command output, and it
+    /// is drawn on the terminal.
+    pub fn new(status: Status, detail: impl Into<String>) -> Finding {
+        Finding { status, detail: sanitize(&detail.into()), items: Vec::new() }
+    }
+    pub fn pass(d: impl Into<String>) -> Finding {
+        Finding::new(Status::Pass, d)
+    }
+    pub fn fail(d: impl Into<String>) -> Finding {
+        Finding::new(Status::Fail, d)
+    }
+    pub fn warn(d: impl Into<String>) -> Finding {
+        Finding::new(Status::Warn, d)
+    }
+    pub fn na(d: impl Into<String>) -> Finding {
+        Finding::new(Status::Na, d)
+    }
+    pub fn info(d: impl Into<String>) -> Finding {
+        Finding::new(Status::Info, d)
+    }
+    pub fn error(d: impl Into<String>) -> Finding {
+        Finding::new(Status::Error, d)
+    }
+    /// Attach the items (sanitized too).
+    pub fn items(mut self, v: Vec<String>) -> Finding {
+        self.items = v.iter().map(|s| sanitize(s)).collect();
+        self
+    }
+}
+
+/// Whether to offer a fix: the check fails or warns, and it has an automatic fix.
+pub fn fixable(c: &Check, f: &Finding) -> bool {
+    matches!(f.status, Status::Fail | Status::Warn) && c.has_fix()
+}
+
+// ------------------------------------------------------------------------------- context
+
+/// What checks read: files under `root`, cached command output (or scripted output in
+/// tests), and pending writes from earlier fixes in the same batch (`overlay`).
+pub struct Ctx {
+    /// Where files are read: `/`, or a temporary tree in the tests.
+    pub root: Root,
+    /// The distribution family, which picks package names, unit names and tools.
+    pub family: Family,
+    /// Running as root; scripted contexts claim to be.
+    pub is_root: bool,
+    /// Inside a container: kernel parameters, modules and the clock belong to the host.
+    pub in_container: bool,
+    /// What systemd-detect-virt reports ("none", "kvm", "lxc"...).
+    pub virt: String,
+    /// Scripted command output for the tests, by "argv joined by spaces".
+    fake: Option<HashMap<String, Output>>,
+    /// Command output by "argv joined by spaces": each command runs once per context.
+    cache: RefCell<HashMap<String, Output>>,
+    /// File contents written by the fixes planned so far in this batch; reads see these first.
+    overlay: RefCell<HashMap<String, String>>,
+    /// The installed package names, read on first use.
+    installed: OnceCell<HashSet<String>>,
+    /// The effective sshd settings, read on first use.
+    sshd: OnceCell<Result<Sshd, String>>,
+    /// The file system walk that several file checks share, done on first use.
+    pub(crate) scan: OnceCell<checks::FsScan>,
+}
+
+impl Ctx {
+    /// The context for the running system: real files and commands.
+    pub fn system(family: Family) -> Ctx {
+        let mut c = Ctx::blank(Root::default(), family, crate::util::is_root(), None);
+        c.detect_virt();
+        c
+    }
+
+    #[cfg(test)]
+    /// For tests: files come from `root`, commands from `cmds` ("argv joined by spaces",
+    /// exit code, stdout); anything else is "command not found".
+    pub fn fake(root: Root, family: Family, cmds: &[(&str, i32, &str)]) -> Ctx {
+        let map = cmds.iter().map(|(k, code, out)| (k.to_string(), Output { code: *code, out: out.to_string(), err: String::new() })).collect();
+        let mut c = Ctx::blank(root, family, true, Some(map));
+        c.detect_virt();
+        c
+    }
+
+    /// A context with empty caches.
+    fn blank(root: Root, family: Family, is_root: bool, fake: Option<HashMap<String, Output>>) -> Ctx {
+        Ctx {
+            root,
+            family,
+            is_root,
+            in_container: false,
+            virt: String::new(),
+            fake,
+            cache: RefCell::default(),
+            overlay: RefCell::default(),
+            installed: OnceCell::new(),
+            sshd: OnceCell::new(),
+            scan: OnceCell::new(),
+        }
+    }
+
+    /// Fill in `virt` and `in_container`: from the system's own detection, or in tests from the
+    /// scripted systemd-detect-virt output.
+    fn detect_virt(&mut self) {
+        if self.fake.is_none() {
+            self.virt = crate::util::virt();
+            self.in_container = crate::util::container_kind().is_some();
+            return;
+        }
+        self.virt = self.cmd(&["systemd-detect-virt"]).out.trim().to_string();
+        let c = self.cmd(&["systemd-detect-virt", "--container"]);
+        let kind = c.out.trim();
+        self.in_container = c.ok() && !kind.is_empty() && kind != "none";
+    }
+
+    /// Commands are scripted: this is a test.
+    pub fn is_fake(&self) -> bool {
+        self.fake.is_some()
+    }
+
+    /// Absolute path of a binary (scripted commands use bare names).
+    pub fn bin(&self, name: &str) -> String {
+        if self.fake.is_some() { name.to_string() } else { bin_path(name) }
+    }
+
+    /// Run a command once per context: the output is cached by the argument list, so checks that
+    /// ask the same thing share one run. In tests the output comes from the script, and anything
+    /// unscripted is "command not found" (exit 127, as from a shell).
+    pub fn cmd(&self, argv: &[&str]) -> Output {
+        let key = argv.join(" ");
+        if let Some(o) = self.cache.borrow().get(&key) {
+            return o.clone();
+        }
+        let o = match &self.fake {
+            Some(f) => f.get(&key).cloned().unwrap_or_else(|| Output { code: 127, out: String::new(), err: format!("{}: command not found", argv[0]) }),
+            None => run(argv),
+        };
+        self.cache.borrow_mut().insert(key, o.clone());
+        o
+    }
+
+    /// Whether a program is available (in tests: whether any scripted command runs it).
+    pub fn have(&self, bin: &str) -> bool {
+        match &self.fake {
+            Some(f) => f.keys().any(|k| k.split(' ').next().is_some_and(|b| b == bin || b.ends_with(&format!("/{bin}")))),
+            None => which(bin),
+        }
+    }
+
+    /// A file's content as the fixes planned so far would leave it, else as it is on disk.
+    pub fn file(&self, path: &str) -> Option<String> {
+        if let Some(c) = self.overlay.borrow().get(path) {
+            return Some(c.clone());
+        }
+        self.root.read_string(path)
+    }
+
+    /// Whether a file exists, counting the files the planned fixes would create.
+    pub fn exists(&self, path: &str) -> bool {
+        self.overlay.borrow().contains_key(path) || self.root.exists(path)
+    }
+
+    /// A directory's entries, sorted, plus files the planned fixes would create in it.
+    pub fn list(&self, dir: &str) -> Vec<String> {
+        let mut names: BTreeSet<String> = self.root.list(dir).into_iter().collect();
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        for p in self.overlay.borrow().keys() {
+            if let Some(n) = p.strip_prefix(&prefix)
+                && !n.contains('/')
+            {
+                names.insert(n.to_string());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Paths matching a pattern with `*`/`?` in the last component only.
+    pub fn glob(&self, pattern: &str) -> Vec<String> {
+        let (dir, pat) = pattern.rsplit_once('/').unwrap_or(("", pattern));
+        // No wildcard in it: the pattern is a plain path.
+        if !pat.contains(['*', '?']) {
+            return if self.exists(pattern) { vec![pattern.to_string()] } else { vec![] };
+        }
+        let base = if dir.is_empty() { "/" } else { dir };
+        self.list(base).into_iter().filter(|n| glob_match(pat, n)).map(|n| format!("{dir}/{n}")).collect()
+    }
+
+    /// Record a fix's writes in the overlay, so the checks and fixes after it in the same batch
+    /// build on them.
+    pub fn absorb(&self, plan: &Plan) {
+        for s in &plan.steps {
+            if let Step::Write { path, content, .. } = s {
+                self.overlay.borrow_mut().insert(path.clone(), content.clone());
+            }
+        }
+    }
+
+    /// The installed package names, read once; architecture suffixes (`:amd64`) are dropped.
+    pub fn installed(&self) -> &HashSet<String> {
+        self.installed.get_or_init(|| {
+            let Some(argv) = packages::installed_argv(self.family) else { return HashSet::new() };
+            let o = self.cmd(&argv);
+            packages::parse_installed(self.family, &o.out).into_iter().map(|(n, _)| n.split(':').next().unwrap_or("").to_string()).collect()
+        })
+    }
+
+    /// The first uid of regular accounts: UID_MIN from /etc/login.defs, 1000 when it isn't set.
+    pub fn uid_min(&self) -> u32 {
+        self.file("/etc/login.defs")
+            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("UID_MIN")?.trim().parse().ok()))
+            .unwrap_or(1000)
+    }
+
+    /// The effective sshd settings, read once (see `sshd_effective`).
+    pub fn sshd(&self) -> &Result<Sshd, String> {
+        self.sshd.get_or_init(|| sshd_effective(self))
+    }
+}
+
+/// Shell-style match with `*` and `?`, which never match `/`.
+pub fn glob_match(pattern: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pattern.chars().collect(), s.chars().collect());
+    // The classic backtracking matcher: i walks the pattern, j the text. `star` is the last *
+    // seen and `mark` the text position it is trying to cover; on a mismatch the * takes one more
+    // character (never a /) and matching resumes after it.
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None::<usize>, 0);
+    while j < s.len() {
+        if i < p.len() && ((p[i] == '?' && s[j] != '/') || p[i] == s[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(st) = star {
+            if s[mark] == '/' {
+                return false;
+            }
+            i = st + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == '*' {
+        i += 1;
+    }
+    i == p.len()
+}
+
+// ------------------------------------------------------------------------------- audit
+
+/// Run one check: N/A when it isn't for this family or its guard says it doesn't apply here;
+/// otherwise its kind's detector decides.
+pub fn evaluate(ctx: &Ctx, c: &Check) -> Finding {
+    if !c.families.is_empty() && !c.families.contains(&ctx.family) {
+        return Finding::na(format!("not used on the {}", ctx.family.label()));
+    }
+    if let Some(g) = c.guard
+        && let Some(why) = g(ctx)
+    {
+        return Finding::na(why);
+    }
+    match c.kind {
+        Kind::Sysctl { keys, want, .. } => detect_sysctl(ctx, keys, want),
+        Kind::Sshd { key, want, .. } => detect_sshd(ctx, key, want),
+        Kind::SshdAlgos { key, weak } => detect_algos(ctx, key, weak),
+        Kind::Files { paths, max, groups } => detect_files(ctx, paths, max, groups),
+        Kind::Modules { names } => detect_modules(ctx, names),
+        Kind::ServiceOff { units } => detect_services_off(ctx, units),
+        Kind::PkgAbsent { debian, rhel, arch } => detect_pkgs_absent(ctx, pkg_names(ctx.family, debian, rhel, arch)),
+        Kind::LoginDefs { key, want, .. } => detect_login_defs(ctx, key, want),
+        Kind::Custom { detect, .. } => detect(ctx, c),
+    }
+}
+
+/// Run every check of the catalog, in order; the findings line up with the checks.
+pub fn audit(ctx: &Ctx, catalog: &[Check]) -> Vec<Finding> {
+    catalog.iter().map(|c| evaluate(ctx, c)).collect()
+}
+
+/// Weighted by severity; a warning counts half. None when nothing was scored.
+pub fn score(catalog: &[Check], findings: &[Finding]) -> Option<u32> {
+    let (mut got, mut max) = (0u32, 0u32);
+    for (c, f) in catalog.iter().zip(findings) {
+        // Doubled, so that half of a weight is still a whole number. N/A, info and error don't count
+        // either way.
+        let w = c.severity.weight() * 2;
+        match f.status {
+            Status::Pass => {
+                got += w;
+                max += w;
+            }
+            Status::Warn => {
+                got += w / 2;
+                max += w;
+            }
+            Status::Fail => max += w,
+            _ => {}
+        }
+    }
+    // A percentage, rounded to the nearest whole number.
+    (max > 0).then(|| (got * 100 + max / 2) / max)
+}
+
+// ------------------------------------------------------------------------------- fixes
+
+/// One plan for all selected checks that currently fail or warn. Each fix is built against
+/// the files as the earlier fixes in the batch leave them, so fixes that touch the same
+/// file (two sysctls, two sshd keywords) merge into a single write.
+pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
+    if !ctx.is_root {
+        return Err("fixes need root, previews too (they read files only root can read, such as sshd -T and the sudoers files): run ctrlpanel with sudo".into());
+    }
+    let mut parts = Vec::new();
+    for c in selected {
+        // Evaluated now, after the fixes before it were absorbed: a check that an earlier fix in the
+        // batch already satisfies is skipped.
+        let f = evaluate(ctx, c);
+        if !fixable(c, &f) {
+            // One check chosen on its own gets a reason; in a batch, checks with nothing to fix are
+            // skipped quietly.
+            if selected.len() == 1 {
+                return Err(match f.status {
+                    Status::Fail | Status::Warn => "no automatic fix for this check: follow the guidance in its details".into(),
+                    s => format!("nothing to fix: the check reports {}", s.label()),
+                });
+            }
+            continue;
+        }
+        let mut p = fix_one(ctx, c, &f).map_err(|e| format!("{}: {e}", c.id))?;
+        p.title = format!("Fix: {}", c.title);
+        p.source = c.id.to_string();
+        if !c.risk.is_empty() {
+            p.notes.insert(0, format!("{}: {}", c.id, c.risk));
+        }
+        // The fixes after this one build on its files.
+        ctx.absorb(&p);
+        parts.push(p);
+    }
+    match parts.len() {
+        0 => Err("nothing to fix: the selected checks already pass".into()),
+        1 => Ok(coalesce(parts.remove(0))),
+        // Several fixes become one plan: their steps in order, each `after` command and note once,
+        // and the lockout guard if any fix has one.
+        n => {
+            let mut plan = Plan::new(format!("Fix {n} hardening checks"), parts.iter().map(|p| p.source.clone()).collect::<Vec<_>>().join(","));
+            for p in parts {
+                plan.steps.extend(p.steps);
+                for a in p.after {
+                    if !plan.after.contains(&a) {
+                        plan.after.push(a);
+                    }
+                }
+                for n in p.notes {
+                    if !plan.notes.contains(&n) {
+                        plan.notes.push(n);
+                    }
+                }
+                if p.keep.is_some() {
+                    plan.keep = p.keep;
+                }
+            }
+            Ok(coalesce(plan))
+        }
+    }
+}
+
+/// Several writes to one path become one write (the final content, at the first position),
+/// and repeated validation steps run once.
+fn coalesce(mut plan: Plan) -> Plan {
+    let mut out: Vec<Step> = Vec::new();
+    let mut first: HashMap<String, usize> = HashMap::new();
+    for s in plan.steps.drain(..) {
+        match &s {
+            Step::Write { path, .. } => match first.get(path) {
+                // A later write to a path replaces the earlier one in place: it was built on the overlay, so
+                // its content already includes the earlier fix.
+                Some(&i) => out[i] = s,
+                None => {
+                    first.insert(path.clone(), out.len());
+                    out.push(s);
+                }
+            },
+            // Identical checks, verifications and mkdirs run once.
+            Step::Check { .. } | Step::Verify { .. } | Step::Mkdir { .. } if out.contains(&s) => {}
+            _ => out.push(s),
+        }
+    }
+    plan.steps = out;
+    plan
+}
+
+/// The fix for one check, from its kind.
+fn fix_one(ctx: &Ctx, c: &Check, f: &Finding) -> Result<Plan, String> {
+    match c.kind {
+        Kind::Sysctl { keys, want, set } => fix_sysctl(ctx, keys, want, set),
+        Kind::Sshd { key, set, .. } => fix_sshd(ctx, &[(key, set.to_string())]),
+        Kind::SshdAlgos { key, weak } => fix_algos(ctx, key, weak),
+        Kind::Files { paths, max, groups } => fix_files(ctx, paths, max, groups),
+        Kind::Modules { names } => fix_modules(ctx, names),
+        Kind::ServiceOff { units } => fix_services_off(ctx, units),
+        Kind::PkgAbsent { debian, rhel, arch } => fix_pkgs_absent(ctx, pkg_names(ctx.family, debian, rhel, arch)),
+        Kind::LoginDefs { key, set, .. } => fix_login_defs(ctx, key, set),
+        Kind::Custom { fix: Some(fx), .. } => fx(ctx, c, f),
+        Kind::Custom { fix: None, .. } => Err("no automatic fix".into()),
+    }
+}
+
+/// The more serious of two statuses (see [`Status::rank`]).
+fn worst(a: Status, b: Status) -> Status {
+    if b.rank() > a.rank() { b } else { a }
+}
+
+// ------------------------------------------------------------------------------- sysctl
+
+/// ctrlpanel's own sysctl.d file. systemd-sysctl applies every file in name order and the last
+/// one to set a key wins, so the 99-zz- prefix puts these settings after the distribution's.
+pub const SYSCTL_FILE: &str = "/etc/sysctl.d/99-zz-ctrlpanel-hardening.conf";
+/// The directories systemd-sysctl reads, highest precedence first (sysctl.d(5)); /lib/sysctl.d
+/// is for systems without a merged /usr.
+const SYSCTL_DIRS: [&str; 5] = ["/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"];
+/// Settings the kernel won't switch back without a reboot.
+const ONE_WAY: [&str; 3] = ["kernel.kexec_load_disabled", "kernel.unprivileged_bpf_disabled", "kernel.modules_disabled"];
+
+/// The value in effect now, from /proc/sys, with runs of whitespace (the tabs between several
+/// numbers) as single spaces; None when this kernel doesn't have the parameter.
+pub fn sysctl_runtime(ctx: &Ctx, key: &str) -> Option<String> {
+    ctx.root.read_string(&sysctl_path(key)).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// sysctl.d files in the order systemd-sysctl applies them: one file per name (the first
+/// directory wins), sorted by name. /etc/sysctl.conf counts where a symlink brings it in.
+pub fn sysctl_files(ctx: &Ctx) -> Vec<String> {
+    // One entry per file name, the first directory's copy winning, iterated in name order.
+    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    for dir in SYSCTL_DIRS {
+        for n in ctx.list(dir).into_iter().filter(|n| n.ends_with(".conf")) {
+            by_name.entry(n.clone()).or_insert_with(|| format!("{dir}/{n}"));
+        }
+    }
+    by_name.into_values().collect()
+}
+
+/// sysctl.d(5) key: a leading '/' form is kept, a dotted form has '.' and '/' swapped.
+fn sysctl_norm(k: &str) -> String {
+    let k = k.trim();
+    match k.find(['.', '/']) {
+        Some(i) if k.as_bytes()[i] == b'/' => k.to_string(),
+        _ => k.chars().map(|c| if c == '.' { '/' } else if c == '/' { '.' } else { c }).collect(),
+    }
+}
+
+/// The value systemd-sysctl will apply at boot, and the file it comes from. Explicit
+/// assignments beat glob patterns; otherwise the last assignment wins.
+pub fn sysctl_persisted(ctx: &Ctx, key: &str) -> Option<(String, String)> {
+    let target = sysctl_norm(key);
+    let (mut explicit, mut globbed, mut excluded) = (None, None, false);
+    for f in sysctl_files(ctx) {
+        let Some(text) = ctx.file(&f) else { continue };
+        for raw in text.lines() {
+            let line = raw.trim();
+            // Comments start with # or ; (sysctl.d(5)).
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            // A leading -: with a value, a failure to set it is ignored (it is still an assignment);
+            // without one, it excludes the key from glob assignments.
+            let (neg, line) = match line.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, line),
+            };
+            match line.split_once('=') {
+                None => {
+                    if neg && sysctl_norm(line) == target {
+                        excluded = true;
+                    }
+                }
+                Some((k, v)) => {
+                    let k = sysctl_norm(k);
+                    let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if k.contains(['*', '?']) {
+                        if glob_match(&k, &target) {
+                            globbed = Some((v, f.clone()));
+                        }
+                    } else if k == target {
+                        explicit = Some((v, f.clone()));
+                    }
+                }
+            }
+        }
+    }
+    // The last explicit assignment beats any glob; a glob only counts when no -key line
+    // excluded this key.
+    explicit.or(if excluded { None } else { globbed })
+}
+
+/// Whether /proc/sys is writable here. Containers usually mount it read-only, and then only
+/// the host can change kernel parameters.
+fn proc_sys_writable(ctx: &Ctx, key: &str) -> bool {
+    if ctx.is_fake() {
+        return true;
+    }
+    let p = ctx.root.p(&sysctl_path(key));
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else { return false };
+    // SAFETY: zeroed statvfs is a valid out-parameter; c is NUL-terminated.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0) && st.f_flag & libc::ST_RDONLY == 0
+}
+
+/// Each key now (/proc/sys) and at boot (sysctl.d): pass when both are right or the default is
+/// right and nothing overrides it, warn when now and boot disagree, fail when the value in
+/// effect is wrong and the boot configuration doesn't put it right either.
+fn detect_sysctl(ctx: &Ctx, keys: &[&str], want: Want) -> Finding {
+    let mut status = Status::Pass;
+    let mut items = Vec::new();
+    let (mut missing, mut hosted) = (0, 0);
+    for key in keys {
+        let Some(rt) = sysctl_runtime(ctx, key) else {
+            missing += 1;
+            continue;
+        };
+        // A read-only /proc/sys in a container: the host decides, so the key isn't judged here.
+        if ctx.in_container && !proc_sys_writable(ctx, key) {
+            hosted += 1;
+            continue;
+        }
+        let pers = sysctl_persisted(ctx, key);
+        let w = want.describe();
+        // (is the value now right?, what sysctl.d sets at boot): a value set only at runtime is lost
+        // at the next reboot, and a good boot value that isn't in effect was changed after boot.
+        let (st, msg) = match (want.ok(&rt), &pers) {
+            (true, None) => (Status::Pass, format!("{key} = {rt} (default, not pinned in sysctl.d)")),
+            (true, Some((v, f))) if want.ok(v) => (Status::Pass, format!("{key} = {rt} (set in {f})")),
+            (true, Some((v, f))) => (Status::Warn, format!("{key} = {rt} now, but {f} sets {v} at boot")),
+            (false, Some((v, f))) if want.ok(v) => (Status::Warn, format!("{key} = {rt}, although {f} sets {v}: changed after boot")),
+            (false, Some((v, f))) => (Status::Fail, format!("{key} = {rt}, want {w} ({f} sets {v})")),
+            (false, None) => (Status::Fail, format!("{key} = {rt}, want {w}")),
+        };
+        status = worst(status, st);
+        items.push(msg);
+    }
+    if items.is_empty() {
+        return if hosted > 0 {
+            Finding::na("kernel parameters belong to the container host (read-only here)")
+        } else {
+            Finding::na(format!("{} not present in this kernel", if missing > 1 { "parameters" } else { "parameter" }))
+        };
+    }
+    let detail = if items.len() == 1 {
+        items[0].clone()
+    } else {
+        // Counted from the messages above: the ones that want something, or disagree with the boot
+        // value.
+        let bad = items.iter().filter(|i| i.contains("want") || i.contains(" now, but") || i.contains("changed after boot")).count();
+        if bad == 0 { format!("all {} settings ok", items.len()) } else { format!("{bad} of {} settings need attention", items.len()) }
+    };
+    Finding::new(status, detail).items(items)
+}
+
+/// The KEY = VALUE lines of one sysctl.d file, without comments and blank lines.
+fn parse_sysctl_file(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect()
+}
+
+/// Pin each key in ctrlpanel's sysctl.d file and set it now. A key that is right now and at
+/// boot is left out. A ONE_WAY key is set with `sysctl -w`, which no rollback can undo; with a
+/// read-only /proc/sys only the file changes. The file is rewritten whole, with every key it
+/// held before.
+fn fix_sysctl(ctx: &Ctx, keys: &[&str], want: Want, set: &str) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    let before = parse_sysctl_file(&ctx.file(SYSCTL_FILE).unwrap_or_default());
+    let mut entries = before.clone();
+    for key in keys {
+        let Some(rt) = sysctl_runtime(ctx, key) else { continue };
+        let writable = proc_sys_writable(ctx, key);
+        if ctx.in_container && !writable {
+            continue;
+        }
+        // Nothing set at boot (so the default applies), or a good boot value.
+        let pers_ok = sysctl_persisted(ctx, key).is_none_or(|(v, _)| want.ok(&v));
+        if want.ok(&rt) && pers_ok {
+            continue;
+        }
+        // Pinned in the file whenever now or boot is wrong; the running value changes only if it is
+        // wrong too.
+        entries.insert(key.to_string(), set.to_string());
+        if want.ok(&rt) {
+            continue;
+        }
+        if !writable {
+            plan.notes.push(format!("{key}: /proc/sys is read-only here, so only the boot-time value changes"));
+        } else if ONE_WAY.contains(key) {
+            plan.steps.push(Step::Run { argv: owned(&[&ctx.bin("sysctl"), "-w", &format!("{key}={set}")]), undo: None });
+            plan.notes.push(format!("{key} = {set} can't be switched back until the next reboot; a rollback restores only the file"));
+        } else {
+            plan.steps.push(Step::Sysctl { key: key.to_string(), value: set.to_string() });
+        }
+    }
+    if entries == before && plan.steps.is_empty() {
+        return Err("nothing to change".into());
+    }
+    let mut content = String::from(
+        "# Managed by ctrlpanel: kernel hardening settings from `ctrlpanel fix`.\n\
+         # The name sorts after the distro defaults (99-zz-), so these values win at boot.\n\
+         # Delete a line, or roll the change back in ctrlpanel, to return to the default.\n",
+    );
+    for (k, v) in &entries {
+        content.push_str(&format!("{k} = {v}\n"));
+    }
+    plan.steps.insert(0, Step::Write { path: SYSCTL_FILE.into(), content: content.clone(), mode: 0o644 });
+    // Make sure nothing applied later at boot overrides the new file.
+    ctx.overlay.borrow_mut().insert(SYSCTL_FILE.into(), content);
+    for key in keys {
+        if let Some((v, f)) = sysctl_persisted(ctx, key)
+            && f != SYSCTL_FILE
+            && entries.contains_key(*key)
+        {
+            plan.notes.push(format!("{f} is applied later at boot and sets {key} = {v}; change it there too"));
+        }
+    }
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- sshd
+
+/// The effective sshd settings, keywords in lower case.
+pub struct Sshd {
+    /// Keyword to value. A keyword that `sshd -T` prints more than once (port, listenaddress,
+    /// hostkey...) has its values joined with commas.
+    pub values: HashMap<String, String>,
+    /// Set when the values were read from the config files instead of `sshd -T`: they include
+    /// OpenSSH defaults and may miss files only root can read. Says why.
+    pub approximate: Option<String>,
+}
+
+/// OpenSSH's own defaults (sshd_config(5)) for the keywords the checks read. Used only when
+/// `sshd -T` can't run and the files don't set the keyword.
+const SSHD_DEFAULTS: [(&str, &str); 16] = [
+    ("permitrootlogin", "prohibit-password"),
+    ("permitemptypasswords", "no"),
+    ("x11forwarding", "no"),
+    ("maxauthtries", "6"),
+    ("logingracetime", "120"),
+    ("clientaliveinterval", "0"),
+    ("clientalivecountmax", "3"),
+    ("ignorerhosts", "yes"),
+    ("hostbasedauthentication", "no"),
+    ("loglevel", "INFO"),
+    ("maxstartups", "10:30:100"),
+    ("maxsessions", "10"),
+    ("gssapiauthentication", "no"),
+    ("permituserenvironment", "no"),
+    ("passwordauthentication", "yes"),
+    ("port", "22"),
+];
+
+/// The OpenSSH server is installed: its configuration or its binary is there.
+fn sshd_installed(ctx: &Ctx) -> bool {
+    ctx.exists("/etc/ssh/sshd_config") || ctx.exists("/usr/sbin/sshd")
+}
+
+/// Prefer `sshd -T` (root only): the effective configuration, after Includes, defaults and
+/// compiled-in settings. Otherwise approximate it from the files plus SSHD_DEFAULTS, and say
+/// why it is approximate.
+fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
+    if !sshd_installed(ctx) {
+        return Err("not installed".into());
+    }
+    let mut why = "run as root for the effective value".to_string();
+    if ctx.is_root {
+        // sshd -T as root needs its privilege-separation directory, which systemd creates as
+        // RuntimeDirectory= when the service starts. A socket-activated sshd that hasn't run
+        // yet (Ubuntu 22.10+) lacks it, so create it the same way: empty, 0755, on tmpfs.
+        if !ctx.is_fake() && !ctx.exists("/run/sshd") && std::fs::create_dir("/run/sshd").is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions("/run/sshd", std::fs::Permissions::from_mode(0o755));
+        }
+        let o = ctx.cmd(&[&ctx.bin("sshd"), "-T"]);
+        if o.ok() {
+            let mut values: HashMap<String, String> = HashMap::new();
+            for line in o.out.lines() {
+                if let Some((k, v)) = line.trim().split_once(' ') {
+                    values.entry(k.to_ascii_lowercase()).and_modify(|e| {
+                        e.push(',');
+                        e.push_str(v.trim());
+                    }).or_insert_with(|| v.trim().to_string());
+                }
+            }
+            return Ok(Sshd { values, approximate: None });
+        }
+        // Any other failure means the configuration itself is broken: report that rather than guess
+        // from the files.
+        if !o.err.contains("privilege separation") {
+            return Err(format!("sshd -T failed: {}", o.reason()));
+        }
+        why = format!("sshd -T failed: {}", o.reason());
+    }
+    let mut values = HashMap::new();
+    let mut stop = false;
+    parse_sshd_file(ctx, "/etc/ssh/sshd_config", &mut values, 0, &mut stop);
+    for (k, v) in SSHD_DEFAULTS {
+        values.entry(k.to_string()).or_insert_with(|| v.to_string());
+    }
+    Ok(Sshd { values, approximate: Some(why) })
+}
+
+/// Read the global section the way sshd does: the first value of each keyword wins, Include
+/// is followed in place (relative paths are under /etc/ssh, matches in sorted order), and the
+/// first Match ends the global settings (`stop`). Includes nest at most 4 deep here.
+fn parse_sshd_file(ctx: &Ctx, path: &str, map: &mut HashMap<String, String>, depth: usize, stop: &mut bool) {
+    if depth > 4 || *stop {
+        return;
+    }
+    let Some(text) = ctx.file(path) else { return };
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        // A keyword and its value are separated by whitespace or = (sshd_config(5)).
+        let (k, v) = match l.find(|c: char| c.is_whitespace() || c == '=') {
+            Some(i) => (l[..i].to_ascii_lowercase(), l[i + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == '=').trim()),
+            None => continue,
+        };
+        match k.as_str() {
+            // What follows a Match applies only to some connections.
+            "match" => {
+                *stop = true;
+                return;
+            }
+            "include" => {
+                for pat in v.split_whitespace() {
+                    let pat = if pat.starts_with('/') { pat.to_string() } else { format!("/etc/ssh/{pat}") };
+                    let mut files = ctx.glob(&pat);
+                    files.sort();
+                    for f in files {
+                        parse_sshd_file(ctx, &f, map, depth + 1, stop);
+                        if *stop {
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {
+                // The first value wins; quotes around it are dropped.
+                map.entry(k).or_insert_with(|| v.trim_matches('"').to_string());
+            }
+        }
+    }
+}
+
+/// One keyword's effective value against what the check wants. A value read from the files is
+/// marked as approximate.
+fn detect_sshd(ctx: &Ctx, key: &str, want: Want) -> Finding {
+    let s = match ctx.sshd() {
+        Ok(s) => s,
+        Err(e) if e == "not installed" => return Finding::na("the OpenSSH server is not installed"),
+        Err(e) => return Finding::error(e.clone()),
+    };
+    let lk = key.to_ascii_lowercase();
+    let suffix = s.approximate.as_ref().map(|w| format!(" (from the config files; {w})")).unwrap_or_default();
+    match s.values.get(&lk) {
+        Some(v) if want.ok(v) => Finding::pass(format!("{key} {v}{suffix}")),
+        Some(v) => Finding::fail(format!("{key} {v}, want {}{suffix}", want.describe())),
+        None => Finding::error(format!("sshd didn't report {key}")),
+    }
+}
+
+/// No algorithm on the weak list may be enabled. The default lists depend on how OpenSSH was
+/// built, so without `sshd -T` this can't be judged.
+fn detect_algos(ctx: &Ctx, key: &str, weak: &[&str]) -> Finding {
+    let s = match ctx.sshd() {
+        Ok(s) => s,
+        Err(e) if e == "not installed" => return Finding::na("the OpenSSH server is not installed"),
+        Err(e) => return Finding::error(e.clone()),
+    };
+    let lk = key.to_ascii_lowercase();
+    let Some(list) = s.values.get(&lk) else {
+        return Finding::error(format!("needs root: the default {key} list depends on the OpenSSH build (sshd -T)"));
+    };
+    let algos: Vec<&str> = list.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
+    let bad: Vec<String> = algos.iter().filter(|a| weak.contains(a)).map(|a| a.to_string()).collect();
+    if bad.is_empty() {
+        Finding::pass(format!("{} {key} enabled, none on the weak list", algos.len())).items(algos.iter().map(|a| a.to_string()).collect())
+    } else {
+        Finding::fail(format!("weak {key} enabled: {}", bad.join(", "))).items(bad)
+    }
+}
+
+/// ctrlpanel's sshd drop-in. The 01- prefix makes it the first file sshd reads from
+/// sshd_config.d, so its values win.
+pub const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf";
+/// The markers of the managed block at the top of sshd_config, for a main file that doesn't
+/// include sshd_config.d.
+const BLOCK_BEGIN: &str = "# BEGIN ctrlpanel-hardening";
+const BLOCK_END: &str = "# END ctrlpanel-hardening";
+
+/// Does sshd_config include sshd_config.d before any Match block?
+fn sshd_uses_dropins(main: &str) -> bool {
+    for line in main.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut w = l.split_whitespace();
+        let k = w.next().unwrap_or("").to_ascii_lowercase();
+        // An Include after a Match would only apply within that Match block.
+        if k == "match" {
+            return false;
+        }
+        if k == "include" && w.any(|p| p.contains("sshd_config.d")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The managed settings as `Keyword value` lines: the existing ones kept, those given replaced
+/// (keywords compared ignoring case) or appended.
+fn merge_kv(existing: &str, settings: &[(&str, String)]) -> Vec<String> {
+    let mut kv: Vec<(String, String)> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once(char::is_whitespace).map(|(k, v)| (k.to_string(), v.trim().to_string())))
+        .collect();
+    for (k, v) in settings {
+        match kv.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            Some(e) => e.1 = v.clone(),
+            None => kv.push((k.to_string(), v.clone())),
+        }
+    }
+    kv.into_iter().map(|(k, v)| format!("{k} {v}")).collect()
+}
+
+/// Split sshd_config into the managed block's lines and everything else.
+fn split_block(main: &str) -> (String, String) {
+    let mut inside = false;
+    let (mut block, mut rest) = (String::new(), String::new());
+    for line in main.lines() {
+        if line.starts_with(BLOCK_BEGIN) {
+            inside = true;
+        } else if line.starts_with(BLOCK_END) {
+            inside = false;
+        } else if inside {
+            block.push_str(line);
+            block.push('\n');
+        } else {
+            rest.push_str(line);
+            rest.push('\n');
+        }
+    }
+    (block, rest)
+}
+
+/// Where the managed settings go: a drop-in that sorts first in sshd_config.d when the main
+/// file includes that directory, otherwise a marked block at the very top of sshd_config
+/// (sshd uses the first value it reads for each keyword).
+fn sshd_managed_content(ctx: &Ctx, settings: &[(&str, String)]) -> Result<(String, String, u32), String> {
+    let main = ctx.file("/etc/ssh/sshd_config").ok_or("can't read /etc/ssh/sshd_config")?;
+    if sshd_uses_dropins(&main) {
+        let body = merge_kv(&ctx.file(SSHD_DROPIN).unwrap_or_default(), settings);
+        let content = format!(
+            "# Managed by ctrlpanel (hardening fixes). sshd uses the first value it reads for each\n\
+             # keyword and this file sorts first in sshd_config.d, so these settings win.\n{}\n",
+            body.join("\n")
+        );
+        Ok((SSHD_DROPIN.into(), content, 0o600))
+    } else {
+        let (block, rest) = split_block(&main);
+        let body = merge_kv(&block, settings);
+        let content = format!("{BLOCK_BEGIN} (managed by ctrlpanel; keep it at the top: sshd uses the first value it reads)\n{}\n{BLOCK_END}\n{rest}", body.join("\n"));
+        // The main file keeps its mode.
+        let mode = ctx.root.stat("/etc/ssh/sshd_config").map_or(0o600, |m| m.mode);
+        Ok(("/etc/ssh/sshd_config".into(), content, mode))
+    }
+}
+
+/// The SSH server's unit: the family's usual name (ssh.service on Debian, sshd.service
+/// elsewhere) if it is loaded, else the other name if that one is, else the usual name.
+pub fn ssh_unit(ctx: &Ctx) -> String {
+    let pref = format!("{}.service", ctx.family.ssh_unit());
+    let other = if pref == "ssh.service" { "sshd.service" } else { "ssh.service" };
+    for u in [pref.as_str(), other] {
+        if ctx.cmd(&["systemctl", "show", "-p", "LoadState", "--value", u]).out.trim() == "loaded" {
+            return u.to_string();
+        }
+    }
+    pref
+}
+
+/// Settings are (canonical keyword, value). Validated with `sshd -t`, verified with `sshd -T`,
+/// then sshd is reloaded; open sessions survive a reload.
+pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> {
+    if !sshd_installed(ctx) {
+        return Err("the OpenSSH server is not installed".into());
+    }
+    // Turning root logins off (anything but yes) first makes sure another admin can log in.
+    if settings.iter().any(|(k, v)| k.eq_ignore_ascii_case("PermitRootLogin") && !v.eq_ignore_ascii_case("yes")) {
+        admin_access_guard(ctx)?;
+    }
+    let (path, content, mode) = sshd_managed_content(ctx, settings)?;
+    let sshd = ctx.bin("sshd");
+    let mut plan = Plan::default();
+    // sshd -t and -T need the privilege separation directory (see sshd_effective).
+    if !ctx.exists("/run/sshd") {
+        plan.steps.push(Step::Mkdir { path: "/run/sshd".into(), mode: 0o755 });
+    }
+    plan.steps.push(Step::Write { path, content, mode });
+    plan.steps.push(Step::Check { argv: vec![sshd.clone(), "-t".into()] });
+    // Each setting must then be the effective one: an earlier file or a Match block could still
+    // win.
+    for (k, v) in settings {
+        plan.steps.push(Step::Verify { argv: vec![sshd.clone(), "-T".into()], expect: format!("{} {v}", k.to_ascii_lowercase()) });
+    }
+    plan.after.push(vec!["systemctl".into(), "try-reload-or-restart".into(), ssh_unit(ctx)]);
+    plan.notes.push("open SSH sessions stay connected through the reload; open a second session and log in before closing this one".into());
+    Ok(plan)
+}
+
+/// Refuse to turn off root SSH logins unless another admin account can log in.
+fn admin_access_guard(ctx: &Ctx) -> Result<(), String> {
+    let group = ctx.file("/etc/group").unwrap_or_default();
+    // Members of the usual admin groups (sudo, wheel, admin), by name, and the groups' ids for
+    // accounts whose primary group it is.
+    let mut members: HashSet<String> = HashSet::new();
+    let mut gids: HashSet<u32> = HashSet::new();
+    for l in group.lines() {
+        let f: Vec<&str> = l.split(':').collect();
+        if f.len() >= 4 && matches!(f[0], "sudo" | "wheel" | "admin") {
+            if let Ok(g) = f[2].parse() {
+                gids.insert(g);
+            }
+            members.extend(f[3].split(',').filter(|m| !m.is_empty()).map(str::to_string));
+        }
+    }
+    // Plus users named in sudoers lines that mention ALL. A rough reading: a line limited to a
+    // few commands counts too, while aliases and other groups (%name) don't.
+    let mut sudoers = ctx.file("/etc/sudoers").unwrap_or_default();
+    for n in ctx.list("/etc/sudoers.d") {
+        sudoers.push_str(&ctx.file(&format!("/etc/sudoers.d/{n}")).unwrap_or_default());
+    }
+    for l in sudoers.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('%') && !l.starts_with("Defaults")) {
+        if let Some(u) = l.split_whitespace().next()
+            && l.contains("ALL")
+        {
+            members.insert(u.to_string());
+        }
+    }
+    let shadow = ctx.file("/etc/shadow").unwrap_or_default();
+    let pw_ok = |name: &str| shadow.lines().any(|l| l.split(':').next() == Some(name) && crate::sys::users::password_state(l.split(':').nth(1).unwrap_or("")) == "set");
+    let password_auth = match ctx.sshd() {
+        Ok(s) => s.values.get("passwordauthentication").is_none_or(|v| v.eq_ignore_ascii_case("yes")),
+        Err(_) => true,
+    };
+    for (name, uid, gid, _, home, shell) in crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()) {
+        if uid == 0 || !(members.contains(&name) || gids.contains(&gid)) || shell.ends_with("nologin") || shell.ends_with("false") {
+            continue;
+        }
+        // Can the account log in? A key in ~/.ssh/authorized_keys (other AuthorizedKeysFile places
+        // aren't looked at), or a password while password logins are on.
+        let keys = ctx.file(&format!("{home}/.ssh/authorized_keys")).is_some_and(|t| t.lines().any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')));
+        if keys || (password_auth && pw_ok(&name)) {
+            return Ok(());
+        }
+    }
+    Err("refusing to turn off root logins: no other sudo/wheel/admin account can log in over SSH (no key, or no password while password logins are on), so this could lock you out. Create one first, for example: adduser NAME && usermod -aG sudo NAME, then add an SSH key for it".into())
+}
+
+/// Remove the weak algorithms from the effective list, refusing if nothing strong is left.
+fn fix_algos(ctx: &Ctx, key: &str, weak: &[&str]) -> Result<Plan, String> {
+    let s = ctx.sshd().as_ref().map_err(|e| e.clone())?;
+    let list = s.values.get(&key.to_ascii_lowercase()).ok_or("needs root to read the effective list (sshd -T)")?;
+    let keep: Vec<&str> = list.split(',').map(str::trim).filter(|a| !a.is_empty() && !weak.contains(a)).collect();
+    if keep.is_empty() {
+        return Err(format!("no strong {key} would be left; set the list by hand"));
+    }
+    let mut plan = fix_sshd(ctx, &[(key, keep.join(","))])?;
+    plan.notes.push(format!("clients that only offer the removed {key} can no longer connect (anything from the last decade supports the remaining ones)"));
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- files
+
+/// A group's name from /etc/group (or the number, when no entry has it).
+fn group_name(ctx: &Ctx, gid: u32) -> String {
+    name_of(&ctx.root, "/etc/group", gid)
+}
+
+/// The widest mode allowed for this file: `max`, plus group read for a host key that belongs to
+/// the ssh_keys group.
+fn max_mode(ctx: &Ctx, path: &str, max: u32, groups: &[&str]) -> u32 {
+    // RHEL-family host keys are root:ssh_keys 0640 (CIS RHEL 9 5.1.2 allows it).
+    match ctx.root.stat(path) {
+        Some(m) if groups.contains(&"ssh_keys") && group_name(ctx, m.gid) == "ssh_keys" => max | 0o040,
+        _ => max,
+    }
+}
+
+/// Each file (wildcards expanded) must be owned by root, have no mode bits beyond its limit,
+/// and belong to one of `groups` when any are given.
+fn detect_files(ctx: &Ctx, paths: &[&str], max: u32, groups: &[&str]) -> Finding {
+    let files: Vec<String> = paths.iter().flat_map(|p| ctx.glob(p)).collect();
+    if files.is_empty() {
+        return Finding::na("not present on this system");
+    }
+    let mut problems = Vec::new();
+    for f in &files {
+        let Some(m) = ctx.root.stat(f) else { continue };
+        let limit = max_mode(ctx, f, max, groups);
+        let mut p = Vec::new();
+        if m.mode & !limit != 0 {
+            p.push(format!("mode {:04o} (max {limit:04o})", m.mode));
+        }
+        if m.uid != 0 {
+            p.push(format!("owner {}", name_of(&ctx.root, "/etc/passwd", m.uid)));
+        }
+        let g = group_name(ctx, m.gid);
+        if !groups.is_empty() && !groups.contains(&g.as_str()) {
+            p.push(format!("group {g}"));
+        }
+        if !p.is_empty() {
+            problems.push(format!("{f}: {}", p.join(", ")));
+        }
+    }
+    if problems.is_empty() {
+        Finding::pass(format!("{} file{} ok", files.len(), if files.len() == 1 { "" } else { "s" })).items(files)
+    } else {
+        Finding::fail(format!("{} of {} need tighter permissions or ownership", problems.len(), files.len())).items(problems)
+    }
+}
+
+/// chown to root and chmod away the extra bits; the bits within the limit stay as they are.
+fn fix_files(ctx: &Ctx, paths: &[&str], max: u32, groups: &[&str]) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    for f in paths.iter().flat_map(|p| ctx.glob(p)) {
+        let Some(m) = ctx.root.stat(&f) else { continue };
+        let limit = max_mode(ctx, &f, max, groups);
+        let g = group_name(ctx, m.gid);
+        if m.uid != 0 || (!groups.is_empty() && !groups.contains(&g.as_str())) {
+            // Keep an allowed group, else use the first allowed one, else root.
+            let want_group = if groups.contains(&g.as_str()) { g } else { groups.first().copied().unwrap_or("root").to_string() };
+            let gid = lookup_id(&ctx.root, "/etc/group", &want_group).unwrap_or(0);
+            plan.steps.push(Step::Chown { path: f.clone(), uid: 0, gid });
+        }
+        if m.mode & !limit != 0 {
+            plan.steps.push(Step::Chmod { path: f.clone(), mode: m.mode & limit });
+        }
+    }
+    if plan.steps.is_empty() { Err("nothing to change".into()) } else { Ok(plan) }
+}
+
+// ------------------------------------------------------------------------------- modules
+
+/// ctrlpanel's own modprobe.d file for the modules it blocks.
+pub const MODPROBE_FILE: &str = "/etc/modprobe.d/60-ctrlpanel-hardening.conf";
+
+/// Module names treat - and _ as the same character (the kernel lists them with _).
+fn mod_norm(n: &str) -> String {
+    n.replace('-', "_")
+}
+
+/// Whether a module can be loaded. Loaded now: fail. Not in this kernel: pass. Built in: warn,
+/// as modprobe can't stop it. Otherwise its modprobe configuration decides: it passes with both
+/// `install NAME /bin/false` (stops explicit loads) and `blacklist NAME` (stops loads through
+/// its aliases, the automatic way); see modprobe.d(5).
+fn module_state(ctx: &Ctx, name: &str) -> (Status, String) {
+    let n = mod_norm(name);
+    let loaded = ctx.file("/proc/modules").unwrap_or_default().lines().any(|l| l.split_whitespace().next() == Some(n.as_str()));
+    let cfg = ctx.cmd(&["modprobe", "--showconfig"]).out;
+    let mut install_blocked = false;
+    let mut blacklisted = false;
+    for l in cfg.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        match w.as_slice() {
+            // `install NAME /bin/true` is the older spelling of the same block.
+            ["install", m, cmd, ..] if mod_norm(m) == n && (cmd.ends_with("/false") || cmd.ends_with("/true")) => install_blocked = true,
+            ["blacklist", m] if mod_norm(m) == n => blacklisted = true,
+            _ => {}
+        }
+    }
+    let info = ctx.cmd(&["modinfo", "-n", name]);
+    if loaded {
+        return (Status::Fail, format!("{name}: loaded right now"));
+    }
+    if !info.ok() {
+        return (Status::Pass, format!("{name}: not available in this kernel"));
+    }
+    if info.out.contains("(builtin)") {
+        return (Status::Warn, format!("{name}: built into the kernel, so modprobe can't block it"));
+    }
+    match (install_blocked, blacklisted) {
+        (true, true) => (Status::Pass, format!("{name}: blocked")),
+        (true, false) => (Status::Warn, format!("{name}: install is blocked but it isn't blacklisted")),
+        (false, true) => (Status::Fail, format!("{name}: blacklisted, but an explicit modprobe still loads it")),
+        (false, false) => (Status::Fail, format!("{name}: loadable on demand")),
+    }
+}
+
+/// Every listed module must be blocked or absent. In a container, modules are the host's.
+fn detect_modules(ctx: &Ctx, names: &[&str]) -> Finding {
+    if ctx.in_container {
+        return Finding::na("kernel modules belong to the container host");
+    }
+    let mut status = Status::Pass;
+    let mut items = Vec::new();
+    for n in names {
+        let (s, msg) = module_state(ctx, n);
+        status = worst(status, s);
+        items.push(msg);
+    }
+    let detail = if items.len() == 1 {
+        items[0].clone()
+    } else {
+        let bad = items.iter().filter(|i| !i.ends_with("blocked") && !i.ends_with("not available in this kernel")).count();
+        if bad == 0 { "all blocked or unavailable".to_string() } else { format!("{bad} of {} can still be loaded", items.len()) }
+    };
+    Finding::new(status, detail).items(items)
+}
+
+/// Add the install and blacklist lines for each loadable module to ctrlpanel's modprobe.d
+/// file, keeping the lines it already had.
+fn fix_modules(ctx: &Ctx, names: &[&str]) -> Result<Plan, String> {
+    // /bin/false where it exists (a merged /usr has both), else /usr/bin/false.
+    let false_bin = if ctx.exists("/bin/false") { "/bin/false" } else { "/usr/bin/false" };
+    let existing = ctx.file(MODPROBE_FILE).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(str::to_string).collect();
+    let mut plan = Plan::default();
+    for n in names {
+        let (s, msg) = module_state(ctx, n);
+        // Nothing to do for a blocked or missing module; a built-in one can't be blocked this way.
+        if !matches!(s, Status::Fail | Status::Warn) || msg.contains("built into") {
+            continue;
+        }
+        for l in [format!("install {n} {false_bin}"), format!("blacklist {n}")] {
+            if !lines.contains(&l) {
+                lines.push(l);
+            }
+        }
+        if msg.contains("loaded right now") {
+            plan.notes.push(format!("{n} stays loaded until it is unloaded (modprobe -r {n}) or the machine reboots"));
+        }
+    }
+    if lines.is_empty() {
+        return Err("nothing to change".into());
+    }
+    let content = format!(
+        "# Managed by ctrlpanel: kernel modules disabled by hardening fixes.\n\
+         # `install X {false_bin}` stops explicit loads; `blacklist X` stops automatic ones.\n{}\n",
+        lines.join("\n")
+    );
+    plan.steps.push(Step::Write { path: MODPROBE_FILE.into(), content, mode: 0o644 });
+    plan.notes.push("if a blocked module is in the initramfs, rebuild it (update-initramfs -u, dracut -f or mkinitcpio -P) to block it at early boot too".into());
+    Ok(plan)
+}
+
+/// Block modules from loading (install NAME /bin/false + blacklist NAME in ctrlpanel's own
+/// modprobe.d file), as a plan for the Kernel section.
+pub fn block_modules_plan(ctx: &Ctx, names: &[&str]) -> Result<Plan, String> {
+    let mut plan = fix_modules(ctx, names)?;
+    plan.title = format!("Block kernel module {}", names.join(", "));
+    plan.source = "kernel".into();
+    Ok(plan)
+}
+
+/// Take a module out of ctrlpanel's modprobe.d file. Lines in other files are left alone and
+/// named in the error, since they belong to a package or to whoever wrote them.
+pub fn unblock_module_plan(ctx: &Ctx, name: &str) -> Result<Plan, String> {
+    let n = mod_norm(name);
+    let ours = ctx.file(MODPROBE_FILE).unwrap_or_default();
+    let mine = |l: &str| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        matches!(w.as_slice(), ["install", m, ..] | ["blacklist", m] if mod_norm(m) == n)
+    };
+    if !ours.lines().any(mine) {
+        let elsewhere: Vec<String> = crate::sys::modules::directives(&ctx.root)
+            .into_iter()
+            .filter(|d| d.shadowed_by.is_none() && mod_norm(&d.module) == n && matches!(d.cmd.as_str(), "install" | "blacklist" | "mask"))
+            .map(|d| d.place())
+            .collect();
+        return Err(if elsewhere.is_empty() { format!("{name} isn't blocked in modprobe.d") } else { format!("{name} is blocked by {}, not by ctrlpanel; edit that file", elsewhere.join(", ")) });
+    }
+    let kept: Vec<&str> = ours.lines().filter(|l| !mine(l)).collect();
+    let mut plan = Plan::new(format!("Unblock kernel module {name}"), "kernel");
+    // Only comments would be left: remove the file rather than keep an empty one.
+    if kept.iter().all(|l| l.starts_with('#') || l.trim().is_empty()) {
+        plan.steps.push(Step::Remove { path: MODPROBE_FILE.into() });
+    } else {
+        plan.steps.push(Step::Write { path: MODPROBE_FILE.into(), content: format!("{}\n", kept.join("\n")), mode: 0o644 });
+    }
+    plan.notes.push(format!("{name} can be loaded again (modprobe {name}, or automatically when something asks for it)"));
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- services
+
+/// A unit's identity and state, from `systemctl show`.
+pub struct UnitState {
+    /// The name as asked for.
+    pub name: String,
+    /// The unit's own name, after aliases.
+    pub id: String,
+    /// UnitFileState: enabled, disabled, static, masked...
+    pub enabled: String,
+    /// ActiveState: active, inactive, failed...
+    pub active: String,
+}
+
+/// The unit file states this treats as turned on (see `systemctl is-enabled` in systemctl(1)).
+pub fn is_enabled(state: &str) -> bool {
+    matches!(state, "enabled" | "enabled-runtime" | "linked" | "linked-runtime")
+}
+
+/// Load, enablement and activity of units that exist (not-found units are left out).
+pub fn unit_states(ctx: &Ctx, units: &[&str]) -> Vec<UnitState> {
+    let mut argv = vec!["systemctl", "show", "--property=Id,LoadState,UnitFileState,ActiveState"];
+    argv.extend_from_slice(units);
+    let o = ctx.cmd(&argv);
+    // systemctl show prints one block per unit, in the order given, separated by blank lines.
+    o.out
+        .split("\n\n")
+        .zip(units)
+        .filter_map(|(block, name)| {
+            let get = |k: &str| block.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or("").to_string();
+            (get("LoadState") == "loaded").then(|| UnitState { name: name.to_string(), id: get("Id"), enabled: get("UnitFileState"), active: get("ActiveState") })
+        })
+        .collect()
+}
+
+/// Each installed unit must be disabled and not running; none installed is a pass.
+fn detect_services_off(ctx: &Ctx, units: &[&str]) -> Finding {
+    let st = unit_states(ctx, units);
+    if st.is_empty() {
+        return Finding::pass("not installed");
+    }
+    let bad: Vec<String> = st
+        .iter()
+        .filter(|u| is_enabled(&u.enabled) || matches!(u.active.as_str(), "active" | "activating" | "reloading"))
+        .map(|u| format!("{}: {}, {}", u.name, u.enabled, u.active))
+        .collect();
+    if bad.is_empty() {
+        Finding::pass("installed, but disabled and stopped").items(st.iter().map(|u| format!("{}: {}, {}", u.name, u.enabled, u.active)).collect())
+    } else {
+        Finding::fail(format!("{} running or enabled", bad.len())).items(bad)
+    }
+}
+
+/// Disable and stop each enabled unit, or just stop a running one; each with its inverse as
+/// the undo.
+fn fix_services_off(ctx: &Ctx, units: &[&str]) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    let mut st = unit_states(ctx, units);
+    // sockets and paths first, so they can't start the service again
+    st.sort_by_key(|u| !(u.name.ends_with(".socket") || u.name.ends_with(".path")));
+    for u in st {
+        if is_enabled(&u.enabled) {
+            plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", &u.name], &["systemctl", "enable", "--now", &u.name]));
+        } else if matches!(u.active.as_str(), "active" | "activating" | "reloading") {
+            plan.steps.push(Step::run_undo(&["systemctl", "stop", &u.name], &["systemctl", "start", &u.name]));
+        }
+    }
+    if plan.steps.is_empty() { Err("nothing to change".into()) } else { Ok(plan) }
+}
+
+// ------------------------------------------------------------------------------- packages
+
+/// The package names for this family.
+fn pkg_names(f: Family, debian: &'static [&'static str], rhel: &'static [&'static str], arch: &'static [&'static str]) -> &'static [&'static str] {
+    match f {
+        Family::Debian => debian,
+        Family::Rhel => rhel,
+        Family::Arch => arch,
+        Family::Other => &[],
+    }
+}
+
+/// None of the packages may be installed.
+fn detect_pkgs_absent(ctx: &Ctx, names: &[&str]) -> Finding {
+    if names.is_empty() {
+        return Finding::na("no package of this kind on this family");
+    }
+    if packages::installed_argv(ctx.family).is_none() {
+        return Finding::error("no supported package manager");
+    }
+    let present: Vec<String> = names.iter().filter(|n| ctx.installed().contains(**n)).map(|n| n.to_string()).collect();
+    if present.is_empty() {
+        Finding::pass(format!("not installed ({})", names.join(", ")))
+    } else {
+        Finding::fail(format!("installed: {}", present.join(", "))).items(present)
+    }
+}
+
+/// Remove the installed ones (the undo installs them again). On Debian, apt's simulation says
+/// what else would go with them, for the preview.
+fn fix_pkgs_absent(ctx: &Ctx, names: &[&str]) -> Result<Plan, String> {
+    let present: Vec<&str> = names.iter().copied().filter(|n| ctx.installed().contains(*n)).collect();
+    if present.is_empty() {
+        return Err("nothing to change".into());
+    }
+    let rm = packages::remove_argv(ctx.family, &present).ok_or("no supported package manager")?;
+    let inst = packages::install_argv(ctx.family, &present).ok_or("no supported package manager")?;
+    let mut plan = Plan::default().step(Step::Run { argv: rm, undo: Some(inst) });
+    // apt-get -s prints a "Remv NAME ..." line for each package it would remove, dependents
+    // included.
+    if ctx.family == Family::Debian {
+        let mut argv = vec!["apt-get", "-s", "remove"];
+        argv.extend(present.iter().copied());
+        let sim = ctx.cmd(&argv);
+        let gone: Vec<&str> = sim.out.lines().filter_map(|l| l.strip_prefix("Remv ")).filter_map(|l| l.split_whitespace().next()).collect();
+        if !gone.is_empty() {
+            plan.notes.push(format!("apt will remove: {}", gone.join(", ")));
+        }
+    }
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- login.defs
+
+/// A key's value in /etc/login.defs, from the first line that sets it. (shadow's own reader
+/// keeps the last one, so a key set twice can read differently here.)
+pub fn login_defs_value(ctx: &Ctx, key: &str) -> Option<String> {
+    ctx.file("/etc/login.defs")?.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next() == Some(key)).then(|| w.next().unwrap_or("").to_string())
+    })
+}
+
+/// The value to assume when /etc/login.defs doesn't set a key. login.defs(5) assumes -1 (no
+/// limit) for PASS_MAX_DAYS, which 99999 also means and fails the check the same way; 0 for
+/// PASS_MIN_DAYS; 022 for UMASK. For PASS_WARN_AGE it gives no warning at all, so the 7 here
+/// makes a missing key pass although no warning is given.
+fn login_defs_default(key: &str) -> &'static str {
+    match key {
+        "PASS_MAX_DAYS" => "99999",
+        "PASS_MIN_DAYS" => "0",
+        "PASS_WARN_AGE" => "7",
+        "UMASK" => "022",
+        _ => "",
+    }
+}
+
+/// A login.defs key against what the check wants, the default standing in when it isn't set.
+fn detect_login_defs(ctx: &Ctx, key: &str, want: Want) -> Finding {
+    if !ctx.exists("/etc/login.defs") {
+        return Finding::na("/etc/login.defs not found");
+    }
+    match login_defs_value(ctx, key) {
+        Some(v) if want.ok(&v) => Finding::pass(format!("{key} {v}")),
+        Some(v) => Finding::fail(format!("{key} {v}, want {}", want.describe())),
+        None => {
+            let d = login_defs_default(key);
+            if want.ok(d) {
+                Finding::pass(format!("{key} not set (default {d})"))
+            } else {
+                Finding::fail(format!("{key} not set (default {d}), want {}", want.describe()))
+            }
+        }
+    }
+}
+
+/// Set the key on the first line that has it, or append it; the file keeps its mode.
+fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
+    let text = ctx.file("/etc/login.defs").ok_or("/etc/login.defs not found")?;
+    let mut done = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if !done && l.split_whitespace().next() == Some(key) {
+                done = true;
+                format!("{key}\t{set}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !done {
+        out.push(format!("{key}\t{set}"));
+    }
+    let mode = ctx.root.stat("/etc/login.defs").map_or(0o644, |m| m.mode);
+    let mut plan = Plan::default().step(Step::Write { path: "/etc/login.defs".into(), content: out.join("\n") + "\n", mode });
+    if key.starts_with("PASS_") {
+        plan.notes.push("login.defs applies to accounts created from now on; existing accounts keep their settings until changed with chage".into());
+    }
+    Ok(plan)
+}
+
+// Every check run against temporary trees with scripted command output.
+#[cfg(test)]
+mod tests;

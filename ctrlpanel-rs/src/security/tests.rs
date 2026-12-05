@@ -1,0 +1,462 @@
+//! Checks run against a temporary root directory with scripted command output.
+
+use super::*;
+use crate::engine::Engine;
+
+/// A temporary root holding these files (mode 0644), unique to this test and process.
+fn tree(tag: &str, files: &[(&str, &str)]) -> Root {
+    let dir = std::env::temp_dir().join(format!("ctrlpanel-sec-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = Root(dir);
+    for (p, c) in files {
+        root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
+    }
+    root
+}
+
+/// The catalog entry with this id.
+fn check(id: &str) -> Check {
+    catalog::all().into_iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no check {id}"))
+}
+
+/// `sshd -T` output for the scripted tests: a stock server with some weak settings (X11
+/// forwarding on) and weak algorithms (aes128-cbc, umac-64, a SHA-1 key exchange).
+const SSHD_T: &str = "port 22\npermitrootlogin without-password\npermitemptypasswords no\nx11forwarding yes\nmaxauthtries 6\nlogingracetime 120\nclientaliveinterval 0\nclientalivecountmax 3\nloglevel INFO\nmaxstartups 10:30:100\nmaxsessions 10\npasswordauthentication yes\nciphers chacha20-poly1305@openssh.com,aes128-ctr,aes256-gcm@openssh.com,aes128-cbc\nmacs umac-64-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512\nkexalgorithms mlkem768x25519-sha256,curve25519-sha256,diffie-hellman-group14-sha1\n";
+
+/// Each kind of Want accepts and refuses what it should, sshd time values and both forms of
+/// MaxStartups included.
+#[test]
+fn want_comparisons() {
+    assert!(Want::Ge(1).ok("2") && !Want::Ge(1).ok("0") && !Want::Ge(1).ok("x"));
+    assert!(Want::Between(1, 60).ok("1m") && !Want::Between(1, 60).ok("2m") && Want::Between(1, 600).ok("300"));
+    assert!(Want::UmaskAtLeast(0o027).ok("027") && Want::UmaskAtLeast(0o027).ok("077") && !Want::UmaskAtLeast(0o027).ok("022"));
+    assert!(Want::MaxStartups(10, 30, 60).ok("10:30:60") && Want::MaxStartups(10, 30, 60).ok("5:50:20") && !Want::MaxStartups(10, 30, 60).ok("10:30:100"));
+    assert!(Want::MaxStartups(10, 30, 60).ok("8") && !Want::MaxStartups(10, 30, 60).ok("20"));
+    assert!(Want::OneOf(&["VERBOSE", "INFO"]).ok("verbose"));
+    assert_eq!(parse_num("1m30s"), Some(90));
+}
+
+/// `*` matches within one path component only.
+#[test]
+fn globbing() {
+    assert!(glob_match("ssh_host_*_key", "ssh_host_ed25519_key"));
+    assert!(!glob_match("ssh_host_*_key", "ssh_host_ed25519_key.pub"));
+    assert!(glob_match("net/ipv4/conf/*/rp_filter", "net/ipv4/conf/all/rp_filter"));
+    assert!(!glob_match("net/ipv4/conf/*/rp_filter", "net/ipv4/conf/a/b/rp_filter"));
+}
+
+/// The boot value follows sysctl.d(5): a same-named file in /etc hides the one in /usr/lib,
+/// the slash and dot forms are one key, explicit assignments beat globs, a -key line keeps a
+/// glob off that key, and the last file wins.
+#[test]
+fn sysctl_boot_value_follows_systemd_rules() {
+    let root = tree(
+        "sysctl-order",
+        &[
+            // same file name in /etc and /usr/lib: the /usr/lib file is ignored entirely
+            ("/usr/lib/sysctl.d/50-default.conf", "kernel.kptr_restrict = 1\nnet.ipv4.conf.eth9.rp_filter = 1\n"),
+            ("/etc/sysctl.d/50-default.conf", "kernel.kptr_restrict = 0\n"),
+            ("/usr/lib/sysctl.d/60-glob.conf", "net.ipv4.conf.default.rp_filter = 2\nnet.ipv4.conf.*.rp_filter = 2\n-net.ipv4.conf.all.rp_filter\n"),
+            ("/etc/sysctl.d/10-network-security.conf", "net/ipv4/conf/all/rp_filter=2\nnet.ipv4.conf.eth1.rp_filter = 0\n"),
+            ("/etc/sysctl.d/99-zzz-local.conf", "net.ipv4.conf.lo.rp_filter = 0\n"),
+        ],
+    );
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    assert_eq!(sysctl_persisted(&ctx, "kernel.kptr_restrict"), Some(("0".into(), "/etc/sysctl.d/50-default.conf".into())));
+    assert_eq!(sysctl_persisted(&ctx, "net.ipv4.conf.eth9.rp_filter"), Some(("2".into(), "/usr/lib/sysctl.d/60-glob.conf".into())), "shadowed file isn't read");
+    // slash form is the same key; explicit beats the glob applied later
+    assert_eq!(sysctl_persisted(&ctx, "net.ipv4.conf.all.rp_filter"), Some(("2".into(), "/etc/sysctl.d/10-network-security.conf".into())));
+    assert_eq!(sysctl_persisted(&ctx, "net.ipv4.conf.eth1.rp_filter"), Some(("0".into(), "/etc/sysctl.d/10-network-security.conf".into())));
+    // glob applies to keys nobody sets explicitly
+    assert_eq!(sysctl_persisted(&ctx, "net.ipv4.conf.eth0.rp_filter"), Some(("2".into(), "/usr/lib/sysctl.d/60-glob.conf".into())));
+    assert_eq!(sysctl_persisted(&ctx, "net.ipv4.conf.lo.rp_filter").unwrap().0, "0");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Fail, warn and N/A are told apart; three sysctl fixes merge into one file write, only wrong
+/// running values are changed, the checks pass afterwards, and a rollback restores both.
+#[test]
+fn sysctl_detect_and_fix_round_trip() {
+    let root = tree(
+        "sysctl-fix",
+        &[
+            ("/proc/sys/kernel/kptr_restrict", "0\n"),
+            ("/proc/sys/fs/protected_symlinks", "1\n"),
+            ("/proc/sys/fs/protected_hardlinks", "0\n"),
+            ("/proc/sys/kernel/dmesg_restrict", "1\n"),
+            ("/usr/lib/sysctl.d/10-x.conf", "kernel.dmesg_restrict = 0\n"),
+        ],
+    );
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    assert_eq!(evaluate(&ctx, &check("kernel-kptr-restrict")).status, Status::Fail);
+    let links = evaluate(&ctx, &check("kernel-protected-links"));
+    assert_eq!(links.status, Status::Fail, "{links:?}");
+    assert_eq!(links.detail, "1 of 2 settings need attention");
+    // runtime fine, boot value wrong
+    assert_eq!(evaluate(&ctx, &check("kernel-dmesg-restrict")).status, Status::Warn);
+    assert_eq!(evaluate(&ctx, &check("kernel-tiocsti")).status, Status::Na);
+
+    let (a, b, c) = (check("kernel-kptr-restrict"), check("kernel-protected-links"), check("kernel-dmesg-restrict"));
+    let plan = plan_fix(&ctx, &[&a, &b, &c]).unwrap();
+    let writes: Vec<&Step> = plan.steps.iter().filter(|s| matches!(s, Step::Write { .. })).collect();
+    assert_eq!(writes.len(), 1, "one merged sysctl.d write: {:?}", plan.steps);
+    let Step::Write { content, .. } = writes[0] else { unreachable!() };
+    assert!(content.contains("kernel.kptr_restrict = 1") && content.contains("fs.protected_hardlinks = 1") && content.contains("kernel.dmesg_restrict = 1"));
+    assert!(!content.contains("fs.protected_symlinks"), "settings that are already right aren't pinned");
+    let sysctls: Vec<&Step> = plan.steps.iter().filter(|s| matches!(s, Step::Sysctl { .. })).collect();
+    assert_eq!(sysctls.len(), 2, "only wrong runtime values are changed");
+
+    let e = Engine::new(root.clone(), false);
+    let rec = e.apply(&plan).unwrap();
+    let after = Ctx::fake(root.clone(), Family::Debian, &[]);
+    for id in ["kernel-kptr-restrict", "kernel-protected-links", "kernel-dmesg-restrict"] {
+        assert_eq!(evaluate(&after, &check(id)).status, Status::Pass, "{id}");
+    }
+    e.rollback(&rec.id).unwrap();
+    assert_eq!(root.read_string("/proc/sys/kernel/kptr_restrict").unwrap().trim(), "0");
+    assert!(!root.exists(SYSCTL_FILE));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// A setting the kernel can't switch back is set with sysctl -w and makes the plan
+/// irreversible.
+#[test]
+fn one_way_sysctls_are_marked_irreversible() {
+    let root = tree("sysctl-oneway", &[("/proc/sys/kernel/kexec_load_disabled", "0\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let plan = plan_fix(&ctx, &[&check("kernel-kexec")]).unwrap();
+    assert!(!plan.reversible());
+    assert!(plan.steps.iter().any(|s| matches!(s, Step::Run { argv, undo: None } if argv.last().unwrap() == "kernel.kexec_load_disabled=1")));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// An sshd setup: the main file includes sshd_config.d (or doesn't, and permits root logins),
+/// a cloud-init drop-in, and one sudo user, alice, with a locked password and no key yet.
+fn ssh_root(tag: &str, include: bool) -> Root {
+    let main = if include { "Include /etc/ssh/sshd_config.d/*.conf\nKbdInteractiveAuthentication no\nX11Forwarding yes\n" } else { "PermitRootLogin yes\nX11Forwarding yes\n" };
+    tree(
+        tag,
+        &[
+            ("/etc/ssh/sshd_config", main),
+            ("/etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n"),
+            ("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"),
+            ("/etc/group", "root:x:0:\nsudo:x:27:alice\nalice:x:1000:\n"),
+            ("/etc/shadow", "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n"),
+        ],
+    )
+}
+
+/// With sshd_config.d included, three sshd fixes become one 0600 drop-in: weak algorithms go,
+/// the post-quantum hybrid stays, sshd -t runs once, each setting is verified, sshd reloads.
+#[test]
+fn sshd_checks_and_dropin_fix() {
+    let root = ssh_root("sshd-dropin", true);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T), ("systemctl show -p LoadState --value ssh.service", 0, "loaded\n")]);
+    assert_eq!(evaluate(&ctx, &check("ssh-x11")).status, Status::Fail);
+    assert_eq!(evaluate(&ctx, &check("ssh-empty-passwords")).status, Status::Pass);
+    assert_eq!(evaluate(&ctx, &check("ssh-loglevel")).status, Status::Pass);
+    let ciphers = evaluate(&ctx, &check("ssh-ciphers"));
+    assert_eq!((ciphers.status, ciphers.items.clone()), (Status::Fail, vec!["aes128-cbc".to_string()]));
+    assert_eq!(evaluate(&ctx, &check("ssh-ciphers")).status, Status::Fail);
+
+    let (x11, kex, grace) = (check("ssh-x11"), check("ssh-kex"), check("ssh-login-grace"));
+    let plan = plan_fix(&ctx, &[&x11, &kex, &grace]).unwrap();
+    let writes: Vec<&Step> = plan.steps.iter().filter(|s| matches!(s, Step::Write { .. })).collect();
+    assert_eq!(writes.len(), 1);
+    let Step::Write { path, content, mode } = writes[0] else { unreachable!() };
+    assert_eq!((path.as_str(), *mode), (SSHD_DROPIN, 0o600));
+    assert!(content.contains("X11Forwarding no") && content.contains("LoginGraceTime 60"));
+    assert!(content.contains("KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"), "weak kex removed, PQ kept: {content}");
+    assert_eq!(plan.steps.iter().filter(|s| matches!(s, Step::Check { .. })).count(), 1, "sshd -t once");
+    assert_eq!(plan.steps.iter().filter(|s| matches!(s, Step::Verify { .. })).count(), 3);
+    assert!(plan.steps.iter().any(|s| matches!(s, Step::Mkdir { path, .. } if path == "/run/sshd")));
+    assert_eq!(plan.after, vec![owned(&["systemctl", "try-reload-or-restart", "ssh.service"])]);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Without the include, the settings go into a marked block at the very top of sshd_config,
+/// ahead of the lines they override.
+#[test]
+fn sshd_block_at_top_without_include() {
+    let root = ssh_root("sshd-block", false);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
+    let plan = plan_fix(&ctx, &[&check("ssh-x11")]).unwrap();
+    let Some(Step::Write { path, content, .. }) = plan.steps.iter().find(|s| matches!(s, Step::Write { .. })) else { panic!() };
+    assert_eq!(path, "/etc/ssh/sshd_config");
+    assert!(content.starts_with(BLOCK_BEGIN), "{content}");
+    assert!(content.contains("X11Forwarding no\n# END ctrlpanel-hardening\nPermitRootLogin yes\nX11Forwarding yes\n"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Turning root logins off is refused until another admin can log in (alice gets a key).
+#[test]
+fn root_login_fix_needs_another_admin() {
+    let root = ssh_root("sshd-guard", true);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
+    let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
+    assert!(err.contains("lock you out"), "{err}");
+    root.write_atomic("/home/alice/.ssh/authorized_keys", b"ssh-ed25519 AAAAC3Nza alice@laptop\n", 0o600, None).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
+    assert!(plan_fix(&ctx, &[&check("ssh-root-login")]).is_ok());
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Without root (no sshd -T), values come from the files up to the first Match, defaults fill
+/// the gaps, and the algorithm lists can't be judged.
+#[test]
+fn sshd_without_root_reads_files() {
+    let root = ssh_root("sshd-files", true);
+    root.write_atomic("/etc/ssh/sshd_config.d/10-x.conf", b"MaxAuthTries 3\nmatch user bob\nMaxAuthTries 9\n", 0o600, None).unwrap();
+    let mut ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    ctx.is_root = false;
+    let f = evaluate(&ctx, &check("ssh-max-auth-tries"));
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    assert!(f.detail.contains("from the config files"));
+    assert_eq!(evaluate(&ctx, &check("ssh-root-login")).status, Status::Fail, "default prohibit-password isn't 'no'");
+    assert_eq!(evaluate(&ctx, &check("ssh-macs")).status, Status::Error, "lists need sshd -T");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Modes that are too wide are reported and narrowed; a host key keeps group read only with the
+/// ssh_keys group (not here, so 0600); a missing file is N/A.
+#[test]
+fn file_modes_and_ownership() {
+    let root = tree("files", &[("/etc/passwd", "root:x:0:0::/root:/bin/bash\n"), ("/etc/group", "root:x:0:\nshadow:x:42:\n"), ("/etc/shadow", "root:*:1::::::\n"), ("/etc/ssh/ssh_host_ed25519_key", "k")]);
+    root.chmod("/etc/shadow", 0o644).unwrap();
+    root.chmod("/etc/ssh/ssh_host_ed25519_key", 0o640).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let f = evaluate(&ctx, &check("files-shadow"));
+    assert_eq!(f.status, Status::Fail);
+    assert!(f.items[0].contains("mode 0644 (max 0640)"), "{f:?}");
+    // the test runs as root or as a user; either way the owner check depends on the uid
+    let plan = plan_fix(&ctx, &[&check("files-shadow"), &check("ssh-hostkey-private")]).unwrap();
+    assert!(plan.steps.contains(&Step::Chmod { path: "/etc/shadow".into(), mode: 0o640 }));
+    assert!(plan.steps.contains(&Step::Chmod { path: "/etc/ssh/ssh_host_ed25519_key".into(), mode: 0o600 }));
+    assert_eq!(evaluate(&ctx, &check("boot-grub-perms")).status, Status::Na);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Every state of a module (blocked, absent, loadable, built in, half-blocked); the fix blocks
+/// only what it can and notes a module that stays loaded.
+#[test]
+fn module_states() {
+    let root = tree("modules", &[("/proc/modules", "sctp 450560 2 - Live 0x0\n"), ("/bin/false", "")]);
+    let ctx = Ctx::fake(
+        root.clone(),
+        Family::Debian,
+        &[
+            ("modprobe --showconfig", 0, "install cramfs /bin/false\nblacklist cramfs\ninstall usb_storage /bin/true\n"),
+            ("modinfo -n cramfs", 0, "/lib/modules/6.8/kernel/fs/cramfs/cramfs.ko.zst\n"),
+            ("modinfo -n freevxfs", 1, ""),
+            ("modinfo -n hfs", 0, "/lib/modules/6.8/kernel/fs/hfs/hfs.ko.zst\n"),
+            ("modinfo -n hfsplus", 0, "(builtin)\n"),
+            ("modinfo -n jffs2", 1, ""),
+            ("modinfo -n usb-storage", 0, "/lib/modules/x/usb-storage.ko\n"),
+            ("modinfo -n sctp", 0, "/lib/modules/x/sctp.ko\n"),
+        ],
+    );
+    let f = evaluate(&ctx, &check("mod-legacy-fs"));
+    assert_eq!(f.status, Status::Fail);
+    assert_eq!(f.items, vec!["cramfs: blocked", "freevxfs: not available in this kernel", "hfs: loadable on demand", "hfsplus: built into the kernel, so modprobe can't block it", "jffs2: not available in this kernel"]);
+    assert_eq!(evaluate(&ctx, &check("mod-usb-storage")).items, vec!["usb-storage: install is blocked but it isn't blacklisted"]);
+    let plan = plan_fix(&ctx, &[&check("mod-legacy-fs"), &check("mod-net-protocols")]).unwrap();
+    let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
+    assert!(content.contains("install hfs /bin/false\nblacklist hfs") && content.contains("install sctp /bin/false"));
+    assert!(!content.contains("hfsplus"), "built-in modules can't be blocked");
+    assert!(plan.notes.iter().any(|n| n.contains("sctp stays loaded")));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// An enabled socket is disabled with its inverse as the undo, units that aren't found are
+/// skipped, removed packages (rc) don't count, and apt's simulation shows what else would go.
+#[test]
+fn services_and_packages() {
+    let root = tree("svc", &[]);
+    let show = "Id=cups.socket\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\n\nId=cups.path\nLoadState=not-found\nActiveState=inactive\nUnitFileState=\n\nId=cups.service\nLoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n";
+    let ctx = Ctx::fake(
+        root.clone(),
+        Family::Debian,
+        &[
+            ("systemctl show --property=Id,LoadState,UnitFileState,ActiveState cups.socket cups.path cups.service", 0, show),
+            ("dpkg-query -W -f ${db:Status-Abbrev}\t${binary:Package}\t${Version}\n", 0, "ii \ttelnetd\t0.17\nii \tbash\t5.2\nrc \txinetd\t2.3\n"),
+            ("apt-get -s remove telnetd", 0, "Remv telnetd [0.17]\nRemv openbsd-inetd [0.20]\n"),
+        ],
+    );
+    let f = evaluate(&ctx, &check("svc-cups"));
+    assert_eq!((f.status, f.items.clone()), (Status::Fail, vec!["cups.socket: enabled, active".to_string()]));
+    let plan = plan_fix(&ctx, &[&check("svc-cups")]).unwrap();
+    assert_eq!(plan.steps, vec![Step::run_undo(&["systemctl", "disable", "--now", "cups.socket"], &["systemctl", "enable", "--now", "cups.socket"])]);
+    let p = evaluate(&ctx, &check("svc-legacy-servers"));
+    assert_eq!((p.status, p.items.clone()), (Status::Fail, vec!["telnetd".to_string()]), "rc (removed) packages don't count");
+    let plan = plan_fix(&ctx, &[&check("svc-legacy-servers")]).unwrap();
+    assert!(plan.notes.iter().any(|n| n == "apt will remove: telnetd, openbsd-inetd"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// login.defs keys change on the line that sets them, not in a comment that mentions them,
+/// and an unset key is judged by its default.
+#[test]
+fn login_defs_edits_in_place() {
+    let root = tree("logindefs", &[("/etc/login.defs", "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t99999\nPASS_MIN_DAYS\t0\nUMASK\t\t022\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    assert_eq!(evaluate(&ctx, &check("acct-umask")).status, Status::Fail);
+    assert_eq!(evaluate(&ctx, &check("acct-pass-warn-age")).detail, "PASS_WARN_AGE not set (default 7)");
+    let plan = plan_fix(&ctx, &[&check("acct-pass-max-days"), &check("acct-umask"), &check("acct-pass-min-days")]).unwrap();
+    let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
+    assert_eq!(content, "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t365\nPASS_MIN_DAYS\t1\nUMASK\t027\n");
+    assert_eq!(plan.steps.len(), 1);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Loaded rule keys are read in both spellings; the rules file watches only paths that exist
+/// and covers both ABIs; in a container the kernel checks are N/A.
+#[test]
+fn audit_rules_and_containers() {
+    let root = tree("audit", &[("/etc/passwd", ""), ("/etc/sudoers", ""), ("/etc/localtime", ""), ("/var/log/wtmp", ""), ("/etc/apparmor.d/x", "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("auditctl -l", 0, "-w /etc/passwd -p wa -k identity\n-a always,exit -F arch=b64 -S adjtimex,settimeofday -F key=time-change\n"), ("auditctl -s", 0, "enabled 1\n"), ("augenrules --load", 0, "")]);
+    let f = evaluate(&ctx, &check("log-audit-rules"));
+    assert_eq!(f.status, Status::Fail);
+    assert!(f.items.iter().any(|i| i.starts_with("scope")) && !f.items.iter().any(|i| i.starts_with("identity") || i.starts_with("time-change")));
+    let content = audit_rules_content_for_test(&ctx);
+    assert!(content.contains("-w /etc/passwd -p wa -k identity") && !content.contains("/etc/shadow"), "watches only paths that exist");
+    assert!(content.contains("-a always,exit -F arch=b32 -S clock_settime -F a0=0x0 -k time-change"));
+    assert!(content.contains("-w /etc/apparmor.d -p wa -k MAC-policy"));
+    let in_container = Ctx::fake(root.clone(), Family::Debian, &[("systemd-detect-virt --container", 0, "systemd-nspawn\n")]);
+    assert!(in_container.in_container);
+    assert_eq!(evaluate(&in_container, &check("log-auditd")).status, Status::Na);
+    assert_eq!(evaluate(&in_container, &check("mod-usb-storage")).status, Status::Na);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// The rules builder in checks.rs, reached from here.
+fn audit_rules_content_for_test(ctx: &Ctx) -> String {
+    checks::audit_rules_content(ctx)
+}
+
+/// sudo: use_pty unset on 1.9.15 warns, a drop-in with a dot in its name is ignored, and the
+/// fix writes a 0440 drop-in that visudo checks. TMOUT without readonly warns. A vendor
+/// journald drop-in with Storage=volatile fails.
+#[test]
+fn sudo_tmout_and_journald() {
+    let root = tree(
+        "sudo",
+        &[
+            ("/etc/sudoers", "Defaults\tenv_reset\nDefaults\tmail_badpass\n@includedir /etc/sudoers.d\n"),
+            ("/etc/sudoers.d/README", "# comments only\n"),
+            ("/etc/sudoers.d/local.conf", "Defaults logfile=/x\n"),
+            ("/etc/sudoers.d/10-local", "Defaults:alice !lecture\n"),
+            ("/etc/profile.d/tmout.sh", "TMOUT=600\nexport TMOUT\n"),
+            ("/etc/systemd/journald.conf", "[Journal]\n#Storage=auto\n"),
+            ("/usr/lib/systemd/journald.conf.d/10-x.conf", "[Journal]\nStorage=volatile\n"),
+        ],
+    );
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sudo -V", 0, "Sudo version 1.9.15p5\n")]);
+    assert_eq!(evaluate(&ctx, &check("acct-sudo-pty")).status, Status::Warn, "default since 1.9.14, not explicit");
+    assert_eq!(evaluate(&ctx, &check("log-sudo-logfile")).status, Status::Fail, "files with a dot are ignored by sudo");
+    let plan = plan_fix(&ctx, &[&check("acct-sudo-pty"), &check("log-sudo-logfile")]).unwrap();
+    let Some(Step::Write { content, mode, .. }) = plan.steps.first() else { panic!() };
+    assert_eq!(*mode, 0o440);
+    assert!(content.ends_with("Defaults use_pty\nDefaults logfile=\"/var/log/sudo.log\"\n"), "{content}");
+    assert!(plan.steps.contains(&Step::check(&["visudo", "-c"])));
+    assert_eq!(evaluate(&ctx, &check("acct-tmout")).status, Status::Warn, "not readonly");
+    let j = evaluate(&ctx, &check("log-journald-persistent"));
+    assert_eq!(j.status, Status::Fail, "{j:?}");
+    assert!(j.detail.contains("volatile"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Fixes that can lock someone out stay out of bulk; failing only the high-severity checks
+/// gives a partial score; nothing scored gives no score.
+#[test]
+fn scoring_and_bulk_flags() {
+    let cat = catalog::all();
+    assert!(!check("ssh-root-login").bulk && !check("svc-firewall").bulk && check("ssh-x11").bulk);
+    let findings: Vec<Finding> = cat.iter().map(|c| if c.severity == Severity::High { Finding::fail("x") } else { Finding::pass("x") }).collect();
+    let s = score(&cat, &findings).unwrap();
+    assert!(s > 50 && s < 100, "{s}");
+    assert_eq!(score(&cat, &cat.iter().map(|_| Finding::na("x")).collect::<Vec<_>>()), None);
+}
+
+/// The firewall fix starts with the revert timer, allows the port sshd really uses, enables ufw
+/// last, and waits 180 seconds for confirmation.
+#[test]
+fn firewall_plan_has_revert_timer_and_ssh_rule() {
+    let root = tree("ufw", &[("/etc/default/ufw", "DEFAULT_INPUT_POLICY=\"DROP\"\n"), ("/etc/ssh/sshd_config", "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("ufw status verbose", 0, "Status: inactive\n"), ("ufw show added", 0, "Added user rules (see 'ufw status' for running firewall):\n(None)\n"), ("sshd -T", 0, "port 2222\n")]);
+    assert_eq!(evaluate(&ctx, &check("svc-firewall")).status, Status::Fail);
+    let plan = plan_fix(&ctx, &[&check("svc-firewall")]).unwrap();
+    assert!(matches!(&plan.steps[0], Step::Guard { argv } if argv[0] == "systemd-run" && argv.ends_with(&owned(&["ufw", "--force", "disable"]))));
+    assert!(plan.steps.contains(&Step::run_undo(&["ufw", "allow", "2222/tcp", "comment", "ctrlpanel: keep SSH reachable"], &["ufw", "delete", "allow", "2222/tcp"])));
+    assert_eq!(plan.steps.last(), Some(&Step::run_undo(&["ufw", "--force", "enable"], &["ufw", "--force", "disable"])));
+    assert_eq!(plan.keep.as_ref().map(|k| k.secs), Some(180));
+    assert!(plan.reversible());
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Positives from public reporting fail and negatives pass; the module checks are N/A in a
+/// container; the ld.so.preload fix renames the file and rolls back.
+#[test]
+fn loader_and_module_integrity_checks() {
+    // positives taken from public reporting: TeamTNT's libprocesshider build in ld.so.preload
+    // (AT&T Alien Labs), sudo keeping LD_PRELOAD, kernel.modprobe pointed elsewhere, a
+    // modprobe.d install hook, and a module unlinked from /proc/modules but left in sysfs
+    let root = tree(
+        "integrity",
+        &[
+            ("/etc/ld.so.preload", "/usr/local/lib/systemhealt.so\n"),
+            ("/usr/local/lib/systemhealt.so", ""),
+            ("/etc/sudoers", "Defaults env_reset\nDefaults env_keep += \"LD_PRELOAD LD_LIBRARY_PATH\"\n"),
+            ("/proc/modules", "zfs 1 0 - Live 0x0 (PO)\n"),
+            ("/proc/sys/kernel/modprobe", "/tmp/.m\n"),
+            ("/proc/sys/kernel/tainted", "4097\n"),
+            ("/sys/module/zfs/initstate", "live\n"),
+            ("/sys/module/zfs/taint", "PO\n"),
+            ("/sys/module/hideme/initstate", "live\n"),
+            ("/etc/modprobe.d/x.conf", "install pcspkr /usr/local/bin/.u\ninstall usb-storage /bin/false\n"),
+        ],
+    );
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let st = |id: &str| evaluate(&ctx, &check(id));
+    for id in ["preload-file", "sudo-ld-env", "mod-autoload-helper", "mod-install-hooks", "mod-hidden"] {
+        assert_eq!(st(id).status, Status::Fail, "{id}: {:?}", st(id));
+    }
+    assert!(st("mod-install-hooks").items.iter().all(|i| !i.contains("usb-storage")), "a /bin/false block is not a hook");
+    assert_eq!(st("hidden-processes").status, Status::Pass);
+    assert_eq!(st("preload-env").status, Status::Pass);
+    // the fix renames the file, and rollback renames it back
+    let plan = plan_fix(&ctx, &[&check("preload-file")]).unwrap();
+    let e = Engine::new(root.clone(), false);
+    let rec = e.apply(&plan).unwrap();
+    assert!(!root.exists("/etc/ld.so.preload") && root.exists("/etc/ld.so.preload.ctrlpanel-off"));
+    let ctx2 = Ctx::fake(root.clone(), Family::Debian, &[]);
+    assert_eq!(evaluate(&ctx2, &check("preload-file")).status, Status::Pass);
+    e.rollback(&rec.id).unwrap();
+    assert_eq!(root.read_string("/etc/ld.so.preload").unwrap(), "/usr/local/lib/systemhealt.so\n");
+
+    // negatives: a clean tree, and the module checks inside a container
+    let clean = tree("integrity-clean", &[("/etc/sudoers", "Defaults env_reset\n%sudo ALL=(ALL:ALL) ALL\n"), ("/proc/modules", ""), ("/proc/sys/kernel/modprobe", "/sbin/modprobe\n"), ("/sbin/modprobe", "\x7fELF")]);
+    let ctx = Ctx::fake(clean, Family::Debian, &[("systemd-detect-virt --container", 0, "lxc\n")]);
+    assert_eq!(evaluate(&ctx, &check("preload-file")).status, Status::Pass);
+    assert_eq!(evaluate(&ctx, &check("sudo-ld-env")).status, Status::Pass);
+    assert_eq!(evaluate(&ctx, &check("mod-hidden")).status, Status::Na);
+}
+
+/// Blocking writes ctrlpanel's modprobe.d file; unblocking its last module removes the file;
+/// a block in someone else's file is named, not touched.
+#[test]
+fn block_and_unblock_a_module_from_the_kernel_section() {
+    let root = tree("block", &[("/proc/modules", ""), ("/bin/false", ""), ("/etc/modprobe.d/vendor.conf", "blacklist floppy\ninstall floppy /bin/false\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("modprobe --showconfig", 0, "blacklist floppy\ninstall floppy /bin/false\n"), ("modinfo -n pcspkr", 0, "/lib/modules/x/pcspkr.ko\n")]);
+    let plan = block_modules_plan(&ctx, &["pcspkr"]).unwrap();
+    let e = Engine::new(root.clone(), false);
+    e.apply(&plan).unwrap();
+    let text = root.read_string(MODPROBE_FILE).unwrap();
+    assert!(text.contains("install pcspkr /bin/false") && text.contains("blacklist pcspkr"), "{text}");
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let un = unblock_module_plan(&ctx, "pcspkr").unwrap();
+    e.apply(&un).unwrap();
+    assert!(!root.exists(MODPROBE_FILE), "the file held only pcspkr, so it goes (with a backup)");
+    let err = unblock_module_plan(&ctx, "floppy").unwrap_err();
+    assert!(err.contains("/etc/modprobe.d/vendor.conf:1"), "{err}");
+}

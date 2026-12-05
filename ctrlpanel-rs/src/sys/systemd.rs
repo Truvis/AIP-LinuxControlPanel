@@ -1,0 +1,428 @@
+//! systemd: units, unit files, timers, unit details, service exposure scores, journal,
+//! boot timing, and the time/hostname settings. JSON output is used where systemd has it
+//! (systemd 245+) with a plain-text fallback for older versions such as RHEL 8's 239.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::util::{run, sanitize, sanitize_lines, Output};
+
+/// One unit as the unit lists show it.
+#[derive(Clone, Debug, Default)]
+pub struct Unit {
+    /// The unit name, type suffix included.
+    pub name: String,
+    /// loaded, not-found, masked, bad-setting...
+    pub load: String,
+    /// active, inactive, failed, activating...
+    pub active: String,
+    /// The type-specific state: running, exited, dead, listening, waiting...
+    pub sub: String,
+    /// The Description= text.
+    pub description: String,
+    /// The unit file state (enabled, disabled, static, masked...); "-" when there is none.
+    pub enabled: String,
+}
+
+/// Ok when systemd is the service manager and answers; the error says why not. is-system-running
+/// exits non-zero for every state but running (degraded is common), so the state text decides:
+/// "offline" means systemd isn't PID 1.
+pub fn available() -> Result<(), String> {
+    let o = run(&["systemctl", "is-system-running"]);
+    if o.code == 127 {
+        return Err("systemctl not found: this system doesn't use systemd".into());
+    }
+    let state = o.out.trim();
+    if state == "offline" || (o.out.trim().is_empty() && !o.ok()) {
+        return Err(o.reason());
+    }
+    Ok(())
+}
+
+/// The first `n` whitespace-separated columns and the rest of the line (a description with
+/// spaces in it), for systemd's text output.
+fn split_cols(line: &str, n: usize) -> Option<(Vec<&str>, &str)> {
+    let mut rest = line.trim_start();
+    let mut cols = Vec::with_capacity(n);
+    for _ in 0..n {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        cols.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    Some((cols, rest.trim_end()))
+}
+
+/// The units of one type (service, socket, timer...), loaded or not, with their unit file
+/// states, sorted by name. JSON where systemctl has it, else the plain text columns.
+pub fn units(kind: &str) -> Result<Vec<Unit>, String> {
+    let ty = format!("--type={kind}");
+    let o = run(&["systemctl", "list-units", &ty, "--all", "--no-legend", "--plain", "--no-pager", "-o", "json"]);
+    let mut list: Vec<Unit> = match serde_json::from_str::<Vec<Value>>(&o.out) {
+        Ok(v) if o.ok() => v
+            .iter()
+            .map(|u| {
+                let s = |k: &str| sanitize(u.get(k).and_then(Value::as_str).unwrap_or(""));
+                Unit { name: s("unit"), load: s("load"), active: s("active"), sub: s("sub"), description: s("description"), ..Default::default() }
+            })
+            .collect(),
+        _ => {
+            let o = run(&["systemctl", "list-units", &ty, "--all", "--no-legend", "--plain", "--no-pager"]);
+            if !o.ok() {
+                return Err(o.reason());
+            }
+            o.out
+                .lines()
+                .filter_map(|l| {
+                    // A ● (or * without UTF-8) marks failed units; then UNIT LOAD ACTIVE SUB DESCRIPTION.
+                    let l = l.trim_start_matches(['●', '*', ' ']);
+                    let (c, desc) = split_cols(l, 4)?;
+                    Some(Unit { name: sanitize(c[0]), load: sanitize(c[1]), active: sanitize(c[2]), sub: sanitize(c[3]), description: sanitize(desc), ..Default::default() })
+                })
+                .collect()
+        }
+    };
+    let files = unit_file_states(kind);
+    for u in &mut list {
+        // An instance (getty@tty1.service) has no unit file of its own: it takes its template's
+        // state (getty@.service).
+        let template = u.name.split_once('@').map(|(p, rest)| format!("{p}@.{}", rest.rsplit('.').next().unwrap_or(kind)));
+        u.enabled = files.get(&u.name).or_else(|| template.as_ref().and_then(|t| files.get(t))).cloned().unwrap_or_else(|| "-".into());
+    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(list)
+}
+
+/// Unit file name to state (enabled, disabled, static, masked, generated...), from
+/// list-unit-files.
+pub fn unit_file_states(kind: &str) -> HashMap<String, String> {
+    let ty = format!("--type={kind}");
+    let o = run(&["systemctl", "list-unit-files", &ty, "--no-legend", "--plain", "--no-pager"]);
+    o.out
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((sanitize(f.next()?), sanitize(f.next()?)))
+        })
+        .collect()
+}
+
+/// One timer.
+#[derive(Clone, Debug, Default)]
+pub struct Timer {
+    /// The timer unit.
+    pub unit: String,
+    /// The unit it starts.
+    pub activates: String,
+    /// When it runs next, relative to now ("in 3h 2m"), or "-".
+    pub next: String,
+    /// When it last ran ("12m ago"), or "-".
+    pub last: String,
+}
+
+/// Every timer, with what it activates and when it runs next and ran last.
+pub fn timers() -> Result<Vec<Timer>, String> {
+    let o = run(&["systemctl", "list-timers", "--all", "--no-pager", "-o", "json"]);
+    // JSON times are microseconds since the epoch; 0 means never.
+    let fmt = |v: Option<&Value>| -> String {
+        match v.and_then(Value::as_u64) {
+            Some(0) | None => "-".into(),
+            Some(us) => {
+                let secs = us / 1_000_000;
+                let now = crate::util::now_epoch();
+                if secs >= now {
+                    format!("in {}", crate::util::fmt_duration(secs - now))
+                } else {
+                    format!("{} ago", crate::util::fmt_duration(now - secs))
+                }
+            }
+        }
+    };
+    if let (true, Ok(v)) = (o.ok(), serde_json::from_str::<Vec<Value>>(&o.out)) {
+        return Ok(v
+            .iter()
+            .map(|t| Timer {
+                unit: sanitize(t.get("unit").and_then(Value::as_str).unwrap_or("")),
+                activates: sanitize(t.get("activates").and_then(Value::as_str).unwrap_or("")),
+                next: fmt(t.get("next")),
+                last: fmt(t.get("last")),
+            })
+            .collect());
+    }
+    // Text fallback: columns are aligned with 2+ spaces; dates contain single spaces.
+    let o = run(&["systemctl", "list-timers", "--all", "--no-pager", "--no-legend"]);
+    if !o.ok() {
+        return Err(o.reason());
+    }
+    Ok(o.out
+        .lines()
+        .filter_map(|l| {
+            let cols: Vec<&str> = l.split("  ").map(str::trim).filter(|s| !s.is_empty()).collect();
+            let n = cols.len();
+            (n >= 2).then(|| Timer {
+                unit: sanitize(cols[n - 2]),
+                activates: sanitize(cols[n - 1]),
+                next: sanitize(cols.first().copied().unwrap_or("-")),
+                last: sanitize(cols.get(2).copied().unwrap_or("-")),
+            })
+        })
+        .collect())
+}
+
+/// Selected properties of one unit for the details pane, with sizes and times made readable.
+/// Empty and unset ones are left out.
+pub fn show(unit: &str) -> Vec<(String, String)> {
+    const PROPS: &str = "Id,Description,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,MainPID,ExecMainStartTimestamp,ActiveEnterTimestamp,NRestarts,Restart,User,Group,MemoryCurrent,CPUUsageNSec,TasksCurrent,ProtectSystem,ProtectHome,NoNewPrivileges,PrivateTmp,CapabilityBoundingSet";
+    let o = run(&["systemctl", "show", unit, "-p", PROPS, "--no-pager"]);
+    o.out
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), sanitize(v)))
+        .filter(|(_, v)| !v.is_empty() && v != "[not set]")
+        .map(|(k, v)| {
+            let v = match k.as_str() {
+                "MemoryCurrent" => v.parse::<u64>().map(crate::util::fmt_bytes).unwrap_or(v),
+                "CPUUsageNSec" => v.parse::<u64>().map(|ns| format!("{:.1}s", ns as f64 / 1e9)).unwrap_or(v),
+                // More than 30 names is (nearly) the full set: say so rather than list 40 names.
+                "CapabilityBoundingSet" if v.split_whitespace().count() > 30 => "all capabilities".into(),
+                _ => v,
+            };
+            (k, v)
+        })
+        .collect()
+}
+
+/// The unit file and its drop-ins, as systemctl cat shows them (or the error).
+pub fn cat(unit: &str) -> Vec<String> {
+    let o = run(&["systemctl", "cat", "--no-pager", unit]);
+    if o.ok() { o.out.lines().map(sanitize).collect() } else { vec![o.reason()] }
+}
+
+/// Exposure scores for all services from `systemd-analyze security` (systemd 240+).
+pub fn exposure_all() -> HashMap<String, (f64, String)> {
+    let o = run(&["systemd-analyze", "security", "--no-pager"]);
+    o.out
+        .lines()
+        // A header line, then UNIT EXPOSURE PREDICATE HAPPY for each service.
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            Some((sanitize(f.first()?), (f.get(1)?.parse().ok()?, sanitize(f.get(2)?))))
+        })
+        .collect()
+}
+
+/// Per-setting exposure breakdown for one unit (only the failing items, most expensive first).
+pub fn exposure_detail(unit: &str) -> Vec<String> {
+    let o = run(&["systemd-analyze", "security", "--no-pager", unit]);
+    if !o.ok() {
+        return vec![o.reason()];
+    }
+    // The ✗ lines are the settings that add exposure; the overall score goes first.
+    let mut lines: Vec<String> = o.out.lines().filter(|l| l.trim_start().starts_with('✗')).map(sanitize).collect();
+    lines.truncate(25);
+    if let Some(total) = o.out.lines().rev().find(|l| l.contains("Overall exposure")) {
+        lines.insert(0, sanitize(total.trim_start_matches(['→', ' '])));
+    }
+    lines
+}
+
+/// One journal entry.
+#[derive(Clone, Debug, Default)]
+pub struct Entry {
+    /// When it was logged, in UTC.
+    pub time: String,
+    /// 0 (emerg) to 7 (debug).
+    pub priority: u8,
+    /// The syslog identifier, or the command name when there is none.
+    pub ident: String,
+    /// The logging process.
+    pub pid: String,
+    /// The systemd unit it came from.
+    pub unit: String,
+    /// The message, sanitized.
+    pub message: String,
+}
+
+/// What to ask the journal for.
+pub struct JournalQuery {
+    /// How many of the newest entries.
+    pub lines: usize,
+    /// Only this priority and more severe ones.
+    pub priority: Option<u8>,
+    /// Only this unit's entries.
+    pub unit: Option<String>,
+    /// Only kernel messages.
+    pub kernel: bool,
+    /// Only entries since this time (in journalctl --since syntax).
+    pub since: Option<String>,
+    /// Only this boot.
+    pub boot: bool,
+}
+
+/// The journalctl command for a query: JSON with only the fields shown (less to read and
+/// parse), plus `--follow` for a live tail.
+pub fn journal_argv(q: &JournalQuery, follow: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["journalctl", "--no-pager", "-o", "json", "--output-fields=PRIORITY,SYSLOG_IDENTIFIER,_COMM,_PID,MESSAGE,_SYSTEMD_UNIT"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.push(format!("--lines={}", q.lines));
+    if let Some(p) = q.priority {
+        a.push(format!("--priority=0..{p}"));
+    }
+    if let Some(u) = &q.unit {
+        a.push(format!("--unit={u}"));
+    }
+    if q.kernel {
+        a.push("--dmesg".into());
+    }
+    if q.boot {
+        a.push("--boot".into());
+    }
+    if let Some(s) = &q.since {
+        a.push(format!("--since={s}"));
+    }
+    if follow {
+        a.push("--follow".into());
+    }
+    a
+}
+
+/// One entry from journalctl's JSON output. MESSAGE is an array of byte values when it isn't
+/// valid UTF-8 (journalctl(1)); the time is __REALTIME_TIMESTAMP in microseconds; a missing
+/// priority counts as 6 (info).
+pub fn parse_entry(line: &str) -> Option<Entry> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(sanitize).unwrap_or_default();
+    let msg = match v.get("MESSAGE") {
+        Some(Value::String(m)) => sanitize(m),
+        Some(Value::Array(bytes)) => sanitize(&String::from_utf8_lossy(&bytes.iter().filter_map(|b| b.as_u64().map(|x| x as u8)).collect::<Vec<u8>>())),
+        _ => String::new(),
+    };
+    let usec: u64 = s("__REALTIME_TIMESTAMP").parse().unwrap_or(0);
+    let (y, mo, d, h, mi, se) = crate::util::civil(usec / 1_000_000);
+    let ident = Some(s("SYSLOG_IDENTIFIER")).filter(|x| !x.is_empty()).unwrap_or_else(|| s("_COMM"));
+    Some(Entry {
+        time: format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}Z"),
+        priority: s("PRIORITY").parse().unwrap_or(6),
+        ident,
+        pid: s("_PID"),
+        unit: s("_SYSTEMD_UNIT"),
+        message: msg,
+    })
+}
+
+/// The newest entries that match a query. A journalctl without --output-fields (older
+/// systemd) is asked again without it.
+pub fn journal(q: &JournalQuery) -> Result<Vec<Entry>, String> {
+    let argv = journal_argv(q, false);
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut o: Output = run(&refs);
+    if !o.ok() && o.err.contains("output-fields") {
+        let filtered: Vec<&str> = refs.iter().copied().filter(|a| !a.starts_with("--output-fields")).collect();
+        o = run(&filtered);
+    }
+    // journalctl can exit non-zero (some journal files unreadable) and still print entries:
+    // those count.
+    if !o.ok() && o.out.trim().is_empty() {
+        return Err(o.reason());
+    }
+    let entries: Vec<Entry> = o.out.lines().filter_map(parse_entry).collect();
+    if entries.is_empty() && !o.err.trim().is_empty() {
+        return Err(o.reason());
+    }
+    Ok(entries)
+}
+
+/// `systemd-analyze time`, then the 15 slowest units from blame, as text lines.
+pub fn boot_times() -> Vec<String> {
+    let mut out = sanitize_lines(&run(&["systemd-analyze", "time"]).out);
+    let blame = run(&["systemd-analyze", "blame", "--no-pager"]);
+    out.extend(blame.out.lines().take(15).map(|l| format!("  {}", sanitize(l.trim()))));
+    out
+}
+
+/// The clock settings timedatectl reports ("unknown" when it can't say).
+#[derive(Clone, Debug, Default)]
+pub struct TimeSettings {
+    /// The time zone name.
+    pub timezone: String,
+    /// Whether network time synchronization is turned on (yes or no).
+    pub ntp: String,
+    /// Whether the clock is synchronized now (yes or no).
+    pub synced: String,
+}
+
+/// Read them with `timedatectl show`, which prints key=value.
+pub fn time_settings() -> TimeSettings {
+    let o = run(&["timedatectl", "show", "-p", "Timezone", "-p", "NTP", "-p", "NTPSynchronized"]);
+    let get = |k: &str| {
+        o.out
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .map(sanitize)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into())
+    };
+    TimeSettings { timezone: get("Timezone"), ntp: get("NTP"), synced: get("NTPSynchronized") }
+}
+
+/// Every time zone name timedatectl knows.
+pub fn timezones() -> Vec<String> {
+    sanitize_lines(&run(&["timedatectl", "list-timezones"]).out)
+}
+
+/// A unit name that is safe to hand to systemctl: only the characters systemd allows in unit
+/// names (systemd.unit(5)), a type suffix, under 256 characters, and no leading - (which
+/// systemctl would read as an option).
+pub fn valid_unit(u: &str) -> bool {
+    !u.starts_with('-')
+        && u.contains('.')
+        && u.len() < 256
+        && u.chars().all(|c| c.is_ascii_alphanumeric() || ":_.@\\-".contains(c))
+}
+
+/// A host name made of RFC 1123 labels: letters, digits and inner hyphens, each 1 to 63
+/// characters, at most 64 in all (Linux's HOST_NAME_MAX).
+pub fn valid_hostname(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 64
+        && h.split('.').all(|l| {
+            !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// Parsers and validators.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A JSON entry, and one whose message is an array of bytes with an escape character in it.
+    #[test]
+    fn journal_entry_json() {
+        let e = parse_entry(r#"{"__REALTIME_TIMESTAMP":"1700000000000000","PRIORITY":"3","SYSLOG_IDENTIFIER":"sshd","_PID":"42","MESSAGE":"Failed password for root from 203.0.113.9"}"#).unwrap();
+        assert_eq!((e.priority, e.ident.as_str(), e.pid.as_str()), (3, "sshd", "42"));
+        assert_eq!(e.time, "2023-11-14 22:13:20Z");
+        let b = parse_entry(r#"{"__REALTIME_TIMESTAMP":"0","MESSAGE":[104,105,27,93]}"#).unwrap();
+        assert_eq!(b.message, "hi\u{fffd}]");
+    }
+
+    /// Unit and host names, good and bad.
+    #[test]
+    fn validation() {
+        assert!(valid_unit("nginx.service") && valid_unit("getty@tty1.service"));
+        assert!(!valid_unit("-x.service") && !valid_unit("a b.service") && !valid_unit("noext"));
+        assert!(valid_hostname("edge-02.lab") && !valid_hostname("bad_host!") && !valid_hostname("-x"));
+    }
+
+    /// The text fallback's column split keeps the description whole.
+    #[test]
+    fn text_columns() {
+        let (c, rest) = split_cols("ssh.service loaded active running OpenBSD Secure Shell server", 4).unwrap();
+        assert_eq!((c[0], c[3], rest), ("ssh.service", "running", "OpenBSD Secure Shell server"));
+    }
+}

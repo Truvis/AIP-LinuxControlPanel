@@ -1,0 +1,413 @@
+//! Hardening: the audit (pass/fail with evidence, rationale, risk and references), fixes one
+//! at a time or for a reviewed selection, and the change history with rollback.
+
+use std::collections::BTreeSet;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Color;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::{Act, Loader, Shared, View};
+use crate::distro::Family;
+use crate::engine::Record;
+use crate::security::{self, catalog, checks, fixable, Check, Ctx, Finding, Status};
+use crate::ui::*;
+
+/// The Security section: the hardening audit with its fixes, and the change history.
+pub struct Security {
+    /// The distribution family, for the audit context.
+    family: Family,
+    /// Every check, in catalog order.
+    catalog: Vec<Check>,
+    /// The audit's result for each check, in the same order as `catalog`.
+    findings: Vec<Finding>,
+    /// Runs the audit in the background.
+    loader: Loader<Vec<Finding>>,
+    /// The checks table.
+    table: TableView,
+    /// The selected check explained: status, evidence, why, risk, references.
+    detail: TextPane,
+    /// Checks selected for a combined fix (F).
+    picked: BTreeSet<&'static str>,
+    /// o: show failing, warning and errored checks only.
+    only_problems: bool,
+    /// z: show the change history instead of the checks.
+    history_mode: bool,
+    /// The change records, newest first.
+    history: Vec<Record>,
+    /// The history table.
+    htable: TableView,
+    /// When the last audit finished (UTC).
+    audited: Option<String>,
+}
+
+impl Security {
+    /// The section with the full catalog and no results yet.
+    pub fn new(sh: &Shared) -> Security {
+        Security {
+            family: sh.distro.family,
+            catalog: catalog::all(),
+            findings: vec![],
+            loader: Loader::default(),
+            table: TableView::default(),
+            detail: TextPane::default(),
+            picked: BTreeSet::new(),
+            only_problems: false,
+            history_mode: false,
+            history: vec![],
+            htable: TableView::default(),
+            audited: None,
+        }
+    }
+
+    /// A check by id, with its index (which is also its finding's index).
+    fn check(&self, id: &str) -> Option<(usize, &Check)> {
+        self.catalog.iter().enumerate().find(|(_, c)| c.id == id)
+    }
+
+    /// Refill the checks table, problems first; the first column marks selected (■) and
+    /// automatically fixable (·) checks.
+    fn rebuild(&mut self) {
+        let mut order: Vec<(&Check, &Finding)> = self.catalog.iter().zip(&self.findings).collect();
+        // problems first (fail, error, warn), then info and pass, N/A last; catalog order within
+        order.sort_by_key(|(_, f)| std::cmp::Reverse(if f.status == Status::Na { 0 } else { f.status.rank() }));
+        let rows = order
+            .into_iter()
+            .filter(|(_, f)| !self.only_problems || matches!(f.status, Status::Fail | Status::Warn | Status::Error))
+            .map(|(c, f)| {
+                let (label, color) = status_style(f.status);
+                let mark = if self.picked.contains(c.id) { "■" } else if fixable(c, f) { "·" } else { " " };
+                TRow::new(c.id, vec![mark.into(), label, c.severity.label().into(), c.category.label().into(), c.title.into()])
+                    .color(0, ACCENT)
+                    .color(1, color)
+                    .color(2, match c.severity {
+                        security::Severity::High => RED,
+                        security::Severity::Medium => YELLOW,
+                        security::Severity::Low => MUTED,
+                    })
+                    .color(3, DIM)
+                    .search(format!("{} {}", c.id, f.detail))
+            })
+            .collect();
+        self.table.set_rows(rows);
+        self.update_detail();
+    }
+
+    /// Show the selected check in the detail pane.
+    fn update_detail(&mut self) {
+        let Some(id) = self.table.selected().map(|r| r.key.clone()) else {
+            self.detail.set(vec![]);
+            return;
+        };
+        let Some((i, c)) = self.check(&id) else { return };
+        let Some(f) = self.findings.get(i) else { return };
+        let (label, color) = status_style(f.status);
+        let mut v = vec![
+            Line::from(Span::styled(c.title.to_string(), bold(FG))),
+            Line::from(Span::styled(format!("{} · {} · severity {}", c.id, c.category.label(), c.severity.label()), fg(MUTED))),
+            Line::from(""),
+            Line::from(vec![Span::styled(format!(" {label} "), ratatui::style::Style::new().fg(BG).bg(color)), Span::styled(format!("  {}", f.detail), fg(FG))]),
+            Line::from(""),
+        ];
+        let fix = if !c.has_fix() {
+            ("guidance only: no automatic fix".to_string(), MUTED)
+        } else if !c.bulk {
+            ("automatic fix (f); excluded from bulk selection because of lockout or breakage risk".to_string(), YELLOW)
+        } else {
+            ("automatic fix: f for this one, space to add it to a selection".to_string(), GREEN)
+        };
+        v.push(kv("Fix", fix.0, fix.1));
+        v.push(Line::from(""));
+        v.push(heading("Why it matters"));
+        v.push(Line::from(Span::styled(c.why.to_string(), fg(FG))));
+        if !c.risk.is_empty() {
+            v.push(Line::from(""));
+            v.push(heading("What the fix can break"));
+            v.push(Line::from(Span::styled(c.risk.to_string(), fg(YELLOW))));
+        }
+        if !f.items.is_empty() {
+            v.push(Line::from(""));
+            v.push(heading("Evidence"));
+            for it in f.items.iter().take(60) {
+                v.push(Line::from(Span::styled(format!("  • {it}"), fg(FG))));
+            }
+        }
+        let refs = c.refs.list();
+        if !refs.is_empty() {
+            v.push(Line::from(""));
+            v.push(heading("References"));
+            for (k, val) in refs {
+                v.push(Line::from(vec![Span::styled(format!("  {k}: "), fg(MUTED)), Span::styled(val.to_string(), fg(CYAN))]));
+            }
+        }
+        self.detail.scroll = 0;
+        self.detail.set(v);
+    }
+
+    /// Refill the history table.
+    fn rebuild_history(&mut self) {
+        let rows = self
+            .history
+            .iter()
+            .map(|r| {
+                let state = r.state();
+                TRow::new(r.id.clone(), vec![r.time.clone(), r.title.clone(), r.source.clone(), r.actor.clone(), state.clone()]).color(4, if r.rolled_back.is_some() { DIM } else { GREEN }).color(0, MUTED)
+            })
+            .collect();
+        self.htable.set_rows(rows);
+    }
+
+    /// One plan that fixes these checks together, made against the system as it is now.
+    fn fix(&self, ids: &[&'static str]) -> Act {
+        let checks: Vec<&Check> = ids.iter().filter_map(|id| self.check(id).map(|(_, c)| c)).collect();
+        if checks.is_empty() {
+            return Act::None;
+        }
+        let ctx = Ctx::system(self.family);
+        Act::plan(security::plan_fix(&ctx, &checks))
+    }
+
+    /// The line above the table: score, counts per status, the selection and the audit time.
+    fn summary_line(&self) -> Line<'static> {
+        if self.findings.is_empty() {
+            return Line::from(Span::styled(format!(" {} auditing {} checks…", spinner(), self.catalog.len()), fg(MUTED)));
+        }
+        let score = security::score(&self.catalog, &self.findings);
+        let mut spans = vec![Span::styled(" Hardening score ", fg(MUTED))];
+        if let Some(s) = score {
+            spans.push(Span::styled(format!("{s}%"), bold(if s >= 80 { GREEN } else if s >= 60 { YELLOW } else { RED })));
+        }
+        for (st, n) in checks::status_counts(&self.findings) {
+            if n > 0 {
+                let (l, c) = status_style(st);
+                spans.push(Span::styled(format!("   {n} {l}"), fg(c)));
+            }
+        }
+        if !self.picked.is_empty() {
+            spans.push(Span::styled(format!("   {} selected (F fixes them)", self.picked.len()), bold(ACCENT)));
+        }
+        if let Some(t) = &self.audited {
+            spans.push(Span::styled(format!("   audited {t}"), fg(DIM)));
+        }
+        if self.loader.busy() {
+            spans.push(Span::styled(format!("   {} re-auditing", spinner()), fg(MUTED)));
+        }
+        Line::from(spans)
+    }
+}
+
+impl View for Security {
+    /// The section's name.
+    fn name(&self) -> &'static str {
+        "Security"
+    }
+
+    /// Run the audit in the background, and load the change history.
+    fn activate(&mut self, sh: &Shared) {
+        let fam = self.family;
+        if !self.loader.busy() {
+            self.loader.start(move || {
+                let ctx = Ctx::system(fam);
+                security::audit(&ctx, &catalog::all())
+            });
+        }
+        self.history = sh.engine().history();
+        self.rebuild_history();
+    }
+
+    /// Take in a finished audit: drop selections that are no longer fixable and share the score
+    /// with the dashboard and the sidebar.
+    fn poll(&mut self, sh: &Shared) {
+        if let Some(f) = self.loader.poll() {
+            self.findings = f;
+            self.audited = Some(crate::util::iso_utc(crate::util::now_epoch()).replace('T', " "));
+            self.picked.retain(|id| {
+                self.catalog.iter().zip(&self.findings).any(|(c, f)| c.id == *id && fixable(c, f))
+            });
+            let mut s = sh.summary.borrow_mut();
+            s.score = security::score(&self.catalog, &self.findings);
+            s.failing = self.findings.iter().filter(|f| f.status == Status::Fail).count();
+            drop(s);
+            self.rebuild();
+        }
+    }
+
+    /// The summary line, then the checks with the detail pane, or the history.
+    fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
+        let [top, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(5)]).areas(area);
+        f.render_widget(Paragraph::new(self.summary_line()), top);
+        if self.history_mode {
+            self.htable.render(
+                f,
+                body,
+                "Change history (Enter rolls back the selected change; z returns to the checks)",
+                &["TIME", "CHANGE", "SOURCE", "BY", "STATE"],
+                &[Constraint::Length(21), Constraint::Min(30), Constraint::Length(22), Constraint::Length(16), Constraint::Length(26)],
+                true,
+            );
+            return;
+        }
+        let [list, detail] = Layout::horizontal([Constraint::Percentage(56), Constraint::Percentage(44)]).areas(body);
+        let mut title = format!("Checks{}", if self.only_problems { " (problems only)" } else { "" });
+        if !sh.is_root {
+            title.push_str(" · run as root for complete results");
+        }
+        if self.findings.is_empty() {
+            placeholder(f, list, &title, &format!("{} running {} checks…", spinner(), self.catalog.len()), MUTED);
+        } else {
+            self.table.render(f, list, &title, &["", "STATUS", "SEV", "AREA", "CHECK"], &[Constraint::Length(1), Constraint::Length(6), Constraint::Length(6), Constraint::Length(8), Constraint::Min(20)], true);
+        }
+        self.detail.render(f, detail, "Details (J/K scroll)", false);
+    }
+
+    /// History: Enter or u rolls back the selected change, z or Esc goes back. Checks: f fixes
+    /// one, space selects, a selects every low-risk fix, c clears, F fixes the selection, o
+    /// filters, J/K scroll the details, z opens the history, u rolls back the last change.
+    fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.history_mode {
+            if self.htable.nav(k.code) {
+                return Act::None;
+            }
+            return match k.code {
+                KeyCode::Char('z') | KeyCode::Esc => {
+                    self.history_mode = false;
+                    Act::None
+                }
+                KeyCode::Enter | KeyCode::Char('u') => {
+                    let Some(id) = self.htable.selected().map(|r| r.key.clone()) else { return Act::None };
+                    match self.history.iter().find(|r| r.id == id) {
+                        Some(r) if r.rolled_back.is_some() => Act::info("that change was already rolled back"),
+                        Some(r) if !r.undoable() => Act::info("that change can't be undone: its steps were one-way"),
+                        Some(r) => Act::Rollback(r.clone()),
+                        None => Act::None,
+                    }
+                }
+                _ => Act::None,
+            };
+        }
+        if self.table.nav(k.code) {
+            self.update_detail();
+            return Act::None;
+        }
+        match k.code {
+            KeyCode::Char('J') => {
+                self.detail.nav(KeyCode::Down);
+                Act::None
+            }
+            KeyCode::Char('K') => {
+                self.detail.nav(KeyCode::Up);
+                Act::None
+            }
+            KeyCode::Enter | KeyCode::Char('f') => {
+                let Some(id) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
+                let Some((_, c)) = self.check(&id) else { return Act::None };
+                let cid = c.id;
+                self.fix(&[cid])
+            }
+            KeyCode::Char(' ') => {
+                let Some(id) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
+                let Some((i, c)) = self.check(&id) else { return Act::None };
+                let (cid, can_fix, bulk) = (c.id, self.findings.get(i).is_some_and(|f| fixable(c, f)), c.bulk);
+                let act = if self.picked.remove(cid) {
+                    Act::None
+                } else if !can_fix {
+                    Act::info("nothing to fix automatically for this check")
+                } else if !bulk {
+                    Act::warn("this fix has lockout or breakage risk, so it isn't part of a selection: fix it on its own with f")
+                } else {
+                    self.picked.insert(cid);
+                    Act::None
+                };
+                self.rebuild();
+                self.table.move_by(1);
+                self.update_detail();
+                act
+            }
+            KeyCode::Char('a') => {
+                let ids: Vec<&'static str> = self.catalog.iter().zip(&self.findings).filter(|(c, f)| c.bulk && fixable(c, f)).map(|(c, _)| c.id).collect();
+                let n = ids.len();
+                self.picked.extend(ids);
+                self.rebuild();
+                Act::info(format!("selected {n} fixable checks (risky ones are left out); review with F"))
+            }
+            KeyCode::Char('c') => {
+                self.picked.clear();
+                self.rebuild();
+                Act::None
+            }
+            KeyCode::Char('F') => {
+                if self.picked.is_empty() {
+                    return Act::info("select checks with space (or a for all low-risk fixes) first");
+                }
+                let ids: Vec<&'static str> = self.picked.iter().copied().collect();
+                self.fix(&ids)
+            }
+            KeyCode::Char('o') => {
+                self.only_problems = !self.only_problems;
+                self.rebuild();
+                Act::None
+            }
+            KeyCode::Char('z') => {
+                if let Err(e) = sh.engine().history_access() {
+                    return Act::info(e);
+                }
+                self.history = sh.engine().history();
+                self.rebuild_history();
+                // Open on the newest change: a selection kept from an earlier visit would point
+                // at an older one once new changes are on top.
+                self.htable.state.select(if self.htable.len() > 0 { Some(0) } else { None });
+                self.history_mode = true;
+                Act::None
+            }
+            KeyCode::Char('u') => {
+                if let Err(e) = sh.engine().history_access() {
+                    return Act::info(e);
+                }
+                // Changes made from other sections since this list was loaded count too.
+                self.history = sh.engine().history();
+                self.rebuild_history();
+                match self.history.iter().find(|r| r.undoable()) {
+                    Some(r) => Act::Rollback(r.clone()),
+                    None => Act::info("no change to roll back"),
+                }
+            }
+            _ => Act::None,
+        }
+    }
+
+    /// Keep the detail pane on the selected check while filtering.
+    fn on_filter(&mut self) {
+        self.update_detail();
+    }
+
+    /// After a change: clear the selection and audit again.
+    fn applied(&mut self, sh: &Shared) {
+        self.picked.clear();
+        self.activate(sh);
+    }
+
+    /// The keys of the current mode.
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.history_mode {
+            vec![("Enter", "roll back"), ("z", "checks")]
+        } else {
+            vec![("f", "fix"), ("space", "select"), ("a", "select low-risk"), ("F", "fix selected"), ("o", "problems"), ("z", "history"), ("u", "undo last")]
+        }
+    }
+
+    /// The table shown, for the / filter.
+    fn table(&mut self) -> Option<&mut TableView> {
+        if self.history_mode { Some(&mut self.htable) } else { Some(&mut self.table) }
+    }
+
+    /// The hardening score after the sidebar label, colored by how good it is.
+    fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
+        if self.findings.is_empty() {
+            return None;
+        }
+        security::score(&self.catalog, &self.findings).map(|s| (format!("{s}%"), if s >= 80 { GREEN } else if s >= 60 { YELLOW } else { RED }))
+    }
+}

@@ -1,0 +1,7 @@
+# A GNU build-id note in the binary: crash reports and debuginfo tools use it, and Fedora's rpm
+# build refuses binaries without one. GCC adds it by default on most distributions; the zig
+# linker used for the glibc 2.17 release build doesn't.
+[target.x86_64-unknown-linux-gnu]
+# For this target only: -C link-arg passes the argument to the linker driver (cc, or zig cc),
+# and -Wl, hands --build-id=sha1 on to the linker itself.
+rustflags = ["-C", "link-arg=-Wl,--build-id=sha1"]

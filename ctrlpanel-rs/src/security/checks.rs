@@ -1,0 +1,1450 @@
+//! Checks that need more than a single setting: services with packages, audit rules,
+//! systemd drop-ins, sudoers, accounts, mounts, the firewall (with an automatic revert),
+//! updates, and a bounded filesystem scan for permission problems.
+
+use std::collections::{BTreeMap, HashSet};
+
+use super::{is_enabled, unit_states, Check, Ctx, Finding, Status};
+use crate::distro::Family;
+use crate::engine::{owned, Keep, Plan, Step};
+use crate::sys::packages;
+use crate::sys::storage::parse_mountinfo;
+use crate::util::now_epoch;
+
+// ------------------------------------------------------------------------------- guards
+
+/// IP forwarding is how containers, VMs and VPN exit nodes reach the network.
+/// Returns why the forwarding checks don't apply: a hypervisor or container runtime is there
+/// (by its directories and sockets), or a bridge or VPN interface exists.
+pub fn guard_router(ctx: &Ctx) -> Option<String> {
+    let markers = [
+        ("/etc/pve", "Proxmox VE"),
+        ("/run/docker.sock", "Docker"),
+        ("/var/run/docker.sock", "Docker"),
+        ("/run/podman/podman.sock", "Podman"),
+        ("/var/lib/libvirt", "libvirt"),
+        ("/var/lib/lxd", "LXD"),
+        ("/var/lib/incus", "Incus"),
+        ("/var/lib/lxc", "LXC"),
+        ("/etc/kubernetes", "Kubernetes"),
+        ("/var/lib/kubelet", "Kubernetes"),
+    ];
+    for (p, what) in markers {
+        if ctx.exists(p) {
+            return Some(format!("{what} is present ({p}): this host forwards traffic for containers or VMs, and turning forwarding off would cut them off"));
+        }
+    }
+    for i in ["docker0", "virbr0", "vmbr0", "cni0", "lxdbr0", "incusbr0", "podman0", "tailscale0", "wg0"] {
+        if ctx.exists(&format!("/sys/class/net/{i}")) {
+            return Some(format!("interface {i} exists: this host likely routes for containers, VMs or a VPN, so forwarding stays as it is"));
+        }
+    }
+    None
+}
+
+/// CIS exempts udf on Azure, which provisions VMs from UDF media.
+pub fn guard_azure(ctx: &Ctx) -> Option<String> {
+    (ctx.virt == "microsoft").then(|| "Azure/Hyper-V provisions VMs from UDF media; CIS exempts udf there".to_string())
+}
+
+// ------------------------------------------------------------------------------- systemd config
+
+/// Effective `key` in a systemd config file's `section`: the main file, then drop-ins
+/// (`<name>.d/*.conf` across /etc, /run, /usr/local/lib, /usr/lib; first directory wins per
+/// filename, sorted by name), last assignment wins. Returns (value, file).
+pub fn systemd_conf_value(ctx: &Ctx, name: &str, section: &str, key: &str) -> Option<(String, String)> {
+    // The main file: the copy in the first of these directories that has one.
+    let mut files = Vec::new();
+    if let Some(main) = ["/etc", "/run", "/usr/local/lib", "/usr/lib"].iter().map(|d| format!("{d}/{name}")).find(|p| ctx.exists(p)) {
+        files.push(main);
+    }
+    let mut drop: BTreeMap<String, String> = BTreeMap::new();
+    for d in ["/etc", "/run", "/usr/local/lib", "/usr/lib"] {
+        let dir = format!("{d}/{name}.d");
+        for n in ctx.list(&dir).into_iter().filter(|n| n.ends_with(".conf")) {
+            drop.entry(n.clone()).or_insert_with(|| format!("{dir}/{n}"));
+        }
+    }
+    files.extend(drop.into_values());
+    // Later files override earlier ones, so the last assignment found wins.
+    let mut found = None;
+    for f in files {
+        let Some(text) = ctx.file(&f) else { continue };
+        let mut in_section = false;
+        for l in text.lines().map(str::trim) {
+            if l.starts_with('[') {
+                in_section = l == format!("[{section}]");
+            } else if in_section
+                && !l.starts_with('#')
+                && let Some((k, v)) = l.split_once('=')
+                && k.trim() == key
+            {
+                found = Some((v.trim().to_string(), f.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// Our drop-in for a systemd config file, merged with what it already holds.
+/// The keys it already held are kept; `sets` replaces or adds keys. One section only.
+fn systemd_dropin(ctx: &Ctx, path: &str, section: &str, sets: &[(&str, &str)]) -> String {
+    let mut kv: Vec<(String, String)> = ctx
+        .file(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && !l.starts_with('['))
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect();
+    for (k, v) in sets {
+        match kv.iter_mut().find(|(ek, _)| ek == k) {
+            Some(e) => e.1 = v.to_string(),
+            None => kv.push((k.to_string(), v.to_string())),
+        }
+    }
+    let mut s = format!("# Managed by ctrlpanel (hardening fixes).\n[{section}]\n");
+    for (k, v) in kv {
+        s.push_str(&format!("{k}={v}\n"));
+    }
+    s
+}
+
+/// The usual spellings of true in systemd configuration files.
+fn yes(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "on" | "1")
+}
+
+// ------------------------------------------------------------------------------- auditd
+
+/// auditd must be installed, enabled and running. In a container, auditing is the host's.
+pub fn auditd_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("the kernel audit system belongs to the container host");
+    }
+    let pkg = ctx.family.audit_package();
+    if !ctx.installed().contains(pkg) {
+        return Finding::fail(format!("{pkg} is not installed: nothing records security-relevant events"));
+    }
+    match unit_states(ctx, &["auditd.service"]).first() {
+        Some(u) if u.active == "active" && is_enabled(&u.enabled) => Finding::pass("auditd is enabled and running"),
+        Some(u) => Finding::fail(format!("auditd.service is {} and {}", u.enabled, u.active)),
+        None => Finding::fail("auditd.service is missing"),
+    }
+}
+
+/// Install the audit package if it is missing, then enable and start auditd.
+pub fn auditd_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let pkg = ctx.family.audit_package();
+    let mut plan = Plan::default();
+    if !ctx.installed().contains(pkg) {
+        let inst = packages::install_argv(ctx.family, &[pkg]).ok_or("no supported package manager")?;
+        let rm = packages::remove_argv(ctx.family, &[pkg]).ok_or("no supported package manager")?;
+        plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
+    }
+    // RHEL's auditd.service refuses manual stops (RefuseManualStop=yes), so undo only disables it there.
+    let undo: &[&str] = if ctx.family == Family::Rhel { &["systemctl", "disable", "auditd.service"] } else { &["systemctl", "disable", "--now", "auditd.service"] };
+    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "auditd.service"], undo));
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- audit rules
+
+/// ctrlpanel's rules file. augenrules merges every file in rules.d into audit.rules, in name
+/// order, and loads the result.
+pub const AUDIT_RULES: &str = "/etc/audit/rules.d/60-ctrlpanel.rules";
+
+/// One CIS audit rule group.
+struct RuleGroup {
+    /// The rule key (-k), the same as CIS uses, so `ausearch -k identity` finds the events.
+    key: &'static str,
+    /// What it records, in words.
+    what: &'static str,
+    /// Files and directories watched for writes and attribute changes (-p wa).
+    watches: &'static [&'static str],
+}
+
+/// The groups ctrlpanel writes: watches on files, plus syscall rules for time-change,
+/// system-locale and kernel_modules (see `audit_rules_content`).
+const RULE_GROUPS: [RuleGroup; 8] = [
+    RuleGroup { key: "identity", what: "account and group databases", watches: &["/etc/group", "/etc/passwd", "/etc/gshadow", "/etc/shadow", "/etc/security/opasswd"] },
+    RuleGroup { key: "scope", what: "sudo rules", watches: &["/etc/sudoers", "/etc/sudoers.d"] },
+    RuleGroup { key: "time-change", what: "the system clock", watches: &["/etc/localtime"] },
+    RuleGroup { key: "system-locale", what: "host name and network identity", watches: &["/etc/issue", "/etc/issue.net", "/etc/hosts", "/etc/hostname", "/etc/netplan", "/etc/NetworkManager", "/etc/sysconfig/network"] },
+    RuleGroup { key: "kernel_modules", what: "kernel module loading", watches: &[] },
+    RuleGroup { key: "logins", what: "login records", watches: &["/var/log/lastlog", "/var/run/faillock"] },
+    RuleGroup { key: "session", what: "session records", watches: &["/var/run/utmp", "/var/log/wtmp", "/var/log/btmp"] },
+    RuleGroup { key: "MAC-policy", what: "AppArmor/SELinux policy", watches: &["/etc/apparmor", "/etc/apparmor.d", "/etc/selinux", "/usr/share/selinux"] },
+];
+
+/// A group is written when it has syscall rules, or when one of its watched paths exists here
+/// (a watch on a path that doesn't exist is left out).
+fn group_needed(ctx: &Ctx, g: &RuleGroup) -> bool {
+    matches!(g.key, "time-change" | "system-locale" | "kernel_modules") || g.watches.iter().any(|w| ctx.exists(w))
+}
+
+/// The syscall ABIs to write rules for: b64, plus b32 on x86_64. The tests always get both.
+fn audit_arches(ctx: &Ctx) -> Vec<&'static str> {
+    // 32-bit syscall rules only where 32-bit binaries can run on the kernel we target.
+    if ctx.is_fake() || std::env::consts::ARCH == "x86_64" { vec!["b64", "b32"] } else { vec!["b64"] }
+}
+
+/// The rules file: for each needed group, a watch on each of its paths that exists and its
+/// syscall rules; then the sudo log, if there is one. `auid>=UID_MIN -F auid!=unset` limits the
+/// module rules to actions of people who logged in, not of daemons.
+pub fn audit_rules_content(ctx: &Ctx) -> String {
+    let min = ctx.uid_min();
+    let mut s = String::from(
+        "## Managed by ctrlpanel: audit rules from CIS 6.2.3.x and the DISA STIGs, loaded by augenrules.\n\
+         ## Keys follow the CIS benchmark, so searches such as `ausearch -k identity` work as documented.\n",
+    );
+    for g in &RULE_GROUPS {
+        if !group_needed(ctx, g) {
+            continue;
+        }
+        s.push_str(&format!("\n## {}: {}\n", g.key, g.what));
+        for w in g.watches.iter().filter(|w| ctx.exists(w)) {
+            s.push_str(&format!("-w {w} -p wa -k {}\n", g.key));
+        }
+        for a in audit_arches(ctx) {
+            match g.key {
+                "time-change" => {
+                    s.push_str(&format!("-a always,exit -F arch={a} -S adjtimex,settimeofday -k time-change\n"));
+                    // a0=0x0: only setting CLOCK_REALTIME (clock id 0), as CIS has it.
+                    s.push_str(&format!("-a always,exit -F arch={a} -S clock_settime -F a0=0x0 -k time-change\n"));
+                }
+                "system-locale" => s.push_str(&format!("-a always,exit -F arch={a} -S sethostname,setdomainname -k system-locale\n")),
+                "kernel_modules" => s.push_str(&format!("-a always,exit -F arch={a} -S init_module,finit_module,delete_module -F auid>={min} -F auid!=unset -k kernel_modules\n")),
+                _ => {}
+            }
+        }
+        // An execute rule on kmod itself, which modprobe, insmod and rmmod are links to.
+        // /bin/kmod on systems without merged /usr
+        if let Some(kmod) = ["/usr/bin/kmod", "/bin/kmod", "/usr/sbin/kmod", "/sbin/kmod"].into_iter().find(|p| g.key == "kernel_modules" && ctx.exists(p)) {
+            s.push_str(&format!("-a always,exit -F path={kmod} -F perm=x -F auid>={min} -F auid!=unset -k kernel_modules\n"));
+        }
+    }
+    if ctx.exists("/var/log/sudo.log") {
+        s.push_str("\n## sudo_log_file: the sudo log (CIS 6.2.3.3)\n-w /var/log/sudo.log -p wa -k sudo_log_file\n");
+    }
+    s
+}
+
+/// Every needed CIS key must have at least one loaded rule (`auditctl -l`).
+pub fn audit_rules_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("the kernel audit system belongs to the container host");
+    }
+    if !ctx.have("auditctl") {
+        return Finding::fail("auditd is not installed, so no audit rules are loaded");
+    }
+    let o = ctx.cmd(&["auditctl", "-l"]);
+    if !o.ok() {
+        return Finding::error(format!("auditctl -l: {} (needs root)", o.reason()));
+    }
+    // A rule's key shows as `-k KEY` at the end of its line, or as key=KEY.
+    let has = |k: &str| o.out.lines().any(|l| l.ends_with(&format!("-k {k}")) || l.contains(&format!("key={k}")));
+    let missing: Vec<String> = RULE_GROUPS.iter().filter(|g| group_needed(ctx, g) && !has(g.key)).map(|g| format!("{} ({})", g.key, g.what)).collect();
+    if missing.is_empty() {
+        Finding::pass("rules for every CIS audit key are loaded")
+    } else {
+        Finding::fail(format!("{} of the CIS audit rule groups are not loaded", missing.len())).items(missing)
+    }
+}
+
+/// Write the rules file and load it with augenrules. Refused while the rules are locked
+/// ("enabled 2" in `auditctl -s`, set by -e 2): nothing changes until a reboot then.
+pub fn audit_rules_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    if !ctx.have("augenrules") && !ctx.installed().contains(ctx.family.audit_package()) {
+        return Err("install and start auditd first (check log-auditd)".into());
+    }
+    if ctx.cmd(&["auditctl", "-s"]).out.lines().any(|l| l.trim() == "enabled 2") {
+        return Err("audit rules are locked until reboot (immutable mode, -e 2): add the rules file and reboot".into());
+    }
+    let mut plan = Plan::default().step(Step::Write { path: AUDIT_RULES.into(), content: audit_rules_content(ctx), mode: 0o640 });
+    plan.after.push(owned(&["augenrules", "--load"]));
+    plan.notes.push("rules on busy paths add audit log volume; the auditd.conf rotation settings decide how much is kept".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- journald
+
+/// ctrlpanel's journald drop-in.
+const JOURNALD_DROPIN: &str = "/etc/systemd/journald.conf.d/60-ctrlpanel.conf";
+
+/// Storage=persistent: the journal survives a reboot. Storage=auto, the default, stores in
+/// /var/log/journal only if that directory exists, else in /run (journald.conf(5)).
+pub fn journald_storage_detect(ctx: &Ctx, _: &Check) -> Finding {
+    match systemd_conf_value(ctx, "systemd/journald.conf", "Journal", "Storage") {
+        Some((v, f)) if v == "persistent" => Finding::pass(format!("Storage=persistent ({f})")),
+        Some((v, f)) if v != "auto" => Finding::fail(format!("Storage={v} ({f}): logs are lost at reboot")),
+        _ if ctx.exists("/var/log/journal") => Finding::warn("Storage=auto with /var/log/journal present: persistent in practice, but not pinned"),
+        _ => Finding::fail("Storage=auto and /var/log/journal doesn't exist: logs live in /run and are lost at reboot"),
+    }
+}
+
+/// Compress= is a boolean or a size threshold in bytes; it defaults to yes (journald.conf(5)).
+pub fn journald_compress_detect(ctx: &Ctx, _: &Check) -> Finding {
+    match systemd_conf_value(ctx, "systemd/journald.conf", "Journal", "Compress") {
+        None => Finding::pass("Compress not set (default yes)"),
+        Some((v, f)) if yes(&v) || v.parse::<u64>().is_ok_and(|n| n > 1) => Finding::pass(format!("Compress={v} ({f})")),
+        Some((v, f)) => Finding::fail(format!("Compress={v} ({f})")),
+    }
+}
+
+/// Set a key in ctrlpanel's journald drop-in, then restart journald so it takes effect.
+fn journald_fix(ctx: &Ctx, key: &str, value: &str) -> Result<Plan, String> {
+    let content = systemd_dropin(ctx, JOURNALD_DROPIN, "Journal", &[(key, value)]);
+    let mut plan = Plan::default().step(Step::Write { path: JOURNALD_DROPIN.into(), content, mode: 0o644 });
+    plan.after.push(owned(&["systemctl", "restart", "systemd-journald.service"]));
+    Ok(plan)
+}
+
+/// Storage=persistent.
+pub fn journald_storage_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    journald_fix(ctx, "Storage", "persistent")
+}
+
+/// Compress=yes.
+pub fn journald_compress_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    journald_fix(ctx, "Compress", "yes")
+}
+
+// ------------------------------------------------------------------------------- sudo
+
+/// ctrlpanel's sudoers drop-in. Its name has no dot, because sudo skips such files (see
+/// `sudo_defaults`).
+const SUDOERS_DROPIN: &str = "/etc/sudoers.d/60-ctrlpanel";
+
+/// Whether /etc/sudoers reads /etc/sudoers.d: `@includedir`, or the older `#includedir`, which
+/// is a directive despite the # (sudoers(5)).
+fn sudoers_includes_dir(main: &str) -> bool {
+    main.lines().any(|l| {
+        let l = l.trim();
+        (l.starts_with("@includedir") || l.starts_with("#includedir")) && l.contains("/etc/sudoers.d")
+    })
+}
+
+/// Options from global `Defaults` lines in /etc/sudoers and the files sudo reads from
+/// /etc/sudoers.d (it skips names containing a dot or ending in ~).
+fn sudo_defaults(ctx: &Ctx) -> Option<Vec<String>> {
+    let main = ctx.file("/etc/sudoers")?;
+    let mut texts = vec![main.clone()];
+    if sudoers_includes_dir(&main) {
+        for n in ctx.list("/etc/sudoers.d").into_iter().filter(|n| !n.contains('.') && !n.ends_with('~')) {
+            texts.push(ctx.file(&format!("/etc/sudoers.d/{n}")).unwrap_or_default());
+        }
+    }
+    let mut out = Vec::new();
+    // Each global Defaults line's options, split at commas, with spaces removed (so
+    // `env_keep += X` reads as `env_keep+=X`). `Defaults:user` and the like don't count.
+    for t in texts {
+        for l in t.lines().map(str::trim) {
+            if let Some(rest) = l.strip_prefix("Defaults")
+                && rest.starts_with([' ', '\t'])
+            {
+                out.extend(rest.split(',').map(|o| o.trim().replace(' ', "")).filter(|o| !o.is_empty()));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// sudo's version from the first line of `sudo -V` ("Sudo version 1.9.15p5" is 1.9.15).
+fn sudo_version(ctx: &Ctx) -> Option<(u32, u32, u32)> {
+    let o = ctx.cmd(&["sudo", "-V"]);
+    let v = o.out.lines().next()?.strip_prefix("Sudo version ")?.trim().to_string();
+    let nums: Vec<u32> = v.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
+    Some((*nums.first()?, *nums.get(1)?, *nums.get(2).unwrap_or(&0)))
+}
+
+/// use_pty set explicitly passes, !use_pty fails. Unset is a warning from sudo 1.9.14 on,
+/// where it is on by default, and a failure before.
+pub fn sudo_pty_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.exists("/etc/sudoers") {
+        return Finding::na("sudo is not installed");
+    }
+    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    if d.iter().any(|o| o == "!use_pty") {
+        return Finding::fail("Defaults !use_pty turns the pseudo-terminal off");
+    }
+    if d.iter().any(|o| o == "use_pty") {
+        return Finding::pass("Defaults use_pty is set");
+    }
+    match sudo_version(ctx) {
+        Some(v) if v >= (1, 9, 14) => Finding::warn(format!("on by default in sudo {}.{}.{}, but not set explicitly as CIS expects", v.0, v.1, v.2)),
+        _ => Finding::fail("use_pty is not set: a command run with sudo can keep running after the session ends and inject input"),
+    }
+}
+
+/// A logfile= option in a global Defaults line.
+pub fn sudo_log_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.exists("/etc/sudoers") {
+        return Finding::na("sudo is not installed");
+    }
+    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    match d.iter().find_map(|o| o.strip_prefix("logfile=")) {
+        Some(f) => Finding::pass(format!("sudo logs to {}", f.trim_matches('"'))),
+        None => Finding::fail("no sudo log file: commands are only in the general system log"),
+    }
+}
+
+/// Add a Defaults line to ctrlpanel's sudoers drop-in. `visudo -c` checks every sudoers file
+/// before the change stays: one syntax error and sudo refuses to run at all. Mode 0440, as sudo
+/// expects.
+fn sudo_fix(ctx: &Ctx, line: &str) -> Result<Plan, String> {
+    let main = ctx.file("/etc/sudoers").ok_or("can't read /etc/sudoers")?;
+    if !sudoers_includes_dir(&main) {
+        return Err("/etc/sudoers doesn't read /etc/sudoers.d; add `@includedir /etc/sudoers.d` with visudo first".into());
+    }
+    let mut lines: Vec<String> = ctx.file(SUDOERS_DROPIN).unwrap_or_default().lines().filter(|l| l.starts_with("Defaults")).map(str::to_string).collect();
+    if !lines.iter().any(|l| l == line) {
+        lines.push(line.to_string());
+    }
+    let content = format!("# Managed by ctrlpanel (hardening fixes); checked with visudo -c before taking effect.\n{}\n", lines.join("\n"));
+    Ok(Plan::default().step(Step::Write { path: SUDOERS_DROPIN.into(), content, mode: 0o440 }).step(Step::check(&["visudo", "-c"])))
+}
+
+/// Defaults use_pty.
+pub fn sudo_pty_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    sudo_fix(ctx, "Defaults use_pty")
+}
+
+/// Defaults logfile="/var/log/sudo.log".
+pub fn sudo_log_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    sudo_fix(ctx, "Defaults logfile=\"/var/log/sudo.log\"")
+}
+
+// ------------------------------------------------------------------------------- core dumps
+
+/// ctrlpanel's pam_limits file for the core dump limit.
+const LIMITS_FILE: &str = "/etc/security/limits.d/60-ctrlpanel.conf";
+/// ctrlpanel's systemd-coredump drop-in.
+const COREDUMP_DROPIN: &str = "/etc/systemd/coredump.conf.d/60-ctrlpanel.conf";
+
+/// The limits file with `* hard core 0` (or `* - core 0`, which sets soft and hard), if any.
+fn limits_core_zero(ctx: &Ctx) -> Option<String> {
+    let mut files = vec!["/etc/security/limits.conf".to_string()];
+    files.extend(ctx.list("/etc/security/limits.d").into_iter().filter(|n| n.ends_with(".conf")).map(|n| format!("/etc/security/limits.d/{n}")));
+    files.into_iter().find(|f| {
+        ctx.file(f).is_some_and(|t| {
+            t.lines().any(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                matches!(w.as_slice(), ["*", "hard" | "-", "core", "0", ..])
+            })
+        })
+    })
+}
+
+/// systemd-coredump is installed, or the kernel hands core dumps to it (kernel.core_pattern).
+fn coredump_in_use(ctx: &Ctx) -> bool {
+    ["/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"].iter().any(|p| ctx.exists(p))
+        || ctx.file("/proc/sys/kernel/core_pattern").is_some_and(|p| p.contains("systemd-coredump"))
+}
+
+/// Core dumps are off when every user's hard core limit is 0 and, where systemd-coredump
+/// handles them, it neither stores nor processes them (Storage=none, ProcessSizeMax=0).
+pub fn coredump_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let mut problems = Vec::new();
+    if limits_core_zero(ctx).is_none() {
+        problems.push("no `* hard core 0` in /etc/security/limits.conf or limits.d".to_string());
+    }
+    if coredump_in_use(ctx) {
+        let storage = systemd_conf_value(ctx, "systemd/coredump.conf", "Coredump", "Storage").map(|v| v.0).unwrap_or_else(|| "external".into());
+        if storage != "none" {
+            problems.push(format!("systemd-coredump Storage={storage} keeps dumps on disk"));
+        }
+        let size = systemd_conf_value(ctx, "systemd/coredump.conf", "Coredump", "ProcessSizeMax").map(|v| v.0).unwrap_or_else(|| "default".into());
+        if size != "0" {
+            problems.push(format!("systemd-coredump ProcessSizeMax={size} still processes dumps"));
+        }
+    }
+    if problems.is_empty() {
+        Finding::pass("core dumps are disabled")
+    } else {
+        Finding::fail("core dumps can be written").items(problems)
+    }
+}
+
+/// Add the limit line and the coredump drop-in, whichever is missing.
+pub fn coredump_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    if limits_core_zero(ctx).is_none() {
+        plan.steps.push(Step::Write { path: LIMITS_FILE.into(), content: "# Managed by ctrlpanel: no core dumps (CIS 1.5.3).\n*\thard\tcore\t0\n".into(), mode: 0o644 });
+        plan.notes.push("the core limit applies to sessions started after this change".into());
+    }
+    if coredump_in_use(ctx) {
+        let content = systemd_dropin(ctx, COREDUMP_DROPIN, "Coredump", &[("Storage", "none"), ("ProcessSizeMax", "0")]);
+        plan.steps.push(Step::Write { path: COREDUMP_DROPIN.into(), content, mode: 0o644 });
+    }
+    if plan.steps.is_empty() { Err("nothing to change".into()) } else { Ok(plan) }
+}
+
+// ------------------------------------------------------------------------------- TMOUT
+
+/// ctrlpanel's profile.d script for the idle timeout.
+const TMOUT_FILE: &str = "/etc/profile.d/60-ctrlpanel-tmout.sh";
+
+/// The files shells read at start: /etc/profile, the system bashrc of Debian (bash.bashrc) and
+/// RHEL (bashrc), and /etc/profile.d/*.sh.
+fn shell_init_files(ctx: &Ctx) -> Vec<String> {
+    let mut v = vec!["/etc/profile".to_string(), "/etc/bash.bashrc".to_string(), "/etc/bashrc".to_string()];
+    v.extend(ctx.list("/etc/profile.d").into_iter().filter(|n| n.ends_with(".sh")).map(|n| format!("/etc/profile.d/{n}")));
+    v
+}
+
+/// TMOUT must be 1 to 900 seconds, readonly (so a user can't unset it) and exported (so the
+/// shells started from it get it too). The last value found in those files counts.
+pub fn tmout_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (mut value, mut readonly, mut exported) = (None::<(u64, String)>, false, false);
+    for f in shell_init_files(ctx) {
+        let Some(t) = ctx.file(&f) else { continue };
+        for l in t.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+            if let Some(i) = l.find("TMOUT=") {
+                let n: String = l[i + 6..].chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(n) = n.parse() {
+                    value = Some((n, f.clone()));
+                }
+            }
+            if l.contains("TMOUT") {
+                // readonly and export can be separate lines, or one declare/typeset with both flags.
+                readonly |= l.starts_with("readonly") || l.contains("declare -r") || l.contains("typeset -r") || l.contains("declare -xr") || l.contains("declare -rx");
+                exported |= l.starts_with("export") || l.contains("declare -x") || l.contains("declare -rx") || l.contains("declare -xr");
+            }
+        }
+    }
+    match value {
+        None => Finding::fail("TMOUT is not set: idle root shells stay open forever"),
+        Some((0, f)) => Finding::fail(format!("TMOUT=0 in {f} turns the timeout off")),
+        Some((n, f)) if n > 900 => Finding::fail(format!("TMOUT={n} in {f}, want 900 or less")),
+        Some((n, f)) if !readonly || !exported => Finding::warn(format!("TMOUT={n} in {f}, but not readonly and exported, so a user can unset it")),
+        Some((n, f)) => Finding::pass(format!("TMOUT={n} ({f}), readonly and exported")),
+    }
+}
+
+/// TMOUT=900, readonly and exported, in a profile.d script.
+pub fn tmout_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let content = "# Managed by ctrlpanel: log out idle interactive shells after 15 minutes (CIS 5.4.3.2).\n\
+                   # Only interactive shells are affected; scripts and `ssh host command` are not.\n\
+                   TMOUT=900\nreadonly TMOUT\nexport TMOUT\n";
+    let mut plan = Plan::default().step(Step::Write { path: TMOUT_FILE.into(), content: content.into(), mode: 0o644 });
+    if shell_init_files(ctx).iter().filter(|f| f.as_str() != TMOUT_FILE).any(|f| ctx.file(f).is_some_and(|t| t.contains("readonly TMOUT"))) {
+        plan.notes.push("another file already makes TMOUT readonly; whichever runs first wins".into());
+    }
+    plan.notes.push("idle shells, including ones inside tmux or screen, exit after 15 minutes".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- accounts
+
+/// Accounts whose /etc/shadow password field is empty: they need no password (shadow(5)).
+pub fn empty_pw_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let Some(shadow) = ctx.file("/etc/shadow") else { return Finding::error("can't read /etc/shadow (needs root)") };
+    let empty: Vec<String> = shadow.lines().filter_map(|l| {
+        let mut f = l.split(':');
+        let name = f.next()?;
+        (f.next()?.is_empty()).then(|| name.to_string())
+    }).collect();
+    if empty.is_empty() { Finding::pass("every account has a password or is locked") } else { Finding::fail(format!("{} account(s) log in without a password", empty.len())).items(empty) }
+}
+
+/// Lock each one (`usermod -L` puts a ! in front of the field); the undo sets it empty again.
+pub fn empty_pw_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String> {
+    let f = empty_pw_detect(ctx, c);
+    let mut plan = Plan::default();
+    for u in f.items {
+        plan.steps.push(Step::run_undo(&["usermod", "-L", "--", &u], &["usermod", "-p", "", "--", &u]));
+    }
+    plan.notes.push("locked accounts can't log in with a password until one is set (passwd NAME)".into());
+    Ok(plan)
+}
+
+/// Only root may have uid 0: any other uid-0 account is root under another name. Guidance
+/// only.
+pub fn uid0_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let extra: Vec<String> = crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default())
+        .into_iter()
+        .filter(|(n, uid, ..)| *uid == 0 && n != "root")
+        .map(|(n, ..)| n)
+        .collect();
+    if extra.is_empty() {
+        Finding::pass("only root has UID 0")
+    } else {
+        Finding::fail(format!("other accounts with UID 0 (root powers): {}. Remove them or give them their own UID (usermod -u)", extra.join(", "))).items(extra)
+    }
+}
+
+/// System accounts CIS leaves alone: sync, shutdown and halt exist to run that one command at
+/// login; nfsnobody is historical.
+const SHELL_EXEMPT: [&str; 4] = ["sync", "shutdown", "halt", "nfsnobody"];
+
+/// A shell that allows an interactive login: not nologin, not false, not empty. (passwd(5)
+/// runs /bin/sh for an empty field, so an empty one is treated more kindly here than it is.)
+fn login_shell(shell: &str) -> bool {
+    !(shell.ends_with("/nologin") || shell.ends_with("/false") || shell.is_empty())
+}
+
+/// System accounts (uid below UID_MIN, not root, not exempt) must not have a login shell.
+pub fn sys_shells_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let min = ctx.uid_min();
+    let bad: Vec<String> = crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default())
+        .into_iter()
+        .filter(|(n, uid, _, _, _, shell)| *uid != 0 && *uid < min && !SHELL_EXEMPT.contains(&n.as_str()) && login_shell(shell))
+        .map(|(n, uid, _, _, _, shell)| format!("{n} (uid {uid}): {shell}"))
+        .collect();
+    if bad.is_empty() { Finding::pass("system accounts can't log in interactively") } else { Finding::fail(format!("{} system account(s) have a login shell", bad.len())).items(bad) }
+}
+
+/// Give each one nologin (the family's path first, then the others); the undo restores its
+/// shell.
+pub fn sys_shells_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let nologin = [ctx.family.nologin(), "/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin"].into_iter().find(|p| ctx.exists(p)).ok_or("no nologin binary found")?;
+    let min = ctx.uid_min();
+    let mut plan = Plan::default();
+    for (n, uid, _, _, _, shell) in crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()) {
+        if uid != 0 && uid < min && !SHELL_EXEMPT.contains(&n.as_str()) && login_shell(&shell) {
+            plan.steps.push(Step::run_undo(&["usermod", "-s", nologin, "--", &n], &["usermod", "-s", &shell, "--", &n]));
+        }
+    }
+    plan.notes.push("`su - ACCOUNT` stops working for these accounts; use `sudo -u ACCOUNT -s` or runuser instead".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- mounts
+
+/// The file system type and options of what is mounted at `target`. mountinfo lists mounts in
+/// mount order, so the last one at a path is the one on top.
+fn mount_opts(ctx: &Ctx, target: &str) -> Option<(String, Vec<String>)> {
+    let mounts = parse_mountinfo(&ctx.file("/proc/self/mountinfo").unwrap_or_default(), true);
+    mounts.into_iter().rev().find(|m| m.target == target).map(|m| (m.fstype, m.options.split(',').map(str::to_string).collect()))
+}
+
+/// The options CIS asks for on /tmp and /dev/shm: no device files, no setuid, no executing.
+const NO_OPTS: [&str; 3] = ["nodev", "nosuid", "noexec"];
+
+/// /tmp must be its own file system with nodev, nosuid and noexec. Guidance only: noexec there
+/// breaks some installers, so it is for the person to test.
+pub fn tmp_detect(ctx: &Ctx, _: &Check) -> Finding {
+    match mount_opts(ctx, "/tmp") {
+        None => Finding::fail("/tmp is part of the root filesystem, so it can fill the disk and allows device files, setuid and exec").items(vec![
+            "Use a tmpfs: add `tmpfs /tmp tmpfs defaults,rw,nosuid,nodev,noexec,relatime,size=2G 0 0` to /etc/fstab, or enable systemd's tmp.mount, then reboot.".into(),
+            "noexec on /tmp breaks tools that run scripts from /tmp (some installers, package scripts); test first.".into(),
+        ]),
+        Some((fs, opts)) => {
+            let missing: Vec<&str> = NO_OPTS.iter().copied().filter(|o| !opts.iter().any(|x| x == o)).collect();
+            if missing.is_empty() {
+                Finding::pass(format!("/tmp is a separate {fs} mount with nodev,nosuid,noexec"))
+            } else {
+                Finding::warn(format!("/tmp is a separate {fs} mount without {}", missing.join(","))).items(vec![format!("Add {} to the /tmp entry in /etc/fstab (or a tmp.mount drop-in) and remount.", missing.join(","))])
+            }
+        }
+    }
+}
+
+/// /dev/shm must have nodev, nosuid and noexec.
+pub fn shm_detect(ctx: &Ctx, _: &Check) -> Finding {
+    match mount_opts(ctx, "/dev/shm") {
+        None => Finding::na("/dev/shm is not mounted"),
+        Some((_, opts)) => {
+            let missing: Vec<String> = NO_OPTS.iter().filter(|o| !opts.iter().any(|x| x == *o)).map(|o| o.to_string()).collect();
+            if missing.is_empty() { Finding::pass("/dev/shm has nodev,nosuid,noexec") } else { Finding::fail(format!("/dev/shm lacks {}", missing.join(","))).items(missing) }
+        }
+    }
+}
+
+/// Remount /dev/shm with the missing options now, and put them in its /etc/fstab line (or add a
+/// line) for the next boot.
+pub fn shm_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String> {
+    let missing = shm_detect(ctx, c).items;
+    if missing.is_empty() {
+        return Err("nothing to change".into());
+    }
+    // The opposite of each option, for the undo's remount.
+    let inverse: Vec<&str> = missing.iter().map(|o| match o.as_str() { "nodev" => "dev", "nosuid" => "suid", _ => "exec" }).collect();
+    let mut plan = Plan::default().step(Step::Run {
+        argv: owned(&["mount", "-o", &format!("remount,{}", missing.join(",")), "/dev/shm"]),
+        undo: Some(owned(&["mount", "-o", &format!("remount,{}", inverse.join(",")), "/dev/shm"])),
+    });
+    let fstab = ctx.file("/etc/fstab").unwrap_or_default();
+    let mut found = false;
+    let mut out: Vec<String> = fstab
+        .lines()
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if !l.trim_start().starts_with('#') && f.len() >= 4 && f[1] == "/dev/shm" {
+                found = true;
+                let mut opts: Vec<&str> = f[3].split(',').collect();
+                for m in &missing {
+                    if !opts.contains(&m.as_str()) {
+                        opts.push(m);
+                    }
+                }
+                let mut nf: Vec<String> = f.iter().map(|s| s.to_string()).collect();
+                nf[3] = opts.join(",");
+                nf.join("\t")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        out.push("tmpfs\t/dev/shm\ttmpfs\tdefaults,nodev,nosuid,noexec\t0\t0".into());
+    }
+    plan.steps.push(Step::Write { path: "/etc/fstab".into(), content: out.join("\n") + "\n", mode: 0o644 });
+    // Only when the file verifies cleanly now: an fstab that already has problems would fail the
+    // check for reasons that aren't this change's.
+    if ctx.have("findmnt") && ctx.cmd(&["findmnt", "--verify"]).ok() {
+        plan.steps.push(Step::check(&["findmnt", "--verify"]));
+    }
+    plan.notes.push("software that runs code from shared memory (some databases, JIT runtimes) can fail with noexec on /dev/shm".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- MAC, boot
+
+/// SELinux enforcing, or AppArmor with at least one profile enforcing, passes. Permissive
+/// SELinux, or AppArmor with nothing enforced, warns; neither one active fails.
+pub fn mac_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("AppArmor/SELinux policy is enforced by the container host");
+    }
+    if let Some(e) = ctx.file("/sys/fs/selinux/enforce") {
+        return match e.trim() {
+            "1" => Finding::pass("SELinux is enforcing"),
+            _ => Finding::warn("SELinux is permissive: it logs denials but blocks nothing (setenforce 1, and SELINUX=enforcing in /etc/selinux/config)"),
+        };
+    }
+    if ctx.file("/sys/module/apparmor/parameters/enabled").is_some_and(|v| v.trim() == "Y") {
+        let Some(profiles) = ctx.file("/sys/kernel/security/apparmor/profiles") else { return Finding::warn("AppArmor is enabled; run as root to count loaded profiles") };
+        let enforce = profiles.lines().filter(|l| l.ends_with("(enforce)")).count();
+        let complain = profiles.lines().filter(|l| l.ends_with("(complain)")).count();
+        return if enforce > 0 {
+            Finding::pass(format!("AppArmor: {enforce} profiles enforcing, {complain} complaining"))
+        } else {
+            Finding::warn(format!("AppArmor is enabled but nothing is enforced ({complain} profiles in complain mode)"))
+        };
+    }
+    Finding::fail("no mandatory access control is active (AppArmor or SELinux)").items(vec![match ctx.family {
+        Family::Rhel => "Set SELINUX=enforcing in /etc/selinux/config and reboot (a relabel may run first).".into(),
+        Family::Arch => "Enable AppArmor: add lsm=landlock,lockdown,yama,integrity,apparmor,bpf to the kernel command line, install apparmor, enable apparmor.service, reboot.".into(),
+        _ => "Install apparmor and apparmor-utils, make sure the kernel command line doesn't disable it (apparmor=0), and reboot.".into(),
+    }])
+}
+
+/// grub.cfg must define a superuser with a PBKDF2 password; without one, anyone at the console
+/// can edit the boot entry. Guidance only: a password can stop unattended boots.
+pub fn grub_pw_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let Some(cfg) = ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"].into_iter().find(|p| ctx.exists(p)) else {
+        return Finding::na("no GRUB configuration (another boot loader, or a container)");
+    };
+    let Some(text) = ctx.file(cfg) else { return Finding::error(format!("can't read {cfg} (needs root)")) };
+    if text.contains("password_pbkdf2") && text.contains("superusers") {
+        Finding::pass(format!("{cfg} sets a boot loader superuser and password"))
+    } else {
+        Finding::fail("no boot loader password: anyone at the console can edit the kernel command line (init=/bin/sh)").items(vec![
+            "Create a hash with grub-mkpasswd-pbkdf2 (grub2-mkpasswd-pbkdf2 on RHEL), add `set superusers=\"admin\"` and `password_pbkdf2 admin <hash>` to /etc/grub.d/40_custom, then regenerate grub.cfg (update-grub, grub2-mkconfig, grub-mkconfig).".into(),
+            "Add --unrestricted to the default menu entries if unattended boots must keep working.".into(),
+        ])
+    }
+}
+
+// ------------------------------------------------------------------------------- firewall
+
+/// The firewall front-end to use: the first installed, in the family's order of preference.
+fn fw_tool(ctx: &Ctx) -> Option<&'static str> {
+    let order: &[&'static str] = match ctx.family {
+        Family::Rhel => &["firewall-cmd", "ufw", "nft"],
+        _ => &["ufw", "firewall-cmd", "nft"],
+    };
+    order.iter().copied().find(|t| ctx.have(t))
+}
+
+/// A firewall must be on and refuse incoming traffic by default: ufw active with a deny or
+/// reject incoming policy, firewalld running (its zones decide the rest), or for plain nftables
+/// an input chain whose policy drops.
+pub fn firewall_detect(ctx: &Ctx, _: &Check) -> Finding {
+    match fw_tool(ctx) {
+        Some("ufw") => {
+            let o = ctx.cmd(&["ufw", "status", "verbose"]);
+            if !o.ok() {
+                return Finding::error(format!("ufw status: {}", o.reason()));
+            }
+            if !o.out.contains("Status: active") {
+                return Finding::fail("ufw is installed but inactive: every listening port is reachable");
+            }
+            let deny = o.out.lines().any(|l| l.starts_with("Default:") && (l.contains("deny (incoming)") || l.contains("reject (incoming)")));
+            if deny { Finding::pass("ufw is active and denies incoming traffic by default") } else { Finding::warn("ufw is active but allows incoming traffic by default") }
+        }
+        Some("firewall-cmd") => {
+            let s = ctx.cmd(&["firewall-cmd", "--state"]);
+            if s.out.trim() == "running" {
+                let zone = ctx.cmd(&["firewall-cmd", "--get-default-zone"]).out.trim().to_string();
+                Finding::pass(format!("firewalld is running (default zone {zone})"))
+            } else {
+                Finding::fail("firewalld is installed but not running")
+            }
+        }
+        Some(_) => {
+            let o = ctx.cmd(&["nft", "list", "ruleset"]);
+            if !o.ok() {
+                return Finding::error(format!("nft list ruleset: {}", o.reason()));
+            }
+            if o.out.contains("hook input") && (o.out.contains("policy drop") || o.out.contains("policy reject")) {
+                Finding::pass("nftables has an input chain that drops by default")
+            } else {
+                Finding::warn("nftables is installed but no input chain drops by default (ctrlpanel only audits raw nftables)")
+            }
+        }
+        None => Finding::fail("no host firewall installed (ufw, firewalld or nftables)").items(vec![match ctx.family {
+            Family::Rhel => "dnf install firewalld, then fix this check again.".into(),
+            Family::Arch => "pacman -S ufw, then fix this check again.".into(),
+            _ => "apt install ufw, then fix this check again.".into(),
+        }]),
+    }
+}
+
+/// The ports sshd listens on (22 when it isn't set); none when there is no SSH server.
+fn ssh_ports(ctx: &Ctx) -> Vec<String> {
+    match ctx.sshd() {
+        Ok(s) => s.values.get("port").map(|p| p.split(',').map(str::to_string).collect()).unwrap_or_else(|| vec!["22".into()]),
+        Err(_) => vec![],
+    }
+}
+
+/// Exposed listeners that the new default-deny would block, for the preview.
+fn would_block(ctx: &Ctx, allowed: &[String]) -> Vec<String> {
+    if ctx.is_fake() {
+        return vec![];
+    }
+    // Exposed TCP listeners that aren't on an allowed port, each port once.
+    let mut seen = HashSet::new();
+    crate::sys::net::sockets(true)
+        .into_iter()
+        .filter(|l| l.exposed && l.proto.starts_with("tcp") && !allowed.contains(&l.port.to_string()))
+        .filter(|l| seen.insert(l.port))
+        .map(|l| format!("{}/tcp ({})", l.port, l.process))
+        .collect()
+}
+
+/// A ufw default policy from /etc/default/ufw (ACCEPT, DROP or REJECT) in ufw's own words:
+/// allow, deny or reject.
+fn ufw_policy(ctx: &Ctx, var: &str) -> String {
+    let v = ctx.file("/etc/default/ufw").unwrap_or_default().lines().find_map(|l| l.strip_prefix(&format!("{var}="))).unwrap_or("").trim_matches('"').to_string();
+    match v.as_str() {
+        "ACCEPT" => "allow".into(),
+        "REJECT" => "reject".into(),
+        _ => "deny".into(),
+    }
+}
+
+/// Turn the firewall on without cutting off SSH. First a timer that turns it off again in 180
+/// seconds (the Guard step), then rules for the SSH ports, a deny-incoming default, and the
+/// switch; the person then has 180 seconds to confirm, and if this session is lost the timer
+/// undoes it.
+pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let unit = format!("ctrlpanel-fw-revert-{}", now_epoch());
+    let ports = ssh_ports(ctx);
+    let mut plan = match fw_tool(ctx) {
+        Some("ufw") => {
+            let ufw = ctx.bin("ufw");
+            let added = ctx.cmd(&["ufw", "show", "added"]).out;
+            let mut plan = Plan::default().step(Step::Guard { argv: revert_timer(ctx, &unit, &[&ufw, "--force", "disable"]) });
+            for p in &ports {
+                // A rule that already allows the port is enough, as is ufw's OpenSSH application profile
+                // for port 22.
+                let covered = added.lines().map(str::trim).any(|l| {
+                    l == format!("ufw allow {p}") || l.starts_with(&format!("ufw allow {p}/tcp")) || l.starts_with(&format!("ufw limit {p}")) || (p == "22" && l.starts_with("ufw allow OpenSSH"))
+                });
+                if !covered {
+                    plan.steps.push(Step::Run {
+                        argv: owned(&[&ufw, "allow", &format!("{p}/tcp"), "comment", "ctrlpanel: keep SSH reachable"]),
+                        undo: Some(owned(&[&ufw, "delete", "allow", &format!("{p}/tcp")])),
+                    });
+                }
+            }
+            let input = ufw_policy(ctx, "DEFAULT_INPUT_POLICY");
+            if input == "allow" {
+                plan.steps.push(Step::run_undo(&[&ufw, "default", "deny", "incoming"], &[&ufw, "default", &input, "incoming"]));
+            }
+            plan.steps.push(Step::run_undo(&[&ufw, "--force", "enable"], &[&ufw, "--force", "disable"]));
+            plan.notes.push("enabling ufw also applies its kernel network settings from /etc/ufw/sysctl.conf; ufw doesn't revert those when disabled (they reset at reboot)".into());
+            plan
+        }
+        Some("firewall-cmd") => {
+            let systemctl = ctx.bin("systemctl");
+            let mut plan = Plan::default().step(Step::Guard { argv: revert_timer(ctx, &unit, &[&systemctl, "disable", "--now", "firewalld.service"]) });
+            // firewalld's default zone already allows the ssh service (port 22). Other SSH ports go into
+            // the permanent configuration with firewall-offline-cmd, as firewalld isn't running yet.
+            for p in ports.iter().filter(|p| p.as_str() != "22") {
+                plan.steps.push(Step::run_undo(&["firewall-offline-cmd", &format!("--add-port={p}/tcp")], &["firewall-offline-cmd", &format!("--remove-port={p}/tcp")]));
+            }
+            plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "firewalld.service"], &["systemctl", "disable", "--now", "firewalld.service"]));
+            plan
+        }
+        _ => return Err("automatic setup covers ufw and firewalld; install one of them first".into()),
+    };
+    plan.keep = Some(Keep { secs: 180, unit: format!("{unit}.timer") });
+    if ports.is_empty() {
+        plan.notes.push("no SSH server found, so no SSH rule is added".into());
+    } else {
+        plan.notes.push(format!("SSH stays reachable on port {}", ports.join(", ")));
+    }
+    let blocked = would_block(ctx, &ports);
+    if !blocked.is_empty() {
+        plan.notes.push(format!("these listening ports become unreachable from other machines: {} (allow them before confirming if they must stay open)", blocked.join(", ")));
+    }
+    Ok(plan)
+}
+
+/// A transient timer that reverts the change by itself after 180 s unless it is stopped.
+fn revert_timer(ctx: &Ctx, unit: &str, cmd: &[&str]) -> Vec<String> {
+    let mut v = vec![
+        ctx.bin("systemd-run"),
+        format!("--unit={unit}"),
+        "--on-active=180".into(),
+        "--timer-property=AccuracySec=1s".into(),
+        "--description=ctrlpanel: undo the firewall change unless it is confirmed".into(),
+    ];
+    v.extend(cmd.iter().map(|s| s.to_string()));
+    v
+}
+
+// ------------------------------------------------------------------------------- time sync
+
+/// The time synchronization services ctrlpanel knows, by their unit names on the families.
+const TIME_UNITS: [&str; 7] = ["systemd-timesyncd.service", "chronyd.service", "chrony.service", "ntpd.service", "ntp.service", "ntpsec.service", "openntpd.service"];
+
+/// Exactly one time service should run: none lets the clock drift, several fight over it.
+/// Aliases (chrony.service for chronyd.service) count once, by unit id.
+pub fn timesync_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("the clock belongs to the container host");
+    }
+    let mut seen = HashSet::new();
+    let active: Vec<String> = unit_states(ctx, &TIME_UNITS).into_iter().filter(|u| u.active == "active" && seen.insert(u.id.clone())).map(|u| u.id).collect();
+    match active.len() {
+        0 => Finding::fail("no time synchronization service is running: logs and certificates drift"),
+        1 => Finding::pass(format!("{} keeps the clock in sync", active[0])),
+        _ => Finding::warn(format!("several time services run at once and fight over the clock: {}", active.join(", "))),
+    }
+}
+
+/// Enable one: the first installed of timesyncd and chrony, else install the family's usual
+/// one (chrony on RHEL, systemd-timesyncd elsewhere).
+pub fn timesync_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let loaded = unit_states(ctx, &TIME_UNITS);
+    let pick = ["systemd-timesyncd.service", "chronyd.service", "chrony.service"].into_iter().find(|u| loaded.iter().any(|l| l.name == *u));
+    let mut plan = Plan::default();
+    let unit = match pick {
+        Some(u) => u,
+        None => {
+            let (pkg, unit) = if ctx.family == Family::Rhel { ("chrony", "chronyd.service") } else { ("systemd-timesyncd", "systemd-timesyncd.service") };
+            let inst = packages::install_argv(ctx.family, &[pkg]).ok_or("no supported package manager")?;
+            let rm = packages::remove_argv(ctx.family, &[pkg]).ok_or("no supported package manager")?;
+            plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
+            unit
+        }
+    };
+    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", unit], &["systemctl", "disable", "--now", unit]));
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- updates
+
+/// ctrlpanel's apt configuration for unattended upgrades. apt reads apt.conf.d in name order and
+/// later files win, so 52 comes after 20auto-upgrades and 50unattended-upgrades.
+const AUTO_UPGRADES_FILE: &str = "/etc/apt/apt.conf.d/52ctrlpanel-auto-upgrades";
+
+/// A value from apt's merged configuration (`apt-config dump`), so every file counts.
+fn apt_periodic(ctx: &Ctx, key: &str) -> Option<String> {
+    let o = ctx.cmd(&["apt-config", "dump", "APT::Periodic"]);
+    o.out.lines().find_map(|l| l.strip_prefix(&format!("APT::Periodic::{key} "))).map(|v| v.trim().trim_end_matches(';').trim_matches('"').to_string())
+}
+
+/// Debian: unattended-upgrades installed and APT::Periodic::Unattended-Upgrade not 0. RHEL: an
+/// enabled dnf-automatic timer that installs (dnf-automatic-install.timer, or any of them with
+/// apply_updates = yes). Arch: information only.
+pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
+    match ctx.family {
+        Family::Debian => {
+            if !ctx.installed().contains("unattended-upgrades") {
+                return Finding::fail("unattended-upgrades is not installed: security fixes wait for someone to run apt");
+            }
+            match apt_periodic(ctx, "Unattended-Upgrade") {
+                Some(v) if v != "0" && !v.is_empty() => Finding::pass(format!("unattended-upgrades runs (APT::Periodic::Unattended-Upgrade \"{v}\")")),
+                _ => Finding::fail("unattended-upgrades is installed but switched off (APT::Periodic::Unattended-Upgrade is 0 or unset)"),
+            }
+        }
+        Family::Rhel => {
+            let st = unit_states(ctx, &["dnf-automatic-install.timer", "dnf-automatic.timer", "dnf5-automatic.timer"]);
+            let applies = |u: &str| u == "dnf-automatic-install.timer" || ctx.file("/etc/dnf/automatic.conf").is_some_and(|t| t.lines().any(|l| l.replace(' ', "") == "apply_updates=yes"));
+            match st.iter().find(|u| is_enabled(&u.enabled) && applies(&u.name)) {
+                Some(u) => Finding::pass(format!("{} installs updates automatically", u.name)),
+                None => Finding::fail("no dnf-automatic timer installs updates"),
+            }
+        }
+        Family::Arch => Finding::info("Arch is a rolling release where unattended upgrades are discouraged; read archlinux.org/news before each upgrade"),
+        Family::Other => Finding::na("unsupported family"),
+    }
+}
+
+/// Debian: install unattended-upgrades and switch it on. RHEL: install dnf-automatic and enable
+/// the timer that installs. dnf5 systems are told what to do by hand.
+pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    match ctx.family {
+        Family::Debian => {
+            if !ctx.installed().contains("unattended-upgrades") {
+                plan.steps.push(Step::run_undo(&["apt-get", "-y", "install", "unattended-upgrades"], &["apt-get", "-y", "remove", "unattended-upgrades"]));
+            }
+            let content = "// Managed by ctrlpanel: refresh package lists and install security updates daily.\n\
+                           APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
+            plan.steps.push(Step::Write { path: AUTO_UPGRADES_FILE.into(), content: content.into(), mode: 0o644 });
+            plan.notes.push("unattended-upgrades installs from the security pocket by default (Allowed-Origins in 50unattended-upgrades); reboots stay manual unless Automatic-Reboot is set".into());
+        }
+        Family::Rhel => {
+            if ctx.have("dnf5") && !ctx.have("dnf-3") {
+                return Err("on dnf5 systems install dnf5-plugin-automatic, set apply_updates = yes in /etc/dnf/automatic.conf, and enable dnf5-automatic.timer".into());
+            }
+            if !ctx.installed().contains("dnf-automatic") {
+                plan.steps.push(Step::run_undo(&["dnf", "-y", "install", "dnf-automatic"], &["dnf", "-y", "remove", "dnf-automatic"]));
+            }
+            plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "dnf-automatic-install.timer"], &["systemctl", "disable", "--now", "dnf-automatic-install.timer"]));
+            plan.notes.push("dnf-automatic-install.timer applies every available update, not only security ones; set upgrade_type = security in /etc/dnf/automatic.conf to narrow it".into());
+        }
+        _ => return Err("no automatic updates on this family".into()),
+    }
+    Ok(plan)
+}
+
+/// Security updates waiting: from apt's cached lists, dnf's security advisories, or
+/// arch-audit when it is installed.
+pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
+    match ctx.family {
+        Family::Debian => {
+            let o = ctx.cmd(&["apt", "list", "--upgradable"]);
+            if !o.ok() {
+                return Finding::error(format!("apt list --upgradable: {}", o.reason()));
+            }
+            let sec: Vec<String> = packages::parse_apt_upgradable(&o.out).into_iter().filter(|u| u.security).map(|u| format!("{} {} -> {}", u.name, u.from, u.to)).collect();
+            if sec.is_empty() {
+                Finding::pass("no pending security updates in the cached package lists (refresh them in Packages to be sure)")
+            } else {
+                Finding::fail(format!("{} security update(s) waiting", sec.len())).items(sec)
+            }
+        }
+        Family::Rhel => {
+            let o = ctx.cmd(&["dnf", "-q", "updateinfo", "list", "--security"]);
+            if !o.ok() {
+                return Finding::error(format!("dnf updateinfo: {}", o.reason()));
+            }
+            let sec: Vec<String> = o.out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+            if sec.is_empty() { Finding::pass("no pending security advisories") } else { Finding::fail(format!("{} security advisory update(s) waiting", sec.len())).items(sec) }
+        }
+        Family::Arch => {
+            if !ctx.have("arch-audit") {
+                return Finding::info("install arch-audit to compare installed packages with the Arch security tracker");
+            }
+            let o = ctx.cmd(&["arch-audit", "--upgradable"]);
+            let vuln: Vec<String> = o.out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+            if vuln.is_empty() { Finding::pass("arch-audit: no fixed vulnerabilities waiting for an upgrade") } else { Finding::fail(format!("{} package(s) have fixes waiting", vuln.len())).items(vuln) }
+        }
+        Family::Other => Finding::na("unsupported family"),
+    }
+}
+
+/// Install them. Debian: unattended-upgrade where present (the security origins only), else
+/// apt-get --only-upgrade for the listed packages, keeping changed configuration files
+/// (--force-confold). RHEL: dnf upgrade --security. Upgrades can't be rolled back.
+pub fn pending_sec_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String> {
+    let argv: Vec<String> = match ctx.family {
+        Family::Debian if ctx.have("unattended-upgrade") => owned(&["unattended-upgrade", "-v"]),
+        Family::Debian => {
+            let names: Vec<String> = pending_sec_detect(ctx, c).items.iter().filter_map(|i| i.split_whitespace().next().map(str::to_string)).collect();
+            if names.is_empty() {
+                return Err("nothing to install".into());
+            }
+            let mut a = owned(&["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "install", "--only-upgrade"]);
+            a.extend(names);
+            a
+        }
+        Family::Rhel => owned(&["dnf", "-y", "upgrade", "--security"]),
+        _ => return Err("Arch supports only full upgrades: use Packages, then U".into()),
+    };
+    Ok(Plan::default().step(Step::Run { argv, undo: None }).note("package upgrades aren't rolled back automatically; services may restart, and a new kernel needs a reboot"))
+}
+
+/// The system-wide crypto policy (RHEL family) must not be LEGACY, with or without modules.
+pub fn crypto_policy_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let o = ctx.cmd(&["update-crypto-policies", "--show"]);
+    if !o.ok() {
+        return Finding::error(format!("update-crypto-policies: {}", o.reason()));
+    }
+    let p = o.out.trim().to_string();
+    if p.starts_with("LEGACY") {
+        Finding::fail(format!("system-wide crypto policy is {p}: SHA-1 signatures and small keys are allowed for SSH, TLS and more"))
+    } else {
+        Finding::pass(format!("system-wide crypto policy: {p}"))
+    }
+}
+
+/// Set DEFAULT; the undo sets the old policy back.
+pub fn crypto_policy_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let old = ctx.cmd(&["update-crypto-policies", "--show"]).out.trim().to_string();
+    Ok(Plan::default()
+        .step(Step::run_undo(&["update-crypto-policies", "--set", "DEFAULT"], &["update-crypto-policies", "--set", &old]))
+        .note("running services keep the old policy until restarted; reboot to apply it everywhere"))
+}
+
+// ------------------------------------------------------------------------------- filesystem scan
+
+/// What the bounded file system walk found.
+#[derive(Default)]
+pub struct FsScan {
+    /// World-writable regular files.
+    pub ww_files: Vec<String>,
+    /// World-writable directories without the sticky bit.
+    pub ww_dirs: Vec<String>,
+    /// Setuid programs.
+    pub suid: Vec<String>,
+    /// Setgid programs.
+    pub sgid: Vec<String>,
+    /// Directory entries looked at.
+    pub scanned: usize,
+    /// The budget ran out, so the lists are partial.
+    pub truncated: bool,
+}
+
+/// Trees the walk never enters: pseudo file systems, and the private storage of container,
+/// snap and flatpak runtimes, whose permissions are theirs to manage.
+const SCAN_SKIP: [&str; 15] = [
+    "/proc", "/sys", "/dev", "/run", "/var/lib/docker", "/var/lib/containers", "/var/lib/lxc", "/var/lib/lxd", "/var/lib/incus",
+    "/var/lib/machines", "/snap", "/var/snap", "/var/lib/snapd", "/var/lib/flatpak", "/var/lib/containerd",
+];
+/// Disk file systems the walk covers; network and pseudo file systems are left out.
+const LOCAL_FS: [&str; 10] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "bcachefs", "reiserfs"];
+/// At most this many directory entries, so a huge file system can't stall the audit.
+const SCAN_BUDGET: usize = 500_000;
+/// At most this many items listed, and fixed, per finding.
+const KEEP: usize = 500;
+
+/// The walk, done once per context and shared by the checks that need it.
+pub fn fs_scan(ctx: &Ctx) -> &FsScan {
+    ctx.scan.get_or_init(|| scan(ctx))
+}
+
+/// One bounded walk of the local disk filesystems for world-writable files, world-writable
+/// directories without the sticky bit, and setuid/setgid programs.
+fn scan(ctx: &Ctx) -> FsScan {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let skipped = |p: &str| SCAN_SKIP.iter().any(|s| p == *s || p.starts_with(&format!("{s}/")));
+    // The device numbers of the local disk file systems (and /): the walk stays on these and
+    // doesn't cross into other mounts.
+    let mut devs = HashSet::new();
+    for m in parse_mountinfo(&ctx.file("/proc/self/mountinfo").unwrap_or_default(), true) {
+        if (LOCAL_FS.contains(&m.fstype.as_str()) || m.target == "/") && !skipped(&m.target)
+            && let Ok(md) = std::fs::metadata(ctx.root.p(&m.target))
+        {
+            devs.insert(md.dev());
+        }
+    }
+    let mut r = FsScan::default();
+    let mut stack = vec!["/".to_string()];
+    'walk: while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(ctx.root.p(&dir)) else { continue };
+        for e in rd.flatten() {
+            r.scanned += 1;
+            if r.scanned > SCAN_BUDGET {
+                r.truncated = true;
+                break 'walk;
+            }
+            let path = format!("{}/{}", dir.trim_end_matches('/'), e.file_name().to_string_lossy());
+            if skipped(&path) {
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            // DirEntry::metadata doesn't follow links, so a link is seen as one and skipped; so are
+            // entries on other devices.
+            if md.file_type().is_symlink() || (!devs.is_empty() && !devs.contains(&md.dev())) {
+                continue;
+            }
+            let mode = md.permissions().mode();
+            if md.is_dir() {
+                // World-writable without the sticky bit: anyone can delete or rename anyone's files in it.
+                if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                    r.ww_dirs.push(path.clone());
+                }
+                stack.push(path);
+            } else if md.is_file() {
+                if mode & 0o002 != 0 {
+                    r.ww_files.push(path.clone());
+                }
+                if mode & 0o4000 != 0 {
+                    r.suid.push(path.clone());
+                }
+                if mode & 0o2000 != 0 {
+                    r.sgid.push(path);
+                }
+            }
+        }
+    }
+    for v in [&mut r.ww_files, &mut r.ww_dirs, &mut r.suid, &mut r.sgid] {
+        v.sort();
+    }
+    r
+}
+
+/// The first KEEP items, then a line saying how many more there are.
+fn capped(v: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = v.iter().take(KEEP).cloned().collect();
+    if v.len() > KEEP {
+        out.push(format!("... and {} more", v.len() - KEEP));
+    }
+    out
+}
+
+/// A note for the findings when the walk stopped early.
+fn scan_note(s: &FsScan) -> String {
+    if s.truncated { format!(" (scan stopped after {} entries; results are partial)", s.scanned) } else { String::new() }
+}
+
+/// No world-writable files on local file systems.
+pub fn ww_files_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let s = fs_scan(ctx);
+    if s.ww_files.is_empty() {
+        Finding::pass(format!("no world-writable files on local filesystems{}", scan_note(s)))
+    } else {
+        Finding::fail(format!("{} world-writable file(s): any user can change them{}", s.ww_files.len(), scan_note(s))).items(capped(&s.ww_files))
+    }
+}
+
+/// Remove write permission for others; at most KEEP files per fix.
+pub fn ww_files_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    for f in fs_scan(ctx).ww_files.iter().take(KEEP) {
+        if let Some(m) = ctx.root.stat(f) {
+            plan.steps.push(Step::Chmod { path: f.clone(), mode: m.mode & !0o002 });
+        }
+    }
+    plan.notes.push("removes write access for 'other' only; owners and groups keep theirs".into());
+    Ok(plan)
+}
+
+/// Every world-writable directory must have the sticky bit.
+pub fn sticky_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let s = fs_scan(ctx);
+    if s.ww_dirs.is_empty() {
+        Finding::pass(format!("every world-writable directory has the sticky bit{}", scan_note(s)))
+    } else {
+        Finding::fail(format!("{} world-writable director(ies) without the sticky bit: users can delete each other's files{}", s.ww_dirs.len(), scan_note(s))).items(capped(&s.ww_dirs))
+    }
+}
+
+/// Add the sticky bit; at most KEEP directories per fix.
+pub fn sticky_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    for d in fs_scan(ctx).ww_dirs.iter().take(KEEP) {
+        if let Some(m) = ctx.root.stat(d) {
+            plan.steps.push(Step::Chmod { path: d.clone(), mode: m.mode | 0o1000 });
+        }
+    }
+    Ok(plan)
+}
+
+/// Information only: setuid and setgid programs are normal, and the list is there to review.
+pub fn suid_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let s = fs_scan(ctx);
+    let mut items: Vec<String> = s.suid.iter().map(|p| format!("setuid {p}")).collect();
+    items.extend(s.sgid.iter().map(|p| format!("setgid {p}")));
+    Finding::info(format!("{} setuid and {} setgid programs: review anything you don't recognize{}", s.suid.len(), s.sgid.len(), scan_note(s))).items(capped(&items))
+}
+
+/// How many findings have each status, in the order the summary line shows them.
+pub fn status_counts(findings: &[Finding]) -> [(Status, usize); 6] {
+    let n = |s: Status| findings.iter().filter(|f| f.status == s).count();
+    [(Status::Fail, n(Status::Fail)), (Status::Warn, n(Status::Warn)), (Status::Pass, n(Status::Pass)), (Status::Info, n(Status::Info)), (Status::Na, n(Status::Na)), (Status::Error, n(Status::Error))]
+}
+
+// ------------------------------------------------------------------------------- loader and rootkit indicators
+
+use crate::sys::modules as kmods;
+use crate::sys::preload::{self, Hit, Level as HitLevel};
+
+/// Findings from the preload and module scanners as items: place, what, and why it matters.
+fn hit_items(hits: &[Hit]) -> Vec<String> {
+    capped(&hits.iter().map(|h| format!("{}: {} ({})", h.place, h.what, h.note)).collect::<Vec<_>>())
+}
+
+/// The most serious level among the hits (levels sort Alert first, so it is the minimum).
+fn worst(hits: &[&Hit]) -> Option<HitLevel> {
+    hits.iter().map(|h| h.level).min()
+}
+
+/// /etc/ld.so.preload should be absent or list nothing: each library in it is loaded into
+/// every program. It also fails when others can write the file, or when it reads differently
+/// through libc than through the kernel (something hiding its own line).
+pub fn preload_file_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let hits = preload::preload_file(&ctx.root);
+    if hits.is_empty() {
+        return Finding::pass(format!("{} is absent or lists no library", preload::PRELOAD_FILE));
+    }
+    let libs = hits.iter().filter(|h| h.kind == "preload file" && !h.what.starts_with("owner")).count();
+    let hidden = hits.iter().any(|h| h.kind == "hidden");
+    let detail = match (hidden, libs) {
+        (true, _) => "the file reads differently through libc than through the kernel: something is hiding in it".to_string(),
+        (false, 0) => "the file is writable by someone other than root".to_string(),
+        (false, n) => format!("{n} librar{} loaded into every program: make sure you know what each one is", if n == 1 { "y" } else { "ies" }),
+    };
+    Finding::fail(detail).items(hit_items(&hits))
+}
+
+/// Rename the file out of the way (see `preload::off_plan`).
+pub fn preload_file_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    preload::off_plan(&ctx.root)
+}
+
+/// No login, shell, systemd or user setting may set LD_PRELOAD or LD_AUDIT. LD_LIBRARY_PATH
+/// alone isn't judged here.
+pub fn preload_env_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let env = ctx.cmd(&["systemctl", "show-environment"]);
+    let all = preload::settings(&ctx.root, env.ok().then_some(env.out.as_str()));
+    let hits: Vec<&Hit> = all.iter().filter(|h| h.kind == "setting" && !h.what.contains("LD_LIBRARY_PATH")).collect();
+    let owned: Vec<Hit> = hits.iter().map(|h| (*h).clone()).collect();
+    match worst(&hits) {
+        None => Finding::pass("no login, shell, systemd or user setting sets LD_PRELOAD or LD_AUDIT"),
+        Some(HitLevel::Alert) => Finding::fail(format!("{} setting(s) preload a library another user could have planted", hits.iter().filter(|h| h.level == HitLevel::Alert).count())).items(hit_items(&owned)),
+        Some(_) => Finding::warn(format!("{} setting(s) preload a library: memory allocators and profilers do this; anything else, find out who put it there", hits.len())).items(hit_items(&owned)),
+    }
+}
+
+/// Running programs started with LD_PRELOAD or LD_AUDIT (information, or a failure when the
+/// library sits where other users can write), and programs running code from a temporary
+/// directory.
+pub fn preload_running_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let s = preload::processes(&ctx.root);
+    let hits: Vec<&Hit> = s.hits.iter().filter(|h| (h.kind == "process" && !h.what.starts_with("LD_LIBRARY_PATH=")) || (h.kind == "mapping" && h.level == HitLevel::Alert)).collect();
+    let owned: Vec<Hit> = hits.iter().map(|h| (*h).clone()).collect();
+    let partial = if s.unreadable > 0 { format!(" ({} of {} processes couldn't be read; run as root to see them all)", s.unreadable, s.processes) } else { String::new() };
+    match worst(&hits) {
+        None => Finding::pass(format!("no running program was started with LD_PRELOAD or LD_AUDIT, or runs code from a temporary directory{partial}")),
+        Some(HitLevel::Alert) => Finding::fail(format!("running programs load code from places another user can write{partial}")).items(hit_items(&owned)),
+        Some(_) => Finding::info(format!("{} group(s) of programs were started with a preload library{partial}", hits.len())).items(hit_items(&owned)),
+    }
+}
+
+/// sudo must not let callers pass loader variables to the commands it runs.
+pub fn sudo_env_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.exists("/etc/sudoers") {
+        return Finding::na("sudo isn't installed");
+    }
+    let hits = preload::sudo(&ctx.root);
+    let refs: Vec<&Hit> = hits.iter().collect();
+    match worst(&refs) {
+        None => Finding::pass("sudo drops LD_PRELOAD and the other loader variables (env_reset and its built-in list)"),
+        Some(HitLevel::Alert) => Finding::fail("sudo lets callers pass LD_PRELOAD to the commands it runs").items(hit_items(&hits)),
+        Some(_) => Finding::warn("some sudo rules let users set variables (SETENV) for their commands").items(hit_items(&hits)),
+    }
+}
+
+/// Every directory in the dynamic linker's search path, and each file that names one, must be
+/// writable by root only.
+pub fn lib_path_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let hits: Vec<Hit> = preload::search_path(&ctx.root).into_iter().filter(|h| h.level == HitLevel::Alert).collect();
+    if hits.is_empty() {
+        Finding::pass("every directory in /etc/ld.so.conf, and the files that list them, can only be changed by root")
+    } else {
+        Finding::fail("someone other than root can add libraries that every program finds").items(hit_items(&hits))
+    }
+}
+
+/// Lists processes through libc and through direct kernel reads: a difference means a
+/// preloaded library filters what programs see.
+pub fn hidden_procs_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let hits: Vec<Hit> = preload::self_check(&ctx.root);
+    if hits.iter().any(|h| h.kind == "hidden") {
+        Finding::fail("this program's view through libc differs from the kernel's: a preloaded library is hiding something").items(hit_items(&hits))
+    } else if !hits.is_empty() {
+        Finding::warn("a preloaded library is loaded into this program, so what it reads through libc may be filtered; the direct reads found nothing hidden").items(hit_items(&hits))
+    } else {
+        Finding::pass("libc and the kernel list the same processes, and this program has no preloaded library in it")
+    }
+}
+
+/// N/A for the module checks: in a container, or on a kernel without loadable modules.
+fn no_modules(ctx: &Ctx) -> Option<Finding> {
+    if ctx.in_container {
+        return Some(Finding::na("kernel modules belong to the container host"));
+    }
+    if !ctx.exists("/proc/modules") {
+        return Some(Finding::na("this kernel has no loadable module support"));
+    }
+    None
+}
+
+/// kernel.modprobe is the program the kernel runs as root to load a module on demand: it must
+/// be the real modprobe, or empty, which turns autoloading off.
+pub fn autoload_helper_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = no_modules(ctx) {
+        return f;
+    }
+    let Some(h) = ctx.file("/proc/sys/kernel/modprobe") else { return Finding::na("kernel.modprobe isn't readable") };
+    let hits = kmods::helper(&ctx.root, h.trim());
+    match hits.first().map(|h| h.level) {
+        Some(HitLevel::Alert) => Finding::fail(format!("the kernel runs {} as root to load modules on demand", h.trim())).items(hit_items(&hits)),
+        Some(HitLevel::Review) => Finding::warn(format!("{} doesn't exist", h.trim())).items(hit_items(&hits)),
+        _ if h.trim().is_empty() => Finding::pass("module autoloading is off (kernel.modprobe is empty)"),
+        _ => Finding::pass(format!("the kernel runs {} to load modules on demand", h.trim())),
+    }
+}
+
+/// modprobe.d install and remove lines must only block a module or run modprobe; anything else
+/// runs as root whenever the module is asked for.
+pub fn install_hooks_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = no_modules(ctx) {
+        return f;
+    }
+    let runs: Vec<String> = kmods::directives(&ctx.root)
+        .into_iter()
+        .filter(|d| d.shadowed_by.is_none() && d.verdict == Some(kmods::Verdict::Runs))
+        .map(|d| format!("{}: {} {} {}", d.place(), d.cmd, d.module, d.args))
+        .collect();
+    if runs.is_empty() {
+        Finding::pass("install and remove lines in modprobe.d only block modules or run modprobe")
+    } else {
+        Finding::fail(format!("{} modprobe.d line(s) run a command as root whenever a module is asked for", runs.len())).items(capped(&runs))
+    }
+}
+
+/// /proc/modules and /sys/module must list the same modules, and each taint flag must have a
+/// loaded module to explain it; a module that hides itself breaks one of these.
+pub fn hidden_modules_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = no_modules(ctx) {
+        return f;
+    }
+    let hits = kmods::visibility(&ctx.root);
+    let refs: Vec<&Hit> = hits.iter().collect();
+    match worst(&refs) {
+        None => Finding::pass("/proc/modules and /sys/module agree, and every taint flag has a loaded module to account for it"),
+        Some(HitLevel::Alert) => Finding::fail("a loaded module is missing from one of the kernel's two module lists").items(hit_items(&hits)),
+        Some(_) => Finding::warn("the kernel is tainted by a module that is no longer listed").items(hit_items(&hits)),
+    }
+}
+
+/// Module files in the running kernel's tree must be indexed by depmod and come from a
+/// package, and each loaded module should have its file.
+pub fn module_files_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = no_modules(ctx) {
+        return f;
+    }
+    let inv = kmods::inventory(&ctx.root);
+    if inv.dir.is_none() {
+        return Finding::warn(format!("no module directory for the running kernel {}", inv.release));
+    }
+    let hits: Vec<Hit> = inv.findings.into_iter().filter(|h| h.kind == "module file").collect();
+    let refs: Vec<&Hit> = hits.iter().collect();
+    match worst(&refs) {
+        None => Finding::pass("every module file is indexed by depmod and every loaded module has its file"),
+        Some(HitLevel::Alert) => Finding::fail("a module file in the kernel's own tree didn't come through depmod").items(hit_items(&hits)),
+        Some(_) => Finding::warn("module files or loaded modules that didn't come from a package").items(hit_items(&hits)),
+    }
+}

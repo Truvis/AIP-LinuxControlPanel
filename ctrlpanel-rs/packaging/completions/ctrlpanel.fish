@@ -1,0 +1,202 @@
+# fish completion for ctrlpanel(1)
+#
+# Install as "ctrlpanel.fish" in a completions directory: /usr/share/fish/vendor_completions.d
+# (packages), /etc/fish/completions (a local install for every user) or
+# ~/.config/fish/completions (one user). `ctrlpanel completions fish` prints this file.
+#
+# Compared with the bash and zsh scripts, this one doesn't offer the keywords after a new
+# account's name, group names, the filesystem type of a new fstab line, the protocol of a new
+# firewall rule, an interface's gateway, DNS and MTU keywords, or an app's files.
+
+# The words typed before the cursor: -x on fish 4, -o (deprecated there) on fish 3.
+function __ctrlpanel_tokens
+    commandline -xpc 2>/dev/null; or commandline -opc
+end
+
+# Positional words after "ctrlpanel", without options ("--" ends the options).
+function __ctrlpanel_args
+    set -l ended 0
+    set -l started 0
+    # Skip up to the word that runs ctrlpanel (its last path part is ctrlpanel: it may follow sudo
+    # or be a path), then print each word that isn't an option; after a lone "--", every word.
+    for t in (__ctrlpanel_tokens)
+        if test $started -eq 0
+            test (string replace -r '.*/' '' -- $t) = ctrlpanel; and set started 1
+            continue
+        end
+        if test $ended -eq 1; or not string match -q -- '-*' $t
+            echo $t
+        else if test "$t" = --
+            set ended 1
+        end
+    end
+end
+
+# True when completing positional word N (0 is the command), after the given words.
+function __ctrlpanel_at --argument-names n
+    set -l args (__ctrlpanel_args)
+    # exactly N complete words before the cursor, then each given word in its place (args[1] is the
+    # command)
+    test (count $args) -eq $n; or return 1
+    set -e argv[1]
+    for i in (seq (count $argv))
+        test "$args[$i]" = "$argv[$i]"; or return 1
+    end
+end
+
+# True when the command (and subcommand, if given) is the one typed.
+function __ctrlpanel_cmd
+    # unlike __ctrlpanel_at, any number of words may follow the given ones
+    set -l args (__ctrlpanel_args)
+    for i in (seq (count $argv))
+        test "$args[$i]" = "$argv[$i]"; or return 1
+    end
+end
+
+# ctrlpanel's own listings, quietly: nothing when they fail (no root, no systemd).
+function __ctrlpanel_ids --argument-names stop
+    # argv[1] was the stop header (stop); the rest is the ctrlpanel command to run
+    set -e argv[1]
+    # awk: given a stop header, quit at the first line that starts with it; on an "id" line, strip
+    # the "id " and anything after two spaces (the description), leaving the bare id.
+    command ctrlpanel $argv 2>/dev/null | awk -v stop="$stop" '
+        stop != "" && index($0, stop) == 1 { exit }
+        $1 == "id" { sub(/^[ \t]*id /, ""); sub(/  .*/, ""); print }'
+end
+
+# check ids, each with its title after a tab: fish shows what follows a tab as the description
+function __ctrlpanel_checks
+    command ctrlpanel checks 2>/dev/null | awk '{ id = $1; $1 = ""; $2 = ""; sub(/^ +/, ""); print id "\t" $0 }'
+end
+
+# latest, then the change ids from the history (its second column, where it looks like one: a
+# UTC time, ...T...Z-, then a slug)
+function __ctrlpanel_changes
+    echo latest
+    command ctrlpanel history 2>/dev/null | awk '$2 ~ /T[0-9]+Z-/ { print $2 }'
+end
+
+# every unit file: systemctl's first column, with no legend, pager or bullets
+function __ctrlpanel_units
+    systemctl list-unit-files --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }'
+end
+
+# -f: no file names, as every argument is a word or an id
+complete -c ctrlpanel -f
+
+# Options
+# -n: the condition under which a rule applies; -s and -l: the short and long spelling; -d: the
+# description shown beside it
+complete -c ctrlpanel -s n -l dry-run -d 'Show previews but change nothing'
+complete -c ctrlpanel -s y -l yes -d "Don't ask before applying"
+complete -c ctrlpanel -s h -l help -d 'Show the help'
+complete -c ctrlpanel -s V -l version -d 'Show the version'
+complete -c ctrlpanel -n '__ctrlpanel_cmd audit' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_cmd audit' -l fail-only -d 'Only failing checks'
+complete -c ctrlpanel -n '__ctrlpanel_cmd fix' -l failed -d 'Every failing check that is safe in bulk'
+complete -c ctrlpanel -n '__ctrlpanel_cmd history; or __ctrlpanel_cmd cleanup' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_cmd checks' -l markdown -d 'Markdown table'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 preload; or __ctrlpanel_at 1 modules; or __ctrlpanel_at 1 apps; or __ctrlpanel_at 2 apps show; or __ctrlpanel_at 1 net; or __ctrlpanel_at 2 net list; or __ctrlpanel_at 2 net show' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -l all -d 'Every module, not only those from outside the kernel package'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -l all -d 'Every unit file, not only those that start at boot'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup; or __ctrlpanel_cmd startup boot; or __ctrlpanel_cmd startup guests; or __ctrlpanel_cmd startup entries' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_cmd startup enable; or __ctrlpanel_cmd startup disable' -l now -d 'Also start or stop it now'
+
+# Commands
+# -a: the candidates, a list of words or (a command) run at completion time. "__ctrlpanel_at 0":
+# nothing typed after ctrlpanel yet.
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a audit -d 'Run the hardening audit'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a fix -d 'Preview and apply fixes for checks'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a rollback -d 'Undo a recorded change'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a history -d 'List recorded changes'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a cleanup -d 'What each clean-up task would free'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a checks -d 'List every hardening check'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a startup -d 'What starts at boot, at login and on a schedule'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a apps -d 'Installed server software and its configuration'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a net -d 'Network interfaces and the tool that configures each one'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a user -d 'Add, delete or change an account'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a group -d 'Add or delete a group'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a fstab -d '/etc/fstab entries'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a pkg -d 'Search, install or remove a package'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a fw -d 'Firewall rules'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 user' -a 'add del groups shell'
+# accounts with regular-user ids, 1000 up to 60000 (login.defs' default UID_MIN and UID_MAX);
+# inside single quotes, \' is a quote
+complete -c ctrlpanel -n '__ctrlpanel_at 2 user del; or __ctrlpanel_at 2 user groups; or __ctrlpanel_at 2 user shell' -a '(awk -F: \'$3 >= 1000 && $3 < 60000 { print $1 }\' /etc/passwd)'
+complete -c ctrlpanel -n '__ctrlpanel_at 3 user shell' -a '(grep "^/" /etc/shells)'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 group' -a 'add del'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab' -a 'list add remove edit mount umount'
+# fstab entries by mount point, or by device for swap, which has none; comment lines skipped
+complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab remove; or __ctrlpanel_at 2 fstab mount; or __ctrlpanel_at 2 fstab umount' -a '(awk \'$1 !~ /^#/ && NF >= 3 { print ($3 == "swap" ? $1 : $2) }\' /etc/fstab)'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab add' -l now -d 'Mount it too'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'list add delete'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 fw add' -a 'allow deny reject limit'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab; or __ctrlpanel_at 1 fw; or __ctrlpanel_at 2 pkg search' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a preload -d 'Preload libraries, loader variables, hidden processes'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a modules -d 'Kernel modules: settings, problems, what could load'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a completions -d 'Print a shell completion script'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a manpage -d 'Print the manual page'
+
+# Arguments
+complete -c ctrlpanel -n '__ctrlpanel_cmd fix' -a '(__ctrlpanel_checks)'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 rollback' -a '(__ctrlpanel_changes)'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 cleanup' -a run -d 'Preview and run one clean-up task'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 cleanup run' -a 'pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 completions' -a 'bash zsh fish'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 preload' -a off -d 'Turn /etc/ld.so.preload off'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a list -d 'Interfaces and who configures them'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a show -d 'One interface, with its tool\'s view'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a set -d 'Change its IPv4 settings'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a add -d 'Configure an unconfigured interface'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a edit -d 'Edit the file behind it'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a remove -d 'Remove its configuration'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a up -d 'Bring it up'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a down -d 'Bring it down'
+# interface names: the last part of each entry of /sys/class/net (path is a builtin since fish
+# 3.5)
+complete -c ctrlpanel -n '__ctrlpanel_at 2 net show; or __ctrlpanel_at 2 net set; or __ctrlpanel_at 2 net add; or __ctrlpanel_at 2 net edit; or __ctrlpanel_at 2 net remove; or __ctrlpanel_at 2 net up; or __ctrlpanel_at 2 net down' -a '(path basename /sys/class/net/*)'
+complete -c ctrlpanel -n '__ctrlpanel_at 3 net set; or __ctrlpanel_at 3 net add' -a 'dhcp static'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a show -d 'One app: units, ports, configuration files'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a check -d 'Run its configuration check'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a edit -d 'Edit a configuration file, check, reload'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a reload -d 'Check, then reload'
+# app ids: the first column of the app list
+complete -c ctrlpanel -n '__ctrlpanel_at 2 apps show; or __ctrlpanel_at 2 apps check; or __ctrlpanel_at 2 apps edit; or __ctrlpanel_at 2 apps reload' -a '(command ctrlpanel apps 2>/dev/null | awk \'{ print $1 }\')'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a block -d 'Stop a module from loading'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a unblock -d 'Let a blocked module load again'
+# modules from the full list whose state column says loaded, can (load) or blacklisted
+complete -c ctrlpanel -n '__ctrlpanel_at 2 modules block' -a '(command ctrlpanel modules --all 2>/dev/null | awk \'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }\')'
+# what ctrlpanel's own modprobe.d file blacklists: the only blocks it lifts
+complete -c ctrlpanel -n '__ctrlpanel_at 2 modules unblock' -a '(awk \'$1 == "blacklist" { print $2 }\' /etc/modprobe.d/60-ctrlpanel-hardening.conf 2>/dev/null)'
+
+# startup
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a boot -d 'Boot time, slowest units, boot loader'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a enable -d 'Start a unit at boot'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a disable -d 'Stop starting a unit at boot'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a mask -d 'Block a unit from starting at all'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a unmask -d 'Lift the block on a unit'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a on -d 'Turn a startup item on'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a off -d 'Turn a startup item off'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a target -d 'Boot into the desktop or the console'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a timeout -d 'GRUB boot menu timeout'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a param -d 'Add or remove a kernel parameter'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a entries -d 'Boot entries and the default one'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a default -d 'Boot this entry by default'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a guests -d 'VMs and containers that start with the host'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a guest -d 'Start a VM or container at boot, or not'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 startup' -a order -d 'Startup order of a VM or container'
+# One rule per subcommand. The condition is in double quotes, so $s is filled in now and each
+# rule names its own subcommand.
+for s in enable disable mask unmask
+    complete -c ctrlpanel -n "__ctrlpanel_at 2 startup $s" -a '(__ctrlpanel_units)'
+end
+for s in on off
+    complete -c ctrlpanel -n "__ctrlpanel_at 2 startup $s" -a '(__ctrlpanel_ids "VMs and containers" startup)'
+end
+complete -c ctrlpanel -n '__ctrlpanel_at 2 startup target' -a 'graphical multi-user'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 startup param' -a 'add remove'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 startup default' -a '(__ctrlpanel_ids "" startup entries)'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 startup guest' -a 'on off'
+complete -c ctrlpanel -n '__ctrlpanel_at 3 startup guest on; or __ctrlpanel_at 3 startup guest off' -a '(__ctrlpanel_ids "" startup guests)'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 startup order' -a '(__ctrlpanel_ids "" startup guests)'
