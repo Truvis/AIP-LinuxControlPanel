@@ -161,6 +161,15 @@ Supported: Debian/Ubuntu/Proxmox (tested on Ubuntu 24.04 and 26.10; Proxmox's ow
 RHEL/Rocky/Alma/Fedora (partly tested on AlmaLinux 9 and 10), Arch/CachyOS (untested). Linux only.
 ";
 
+/// Who made it, under which license, and where the project lives: printed after --help and
+/// shown at the end of the panel's help dialog. The names and links come from Cargo.toml.
+pub const ABOUT: [(&str, &str); 4] = [
+    ("Version", concat!("AIP Linux Control Panel (ctrlpanel) ", env!("CARGO_PKG_VERSION"))),
+    ("Copyright", concat!("(c) 2026 ", env!("CARGO_PKG_AUTHORS"), ", MIT License")),
+    ("Project", env!("CARGO_PKG_REPOSITORY")),
+    ("Issues", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")),
+];
+
 /// The options. They can appear anywhere on the command line, before or after the command.
 struct Opts {
     /// -n, --dry-run: preview only.
@@ -209,7 +218,10 @@ fn main() -> ExitCode {
             "--now" => o.now = true,
             "--all" => o.all = true,
             "-h" | "--help" => {
-                print!("{HELP}");
+                print!("{HELP}\nABOUT\n");
+                for (k, v) in ABOUT {
+                    println!("  {k:<11} {v}");
+                }
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {

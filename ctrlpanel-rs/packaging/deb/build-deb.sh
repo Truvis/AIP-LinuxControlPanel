@@ -50,6 +50,7 @@ printf 'ctrlpanel (%s-1) unstable; urgency=medium\n\n  * Release %s.\n\n -- %s  
 {
     # The machine-readable copyright format: in the License text an empty line is written " ."
     echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
+    echo "Source: https://github.com/Truvis/AIP-LinuxControlPanel"
     echo "Upstream-Name: ctrlpanel"
     echo ""
     echo "Files: *"
@@ -85,6 +86,7 @@ Depends: libc6 (>= 2.17)
 Suggests: sudo
 Section: admin
 Priority: optional
+Homepage: https://github.com/Truvis/AIP-LinuxControlPanel
 Description: Linux control panel for the terminal
  One full-screen terminal panel for processes, services, what starts at boot,
  the journal, network, storage, users, packages, a hardening audit, the kernel

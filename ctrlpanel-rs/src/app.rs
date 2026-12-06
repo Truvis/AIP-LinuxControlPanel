@@ -922,7 +922,7 @@ impl App {
         }
     }
 
-    /// The help dialog: the global keys, the current view's keys, and how changes work.
+    /// The help dialog: the global keys, the current view's keys, how changes work, and About.
     fn help_lines(&self) -> Vec<Line<'static>> {
         let mut v = vec![heading("Everywhere")];
         for (k, d) in [
@@ -950,6 +950,11 @@ impl App {
             "rolled back later from Security > history (z), or with `ctrlpanel rollback`.",
         ] {
             v.push(Line::from(Span::styled(format!("  {l}"), fg(MUTED))));
+        }
+        v.push(Line::from(""));
+        v.push(heading("About"));
+        for (k, d) in crate::ABOUT {
+            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
         }
         v
     }
