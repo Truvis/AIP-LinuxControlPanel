@@ -161,13 +161,23 @@ Supported: Debian/Ubuntu/Proxmox (tested on Ubuntu 24.04 and 26.10; Proxmox's ow
 RHEL/Rocky/Alma/Fedora (partly tested on AlmaLinux 9 and 10), Arch/CachyOS (untested). Linux only.
 ";
 
-/// Who made it, under which license, and where the project lives: printed after --help and
-/// shown at the end of the panel's help dialog. The names and links come from Cargo.toml.
-pub const ABOUT: [(&str, &str); 4] = [
-    ("Version", concat!("AIP Linux Control Panel (ctrlpanel) ", env!("CARGO_PKG_VERSION"))),
-    ("Copyright", concat!("(c) 2026 ", env!("CARGO_PKG_AUTHORS"), ", MIT License")),
-    ("Project", env!("CARGO_PKG_REPOSITORY")),
-    ("Issues", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")),
+/// The product's full name, for the About box.
+pub const PRODUCT: &str = "AIP Linux Control Panel";
+/// The company that holds the copyright.
+pub const COMPANY: &str = "TRUValue Information Security";
+/// Who to write to about it.
+pub const CONTACT: &str = "truvis.thornton@truv.is";
+
+/// Version, copyright, license and where to find the company and the project: shown by the
+/// panel's About box (A, or a click on About in the header), at the end of its help, and after
+/// --help. The website and GitHub links come from Cargo.toml (homepage, repository).
+pub const ABOUT: [(&str, &str); 6] = [
+    ("Version", concat!("ctrlpanel ", env!("CARGO_PKG_VERSION"))),
+    ("Copyright", "(c) 2026 TRUValue Information Security"),
+    ("License", "MIT License"),
+    ("Website", env!("CARGO_PKG_HOMEPAGE")),
+    ("Contact", CONTACT),
+    ("GitHub", env!("CARGO_PKG_REPOSITORY")),
 ];
 
 /// The options. They can appear anywhere on the command line, before or after the command.

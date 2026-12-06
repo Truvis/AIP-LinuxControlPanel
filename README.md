@@ -661,7 +661,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `/` | filter the current list |
 | `v` | cycle the views of a section |
 | `Enter` | details |
-| `R`, `?`, `q` | refresh, help, quit |
+| `R`, `?`, `A`, `q` | refresh, help, About, quit |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
 | Security: `z`, `u` | history (Enter rolls back), undo the last change |
 | Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |
@@ -749,22 +749,23 @@ The short version; the full list is in
 
 ## About
 
-**AIP Linux Control Panel** (`ctrlpanel`) is written and maintained by Truvis Thornton.
+**AIP Linux Control Panel** (`ctrlpanel`) is a product of **TRUValue Information Security**.
 
 | | |
 |---|---|
-| **Project** | <https://github.com/Truvis/AIP-LinuxControlPanel> |
+| **Website** | <https://truv.is> |
+| **Contact** | <truvis.thornton@truv.is> |
+| **GitHub** | <https://github.com/Truvis/AIP-LinuxControlPanel> |
 | **Issues and requests** | <https://github.com/Truvis/AIP-LinuxControlPanel/issues> |
-| **Releases** | <https://github.com/Truvis/AIP-LinuxControlPanel/releases> |
 | **Full reference** | [`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md) |
 
-The same details are built into the program: the About block at the end of the panel's help
-(`?`), the end of `ctrlpanel --help`, and the COPYRIGHT and REPORTING BUGS sections of
-`man ctrlpanel`.
+In the panel, press `A` or click **About** in the header for the About box (version, copyright,
+website, contact and GitHub). `ctrlpanel --help` ends with the same details, and `man ctrlpanel`
+has them under AUTHORS, REPORTING BUGS and COPYRIGHT.
 
 ### Copyright and license
 
-Copyright (c) 2026 Truvis Thornton. Released under the MIT License: see [`LICENSE`](LICENSE) and
+Copyright (c) 2026 TRUValue Information Security. Released under the MIT License: see [`LICENSE`](LICENSE) and
 [`ctrlpanel-rs/LICENSE`](ctrlpanel-rs/LICENSE). crossterm, vendored under
 `ctrlpanel-rs/vendor/`, keeps its own MIT license; the licenses of every crate compiled into a
 release are in its `THIRD-PARTY-LICENSES.txt`.

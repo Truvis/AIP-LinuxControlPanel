@@ -267,6 +267,51 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
     Ok(r)
 }
 
+/// The header's About label (A, or a click, opens it).
+const ABOUT_LABEL: &str = " About ";
+
+/// The About heading and its lines (version, copyright, website, GitHub, issues), shared by the
+/// About dialog and the end of the help.
+fn about_lines() -> Vec<Line<'static>> {
+    let mut v = vec![heading("About")];
+    for (k, d) in crate::ABOUT {
+        v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+    }
+    v
+}
+
+/// The About box, centered: the product, its version and one line on what it is; the
+/// copyright and license; the website, contact and GitHub; and an OK button.
+fn draw_about(f: &mut Frame, area: Rect) {
+    let links = [("Website", env!("CARGO_PKG_HOMEPAGE")), ("Contact", crate::CONTACT), ("GitHub", env!("CARGO_PKG_REPOSITORY"))];
+    // the links are a left-aligned block, centered as a whole
+    let link_w = links.iter().map(|(_, v)| 10 + v.chars().count()).max().unwrap_or(0);
+    let w = (link_w as u16 + 8).max(56).min(area.width);
+    let h = 18.min(area.height);
+    let r = area.centered(Constraint::Length(w), Constraint::Length(h));
+    let pad = " ".repeat((w.saturating_sub(2) as usize).saturating_sub(link_w) / 2);
+    let mut text = vec![
+        Line::from(""),
+        Line::from(Span::styled(format!("◆ {}", crate::PRODUCT), bold(ACCENT))).centered(),
+        Line::from(Span::styled(concat!("ctrlpanel  version ", env!("CARGO_PKG_VERSION")), fg(FG))).centered(),
+        Line::from(Span::styled("A Linux control panel for the terminal", fg(MUTED))).centered(),
+        Line::from(""),
+        Line::from(Span::styled(format!("Copyright © 2026 {}", crate::COMPANY), bold(FG))).centered(),
+        Line::from(Span::styled("Released under the MIT License", fg(MUTED))).centered(),
+        Line::from(""),
+    ];
+    for (k, v) in links {
+        text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(CYAN))]));
+    }
+    text.extend([
+        Line::from(""),
+        Line::from(Span::styled("   OK   ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD))).centered(),
+        Line::from(""),
+        Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered(),
+    ]);
+    dialog_box(f, r, "About", text, 0, ACCENT);
+}
+
 // ------------------------------------------------------------------------------- dialogs
 
 /// The dialog on top of the screen, if any. It takes every key while it is open.
@@ -289,6 +334,9 @@ enum Dialog {
     Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String },
     /// The key help.
     Help { pane: TextPane },
+    /// The About box: product, version, copyright, website, contact and GitHub; any of
+    /// Enter, Esc, q or A closes it.
+    About,
 }
 
 /// The running TUI: the views, the dialog on top, and the status line.
@@ -313,6 +361,8 @@ pub struct App {
     filtering: bool,
     /// Where the sidebar was last drawn, for mouse clicks.
     sidebar: Rect,
+    /// Where the header's About label was drawn, so a click on it opens About.
+    about_at: Rect,
     /// First sidebar row shown when the sections don't fit.
     side_offset: usize,
     /// Leave the event loop.
@@ -379,7 +429,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, filtering: false, sidebar: Rect::default(), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, filtering: false, sidebar: Rect::default(), about_at: Rect::default(), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -458,6 +508,11 @@ impl App {
                         MouseEventKind::ScrollUp => self.scroll(false),
                         // A click on a sidebar row, inside its borders, switches to that section.
                         MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
+                            let a = self.about_at;
+                            if m.row == a.y && m.column >= a.x && m.column < a.x + a.width {
+                                self.open_about();
+                                continue;
+                            }
                             let s = self.sidebar;
                             if m.column >= s.x && m.column < s.x + s.width && m.row > s.y && m.row < s.y + s.height.saturating_sub(1) {
                                 let row = (m.row - s.y - 1) as usize + self.side_offset;
@@ -779,6 +834,7 @@ impl App {
                 pane.set(self.help_lines());
                 self.dialog = Some(Dialog::Help { pane });
             }
+            KeyCode::Char('A') => self.open_about(),
             KeyCode::Char('/') => {
                 if self.views[self.cur].table().is_some() {
                     self.filtering = true;
@@ -857,6 +913,10 @@ impl App {
                     self.dialog = Some(Dialog::Detail { title, pane });
                 }
             },
+            Dialog::About => match k.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'A' | ' ') => {}
+                _ => self.dialog = Some(Dialog::About),
+            },
             Dialog::Help { mut pane } => match k.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
                 code => {
@@ -932,6 +992,7 @@ impl App {
             ("/", "filter the list; Esc clears"),
             ("R", "refresh this section"),
             ("?", "this help"),
+            ("A", "about ctrlpanel (or click About in the header)"),
             ("q / Ctrl-C", "quit"),
         ] {
             v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
@@ -952,11 +1013,13 @@ impl App {
             v.push(Line::from(Span::styled(format!("  {l}"), fg(MUTED))));
         }
         v.push(Line::from(""));
-        v.push(heading("About"));
-        for (k, d) in crate::ABOUT {
-            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
-        }
+        v.extend(about_lines());
         v
+    }
+
+    /// Open the About box.
+    fn open_about(&mut self) {
+        self.dialog = Some(Dialog::About);
     }
 
     // --------------------------------------------------------------------------- drawing
@@ -987,8 +1050,8 @@ impl App {
     }
 
     /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
-    /// and uptime on the left; the dry-run and root markers and the local time on the right.
-    fn draw_header(&self, f: &mut Frame, area: Rect) {
+    /// and uptime on the left; About, the dry-run and root markers and the local time on the right.
+    fn draw_header(&mut self, f: &mut Frame, area: Rect) {
         let host = crate::util::read_trim("/proc/sys/kernel/hostname");
         let kernel = crate::util::read_trim("/proc/sys/kernel/osrelease");
         let up = fmt_duration(crate::sys::proc::uptime_secs());
@@ -1004,12 +1067,16 @@ impl App {
         }
         spans.push(Span::styled(format!("  {kernel}  up {up}"), fg(MUTED)));
         let right = vec![
+            Span::styled(ABOUT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
+            Span::raw(" "),
             if self.sh.dry_run { Span::styled(" DRY RUN ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)) } else { Span::raw("") },
             if self.sh.is_root { Span::styled(" root ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)) } else { Span::styled(" read-only ", Style::new().fg(BG).bg(MUTED)) },
             Span::styled(format!(" {} ", local_time()), fg(MUTED)),
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
         let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
+        // The About label is the first thing on the right; remembered for clicks.
+        self.about_at = Rect { x: r.x, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width), height: 1 };
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
         f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
     }
@@ -1089,6 +1156,7 @@ impl App {
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
             Some(Dialog::Form { .. }) => vec![("Tab ↑↓", "field"), ("Ctrl-U", "clear"), ("Enter", "preview"), ("Esc", "cancel")],
+            Some(Dialog::About) => vec![("Enter/Esc", "ok")],
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
             None => {
                 let mut h = self.views[self.cur].hints();
@@ -1171,6 +1239,7 @@ impl App {
                 f.render_widget(Clear, big);
                 pane.render(f, big, "Help", true);
             }
+            Some(Dialog::About) => draw_about(f, area),
             Some(Dialog::Form { title, fields, focus, error, .. }) => {
                 // Labels right-aligned to the longest; the focused field is bold with a block cursor, and its
                 // hint shows below the fields.

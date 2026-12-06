@@ -224,6 +224,7 @@ Startup:
 | `/` | filter the list (Esc clears) |
 | `R` | refresh |
 | `?` | the keys of this section |
+| `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
 | `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
 | Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
 
@@ -236,6 +237,7 @@ Startup:
 | Form (interface settings) | Tab, Shift-Tab, arrows move between fields, Ctrl-U clears one, Enter previews the change, Esc cancels; a value that doesn't check out keeps the form open with the reason |
 | Keep this change? (firewall, SSH server, networking) | `k` or `y` keep, `r`, `n` or Esc roll back now; after 180 seconds a timer rolls it back |
 | Details, help | Esc, Enter or `q` close |
+| About | Enter, Esc, space, `q` or `A` close |
 
 ## Environment
 
