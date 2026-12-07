@@ -105,8 +105,6 @@ pub enum Act {
     Input { prompt: String, initial: String, tag: &'static str },
     /// A form of labelled fields; the values go to [`View::form`] in order.
     Form { title: String, fields: Vec<Field>, tag: &'static str },
-    /// Switch to a section, passing an optional target to its [`View::goto`].
-    Goto(usize, Option<String>),
     /// Open a file in the user's editor; `initial` is the content for a new file (None: the
     /// file as it is). The result goes to [`View::edited`].
     Edit { path: String, initial: Option<String> },
@@ -255,8 +253,6 @@ pub trait View {
     fn applied(&mut self, sh: &Shared) {
         self.activate(sh);
     }
-    /// Another view sent the person here ([`Act::Goto`]), with an optional target to select.
-    fn goto(&mut self, _arg: Option<String>, _sh: &Shared) {}
     /// The filter, the sort or the selection changed outside [`View::key`] (typing in the filter
     /// box, a click on a row or a header).
     fn on_filter(&mut self) {}
@@ -631,12 +627,6 @@ impl App {
             Act::Form { title, fields, tag } => {
                 self.origin = self.cur;
                 self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new() });
-            }
-            Act::Goto(i, arg) => {
-                if i < self.views.len() {
-                    self.switch(i);
-                    self.views[i].goto(arg, &self.sh);
-                }
             }
             // The file is read here, as root, before the terminal is handed over; the editor only ever
             // sees a copy (see editor.rs). `existed` tells the view whether it is creating the file.

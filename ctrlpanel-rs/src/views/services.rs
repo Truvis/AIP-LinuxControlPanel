@@ -241,7 +241,7 @@ impl View for Services {
             KeyCode::Char('l') => {
                 // for a timer, the logs of the unit it activates
                 let u = if self.sub == 1 { self.table.selected().and_then(|r| r.cells.get(3).cloned()) } else { self.selected_unit() };
-                Act::Goto(crate::views::LOGS, u)
+                u.map_or(Act::None, |u| crate::views::unit_log(&u))
             }
             KeyCode::Enter => {
                 let Some(u) = self.selected_unit() else { return Act::None };

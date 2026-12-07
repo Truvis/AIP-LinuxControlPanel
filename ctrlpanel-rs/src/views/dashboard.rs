@@ -188,14 +188,18 @@ impl View for Dashboard {
             let ntp = if i.time.synced == "yes" { ("synchronized", GREEN) } else if i.time.ntp == "yes" { ("NTP on, not synced yet", YELLOW) } else { ("NTP off", RED) };
             lines.push(Line::from(vec![Span::styled(format!("{:<14}", "Time"), fg(MUTED)), Span::styled(format!("{}  ", i.time.timezone), fg(FG)), Span::styled(ntp.0, fg(ntp.1))]));
             let failed = if i.failed.is_empty() { ("none".to_string(), GREEN) } else { (format!("{}: {}", i.failed.len(), i.failed.join(", ")), RED) };
+            // a click on the line opens Services
+            hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(crate::views::SERVICES));
             lines.push(kv("Failed units", failed.0, failed.1));
         } else {
             lines.push(Line::from(Span::styled(format!("{} loading…", spinner()), fg(DIM))));
         }
         let (score, sc) = match s.score {
             Some(v) => (format!("{v}%  ({} failing; see Security)", s.failing), if v >= 80 { GREEN } else if v >= 60 { YELLOW } else { RED }),
-            None => ("not audited yet (press 0)".into(), DIM),
+            None => ("not audited yet (press 0, or click)".into(), DIM),
         };
+        // a click on the line opens Security
+        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(crate::views::SECURITY));
         lines.push(kv("Hardening", score, sc));
         f.render_widget(Paragraph::new(lines).block(block("System", false)), sys);
 
@@ -267,7 +271,7 @@ impl View for Dashboard {
                 .collect(),
             None => vec![],
         };
-        f.render_widget(Paragraph::new(errs).block(block("Recent errors (journal, this boot; 4 for all)", false)), problems);
+        f.render_widget(Paragraph::new(errs).block(block("Recent errors (journal, this boot)", false)), problems);
         let lines: Vec<Line> = self
             .disks
             .iter()

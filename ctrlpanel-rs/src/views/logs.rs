@@ -1,142 +1,276 @@
-//! The systemd journal: filter by priority, unit, kernel messages and boot; follow live.
-
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+//! Where logs go and what is logged: the journal and the syslog daemon, every log file with
+//! what writes it, the routing and audit rules in words, and which programs log. It shows no
+//! log lines (Services and Startup show a unit's recent entries with l).
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 use crate::app::{Act, Loader, Shared, View};
-use crate::sys::systemd::{self, Entry, JournalQuery};
+use crate::security::Ctx;
+use crate::sys::logging::{self, Kind, Report, Source};
 use crate::ui::*;
+use crate::util::{fmt_bytes, fmt_duration, now_epoch};
 
-/// The priority filters p cycles through: a syslog level and everything more severe
-/// (journalctl -p: 3 err, 4 warning, 5 notice, 6 info), or no filter.
-const PRIOS: [(Option<u8>, &str); 5] = [(None, "all"), (Some(3), "errors"), (Some(4), "warnings+"), (Some(5), "notice+"), (Some(6), "info+")];
-/// The most entries kept while following; the oldest go first.
-const MAX: usize = 5000;
+/// The tabs.
+const SUBS: [&str; 4] = ["Overview", "Files", "Rules", "Sources"];
+/// The tab indexes.
+const OVERVIEW: usize = 0;
+/// The log files.
+const FILES: usize = 1;
+/// The routing and audit rules.
+const RULES: usize = 2;
+/// The programs that log.
+const SOURCES: usize = 3;
 
-/// The Logs section: the journal with its filters, optionally followed live.
+/// The Logs section.
 #[derive(Default)]
 pub struct Logs {
-    /// The journal table.
+    /// The tab shown.
+    sub: usize,
+    /// The current tab's table.
     table: TableView,
-    /// The entries shown, oldest first.
-    entries: Vec<Entry>,
-    /// Loads the last 800 matching entries in the background.
-    loader: Loader<Result<Vec<Entry>, String>>,
-    /// The priority filter (an index into PRIOS).
-    prio: usize,
-    /// Only this unit's entries.
-    unit: Option<String>,
-    /// Only kernel messages.
-    kernel: bool,
-    /// Every boot the journal keeps, not only this one.
-    all_boots: bool,
-    /// While following: the `journalctl -f` child and the channel its reader thread sends entries
-    /// on.
-    follow: Option<(Child, Receiver<Entry>)>,
-    /// Why the journal can't be read, shown instead of the table.
-    err: Option<String>,
+    /// The overview.
+    text: TextPane,
+    /// Reads the configuration and the files in the background.
+    loader: Loader<Report>,
+    /// The latest report.
+    report: Option<Report>,
+    /// Counts the journal's sources in the background.
+    src_loader: Loader<Result<Vec<Source>, String>>,
+    /// The latest sources, or why they couldn't be read.
+    sources: Option<Result<Vec<Source>, String>>,
 }
 
-impl Drop for Logs {
-    /// Kill a running follower, so `journalctl -f` doesn't outlive the panel.
-    fn drop(&mut self) {
-        self.stop_follow();
-    }
+/// A syslog priority's name and color.
+fn prio_style(p: u8) -> (&'static str, Color) {
+    let c = match p {
+        0..=3 => RED,
+        4 => YELLOW,
+        5 => CYAN,
+        6 => FG,
+        _ => DIM,
+    };
+    (logging::priority_name(p), c)
 }
 
-/// A syslog priority's short name and color.
-fn prio_label(p: u8) -> (&'static str, Color) {
-    match p {
-        0 => ("emerg", RED),
-        1 => ("alert", RED),
-        2 => ("crit", RED),
-        3 => ("err", RED),
-        4 => ("warn", YELLOW),
-        5 => ("notice", CYAN),
-        6 => ("info", FG),
-        _ => ("debug", DIM),
+/// "5m ago" from a time in seconds since the epoch.
+fn ago(t: u64) -> String {
+    match now_epoch().saturating_sub(t) {
+        _ if t == 0 => "-".into(),
+        0..60 => "now".into(),
+        d => format!("{} ago", fmt_duration(d)),
     }
 }
 
 impl Logs {
-    /// The journal query for the current filters.
-    fn query(&self, lines: usize) -> JournalQuery {
-        JournalQuery { lines, priority: PRIOS[self.prio].0, unit: self.unit.clone(), kernel: self.kernel, since: None, boot: !self.all_boots }
+    /// Read everything again.
+    fn load(&mut self, sh: &Shared) {
+        let fam = sh.distro.family;
+        self.loader.start(move || logging::collect(&Ctx::system(fam)));
     }
 
-    /// Load the latest 800 matching entries in the background.
-    fn load(&mut self) {
-        self.err = None;
-        let q = self.query(800);
-        self.loader.start(move || systemd::journal(&q));
+    /// Count the journal's sources (after a report, whose rules say where entries go).
+    fn load_sources(&mut self, sh: &Shared) {
+        let Some(r) = &self.report else { return };
+        let (rules, gets) = (r.rules.clone(), r.syslog_gets_journal);
+        let fam = sh.distro.family;
+        self.src_loader.start(move || logging::sources(&Ctx::system(fam), &rules, gets));
     }
 
-    /// Stop following: kill the child and reap it. Its output then ends, and so does the reader
-    /// thread.
-    fn stop_follow(&mut self) {
-        if let Some((mut child, _)) = self.follow.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    /// Start `journalctl -f` with the current filters, its JSON lines parsed on a thread of their
-    /// own and handed over through a channel. The environment matches what run() sets: no colors,
-    /// no pager, one locale.
-    fn start_follow(&mut self) {
-        let argv = systemd::journal_argv(&self.query(0), true);
-        let spawned = Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("SYSTEMD_COLORS", "0").env("LC_ALL", "C.UTF-8").env("SYSTEMD_PAGER", "").spawn();
-        match spawned {
-            Ok(mut child) => {
-                let Some(out) = child.stdout.take() else { return };
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    for line in BufReader::new(out).lines().map_while(Result::ok) {
-                        // a failed send means the panel stopped listening: end the thread
-                        if let Some(e) = systemd::parse_entry(&line)
-                            && tx.send(e).is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-                self.follow = Some((child, rx));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.err = Some("journalctl: command not found (no systemd journal here)".into()),
-            Err(e) => self.err = Some(format!("journalctl: {e}")),
-        }
-    }
-
-    /// Refill the table; stay at the newest entry when it was selected or while following.
+    /// Refill the current tab from the report.
     fn rebuild(&mut self) {
-        let at_end = self.table.state.selected().is_none_or(|s| s + 1 >= self.table.len());
-        let rows = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let (pl, pc) = prio_label(e.priority);
-                let src = if e.ident.is_empty() { e.unit.clone() } else { e.ident.clone() };
-                TRow::new(i.to_string(), vec![e.time.get(5..).unwrap_or(&e.time).trim_end_matches('Z').to_string(), pl.to_string(), crate::util::ellipsize(&src, 22), e.message.clone()])
-                    .color(1, pc)
-                    .color(3, if e.priority <= 3 { RED } else if e.priority == 4 { YELLOW } else { FG })
-                    .color(0, DIM)
-                    .search(e.unit.clone())
-            })
-            .collect();
-        self.table.set_rows(rows);
-        if at_end || self.follow.is_some() {
-            self.table.select_last();
+        let Some(r) = &self.report else { return };
+        match self.sub {
+            OVERVIEW => self.text.set(overview(r)),
+            FILES => {
+                let rows = r
+                    .files
+                    .iter()
+                    .map(|f| {
+                        let rot = if f.rotated > 0 { f.rotated.to_string() } else { "-".into() };
+                        let size = if f.size == 0 && f.modified == 0 && f.path != "/var/log/journal" { "missing".to_string() } else { fmt_bytes(f.size) };
+                        let mut row = TRow::new(f.path.clone(), vec![f.path.clone(), size, rot, ago(f.modified), f.writers.join("; "), f.open_by.join(", "), f.what.clone()]).search(f.rotation.clone());
+                        if f.writers.is_empty() {
+                            row = row.color(4, DIM);
+                        }
+                        if !f.open_by.is_empty() {
+                            row = row.color(5, GREEN);
+                        }
+                        row.color(0, CYAN)
+                    })
+                    .collect();
+                self.table.set_rows(rows);
+            }
+            RULES => {
+                let rows = r
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let c = match x.dest.kind {
+                            Kind::Remote => YELLOW,
+                            Kind::Discard => DIM,
+                            _ => FG,
+                        };
+                        TRow::new(i.to_string(), vec![x.source.clone(), x.meaning.clone(), x.dest.label(), x.filter.clone(), x.place.clone()]).color(2, c).color(3, MUTED).color(4, DIM)
+                    })
+                    .collect();
+                self.table.set_rows(rows);
+            }
+            _ => {
+                let rows = match &self.sources {
+                    Some(Ok(v)) => v
+                        .iter()
+                        .map(|s| {
+                            let (w, c) = prio_style(s.worst);
+                            let dests = if s.dests.is_empty() { "journal only".to_string() } else { format!("journal, {}", s.dests.join(", ")) };
+                            TRow::new(s.ident.clone(), vec![s.ident.clone(), s.unit.clone(), s.count.to_string(), w.to_string(), ago(s.last / 1_000_000), s.transport.clone(), dests]).color(3, c).color(0, CYAN)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                self.table.set_rows(rows);
+            }
         }
     }
+
+    /// The selected row's details.
+    fn detail(&self) -> Act {
+        let (Some(r), Some(sel)) = (&self.report, self.table.selected()) else { return Act::None };
+        match self.sub {
+            FILES => {
+                let Some(f) = r.files.iter().find(|f| f.path == sel.key) else { return Act::None };
+                let mut l = vec![
+                    kv("File", f.path.clone(), CYAN),
+                    kv("Size", fmt_bytes(f.size), FG),
+                    kv("Last write", ago(f.modified), FG),
+                    kv("Rotated", if f.rotated > 0 { format!("{} older copies, {}", f.rotated, fmt_bytes(f.rotated_size)) } else { "none next to it".into() }, FG),
+                    kv("Rotation", if f.rotation.is_empty() { "nothing rotates it".into() } else { f.rotation.clone() }, FG),
+                    kv("Open by", if f.open_by.is_empty() { if r.saw_all_processes { "no process right now".into() } else { "no process of yours (root sees all)".into() } } else { f.open_by.join(", ") }, GREEN),
+                    Line::from(""),
+                    heading("What goes in"),
+                ];
+                l.push(Line::from(Span::styled(if f.what.is_empty() { "unknown: no rule or known program writes it".into() } else { f.what.clone() }, fg(FG))));
+                let writes: Vec<&logging::Rule> = r.rules.iter().filter(|x| x.dest.kind == Kind::File && x.dest.target == f.path).collect();
+                if !writes.is_empty() {
+                    l.push(Line::from(""));
+                    l.push(heading("Rules that write here"));
+                    for x in writes {
+                        l.push(kvw(&x.source, format!("{}  ({})", x.filter, x.place), 12, FG));
+                    }
+                }
+                if let Some(b) = r.rotations.iter().find(|b| b.covers(&f.path)) {
+                    l.push(Line::from(""));
+                    l.push(heading("logrotate"));
+                    l.push(kvw("Block", format!("{} ({})", b.patterns.join(" "), b.place), 12, FG));
+                }
+                Act::Detail(f.path.clone(), l)
+            }
+            RULES => {
+                let Some(x) = sel.key.parse::<usize>().ok().and_then(|i| r.rules.get(i)) else { return Act::None };
+                let l = vec![kv("From", x.source.clone(), FG), kv("Messages", x.meaning.clone(), FG), kv("Filter", x.filter.clone(), MUTED), kv("Goes to", x.dest.label(), CYAN), kv("Written in", x.place.clone(), DIM)];
+                Act::Detail("Rule".into(), l)
+            }
+            SOURCES => {
+                let Some(Ok(v)) = &self.sources else { return Act::None };
+                let Some(s) = v.iter().find(|s| s.ident == sel.key) else { return Act::None };
+                let (w, c) = prio_style(s.worst);
+                let mut l = vec![
+                    kv("Program", s.ident.clone(), CYAN),
+                    kv("Unit", s.unit.clone(), FG),
+                    kv("How", s.transport.clone(), FG),
+                    kv("Entries", format!("{} of the newest {} in this boot", s.count, logging::SAMPLE), FG),
+                    kv("Worst", w, c),
+                    kv("Newest", ago(s.last / 1_000_000), FG),
+                    Line::from(""),
+                    heading("Facilities and priorities seen"),
+                ];
+                for (f, p) in &s.seen {
+                    l.push(Line::from(Span::styled(format!("  {}.{}", logging::facility_name(*f), logging::priority_name(*p)), fg(FG))));
+                }
+                l.push(Line::from(""));
+                l.push(heading("Goes to"));
+                l.push(Line::from(Span::styled("  the journal", fg(FG))));
+                for d in &s.dests {
+                    l.push(Line::from(Span::styled(format!("  {d}"), fg(FG))));
+                }
+                if !r.syslog_gets_journal && r.syslog != "none" {
+                    l.push(Line::from(Span::styled(format!("  ({} doesn't receive the journal: {})", r.syslog, r.syslog_input), fg(MUTED))));
+                }
+                Act::Detail(s.ident.clone(), l)
+            }
+            _ => Act::None,
+        }
+    }
+}
+
+/// The overview: what collects logs, where they are kept, what is forwarded, what decides
+/// what is recorded.
+fn overview(r: &Report) -> Vec<Line<'static>> {
+    let yn = |b: Option<bool>| match b {
+        Some(true) => ("running", GREEN),
+        Some(false) => ("not running", YELLOW),
+        None => ("unknown", MUTED),
+    };
+    // KEY  VALUE  set in FILE | default  what it does
+    let setting = |s: &logging::Setting| {
+        let from = if s.from.starts_with("default") || s.from.is_empty() { "default".to_string() } else { format!("set in {}", s.from.rsplit('/').next().unwrap_or(&s.from)) };
+        Line::from(vec![
+            Span::styled(format!("  {:<20}", s.key), fg(MUTED)),
+            Span::styled(format!("{:<24} ", s.value), bold(FG)),
+            Span::styled(format!("{from:<22} "), fg(if from == "default" { DIM } else { ACCENT })),
+            Span::styled(s.meaning.clone(), fg(MUTED)),
+        ])
+    };
+    let mut l = vec![heading("Journal (systemd-journald)")];
+    let (st, c) = yn(r.journal.running);
+    l.push(kv("  State", st, c));
+    l.push(kv("  Storage", r.journal.storage.clone(), if r.journal.storage.starts_with("persistent") { GREEN } else { YELLOW }));
+    l.push(kv("  Files", format!("{} journal files, {} in {}", r.journal.files, fmt_bytes(r.journal.size), if r.journal.dirs.is_empty() { "-".into() } else { r.journal.dirs.join(", ") }), FG));
+    if let Some(u) = &r.journal.upload {
+        l.push(kv("  Uploads to", u.clone(), YELLOW));
+    }
+    l.push(Line::from(""));
+    l.extend(r.journal.settings.iter().map(setting));
+    l.push(Line::from(""));
+    l.push(heading("Syslog daemon"));
+    if r.syslog == "none" {
+        l.push(Line::from(Span::styled("  none installed: the journal is the only system log", fg(FG))));
+    } else {
+        l.push(kv("  Daemon", format!("{} ({})", r.syslog, if r.syslog_running { "running" } else { "not running" }), if r.syslog_running { GREEN } else { YELLOW }));
+        l.push(kv("  Gets the journal", r.syslog_input.clone(), if r.syslog_gets_journal { FG } else { YELLOW }));
+        l.push(kv("  Config", r.syslog_files.join(", "), FG));
+        let files = r.rules.iter().filter(|x| x.source == r.syslog && x.dest.kind == Kind::File).count();
+        l.push(kv("  Rules", format!("{} rules, {} of them write files (Rules tab)", r.rules.iter().filter(|x| x.source == r.syslog).count(), files), FG));
+        if !r.receives_remote.is_empty() {
+            l.push(kv("  Listens", format!("accepts other hosts' logs: {}", r.receives_remote.join(", ")), YELLOW));
+        }
+    }
+    let remote: Vec<String> = r.rules.iter().filter(|x| x.dest.kind == Kind::Remote).map(|x| format!("{} ({}: {})", x.dest.label(), x.source, x.meaning)).collect();
+    l.push(kv("  Sent off-host", if remote.is_empty() { "nothing: logs stay on this machine".into() } else { remote.join("; ") }, if remote.is_empty() { YELLOW } else { GREEN }));
+    l.push(Line::from(""));
+    l.push(heading("Audit (auditd)"));
+    if !r.audit.installed {
+        l.push(Line::from(Span::styled("  not installed: no audit trail of file access, commands or logins beyond the journal", fg(YELLOW))));
+    } else {
+        let (st, c) = yn(r.audit.running);
+        l.push(kv("  State", st, c));
+        l.push(kv("  Log", r.audit.log_file.clone(), FG));
+        l.push(kv("  Rules", format!("{} ({})", r.audit.rules.len(), if r.audit.rules_from.is_empty() { "none found" } else { &r.audit.rules_from }), if r.audit.rules.is_empty() { YELLOW } else { FG }));
+        l.extend(r.audit.settings.iter().map(setting));
+    }
+    l.push(Line::from(""));
+    l.push(heading("Rotation (logrotate)"));
+    l.push(kv("  Runs", r.rotate_how.clone(), FG));
+    l.push(kv("  Blocks", format!("{} (each file's rotation is in the Files tab)", r.rotations.len()), FG));
+    if !r.saw_all_processes {
+        l.push(Line::from(""));
+        l.push(Line::from(Span::styled("Run as root to see every process's open log files and the audit rules loaded in the kernel.", fg(YELLOW))));
+    }
+    l
 }
 
 impl View for Logs {
@@ -145,146 +279,121 @@ impl View for Logs {
         "Logs"
     }
 
-    /// Load the journal with the current filters.
-    fn activate(&mut self, _sh: &Shared) {
-        self.load();
+    /// Read the configuration and the files.
+    fn activate(&mut self, sh: &Shared) {
+        self.load(sh);
     }
 
-    /// Take in a finished load, and any entries the follower sent since the last frame.
-    fn poll(&mut self, _sh: &Shared) {
+    /// Take in a finished report (and start counting sources when that tab is shown).
+    fn poll(&mut self, sh: &Shared) {
         if let Some(r) = self.loader.poll() {
-            match r {
-                Ok(v) => {
-                    self.entries = v;
-                    self.table.state.select(None);
-                    self.rebuild();
-                }
-                Err(e) => self.err = Some(e),
-            }
-        }
-        let mut got = false;
-        if let Some((_, rx)) = &self.follow {
-            while let Ok(e) = rx.try_recv() {
-                self.entries.push(e);
-                got = true;
-            }
-        }
-        if got {
-            if self.entries.len() > MAX {
-                let cut = self.entries.len() - MAX;
-                self.entries.drain(..cut);
+            self.report = Some(r);
+            if self.sub == SOURCES {
+                self.load_sources(sh);
             }
             self.rebuild();
         }
+        if let Some(s) = self.src_loader.poll() {
+            self.sources = Some(s);
+            if self.sub == SOURCES {
+                self.rebuild();
+            }
+        }
     }
 
-    /// The filter bar and the journal table, or why the journal can't be read.
+    /// The current tab.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
-        let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        let mut spans = vec![
-            Span::styled(" priority ", fg(MUTED)),
-            Span::styled(PRIOS[self.prio].1, bold(ACCENT)),
-            Span::styled("   unit ", fg(MUTED)),
-            Span::styled(self.unit.clone().unwrap_or_else(|| "any".into()), bold(ACCENT)),
-            Span::styled("   source ", fg(MUTED)),
-            Span::styled(if self.kernel { "kernel only" } else { "everything" }, bold(ACCENT)),
-            Span::styled("   range ", fg(MUTED)),
-            Span::styled(if self.all_boots { "all boots" } else { "this boot" }, bold(ACCENT)),
-        ];
-        if self.follow.is_some() {
-            spans.push(Span::styled(format!("   {} following", spinner()), bold(GREEN)));
-        }
-        f.render_widget(Paragraph::new(Line::from(spans)), bar);
-        if let Some(e) = &self.err {
-            placeholder(f, body, "Journal", e, RED);
+        let busy = if self.loader.busy() || self.src_loader.busy() { format!(" {}", spinner()) } else { String::new() };
+        if self.report.is_none() {
+            placeholder(f, area, "Logs", &format!("{} reading the logging configuration…", spinner()), MUTED);
             return;
         }
-        let title = if self.loader.busy() { format!("Journal {}", spinner()) } else { "Journal".into() };
-        self.table.render(f, body, &title, &["TIME", "PRIO", "SOURCE", "MESSAGE"], &[Constraint::Length(15), Constraint::Length(6), Constraint::Length(22), Constraint::Min(20)], true);
+        match self.sub {
+            OVERVIEW => self.text.render(f, area, &format!("Where logs go{busy}"), true),
+            FILES => self.table.render(
+                f,
+                area,
+                &format!("Log files{busy}"),
+                &["FILE", "SIZE", "OLD", "WRITTEN", "WRITTEN BY", "OPEN BY", "WHAT GOES IN (Enter: rotation, rules)"],
+                &[Constraint::Length(34), Constraint::Length(9), Constraint::Length(3), Constraint::Length(10), Constraint::Length(24), Constraint::Length(18), Constraint::Min(20)],
+                true,
+            ),
+            RULES => self.table.render(
+                f,
+                area,
+                &format!("What is logged where{busy}"),
+                &["FROM", "MESSAGES", "GOES TO", "FILTER", "WRITTEN IN"],
+                &[Constraint::Length(10), Constraint::Min(30), Constraint::Length(36), Constraint::Length(28), Constraint::Length(30)],
+                true,
+            ),
+            _ => match &self.sources {
+                Some(Err(e)) => placeholder(f, area, "Programs that log", e, YELLOW),
+                None => placeholder(f, area, "Programs that log", &format!("{} counting the journal's sources…", spinner()), MUTED),
+                Some(Ok(v)) if v.is_empty() => placeholder(f, area, "Programs that log", "the journal has no entries for this boot", MUTED),
+                Some(Ok(_)) => self.table.render(
+                    f,
+                    area,
+                    &format!("Programs that log (newest {} entries of this boot){busy}", logging::SAMPLE),
+                    &["PROGRAM", "UNIT", "ENTRIES", "WORST", "LATEST", "HOW", "GOES TO"],
+                    &[Constraint::Length(22), Constraint::Length(28), Constraint::Length(8), Constraint::Length(8), Constraint::Length(10), Constraint::Length(8), Constraint::Min(20)],
+                    true,
+                ),
+            },
+        }
     }
 
-    /// f follows, p cycles the priority, K kernel only, b all boots, u one unit, Enter the full
-    /// entry.
+    /// Enter: details of the selected file, rule or program.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
+        if self.sub == OVERVIEW {
+            self.text.nav(k.code);
+            return Act::None;
+        }
         if self.table.nav(k.code) {
             return Act::None;
         }
         match k.code {
-            KeyCode::Char('f') => {
-                if self.follow.is_some() {
-                    self.stop_follow();
-                    Act::info("stopped following")
-                } else {
-                    self.start_follow();
-                    self.table.select_last();
-                    Act::info("following new journal entries (f stops)")
-                }
-            }
-            KeyCode::Char('p') => {
-                self.prio = (self.prio + 1) % PRIOS.len();
-                self.reload_all();
-                Act::None
-            }
-            KeyCode::Char('K') => {
-                self.kernel = !self.kernel;
-                self.reload_all();
-                Act::None
-            }
-            KeyCode::Char('b') => {
-                self.all_boots = !self.all_boots;
-                self.reload_all();
-                Act::None
-            }
-            KeyCode::Char('u') => Act::Input { prompt: "Show one unit (e.g. ssh.service); empty for all".into(), initial: self.unit.clone().unwrap_or_default(), tag: "unit" },
-            KeyCode::Enter => {
-                let Some(i) = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()) else { return Act::None };
-                let Some(e) = self.entries.get(i) else { return Act::None };
-                let (pl, pc) = prio_label(e.priority);
-                let mut lines = vec![kv("Time", e.time.clone(), FG), kv("Priority", pl, pc), kv("Identifier", e.ident.clone(), FG), kv("PID", e.pid.clone(), FG), kv("Unit", e.unit.clone(), FG), Line::from("")];
-                lines.extend(e.message.lines().map(|l| Line::from(Span::styled(l.to_string(), fg(FG)))));
-                Act::Detail("Journal entry".into(), lines)
-            }
+            KeyCode::Enter => self.detail(),
             _ => Act::None,
         }
     }
 
-    /// Set the unit filter; a bare name means NAME.service.
-    fn input(&mut self, tag: &str, value: String, _sh: &Shared) -> Act {
-        if tag == "unit" {
-            if !value.is_empty() && !systemd::valid_unit(&value) && !systemd::valid_unit(&format!("{value}.service")) {
-                return Act::warn(format!("\"{value}\" isn't a unit name"));
-            }
-            self.unit = (!value.is_empty()).then(|| if value.contains('.') { value } else { format!("{value}.service") });
-            self.reload_all();
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`; Sources counts the journal the first time.
+    fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        self.text = TextPane::default();
+        if i == SOURCES && self.sources.is_none() && !self.src_loader.busy() {
+            self.load_sources(sh);
         }
+        self.rebuild();
         Act::None
     }
 
-    /// Another section sent the person here: filter on its unit.
-    fn goto(&mut self, arg: Option<String>, _sh: &Shared) {
-        self.unit = arg;
-        self.reload_all();
+    /// What the tab is about.
+    fn tab_note(&self, _sh: &Shared) -> String {
+        match (self.sub, &self.report) {
+            (_, Some(r)) if !r.saw_all_processes => "run as root to see every process's open files".into(),
+            _ => String::new(),
+        }
     }
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "full entry"), ("f", "follow"), ("p", "priority"), ("u", "unit"), ("K", "kernel"), ("b", "boots")]
+        if self.sub == OVERVIEW { vec![("R", "read again")] } else { vec![("Enter", "details"), ("R", "read again")] }
     }
 
-    /// The journal table, for the / filter.
+    /// The current tab's table.
     fn table(&mut self) -> Option<&mut TableView> {
-        Some(&mut self.table)
-    }
-}
-
-impl Logs {
-    /// Reload with new filters, restarting the follower with them if it was running.
-    fn reload_all(&mut self) {
-        let following = self.follow.is_some();
-        self.stop_follow();
-        self.load();
-        if following {
-            self.start_follow();
-        }
+        (self.sub != OVERVIEW).then_some(&mut self.table)
     }
 }

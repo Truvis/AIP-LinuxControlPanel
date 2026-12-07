@@ -8,7 +8,7 @@ mod cleanup;
 mod dashboard;
 // kernel internals: taint, security modules, mitigations, modules, preload, sysctl, cgroups
 mod kernel;
-// the systemd journal, filtered by priority, unit, kernel messages and boot, or followed live
+// where logs go and what is logged: journal, syslog rules, audit, log files, sources
 mod logs;
 // interfaces, listening sockets, connections, routes and DNS, the firewall and its rules
 mod network;
@@ -35,11 +35,14 @@ pub use apps::AppView;
 use crate::app::{Shared, View};
 use crate::ui::*;
 
-/// The Logs section's place in `all` (counting from 0), for views that jump there with a unit
-/// to filter on.
-pub const LOGS: usize = 4;
 
-/// The fixed sections, in the order of the section bar; `LOGS` must stay in step with it.
+/// Services' place in `all` (counting from 0), for the Dashboard's links.
+pub const SERVICES: usize = 2;
+/// Security's place in `all`.
+pub const SECURITY: usize = 9;
+
+/// The fixed sections, in the order of the section bar; `SERVICES` and `SECURITY` must stay in
+/// step with it.
 pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
     vec![
         Box::new(dashboard::Dashboard::default()),
@@ -65,4 +68,26 @@ pub fn kv_lines(pairs: &[(String, String)]) -> Vec<Line<'static>> {
 /// Lines of one color, for text panes and dialogs.
 pub fn plain(lines: &[String], color: ratatui::style::Color) -> Vec<Line<'static>> {
     lines.iter().map(|l| Line::from(Span::styled(l.clone(), fg(color)))).collect()
+}
+
+/// A unit's newest 200 journal entries, for the l key of Services and Startup.
+pub fn unit_log(unit: &str) -> crate::app::Act {
+    use crate::sys::systemd::{self, JournalQuery};
+    let q = JournalQuery { lines: 200, priority: None, unit: Some(unit.to_string()), kernel: false, since: None, boot: false };
+    let lines = match systemd::journal(&q) {
+        Ok(v) if v.is_empty() => vec![Line::from(Span::styled("no journal entries for this unit", fg(MUTED)))],
+        Ok(v) => v
+            .iter()
+            .map(|e| {
+                let c = match e.priority {
+                    0..=3 => RED,
+                    4 => YELLOW,
+                    _ => FG,
+                };
+                Line::from(vec![Span::styled(format!("{} ", e.time.get(5..).unwrap_or(&e.time).trim_end_matches('Z')), fg(DIM)), Span::styled(format!("{}[{}]: ", e.ident, e.pid), fg(MUTED)), Span::styled(e.message.clone(), fg(c))])
+            })
+            .collect(),
+        Err(e) => vec![Line::from(Span::styled(e, fg(RED)))],
+    };
+    crate::app::Act::Detail(format!("{unit}: newest journal entries (End jumps to the newest)"), lines)
 }

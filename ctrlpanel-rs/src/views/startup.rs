@@ -490,7 +490,7 @@ impl View for Startup {
             (0, KeyCode::Char('m')) => self.unit_act(UnitAction::Mask),
             (0, KeyCode::Char('M')) => self.unit_act(UnitAction::Unmask),
             (0 | 2, KeyCode::Char('l')) => match self.selected().and_then(|k| k.strip_prefix("unit:").map(str::to_string)) {
-                Some(u) => Act::Goto(crate::views::LOGS, Some(u)),
+                Some(u) => crate::views::unit_log(&u),
                 None => Act::info("logs are available for systemd units"),
             },
             (1 | 2, KeyCode::Char('e')) => self.toggle(Some(true)),
