@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Click and key test of the whole panel: every section, every tab, every toolbar button and
+every key in the hint bar, by mouse and by keyboard. Each action must show a reaction (a
+dialog, a status message, or any other change on screen); the ones that show nothing are
+reported. Read-only: the panel runs with --dry-run, $EDITOR is a no-op, and every dialog is
+answered with Esc (never y), so nothing on the machine changes.
+
+usage: python3 tests/e2e/ui_click_test.py [BINARY]   (needs pyte: pip install pyte)
+exit status: 0 when every action reacted, 1 otherwise."""
+import fcntl, os, pty, select, struct, sys, termios, time, tempfile
+import pyte
+
+BIN = sys.argv[1] if len(sys.argv) > 1 else "target/release/ctrlpanel"
+COLS, ROWS = 160, 46
+# the palette's colours as pyte reports them (Night theme)
+MUTED, CYAN, ACCENT, SEL = "737aa2", "7dcfff", "7aa2f7", "2e3c64"
+
+noop = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False)
+noop.write("#!/bin/sh\nexit 0\n")
+noop.close()
+os.chmod(noop.name, 0o755)
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", EDITOR=noop.name, VISUAL=noop.name, CTRLPANEL_THEME="Night")
+    os.execv(BIN, [BIN, "--dry-run"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+scr = pyte.Screen(COLS, ROWS)
+stream = pyte.ByteStream(scr)
+
+
+def pump(secs):
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            stream.feed(data)
+
+
+def key(s, wait=0.7):
+    os.write(fd, s.encode())
+    pump(wait)
+
+
+def click(x, y, wait=0.9):
+    os.write(fd, f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m".encode())
+    pump(wait)
+
+
+def text(y):
+    return "".join(scr.buffer[y][x].data for x in range(COLS)).rstrip()
+
+
+SPIN = set("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+
+
+def snap():
+    """The screen below the header, without spinners: what an action can change."""
+    return ["".join(c for c in text(y) if c not in SPIN) for y in range(3, ROWS)]
+
+
+def runs(y, bg):
+    """(x, text) of each run of cells on row y with this background."""
+    out, x = [], 0
+    while x < COLS:
+        if scr.buffer[y][x].bg == bg:
+            s = x
+            while x < COLS and scr.buffer[y][x].bg == bg:
+                x += 1
+            out.append((s, "".join(scr.buffer[y][i].data for i in range(s, x)).strip()))
+        else:
+            x += 1
+    return out
+
+
+def find_row(needle):
+    for y in range(ROWS):
+        if needle in text(y):
+            return y
+    return None
+
+
+def reset():
+    """Close whatever opened: Esc twice (a dialog, a form, the filter)."""
+    key("\x1b", 0.4)
+    key("\x1b", 0.4)
+
+
+results = []  # (where, control, how, reacted, what)
+
+
+def reaction(before):
+    after = snap()
+    if after == before:
+        return False, ""
+    status = text(ROWS - 2).strip()
+    # what changed, briefly: the status line, or the first changed row
+    for a, b in zip(before, after):
+        if a != b:
+            return True, status or b.strip()[:70]
+    return True, status
+
+
+def try_control(where, label, keyname, x, y, restore):
+    """The control by click, then (when it has a key) by keyboard; restore() puts the tab back."""
+    before = snap()
+    click(x + max(1, len(label) // 2), y, 1.4)
+    ok, what = reaction(before)
+    results.append((where, label, "click", ok, what))
+    reset()
+    restore()
+    if keyname:
+        before = snap()
+        k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ"}.get(keyname, keyname)
+        key(k, 1.4)
+        ok, what = reaction(before)
+        results.append((where, label, f"key {keyname}", ok, what))
+        reset()
+        restore()
+
+
+SKIP_HINTS = {"q", "?", "R", "/", "↑↓", "Ctrl-U"}
+pump(5)
+for sec in "1234567890-=":
+    key(sec, 3)
+    name = text(5).strip()[:20]
+    tab_row = find_row("← → or click a tab")
+    tabs = [(x, t) for x, t in runs(tab_row - 0, ACCENT) + runs(tab_row, SEL)] if tab_row is not None else [(None, "")]
+    tabs.sort()
+    for tx, tname in tabs:
+        def restore(tx=tx, tab_row=tab_row):
+            key(sec, 1.2)
+            if tx is not None:
+                click(tx + 2, tab_row, 1.5)
+        restore()
+        where = f"{sec} {tname.strip('▸ ').strip()}" if tname else f"{sec}"
+        # toolbar buttons (cyan) and toggles (accent when on, panel otherwise, marked ○/●)
+        bar_y = find_row("Filter ") or find_row("✎") or find_row("○")
+        controls = []
+        if bar_y is not None:
+            for x, t in runs(bar_y, CYAN):
+                k = t[t.rfind("(") + 1 : -1] if t.endswith(")") else ""
+                controls.append((t, k, x, bar_y))
+            line = text(bar_y)
+            for mark in ("○", "●"):
+                i = line.find(mark)
+                while i >= 0:
+                    controls.append((line[i : i + 24].split("  ")[0], "", i, bar_y))
+                    i = line.find(mark, i + 1)
+        # hint bar keys (muted background)
+        for x, t in runs(ROWS - 1, MUTED):
+            if t and t not in SKIP_HINTS:
+                controls.append((f"hint {t}", t.split("/")[0] if len(t.split("/")[0]) == 1 or t in ("Enter", "space", "Space", "F2", "Backspace") else "", x, ROWS - 1))
+        for label, k, x, y in controls:
+            try_control(where, label, k, x, y, restore)
+
+key("q", 1)
+bad = [r for r in results if not r[3]]
+for where, label, how, ok, what in results:
+    print(f"{'ok ' if ok else 'NO '} {where:<22} {label[:38]:<38} {how:<10} {what[:60]}")
+print(f"\n{len(results)} actions, {len(bad)} with no visible reaction")
+os.unlink(noop.name)
+sys.exit(1 if bad else 0)

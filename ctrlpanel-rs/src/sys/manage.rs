@@ -668,6 +668,63 @@ pub fn fw_plan(rule: &Rule, add: bool, systemd: bool) -> Plan {
     plan
 }
 
+/// A rule's form fields (action, port, protocol, from), read back from how the tool shows it:
+/// ufw's `ACTION PORT[/PROTO]` and `ACTION from ADDR to any port PORT [proto P]`, firewalld's
+/// `port P/PROTO`, `service S` and the rich rules [`fw_rule`] writes. None for anything else
+/// (ufw app profiles, interface rules, other rich rules): those are edited in the tool.
+pub fn fw_fields(text: &str) -> Option<(String, String, String, String)> {
+    let w: Vec<&str> = text.split_whitespace().collect();
+    let attr = |name: &str| text.split(&format!("{name}=\"")).nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
+    match w.as_slice() {
+        // firewalld zone ports and services: allows
+        ["port", pp] => {
+            let (port, proto) = pp.split_once('/')?;
+            Some(("allow".into(), port.replace('-', ":"), proto.into(), "any".into()))
+        }
+        ["service", name] => Some(("allow".into(), name.to_string(), "any".into(), "any".into())),
+        // firewalld rich rules
+        ["rule", ..] => {
+            let action = match *w.last()? {
+                "accept" => "allow",
+                "drop" => "deny",
+                "reject" => "reject",
+                _ => return None,
+            };
+            let from = attr("source address").unwrap_or_else(|| "any".into());
+            if let Some(svc) = attr("service name") {
+                return Some((action.into(), svc, "any".into(), from));
+            }
+            Some((action.into(), attr("port port")?.replace('-', ":"), attr("protocol").unwrap_or_else(|| "tcp".into()), from))
+        }
+        // ufw
+        [action, rest @ ..] if matches!(*action, "allow" | "deny" | "reject" | "limit") => match rest {
+            [pp] if pp.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+                let (port, proto) = pp.split_once('/').unwrap_or((pp, "any"));
+                Some((action.to_string(), port.into(), proto.into(), "any".into()))
+            }
+            ["from", from, "to", "any", "port", port] => Some((action.to_string(), port.to_string(), "any".into(), from.to_string())),
+            ["from", from, "to", "any", "port", port, "proto", proto] => Some((action.to_string(), port.to_string(), proto.to_string(), from.to_string())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Change a rule: delete the old one and add the new one, as one change with one keep timer
+/// (which deletes the new rule and puts the old one back if the change isn't kept).
+pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
+    let mut plan = Plan::new(format!("Change the firewall rule {} to {}", old.text, new.text), "firewall");
+    let revert: Vec<String> = new.del.iter().chain(&old.add).map(|a| keep::line(a)).collect();
+    keep::commands(&mut plan, "firewall", &revert, &format!("the firewall rule change ({} → {})", old.text, new.text), systemd);
+    for (g, b) in old.del.iter().zip(&old.add) {
+        plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
+    }
+    for (g, b) in new.add.iter().zip(&new.del) {
+        plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
+    }
+    plan
+}
+
 /// Account, fstab, package and firewall plans against temporary trees and scripted output.
 #[cfg(test)]
 mod tests {
@@ -780,5 +837,31 @@ mod tests {
         let plan = fw_plan(&r[0], false, true);
         assert!(plan.keep.is_some());
         assert!(matches!(plan.steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv.join(" ") == "ufw delete allow 22/tcp" && u.join(" ") == "ufw allow 22/tcp"));
+    }
+
+    /// Rules read back into form fields, in each tool's own shape; and a change made of the
+    /// old rule's delete and the new one's add, each with its opposite as undo.
+    #[test]
+    fn firewall_rules_back_into_fields_and_changed() {
+        let f = |t: &str| fw_fields(t).map(|(a, p, pr, fr)| format!("{a} {p} {pr} {fr}"));
+        assert_eq!(f("allow 22/tcp").as_deref(), Some("allow 22 tcp any"));
+        assert_eq!(f("limit 22").as_deref(), Some("limit 22 any any"));
+        assert_eq!(f("deny from 192.0.2.0/24 to any port 3306 proto tcp").as_deref(), Some("deny 3306 tcp 192.0.2.0/24"));
+        assert_eq!(f("port 6000-6007/udp").as_deref(), Some("allow 6000:6007 udp any"));
+        assert_eq!(f("service https").as_deref(), Some("allow https any any"));
+        assert_eq!(f("rule family=\"ipv4\" source address=\"10.0.0.0/8\" port port=\"22\" protocol=\"tcp\" drop").as_deref(), Some("deny 22 tcp 10.0.0.0/8"));
+        assert_eq!(f("allow OpenSSH"), None, "an app profile");
+        assert_eq!(f("allow in on eth0 to any port 80"), None);
+        // each rule fw_rule writes reads back to the same fields
+        for tool in ["ufw", "firewalld"] {
+            let r = fw_rule(tool, "deny", "8080", "tcp", "198.51.100.7").unwrap();
+            assert_eq!(f(&r.text).as_deref(), Some("deny 8080 tcp 198.51.100.7"), "{tool}: {}", r.text);
+        }
+        let old = fw_rule("ufw", "allow", "22", "tcp", "any").unwrap();
+        let new = fw_rule("ufw", "allow", "2222", "tcp", "any").unwrap();
+        let p = fw_replace_plan(&old, &new, false);
+        let runs: Vec<String> = p.steps.iter().filter_map(|s| if let Step::Run { argv, undo } = s { Some(format!("{} / {}", argv.join(" "), undo.as_ref().map(|u| u.join(" ")).unwrap_or_default())) } else { None }).collect();
+        assert_eq!(runs, ["ufw delete allow 22/tcp / ufw allow 22/tcp", "ufw allow 2222/tcp / ufw delete allow 2222/tcp"]);
+        assert!(p.keep.is_some(), "the change waits to be kept");
     }
 }

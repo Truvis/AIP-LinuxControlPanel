@@ -478,6 +478,11 @@ impl View for Startup {
         }
         match (self.sub, k.code) {
             (_, KeyCode::Enter) => self.details(),
+            // F2: the selected item's file in the editor (e and d turn items on and off here)
+            (1 | 2, KeyCode::F(2)) => match self.selected().and_then(|k| self.item(&k).map(|i| i.path.clone())) {
+                Some(p) if !p.is_empty() && !p.starts_with("/proc") => Act::Edit { path: p, initial: None },
+                _ => Act::info("this item has no file to edit"),
+            },
             (0, KeyCode::Char('a')) => {
                 self.all = !self.all;
                 self.rebuild();
@@ -575,9 +580,18 @@ impl View for Startup {
         }
     }
 
-    /// At boot: every unit file, not only those that start at boot (a).
+    /// The editor closed on a file this section shows: write it, check it, reload.
+    fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
+        Act::Confirm(crate::sys::confedit::plan(path, &content, existed))
+    }
+
+    /// Toggles and buttons for the toolbar.
     fn chips(&self) -> Vec<Chip> {
-        if self.sub == 0 { vec![Chip::new("All units", KeyCode::Char('a'), self.all)] } else { Vec::new() }
+        match self.sub {
+            0 => vec![Chip::new("All units", KeyCode::Char('a'), self.all)],
+            1 | 2 => vec![Chip::button("✎ Edit file (F2)", KeyCode::F(2))],
+            _ => Vec::new(),
+        }
     }
 
     /// The keys of the current sub-view.

@@ -23,7 +23,7 @@ terminal escape sequences before it is drawn.
 
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
-| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, temperatures from hwmon (CPU, NVMe, SATA through drivetemp) and SMART health (with smartctl, as root), pending updates and security updates, failed SSH logins in the last day, failed units, hardening score, recent changes (ctrlpanel's own and the package manager's log), recent journal errors | set host name, time zone, NTP; a click on a summary line or a change opens its section |
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, temperatures from hwmon (CPU, NVMe, SATA through drivetemp) and SMART health (with smartctl, as root), pending updates and security updates, who is logged in now (terminal, where from, idle time and the command in the foreground of each terminal), recent logins (last), failed SSH logins in the last day, failed units, hardening score, recent changes (ctrlpanel's own and the package manager's log), recent journal errors | set host name, time zone, NTP; a click on a summary line or a change opens its section |
 | 2 | Processes | CPU, memory, threads, state; Enter shows executable, cgroup, every namespace (marked when it differs from PID 1), effective capabilities, seccomp, NoNewPrivs, open files, sockets (TCP, UDP and unix, with paths), environment variable names (values hidden) | TERM, KILL, HUP |
 | 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
@@ -242,8 +242,10 @@ Everywhere: `1` to `9`, `0`, `-`, `=` jump to sections (or click them), `Tab` cy
 step through a section's tabs (or click one; `v` also steps), `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End
 move (mouse wheel too), a click selects a row and a double click (or Enter) opens it, `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
-quits. Above every table a toolbar holds the filter box (click it or press `/`, type, Esc
-clears), the section's on/off toggles (Failed only, All units, Problems only...) and the sort:
+quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest; remembered).
+Above every table a toolbar holds the filter box (click it or press `/`, type, Esc clears; each
+word must start a word somewhere, so `active` leaves out inactive), the section's on/off
+toggles (Failed only, All units, Problems only...), buttons for its actions, and the sort:
 click a column header to sort by it, again for the other way round (▲ ▼ mark it), or step with `<`
 and `>`. Every key in the hint bar and every dialog button can be clicked; a click beside a
 dialog that only shows something closes it.
@@ -255,8 +257,15 @@ mask/unmask, `a` lists every unit file, `l` opens the unit's logs. In Apps & scr
 `e`/`d` on/off, `space` toggles. In VMs & containers: `e`/`d`/`space` start at boot or not, `o` sets
 the startup order (Proxmox and LXC). In Boot: `t` default target, `b` default boot entry, `w` menu
 timeout, `p`/`x` add/remove a kernel parameter. Enter shows details (for items, the file itself).
+Wherever a configuration file is shown, it can be edited: Logs (`e` on a rule or file; `j` `s`
+`a` `r` for journald, syslog, auditd and logrotate), Network › Routes & DNS (`e` DNS, `r` the
+default route's interface file), Users › sudo rules (`e`), Startup items (F2). The edit is
+checked with the program's own checker (`rsyslogd -N1`, `visudo -c`, `logrotate -d`...), the
+program reloads, and the change can be rolled back. Kernel › sysctl: Enter changes a value,
+now and (Keep after reboot) at boot.
 In Kernel › Modules: Enter says why a module got its verdict, `f` (or the toggle) shows only
-third-party and suspicious ones; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
+third-party and suspicious ones, `b`/`u` block or unblock, `x` unloads, and the SHIPS WITH
+LINUX column says whether it came with the kernel; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
 `/etc/ld.so.preload` off. In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
 file, `x` removes a local one, `t` turns a `*-available` file on or off; `c` runs the app's
 check and `r` reloads it from any of its views. In Network › Interfaces: `s` sets the IPv4

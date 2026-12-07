@@ -209,6 +209,8 @@ impl View for Users {
                 self.rebuild();
                 Act::None
             }
+            // sudo rules: /etc/sudoers in the editor; visudo -c checks it before it counts
+            KeyCode::Char('e') if self.sub == 2 => Act::Edit { path: "/etc/sudoers".into(), initial: None },
             KeyCode::Char('L') => self.lock(true),
             KeyCode::Char('U') => self.lock(false),
             KeyCode::Char('n') if self.sub == 0 => {
@@ -284,11 +286,17 @@ impl View for Users {
         if !sh.is_root && matches!(self.sub, 0 | 2 | 3) { "root shows password state, sudoers and every key".to_string() } else { String::new() }
     }
 
-    /// Accounts and groups: system ones too, not only people's (a).
+    /// The editor closed on a file this section shows: write it, check it, reload.
+    fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
+        Act::Confirm(crate::sys::confedit::plan(path, &content, existed))
+    }
+
+    /// Toggles and buttons for the toolbar.
     fn chips(&self) -> Vec<Chip> {
         match self.sub {
             0 => vec![Chip::new("Include system accounts", KeyCode::Char('a'), self.all)],
             1 => vec![Chip::new("Include system groups", KeyCode::Char('a'), self.all)],
+            2 => vec![Chip::button("✎ Edit /etc/sudoers (e)", KeyCode::Char('e'))],
             _ => Vec::new(),
         }
     }

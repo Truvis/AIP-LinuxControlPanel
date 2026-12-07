@@ -66,6 +66,8 @@ pub struct Network {
     ticks: u32,
     /// the interface a form or an edit is for
     target: String,
+    /// the firewall rule the open Edit form changes
+    editing_rule: Option<manage::Rule>,
 }
 
 /// A context for the real system, for the interface plans.
@@ -179,6 +181,35 @@ impl Network {
             ],
         }
     }
+}
+
+/// The firewall rule form: action and protocol as options, port and source as text.
+fn rule_form(tool: &str, title: String, tag: &'static str, (action, port, proto, from): (&str, &str, &str, &str)) -> Act {
+    Act::Form {
+        title,
+        tag,
+        fields: vec![
+            Field::choice("Action", action, if tool == "ufw" { &["allow", "deny", "reject", "limit"] } else { &["allow", "deny", "reject"] }, "limit: allow, but block an address that connects 6 times in 30 seconds (ufw)"),
+            Field::new("Port", port, "a number, a range like 6000:6007, or a service name (ssh, http)"),
+            Field::choice("Protocol", proto, &["tcp", "udp", "any"], "the transport protocol"),
+            Field::new("From", from, "any, an address, or a network like 192.0.2.0/24"),
+        ],
+    }
+}
+
+/// Where the resolver settings are edited: systemd-resolved's own file when /etc/resolv.conf
+/// is its link (an edit there would be written over), else /etc/resolv.conf.
+fn dns_file() -> String {
+    match std::fs::read_link("/etc/resolv.conf") {
+        Ok(t) if t.to_string_lossy().contains("systemd/resolve") => "/etc/systemd/resolved.conf".into(),
+        _ => "/etc/resolv.conf".into(),
+    }
+}
+
+/// Open a file in the editor (empty when it doesn't exist yet).
+fn edit_file(path: &str) -> Act {
+    let exists = crate::fsys::Root::default().exists(path);
+    Act::Edit { path: path.to_string(), initial: if exists { None } else { Some(String::new()) } }
 }
 
 impl View for Network {
@@ -344,20 +375,41 @@ impl View for Network {
                 _ => {}
             }
         }
+        // Routes & DNS: e edits the resolver settings, r the file of the interface the default
+        // route goes through (persistent routes live in the interface's configuration)
+        if self.sub == 3 {
+            match k.code {
+                KeyCode::Char('e') => return edit_file(&dns_file()),
+                KeyCode::Char('r') => {
+                    let Some(dev) = self.data.routes.iter().find(|l| l.starts_with("default")).and_then(|l| l.split(" dev ").nth(1)).and_then(|d| d.split_whitespace().next()).map(str::to_string) else {
+                        return Act::info("there is no default route");
+                    };
+                    let Some(i) = self.net.get(&dev).cloned() else { return Act::info(format!("{dev} carries the default route, but its configuration isn't known yet")) };
+                    return match ifaces::edit_target(&ctx(sh), &i) {
+                        Ok((path, initial)) => {
+                            self.target = dev;
+                            Act::Edit { path, initial }
+                        }
+                        Err(e) => Act::warn(e),
+                    };
+                }
+                _ => {}
+            }
+        }
         if self.sub == 5 {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             match k.code {
-                KeyCode::Char('n') if !tool.is_empty() => {
-                    return Act::Form {
-                        title: format!(" New {tool} rule "),
-                        tag: "rule",
-                        fields: vec![
-                            Field::choice("Action", "allow", if tool == "ufw" { &["allow", "deny", "reject", "limit"] } else { &["allow", "deny", "reject"] }, "limit: allow, but block an address that connects 6 times in 30 seconds (ufw)"),
-                            Field::new("Port", "", "a number, a range like 6000:6007, or a service name (ssh, http)"),
-                            Field::choice("Protocol", "tcp", &["tcp", "udp", "any"], "the transport protocol"),
-                            Field::new("From", "any", "any, an address, or a network like 192.0.2.0/24"),
-                        ],
+                KeyCode::Char('n') if !tool.is_empty() => return rule_form(&tool, format!(" New {tool} rule "), "rule", ("allow", "", "tcp", "any")),
+                // Edit: the same form, filled from the selected rule; the change deletes it and adds
+                // the new one together
+                KeyCode::Char('e') if !tool.is_empty() => {
+                    let r = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|n| self.data.rules.as_ref().ok().and_then(|(_, v)| v.get(n).cloned()));
+                    let Some(r) = r else { return Act::info("select a rule to edit it") };
+                    let Some((a, p, pr, fr)) = manage::fw_fields(&r.text) else {
+                        return Act::info(format!("\"{}\" doesn't fit the form (an app profile, an interface rule or a custom rich rule): delete it and add a new one, or change it with {tool}", r.text));
                     };
+                    self.editing_rule = Some(r.clone());
+                    return rule_form(&tool, format!(" Edit: {} ", r.text), "rule_edit", (&a, &p, &pr, &fr));
                 }
                 KeyCode::Char('x') => {
                     let r = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|n| self.data.rules.as_ref().ok().and_then(|(_, v)| v.get(n).cloned()));
@@ -395,6 +447,15 @@ impl View for Network {
 
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "rule_edit" {
+            let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+            let old = self.editing_rule.clone().ok_or("the rule being edited is gone")?;
+            let new = manage::fw_rule(&tool, get(0), get(1), get(2), get(3))?;
+            if new.text == old.text {
+                return Err("nothing changed".into());
+            }
+            return Ok(Act::Confirm(manage::fw_replace_plan(&old, &new, crate::util::which("systemd-run"))));
+        }
         if tag == "rule" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             let r = manage::fw_rule(&tool, get(0), get(1), get(2), get(3))?;
@@ -414,8 +475,12 @@ impl View for Network {
         Ok(Act::Confirm(plan))
     }
 
-    /// The editor closed on an interface's file: the plan that writes it through its tool.
+    /// The editor closed: the resolver settings are written and checked like any configuration
+    /// file; an interface's file goes through its tool (with the keep timer when it matters).
     fn edited(&mut self, path: &str, content: String, existed: bool, sh: &Shared) -> Act {
+        if path == "/etc/resolv.conf" || path.starts_with("/etc/systemd/resolved.conf") {
+            return Act::Confirm(crate::sys::confedit::plan(path, &content, existed));
+        }
         let Some(i) = self.net.get(&self.target).cloned() else { return Act::warn(format!("{} is gone", self.target)) };
         Act::plan(ifaces::edit_plan(&ctx(sh), &self.net, &i, path, &content, existed, self.session().as_deref()))
     }
@@ -442,6 +507,23 @@ impl View for Network {
         Act::None
     }
 
+    /// Buttons: on Interfaces, what can be done to the selected one; on Routes & DNS, the files
+    /// behind them.
+    fn chips(&self) -> Vec<Chip> {
+        match self.sub {
+            0 => vec![
+                Chip::button("⚙ Settings… (s)", KeyCode::Char('s')),
+                Chip::button("+ Configure… (a)", KeyCode::Char('a')),
+                Chip::button("✎ Edit file (e)", KeyCode::Char('e')),
+                Chip::button("▲ Up (u)", KeyCode::Char('u')),
+                Chip::button("▼ Down (d)", KeyCode::Char('d')),
+            ],
+            3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
+            5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
+            _ => Vec::new(),
+        }
+    }
+
     /// Why some of the tab's data or actions are missing.
     fn tab_note(&self, sh: &Shared) -> String {
         match self.sub {
@@ -457,7 +539,8 @@ impl View for Network {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => vec![("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
-            5 => vec![("n", "new rule"), ("x", "delete")],
+            3 => vec![("e", "edit DNS settings"), ("r", "edit the routes' interface file")],
+            5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
             _ => vec![],
         }
     }

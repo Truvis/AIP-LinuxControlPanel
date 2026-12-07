@@ -649,7 +649,7 @@ impl Trust {
             Trust::NoFile => "no known file",
             Trust::OddTaint => "odd taint",
             Trust::ThirdParty => "third-party",
-            Trust::Kernel => "kernel",
+            Trust::Kernel => "ships with Linux",
         }
     }
 
@@ -796,7 +796,7 @@ pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String
             let from = if package.is_empty() { "no package owns its file".to_string() } else { format!("from {package}") };
             (Trust::ThirdParty, format!("built outside the kernel ({origin}), {from}{}", if taint.is_empty() { String::new() } else { format!("; {}", taint_words(&taint)) }))
         } else {
-            (Trust::Kernel, "shipped with the kernel".to_string())
+            (Trust::Kernel, "ships with the kernel (in the kernel package, indexed, no out-of-tree or unsigned taint)".to_string())
         };
         out.push(Prov { name: n, trust, origin, package, taint, path, why });
     }
