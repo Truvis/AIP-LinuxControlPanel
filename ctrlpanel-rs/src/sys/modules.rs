@@ -597,11 +597,30 @@ pub fn parse_modinfo(out: &str) -> Vec<BTreeMap<String, String>> {
 
 // ------------------------------------------------------------------------------- provenance
 
-/// Names that known LKM rootkits load under: the name, the family, and the source that states
-/// it. A match is weak evidence on its own: most of these names are set at build time and
-/// trivially changed, and a clean name proves nothing. Hiding, a file nobody installed and an
-/// unexplained taint are the stronger signs.
-pub const ROOTKIT_NAMES: [(&str, &str, &str); 0] = [];
+/// Names that known LKM rootkits load under (the compiled-in name lsmod and /sys/module show,
+/// from the build's obj-m line, - written as _): the name, the family, and the source that
+/// states it. Only names a source states are here. Left out on purpose: names inferred from
+/// file names or too generic to tell apart from real modules (PUMAKIT's "audit", Skidmap's
+/// "iproute" and "netlink", Mélofée's "intel_audio"), and families whose module name isn't
+/// published (Drovorub, Syslogk).
+///
+/// A match is weak evidence on its own: each name is one Makefile line (Reptile and KoviD
+/// make it a build variable), and most of these families unlink themselves from the module
+/// list, which the hidden-module check catches whatever the name. A clean name proves nothing.
+pub const ROOTKIT_NAMES: [(&str, &str, &str); 12] = [
+    ("diamorphine", "Diamorphine", "github.com/m0nad/Diamorphine, Makefile obj-m"),
+    ("reptile_module", "Reptile (payload)", "github.com/f0rb1dd3n/Reptile, kernel/Kbuild MODNAME; AhnLab ASEC 55785"),
+    ("reptile", "Reptile (kmatryoshka loader)", "github.com/f0rb1dd3n/Reptile, kernel/kmatryoshka/Kbuild TARGET"),
+    ("suterusu", "Suterusu", "github.com/mncoppola/suterusu, Makefile obj-m"),
+    ("kovid", "KoviD", "github.com/carloslack/KoviD, Makefile OBJNAME"),
+    ("adore_ng", "adore-ng", "github.com/yaoyumeng/adore-ng, Makefile obj-m"),
+    ("singularity", "Singularity", "github.com/MatheuZSecurity/Singularity; Elastic Security Labs, Linux rootkits 2"),
+    ("rkduck", "rkduck", "github.com/QuokkaLight/rkduck, Makefile obj-m"),
+    ("enyelkm", "EnyeLKM", "github.com/therealdreg/enyelkm (mirror), Makefile obj-m"),
+    ("rootkit", "Nuk3Gh0st (and many tutorial rootkits)", "github.com/juanschallibaum/Nuk3Gh0st, Makefile obj-m"),
+    ("T1547006", "Atomic Red Team test module (T1547.006)", "redcanaryco/atomic-red-team atomics/T1547.006"),
+    ("T1014", "Atomic Red Team test module (T1014)", "redcanaryco/atomic-red-team atomics/T1014"),
+];
 
 /// How far a loaded module can be trusted, worst first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -958,6 +977,24 @@ mod tests {
         assert!(zfs.why.contains("proprietary license"), "{}", zfs.why);
         assert!(p.iter().find(|x| x.name == "rtl_fix").unwrap().why.contains("modules.dep"));
         assert_eq!(taint_words("OE"), "built outside the kernel tree, unsigned");
+        // a module that loads under a known rootkit's name, visible and with a file in updates/
+        let root = kernel_tree(
+            "prov-name",
+            &[
+                ("/proc/modules", "diamorphine 16384 0 - Live 0x0 (OE)\nudf 118784 0 - Live 0x0\n"),
+                ("/sys/module/diamorphine/initstate", "live\n"),
+                ("/sys/module/udf/initstate", "live\n"),
+                (&format!("/lib/modules/{rel}/updates/diamorphine.ko"), ""),
+                (&format!("/lib/modules/{rel}/modules.dep"), "updates/diamorphine.ko:\nkernel/fs/udf/udf.ko.zst:\n"),
+            ],
+        );
+        let p = provenance(&root, &inventory(&root), &BTreeMap::new());
+        let d = p.iter().find(|x| x.name == "diamorphine").unwrap();
+        assert_eq!(d.trust, Trust::RootkitName, "{p:#?}");
+        assert!(d.why.contains("Diamorphine"), "{}", d.why);
+        // worst first: after the hidden ones (the fixture's sysfs-only modules), before the kernel's
+        let at = |n: &str| p.iter().position(|x| x.name == n).unwrap();
+        assert!(at("ghost") < at("diamorphine") && at("diamorphine") < at("udf"), "{p:#?}");
     }
 
     /// Each module's state, origin and boot file, and the findings for an unindexed file, a loaded
