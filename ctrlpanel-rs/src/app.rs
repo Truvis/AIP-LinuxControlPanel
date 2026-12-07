@@ -423,6 +423,9 @@ pub struct App {
     /// Where the tab underline is drawn now (x, width) and for which section: it slides to the
     /// current tab.
     tab_line: std::cell::Cell<(f64, f64, usize)>,
+    /// The selected row's action bar is showing: after a row was clicked or moved to, until Esc
+    /// or another section or tab.
+    context: bool,
     /// When the open dialog appeared, for the fading backdrop.
     dialog_since: std::cell::Cell<Option<Instant>>,
     /// The last click on a table row (table, row, when), to tell a double click.
@@ -493,7 +496,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, context: false, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -621,6 +624,7 @@ impl App {
     fn switch(&mut self, i: usize) {
         self.cur = i;
         self.filtering = false;
+        self.context = false;
         if !self.activated[i] {
             self.activated[i] = true;
             self.views[i].activate(&self.sh);
@@ -897,6 +901,7 @@ impl App {
             KeyCode::Left | KeyCode::Right | KeyCode::Char('v') if tabs > 1 => {
                 let t = self.views[self.cur].tab();
                 let next = if k.code == KeyCode::Left { (t + tabs - 1) % tabs } else { (t + 1) % tabs };
+                self.context = false;
                 let a = self.views[self.cur].set_tab(next, &self.sh);
                 self.handle(a);
                 return;
@@ -939,7 +944,9 @@ impl App {
                 self.views[self.cur].activate(&self.sh);
                 self.set_status(format!("refreshing {}", self.views[self.cur].name()), Level::Info);
             }
-            // Esc first clears an active filter; otherwise the view gets it.
+            // Esc first hides the row's action bar, then clears an active filter; otherwise the
+            // view gets it.
+            KeyCode::Esc if self.context => self.context = false,
             KeyCode::Esc => {
                 if let Some(t) = self.views[self.cur].table()
                     && !t.filter.is_empty()
@@ -954,6 +961,9 @@ impl App {
             // Anything else goes to the view. An action it advertises that did nothing because its
             // list is empty, or no row is selected, says so, rather than look like a dead key.
             _ => {
+                if matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k')) && self.views[self.cur].table().is_some() {
+                    self.context = true;
+                }
                 let v = &mut self.views[self.cur];
                 let advertised = v.hints().iter().flat_map(|(h, _)| h.split('/')).filter_map(hint_key).any(|c| c == k.code);
                 // an on/off toggle changes what is shown even with nothing selected; a button doesn't
@@ -1173,6 +1183,7 @@ impl App {
             }
             Hit::Tab(i) if self.dialog.is_none() && i < self.views[cur].tabs().len() => {
                 self.filtering = false;
+                self.context = false;
                 let a = self.views[cur].set_tab(i, &self.sh);
                 self.handle(a);
             }
@@ -1183,6 +1194,7 @@ impl App {
                     _ => return,
                 };
                 self.filtering = false;
+                self.context = true;
                 let now = Instant::now();
                 let double = again && self.last_click.is_some_and(|(i, p, t)| i == id && p == pos && now.duration_since(t) < Duration::from_millis(500));
                 self.last_click = if double { None } else { Some((id, pos, now)) };
@@ -1244,7 +1256,7 @@ impl App {
         clear_hits();
         // Rows: the header (a padded bar), the body, the status line, the key hints (padded too).
         // The body is a 22-column sidebar, a one-column gutter and the view.
-        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1), Constraint::Length(3)]).areas(area);
         let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
         self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
@@ -1262,6 +1274,9 @@ impl App {
             main = rest;
         }
         self.views[self.cur].draw(f, main, &self.sh);
+        if self.context && self.dialog.is_none() {
+            self.draw_context(f, main);
+        }
         self.draw_status(f, status);
         // A dialog takes every click: one that only shows something closes on a click beside it,
         // one that waits for an answer ignores it.
@@ -1284,6 +1299,35 @@ impl App {
         self.draw_hints(f, hints);
         // the colour theme, over everything drawn (the faded backdrop has its colours already)
         recolor(f.buffer_mut());
+    }
+
+    /// The selected row's action bar: just under the row (above it near the bottom), the row's
+    /// name and a button for each of the section's keys. Every button is clickable.
+    fn draw_context(&mut self, f: &mut Frame, main: Rect) {
+        let hints = self.views[self.cur].hints();
+        let Some(t) = self.views[self.cur].table() else { return };
+        let Some((row, bottom)) = t.selected_rect() else { return };
+        let name = t.selected().map(|r| r.key.trim_start_matches("unit:").to_string()).unwrap_or_default();
+        if hints.is_empty() {
+            return;
+        }
+        let y = if row.y + 1 < bottom { row.y + 1 } else { row.y.saturating_sub(1) };
+        let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::styled(format!(" ▶ {} ", crate::util::ellipsize(&name, 28)), Style::new().fg(BG).bg(PURPLE).add_modifier(Modifier::BOLD)), None), (Span::raw(" "), None)];
+        for (k, d) in hints {
+            let ks: Vec<&str> = k.split('/').collect();
+            let ds: Vec<&str> = d.split('/').collect();
+            let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
+            for (k, d) in pairs {
+                let Some(code) = hint_key(k) else { continue };
+                parts.push((Span::styled(format!(" {d} "), Style::new().fg(BG).bg(CYAN).add_modifier(Modifier::BOLD)), Some(Hit::Key(code))));
+                parts.push((Span::styled(format!("{k} "), Style::new().fg(MUTED).bg(PANEL)), Some(Hit::Key(code))));
+            }
+        }
+        parts.push((Span::styled(" Esc hides ", Style::new().fg(DIM).bg(PANEL)), Some(Hit::Key(KeyCode::Esc))));
+        let w: u16 = parts.iter().map(|(s, _)| s.width() as u16).sum::<u16>().min(main.width.saturating_sub(4));
+        let r = Rect { x: row.x + 2, y, width: w.min(main.x + main.width - row.x - 2), height: 1 };
+        f.render_widget(Clear, r);
+        clickable_line(f, r, parts, Style::new().bg(PANEL));
     }
 
     /// The section's tabs, three rows: filled tab boxes two rows tall (the current one bright
@@ -1511,19 +1555,24 @@ impl App {
                 h
             }
         };
-        // Each key is clickable. A hint for several keys ("s/x/r", "start/stop/restart") is shown
-        // as one hint per key when its words split the same way. Two columns of padding first.
-        let mut parts = vec![(Span::raw("  "), None)];
+        // A padded bar: the keys on its middle row as filled key caps, the section's own bright,
+        // help and quit quieter. Each key is clickable. A hint for several keys ("s/x/r",
+        // "start/stop/restart") is shown as one hint per key when its words split the same way.
+        f.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
+        let area = Rect { x: area.x + 1, y: area.y + area.height / 2, width: area.width.saturating_sub(2), height: 1 };
+        let mut parts = vec![(Span::raw(" "), None)];
         for (k, d) in hints {
             let ks: Vec<&str> = k.split('/').collect();
             let ds: Vec<&str> = d.split('/').collect();
             let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
             for (k, d) in pairs {
                 let h = hint_key(k).map(Hit::Key);
+                let quiet = matches!(k, "?" | "q") && self.dialog.is_none();
                 if !k.is_empty() {
-                    parts.push((Span::styled(format!(" {k} "), Style::new().fg(BG).bg(MUTED)), h.clone()));
+                    let cap = if quiet { Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD) } else { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) };
+                    parts.push((Span::styled(format!(" {k} "), cap), h.clone()));
                 }
-                parts.push((Span::styled(format!(" {d}  "), fg(MUTED)), h));
+                parts.push((Span::styled(format!(" {d}   "), if quiet { fg(MUTED) } else { fg(FG) }), h));
             }
         }
         clickable_line(f, area, parts, Style::new().bg(PANEL));

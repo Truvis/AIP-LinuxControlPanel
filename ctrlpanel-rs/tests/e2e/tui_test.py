@@ -394,9 +394,10 @@ typed("bogus")
 key(ENTER, 0.8)
 check("a bad value keeps the form open with the reason", wait_for("isn't an IPv4 address with a prefix length", 4) and "Addresses" in text())
 key(ESC, 0.6)
-# Enter: the interface's details, with what ifquery makes of its configuration
-key(ENTER, 1)
-check("Enter shows the details, with ifquery's view", wait_for("Interface tui0", 4) and "ifquery" in text() and "/etc/network/interfaces.d/tui0" in text())
+# i: the interface's details, with what ifquery makes of its configuration (Enter opens the
+# settings window)
+key("i", 1)
+check("i shows the details, with ifquery's view", wait_for("Interface tui0", 4) and "ifquery" in text() and "/etc/network/interfaces.d/tui0" in text())
 key(ESC, 0.6)
 key("0", 1.5)
 key("u", 1)

@@ -449,6 +449,8 @@ pub struct TableView {
     pub sort: Option<(usize, bool)>,
     /// The column names at the last render, for the sort keys and the toolbar.
     headers: Vec<String>,
+    /// Where the table was last drawn, to find the selected row on screen.
+    last_area: Rect,
 }
 
 impl TableView {
@@ -658,6 +660,7 @@ impl TableView {
             .row_highlight_style(Style::new().bg(SEL).add_modifier(Modifier::BOLD))
             .highlight_symbol("▌");
         f.render_stateful_widget(table, area, &mut self.state);
+        self.last_area = area;
         self.register_clicks(area, widths);
         // The scrollbar goes on the right border, between the top and bottom corners.
         if self.visible.len() > self.height && area.height > 3 {
@@ -693,6 +696,19 @@ impl TableView {
         for i in 0..shown {
             hit(Rect { x: inner.x, y: inner.y + 1 + i as u16, width: inner.width, height: 1 }, Hit::Row(id, off + i));
         }
+    }
+
+    /// Where the selected row is on screen (at the last render), and the bottom of the rows
+    /// area; None when no row is selected or it is scrolled out of view.
+    pub fn selected_rect(&self) -> Option<(Rect, u16)> {
+        let inner = self.last_area.inner(Margin { vertical: 1, horizontal: 1 });
+        let sel = self.state.selected()?;
+        let off = self.state.offset();
+        if sel < off || inner.height < 2 {
+            return None;
+        }
+        let y = inner.y + 1 + (sel - off) as u16;
+        (y < inner.y + inner.height).then_some((Rect { x: inner.x, y, width: inner.width, height: 1 }, inner.y + inner.height))
     }
 
     /// Select the row at this position among those shown; true if it was selected already.

@@ -159,13 +159,42 @@ impl Network {
         ifaces::session_iface(&self.data.ifaces.iter().map(|i| (i.name.clone(), i.addrs.clone())).collect::<Vec<_>>())
     }
 
-    /// The address form for an interface, filled with its current settings (DHCP for a new
-    /// configuration). `tag` is set or add.
+    /// The settings window for an interface, always: its tool's settings ("set"); for one that
+    /// nothing configures yet, a new configuration with the system's tool ("add"), filled in
+    /// from what the interface has now; with no tool at all, the same window, which says on
+    /// Preview why it can't apply ("none"). A locked interface (Proxmox VE pending changes)
+    /// says why instead.
+    fn settings_window(&mut self, i: &ifaces::Iface) -> Act {
+        if !i.block.is_empty() {
+            return Act::warn(i.block.clone());
+        }
+        if i.owner != Owner::None && i.cfg.is_some() {
+            return self.form(i, "set");
+        }
+        if i.owner != Owner::None {
+            return Act::warn(format!("{}'s settings can't be read: {}; Edit file (e) opens its configuration", i.name, i.notes.join("; ")));
+        }
+        self.form(i, if self.net.default == Owner::None { "none" } else { "add" })
+    }
+
+    /// What an interface has now, for a window on one that nothing configures: its IPv4
+    /// addresses, the default route through it, the resolver's servers.
+    fn live_cfg(&self, name: &str) -> Cfg {
+        let addrs: Vec<String> = self.data.ifaces.iter().find(|x| x.name == name).map(|x| x.addrs.iter().filter(|a| a.contains('.')).cloned().collect()).unwrap_or_default();
+        let gateway = self.data.routes.iter().find(|l| l.starts_with("default") && l.contains(&format!(" dev {name}"))).and_then(|l| l.split(" via ").nth(1)).and_then(|g| g.split_whitespace().next()).unwrap_or("").to_string();
+        let dns: Vec<String> = self.data.dns.iter().filter_map(|l| l.strip_prefix("nameserver")).map(|v| v.trim().to_string()).filter(|v| !v.starts_with("127.")).collect();
+        Cfg { dhcp: addrs.is_empty(), addrs, gateway, dns, mtu: String::new() }
+    }
+
+    /// The address form for an interface, filled with its current settings (what it has now,
+    /// for one nothing configures). `tag` is set, add or none.
     fn form(&mut self, i: &ifaces::Iface, tag: &'static str) -> Act {
-        let c = i.cfg.clone().unwrap_or(Cfg { dhcp: true, ..Default::default() });
+        let c = i.cfg.clone().unwrap_or_else(|| self.live_cfg(&i.name));
         self.target = i.name.clone();
         let title = if tag == "add" {
-            format!(" Configure {} with {} ", i.name, self.net.default.label())
+            format!("{} · new configuration ({})", i.name, self.net.default.label())
+        } else if tag == "none" {
+            format!("{} · no network tool installed", i.name)
         } else {
             format!(" {} ({}) ", i.name, if i.via.is_empty() { i.owner.label().to_string() } else { format!("netplan → {}", i.via) })
         };
@@ -305,7 +334,9 @@ impl View for Network {
             let sel = self.selected();
             let session = self.session();
             match (k.code, sel) {
-                (KeyCode::Enter, Some(i)) => {
+                // Enter (or a double click) and s: the settings window, whatever manages the interface
+                (KeyCode::Enter | KeyCode::Char('s'), Some(i)) => return self.settings_window(&i),
+                (KeyCode::Char('i'), Some(i)) => {
                     let mut lines = vec![heading(&format!("{} ({})", i.name, i.owner.label()))];
                     let row = |k: &str, v: &str| (!v.is_empty()).then(|| kv(k, v.to_string(), FG));
                     lines.extend(
@@ -335,31 +366,10 @@ impl View for Network {
                     }));
                     lines.extend(crate::views::plain(&ifaces::details(&ctx(sh), &i), FG));
                     lines.push(Line::from(""));
-                    lines.push(Line::from("s: set addresses   e: edit the file   a: add a configuration   x: remove it   u/d: up/down"));
+                    lines.push(Line::from("Enter or s: the settings window   e: edit the file   x: remove the configuration   u/d: up/down"));
                     return Act::Detail(format!("Interface {}", i.name), lines);
                 }
-                (KeyCode::Char('s'), Some(i)) => {
-                    return if i.owner == Owner::None {
-                        Act::info(format!("nothing configures {} yet: a adds a configuration ({})", i.name, self.net.default.label()))
-                    } else if !i.block.is_empty() {
-                        Act::warn(i.block.clone())
-                    } else if i.cfg.is_none() {
-                        Act::warn(format!("{}'s settings can't be read: {}", i.name, i.notes.join("; ")))
-                    } else {
-                        self.form(&i, "set")
-                    };
-                }
-                (KeyCode::Char('a'), Some(i)) => {
-                    return if i.owner != Owner::None {
-                        Act::info(format!("{} is configured by {}: s sets its addresses, e edits the file", i.name, i.owner.label()))
-                    } else if self.net.default == Owner::None {
-                        Act::warn("no network configuration tool found (netplan, NetworkManager, systemd-networkd or ifupdown)")
-                    } else if !i.block.is_empty() {
-                        Act::warn(i.block.clone())
-                    } else {
-                        self.form(&i, "add")
-                    };
-                }
+                (KeyCode::Char('a'), Some(i)) => return self.settings_window(&i),
                 (KeyCode::Char('e'), Some(i)) => {
                     return match ifaces::edit_target(&ctx(sh), &i) {
                         Ok((path, initial)) => {
@@ -450,6 +460,9 @@ impl View for Network {
 
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "none" {
+            return Err("nothing here can save interface settings: install netplan, NetworkManager, systemd-networkd or ifupdown, or edit the configuration by hand".into());
+        }
         if tag == "rule_edit" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             let old = self.editing_rule.clone().ok_or("the rule being edited is gone")?;
@@ -515,8 +528,8 @@ impl View for Network {
     fn chips(&self) -> Vec<Chip> {
         match self.sub {
             0 => vec![
-                Chip::button("⚙ Settings… (s)", KeyCode::Char('s')),
-                Chip::button("+ Configure… (a)", KeyCode::Char('a')),
+                Chip::button("⚙ Settings… (Enter)", KeyCode::Enter),
+                Chip::button("ℹ Info (i)", KeyCode::Char('i')),
                 Chip::button("✎ Edit file (e)", KeyCode::Char('e')),
                 Chip::button("▲ Up (u)", KeyCode::Char('u')),
                 Chip::button("▼ Down (d)", KeyCode::Char('d')),
@@ -541,7 +554,7 @@ impl View for Network {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
+            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down")],
             3 => vec![("e", "edit DNS settings"), ("r", "edit the routes' interface file")],
             5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
             _ => vec![],

@@ -240,7 +240,8 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 Everywhere: `1` to `9`, `0`, `-`, `=` jump to sections (or click them), `Tab` cycles, `←` and `→`
 step through a section's tabs (or click one; `v` also steps), `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End
-move (mouse wheel too), a click selects a row and a double click (or Enter) opens it, `R`
+move (mouse wheel too), a click selects a row (and shows its action bar right under it: the
+row's name and a button for each action; Esc hides it) and a double click (or Enter) opens it, `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
 quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest; remembered).
 Above every table a toolbar holds the filter box (click it or press `/`, type, Esc clears; each
@@ -268,12 +269,13 @@ third-party and suspicious ones, `b`/`u` block or unblock, `x` unloads, and the 
 LINUX column says whether it came with the kernel; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
 `/etc/ld.so.preload` off. In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
 file, `x` removes a local one, `t` turns a `*-available` file on or off; `c` runs the app's
-check and `r` reloads it from any of its views. In Network › Interfaces: `s` sets the IPv4
-settings in a form (Tab or arrows move between fields; DHCP or static are options to click or
+check and `r` reloads it from any of its views. In Network › Interfaces: Enter (or a double click, or `s`) opens the
+settings window for any interface, also one nothing configures yet (filled in from what it
+has now), `i` shows the details; the IPv4 settings form (Tab or arrows move between fields; DHCP or static are options to click or
 step with ← and →, and the address fields show only for static; Ctrl-U clears a field; Enter or
 the Preview button previews; F2 or the Edit file button opens the file behind it instead), `e`
 edits the file behind the interface, `a` configures an unconfigured one, `x` removes a
-configuration, `u`/`d` bring it up or down, Enter shows the details; in Rules, `n` adds a
+configuration, `u`/`d` bring it up or down; in Rules, `n` adds a
 firewall rule, `e` edits the selected one (the same form, filled in from the rule; the old rule
 is deleted and the new one added as one change, kept or rolled back together) and `x` deletes one. In Users: `n` adds an account (in Groups, a group), `x`
 deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`
