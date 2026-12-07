@@ -1,0 +1,1255 @@
+//! Common settings: a curated list of the kernel settings people change most (memory, files and
+//! limits, network, security, crashes, CPU), each with its value now, the kernel's documented
+//! default, what it does and where it is documented. Most are sysctls; a few live in /sys
+//! (transparent hugepages, the CPU governor). Changing one is a plan: sysctls through
+//! `security::set_sysctl_plan`, /sys files by writing them now and (kept) with a
+//! systemd-tmpfiles `w` line at boot.
+
+use crate::engine::{Plan, Step};
+use crate::fsys::Root;
+use crate::security::{self, Ctx};
+
+/// Where a setting lives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Source {
+    /// A kernel parameter under /proc/sys.
+    Sysctl(&'static str),
+    /// A /sys file whose content is the value, or its choices with the current one in [brackets].
+    /// `cpus` set: the same file in every CPU's directory (the path is cpu0's).
+    /// `id` names it in profiles.
+    Sysfs { id: &'static str, path: &'static str, choices: Option<&'static str>, cpus: bool },
+}
+
+/// One setting of the list.
+#[derive(Debug)]
+pub struct Knob {
+    /// The group it is shown under.
+    pub category: &'static str,
+    /// Its name in words.
+    pub name: &'static str,
+    pub source: Source,
+    /// The kernel's own default as documented or in its source (distributions often change it).
+    pub default: &'static str,
+    /// What upstream systemd's sysctl.d files set instead (50-default.conf, 50-pid-max.conf,
+    /// 50-coredump.conf); empty when it leaves the kernel's.
+    pub systemd: &'static str,
+    /// The values it takes, when it is one of a few.
+    pub choices: &'static [&'static str],
+    /// What it does, in a line.
+    pub about: &'static str,
+    /// What the values mean, or when to change it.
+    pub values: &'static str,
+    /// Where it is documented.
+    pub doc: &'static str,
+}
+
+const VM: &str = "https://docs.kernel.org/admin-guide/sysctl/vm.html";
+const KERNEL: &str = "https://docs.kernel.org/admin-guide/sysctl/kernel.html";
+const FS: &str = "https://docs.kernel.org/admin-guide/sysctl/fs.html";
+const NET: &str = "https://docs.kernel.org/admin-guide/sysctl/net.html";
+const IP: &str = "https://docs.kernel.org/networking/ip-sysctl.html";
+const THP: &str = "https://docs.kernel.org/admin-guide/mm/transhuge.html";
+const CPUFREQ: &str = "https://docs.kernel.org/admin-guide/pm/cpufreq.html";
+const INOTIFY: &str = "https://man7.org/linux/man-pages/man7/inotify.7.html";
+const YAMA: &str = "https://docs.kernel.org/admin-guide/LSM/Yama.html";
+
+/// The settings, in the order shown (by group).
+pub const KNOBS: &[Knob] = &[
+    // ---- memory
+    Knob {
+        category: "Memory",
+        name: "Swappiness",
+        source: Source::Sysctl("vm.swappiness"),
+        default: "60",
+        systemd: "",
+        choices: &[],
+        about: "how readily memory is swapped out rather than file cache dropped",
+        values: "0 to 200; lower keeps programs in RAM longer (10 is common on desktops and databases)",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Cache pressure",
+        source: Source::Sysctl("vm.vfs_cache_pressure"),
+        default: "100",
+        systemd: "",
+        choices: &[],
+        about: "how hard the kernel reclaims the directory and inode caches",
+        values: "below 100 keeps file names and metadata cached longer; above 100 frees them sooner",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Dirty data limit (%)",
+        source: Source::Sysctl("vm.dirty_ratio"),
+        default: "20",
+        systemd: "",
+        choices: &[],
+        about: "share of memory that unwritten data may fill before writers must wait",
+        values: "percent of available memory; lower means smaller write stalls on slow disks",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Background writeback (%)",
+        source: Source::Sysctl("vm.dirty_background_ratio"),
+        default: "10",
+        systemd: "",
+        choices: &[],
+        about: "share of memory of unwritten data at which flushing to disk starts",
+        values: "percent of available memory; keep it below the dirty data limit",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Overcommit",
+        source: Source::Sysctl("vm.overcommit_memory"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "whether programs may reserve more memory than exists",
+        values: "0 heuristic (refuses obvious overcommits), 1 always allow (Redis asks for it), 2 strict accounting",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Max memory maps",
+        source: Source::Sysctl("vm.max_map_count"),
+        default: "65530",
+        systemd: "",
+        choices: &[],
+        about: "how many memory areas one process may map",
+        values: "raise for Elasticsearch, OpenSearch and many games (262144 to 1048576)",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Panic when out of memory",
+        source: Source::Sysctl("vm.panic_on_oom"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "whether running out of memory panics the kernel instead of killing a process",
+        values: "0 kill a process (the OOM killer), 1 panic unless limited to a cgroup or node, 2 always panic",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Transparent huge pages",
+        source: Source::Sysfs { id: "transparent_hugepage", path: "/sys/kernel/mm/transparent_hugepage/enabled", choices: None, cpus: false },
+        default: "always (build option)",
+        systemd: "",
+        choices: &[],
+        about: "whether memory is backed by 2 MiB pages automatically",
+        values: "always, madvise (only where a program asks), never (some databases ask for never)",
+        doc: THP,
+    },
+    // ---- files and limits
+    Knob {
+        category: "Limits",
+        name: "Open files (system)",
+        source: Source::Sysctl("fs.file-max"),
+        default: "about 10% of RAM",
+        systemd: "",
+        choices: &[],
+        about: "the most file handles the whole system may have open",
+        values: "per-process limits (ulimit -n, LimitNOFILE=) usually bite first",
+        doc: FS,
+    },
+    Knob {
+        category: "Limits",
+        name: "File watches per user",
+        source: Source::Sysctl("fs.inotify.max_user_watches"),
+        default: "1% of RAM, 8192 to 1048576",
+        systemd: "",
+        choices: &[],
+        about: "how many files one user's programs may watch for changes",
+        values: "raise for IDEs, file sync and build watchers that report \"too many watches\" (524288)",
+        doc: INOTIFY,
+    },
+    Knob {
+        category: "Limits",
+        name: "Watchers per user",
+        source: Source::Sysctl("fs.inotify.max_user_instances"),
+        default: "128",
+        systemd: "",
+        choices: &[],
+        about: "how many inotify instances one user may create",
+        values: "raise when many programs each watch files (1024)",
+        doc: INOTIFY,
+    },
+    Knob {
+        category: "Limits",
+        name: "Highest process ID",
+        source: Source::Sysctl("kernel.pid_max"),
+        default: "32768, or 1024 per CPU",
+        systemd: "4194304",
+        choices: &[],
+        about: "process IDs wrap around after this; also caps how many can exist",
+        values: "up to 4194304 on 64-bit systems",
+        doc: KERNEL,
+    },
+    // ---- network
+    Knob {
+        category: "Network",
+        name: "IPv4 forwarding",
+        source: Source::Sysctl("net.ipv4.ip_forward"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1"],
+        about: "whether this machine routes IPv4 packets between interfaces",
+        values: "1 for routers, VPN servers, NAT and many container setups",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "IPv6 forwarding",
+        source: Source::Sysctl("net.ipv6.conf.all.forwarding"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1"],
+        about: "whether this machine routes IPv6 packets between interfaces",
+        values: "1 for routers; it also turns off accepting router advertisements unless accept_ra is 2",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "TCP congestion control",
+        source: Source::Sysctl("net.ipv4.tcp_congestion_control"),
+        default: "cubic (build option)",
+        systemd: "",
+        choices: &[],
+        about: "the algorithm TCP uses to pace sending",
+        values: "cubic, or bbr (often faster on long or lossy links; load tcp_bbr first); see net.ipv4.tcp_available_congestion_control",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "Default queueing",
+        source: Source::Sysctl("net.core.default_qdisc"),
+        default: "pfifo_fast",
+        systemd: "fq_codel",
+        choices: &["pfifo_fast", "fq_codel", "fq", "cake"],
+        about: "the packet queue new network interfaces get",
+        values: "fq_codel cuts latency under load; fq is the pair for bbr",
+        doc: NET,
+    },
+    Knob {
+        category: "Network",
+        name: "Ignore ping",
+        source: Source::Sysctl("net.ipv4.icmp_echo_ignore_all"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1"],
+        about: "whether IPv4 ping requests go unanswered",
+        values: "1 hides the host from ping, and breaks monitoring that relies on it",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "IPv6 off",
+        source: Source::Sysctl("net.ipv6.conf.all.disable_ipv6"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1"],
+        about: "whether IPv6 is turned off on every interface",
+        values: "1 turns it off on every interface and for new ones (writing all sets default too)",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "SYN cookies",
+        source: Source::Sysctl("net.ipv4.tcp_syncookies"),
+        default: "1",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "keeps accepting connections during a SYN flood",
+        values: "0 off, 1 when the queue overflows, 2 always",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "Connection backlog",
+        source: Source::Sysctl("net.core.somaxconn"),
+        default: "4096",
+        systemd: "",
+        choices: &[],
+        about: "the most connections waiting to be accepted on one listening socket",
+        values: "busy web and proxy servers raise it",
+        doc: NET,
+    },
+    Knob {
+        category: "Network",
+        name: "Local port range",
+        source: Source::Sysctl("net.ipv4.ip_local_port_range"),
+        default: "32768 60999",
+        systemd: "",
+        choices: &[],
+        about: "the ports outgoing connections pick from",
+        values: "two numbers, low and high; widen it for hosts making many outgoing connections",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "TCP Fast Open",
+        source: Source::Sysctl("net.ipv4.tcp_fastopen"),
+        default: "1",
+        systemd: "",
+        choices: &["0", "1", "2", "3"],
+        about: "sends data in the opening handshake to save a round trip",
+        values: "a bitmap: 1 outgoing, 2 incoming, 3 both, 0 off",
+        doc: IP,
+    },
+    // ---- security
+    Knob {
+        category: "Security",
+        name: "Magic SysRq keys",
+        source: Source::Sysctl("kernel.sysrq"),
+        default: "1 (build option)",
+        systemd: "16",
+        choices: &[],
+        about: "which Alt+SysRq emergency keys work (reboot, sync, kill...)",
+        values: "0 none, 1 all, or a sum of functions (16 sync, 32 remount read-only, 128 reboot...)",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Security",
+        name: "Restrict dmesg",
+        source: Source::Sysctl("kernel.dmesg_restrict"),
+        default: "0 (build option)",
+        systemd: "",
+        choices: &["0", "1"],
+        about: "whether only privileged users can read the kernel log",
+        values: "1 hides kernel messages (and the addresses in them) from ordinary users",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Security",
+        name: "Hide kernel addresses",
+        source: Source::Sysctl("kernel.kptr_restrict"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "whether kernel pointers in /proc and logs are hidden",
+        values: "0 shown (hashed), 1 hidden from users without CAP_SYSLOG, 2 hidden from everyone",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Security",
+        name: "ptrace scope",
+        source: Source::Sysctl("kernel.yama.ptrace_scope"),
+        default: "1",
+        systemd: "",
+        choices: &["0", "1", "2", "3"],
+        about: "who may attach a debugger to (and read the memory of) a process",
+        values: "0 any same-user process, 1 only its parents, 2 admins only, 3 nobody (until reboot)",
+        doc: YAMA,
+    },
+    Knob {
+        category: "Security",
+        name: "Unprivileged BPF",
+        source: Source::Sysctl("kernel.unprivileged_bpf_disabled"),
+        default: "2 (build option)",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "whether ordinary users may load BPF programs",
+        values: "0 allowed, 1 off until reboot, 2 off (an admin can turn it back on)",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Security",
+        name: "perf events",
+        source: Source::Sysctl("kernel.perf_event_paranoid"),
+        default: "2",
+        systemd: "",
+        choices: &["-1", "0", "1", "2"],
+        about: "what ordinary users may measure with perf",
+        values: "-1 everything, 0 no raw tracepoints, 1 no CPU-wide events, 2 own programs only",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Security",
+        name: "Protected symlinks",
+        source: Source::Sysctl("fs.protected_symlinks"),
+        default: "0",
+        systemd: "1",
+        choices: &["0", "1"],
+        about: "stops following other users' links in world-writable sticky folders (/tmp)",
+        values: "1 on; blocks a classic /tmp link race",
+        doc: FS,
+    },
+    Knob {
+        category: "Security",
+        name: "Protected hardlinks",
+        source: Source::Sysctl("fs.protected_hardlinks"),
+        default: "0",
+        systemd: "1",
+        choices: &["0", "1"],
+        about: "stops users hard-linking files they can't read and write",
+        values: "1 on",
+        doc: FS,
+    },
+    Knob {
+        category: "Security",
+        name: "Protected FIFOs",
+        source: Source::Sysctl("fs.protected_fifos"),
+        default: "0",
+        systemd: "1",
+        choices: &["0", "1", "2"],
+        about: "stops opening other users' FIFOs in world-writable sticky folders",
+        values: "0 off, 1 sticky world-writable folders, 2 group-writable ones too",
+        doc: FS,
+    },
+    Knob {
+        category: "Security",
+        name: "Protected regular files",
+        source: Source::Sysctl("fs.protected_regular"),
+        default: "0",
+        systemd: "1",
+        choices: &["0", "1", "2"],
+        about: "stops opening other users' files with O_CREAT in world-writable sticky folders",
+        values: "0 off, 1 sticky world-writable folders, 2 group-writable ones too",
+        doc: FS,
+    },
+    Knob {
+        category: "Security",
+        name: "Core dumps of setuid programs",
+        source: Source::Sysctl("fs.suid_dumpable"),
+        default: "0",
+        systemd: "2",
+        choices: &["0", "1", "2"],
+        about: "whether programs that changed privileges may dump core",
+        values: "0 no, 1 yes (debugging only: leaks secrets), 2 readable by root only",
+        doc: FS,
+    },
+    Knob {
+        category: "Security",
+        name: "Address randomization",
+        source: Source::Sysctl("kernel.randomize_va_space"),
+        default: "2",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "randomizes where stacks, libraries and the heap are placed (ASLR)",
+        values: "0 off, 1 stack, libraries and vDSO, 2 also the heap",
+        doc: KERNEL,
+    },
+    // ---- crashes
+    Knob {
+        category: "Crashes",
+        name: "Reboot after panic (s)",
+        source: Source::Sysctl("kernel.panic"),
+        default: "0",
+        systemd: "",
+        choices: &[],
+        about: "seconds to wait before rebooting after a kernel panic",
+        values: "seconds; 0 stays halted (to read the screen), below 0 reboots at once",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Crashes",
+        name: "Panic on oops",
+        source: Source::Sysctl("kernel.panic_on_oops"),
+        default: "0 (build option)",
+        systemd: "",
+        choices: &["0", "1"],
+        about: "whether a kernel oops (a bug) becomes a full panic",
+        values: "1 with Reboot after panic restarts a server rather than run on in a broken state",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Crashes",
+        name: "Core dump pattern",
+        source: Source::Sysctl("kernel.core_pattern"),
+        default: "core",
+        systemd: "|systemd-coredump",
+        choices: &[],
+        about: "where crashing programs' core dumps go",
+        values: "a file name pattern, or |program (systemd-coredump, apport, abrt take them so)",
+        doc: KERNEL,
+    },
+    // ---- power and CPU
+    Knob {
+        category: "CPU",
+        name: "CPU governor",
+        source: Source::Sysfs { id: "cpu_governor", path: "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", choices: Some("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"), cpus: true },
+        default: "kernel build",
+        systemd: "",
+        choices: &[],
+        about: "how CPU speed follows load (set on every CPU)",
+        values: "performance, powersave, schedutil, ondemand... (what the driver offers)",
+        doc: CPUFREQ,
+    },
+    Knob {
+        category: "CPU",
+        name: "NMI watchdog",
+        source: Source::Sysctl("kernel.nmi_watchdog"),
+        default: "1 (build option)",
+        systemd: "",
+        choices: &["0", "1"],
+        about: "detects CPUs stuck with interrupts off (hard lockups)",
+        values: "0 saves a little power on laptops and frees a perf counter",
+        doc: KERNEL,
+    },
+];
+
+impl Knob {
+    /// The name a profile uses for it: the sysctl key, or the /sys setting's id.
+    pub fn id(&self) -> &'static str {
+        match self.source {
+            Source::Sysctl(k) => k,
+            Source::Sysfs { id, .. } => id,
+        }
+    }
+
+    /// Where it lives, for the table: the sysctl key or the /sys path.
+    pub fn place(&self) -> String {
+        match self.source {
+            Source::Sysctl(k) => k.to_string(),
+            Source::Sysfs { path, cpus, .. } => if cpus { path.replace("/cpu0/", "/cpu*/") } else { path.to_string() },
+        }
+    }
+}
+
+/// The setting a profile line names (by sysctl key or /sys id; `-` and `_` and `/` and `.` in a
+/// sysctl key are the same thing).
+pub fn knob_by_id(id: &str) -> Option<usize> {
+    let n = |s: &str| s.trim().replace('/', ".").replace('-', "_").to_ascii_lowercase();
+    KNOBS.iter().position(|k| n(k.id()) == n(id))
+}
+
+/// The built-in profiles: name, what it is for, where the values come from, and the values.
+/// The tuned ones carry tuned's own values (profiles/NAME/tuned.conf at
+/// github.com/redhat-performance/tuned, master 7e72aef), for the settings this list has;
+/// "a|b|c" is tuned's "the first one this system offers". tuned's dirty_bytes=40% is the
+/// dirty ratio 40 (its vm plugin writes a percentage to dirty_ratio).
+pub const BUILTIN: &[(&str, &str, &str, &[(&str, &str)])] = &[
+    (
+        "throughput-performance",
+        "servers: throughput over power saving (tuned)",
+        "https://github.com/redhat-performance/tuned/blob/master/profiles/throughput-performance/tuned.conf",
+        &[("cpu_governor", "performance"), ("vm.swappiness", "10"), ("vm.dirty_ratio", "40"), ("vm.dirty_background_ratio", "10")],
+    ),
+    (
+        "latency-performance",
+        "low latency over power saving (tuned)",
+        "https://github.com/redhat-performance/tuned/blob/master/profiles/latency-performance/tuned.conf",
+        &[("cpu_governor", "performance"), ("vm.swappiness", "10"), ("vm.dirty_ratio", "10"), ("vm.dirty_background_ratio", "3")],
+    ),
+    (
+        "network-latency",
+        "low network latency: latency-performance plus no huge pages (tuned)",
+        "https://github.com/redhat-performance/tuned/blob/master/profiles/network-latency/tuned.conf",
+        &[
+            ("cpu_governor", "performance"),
+            ("vm.swappiness", "10"),
+            ("vm.dirty_ratio", "10"),
+            ("vm.dirty_background_ratio", "3"),
+            ("transparent_hugepage", "never"),
+            ("net.ipv4.tcp_fastopen", "3"),
+            ("kernel.nmi_watchdog", "0"),
+        ],
+    ),
+    (
+        "virtual-guest",
+        "virtual machines: throughput-performance with less swapping (tuned)",
+        "https://github.com/redhat-performance/tuned/blob/master/profiles/virtual-guest/tuned.conf",
+        &[("cpu_governor", "performance"), ("vm.swappiness", "30"), ("vm.dirty_ratio", "40"), ("vm.dirty_background_ratio", "10")],
+    ),
+    (
+        "balanced",
+        "desktops and general use: performance and power balanced (tuned)",
+        "https://github.com/redhat-performance/tuned/blob/master/profiles/balanced/tuned.conf",
+        &[("cpu_governor", "schedutil|ondemand|powersave")],
+    ),
+    (
+        "powersave",
+        "laptops on battery: saves power over speed (tuned)",
+        "https://github.com/redhat-performance/tuned/blob/master/profiles/powersave/tuned.conf",
+        &[("cpu_governor", "schedutil|conservative|powersave"), ("kernel.nmi_watchdog", "0")],
+    ),
+    (
+        "kernel-defaults",
+        "back to the kernel's documented defaults for memory and crash settings",
+        "https://docs.kernel.org/admin-guide/sysctl/vm.html",
+        &[
+            ("vm.swappiness", "60"),
+            ("vm.vfs_cache_pressure", "100"),
+            ("vm.dirty_ratio", "20"),
+            ("vm.dirty_background_ratio", "10"),
+            ("vm.overcommit_memory", "0"),
+            ("vm.panic_on_oom", "0"),
+            ("net.ipv4.tcp_fastopen", "1"),
+            ("kernel.panic", "0"),
+        ],
+    ),
+];
+
+/// The built-in profile suggested for this machine, as tuned-adm recommend picks (its
+/// recommend.conf: a VM gets virtual-guest, a server throughput-performance, anything else
+/// balanced). tuned tells a server by /etc/system-release-cpe; here a machine that doesn't boot
+/// to a desktop counts as one.
+pub fn recommended(f: &Facts) -> &'static str {
+    if f.virt.as_deref().is_some_and(|v| !matches!(v, "docker" | "podman" | "lxc" | "lxc-libvirt" | "systemd-nspawn" | "openvz" | "wsl" | "container-other")) {
+        "virtual-guest"
+    } else if !f.graphical && !f.battery {
+        "throughput-performance"
+    } else {
+        "balanced"
+    }
+}
+
+/// A profile value "a|b|c" (tuned's syntax): the first that this setting takes here, else the
+/// first.
+fn first_available(value: &str, choices: &[String]) -> String {
+    if !value.contains('|') {
+        return value.to_string();
+    }
+    let alts: Vec<&str> = value.split('|').map(str::trim).collect();
+    alts.iter().find(|a| choices.iter().any(|c| c == *a)).or(alts.first()).map(|s| s.to_string()).unwrap_or_default()
+}
+
+/// A setting as it is now.
+#[derive(Clone, Debug)]
+pub struct Row {
+    /// Its place in KNOBS.
+    pub knob: usize,
+    /// The value now; None when this system doesn't have it.
+    pub value: Option<String>,
+    /// The values it takes here (from the kernel's own list where there is one).
+    pub choices: Vec<String>,
+    /// The value set at boot and the file that sets it, when one does.
+    pub boot: Option<(String, String)>,
+}
+
+impl Row {
+    pub fn knob(&self) -> &'static Knob {
+        &KNOBS[self.knob]
+    }
+
+    /// Whether the value now differs from both the kernel's documented default and what
+    /// upstream systemd sets (false when the default depends on the build or the hardware).
+    pub fn changed(&self) -> bool {
+        let Some(v) = &self.value else { return false };
+        let k = self.knob();
+        // a default the kernel's build picks can't be told apart from a choice
+        if k.default.contains("build option") {
+            return false;
+        }
+        let d = k.default.trim().to_string();
+        let plain = |d: &str| !d.is_empty() && (d.split_whitespace().all(|w| w.parse::<i64>().is_ok()) || !d.contains(' '));
+        if !plain(&d) {
+            return false;
+        }
+        let sd = k.systemd;
+        let matches_systemd = !sd.is_empty() && (norm(v) == norm(sd) || (sd.starts_with('|') && v.starts_with('|') && v.contains(sd.trim_start_matches('|'))));
+        norm(v) != norm(&d) && !matches_systemd
+    }
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A /sys file's value and choices: "always [madvise] never" is madvise of three; a plain value
+/// has no choices of its own.
+pub fn parse_bracketed(s: &str) -> (String, Vec<String>) {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    match words.iter().find(|w| w.starts_with('[') && w.ends_with(']')) {
+        Some(w) => (w.trim_matches(|c| c == '[' || c == ']').to_string(), words.iter().map(|w| w.trim_matches(|c| c == '[' || c == ']').to_string()).collect()),
+        None => (norm(s), Vec::new()),
+    }
+}
+
+/// /etc/tmpfiles.d file that writes the /sys settings kept after reboot.
+pub const TMPFILES: &str = "/etc/tmpfiles.d/ctrlpanel-tuning.conf";
+
+/// The `w` lines of ctrlpanel's tmpfiles.d file: path to value.
+fn tmpfiles_lines(text: &str) -> std::collections::BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 7 && (f[0] == "w" || f[0] == "w+")).then(|| (f[1].to_string(), f[6..].join(" ")))
+        })
+        .collect()
+}
+
+/// Every setting with its value now (in KNOBS order).
+pub fn read(ctx: &Ctx) -> Vec<Row> {
+    let root: &Root = &ctx.root;
+    let kept = tmpfiles_lines(&ctx.file(TMPFILES).unwrap_or_default());
+    KNOBS
+        .iter()
+        .enumerate()
+        .map(|(i, k)| match k.source {
+            Source::Sysctl(key) => {
+                let value = security::sysctl_runtime(ctx, key);
+                let mut choices: Vec<String> = k.choices.iter().map(|c| c.to_string()).collect();
+                if key == "net.ipv4.tcp_congestion_control" {
+                    choices = security::sysctl_runtime(ctx, "net.ipv4.tcp_available_congestion_control").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
+                }
+                Row { knob: i, value, choices, boot: security::sysctl_persisted(ctx, key) }
+            }
+            Source::Sysfs { path, choices, .. } => {
+                let raw = root.read_string(path);
+                let (value, mut ch) = raw.as_deref().map(parse_bracketed).map_or((None, Vec::new()), |(v, c)| (Some(v), c));
+                if let Some(cp) = choices {
+                    ch = root.read_string(cp).map(|s| s.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
+                }
+                let boot = kept.iter().find(|(p, _)| p.as_str() == path || (path.contains("/cpu0/") && p.as_str() == path.replace("/cpu0/", "/cpu*/"))).map(|(_, v)| (v.clone(), TMPFILES.to_string()));
+                Row { knob: i, value, choices: ch, boot }
+            }
+        })
+        .collect()
+}
+
+/// The plan that sets one setting: now, and at boot when `keep`.
+pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, String> {
+    let k = row.knob();
+    let value = norm(value);
+    if !row.choices.is_empty() && !row.choices.iter().any(|c| *c == value) {
+        return Err(format!("{} takes one of: {}", k.name, row.choices.join(", ")));
+    }
+    match k.source {
+        Source::Sysctl(key) => security::set_sysctl_plan(ctx, key, &value, keep),
+        Source::Sysfs { path, cpus, .. } => {
+            // A /sys value is one word the kernel lists; anything else is refused before it
+            // reaches a shell.
+            if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return Err(format!("{} takes a single word", k.name));
+            }
+            let files: Vec<String> = if cpus {
+                let base = "/sys/devices/system/cpu";
+                let mut v: Vec<String> = ctx
+                    .root
+                    .list(base)
+                    .into_iter()
+                    .filter(|n| n.strip_prefix("cpu").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())))
+                    .map(|n| path.replace("/cpu0/", &format!("/{n}/")))
+                    .filter(|p| ctx.root.read_string(p).is_some())
+                    .collect();
+                v.sort();
+                v
+            } else {
+                vec![path.to_string()]
+            };
+            let old = row.value.clone().unwrap_or_default();
+            let mut plan = Plan::new(format!("Set {} = {value}{}", k.name, if keep { " (now and at boot)" } else { " (until reboot)" }), "kernel");
+            if old != value {
+                let script = "v=$1; shift; for f in \"$@\"; do printf '%s\\n' \"$v\" > \"$f\" || exit 1; done";
+                let argv = |v: &str| [vec!["sh".to_string(), "-c".into(), script.into(), "sh".into(), v.to_string()], files.clone()].concat();
+                plan.steps.push(Step::Run { argv: argv(&value), undo: (!old.is_empty()).then(|| argv(&old)) });
+            }
+            let mut kept = tmpfiles_lines(&ctx.file(TMPFILES).unwrap_or_default());
+            let line_path = if cpus { path.replace("/cpu0/", "/cpu*/") } else { path.to_string() };
+            let before = kept.clone();
+            if keep {
+                kept.insert(line_path, value.clone());
+            } else {
+                kept.remove(&line_path);
+            }
+            if kept != before {
+                let mut content = String::from(
+                    "# Managed by ctrlpanel: /sys settings from Kernel > Tuning, written at every boot by\n\
+                     # systemd-tmpfiles (tmpfiles.d(5), type w). Delete a line to stop setting it.\n",
+                );
+                for (p, v) in &kept {
+                    content.push_str(&format!("w {p} - - - - {v}\n"));
+                }
+                plan.steps.insert(0, Step::Write { path: TMPFILES.into(), content, mode: 0o644 });
+            }
+            if plan.steps.is_empty() {
+                return Err(format!("{} is {value} already", k.name));
+            }
+            Ok(plan)
+        }
+    }
+}
+
+/// Several settings in one plan (one preview, one rollback): each is built on the writes of the
+/// ones before it, and writes to one file become one write. Settings already at their value are
+/// skipped; it fails only when nothing would change, or a value is refused.
+pub fn set_many_plan(ctx: &Ctx, rows: &[Row], changes: &[(usize, String)], keep: bool, title: &str) -> Result<Plan, String> {
+    let mut plan = Plan::new(title.to_string(), "tuning");
+    let mut same = Vec::new();
+    for (knob, value) in changes {
+        let Some(row) = rows.iter().find(|r| r.knob == *knob) else { continue };
+        let value = &first_available(value, &row.choices);
+        let k = row.knob();
+        if row.value.is_none() {
+            plan.notes.push(format!("{}: not on this system, skipped", k.name));
+            continue;
+        }
+        if row.value.as_deref().map(norm) == Some(norm(value)) && (!keep || row.boot.as_ref().is_some_and(|(v, _)| norm(v) == norm(value))) {
+            same.push(k.name);
+            continue;
+        }
+        match set_plan(ctx, row, value, keep) {
+            Ok(p) => {
+                ctx.absorb(&p);
+                plan.steps.extend(p.steps);
+                plan.notes.extend(p.notes);
+            }
+            Err(e) if e.ends_with("already") => same.push(k.name),
+            Err(e) => return Err(e),
+        }
+    }
+    if !same.is_empty() {
+        plan.notes.push(format!("already set: {}", same.join(", ")));
+    }
+    if plan.steps.is_empty() {
+        return Err("every setting is at that value already".into());
+    }
+    Ok(security::coalesce(plan))
+}
+
+/// Where saved profiles are kept, one NAME.conf each.
+pub const PROFILE_DIR: &str = "/etc/ctrlpanel/profiles";
+
+/// A set of values for some of the settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    /// What it is for.
+    pub about: String,
+    /// Where its values come from (a URL), for the built-in ones.
+    pub source: String,
+    /// The file it is saved in; None for a built-in one.
+    pub path: Option<String>,
+    /// Setting (KNOBS index) and value.
+    pub values: Vec<(usize, String)>,
+    /// Lines that name no known setting.
+    pub unknown: Vec<String>,
+}
+
+/// A profile file: `# about: ...` and `# source: ...` comments, then `setting = value` lines.
+pub fn parse_profile(name: &str, path: Option<String>, text: &str) -> Profile {
+    let mut p = Profile { name: name.to_string(), about: String::new(), source: String::new(), path, values: Vec::new(), unknown: Vec::new() };
+    for line in text.lines().map(str::trim) {
+        if let Some(c) = line.strip_prefix('#') {
+            let c = c.trim();
+            if let Some(a) = c.strip_prefix("about:") {
+                p.about = a.trim().to_string();
+            } else if let Some(a) = c.strip_prefix("source:") {
+                p.source = a.trim().to_string();
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match knob_by_id(k) {
+            Some(i) => {
+                p.values.retain(|(j, _)| *j != i);
+                p.values.push((i, norm(v)));
+            }
+            None => p.unknown.push(k.trim().to_string()),
+        }
+    }
+    p
+}
+
+/// A profile's file content.
+pub fn render_profile(p: &Profile) -> String {
+    let mut s = format!("# ctrlpanel tuning profile: {}\n# about: {}\n", p.name, p.about);
+    if !p.source.is_empty() {
+        s.push_str(&format!("# source: {}\n", p.source));
+    }
+    s.push_str("# One setting per line: a sysctl key or transparent_hugepage / cpu_governor, = and the value.\n");
+    for (i, v) in &p.values {
+        s.push_str(&format!("{} = {v}\n", KNOBS[*i].id()));
+    }
+    s
+}
+
+/// A profile name that is safe as a file name: letters, digits, - and _, 1 to 40 of them.
+pub fn valid_profile_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The built-in profiles, then the saved ones (sorted by name).
+pub fn profiles(ctx: &Ctx) -> Vec<Profile> {
+    let mut v: Vec<Profile> = BUILTIN.iter().map(|(name, about, source, vals)| Profile {
+        name: name.to_string(),
+        about: about.to_string(),
+        source: source.to_string(),
+        path: None,
+        values: vals.iter().filter_map(|(k, val)| knob_by_id(k).map(|i| (i, val.to_string()))).collect(),
+        unknown: Vec::new(),
+    }).collect();
+    let mut saved: Vec<Profile> = ctx
+        .root
+        .list(PROFILE_DIR)
+        .into_iter()
+        .filter_map(|f| f.strip_suffix(".conf").map(str::to_string))
+        .filter(|n| valid_profile_name(n))
+        .filter_map(|n| {
+            let path = format!("{PROFILE_DIR}/{n}.conf");
+            ctx.file(&path).map(|t| parse_profile(&n, Some(path), &t))
+        })
+        .collect();
+    saved.sort_by(|a, b| a.name.cmp(&b.name));
+    v.extend(saved);
+    v
+}
+
+/// Save the current values of every setting this system has as profile `name`.
+pub fn save_profile_plan(rows: &[Row], name: &str, about: &str) -> Result<Plan, String> {
+    if !valid_profile_name(name) {
+        return Err("a profile name is letters, digits, - and _ (at most 40)".into());
+    }
+    let p = Profile {
+        name: name.to_string(),
+        about: if about.is_empty() { "saved from this system's values".into() } else { about.to_string() },
+        source: String::new(),
+        path: None,
+        values: rows.iter().filter_map(|r| r.value.clone().map(|v| (r.knob, v))).collect(),
+        unknown: Vec::new(),
+    };
+    let path = format!("{PROFILE_DIR}/{name}.conf");
+    let mut plan = Plan::new(format!("Save tuning profile {name}"), "tuning");
+    plan.steps.push(Step::Mkdir { path: "/etc/ctrlpanel".into(), mode: 0o755 });
+    plan.steps.push(Step::Mkdir { path: PROFILE_DIR.into(), mode: 0o755 });
+    plan.steps.push(Step::Write { path, content: render_profile(&p), mode: 0o644 });
+    Ok(plan)
+}
+
+/// Apply a profile: every setting it names that differs, in one plan.
+pub fn apply_profile_plan(ctx: &Ctx, rows: &[Row], p: &Profile, keep: bool) -> Result<Plan, String> {
+    let mut plan = set_many_plan(ctx, rows, &p.values, keep, &format!("Apply tuning profile {}{}", p.name, if keep { " (now and at boot)" } else { " (until reboot)" }))?;
+    if !p.unknown.is_empty() {
+        plan.notes.push(format!("not known here, skipped: {}", p.unknown.join(", ")));
+    }
+    Ok(plan)
+}
+
+/// What the suggestions look at: which programs run, the hardware, the kind of machine.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    /// Running programs' names (/proc/PID/comm).
+    pub procs: std::collections::BTreeSet<String>,
+    /// Programs installed (found on PATH or as a desktop app).
+    pub installed: std::collections::BTreeSet<String>,
+    /// A battery is present (a laptop).
+    pub battery: bool,
+    /// The virtualization, when inside a VM or container (systemd-detect-virt).
+    pub virt: Option<String>,
+    /// Boots to a desktop (default target graphical.target).
+    pub graphical: bool,
+    /// TCP uses BBR.
+    pub bbr: bool,
+}
+
+impl Facts {
+    /// What a running system shows.
+    pub fn gather(root: &Root) -> Facts {
+        let mut f = Facts::default();
+        for pid in root.list("/proc").into_iter().filter(|n| n.chars().all(|c| c.is_ascii_digit())) {
+            if let Some(c) = root.read_string(&format!("/proc/{pid}/comm")) {
+                f.procs.insert(c.trim().to_string());
+            }
+        }
+        for b in root.list("/sys/class/power_supply") {
+            if root.read_string(&format!("/sys/class/power_supply/{b}/type")).is_some_and(|t| t.trim() == "Battery") {
+                f.battery = true;
+            }
+        }
+        if root.is_real() && crate::util::which("systemd-detect-virt") {
+            let o = crate::util::run(&["systemd-detect-virt"]);
+            let v = o.out.trim().to_string();
+            if !v.is_empty() && v != "none" {
+                f.virt = Some(v);
+            }
+        }
+        if root.is_real() && crate::util::which("systemctl") {
+            f.graphical = crate::util::run(&["systemctl", "get-default"]).out.trim() == "graphical.target";
+        }
+        f.bbr = root.read_string("/proc/sys/net/ipv4/tcp_congestion_control").is_some_and(|v| v.trim() == "bbr");
+        // the search engines run as java: their install folders tell they are here
+        for (name, dir) in [("elasticsearch", "/usr/share/elasticsearch"), ("opensearch", "/usr/share/opensearch")] {
+            if root.stat(dir).is_some_and(|m| m.is_dir) {
+                f.installed.insert(name.to_string());
+            }
+        }
+        for b in ["code", "codium", "idea", "pycharm", "webstorm", "goland", "clion", "rider", "phpstorm", "steam", "lutris", "heroic", "docker", "podman", "kubelet", "redis-server", "mongod", "elasticsearch", "opensearch", "postgres", "mysqld", "mariadbd", "nginx", "haproxy", "wg"] {
+            if root.is_real() && crate::util::which(b) {
+                f.installed.insert(b.to_string());
+            }
+        }
+        f
+    }
+
+    /// Whether any of these programs runs (or, with `installed`, is installed).
+    pub fn any(&self, names: &[&str], installed: bool) -> Option<String> {
+        names.iter().find(|n| self.procs.contains(**n) || (installed && self.installed.contains(**n))).map(|n| n.to_string())
+    }
+}
+
+/// A suggested value for a setting, with why and the source of the advice.
+#[derive(Clone, Debug)]
+pub struct Suggestion {
+    pub knob: usize,
+    pub want: String,
+    pub why: String,
+    pub source: String,
+}
+
+/// The suggestions for this system: each fires on evidence (a program that runs, a battery...)
+/// and cites the advice it follows. Settings already at the suggested value are left out.
+pub fn suggest(rows: &[Row], f: &Facts) -> Vec<Suggestion> {
+    let mut out: Vec<Suggestion> = Vec::new();
+    let mut add = |id: &str, want: &str, why: String, source: &str, cmp: Cmp| {
+        let Some(i) = knob_by_id(id) else { return };
+        let Some(row) = rows.iter().find(|r| r.knob == i) else { return };
+        let Some(now) = &row.value else { return };
+        let num = |s: &str| s.trim().parse::<i64>().ok();
+        let met = match cmp {
+            Cmp::Eq => norm(now) == norm(want),
+            Cmp::AtLeast => num(now).zip(num(want)).is_none_or(|(a, b)| a >= b),
+            Cmp::AtMost => num(now).zip(num(want)).is_none_or(|(a, b)| a <= b),
+            Cmp::Unless(bad) => norm(now) != bad,
+        };
+        if !met && !out.iter().any(|s| s.knob == i) {
+            out.push(Suggestion { knob: i, want: want.to_string(), why, source: source.to_string() });
+        }
+    };
+    for r in RULES {
+        if let Some(why) = (r.when)(f) {
+            add(r.id, r.want, why, r.source, r.cmp);
+        }
+    }
+    out
+}
+
+/// How a rule's value is met: the same value; at least or at most that number (a limit is only
+/// ever raised, never lowered); or anything but one value (which is when it fires).
+#[derive(Clone, Copy, Debug)]
+pub enum Cmp {
+    Eq,
+    AtLeast,
+    AtMost,
+    Unless(&'static str),
+}
+
+/// A suggestion rule: when it applies (and why, in words), the setting and value, and the
+/// advice it follows.
+pub struct Rule {
+    pub id: &'static str,
+    pub want: &'static str,
+    pub cmp: Cmp,
+    pub when: fn(&Facts) -> Option<String>,
+    pub source: &'static str,
+}
+
+/// The rules, most specific first (the first rule for a setting wins). Each fires only on
+/// evidence of the software whose advice it follows: advice conflicts between programs
+/// (overcommit 1 for Redis and Kubernetes, 2 for PostgreSQL; huge pages off for Redis, on for
+/// MongoDB 8), so nothing is suggested for software that isn't here.
+pub const RULES: &[Rule] = &[
+    // Kubernetes nodes route pod traffic
+    Rule {
+        id: "net.ipv4.ip_forward",
+        want: "1",
+        cmp: Cmp::Eq,
+        when: |f| f.any(&["kubelet"], false).map(|_| "kubelet runs: Kubernetes nodes forward IPv4 between pods (most CNIs set this, some don't)".into()),
+        source: "https://kubernetes.io/docs/setup/production-environment/container-runtimes/",
+    },
+    // Redis: background saves fork, and fail without overcommit
+    Rule {
+        id: "vm.overcommit_memory",
+        want: "1",
+        cmp: Cmp::Eq,
+        when: |f| f.any(&["redis-server", "kubelet"], false).map(|p| if p == "kubelet" { "kubelet runs: it expects overcommit 1 (setupKernelTunables)".to_string() } else { "Redis runs: without overcommit a background save (fork) can fail".to_string() }),
+        source: "https://redis.io/docs/latest/operate/oss_and_stack/management/admin/",
+    },
+    // PostgreSQL on a dedicated host (not with Redis, MongoDB or Kubernetes, which want 1)
+    Rule {
+        id: "vm.overcommit_memory",
+        want: "2",
+        cmp: Cmp::Eq,
+        when: |f| (f.any(&["postgres"], false).is_some() && f.any(&["redis-server", "mongod", "kubelet"], false).is_none() && !f.graphical).then(|| "PostgreSQL runs on what looks like a dedicated server: strict overcommit keeps the OOM killer off the postmaster".into()),
+        source: "https://www.postgresql.org/docs/current/kernel-resources.html#LINUX-MEMORY-OVERCOMMIT",
+    },
+    Rule {
+        id: "transparent_hugepage",
+        want: "madvise",
+        cmp: Cmp::Unless("always"),
+        when: |f| f.any(&["redis-server"], false).map(|_| "Redis runs with huge pages always on: latency spikes and memory use on fork (Redis asks for madvise or never)".into()),
+        source: "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/",
+    },
+    Rule {
+        id: "net.core.somaxconn",
+        want: "511",
+        cmp: Cmp::AtLeast,
+        when: |f| f.any(&["redis-server"], false).map(|_| "Redis runs: its tcp-backlog (511) is cut down to somaxconn".into()),
+        source: "https://github.com/redis/redis/blob/unstable/redis.conf",
+    },
+    // search engines map many files
+    Rule {
+        id: "vm.max_map_count",
+        want: "1048576",
+        cmp: Cmp::AtLeast,
+        when: |f| f.any(&["elasticsearch"], true).map(|_| "Elasticsearch is here: it maps many index files (Elastic recommends 1048576 or more)".into()),
+        source: "https://www.elastic.co/docs/deploy-manage/deploy/self-managed/vm-max-map-count",
+    },
+    Rule {
+        id: "vm.max_map_count",
+        want: "262144",
+        cmp: Cmp::AtLeast,
+        when: |f| f.any(&["opensearch"], true).map(|_| "OpenSearch is here: its bootstrap check wants at least 262144".into()),
+        source: "https://docs.opensearch.org/latest/install-and-configure/install-opensearch/index/",
+    },
+    Rule {
+        id: "vm.max_map_count",
+        want: "131060",
+        cmp: Cmp::AtLeast,
+        when: |f| f.any(&["mongod"], false).map(|_| "MongoDB runs: its checklist starts large systems at 131060".into()),
+        source: "https://www.mongodb.com/docs/manual/administration/production-checklist-operations/",
+    },
+    Rule {
+        id: "vm.max_map_count",
+        want: "1048576",
+        cmp: Cmp::AtLeast,
+        when: |f| f.any(&["steam", "steamwebhelper", "lutris", "heroic"], true).map(|_| "games are installed: some Windows games under Proton or Wine crash below it (Fedora, Ubuntu and Arch now ship 1048576)".into()),
+        source: "https://archlinux.org/news/increasing-the-default-vmmax_map_count-value/",
+    },
+    Rule {
+        id: "vm.swappiness",
+        want: "1",
+        cmp: Cmp::AtMost,
+        when: |f| f.any(&["mongod"], false).map(|_| "MongoDB runs: its production notes ask for swappiness 1 (or 0)".into()),
+        source: "https://www.mongodb.com/docs/manual/administration/production-notes/",
+    },
+    Rule {
+        id: "vm.swappiness",
+        want: "1",
+        cmp: Cmp::AtMost,
+        when: |f| f.any(&["elasticsearch"], true).map(|_| "Elasticsearch is here: swapping hurts its performance and stability (Elastic: swap off, or swappiness 1)".into()),
+        source: "https://www.elastic.co/docs/deploy-manage/deploy/self-managed/setup-configuration-memory",
+    },
+    // editors and IDEs watch whole projects (5.11+ kernels scale the limit already: only raise)
+    Rule {
+        id: "fs.inotify.max_user_watches",
+        want: "524288",
+        cmp: Cmp::AtLeast,
+        when: |f| f.any(&["code", "codium", "idea", "pycharm", "webstorm", "goland", "clion", "rider", "phpstorm"], true).map(|p| format!("{p} is here: large projects run out of file watches (VS Code asks for 524288)")),
+        source: "https://code.visualstudio.com/docs/setup/linux",
+    },
+    // laptops: the hard-lockup detector costs power
+    Rule {
+        id: "kernel.nmi_watchdog",
+        want: "0",
+        cmp: Cmp::Eq,
+        when: |f| (f.battery && f.virt.is_none()).then(|| "a laptop: the NMI watchdog wakes the CPU (powertop and TLP turn it off)".into()),
+        source: "https://linrunner.de/tlp/settings/kernel.html",
+    },
+    // unattended servers come back after a panic
+    Rule {
+        id: "kernel.panic",
+        want: "10",
+        cmp: Cmp::AtLeast,
+        when: |f| (!f.graphical && !f.battery).then(|| "a server: after a kernel panic it stays halted until someone resets it; 10 reboots it after 10 s (as Kubernetes nodes do)".into()),
+        source: "https://docs.kernel.org/admin-guide/sysctl/kernel.html",
+    },
+    // BBR paces best with fq on busy servers
+    Rule {
+        id: "net.core.default_qdisc",
+        want: "fq",
+        cmp: Cmp::Eq,
+        when: |f| (f.bbr && !f.graphical).then(|| "TCP uses bbr: Google's BBR notes say fq performs better on loaded servers".into()),
+        source: "https://github.com/google/bbr/blob/master/Documentation/bbr-quick-start.md",
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bracketed_values() {
+        assert_eq!(parse_bracketed("always [madvise] never\n"), ("madvise".to_string(), vec!["always".into(), "madvise".into(), "never".into()]));
+        assert_eq!(parse_bracketed("schedutil\n"), ("schedutil".to_string(), vec![]));
+    }
+
+    #[test]
+    fn every_knob_is_well_formed() {
+        let mut names = std::collections::BTreeSet::new();
+        for k in KNOBS {
+            assert!(names.insert(k.name), "duplicate {}", k.name);
+            assert!(k.doc.starts_with("https://"), "{}", k.name);
+            assert!(k.choices.len() <= 6, "{}: too many choices for the form", k.name);
+            if !k.choices.is_empty() && k.default.chars().all(|c| c.is_ascii_digit()) {
+                assert!(k.choices.contains(&k.default), "{}: default not among the choices", k.name);
+            }
+        }
+    }
+
+    #[test]
+    fn profile_round_trip() {
+        let p = parse_profile("web", None, "# about: front end\n# source: https://x\nvm.swappiness = 10\nnet/core/somaxconn=8192\ntransparent_hugepage = madvise\nbogus.key = 1\n");
+        assert_eq!(p.about, "front end");
+        assert_eq!(p.unknown, vec!["bogus.key".to_string()]);
+        assert_eq!(p.values.len(), 3);
+        let again = parse_profile("web", None, &render_profile(&p));
+        assert_eq!(again.values, p.values);
+        assert!(valid_profile_name("db-1_x") && !valid_profile_name("../x") && !valid_profile_name(""));
+        assert_eq!(first_available("schedutil|ondemand|powersave", &["performance".into(), "powersave".into()]), "powersave");
+        assert_eq!(first_available("schedutil|ondemand", &[]), "schedutil");
+        // every built-in value names a known setting
+        for (name, _, src, vals) in BUILTIN {
+            assert!(src.starts_with("https://"), "{name}");
+            for (k, _) in *vals {
+                assert!(knob_by_id(k).is_some(), "{name}: {k}");
+            }
+        }
+        let f = Facts { virt: Some("kvm".into()), ..Facts::default() };
+        assert_eq!(recommended(&f), "virtual-guest");
+        assert_eq!(recommended(&Facts { virt: Some("docker".into()), ..Facts::default() }), "throughput-performance");
+        assert_eq!(recommended(&Facts { graphical: true, ..Facts::default() }), "balanced");
+    }
+
+    fn row(id: &str, v: &str) -> Row {
+        Row { knob: knob_by_id(id).unwrap(), value: Some(v.into()), choices: vec![], boot: None }
+    }
+
+    #[test]
+    fn suggestions_fire_on_evidence_only() {
+        let rows = vec![row("vm.overcommit_memory", "0"), row("transparent_hugepage", "always"), row("vm.max_map_count", "65530"), row("fs.inotify.max_user_watches", "1048576"), row("kernel.panic", "0"), row("kernel.nmi_watchdog", "1"), row("vm.swappiness", "60")];
+        // a desktop with nothing special: nothing
+        let desk = Facts { graphical: true, ..Facts::default() };
+        assert!(suggest(&rows, &desk).is_empty(), "{:?}", suggest(&rows, &desk));
+        // Redis: overcommit 1 and huge pages off always
+        let mut f = desk.clone();
+        f.procs.insert("redis-server".into());
+        let s = suggest(&rows, &f);
+        let got: Vec<(&str, &str)> = s.iter().map(|x| (KNOBS[x.knob].id(), x.want.as_str())).collect();
+        assert_eq!(got, [("vm.overcommit_memory", "1"), ("transparent_hugepage", "madvise")]);
+        // PostgreSQL with Redis: no overcommit 2 (they conflict)
+        f.procs.insert("postgres".into());
+        f.graphical = false;
+        assert!(suggest(&rows, &f).iter().all(|x| x.want != "2"));
+        // an IDE on a 5.11+ kernel that already allows 1048576: never lowered
+        let mut ide = desk.clone();
+        ide.installed.insert("code".into());
+        assert!(suggest(&rows, &ide).is_empty());
+        // a laptop: NMI watchdog off; not in a VM
+        let lap = Facts { graphical: true, battery: true, ..Facts::default() };
+        assert_eq!(suggest(&rows, &lap).len(), 1);
+        let vm = Facts { battery: true, graphical: true, virt: Some("kvm".into()), ..Facts::default() };
+        assert!(suggest(&rows, &vm).is_empty());
+        // a server: reboot after a panic
+        let srv = Facts::default();
+        assert!(suggest(&rows, &srv).iter().any(|x| KNOBS[x.knob].id() == "kernel.panic" && x.want == "10"));
+        // games: the map count is raised
+        let mut g = desk.clone();
+        g.installed.insert("steam".into());
+        assert_eq!(suggest(&rows, &g).iter().map(|x| x.want.as_str()).collect::<Vec<_>>(), ["1048576"]);
+        for r in RULES {
+            assert!(knob_by_id(r.id).is_some() && r.source.starts_with("https://"), "{}", r.id);
+        }
+    }
+
+    #[test]
+    fn tmpfiles_round_trip() {
+        let m = tmpfiles_lines("# x\nw /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\nw /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor - - - - performance\nd /run/x 0755 root root -\n");
+        assert_eq!(m.get("/sys/kernel/mm/transparent_hugepage/enabled").map(String::as_str), Some("madvise"));
+        assert_eq!(m.len(), 2);
+    }
+}

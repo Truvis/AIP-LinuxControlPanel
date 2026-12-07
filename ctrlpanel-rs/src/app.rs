@@ -888,13 +888,14 @@ impl App {
             }
             return;
         }
-        // 1-9, 0, - and = jump to the first twelve sections, which are the fixed ones; apps are
+        // 1-9, 0, -, = and + jump to the fixed sections; apps are
         // reached with Tab or a click.
         let idx = match k.code {
             KeyCode::Char(c @ '1'..='9') => Some(c as usize - '1' as usize),
             KeyCode::Char('0') => Some(9),
             KeyCode::Char('-') => Some(10),
             KeyCode::Char('=') => Some(11),
+            KeyCode::Char('+') => Some(crate::views::TUNING),
             _ => None,
         };
         if let Some(i) = idx
@@ -1513,7 +1514,7 @@ impl App {
     /// The section list with each one's key and badge, scrolled to keep the current section in
     /// view; the discovered apps follow an "Apps" separator.
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        const KEYS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+        const KEYS: [&str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+"];
         let w = area.width.saturating_sub(2) as usize;
         let rows = self.side_rows();
         let height = area.height.saturating_sub(2) as usize;

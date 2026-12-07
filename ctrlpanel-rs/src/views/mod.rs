@@ -26,6 +26,8 @@ mod startup;
 mod storage;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
+// Tuning: common kernel settings, suggestions for this machine, profiles
+mod tuning;
 
 use ratatui::text::{Line, Span};
 
@@ -44,6 +46,8 @@ pub const USERS: usize = 7;
 pub const PACKAGES: usize = 8;
 /// Security's place in `all`.
 pub const SECURITY: usize = 9;
+/// Tuning's place in `all`.
+pub const TUNING: usize = 12;
 
 /// The fixed sections, in the order of the section bar; the constants above must stay in step
 /// with it.
@@ -61,6 +65,7 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(security::Security::new(sh)),
         Box::new(kernel::Kernel::default()),
         Box::new(cleanup::Cleanup::default()),
+        Box::new(tuning::Tuning::default()),
     ]
 }
 

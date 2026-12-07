@@ -768,7 +768,7 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
 
 /// Several writes to one path become one write (the final content, at the first position),
 /// and repeated validation steps run once.
-fn coalesce(mut plan: Plan) -> Plan {
+pub fn coalesce(mut plan: Plan) -> Plan {
     let mut out: Vec<Step> = Vec::new();
     let mut first: HashMap<String, usize> = HashMap::new();
     for s in plan.steps.drain(..) {
@@ -1054,7 +1054,7 @@ pub fn set_sysctl_plan(ctx: &Ctx, key: &str, value: &str, persist: bool) -> Resu
         let mut entries = parse_sysctl_file(&ctx.file(SYSCTL_CUSTOM).unwrap_or_default());
         entries.insert(key.to_string(), value.clone());
         let mut content = String::from(
-            "# Managed by ctrlpanel: kernel parameters set by hand in Kernel > sysctl.\n\
+            "# Managed by ctrlpanel: kernel parameters set in Kernel > sysctl or Tuning.\n\
              # The name sorts last (99-zzz-), so these values win at boot.\n\
              # Delete a line, or roll the change back in ctrlpanel, to return to the default.\n",
         );
