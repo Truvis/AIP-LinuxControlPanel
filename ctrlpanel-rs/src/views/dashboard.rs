@@ -44,6 +44,10 @@ struct Info {
     logins: Option<usize>,
     /// The newest package changes from the package manager's log.
     pkg_changes: Vec<Change>,
+    /// Who is logged in now, and what runs on each terminal.
+    sessions: Vec<crate::sys::users::Session>,
+    /// The newest logins (last), newest first.
+    recent_logins: Vec<String>,
 }
 
 /// The slowest facts, loaded on the first visit and every 30 minutes: SMART (smartctl opens
@@ -192,12 +196,68 @@ impl Dashboard {
             ]));
         }
         if lines.is_empty() {
-            lines.push(Line::from(Span::styled("No temperature sensors: /sys/class/hwmon is empty.", fg(MUTED))));
-            lines.push(Line::from(Span::styled("Normal in a VM. On hardware, load the sensor driver", fg(DIM))));
-            lines.push(Line::from(Span::styled("(SATA drives: modprobe drivetemp) or install smartmontools.", fg(DIM))));
+            lines.push(Line::from(Span::styled("No sensors (normal in a VM).", fg(MUTED))));
+            lines.push(Line::from(Span::styled("On hardware: load the sensor", fg(DIM))));
+            lines.push(Line::from(Span::styled("driver (SATA: modprobe", fg(DIM))));
+            lines.push(Line::from(Span::styled("drivetemp) or install", fg(DIM))));
+            lines.push(Line::from(Span::styled("smartmontools.", fg(DIM))));
         }
-        let title = if smart_bad > 0 { format!("Temperatures and drive health · {smart_bad} FAILING") } else { "Temperatures and drive health".to_string() };
+        let title = if smart_bad > 0 { format!("Temperatures · {smart_bad} drive(s) FAILING") } else { "Temperatures and drives".to_string() };
         f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
+    }
+
+    /// Who is logged in now: user, terminal, where from, idle time, and what runs in the
+    /// foreground on that terminal. A click opens Users at Recent logins.
+    fn draw_sessions(&self, f: &mut Frame, area: Rect) {
+        let inner = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 1 });
+        hit(inner, Hit::Open(USERS, 4));
+        let lines: Vec<Line> = match &self.info {
+            Some(i) if i.sessions.is_empty() => vec![Line::from(Span::styled("nobody is logged in on a terminal", fg(MUTED)))],
+            Some(i) => i
+                .sessions
+                .iter()
+                .take(inner.height as usize)
+                .map(|x| {
+                    let idle = match x.idle.as_str() {
+                        "." => "active".to_string(),
+                        "old" => "idle 1d+".to_string(),
+                        t => format!("idle {t}"),
+                    };
+                    let from = if x.from.is_empty() { "local".to_string() } else { x.from.clone() };
+                    Line::from(vec![
+                        Span::styled(format!("{:<9}", crate::util::ellipsize(&x.user, 9)), bold(if x.user == "root" { YELLOW } else { FG })),
+                        Span::styled(format!("{:<7}", x.line), fg(DIM)),
+                        Span::styled(format!("{:<16}", crate::util::ellipsize(&from, 15)), fg(CYAN)),
+                        Span::styled(format!("{:<10}", idle), fg(if x.idle == "." { GREEN } else { MUTED })),
+                        Span::styled(crate::util::ellipsize(if x.doing.is_empty() { "-" } else { &x.doing }, 40), fg(FG)),
+                    ])
+                })
+                .collect(),
+            None => vec![],
+        };
+        let n = self.info.as_ref().map_or(0, |i| i.sessions.len());
+        f.render_widget(Paragraph::new(lines).block(block(&format!("Logged in now · {n}"), false)), area);
+    }
+
+    /// The newest logins from the login records, newest first. A click opens Users.
+    fn draw_logins(&self, f: &mut Frame, area: Rect) {
+        let inner = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 1 });
+        hit(inner, Hit::Open(USERS, 4));
+        let lines: Vec<Line> = match &self.info {
+            Some(i) if i.recent_logins.is_empty() => vec![Line::from(Span::styled("no login history", fg(MUTED)))],
+            Some(i) => i
+                .recent_logins
+                .iter()
+                .take(inner.height as usize)
+                .map(|l| {
+                    // still-open sessions stand out
+                    let open = l.contains("still logged in");
+                    Line::from(Span::styled(l.split_whitespace().collect::<Vec<_>>().join(" "), fg(if open { GREEN } else { FG })))
+                })
+                .collect(),
+            None => vec![],
+        };
+        f.render_widget(Paragraph::new(lines).block(block("Recent logins", false)), area);
     }
 
     /// ctrlpanel's own changes and the package manager's, newest first; a click on one opens
@@ -250,6 +310,9 @@ impl View for Dashboard {
             problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true }).unwrap_or_default(),
             logins: crate::sys::users::failed_logins().ok().map(|v| v.iter().map(|f| f.count).sum()),
             pkg_changes: packages::recent_changes(fam, 20),
+            sessions: crate::sys::users::sessions(),
+            // last's own lines, without the reboot pseudo-user and the closing "wtmp begins" line
+            recent_logins: crate::sys::users::last_logins().into_iter().filter(|l| !l.starts_with("reboot") && !l.contains("wtmp begins") && !l.trim().is_empty()).take(20).collect(),
         });
     }
 
@@ -384,12 +447,15 @@ impl View for Dashboard {
         f.render_widget(Sparkline::default().data(&rx).style(fg(GREEN)), r1);
         f.render_widget(Sparkline::default().data(&tx).style(fg(PURPLE)), r2);
 
-        // Below: disks and temperatures, then recent changes and recent errors.
+        // Below, two rows of three: disks, temperatures, who is logged in; recent changes, recent
+        // logins, recent errors.
         let [upper, lower] = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(bottom);
-        let [bottom, heat] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(upper);
-        let [recent, problems] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(lower);
+        let [bottom, heat, who] = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(28), Constraint::Percentage(32)]).areas(upper);
+        let [recent, logins, problems] = Layout::horizontal([Constraint::Percentage(36), Constraint::Percentage(30), Constraint::Percentage(34)]).areas(lower);
         self.draw_temps(f, heat);
         self.draw_changes(f, recent);
+        self.draw_sessions(f, who);
+        self.draw_logins(f, logins);
         let errs: Vec<Line> = match &self.info {
             Some(i) if i.problems.is_empty() => vec![Line::from(Span::styled("no errors logged since boot", fg(GREEN)))],
             Some(i) => i
@@ -408,6 +474,8 @@ impl View for Dashboard {
             None => vec![],
         };
         f.render_widget(Paragraph::new(errs).block(block("Recent errors (journal, this boot)", false)), problems);
+        // the bar takes what the panel has left after the name, the percentage and the free space
+        let bw = (bottom.width as usize).saturating_sub(2 + 18 + 7 + 15).clamp(4, 24);
         let lines: Vec<Line> = self
             .disks
             .iter()
@@ -415,10 +483,9 @@ impl View for Dashboard {
             .map(|m| {
                 let p = if m.size > 0 { 100.0 * m.used as f64 / m.size as f64 } else { 0.0 };
                 Line::from(vec![
-                    Span::styled(format!("{:<22}", crate::util::ellipsize(&m.target, 22)), fg(FG)),
-                    Span::styled(format!("{:<6}", m.fstype), fg(DIM)),
-                    Span::styled(bar(p / 100.0, 24), fg(pct_color(p))),
-                    Span::styled(format!(" {p:>3.0}%  {} free of {}", fmt_bytes(m.avail), fmt_bytes(m.size)), fg(MUTED)),
+                    Span::styled(format!("{:<18}", crate::util::ellipsize(&m.target, 17)), fg(FG)),
+                    Span::styled(bar(p / 100.0, bw), fg(pct_color(p))),
+                    Span::styled(format!(" {p:>3.0}%  {} free", fmt_bytes(m.avail)), fg(MUTED)),
                 ])
             })
             .collect();

@@ -220,6 +220,64 @@ pub fn last_logins() -> Vec<String> {
     vec!["no login history available (last/wtmpdb missing or no wtmp)".into()]
 }
 
+/// A login session open now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Session {
+    /// The account.
+    pub user: String,
+    /// Its terminal (pts/0, tty1).
+    pub line: String,
+    /// Where from: a host or address, or empty for a local login.
+    pub from: String,
+    /// When it logged in.
+    pub since: String,
+    /// How long the terminal has been idle: "." for active in the last minute, "old" past a day.
+    pub idle: String,
+    /// The login process.
+    pub pid: String,
+    /// What runs in the foreground on its terminal now.
+    pub doing: String,
+}
+
+/// `who -u` lines: NAME LINE DATE TIME IDLE PID [(COMMENT)], with LC_ALL=C dates
+/// (2026-12-07 19:00).
+pub fn parse_who(text: &str) -> Vec<Session> {
+    text.lines()
+        .filter_map(|l| {
+            let (main, from) = match l.rfind('(') {
+                Some(i) if l.ends_with(')') => (&l[..i], l[i + 1..l.len() - 1].to_string()),
+                _ => (l, String::new()),
+            };
+            let w: Vec<&str> = main.split_whitespace().collect();
+            if w.len() < 6 {
+                return None;
+            }
+            Some(Session { user: sanitize(w[0]), line: sanitize(w[1]), since: format!("{} {}", w[2], w[3]), idle: w[4].to_string(), pid: w[5].to_string(), from: sanitize(&from), doing: String::new() })
+        })
+        .collect()
+}
+
+/// What runs in the foreground on a session's terminal: the terminal's foreground process
+/// group (tpgid, field 8 of /proc/PID/stat, proc(5)) and that process's command line.
+fn foreground(pid: &str) -> String {
+    let stat = crate::util::read(&format!("/proc/{pid}/stat"));
+    // the fields after the command name, which is in parentheses and may hold spaces
+    let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else { return String::new() };
+    let Some(tpgid) = rest.split_whitespace().nth(5).filter(|t| *t != "-1" && *t != "0") else { return String::new() };
+    let cmd = std::fs::read(format!("/proc/{tpgid}/cmdline")).unwrap_or_default();
+    let cmd: Vec<String> = cmd.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).to_string()).collect();
+    sanitize(&cmd.join(" "))
+}
+
+/// The sessions open now, from `who -u`, each with what runs in its foreground.
+pub fn sessions() -> Vec<Session> {
+    let mut v = parse_who(&run(&["who", "-u"]).out);
+    for s in &mut v {
+        s.doing = foreground(&s.pid);
+    }
+    v
+}
+
 /// Failed SSH logins from one source address.
 #[derive(Clone, Debug, Default)]
 pub struct Failed {
@@ -312,5 +370,14 @@ mod tests {
         assert_eq!(password_state("!$6$x"), "locked");
         assert_eq!(password_state("*"), "disabled");
         assert_eq!(password_state("$y$j9T$abc"), "set");
+    }
+
+    /// who -u lines, with and without a remote host, and a short line skipped.
+    #[test]
+    fn who_sessions() {
+        let v = parse_who("root     pts/0        2026-12-07 19:00 00:05       12345 (10.0.0.5)\nalice    tty1         2026-12-07 08:12   .          911\nbroken line\n");
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].user.as_str(), v[0].line.as_str(), v[0].from.as_str(), v[0].idle.as_str(), v[0].pid.as_str()), ("root", "pts/0", "10.0.0.5", "00:05", "12345"));
+        assert_eq!((v[1].from.as_str(), v[1].since.as_str(), v[1].idle.as_str()), ("", "2026-12-07 08:12", "."));
     }
 }
