@@ -1252,8 +1252,10 @@ impl App {
             f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
             return;
         }
-        // Everything drawn below registers what a click on it does.
+        // Everything drawn below registers what a click on it does, and takes the colour of the
+        // section on screen.
         clear_hits();
+        set_section(section_color(self.cur));
         // Rows: the header (a padded bar), the body, the status line, the key hints (padded too).
         // The body is a 22-column sidebar, a one-column gutter and the view.
         let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1), Constraint::Length(3)]).areas(area);
@@ -1344,7 +1346,7 @@ impl App {
         let (mut x, mut under) = (1usize, (0usize, 0usize));
         for (i, n) in v.tabs().iter().enumerate() {
             let (text, style) = if i == cur {
-                (format!(" ▸ {n}  "), Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD))
+                (format!(" ▸ {n}  "), Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD))
             } else {
                 (format!("   {n}  "), Style::new().fg(FG).bg(SEL))
             };
@@ -1374,7 +1376,7 @@ impl App {
         let (ux, uw) = (under.0.min(w), under.1.min(w.saturating_sub(under.0)));
         let line = Line::from(vec![
             Span::styled("─".repeat(ux), fg(BORDER)),
-            Span::styled("━".repeat(uw), fg(ACCENT)),
+            Span::styled("━".repeat(uw), fg(section())),
             Span::styled("─".repeat(w.saturating_sub(ux + uw)), fg(BORDER)),
         ]);
         f.render_widget(Paragraph::new(line), rule);
@@ -1416,7 +1418,8 @@ impl App {
                 parts.push((Span::raw(" "), None));
             }
         }
-        clickable_line(f, area, parts, Style::new());
+        // a band of its own, so the tools read as one area apart from the list
+        clickable_line(f, area, parts, Style::new().bg(PANEL));
     }
 
     /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
@@ -1482,7 +1485,9 @@ impl App {
                 };
                 let v = &self.views[i];
                 let sel = i == self.cur;
-                let base = if sel { Style::new().bg(SEL).fg(FG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
+                // the current section filled with its colour; the others with their key in it
+                let sc = section_color(i);
+                let base = if sel { Style::new().bg(sc).fg(BG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
                 let badge = v.badge(&self.sh);
                 let bw = badge.as_ref().map_or(0, |(b, _)| b.chars().count() + 1);
                 // The label's room: the width minus the key column and the badge. A longer label is cut, with
@@ -1490,8 +1495,9 @@ impl App {
                 let room = w.saturating_sub(4 + bw);
                 let full = v.label();
                 let label: String = if full.chars().count() > room && room > 1 { full.chars().take(room - 1).chain(['…']).collect() } else { full.chars().take(room).collect() };
-                let name = format!(" {} {label}", KEYS.get(i).unwrap_or(&" "));
-                let mut spans = vec![Span::styled(name.clone(), base)];
+                let key = format!(" {} ", KEYS.get(i).unwrap_or(&" "));
+                let name = format!("{key}{label}");
+                let mut spans = vec![Span::styled(key, if sel { base } else { bold(sc) }), Span::styled(label.clone(), base)];
                 let pad = w.saturating_sub(name.chars().count() + bw);
                 spans.push(Span::styled(" ".repeat(pad), base));
                 if let Some((b, c)) = badge {
