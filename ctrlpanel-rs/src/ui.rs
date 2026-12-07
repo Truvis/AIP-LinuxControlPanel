@@ -120,6 +120,25 @@ pub fn ease(from: f64, to: f64) -> f64 {
     from + (to - from) / 3.0
 }
 
+/// Fade a drawn frame toward the background: `amount` 0 leaves it, 1 makes it the background.
+/// The backdrop behind an open dialog. Run it after [`recolor`] so it fades the theme's own
+/// colours.
+pub fn fade(buf: &mut ratatui::buffer::Buffer, amount: f64) {
+    let Color::Rgb(br, bg, bb) = THEMES[theme()].1[9] else { return };
+    let mix = |c: Color| match c {
+        Color::Rgb(r, g, b) => {
+            let m = |x: u8, y: u8| (x as f64 * (1.0 - amount) + y as f64 * amount).round() as u8;
+            Color::Rgb(m(r, br), m(g, bg), m(b, bb))
+        }
+        // the terminal's own colours have no value to fade; leave them
+        c => c,
+    };
+    for cell in &mut buf.content {
+        cell.fg = mix(cell.fg);
+        cell.bg = mix(cell.bg);
+    }
+}
+
 /// A style with only a foreground colour.
 pub fn fg(c: Color) -> Style {
     Style::new().fg(c)
@@ -880,5 +899,16 @@ mod tests {
         for (n, c) in THEMES {
             assert!(c.iter().enumerate().all(|(i, x)| i == 9 || *x != c[9]), "{n}");
         }
+    }
+
+    /// Fading mixes every colour toward the theme's background; 0 changes nothing.
+    #[test]
+    fn fade_toward_background() {
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 1, 1));
+        buf[(0, 0)].set_fg(Color::Rgb(200, 200, 200)).set_bg(BG);
+        fade(&mut buf, 0.0);
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(200, 200, 200));
+        fade(&mut buf, 1.0);
+        assert_eq!((buf[(0, 0)].fg, buf[(0, 0)].bg), (BG, BG));
     }
 }

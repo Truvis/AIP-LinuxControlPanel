@@ -423,6 +423,8 @@ pub struct App {
     /// Where the tab underline is drawn now (x, width) and for which section: it slides to the
     /// current tab.
     tab_line: std::cell::Cell<(f64, f64, usize)>,
+    /// When the open dialog appeared, for the fading backdrop.
+    dialog_since: std::cell::Cell<Option<Instant>>,
     /// The last click on a table row (table, row, when), to tell a double click.
     last_click: Option<(usize, usize, Instant)>,
     /// First sidebar row shown when the sections don't fit.
@@ -491,7 +493,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1264,13 +1266,23 @@ impl App {
         // A dialog takes every click: one that only shows something closes on a click beside it,
         // one that waits for an answer ignores it.
         if let Some(d) = &self.dialog {
+            // The view behind fades toward the background, over a fifth of a second (at once with
+            // motion off): the theme first, so the fade is of the colours on screen.
+            let since = self.dialog_since.get().unwrap_or_else(Instant::now);
+            self.dialog_since.set(Some(since));
+            let t = if motion() { (since.elapsed().as_secs_f64() / 0.2).min(1.0) } else { 1.0 };
+            recolor(f.buffer_mut());
+            fade(f.buffer_mut(), 0.55 * t);
             clear_hits();
             let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. } | Dialog::About);
             hit(area, if shows { Hit::Close } else { Hit::Inert });
             self.draw_dialog(f, area);
         }
+        if self.dialog.is_none() {
+            self.dialog_since.set(None);
+        }
         self.draw_hints(f, hints);
-        // the colour theme, over everything drawn
+        // the colour theme, over everything drawn (the faded backdrop has its colours already)
         recolor(f.buffer_mut());
     }
 
