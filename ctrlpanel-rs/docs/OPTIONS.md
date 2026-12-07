@@ -141,7 +141,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 |---|---|---|---|
 | `preload` | `/etc/ld.so.preload` (read through libc and with direct system calls), LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH in login, shell, systemd and sudo settings and users' dotfiles, systemd's manager environment, every running program's starting environment, executable code from temporary directories, memfd or deleted files, the library search path, and processes hidden from libc's /proc listing; exits 2 on an alert | `--json` | to read every process |
 | `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
-| `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state; exits 2 on an alert | `--all` (every module), `--json` | no |
+| `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules block MODULE` / `unblock MODULE` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`; blocks in other files are named, not changed | `--yes`, `--dry-run` | yes |
 
 ### Shell integration
@@ -188,19 +188,19 @@ unknown option or command exits 1 with a pointer to `--help`.
 
 ### Sections
 
-| Key | Section | Views (`v` cycles) | Keys of its own |
+| Key | Section | Tabs (← →, a click, or `v`) | Keys of its own |
 |---|---|---|---|
-| `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off |
-| `2` | Processes | | `s` sort, `x` TERM, `K` KILL, `H` HUP, Enter internals |
-| `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` logs, `f` failed only, Enter details |
+| `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
+| `2` | Processes | | `x` TERM, `K` KILL, `H` HUP, Enter internals |
+| `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `f` failed only, Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
-| `5` | Logs | | `p` priority, `u` unit, `K` kernel, `b` boots, `f` follow, Enter full entry |
+| `5` | Logs | Overview, Files, Rules, Sources | Enter details |
 | `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules | Rules: `n` new firewall rule, `x` delete one; Interfaces: `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
 | `7` | Storage | Mounts, Block devices, Disk usage, fstab | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount |
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins | `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell |
 | `9` | Packages | Updates, Installed, Search | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
-| `0` | Security | checks, history | `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` history (Enter rolls back), `u` undo last, `J`/`K` scroll details |
-| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot | Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
+| `0` | Security | Checks, Change history | `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` the other tab, `u` undo last, `J`/`K` scroll details; Change history: Enter rolls back |
+| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot | Modules: Enter why the verdict, `f` third-party and suspicious only; Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
 | (below) | each discovered app | Overview, Config, Effective, Logs | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; everywhere: `c` check, `r` reload |
 
@@ -221,7 +221,11 @@ Startup:
 | `1`-`9`, `0`, `-`, `=`, or a click on the tab | jump to a section |
 | `Tab`, `Shift-Tab` | next, previous section |
 | arrows, `j`/`k`, PgUp, PgDn, Home, End, mouse wheel | move |
-| `/` | filter the list (Esc clears) |
+| `←`, `→`, or a click on a tab | previous, next tab of the section (`v` too) |
+| `/`, or a click on the filter box | type in the filter box; Enter keeps the filter, Esc clears it |
+| `<`, `>`, or a click on a column header | sort by the previous, next column (again on the same header: the other way round) |
+| Enter, or a double click on a row | open it; a single click selects it |
+| a click on a toolbar toggle or a hint-bar key | as its key |
 | `R` | refresh |
 | `?` | the keys of this section |
 | `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
@@ -232,11 +236,11 @@ Startup:
 
 | Dialog | Keys |
 |---|---|
-| Preview of a change | Enter or `y` apply, Esc, `n` or `q` cancel, arrows scroll |
-| Roll back | Enter or `y` roll back, Esc, `n` or `q` cancel |
-| Form (interface settings) | Tab, Shift-Tab, arrows move between fields, Ctrl-U clears one, Enter previews the change, Esc cancels; a value that doesn't check out keeps the form open with the reason |
+| Preview of a change | Enter or `y` (or the Apply button) apply, Esc, `n` or `q` (or Cancel) cancel, arrows scroll |
+| Roll back | Enter or `y` (or the Roll back button) roll back, Esc, `n` or `q` cancel |
+| Form (interface settings, new user, fstab entry, firewall rule) | Tab, Shift-Tab, ↑ ↓ (or a click) move between fields; options (◉ ○) and checkboxes change with ← →, space or a click; fields that don't apply are hidden and sent empty; Ctrl-U clears a text field; Enter (or Preview) previews the change; F2 (or Edit file, where a file is behind the form) opens the file instead; Esc cancels; a value that doesn't check out keeps the form open with the reason |
 | Keep this change? (firewall, SSH server, networking) | `k` or `y` keep, `r`, `n` or Esc roll back now; after 180 seconds a timer rolls it back |
-| Details, help | Esc, Enter or `q` close |
+| Details, help | Esc, Enter or `q` close; so does a click beside them |
 | About | Enter, Esc, space, `q` or `A` close |
 
 ## Environment

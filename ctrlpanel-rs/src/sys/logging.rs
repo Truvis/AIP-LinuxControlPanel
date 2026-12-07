@@ -114,7 +114,7 @@ pub fn parse_selector(sel: &str) -> Option<Vec<Term>> {
         let facs = if facs.trim() == "*" {
             None
         } else {
-            Some(facs.split(',').map(|f| facility_code(f)).collect::<Option<Vec<u8>>>()?)
+            Some(facs.split(',').map(facility_code).collect::<Option<Vec<u8>>>()?)
         };
         let p = prio.trim().to_ascii_lowercase();
         let cmp = if p == "*" {
