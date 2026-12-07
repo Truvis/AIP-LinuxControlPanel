@@ -21,6 +21,7 @@ how it works. The full reference (every key, command, check and limit) is
 
 ## Contents
 
+- [Quick install](#quick-install)
 - [Why this exists](#why-this-exists)
 - [What you get](#what-you-get)
 - [How it works](#how-it-works)
@@ -38,7 +39,81 @@ how it works. The full reference (every key, command, check and limit) is
 - [Known limits](#known-limits)
 - [Repository layout](#repository-layout)
 - [Documentation](#documentation)
-- [License](#license)
+- [About](#about)
+
+## Quick install
+
+There is no prebuilt release on GitHub yet, so the way in is clone, build, install. It takes a
+few minutes, most of it the release build. Build as your normal user and install with `sudo`:
+rustup puts cargo in your home directory, where root's `PATH` won't find it.
+
+**1. Build tools and git** (one block, for your distribution):
+
+```bash
+# Debian, Ubuntu, Proxmox VE
+sudo apt-get update && sudo apt-get install -y git curl build-essential
+```
+
+```bash
+# RHEL, AlmaLinux, Rocky, Fedora (curl is already there)
+sudo dnf install -y git gcc
+```
+
+```bash
+# Arch, CachyOS
+sudo pacman -S --needed git curl base-devel
+```
+
+**2. Rust 1.88 or newer.** Distribution packages are often older, so use rustup unless
+`rustc --version` already says 1.88+ (with an older rustup install, run `rustup update`):
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+```
+
+```bash
+. "$HOME/.cargo/env"
+```
+
+**3. Clone, build, install, run:**
+
+```bash
+git clone https://github.com/Truvis/AIP-LinuxControlPanel.git
+cd AIP-LinuxControlPanel/ctrlpanel-rs
+cargo build --release --locked
+sudo sh packaging/install.sh --bin target/release/ctrlpanel
+```
+
+```bash
+sudo ctrlpanel
+```
+
+That installs `/usr/local/bin/ctrlpanel`, the man page and bash/zsh/fish completions. Without
+root, `sh packaging/install.sh --user --bin target/release/ctrlpanel` installs under `~/.local`
+instead (the panel is then read-only until run with sudo).
+
+**Other hosts:** build once and push the binary with `install.sh`, which needs nothing else from
+the tree. The binary needs the target's glibc to be the build machine's or newer, so build on
+the oldest distribution you run (or use `sh packaging/release.sh` for a glibc 2.17 build, see
+[Build](#build)):
+
+```bash
+scp target/release/ctrlpanel packaging/install.sh admin@host:/tmp/
+ssh -t admin@host 'sudo sh /tmp/install.sh --bin /tmp/ctrlpanel && rm /tmp/install.sh /tmp/ctrlpanel'
+```
+
+**Upgrade** from the clone, and **remove** (`--purge` also deletes the change history):
+
+```bash
+git pull && cargo build --release --locked && sudo sh packaging/install.sh --bin target/release/ctrlpanel
+```
+
+```bash
+sudo sh packaging/install.sh --uninstall
+```
+
+Fleets (Ansible, cloud-init, Proxmox), packages and release verification are in
+[`docs/DEPLOY.md`](ctrlpanel-rs/docs/DEPLOY.md).
 
 ## Why this exists
 
@@ -529,7 +604,8 @@ systemd-nspawn, with demo entries created for the capture). The full sets are in
 
 ### Build
 
-You need Rust 1.88 or newer on Linux (or in a Linux container). The release scripts produce
+The copy-paste version is [Quick install](#quick-install). You need Rust 1.88 or newer on Linux
+(or in a Linux container). The release scripts produce
 binaries and packages into `dist/`, which is not committed: attach it to a GitHub release instead.
 
 ```bash
@@ -585,7 +661,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `/` | filter the current list |
 | `v` | cycle the views of a section |
 | `Enter` | details |
-| `R`, `?`, `q` | refresh, help, quit |
+| `R`, `?`, `A`, `q` | refresh, help, About, quit |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
 | Security: `z`, `u` | history (Enter rolls back), undo the last change |
 | Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |
@@ -671,7 +747,25 @@ The short version; the full list is in
 | [`ctrlpanel-rs/tests/e2e/README.md`](ctrlpanel-rs/tests/e2e/README.md) | running the end-to-end tests and capturing screenshots |
 | `man ctrlpanel` | the manual page (`ctrlpanel manpage \| man -l -` before installing) |
 
-## License
+## About
 
-MIT. See [`LICENSE`](LICENSE) and [`ctrlpanel-rs/LICENSE`](ctrlpanel-rs/LICENSE). crossterm,
-vendored under `ctrlpanel-rs/vendor/`, keeps its own MIT license.
+**AIP Linux Control Panel** (`ctrlpanel`) is a product of **TRUValue Information Security**.
+
+| | |
+|---|---|
+| **Website** | <https://truv.is> |
+| **Contact** | <truvis.thornton@truv.is> |
+| **GitHub** | <https://github.com/Truvis/AIP-LinuxControlPanel> |
+| **Issues and requests** | <https://github.com/Truvis/AIP-LinuxControlPanel/issues> |
+| **Full reference** | [`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md) |
+
+In the panel, press `A` or click **About** in the header for the About box (version, copyright,
+website, contact and GitHub). `ctrlpanel --help` ends with the same details, and `man ctrlpanel`
+has them under AUTHORS, REPORTING BUGS and COPYRIGHT.
+
+### Copyright and license
+
+Copyright (c) 2026 TRUValue Information Security. Released under the MIT License: see [`LICENSE`](LICENSE) and
+[`ctrlpanel-rs/LICENSE`](ctrlpanel-rs/LICENSE). crossterm, vendored under
+`ctrlpanel-rs/vendor/`, keeps its own MIT license; the licenses of every crate compiled into a
+release are in its `THIRD-PARTY-LICENSES.txt`.

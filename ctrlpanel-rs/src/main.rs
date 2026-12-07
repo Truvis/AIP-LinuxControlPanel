@@ -161,6 +161,25 @@ Supported: Debian/Ubuntu/Proxmox (tested on Ubuntu 24.04 and 26.10; Proxmox's ow
 RHEL/Rocky/Alma/Fedora (partly tested on AlmaLinux 9 and 10), Arch/CachyOS (untested). Linux only.
 ";
 
+/// The product's full name, for the About box.
+pub const PRODUCT: &str = "AIP Linux Control Panel";
+/// The company that holds the copyright.
+pub const COMPANY: &str = "TRUValue Information Security";
+/// Who to write to about it.
+pub const CONTACT: &str = "truvis.thornton@truv.is";
+
+/// Version, copyright, license and where to find the company and the project: shown by the
+/// panel's About box (A, or a click on About in the header), at the end of its help, and after
+/// --help. The website and GitHub links come from Cargo.toml (homepage, repository).
+pub const ABOUT: [(&str, &str); 6] = [
+    ("Version", concat!("ctrlpanel ", env!("CARGO_PKG_VERSION"))),
+    ("Copyright", "(c) 2026 TRUValue Information Security"),
+    ("License", "MIT License"),
+    ("Website", env!("CARGO_PKG_HOMEPAGE")),
+    ("Contact", CONTACT),
+    ("GitHub", env!("CARGO_PKG_REPOSITORY")),
+];
+
 /// The options. They can appear anywhere on the command line, before or after the command.
 struct Opts {
     /// -n, --dry-run: preview only.
@@ -209,7 +228,10 @@ fn main() -> ExitCode {
             "--now" => o.now = true,
             "--all" => o.all = true,
             "-h" | "--help" => {
-                print!("{HELP}");
+                print!("{HELP}\nABOUT\n");
+                for (k, v) in ABOUT {
+                    println!("  {k:<11} {v}");
+                }
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {

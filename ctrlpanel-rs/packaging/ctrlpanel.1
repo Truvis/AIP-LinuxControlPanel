@@ -477,6 +477,8 @@ filters the list,
 refreshes,
 .B ?
 shows the keys of the section,
+.B A
+(or a click on About in the header) shows the About box,
 .B q
 or Ctrl\-C quits.
 Sections with several views cycle them with
@@ -674,6 +676,25 @@ sudo ctrlpanel net set eth0 static 192.0.2.10/24 gw 192.0.2.1 dns 192.0.2.53
 sudo ctrlpanel rollback latest
 journalctl \-t ctrlpanel CTRLPANEL_EVENT=applied \-o json
 .EE
+.SH AUTHORS
+TRUValue Information Security,
+.UR https://truv.is
+.UE .
+Contact:
+.MT truvis.thornton@truv.is
+.ME .
+.SH REPORTING BUGS
+.UR https://github.com/Truvis/AIP\-LinuxControlPanel/issues
+.UE
+.SH COPYRIGHT
+Copyright (c) 2026 TRUValue Information Security.
+MIT License: free to use, copy, modify and distribute; no warranty.
+The full text is in LICENSE in the source tree and, from a package, in the package's
+documentation directory.
+.PP
+Project:
+.UR https://github.com/Truvis/AIP\-LinuxControlPanel
+.UE
 .SH SEE ALSO
 .BR systemctl (1),
 .BR journalctl (1),
@@ -687,5 +708,8 @@ journalctl \-t ctrlpanel CTRLPANEL_EVENT=applied \-o json
 .BR sudoers (5),
 .BR sudo (8)
 .PP
-The README and docs/DEPLOY.md in the source tree describe each section, every hardening
+The README and docs/DEPLOY.md in the source tree, also at
+.UR https://github.com/Truvis/AIP\-LinuxControlPanel
+.UE ,
+describe each section, every hardening
 check with its references, installation and the tests.

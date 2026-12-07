@@ -124,7 +124,11 @@ asks you to rerun with sudo. `--dry-run` shows previews and changes nothing.
 
 ## Build and run
 
-`dist/` holds a prebuilt x86_64 binary that needs only glibc 2.17 or newer, a .deb, an .rpm,
+From a git clone there is no `dist/` (it isn't committed and no release is published yet): build
+it as below, or follow the copy-paste
+[Quick install](https://github.com/Truvis/AIP-LinuxControlPanel#quick-install).
+
+In a release, `dist/` holds a prebuilt x86_64 binary that needs only glibc 2.17 or newer, a .deb, an .rpm,
 the source tarball for the Arch PKGBUILD, an SBOM and SHA256SUMS. From the unpacked release:
 
 ```bash
@@ -235,7 +239,8 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 ## Keys
 
 Everywhere: `1` to `9`, `0`, `-`, `=` jump to sections (or click them), `Tab` cycles, arrows/`j` `k`/PgUp/PgDn/Home/End
-move (mouse wheel too), `/` filters the current list, `R` refreshes, `?` shows help, `q` quits.
+move (mouse wheel too), `/` filters the current list, `R` refreshes, `?` shows help,
+`A` (or a click on About in the header) shows the About box, `q` quits.
 Sections with several views cycle them with `v`. In Security: `f` fixes the selected check,
 `space` selects, `a` selects every low-risk fix, `F` fixes the selection, `o` shows problems only,
 `z` opens the history (Enter rolls back), `u` undoes the last change, `J`/`K` scroll the details.
@@ -1071,3 +1076,10 @@ LICENSE                MIT
 - Incus instance options (`boot.autostart`, `boot.autostart.priority`): https://linuxcontainers.org/incus/docs/main/reference/instance_options/
 - GRUB environment block (saved_entry): https://www.gnu.org/software/grub/manual/grub/html_node/Environment-block.html
 - linux-pam pam_umask (UMASK from login.defs; v1.5.1 as in RHEL 9): https://github.com/linux-pam/linux-pam/blob/v1.5.1/modules/pam_umask/pam_umask.c
+
+## About
+
+AIP Linux Control Panel (ctrlpanel). Copyright (c) 2026 TRUValue Information Security, MIT
+License (see [LICENSE](LICENSE)). Website: https://truv.is ; contact: truvis.thornton@truv.is ;
+GitHub: https://github.com/Truvis/AIP-LinuxControlPanel . The panel's About box (`A`, or a click
+on About in the header), `ctrlpanel --help` and `man ctrlpanel` carry the same.

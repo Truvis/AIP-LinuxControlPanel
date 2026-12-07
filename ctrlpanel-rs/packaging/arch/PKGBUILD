@@ -7,6 +7,7 @@ pkgname=ctrlpanel
 pkgver=0.6.0
 pkgrel=1
 pkgdesc='Linux control panel for the terminal: system views, startup control, hardening audit and clean-up'
+url='https://github.com/Truvis/AIP-LinuxControlPanel'
 arch=('x86_64')
 license=('MIT')
 # the C library, and libgcc_s, which Rust binaries link for unwinding

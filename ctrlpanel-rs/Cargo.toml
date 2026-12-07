@@ -8,6 +8,11 @@ edition = "2024"
 rust-version = "1.88"
 description = "Linux control panel: system internals, management, hardening and clean-up, in the terminal (Ratatui)"
 license = "MIT"
+# The copyright holder and where the project lives: the panel's About, --help and the man page
+# show these.
+authors = ["TRUValue Information Security <truvis.thornton@truv.is>"]
+homepage = "https://truv.is"
+repository = "https://github.com/Truvis/AIP-LinuxControlPanel"
 # not for crates.io: it ships as a binary and as packages
 publish = false
 

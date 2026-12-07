@@ -6,6 +6,7 @@ Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
+URL:            https://github.com/Truvis/AIP-LinuxControlPanel
 # the prebuilt binary is for x86-64 only
 ExclusiveArch:  x86_64
 # The files build-rpm.sh puts in SOURCES: the release binary, the man page, the three
