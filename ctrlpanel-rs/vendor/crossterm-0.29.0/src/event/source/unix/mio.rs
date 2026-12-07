@@ -214,6 +214,16 @@ impl Parser {
                     // Event can't be parsed (not enough parameters, parameter is not a number, ...).
                     // Clear the buffer and continue with another sequence.
                     self.buffer.clear();
+                    // ctrlpanel patch: an ESC that cut the bad sequence short starts the next one.
+                    // Dropping it too would turn the rest of that sequence into key presses
+                    // (a broken UTF-8 character before "ESC [ M q..." typed a q).
+                    if *byte == b'\x1B' {
+                        self.buffer.push(*byte);
+                        if let Ok(Some(ie)) = parse_event(&self.buffer, more) {
+                            self.internal_events.push_back(ie);
+                            self.buffer.clear();
+                        }
+                    }
                 }
             }
         }

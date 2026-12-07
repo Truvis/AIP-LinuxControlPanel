@@ -97,6 +97,9 @@ pub enum Act {
     Status(String, Level),
     /// Preview a plan, and apply it if the person confirms.
     Confirm(Plan),
+    /// Work out a plan on a background thread (it reads many files or runs commands), showing
+    /// that it is being prepared; then preview it as [`Act::Confirm`] does, or show the error.
+    Prepare { title: String, job: Box<dyn FnOnce() -> Result<Plan, String> + Send> },
     /// Show what rolling a change back does, and do it if the person confirms.
     Rollback(Record),
     /// Show a titled, scrollable text pane.
@@ -385,6 +388,8 @@ enum Dialog {
     /// A change being applied or rolled back on a background thread: `rx` brings the result,
     /// `keep` is the plan's lockout guard, `verb` is "Applying" or "Rolling back".
     Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str },
+    /// A plan being worked out on a background thread (see [`Act::Prepare`]); Esc gives up on it.
+    Preparing { title: String, since: Instant, rx: Receiver<Result<Plan, String>> },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
     Keep { rec: Record, unit: String, deadline: Instant },
@@ -427,6 +432,9 @@ pub struct App {
     /// Where the tab underline is drawn now (x, width) and for which section: it slides to the
     /// current tab.
     tab_line: std::cell::Cell<(f64, f64, usize)>,
+    /// The terminal is below the size the panel needs: only its "enlarge" message is shown, so
+    /// keys and clicks must not act on what can't be seen (q still quits).
+    too_small: std::cell::Cell<bool>,
     /// The selected row's action bar is showing: after a row was clicked or moved to, until Esc
     /// or another section or tab.
     context: bool,
@@ -500,7 +508,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, context: false, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, context: false, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -677,6 +685,14 @@ impl App {
     fn handle(&mut self, a: Act) {
         match a {
             Act::None => {}
+            Act::Prepare { title, job } => {
+                self.origin = self.cur;
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(job());
+                });
+                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx });
+            }
             Act::Status(s, l) => self.set_status(s, l),
             // Root only. The snapshot records the files the plan touches, so apply refuses if one of
             // them changes between this preview and the y. `origin` remembers who asked.
@@ -774,6 +790,19 @@ impl App {
     /// Advance the dialogs that change by themselves: a background change reporting back, and a
     /// confirmation countdown running out.
     fn poll_dialog(&mut self) {
+        // A plan being prepared: its preview (or why not) when it is ready.
+        if let Some(Dialog::Preparing { rx, .. }) = &self.dialog {
+            let got = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("preparing the preview stopped unexpectedly".into())),
+            };
+            if let Some(r) = got {
+                self.dialog = None;
+                self.handle(Act::plan(r));
+            }
+            return;
+        }
         // Some(new dialog) when it changes; Some(None) closes it, which means a change finished.
         let mut next: Option<Option<Dialog>> = None;
         match &mut self.dialog {
@@ -845,6 +874,14 @@ impl App {
         // waits for confirmation: the panel has to see that through.
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             if !matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) {
+                self.quit = true;
+            }
+            return;
+        }
+        // Too small to draw: nothing is on screen to act on, so only q (quit) counts; a change
+        // that is running or waiting to be kept is seen through first.
+        if self.too_small.get() {
+            if k.code == KeyCode::Char('q') && k.modifiers.is_empty() && !matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) {
                 self.quit = true;
             }
             return;
@@ -1013,6 +1050,9 @@ impl App {
             },
             // Nothing to do while a change runs.
             d @ Dialog::Busy { .. } => self.dialog = Some(d),
+            // Nothing has changed yet: Esc gives up (the thread's result is dropped).
+            Dialog::Preparing { title, .. } if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) => self.set_status(format!("cancelled: {title}"), Level::Info),
+            d @ Dialog::Preparing { .. } => self.dialog = Some(d),
             Dialog::Keep { rec, unit, deadline } => match k.code {
                 // Keep it: stop the revert timer, then note the confirmation in the history. If the timer
                 // won't stop it could still undo the change, so the person is told how to stop it.
@@ -1299,8 +1339,11 @@ impl App {
         f.render_widget(Block::new().style(Style::new().bg(BG).fg(FG)), area);
         // Below this size the layout doesn't fit: say so rather than draw a broken screen. (`fit`
         // relies on the 17 rows too.)
+        // Clicks act only on what this frame draws: none when the panel doesn't fit.
+        clear_hits();
+        self.too_small.set(area.width < 60 || area.height < 17);
         if area.width < 60 || area.height < 17 {
-            f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
+            f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal (q quits)").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
             return;
         }
         // Everything drawn below registers what a click on it does, and takes the colour of the
@@ -1622,6 +1665,7 @@ impl App {
             Some(Dialog::Confirm { .. }) => vec![("y", "apply"), ("n/Esc", "cancel"), ("↑↓ PgUp PgDn", "scroll")],
             Some(Dialog::Rollback { .. }) => vec![("y", "roll back"), ("n/Esc", "cancel")],
             Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
+            Some(Dialog::Preparing { .. }) => vec![("Esc", "cancel")],
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
             Some(Dialog::Form { edit, tag, .. }) => {
@@ -1698,6 +1742,15 @@ impl App {
                 ];
                 dialog_box(f, r, "Working", text, 0, ACCENT);
             }
+            Some(Dialog::Preparing { title, since, .. }) => {
+                let r = area.centered(Constraint::Length(70.min(area.width)), Constraint::Length(7));
+                let text = vec![
+                    Line::from(Span::styled(format!("{} {title}", spinner()), bold(FG))),
+                    Line::from(""),
+                    Line::from(Span::styled(format!("working out the preview ({}s); nothing changes until you confirm it", since.elapsed().as_secs()), fg(MUTED))),
+                ];
+                dialog_buttons(f, r, "Preparing the preview", text, 0, ACCENT, &[("Esc  Cancel", KeyCode::Esc, MUTED)]);
+            }
             Some(Dialog::Keep { rec, deadline, unit }) => {
                 let left = deadline.saturating_duration_since(Instant::now()).as_secs();
                 let r = area.centered(Constraint::Length(78.min(area.width)), Constraint::Length(11));
@@ -1729,7 +1782,7 @@ impl App {
                 let rows: Vec<usize> = (0..fields.len()).filter(|&i| shown(fields, i)).collect();
                 let mut text: Vec<Line> = vec![Line::from("")];
                 // (field, row of its label, the options' columns on its box row)
-                let mut layout: Vec<(usize, u16, Vec<(u16, u16)>)> = Vec::new();
+                let mut layout: Vec<FieldLayout> = Vec::new();
                 for &i in &rows {
                     let f = &fields[i];
                     let on = i == *focus;
@@ -1878,6 +1931,10 @@ fn dialog_buttons(f: &mut Frame, r: Rect, title: &str, text: Vec<Line>, scroll: 
     }
     clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
 }
+
+/// Where a form field was drawn: its index, the row of its label, and the columns of its
+/// options on its box row (for clicks).
+type FieldLayout = (usize, u16, Vec<(u16, u16)>);
 
 /// The folder for the panel's own settings: $XDG_CONFIG_HOME/ctrlpanel, or ~/.config/ctrlpanel.
 fn config_dir() -> Option<std::path::PathBuf> {

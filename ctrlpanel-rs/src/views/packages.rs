@@ -166,11 +166,18 @@ impl View for Packages {
             },
             KeyCode::Char('f') => Act::Input { prompt: "Search packages (names; apt-cache search, dnf search, pacman -Ss)".into(), initial: self.term.clone(), tag: "search" },
             KeyCode::Char('i') if self.sub == 2 => match self.table.selected() {
-                Some(r) => Act::plan(manage::install(&Ctx::system(sh.distro.family), &r.key)),
+                // the package manager's dry run takes seconds: worked out in the background
+                Some(r) => {
+                    let (family, pkg) = (sh.distro.family, r.key.clone());
+                    Act::Prepare { title: format!("Install {pkg}"), job: Box::new(move || manage::install(&Ctx::system(family), &pkg)) }
+                }
                 None => Act::None,
             },
             KeyCode::Char('x') if self.sub >= 1 => match self.table.selected() {
-                Some(r) => Act::plan(manage::remove(&Ctx::system(sh.distro.family), &r.key)),
+                Some(r) => {
+                    let (family, pkg) = (sh.distro.family, r.key.clone());
+                    Act::Prepare { title: format!("Remove {pkg}"), job: Box::new(move || manage::remove(&Ctx::system(family), &pkg)) }
+                }
                 None => Act::None,
             },
             KeyCode::Char('U') => self.upgrade(sh, false),
