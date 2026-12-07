@@ -12,7 +12,7 @@ use crate::app::{Act, Loader, Shared, View};
 use crate::fsys::Root;
 use crate::security::{self, Ctx};
 use crate::sys::kernel::{self, Cgroup, Module};
-use crate::sys::modules::{self as kmods, Inventory, Verdict};
+use crate::sys::modules::{self as kmods, Inventory, Prov, Trust, Verdict};
 use crate::sys::preload::{self, Hit, Level, Scan};
 use crate::sys::systemd;
 use crate::ui::*;
@@ -60,6 +60,8 @@ struct Integ {
     inv: Inventory,
     /// Preload libraries and other loader hijacks found in files and processes.
     scan: Scan,
+    /// Every loaded module with where it came from and a verdict, worst first.
+    prov: Vec<Prov>,
 }
 
 /// The Kernel section.
@@ -79,6 +81,8 @@ pub struct Kernel {
     iloader: Loader<Integ>,
     /// The slower scans, once done.
     integ: Option<Integ>,
+    /// Modules: only third-party and suspicious ones.
+    flagged_only: bool,
 }
 
 /// The first column for a finding: ALERT in red, review in yellow, nothing for information.
@@ -107,6 +111,31 @@ impl Kernel {
     /// Whether the current sub-view is a table (else a text pane).
     fn is_table(&self) -> bool {
         matches!(self.sub, LOADED..=CGROUPS)
+    }
+
+    /// The selected loaded module: its verdict and why, origin, package, file and taint.
+    fn module_detail(&self) -> Act {
+        let (Some(g), Some(row)) = (&self.integ, self.table.selected()) else { return Act::None };
+        let Some(p) = g.prov.iter().find(|p| p.name == row.key) else { return Act::None };
+        let c = match p.trust.level() {
+            Level::Alert => RED,
+            Level::Review => YELLOW,
+            Level::Info => FG,
+        };
+        let dir = g.inv.dir.clone().unwrap_or_default();
+        let lines = vec![
+            kv("Module", p.name.clone(), CYAN),
+            kv("Verdict", p.trust.label(), c),
+            kv("Why", p.why.clone(), FG),
+            kv("Origin", p.origin.clone(), FG),
+            kv("File", if p.path.is_empty() { "none for this kernel".into() } else { format!("{dir}/{}", p.path) }, FG),
+            kv("Package", if p.package.is_empty() { "none found".into() } else { p.package.clone() }, FG),
+            kv("Taint", if p.taint.is_empty() { "none".into() } else { format!("{} ({})", p.taint, kmods::taint_words(&p.taint)) }, if p.taint.is_empty() { FG } else { YELLOW }),
+            Line::from(""),
+            Line::from("A rootkit-name match is weak on its own: those names are chosen at build time. Hiding, a file no package"),
+            Line::from("installed and an unexplained taint are stronger signs. modinfo NAME shows the signer and the source."),
+        ];
+        Act::Detail(p.name.clone(), lines)
     }
 
     /// Refill the current sub-view.
@@ -138,12 +167,40 @@ impl Kernel {
                 }
                 self.text.set(lines);
             }
-            LOADED => self.table.set_rows(
-                d.modules
-                    .iter()
-                    .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone(), m.taint.clone()]).color(4, if m.taint.is_empty() { FG } else { YELLOW }))
-                    .collect(),
-            ),
+            // With the scan done: every loaded module (hidden ones too) with its verdict, origin and
+            // package, worst first. Before it: what /proc/modules says.
+            LOADED => match &self.integ {
+                Some(g) => {
+                    let rows = g
+                        .prov
+                        .iter()
+                        .filter(|p| !self.flagged_only || p.trust != Trust::Kernel)
+                        .map(|p| {
+                            let m: Option<&Module> = d.modules.iter().find(|m| m.name == p.name);
+                            let c = match p.trust.level() {
+                                Level::Alert => RED,
+                                Level::Review => YELLOW,
+                                Level::Info if p.trust == Trust::ThirdParty => CYAN,
+                                Level::Info => GREEN,
+                            };
+                            TRow::new(
+                                p.name.clone(),
+                                vec![p.name.clone(), p.trust.label().to_string(), p.origin.clone(), p.package.clone(), p.taint.clone(), m.map(|m| fmt_bytes(m.size)).unwrap_or_default(), m.map(|m| m.used.to_string()).unwrap_or_default(), m.map(|m| m.by.clone()).unwrap_or_default()],
+                            )
+                            .color(1, c)
+                            .color(4, if p.taint.is_empty() { FG } else { YELLOW })
+                            .search(p.why.clone())
+                        })
+                        .collect();
+                    self.table.set_rows(rows);
+                }
+                None => self.table.set_rows(
+                    d.modules
+                        .iter()
+                        .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), "checking…".into(), String::new(), String::new(), m.taint.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone()]).color(1, DIM).color(4, if m.taint.is_empty() { FG } else { YELLOW }))
+                        .collect(),
+                ),
+            },
             SYSCTL => self.table.set_rows(d.sysctls.iter().map(|(k, v)| TRow::new(k.clone(), vec![k.clone(), v.clone()]).color(0, MUTED)).collect()),
             CGROUPS => match &d.cgroups {
                 Ok(v) => self.table.set_rows(
@@ -296,7 +353,8 @@ impl View for Kernel {
 
     /// Load the quicker facts, and start the slower scans (systemd's environment included, for
     /// LD_PRELOAD set there).
-    fn activate(&mut self, _sh: &Shared) {
+    fn activate(&mut self, sh: &Shared) {
+        let family = sh.distro.family;
         self.loader.start(|| Data {
             summary: kernel::summary(),
             vulns: kernel::vulnerabilities(),
@@ -305,10 +363,12 @@ impl View for Kernel {
             cgroups: kernel::cgroups(3),
             boot: systemd::boot_times(),
         });
-        self.iloader.start(|| {
+        self.iloader.start(move || {
             let root = Root::default();
             let env = if which("systemctl") { Some(run(&["systemctl", "show-environment"])).filter(|o| o.ok()).map(|o| o.out) } else { None };
-            Integ { inv: kmods::inventory(&root), scan: preload::scan(&root, env.as_deref()) }
+            let mut inv = kmods::with_provenance(&root, family, kmods::inventory(&root));
+            let prov = std::mem::take(&mut inv.loaded);
+            Integ { inv, scan: preload::scan(&root, env.as_deref()), prov }
         });
     }
 
@@ -320,7 +380,7 @@ impl View for Kernel {
         }
         if let Some(g) = self.iloader.poll() {
             self.integ = Some(g);
-            if matches!(self.sub, COULD | PRELOAD) {
+            if matches!(self.sub, LOADED | COULD | PRELOAD) {
                 self.rebuild();
             }
         }
@@ -333,7 +393,14 @@ impl View for Kernel {
         let title = format!("{}{}", SUBS[self.sub], busy(self.data.is_none()));
         let integ_cols = [Constraint::Length(7), Constraint::Length(12), Constraint::Percentage(34), Constraint::Min(30)];
         match self.sub {
-            LOADED => self.table.render(f, body, "Loaded modules", &["MODULE", "SIZE", "USED", "USED BY", "TAINT"], &[Constraint::Length(24), Constraint::Length(10), Constraint::Length(5), Constraint::Min(20), Constraint::Length(8)], true),
+            LOADED => self.table.render(
+                f,
+                body,
+                "Loaded modules: where each came from (Enter: why)",
+                &["MODULE", "VERDICT", "ORIGIN", "PACKAGE", "TAINT", "SIZE", "USE", "USED BY"],
+                &[Constraint::Length(22), Constraint::Length(14), Constraint::Length(9), Constraint::Length(24), Constraint::Length(6), Constraint::Length(10), Constraint::Length(4), Constraint::Min(14)],
+                true,
+            ),
             COULD => {
                 let t = match &self.integ {
                     Some(g) => format!("Kernel {}: problems, settings, modprobe.d, then every module that is loaded or could load (/ to search; Enter: details)", g.inv.release),
@@ -359,6 +426,12 @@ impl View for Kernel {
     /// in Preload o turns /etc/ld.so.preload off.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match k.code {
+            KeyCode::Enter if self.sub == LOADED => self.module_detail(),
+            KeyCode::Char('f') if self.sub == LOADED => {
+                self.flagged_only = !self.flagged_only;
+                self.rebuild();
+                Act::None
+            }
             KeyCode::Enter if matches!(self.sub, COULD | PRELOAD) => self.detail(),
             KeyCode::Char('b') if self.sub == COULD => match self.selected_module() {
                 // a built-in module never goes through the module loader, so modprobe.d can't block it.
@@ -414,8 +487,14 @@ impl View for Kernel {
         match self.sub {
             COULD => vec![("Enter", "details"), ("b", "block module"), ("u", "unblock")],
             PRELOAD => vec![("Enter", "details"), ("o", "turn ld.so.preload off")],
+            LOADED => vec![("Enter", "why")],
             _ => vec![],
         }
+    }
+
+    /// Modules: third-party and suspicious only (f).
+    fn chips(&self) -> Vec<Chip> {
+        if self.sub == LOADED { vec![Chip::new("Third-party and suspicious only", KeyCode::Char('f'), self.flagged_only)] } else { Vec::new() }
     }
 
     /// The table, for the / filter, in the table sub-views.

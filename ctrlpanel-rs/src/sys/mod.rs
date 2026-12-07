@@ -14,6 +14,8 @@ pub mod keep;
 pub mod manage;
 // Kernel internals: version, command line, taint, security modules, lockdown.
 pub mod kernel;
+// Hardware health: temperatures (hwmon) and SMART.
+pub mod hw;
 // Where logs go and what goes into them: journald, rsyslog or syslog-ng, auditd, logrotate.
 pub mod logging;
 // Kernel modules: loaded, loadable, and the configuration that decides it.

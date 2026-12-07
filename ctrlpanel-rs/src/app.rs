@@ -1112,6 +1112,13 @@ impl App {
         match h {
             Hit::Key(code) => self.on_key(KeyEvent::new(code, KeyModifiers::NONE)),
             Hit::Section(i) if self.dialog.is_none() && i < self.views.len() => self.switch(i),
+            Hit::Open(i, t) if self.dialog.is_none() && i < self.views.len() => {
+                self.switch(i);
+                if t < self.views[i].tabs().len() {
+                    let a = self.views[i].set_tab(t, &self.sh);
+                    self.handle(a);
+                }
+            }
             Hit::Tab(i) if self.dialog.is_none() && i < self.views[cur].tabs().len() => {
                 self.filtering = false;
                 let a = self.views[cur].set_tab(i, &self.sh);

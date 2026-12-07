@@ -1,5 +1,7 @@
-//! Overview: host facts, CPU, memory, network throughput, pressure and disk usage, with
-//! quick settings for host name, time zone and NTP.
+//! Overview: host facts, CPU, memory, network throughput, pressure, disk usage, temperatures
+//! and drive health, pending updates, failed logins, recent changes and recent errors, with
+//! quick settings for host name, time zone and NTP. The summary lines and the change list are
+//! clickable: each opens the section (and tab) it summarizes.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -7,12 +9,15 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Gauge, Paragraph, Sparkline};
 
 use crate::app::{Act, Level, Loader, Shared, View};
-use crate::engine::{Plan, Step};
+use crate::engine::{Plan, Record, Step};
+use crate::sys::hw::{self, Smart, Temp};
+use crate::sys::packages::{self, Change};
+use crate::views::{PACKAGES, SECURITY, SERVICES, USERS};
 use crate::sys::proc::{self, CpuTimes, Mem};
 use crate::sys::{storage, systemd};
 use crate::ui::*;
@@ -35,6 +40,19 @@ struct Info {
     failed: Vec<String>,
     /// The last 40 journal entries of this boot at priority err or worse.
     problems: Vec<systemd::Entry>,
+    /// Failed SSH authentication lines in the last 24 hours (None: the journal can't be read).
+    logins: Option<usize>,
+    /// The newest package changes from the package manager's log.
+    pkg_changes: Vec<Change>,
+}
+
+/// The slowest facts, loaded on the first visit and every 30 minutes: pending updates (a
+/// metadata check can take a minute on dnf) and SMART (smartctl opens every drive).
+struct Slow {
+    /// Pending updates as (all, security), or why they couldn't be counted.
+    updates: Result<(usize, usize), String>,
+    /// SMART health per drive.
+    smart: Vec<Smart>,
 }
 
 /// The Dashboard section: live CPU, memory, pressure and network figures sampled every second,
@@ -73,6 +91,14 @@ pub struct Dashboard {
     info: Option<Info>,
     /// Loads `Info` on a background thread.
     loader: Loader<Info>,
+    /// The slowest facts, once loaded.
+    slow: Option<Slow>,
+    /// Loads `Slow` on a background thread.
+    slow_loader: Loader<Slow>,
+    /// Temperatures, read every 5 seconds.
+    temps: Vec<Temp>,
+    /// ctrlpanel's newest recorded changes.
+    changes: Vec<Record>,
 }
 
 /// The newest `w` samples, padded on the left so the graph grows from the right edge.
@@ -130,7 +156,78 @@ impl Dashboard {
         if self.ticks.is_multiple_of(10) {
             self.disks = storage::mounts(false).into_iter().filter(|m| m.size > 0).collect();
         }
+        if self.ticks.is_multiple_of(5) {
+            self.temps = hw::temps(&crate::fsys::Root::default());
+        }
         self.ticks += 1;
+    }
+}
+
+impl Dashboard {
+    /// Temperatures, hottest relative to their limits first, and SMART verdicts.
+    fn draw_temps(&self, f: &mut Frame, area: Rect) {
+        let mut lines: Vec<Line> = Vec::new();
+        let smart_bad = self.slow.as_ref().map_or(0, |s| s.smart.iter().filter(|d| d.passed == Some(false)).count());
+        for d in self.slow.iter().flat_map(|s| &s.smart) {
+            let (v, c) = match d.passed {
+                Some(true) => ("SMART ok", GREEN),
+                Some(false) => ("SMART FAILING", RED),
+                None => ("SMART n/a", DIM),
+            };
+            let t = d.celsius.map(|t| format!("  {t:.0}°C")).unwrap_or_default();
+            lines.push(Line::from(vec![Span::styled(format!("{:<14}", d.dev.trim_start_matches("/dev/")), fg(FG)), Span::styled(v, fg(c)), Span::styled(format!("{t}  {}", d.model), fg(MUTED))]));
+        }
+        let w = area.width.saturating_sub(30).clamp(6, 20) as usize;
+        for t in &self.temps {
+            let c = [GREEN, YELLOW, RED][t.level() as usize];
+            let top = t.crit.unwrap_or(100.0).max(t.celsius);
+            let lim = match (t.high, t.crit) {
+                (_, Some(c)) => format!(" crit {c:.0}"),
+                (Some(h), None) => format!(" high {h:.0}"),
+                _ => String::new(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:<18}", crate::util::ellipsize(&t.label, 18)), fg(FG)),
+                Span::styled(format!("{:>5.1}°C ", t.celsius), bold(c)),
+                Span::styled(bar(t.celsius / top, w), fg(c)),
+                Span::styled(lim, fg(DIM)),
+            ]));
+        }
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled("No temperature sensors: /sys/class/hwmon is empty.", fg(MUTED))));
+            lines.push(Line::from(Span::styled("Normal in a VM. On hardware, load the sensor driver", fg(DIM))));
+            lines.push(Line::from(Span::styled("(SATA drives: modprobe drivetemp) or install smartmontools.", fg(DIM))));
+        }
+        let title = if smart_bad > 0 { format!("Temperatures and drive health · {smart_bad} FAILING") } else { "Temperatures and drive health".to_string() };
+        f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
+    }
+
+    /// ctrlpanel's own changes and the package manager's, newest first; a click on one opens
+    /// the change history or the installed packages.
+    fn draw_changes(&self, f: &mut Frame, area: Rect) {
+        // (time, who, what, colour, where a click goes)
+        let mut items: Vec<(String, String, String, Color, Hit)> = Vec::new();
+        for r in &self.changes {
+            let state = if r.rolled_back.is_some() { " (rolled back)" } else { "" };
+            items.push((r.time.replacen('T', " ", 1).get(..16).unwrap_or(&r.time).to_string(), "ctrlpanel".into(), format!("{}{state}", r.title), if state.is_empty() { FG } else { DIM }, Hit::Open(SECURITY, 1)));
+        }
+        for c in self.info.iter().flat_map(|i| &i.pkg_changes) {
+            let col = if c.action.starts_with("remove") || c.action.starts_with("erase") || c.action == "purge" { YELLOW } else { FG };
+            items.push((c.time.clone(), "package".into(), format!("{} {} {}", c.action, c.name, c.version), col, Hit::Open(PACKAGES, 1)));
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        let inner = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 1 });
+        let lines: Vec<Line> = items
+            .into_iter()
+            .take(inner.height as usize)
+            .enumerate()
+            .map(|(n, (t, who, what, c, h))| {
+                hit(Rect { x: inner.x, y: inner.y + n as u16, width: inner.width, height: 1 }, h);
+                Line::from(vec![Span::styled(format!("{} ", t.get(5..).unwrap_or(&t)), fg(DIM)), Span::styled(format!("{who:<10}"), fg(if who == "ctrlpanel" { ACCENT } else { MUTED })), Span::styled(what, fg(c))])
+            })
+            .collect();
+        let lines = if lines.is_empty() { vec![Line::from(Span::styled("no changes recorded yet", fg(MUTED)))] } else { lines };
+        f.render_widget(Paragraph::new(lines).block(block("Recent changes (click one for details)", false)), area);
     }
 }
 
@@ -141,14 +238,23 @@ impl View for Dashboard {
     }
 
     /// Take a sample right away and load the slower facts in the background.
-    fn activate(&mut self, _sh: &Shared) {
+    fn activate(&mut self, sh: &Shared) {
         self.sample();
-        self.loader.start(|| Info {
+        let fam = sh.distro.family;
+        if self.slow.is_none() && !self.slow_loader.busy() {
+            self.slow_loader.start(move || Slow {
+                updates: packages::updates(fam).map(|v| (v.len(), v.iter().filter(|u| u.security).count())),
+                smart: hw::smart(),
+            });
+        }
+        self.loader.start(move || Info {
             hostname: read_trim("/proc/sys/kernel/hostname"),
             virt: crate::util::virt(),
             time: systemd::time_settings(),
             failed: run(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]).out.lines().filter_map(|l| l.split_whitespace().next()).map(sanitize).collect(),
             problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true }).unwrap_or_default(),
+            logins: crate::sys::users::failed_logins().ok().map(|v| v.iter().map(|f| f.count).sum()),
+            pkg_changes: packages::recent_changes(fam, 20),
         });
     }
 
@@ -157,6 +263,18 @@ impl View for Dashboard {
         if let Some(i) = self.loader.poll() {
             sh.summary.borrow_mut().failed_units = Some(i.failed.len());
             self.info = Some(i);
+            // ctrlpanel's own change history: readable without root only if it is shared
+            if sh.engine().history_access().is_ok() {
+                let mut h = sh.engine().history();
+                h.truncate(20);
+                self.changes = h;
+            }
+        }
+        if let Some(s) = self.slow_loader.poll() {
+            if let Ok(c) = &s.updates {
+                sh.summary.borrow_mut().updates = Some(*c);
+            }
+            self.slow = Some(s);
         }
     }
 
@@ -166,12 +284,16 @@ impl View for Dashboard {
         if self.ticks.is_multiple_of(30) && !self.loader.busy() {
             self.activate(_sh);
         }
+        // updates and SMART again every 30 minutes
+        if self.ticks.is_multiple_of(1800) && self.ticks > 0 {
+            self.slow = None;
+        }
     }
 
     /// System facts and the hardening score, CPU, memory with swap and pressure, network graphs,
     /// disks, and this boot's errors.
     fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
-        let [top, mid, bottom] = Layout::vertical([Constraint::Length(10), Constraint::Length(8), Constraint::Min(4)]).areas(area);
+        let [top, mid, bottom] = Layout::vertical([Constraint::Length(12), Constraint::Length(8), Constraint::Min(8)]).areas(area);
         let [sys, cpu] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(top);
         let [mem, net] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(mid);
 
@@ -189,7 +311,7 @@ impl View for Dashboard {
             lines.push(Line::from(vec![Span::styled(format!("{:<14}", "Time"), fg(MUTED)), Span::styled(format!("{}  ", i.time.timezone), fg(FG)), Span::styled(ntp.0, fg(ntp.1))]));
             let failed = if i.failed.is_empty() { ("none".to_string(), GREEN) } else { (format!("{}: {}", i.failed.len(), i.failed.join(", ")), RED) };
             // a click on the line opens Services
-            hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(crate::views::SERVICES));
+            hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(SERVICES));
             lines.push(kv("Failed units", failed.0, failed.1));
         } else {
             lines.push(Line::from(Span::styled(format!("{} loading…", spinner()), fg(DIM))));
@@ -199,8 +321,27 @@ impl View for Dashboard {
             None => ("not audited yet (press 0, or click)".into(), DIM),
         };
         // a click on the line opens Security
-        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(crate::views::SECURITY));
+        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(SECURITY));
         lines.push(kv("Hardening", score, sc));
+        // pending updates; a click opens Packages
+        let (up, uc) = match self.slow.as_ref().map(|s| &s.updates) {
+            Some(Ok((0, _))) => ("none pending".to_string(), GREEN),
+            Some(Ok((n, 0))) => (format!("{n} pending"), YELLOW),
+            Some(Ok((n, sec))) => (format!("{n} pending, {sec} security"), RED),
+            Some(Err(e)) => (format!("can't check: {}", crate::util::ellipsize(e, 60)), DIM),
+            None => (format!("{} checking…", spinner()), DIM),
+        };
+        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(PACKAGES, 0));
+        lines.push(kv("Updates", up, uc));
+        // failed SSH logins in the last day; a click opens Users at Failed logins
+        let (fl, fc) = match i.map(|i| i.logins) {
+            Some(Some(0)) => ("none in 24 h".to_string(), GREEN),
+            Some(Some(n)) => (format!("{n} failure lines in 24 h"), if n > 50 { RED } else { YELLOW }),
+            Some(None) => ("the journal can't be read".to_string(), DIM),
+            None => (String::new(), DIM),
+        };
+        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(USERS, 5));
+        lines.push(kv("SSH failures", fl, fc));
         f.render_widget(Paragraph::new(lines).block(block("System", false)), sys);
 
         // cpu
@@ -252,8 +393,12 @@ impl View for Dashboard {
         f.render_widget(Sparkline::default().data(&rx).style(fg(GREEN)), r1);
         f.render_widget(Sparkline::default().data(&tx).style(fg(PURPLE)), r2);
 
-        // disks, and recent errors from the journal
-        let [bottom, problems] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(bottom);
+        // Below: disks and temperatures, then recent changes and recent errors.
+        let [upper, lower] = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(bottom);
+        let [bottom, heat] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(upper);
+        let [recent, problems] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(lower);
+        self.draw_temps(f, heat);
+        self.draw_changes(f, recent);
         let errs: Vec<Line> = match &self.info {
             Some(i) if i.problems.is_empty() => vec![Line::from(Span::styled("no errors logged since boot", fg(GREEN)))],
             Some(i) => i

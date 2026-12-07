@@ -196,6 +196,87 @@ pub fn remove_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
 }
 
 /// Output parsers.
+/// One package change from the package manager's own log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// When, as the log writes it, cut to "YYYY-MM-DD HH:MM".
+    pub time: String,
+    /// install, upgrade, remove or purge (dnf: Installed, Upgraded, Erased... lower-cased).
+    pub action: String,
+    /// The package.
+    pub name: String,
+    /// The version installed (or removed).
+    pub version: String,
+}
+
+/// dpkg.log lines: "2026-12-06 10:00:01 install nginx:amd64 <none> 1.24.0-2ubuntu7".
+pub fn parse_dpkg_log(text: &str) -> Vec<Change> {
+    text.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let action = *w.get(2)?;
+            if !matches!(action, "install" | "upgrade" | "remove" | "purge") {
+                return None;
+            }
+            let name = w.get(3)?.split(':').next().unwrap_or("");
+            let version = if action == "remove" || action == "purge" { w.get(4)? } else { w.get(5)? };
+            Some(Change { time: format!("{} {}", w[0], w[1].get(..5).unwrap_or(w[1])), action: action.into(), name: sanitize(name), version: sanitize(version) })
+        })
+        .collect()
+}
+
+/// dnf.rpm.log lines: "2026-12-06T10:00:01+0000 SUBDEBUG Installed: nginx-1:1.24.0-1.el9.x86_64".
+pub fn parse_dnf_log(text: &str) -> Vec<Change> {
+    text.lines()
+        .filter_map(|l| {
+            let (head, rest) = l.split_once(": ")?;
+            let mut h = head.split_whitespace();
+            let (t, _, action) = (h.next()?, h.next()?, h.next()?);
+            let action = action.to_ascii_lowercase();
+            if !matches!(action.as_str(), "installed" | "upgraded" | "upgrade" | "erase" | "erased" | "reinstalled" | "downgraded") {
+                return None;
+            }
+            // name-[epoch:]version-release.arch: the name is what is left before the last two hyphens
+            let nevra = rest.trim();
+            let mut parts = nevra.rsplitn(3, '-');
+            let (rel, ver, name) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(Change { time: t.replacen('T', " ", 1).get(..16).unwrap_or(t).to_string(), action, name: sanitize(name), version: sanitize(&format!("{ver}-{}", rel.rsplit_once('.').map_or(rel, |(r, _)| r))) })
+        })
+        .collect()
+}
+
+/// pacman.log lines: "[2026-12-06T10:00:01+0000] [ALPM] installed nginx (1.26.2-1)",
+/// "upgraded x (1.0-1 -> 1.1-1)", "removed y (2.0-1)".
+pub fn parse_pacman_log(text: &str) -> Vec<Change> {
+    text.lines()
+        .filter_map(|l| {
+            let t = l.strip_prefix('[')?.split(']').next()?;
+            let rest = l.split("[ALPM] ").nth(1)?;
+            let mut w = rest.splitn(3, ' ');
+            let (action, name, ver) = (w.next()?, w.next()?, w.next()?);
+            if !matches!(action, "installed" | "upgraded" | "removed" | "downgraded" | "reinstalled") {
+                return None;
+            }
+            let ver = ver.trim_matches(|c| c == '(' || c == ')').rsplit(" -> ").next().unwrap_or("");
+            Some(Change { time: t.replacen('T', " ", 1).get(..16).unwrap_or(t).to_string(), action: action.into(), name: sanitize(name), version: sanitize(ver) })
+        })
+        .collect()
+}
+
+/// The newest `n` package changes from the package manager's log, newest first.
+pub fn recent_changes(f: Family, n: usize) -> Vec<Change> {
+    let (path, parse): (&str, fn(&str) -> Vec<Change>) = match f {
+        Family::Debian => ("/var/log/dpkg.log", parse_dpkg_log),
+        Family::Rhel => ("/var/log/dnf.rpm.log", parse_dnf_log),
+        Family::Arch => ("/var/log/pacman.log", parse_pacman_log),
+        Family::Other => return Vec::new(),
+    };
+    let mut v = parse(&std::fs::read_to_string(path).unwrap_or_default());
+    v.reverse();
+    v.truncate(n);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +296,25 @@ mod tests {
     fn dpkg_status_filter() {
         let v = parse_installed(Family::Debian, "ii \tbash\t5.2\nrc \told\t1.0\nii \tlibc6:amd64\t2.39\n");
         assert_eq!(v, vec![("bash".to_string(), "5.2".to_string()), ("libc6:amd64".to_string(), "2.39".to_string())]);
+    }
+    /// The three package logs: installs, upgrades and removals, with times cut to the minute.
+    #[test]
+    fn package_logs() {
+        let d = parse_dpkg_log("2026-12-06 10:00:01 startup archives unpack\n2026-12-06 10:00:02 install nginx:amd64 <none> 1.24.0-2ubuntu7\n2026-12-06 10:00:03 status installed nginx:amd64 1.24.0-2ubuntu7\n2026-12-06 11:00:00 upgrade openssl:amd64 3.0.13-0ubuntu3 3.0.13-0ubuntu3.4\n2026-12-07 09:00:00 remove telnet:amd64 0.17-44 <none>\n");
+        assert_eq!(
+            d,
+            [
+                Change { time: "2026-12-06 10:00".into(), action: "install".into(), name: "nginx".into(), version: "1.24.0-2ubuntu7".into() },
+                Change { time: "2026-12-06 11:00".into(), action: "upgrade".into(), name: "openssl".into(), version: "3.0.13-0ubuntu3.4".into() },
+                Change { time: "2026-12-07 09:00".into(), action: "remove".into(), name: "telnet".into(), version: "0.17-44".into() },
+            ]
+        );
+        let r = parse_dnf_log("2026-12-06T10:00:01+0000 SUBDEBUG Installed: nginx-1:1.24.0-1.el9.x86_64\n2026-12-06T10:00:02+0000 INFO --- logging initialized ---\n2026-12-06T11:00:00+0000 SUBDEBUG Erase: telnet-0.17-85.el9.x86_64\n");
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].name.as_str(), r[0].version.as_str(), r[0].time.as_str()), ("nginx", "1:1.24.0-1.el9", "2026-12-06 10:00"));
+        assert_eq!((r[1].action.as_str(), r[1].name.as_str()), ("erase", "telnet"));
+        let a = parse_pacman_log("[2026-12-06T10:00:01+0000] [PACMAN] Running 'pacman -S nginx'\n[2026-12-06T10:00:02+0000] [ALPM] installed nginx (1.26.2-1)\n[2026-12-06T11:00:00+0000] [ALPM] upgraded linux (6.12.1-1 -> 6.12.2-1)\n");
+        assert_eq!(a.len(), 2);
+        assert_eq!((a[1].action.as_str(), a[1].name.as_str(), a[1].version.as_str()), ("upgraded", "linux", "6.12.2-1"));
     }
 }

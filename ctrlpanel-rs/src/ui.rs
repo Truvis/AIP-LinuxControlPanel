@@ -125,6 +125,8 @@ pub enum Hit {
     Section(usize),
     /// Show this tab of the current section.
     Tab(usize),
+    /// Show section `.0` at its tab `.1`.
+    Open(usize, usize),
     /// Select a row of the table with this id ([`TableView::id`]), by its position among the
     /// rows shown; a second click on it soon after opens it, as Enter does.
     Row(usize, usize),

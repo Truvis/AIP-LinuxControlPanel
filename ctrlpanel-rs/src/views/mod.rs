@@ -38,11 +38,15 @@ use crate::ui::*;
 
 /// Services' place in `all` (counting from 0), for the Dashboard's links.
 pub const SERVICES: usize = 2;
+/// Users' place in `all`.
+pub const USERS: usize = 7;
+/// Packages' place in `all`.
+pub const PACKAGES: usize = 8;
 /// Security's place in `all`.
 pub const SECURITY: usize = 9;
 
-/// The fixed sections, in the order of the section bar; `SERVICES` and `SECURITY` must stay in
-/// step with it.
+/// The fixed sections, in the order of the section bar; the constants above must stay in step
+/// with it.
 pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
     vec![
         Box::new(dashboard::Dashboard::default()),
