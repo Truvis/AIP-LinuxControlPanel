@@ -43,6 +43,62 @@ pub const SEL: Color = Color::Rgb(0x2e, 0x3c, 0x64);
 /// Unfocused borders and the scrollbar track.
 pub const BORDER: Color = Color::Rgb(0x3b, 0x42, 0x61);
 
+// ------------------------------------------------------------------------------- themes
+
+/// The palette above, in the order every theme lists its colours.
+const BASE: [Color; 13] = [FG, DIM, MUTED, ACCENT, PURPLE, CYAN, GREEN, RED, YELLOW, BG, PANEL, SEL, BORDER];
+
+/// A colour from its hex value.
+const fn hex(v: u32) -> Color {
+    Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// The themes: a name and, in [`BASE`]'s order (FG, DIM, MUTED, ACCENT, PURPLE, CYAN, GREEN,
+/// RED, YELLOW, BG, PANEL, SEL, BORDER), what each colour becomes. Everything is drawn in the
+/// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
+/// view follows without knowing about themes.
+pub const THEMES: [(&str, [Color; 13]); 5] = [
+    ("Night", BASE),
+    ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8)]),
+    ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080)]),
+    ("Amber", [hex(0xffb000), hex(0x8a6100), hex(0xc78a00), hex(0xffcc33), hex(0xff9e40), hex(0xffd27a), hex(0xe0c040), hex(0xff5a36), hex(0xffe066), hex(0x120c02), hex(0x22170a), hex(0x3b2a0c), hex(0x5a4214)]),
+    ("Forest", [hex(0xd6e8d8), hex(0x5f7d67), hex(0x93b19a), hex(0x6fd08c), hex(0xb39ddb), hex(0x7fd6c2), hex(0xa5d86f), hex(0xef6f6c), hex(0xe8c468), hex(0x0f1a14), hex(0x17261d), hex(0x23412e), hex(0x2f4a38)]),
+];
+
+thread_local! {
+    /// The theme in use (an index into THEMES).
+    static THEME: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The theme in use, as an index into [`THEMES`].
+pub fn theme() -> usize {
+    THEME.with(std::cell::Cell::get)
+}
+
+/// Use theme `i` (wrapping round).
+pub fn set_theme(i: usize) {
+    THEME.with(|t| t.set(i % THEMES.len()));
+}
+
+/// The theme index for a name, any case.
+pub fn theme_named(name: &str) -> Option<usize> {
+    THEMES.iter().position(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
+}
+
+/// Recolour a drawn frame into the theme in use: each palette colour becomes the theme's.
+pub fn recolor(buf: &mut ratatui::buffer::Buffer) {
+    let t = theme();
+    if t == 0 {
+        return;
+    }
+    let to = &THEMES[t].1;
+    let map = |c: Color| BASE.iter().position(|b| *b == c).map_or(c, |i| to[i]);
+    for cell in &mut buf.content {
+        cell.fg = map(cell.fg);
+        cell.bg = map(cell.bg);
+    }
+}
+
 /// A style with only a foreground colour.
 pub fn fg(c: Color) -> Style {
     Style::new().fg(c)
@@ -785,5 +841,23 @@ mod tests {
         assert!(!t.click_row(2));
         assert!(t.click_row(2));
         assert_eq!(t.selected().unwrap().key, "2");
+    }
+
+    /// A theme recolours every palette colour of a drawn frame and leaves others alone.
+    #[test]
+    fn themes_recolor_the_frame() {
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 3, 1));
+        buf[(0, 0)].set_fg(FG).set_bg(BG);
+        buf[(1, 0)].set_fg(Color::Rgb(1, 2, 3));
+        set_theme(theme_named("day").unwrap());
+        recolor(&mut buf);
+        assert_eq!((buf[(0, 0)].fg, buf[(0, 0)].bg), (THEMES[1].1[0], THEMES[1].1[9]));
+        assert_eq!(buf[(1, 0)].fg, Color::Rgb(1, 2, 3), "not a palette colour: kept");
+        set_theme(0);
+        assert_eq!(theme_named("High Contrast"), Some(2));
+        // every theme gives every palette colour a distinct value from its background
+        for (n, c) in THEMES {
+            assert!(c.iter().enumerate().all(|(i, x)| i == 9 || *x != c[9]), "{n}");
+        }
     }
 }

@@ -670,7 +670,8 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `/` (or click the filter box) | filter the current list; Esc clears |
 | `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
 | `Enter` (or double-click a row) | details |
-| `R`, `?`, `A`, `q` | refresh, help, About, quit |
+| `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
+| `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
 | Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |
 | Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |

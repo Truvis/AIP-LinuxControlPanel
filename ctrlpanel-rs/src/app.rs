@@ -507,6 +507,10 @@ impl App {
     /// Draw and handle events until the person quits. A terminal that went away returns an
     /// error; ratatui still restores what it can, and `main_loop` lets a running change finish.
     fn event_loop(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
+        // The colour theme: CTRLPANEL_THEME, else the one saved last time.
+        if let Some(i) = std::env::var("CTRLPANEL_THEME").ok().or_else(|| theme_file().and_then(|p| std::fs::read_to_string(p).ok())).and_then(|n| theme_named(&n)) {
+            set_theme(i);
+        }
         // Start on the dashboard with one start-up message: read-only, a change that was cut off,
         // or the dry run (set last, so it wins).
         self.switch(0);
@@ -902,6 +906,14 @@ impl App {
                 self.dialog = Some(Dialog::Help { pane });
             }
             KeyCode::Char('A') => self.open_about(),
+            KeyCode::Char('T') => {
+                set_theme(theme() + 1);
+                let name = THEMES[theme()].0;
+                match save_theme(name) {
+                    Ok(p) => self.set_status(format!("theme: {name} (T for the next; saved in {p})"), Level::Info),
+                    Err(e) => self.set_status(format!("theme: {name} (not saved: {e})"), Level::Warn),
+                }
+            }
             KeyCode::Char('/') => {
                 if self.views[self.cur].table().is_some() {
                     self.filtering = true;
@@ -1089,6 +1101,7 @@ impl App {
             ("R", "refresh this section"),
             ("?", "this help"),
             ("A", "about ctrlpanel (or click About in the header)"),
+            ("T", "next colour theme (Night, Day, High contrast, Amber, Forest)"),
             ("q / Ctrl-C", "quit"),
         ] {
             v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
@@ -1198,10 +1211,12 @@ impl App {
         }
         // Everything drawn below registers what a click on it does.
         clear_hits();
-        // Rows: header, body, status line, key hints. The body is a 22-column sidebar and the view.
-        let [header, body, status, hints] = Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
-        let [side, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Min(30)]).areas(body);
-        self.draw_header(f, header);
+        // Rows: the header (a padded bar), the body, the status line, the key hints (padded too).
+        // The body is a 22-column sidebar, a one-column gutter and the view.
+        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
+        f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
+        self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
         if !self.views[self.cur].tabs().is_empty() {
@@ -1226,6 +1241,8 @@ impl App {
             self.draw_dialog(f, area);
         }
         self.draw_hints(f, hints);
+        // the colour theme, over everything drawn
+        recolor(f.buffer_mut());
     }
 
     /// The section's tabs, three rows: filled tab boxes two rows tall (the current one bright
@@ -1440,8 +1457,8 @@ impl App {
             }
         };
         // Each key is clickable. A hint for several keys ("s/x/r", "start/stop/restart") is shown
-        // as one hint per key when its words split the same way.
-        let mut parts = vec![(Span::raw(" "), None)];
+        // as one hint per key when its words split the same way. Two columns of padding first.
+        let mut parts = vec![(Span::raw("  "), None)];
         for (k, d) in hints {
             let ks: Vec<&str> = k.split('/').collect();
             let ds: Vec<&str> = d.split('/').collect();
@@ -1632,6 +1649,22 @@ fn dialog_buttons(f: &mut Frame, r: Rect, title: &str, text: Vec<Line>, scroll: 
         parts.push((Span::styled(format!("  {label}  "), Style::new().fg(BG).bg(*c).add_modifier(Modifier::BOLD)), Some(Hit::Key(*key))));
     }
     clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
+}
+
+/// Where the chosen theme is kept: $XDG_CONFIG_HOME/ctrlpanel/theme, or ~/.config/ctrlpanel/theme.
+fn theme_file() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(base.join("ctrlpanel").join("theme"))
+}
+
+/// Remember the theme for next time; the path written, or why not.
+fn save_theme(name: &str) -> Result<String, String> {
+    let p = theme_file().ok_or("no HOME")?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&p, format!("{name}\n")).map_err(|e| e.to_string())?;
+    Ok(p.display().to_string())
 }
 
 /// A toolbar toggle (● and highlighted when on, ○ when off) or button; a click sends its key.
