@@ -101,6 +101,8 @@ pub struct Dashboard {
     temps: Vec<Temp>,
     /// ctrlpanel's newest recorded changes.
     changes: Vec<Record>,
+    /// The memory gauge as drawn, easing toward the real figure.
+    mem_shown: f64,
 }
 
 /// The newest `w` samples, padded on the left so the graph grows from the right edge.
@@ -417,7 +419,10 @@ impl View for Dashboard {
         // used is what isn't available: MemAvailable estimates what can be had without swapping,
         // which counts reclaimable cache as free (proc_meminfo(5))
         let used = self.mem.total.saturating_sub(self.mem.available);
-        let ratio = if self.mem.total > 0 { used as f64 / self.mem.total as f64 } else { 0.0 };
+        let target = if self.mem.total > 0 { used as f64 / self.mem.total as f64 } else { 0.0 };
+        // the gauge eases to a new value rather than jump (in percent, so the easing has a scale)
+        self.mem_shown = ease(self.mem_shown * 100.0, target * 100.0) / 100.0;
+        let ratio = self.mem_shown.clamp(0.0, 1.0);
         let b = block("Memory", false);
         let inner = b.inner(mem);
         f.render_widget(b, mem);

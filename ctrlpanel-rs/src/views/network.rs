@@ -398,6 +398,9 @@ impl View for Network {
         }
         if self.sub == 5 {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+            if tool.is_empty() && matches!(k.code, KeyCode::Char('n' | 'e' | 'x')) {
+                return Act::info("no firewall tool here: install ufw (Debian, Ubuntu) or firewalld (RHEL, Fedora) to manage rules");
+            }
             match k.code {
                 KeyCode::Char('n') if !tool.is_empty() => return rule_form(&tool, format!(" New {tool} rule "), "rule", ("allow", "", "tcp", "any")),
                 // Edit: the same form, filled from the selected rule; the change deletes it and adds

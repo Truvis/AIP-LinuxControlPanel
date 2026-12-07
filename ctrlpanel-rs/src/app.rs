@@ -420,6 +420,9 @@ pub struct App {
     status_seq: u64,
     /// Typing edits the current table's filter.
     filtering: bool,
+    /// Where the tab underline is drawn now (x, width) and for which section: it slides to the
+    /// current tab.
+    tab_line: std::cell::Cell<(f64, f64, usize)>,
     /// The last click on a table row (table, row, when), to tell a double click.
     last_click: Option<(usize, usize, Instant)>,
     /// First sidebar row shown when the sections don't fit.
@@ -488,7 +491,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -951,7 +954,8 @@ impl App {
             _ => {
                 let v = &mut self.views[self.cur];
                 let advertised = v.hints().iter().flat_map(|(h, _)| h.split('/')).filter_map(hint_key).any(|c| c == k.code);
-                let toggle = v.chips().iter().any(|c| c.key == k.code);
+                // an on/off toggle changes what is shown even with nothing selected; a button doesn't
+                let toggle = v.chips().iter().any(|c| c.key == k.code && !c.button);
                 let (empty, unselected) = v.table().map_or((false, false), |t| (t.len() == 0, t.selected().is_none()));
                 let a = v.key(k, &self.sh);
                 if matches!(a, Act::None) && advertised && !toggle && (empty || unselected) {
@@ -1306,6 +1310,11 @@ impl App {
         clickable_line(f, top, tops, Style::new());
         clickable_line(f, strip, parts, Style::new());
         let w = rule.width as usize;
+        // the underline slides from where it was to the current tab (a new section starts it in place)
+        let (px, pw, sec) = self.tab_line.get();
+        let (nx, nw) = if sec == self.cur { (ease(px, under.0 as f64), ease(pw, under.1 as f64)) } else { (under.0 as f64, under.1 as f64) };
+        self.tab_line.set((nx, nw, self.cur));
+        let under = (nx.round() as usize, nw.round() as usize);
         let (ux, uw) = (under.0.min(w), under.1.min(w.saturating_sub(under.0)));
         let line = Line::from(vec![
             Span::styled("─".repeat(ux), fg(BORDER)),

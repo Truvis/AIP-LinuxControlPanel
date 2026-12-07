@@ -191,7 +191,7 @@ unknown option or command exits 1 with a pointer to `--help`.
 | Key | Section | Tabs (← →, a click, or `v`) | Keys of its own |
 |---|---|---|---|
 | `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
-| `2` | Processes | | `x` TERM, `K` KILL, `H` HUP, Enter internals |
+| `2` | Processes | | `x` TERM, `K` KILL, `H` HUP, Enter internals (with the process's signs first), `f` suspicious only |
 | `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `f` failed only, Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
 | `5` | Logs | Overview, Files, Rules, Sources | Enter details; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
@@ -251,6 +251,7 @@ Startup:
 |---|---|
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
 | `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber or Forest (any case); otherwise the one `T` saved last |
+| `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
 | `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the editor for app configuration files, the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |

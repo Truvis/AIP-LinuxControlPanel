@@ -155,11 +155,15 @@ impl Startup {
         } else {
             DIM
         };
-        TRow::new(it.id.clone(), vec![it.name.clone(), it.kind.label().into(), it.state.clone(), it.when.clone(), it.scope.clone(), it.detail.clone()])
+        // a sign of tampering marks the name and colours the row's detail
+        let signs = crate::sys::suspect::startup_signs(&format!("{} {}", it.detail, it.path));
+        let name = if signs.is_empty() { it.name.clone() } else { format!("⚠ {}", it.name) };
+        TRow::new(it.id.clone(), vec![name, it.kind.label().into(), it.state.clone(), it.when.clone(), it.scope.clone(), it.detail.clone()])
             .color(2, c)
             .color(1, MUTED)
-            .color(5, MUTED)
-            .search(format!("{} {}", it.path, it.note))
+            .color(5, if signs.is_empty() { MUTED } else { RED })
+            .color(0, if signs.is_empty() { FG } else { RED })
+            .search(format!("{} {} {}", it.path, it.note, signs.join(" ")))
     }
 
     /// Refill the current sub-view from the loaded data.
@@ -359,6 +363,14 @@ impl Startup {
             kvw("Where", it.detail.clone(), 10, FG),
             kvw("Id", it.id.clone(), 10, MUTED),
         ];
+        let signs = crate::sys::suspect::startup_signs(&format!("{} {}", it.detail, it.path));
+        if !signs.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(heading("Signs (worth a look; legitimate setups can match too)"));
+            for x in signs {
+                lines.push(Line::from(Span::styled(format!("  ⚠ {x}"), fg(RED))));
+            }
+        }
         if !it.note.is_empty() {
             lines.push(kvw("Note", it.note.clone(), 10, YELLOW));
         }

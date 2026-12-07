@@ -176,7 +176,7 @@ toggles, the hint bar's keys and every dialog button.
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
 | 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, who is logged in now (terminal, address, idle time, what runs in the foreground), recent logins, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors | set host name, time zone, NTP; click a line to open its section |
-| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets | TERM, KILL, HUP |
+| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors) | TERM, KILL, HUP; "Suspicious only" |
 | 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, a unit's newest journal entries |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters |
 | 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much | Enter for a file's rules and rotation |
@@ -710,8 +710,11 @@ The short version; the full list is in
 
 - **PAM is not audited or changed** (faillock, password quality, pam_wheel).
 - **sshd `Match` blocks** are not evaluated (`sshd -T` without `-C` shows global settings).
-- **Syscall-hooking kernel rootkits** can hide from every check here; the loader and module views
-  raise the cost of hiding, they don't prove absence.
+- **Syscall-hooking kernel rootkits** can hide from every check here; the loader and module views,
+  the process signs and the Startup marks raise the cost of hiding, they don't prove absence. A
+  kernel rootkit answers every read of /proc and /sys; the trustworthy check is from outside
+  (trusted boot media, a memory image), and prevention (Secure Boot, module signing, lockdown)
+  is what stops it.
 - **Containers**: kernel, module, audit and clock checks are N/A, so audit the host separately.
 - **One-way operations**: package upgrades and clean-ups can't be rolled back; a package rollback
   reinstalls the current repository version, not necessarily the one removed.
