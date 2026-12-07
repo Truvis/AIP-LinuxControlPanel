@@ -464,7 +464,9 @@ Security,
 .B \-
 Kernel,
 .B =
-Clean\-up.
+Clean\-up,
+.B +
+Tuning.
 .PP
 Everywhere: the section keys or a click jump to a section,
 .B Tab
@@ -519,8 +521,33 @@ daemon and its rules, auditd and its rules, every log file with what writes it, 
 programs log.
 In Kernel,
 .B Modules
-gives every loaded module a verdict (kernel, third\-party, no known file, odd taint, hidden,
-or a known rootkit's name, which alone is weak evidence).
+gives every loaded module a verdict (ships with Linux, third\-party, no known file, odd taint,
+hidden, or a known rootkit's name, which alone is weak evidence) and its kind, in groups
+(All, Check, Third\-party, With Linux).
+A module ships with Linux when the kernel did not taint it out\-of\-tree
+.RB ( O )
+and no non\-kernel package owns its file.
+.B Tuning
+lists common kernel settings with the value now, the default, the value at boot and what
+each does
+.RB ( Enter
+changes one, now and at boot), suggestions for this machine that cite the software's own
+advice, and profiles (tuned's, kernel\-defaults, and those saved in
+.IR /etc/ctrlpanel/profiles ):
+.B Enter
+applies one as a single reversible change,
+.B n
+saves the current values,
+.BR e " and " x
+edit and delete a saved one.
+In Network,
+.B Traffic
+shows which processes use the network, live, from the kernel's per\-connection TCP byte
+counters (read with
+.BR ss (8);
+no packet capture);
+.B Enter
+lists one process's connections.
 In Kernel,
 .B "Could load"
 lists module settings, modprobe.d lines and every module of the running kernel
@@ -616,6 +643,16 @@ The panel needs a terminal on standard input and output, and a
 other than
 .BR dumb .
 .SH FILES
+.TP
+.I ~/.config/ctrlpanel/config
+The panel's own settings (theme, animations, the section to open at), written by Settings.
+.TP
+.I /etc/ctrlpanel/profiles/NAME.conf
+A saved tuning profile: lines of
+.IR "setting = value" .
+.TP
+.I /etc/sysctl.d/99\-zzz\-ctrlpanel\-custom.conf, /etc/tmpfiles.d/ctrlpanel\-tuning.conf
+Kernel settings kept after reboot by Kernel > sysctl and Tuning.
 .TP
 .I /var/lib/ctrlpanel/changes/ID/
 One directory per change (mode 0700, root only): the undo manifest

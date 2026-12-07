@@ -145,6 +145,13 @@ for sec in SECTIONS:
     name = text(5).strip()[:20]
     tab_row = find_row("← → or click a tab")
     tabs = [(x, t) for x, t in runs(tab_row - 0, ACCENT) + runs(tab_row, SEL)] if tab_row is not None else [(None, "")]
+    # the selected tab is filled with its section's colour: find it by its ▸ marker instead
+    if tab_row is not None:
+        line = "".join(scr.buffer[tab_row][i].data for i in range(COLS))
+        at = line.find("▸")
+        if at >= 0 and not any(t.startswith("▸") for _, t in tabs):
+            name = line[at:].split("   ")[0].strip()
+            tabs.append((at - 1, name))
     tabs.sort()
     for tx, tname in tabs:
         def restore(tx=tx, tab_row=tab_row):

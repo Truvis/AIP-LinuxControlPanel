@@ -218,7 +218,7 @@ Startup:
 
 | Keys | Action |
 |---|---|
-| `1`-`9`, `0`, `-`, `=`, or a click on the tab | jump to a section |
+| `1`-`9`, `0`, `-`, `=`, `+`, or a click on the tab | jump to a section (`+` is Tuning) |
 | `Tab`, `Shift-Tab` | next, previous section |
 | arrows, `j`/`k`, PgUp, PgDn, Home, End, mouse wheel | move |
 | `←`, `→`, or a click on a tab | previous, next tab of the section (`v` too) |
