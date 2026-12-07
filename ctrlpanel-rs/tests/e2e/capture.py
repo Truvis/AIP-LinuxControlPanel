@@ -14,6 +14,8 @@ OUT = "/work/shots"
 # crossterm reads a lone ESC as the Esc key only when nothing follows it in the same read (ESC
 # and then a character is Alt+character), one reason every key below is followed by a pause.
 DOWN, UP, ENTER, ESC, TAB = "\x1b[B", "\x1b[A", "\r", "\x1b", "\t"
+# Right steps to the next tab of a section (Left to the previous one).
+RIGHT = "\x1b[C"
 
 # pty.fork(): the child gets a new pseudo-terminal as its controlling terminal, stdin, stdout and
 # stderr; the parent gets fd, the master end, to type into and to read the screen from.
@@ -121,12 +123,22 @@ key("v", 3); shot("10-startup-guests")
 key("v", 2); shot("11-startup-boot")
 key("v", 0.5)
 key("5", 3); shot("12-logs")
+# Logs: where logs go (Overview), then each log file, the routing and audit rules, and which
+# programs log (Sources counts the journal, hence the wait).
+key(RIGHT, 1.5); shot("12b-logs-files")
+key(RIGHT, 1.5); shot("12c-logs-rules")
+key(RIGHT, 4); shot("12d-logs-sources")
 # Network opens on Interfaces; v goes on to Listening.
 key("6", 3); key("v", 1.5); shot("13-network-listening")
 key("7", 3); shot("14-storage")
 key("8", 3); shot("15-users")
 key("9", 4); shot("16-packages")
 key("-", 4); shot("17-kernel")
+# Modules: each loaded module with its verdict and whether it ships with Linux; then sysctl and
+# the form that changes a value (Esc cancels it).
+key(RIGHT, 3); shot("17b-kernel-modules")
+key(RIGHT, 1); key(RIGHT, 1); key(RIGHT, 1.5); key(ENTER, 1); shot("17c-sysctl-form")
+key(ESC, 0.5)
 # Security runs every check in the background when it first opens, hence the long wait.
 key("0", 10); shot("18-security")
 # Filter down to one check; Enter ends filtering with that check selected.
@@ -149,6 +161,10 @@ key("=", 9); shot("24-cleanup")
 # ? shows the help, Esc closes it, q quits.
 key("?", 1); shot("25-help")
 key(ESC, 0.5)
+# T switches the colour theme: Day, shown on the dashboard; four more go round to Night again.
+key("1", 2); key("T", 1); shot("26-theme-day")
+for _ in range(4):
+    key("T", 0.3)
 key("q", 1)
 # SIGKILL in case q didn't end it.
 try:

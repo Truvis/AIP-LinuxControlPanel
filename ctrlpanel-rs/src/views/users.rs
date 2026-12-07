@@ -204,7 +204,7 @@ impl View for Users {
     /// one, g and s change an account's groups and shell.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match k.code {
-            KeyCode::Char('a') => {
+            KeyCode::Char('a') if self.sub <= 1 => {
                 self.all = !self.all;
                 self.rebuild();
                 Act::None
@@ -306,7 +306,8 @@ impl View for Users {
         match self.sub {
             0 => vec![("n", "new"), ("x", "delete"), ("g", "groups"), ("s", "shell"), ("L/U", "lock/unlock"), ("a", "all/people")],
             1 => vec![("n", "new group"), ("x", "delete"), ("a", "all")],
-            _ => vec![("a", "all")],
+            2 => vec![("e", "edit /etc/sudoers")],
+            _ => vec![],
         }
     }
 

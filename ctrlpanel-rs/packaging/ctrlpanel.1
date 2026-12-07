@@ -503,6 +503,12 @@ items) can be edited with
 .B e
 or a toolbar button: the edit is checked with the program's own checker, the program
 reloads, and the change can be rolled back.
+Processes flags processes that hide what they are (a user process named like a kernel
+thread, a program running from memory, a temporary directory or a deleted file, raw or
+packet sockets);
+.B f
+shows only those. Startup marks items whose command runs from a temporary or hidden
+directory, downloads and runs something, decodes base64 or looks like a reverse shell.
 Logs shows where logs go and what is logged: the journal and its settings, the syslog
 daemon and its rules, auditd and its rules, every log file with what writes it, and which
 programs log.
@@ -537,7 +543,9 @@ removes its configuration,
 .BR u " and " d
 bring it up and down, and Enter shows the details; Rules lists the firewall rules,
 .B n
-adds one and
+adds one,
+.B e
+edits the selected one in the same form, and
 .B x
 deletes one.
 In Users,
@@ -622,6 +630,11 @@ ctrlpanel waits up to 15 seconds, then refuses.
 Transient systemd timers that undo a firewall change, or a stopped SSH server or network
 service, unless it is confirmed within 180 seconds.
 .SH ENVIRONMENT
+.TP
+.B CTRLPANEL_MOTION
+.B off
+stops the small animations (the tab underline's slide, easing gauges, the flash of a new
+status message).
 .TP
 .B CTRLPANEL_THEME
 The panel's colour theme: Night, Day, High contrast, Amber or Forest; otherwise the one

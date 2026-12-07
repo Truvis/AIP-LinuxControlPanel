@@ -18,6 +18,8 @@ pub mod kernel;
 pub mod confedit;
 // Hardware health: temperatures (hwmon) and SMART.
 pub mod hw;
+// Signs that a running process hides what it is (rootkit and implant tradecraft).
+pub mod suspect;
 // Where logs go and what goes into them: journald, rsyslog or syslog-ng, auditd, logrotate.
 pub mod logging;
 // Kernel modules: loaded, loadable, and the configuration that decides it.

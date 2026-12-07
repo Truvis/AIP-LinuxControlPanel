@@ -54,7 +54,7 @@ printf 'ctrlpanel (%s-1) unstable; urgency=medium\n\n  * Release %s.\n\n -- %s  
     echo "Upstream-Name: ctrlpanel"
     echo ""
     echo "Files: *"
-    echo "Copyright: 2026 the ctrlpanel authors"
+    echo "Copyright: 2026 TRUValue Information Security"
     echo "License: MIT"
     echo ""
     echo "Files: vendor/crossterm-0.29.0/*"

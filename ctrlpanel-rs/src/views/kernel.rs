@@ -483,8 +483,8 @@ impl View for Kernel {
                     title: format!(" {key} "),
                     tag: "sysctl",
                     fields: vec![
-                        Field::new("Value", cur, "the new value, as sysctl prints it (several numbers separated by spaces)"),
-                        Field::check("Keep after reboot", true, &format!("also write it to {}", security::SYSCTL_CUSTOM)),
+                        Field::new("New value", cur.clone(), &format!("now: {cur}")),
+                        Field::check("Keep after reboot", true, "also set at boot (/etc/sysctl.d)"),
                     ],
                 }
             }

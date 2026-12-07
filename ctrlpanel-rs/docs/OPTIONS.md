@@ -191,11 +191,11 @@ unknown option or command exits 1 with a pointer to `--help`.
 | Key | Section | Tabs (← →, a click, or `v`) | Keys of its own |
 |---|---|---|---|
 | `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
-| `2` | Processes | | `x` TERM, `K` KILL, `H` HUP, Enter internals |
+| `2` | Processes | | `x` TERM, `K` KILL, `H` HUP, Enter internals (with the process's signs first), `f` suspicious only |
 | `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `f` failed only, Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
 | `5` | Logs | Overview, Files, Rules, Sources | Enter details; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
-| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `r` the file of the default route's interface; Rules: `n` new firewall rule, `x` delete one; Interfaces (also as buttons): `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
+| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `r` the file of the default route's interface; Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
 | `7` | Storage | Mounts, Block devices, Disk usage, fstab | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount |
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell |
 | `9` | Packages | Updates, Installed, Search | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
@@ -251,6 +251,7 @@ Startup:
 |---|---|
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
 | `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber or Forest (any case); otherwise the one `T` saved last |
+| `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
 | `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the editor for app configuration files, the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |

@@ -161,6 +161,8 @@ pub struct Proc {
     pub start_ticks: u64,
     /// CPU usage in percent, worked out by the view from two samples.
     pub cpu: f64,
+    /// Signs that it hides what it is (see sys::suspect).
+    pub signs: Vec<crate::sys::suspect::Sign>,
 }
 
 /// uid to user name, from /etc/passwd (names sanitized).
@@ -205,6 +207,8 @@ pub fn parse_stat(text: &str) -> Option<StatFields> {
 /// skipped.
 pub fn processes(names: &HashMap<u32, String>) -> Vec<Proc> {
     let page = page_size();
+    let root = crate::fsys::Root::default();
+    let raw_socks = crate::sys::suspect::raw_sockets(&root);
     pids()
         .into_iter()
         .filter_map(|pid| {
@@ -228,6 +232,7 @@ pub fn processes(names: &HashMap<u32, String>) -> Vec<Proc> {
                 ticks,
                 start_ticks: start,
                 cpu: 0.0,
+                signs: crate::sys::suspect::signs(&root, pid, &raw_socks),
             })
         })
         .collect()

@@ -99,6 +99,27 @@ pub fn recolor(buf: &mut ratatui::buffer::Buffer) {
     }
 }
 
+// ------------------------------------------------------------------------------- motion
+
+thread_local! {
+    /// Motion is on unless CTRLPANEL_MOTION=off (or 0, no, false).
+    static MOTION: bool = !matches!(std::env::var("CTRLPANEL_MOTION").map(|v| v.to_ascii_lowercase()).as_deref(), Ok("off" | "0" | "no" | "false"));
+}
+
+/// Whether small animations run (CTRLPANEL_MOTION=off turns them off).
+pub fn motion() -> bool {
+    MOTION.with(|m| *m)
+}
+
+/// One frame of easing from `from` toward `to`: a third of the distance each frame (about
+/// 0.3 s at the panel's frame rate), snapping when close; at once with motion off.
+pub fn ease(from: f64, to: f64) -> f64 {
+    if !motion() || (to - from).abs() < 0.6 {
+        return to;
+    }
+    from + (to - from) / 3.0
+}
+
 /// A style with only a foreground colour.
 pub fn fg(c: Color) -> Style {
     Style::new().fg(c)
