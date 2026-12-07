@@ -1197,7 +1197,7 @@ impl App {
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
         if !self.views[self.cur].tabs().is_empty() {
-            let [t, rest] = Layout::vertical([Constraint::Length(2), Constraint::Min(3)]).areas(main);
+            let [t, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(main);
             self.draw_tabs(f, t);
             main = rest;
         }
@@ -1220,14 +1220,16 @@ impl App {
         self.draw_hints(f, hints);
     }
 
-    /// The section's tabs, two rows: a strip of filled tabs (the current one bright and bold,
-    /// marked ▸), each clickable, then a rule with a heavy underline below the current tab.
-    /// ← → step through them.
+    /// The section's tabs, three rows: filled tab boxes two rows tall (the current one bright
+    /// and bold, marked ▸; a click anywhere on a box opens it), then a rule with a heavy
+    /// underline below the current tab. ← → step through them.
     fn draw_tabs(&self, f: &mut Frame, area: Rect) {
         let v = &self.views[self.cur];
         let cur = v.tab();
-        let [strip, rule] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        let [top, strip, rule] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).areas(area);
         let mut parts = vec![(Span::raw(" "), None)];
+        // the boxes' upper row: the same fill, no text
+        let mut tops = vec![(Span::raw(" "), None)];
         // where the current tab sits, for the underline
         let (mut x, mut under) = (1usize, (0usize, 0usize));
         for (i, n) in v.tabs().iter().enumerate() {
@@ -1240,6 +1242,8 @@ impl App {
             if i == cur {
                 under = (x, w);
             }
+            tops.push((Span::styled(" ".repeat(w), style), Some(Hit::Tab(i))));
+            tops.push((Span::raw(" "), None));
             parts.push((Span::styled(text, style), Some(Hit::Tab(i))));
             parts.push((Span::raw(" "), None));
             x += w + 1;
@@ -1249,6 +1253,7 @@ impl App {
         if !note.is_empty() {
             parts.push((Span::styled(format!("  {note}"), fg(YELLOW)), None));
         }
+        clickable_line(f, top, tops, Style::new());
         clickable_line(f, strip, parts, Style::new());
         let w = rule.width as usize;
         let (ux, uw) = (under.0.min(w), under.1.min(w.saturating_sub(under.0)));

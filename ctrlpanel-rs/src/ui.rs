@@ -367,9 +367,19 @@ impl TableView {
     /// Recompute the visible rows from the filter, in the sort order, keeping the selection in
     /// range.
     pub fn refilter(&mut self) {
-        let f = self.filter.to_lowercase();
+        // Each word of the filter must match some cell (or the hidden search text), at the start
+        // of a word there: "active" then leaves out "inactive". A word that starts no word in any
+        // row matches anywhere instead, so "ctl" still finds "systemctl".
+        let words: Vec<String> = self.filter.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let texts: Vec<Vec<String>> = self.rows.iter().map(|r| r.cells.iter().chain(std::iter::once(&r.search)).map(|c| c.to_lowercase()).collect()).collect();
+        let at_start = |hay: &str, w: &str| {
+            hay.match_indices(w).any(|(i, _)| hay[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()))
+        };
+        let modes: Vec<bool> = words.iter().map(|w| texts.iter().any(|t| t.iter().any(|c| at_start(c, w)))).collect();
         self.visible = (0..self.rows.len())
-            .filter(|&i| f.is_empty() || self.rows[i].cells.iter().chain(std::iter::once(&self.rows[i].search)).any(|c| c.to_lowercase().contains(&f)))
+            .filter(|&i| {
+                words.iter().zip(&modes).all(|(w, &starts)| texts[i].iter().any(|c| if starts { at_start(c, w) } else { c.contains(w.as_str()) }))
+            })
             .collect();
         if let Some((c, desc)) = self.sort {
             let rows = &self.rows;
@@ -707,9 +717,37 @@ mod tests {
         t.sort_step(true);
         assert_eq!(t.sort, None);
         assert_eq!(order(&t), "abc", "back to the view's order");
-        t.set_filter("a".into());
+        // "ib" starts no word, so it matches inside "MiB" and "KiB": the two sized rows
+        t.set_filter("ib".into());
         t.sort_by(0);
-        assert_eq!(order(&t), "bac", "filtered rows sort too");
+        assert_eq!(order(&t), "ac", "filtered rows sort too");
+    }
+
+    /// The filter: each word must match at the start of a word in some cell (so "active" leaves
+    /// out "inactive", while "ssh" still finds sshd and "nginx" /usr/sbin/nginx); a word that
+    /// starts no word anywhere falls back to plain substring ("ctl" finds systemctl). Several
+    /// words must all match.
+    #[test]
+    fn filter_matches_word_starts_and_all_words() {
+        let mut t = TableView::default();
+        t.set_rows(vec![
+            TRow::new("ssh", vec!["ssh.service".into(), "active".into(), "running".into()]).search("OpenBSD Secure Shell server".to_string()),
+            TRow::new("cron", vec!["cron.service".into(), "inactive".into(), "dead".into()]),
+            TRow::new("nginx", vec!["nginx.service".into(), "active".into(), "running".into()]).search("/usr/sbin/nginx".to_string()),
+            TRow::new("sshd-keygen", vec!["sshd-keygen.service".into(), "inactive".into(), "dead".into()]),
+            TRow::new("x", vec!["systemctl-helper".into(), "failed".into(), "failed".into()]).search("Deactivated by policy".to_string()),
+        ]);
+        let shown = |t: &mut TableView, f: &str| {
+            t.set_filter(f.into());
+            t.visible.iter().map(|&i| t.rows[i].key.clone()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(shown(&mut t, "active"), "ssh nginx", "not inactive, not Deactivated");
+        assert_eq!(shown(&mut t, "Active"), "ssh nginx", "any case");
+        assert_eq!(shown(&mut t, "ssh"), "ssh sshd-keygen", "a word's start");
+        assert_eq!(shown(&mut t, "active ssh"), "ssh", "every word");
+        assert_eq!(shown(&mut t, "ctl"), "x", "no word starts with it: substring");
+        assert_eq!(shown(&mut t, "nginx"), "nginx");
+        assert_eq!(shown(&mut t, "  "), "ssh cron nginx sshd-keygen x", "blank: everything");
     }
 
     /// The header regions a table registers sit exactly over the header text ratatui drew, and
