@@ -243,7 +243,7 @@ impl View for Security {
             self.htable.render(
                 f,
                 body,
-                "Change history (Enter rolls back the selected change; z returns to the checks)",
+                "Change history (Enter rolls back the selected change)",
                 &["TIME", "CHANGE", "SOURCE", "BY", "STATE"],
                 &[Constraint::Length(21), Constraint::Min(30), Constraint::Length(22), Constraint::Length(16), Constraint::Length(26)],
                 true,
@@ -251,7 +251,7 @@ impl View for Security {
             return;
         }
         let [list, detail] = Layout::horizontal([Constraint::Percentage(56), Constraint::Percentage(44)]).areas(body);
-        let mut title = format!("Checks{}", if self.only_problems { " (problems only)" } else { "" });
+        let mut title = "Checks".to_string();
         if !sh.is_root {
             title.push_str(" · run as root for complete results");
         }
@@ -350,18 +350,7 @@ impl View for Security {
                 self.rebuild();
                 Act::None
             }
-            KeyCode::Char('z') => {
-                if let Err(e) = sh.engine().history_access() {
-                    return Act::info(e);
-                }
-                self.history = sh.engine().history();
-                self.rebuild_history();
-                // Open on the newest change: a selection kept from an earlier visit would point
-                // at an older one once new changes are on top.
-                self.htable.state.select(if self.htable.len() > 0 { Some(0) } else { None });
-                self.history_mode = true;
-                Act::None
-            }
+            KeyCode::Char('z') => self.set_tab(1, sh),
             KeyCode::Char('u') => {
                 if let Err(e) = sh.engine().history_access() {
                     return Act::info(e);
@@ -392,10 +381,44 @@ impl View for Security {
     /// The keys of the current mode.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.history_mode {
-            vec![("Enter", "roll back"), ("z", "checks")]
+            vec![("Enter", "roll back")]
         } else {
-            vec![("f", "fix"), ("space", "select"), ("a", "select low-risk"), ("F", "fix selected"), ("o", "problems"), ("z", "history"), ("u", "undo last")]
+            vec![("f", "fix"), ("space", "select"), ("a", "select low-risk"), ("F", "fix selected"), ("u", "undo last")]
         }
+    }
+
+    /// The checks, and the change history (z also switches).
+    fn tabs(&self) -> &'static [&'static str] {
+        &["Checks", "Change history"]
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        usize::from(self.history_mode)
+    }
+
+    /// Show the checks (0) or the change history (1), which is read afresh each time and opens
+    /// on the newest change.
+    fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
+        if i == 0 {
+            self.history_mode = false;
+            return Act::None;
+        }
+        if let Err(e) = sh.engine().history_access() {
+            return Act::info(e);
+        }
+        self.history = sh.engine().history();
+        self.rebuild_history();
+        // a selection kept from an earlier visit would point at an older change once new ones
+        // are on top
+        self.htable.state.select(if self.htable.len() > 0 { Some(0) } else { None });
+        self.history_mode = true;
+        Act::None
+    }
+
+    /// Problems only (o), on the checks.
+    fn chips(&self) -> Vec<Chip> {
+        if self.history_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
     }
 
     /// The table shown, for the / filter.

@@ -4,7 +4,7 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::text::Line;
 
 use crate::app::{Act, Field, Loader, Shared, View};
@@ -241,15 +241,8 @@ impl View for Network {
 
     /// The sub-view tabs, with a note when something is locked or needs root, and the current
     /// table or text.
-    fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        let note = match self.sub {
-            0 if !self.net.pending.is_empty() => "changes are waiting in Proxmox VE: interfaces are locked",
-            0 if !sh.is_root => "settings need root",
-            1 | 2 if !sh.is_root => "processes of other users need root",
-            _ => "",
-        };
-        crate::views::tabs(f, t, &SUBS, self.sub, note);
+    fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+        let body = area;
         let title = if self.loader.busy() && self.data.ifaces.is_empty() { format!("{} {}", SUBS[self.sub], spinner()) } else { SUBS[self.sub].to_string() };
         match self.sub {
             0 => {
@@ -277,16 +270,6 @@ impl View for Network {
     /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
-        if k.code == KeyCode::Char('v') {
-            self.sub = (self.sub + 1) % SUBS.len();
-            if self.sub == 5 {
-                self.activate(sh);
-            }
-            self.table = TableView::default();
-            self.text = TextPane::default();
-            self.rebuild();
-            return Act::None;
-        }
         if self.sub == 0 {
             let sel = self.selected();
             let session = self.session();
@@ -424,12 +407,45 @@ impl View for Network {
         Act::plan(ifaces::edit_plan(&ctx(sh), &self.net, &i, path, &content, existed, self.session().as_deref()))
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
+        self.sub = i;
+        if self.sub == 5 {
+            self.activate(sh);
+        }
+        self.table = TableView::default();
+        self.text = TextPane::default();
+        self.rebuild();
+        Act::None
+    }
+
+    /// Why some of the tab's data or actions are missing.
+    fn tab_note(&self, sh: &Shared) -> String {
+        match self.sub {
+            0 if !self.net.pending.is_empty() => "changes are waiting in Proxmox VE: interfaces are locked",
+            0 if !sh.is_root => "settings need root",
+            1 | 2 if !sh.is_root => "processes of other users need root",
+            _ => "",
+        }
+        .to_string()
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("v", "next view"), ("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
-            5 => vec![("v", "next view"), ("n", "new rule"), ("x", "delete")],
-            _ => vec![("v", "next view")],
+            0 => vec![("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
+            5 => vec![("n", "new rule"), ("x", "delete")],
+            _ => vec![],
         }
     }
 

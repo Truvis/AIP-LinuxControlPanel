@@ -27,11 +27,7 @@ mod storage;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 // app sections are made at run time, as discovery finds the apps
 pub use apps::AppView;
@@ -59,24 +55,6 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(kernel::Kernel::default()),
         Box::new(cleanup::Cleanup::default()),
     ]
-}
-
-/// Sub-view tabs drawn on one line: the current one highlighted, `v` cycles.
-pub fn tabs(f: &mut Frame, area: Rect, names: &[&str], cur: usize, extra: &str) {
-    let mut spans = vec![Span::raw(" ")];
-    for (i, n) in names.iter().enumerate() {
-        if i == cur {
-            spans.push(Span::styled(format!(" {n} "), Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)));
-        } else {
-            spans.push(Span::styled(format!(" {n} "), fg(MUTED)));
-        }
-        spans.push(Span::raw(" "));
-    }
-    spans.push(Span::styled("  v: next view", fg(DIM)));
-    if !extra.is_empty() {
-        spans.push(Span::styled(format!("   {extra}"), fg(YELLOW)));
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// Detail-dialog lines from key/value pairs.

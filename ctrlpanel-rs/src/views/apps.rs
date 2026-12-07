@@ -5,7 +5,7 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::Line;
 
@@ -290,8 +290,7 @@ impl View for AppView {
 
     /// The sub-view tabs and the file table or the text.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        crate::views::tabs(f, t, &SUBS, self.sub, "");
+        let body = area;
         if self.data.is_none() && self.text.lines.is_empty() && self.sub != CONFIG {
             self.rebuild();
         }
@@ -311,13 +310,6 @@ impl View for AppView {
     /// e edits it, n makes a new one, x removes one, t turns a site, conf or module on or off.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         match k.code {
-            KeyCode::Char('v') => {
-                self.sub = (self.sub + 1) % SUBS.len();
-                self.table = TableView::default();
-                self.text = TextPane::default();
-                self.rebuild();
-                Act::None
-            }
             KeyCode::Char('c') => self.check_now(),
             KeyCode::Char('r') => Act::Confirm(apps::service_plan(&self.app, "reload")),
             KeyCode::Enter if self.sub == CONFIG => self.selected().map_or(Act::None, |c| self.view_file(c)),
@@ -381,12 +373,31 @@ impl View for AppView {
         Act::Confirm(apps::edit_plan(&self.app, path, &content, existed))
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        self.text = TextPane::default();
+        self.rebuild();
+        Act::None
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.sub == CONFIG {
-            vec![("v", "next view"), ("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]
+            vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]
         } else {
-            vec![("v", "next view"), ("c", "check config"), ("r", "reload")]
+            vec![("c", "check config"), ("r", "reload")]
         }
     }
 

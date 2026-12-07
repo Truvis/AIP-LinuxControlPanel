@@ -3,7 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::security::Ctx;
@@ -142,8 +142,7 @@ impl View for Storage {
 
     /// The sub-view tabs and the current table.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        crate::views::tabs(f, t, &SUBS, self.sub, "");
+        let body = area;
         match self.sub {
             0 => self.table.render(
                 f,
@@ -205,15 +204,6 @@ impl View for Storage {
             }
         }
         match k.code {
-            KeyCode::Char('v') => {
-                self.sub = (self.sub + 1) % SUBS.len();
-                self.table = TableView::default();
-                if self.sub == 2 && self.entries.is_empty() {
-                    self.rescan();
-                } else {
-                    self.rebuild();
-                }
-            }
             KeyCode::Enter if self.sub == 2 => {
                 if let Some(r) = self.table.selected()
                     && r.cells[0].ends_with('/')
@@ -223,7 +213,7 @@ impl View for Storage {
                     self.rescan();
                 }
             }
-            KeyCode::Backspace | KeyCode::Left if self.sub == 2 => {
+            KeyCode::Backspace if self.sub == 2 => {
                 let from = self.dir.rsplit('/').next().unwrap_or("").to_string();
                 self.dir = storage::parent(&self.dir);
                 self.table = TableView::default();
@@ -243,13 +233,35 @@ impl View for Storage {
         Act::None
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        if self.sub == 2 && self.entries.is_empty() {
+            self.rescan();
+        } else {
+            self.rebuild();
+        }
+        Act::None
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("Enter", "what uses the space"), ("v", "next view")],
-            2 => vec![("Enter", "open"), ("Backspace", "up"), ("v", "next view")],
-            3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount"), ("v", "next view")],
-            _ => vec![("v", "next view")],
+            0 => vec![("Enter", "what uses the space")],
+            2 => vec![("Enter", "open"), ("Backspace", "up")],
+            3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
+            _ => vec![],
         }
     }
 

@@ -4,7 +4,7 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::Line;
 
@@ -328,8 +328,7 @@ impl View for Kernel {
 
     /// The sub-view tabs and the current table or text.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        crate::views::tabs(f, t, &SUBS, self.sub, "");
+        let body = area;
         let busy = |b: bool| if b { format!(" {}", spinner()) } else { String::new() };
         let title = format!("{}{}", SUBS[self.sub], busy(self.data.is_none()));
         let integ_cols = [Constraint::Length(7), Constraint::Length(12), Constraint::Percentage(34), Constraint::Min(30)];
@@ -360,13 +359,6 @@ impl View for Kernel {
     /// in Preload o turns /etc/ld.so.preload off.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match k.code {
-            KeyCode::Char('v') => {
-                self.sub = (self.sub + 1) % SUBS.len();
-                self.table = TableView::default();
-                self.text = TextPane::default();
-                self.rebuild();
-                Act::None
-            }
             KeyCode::Enter if matches!(self.sub, COULD | PRELOAD) => self.detail(),
             KeyCode::Char('b') if self.sub == COULD => match self.selected_module() {
                 // a built-in module never goes through the module loader, so modprobe.d can't block it.
@@ -398,12 +390,31 @@ impl View for Kernel {
         }
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        self.text = TextPane::default();
+        self.rebuild();
+        Act::None
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            COULD => vec![("v", "next view"), ("Enter", "details"), ("b", "block module"), ("u", "unblock")],
-            PRELOAD => vec![("v", "next view"), ("Enter", "details"), ("o", "turn ld.so.preload off")],
-            _ => vec![("v", "next view")],
+            COULD => vec![("Enter", "details"), ("b", "block module"), ("u", "unblock")],
+            PRELOAD => vec![("Enter", "details"), ("o", "turn ld.so.preload off")],
+            _ => vec![],
         }
     }
 
