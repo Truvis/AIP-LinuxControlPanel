@@ -1131,7 +1131,14 @@ impl App {
         let Some(h) = hit_at(x, y) else { return };
         let cur = self.cur;
         match h {
-            Hit::Key(code) => self.on_key(KeyEvent::new(code, KeyModifiers::NONE)),
+            // a button or a hint is an action, never text for the filter: typing in the filter ends
+            // (keeping what was typed) before the key goes through
+            Hit::Key(code) => {
+                if self.dialog.is_none() {
+                    self.filtering = false;
+                }
+                self.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+            }
             Hit::Section(i) if self.dialog.is_none() && i < self.views.len() => self.switch(i),
             Hit::Open(i, t) if self.dialog.is_none() && i < self.views.len() => {
                 self.switch(i);

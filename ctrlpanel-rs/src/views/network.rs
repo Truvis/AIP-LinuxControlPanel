@@ -66,6 +66,8 @@ pub struct Network {
     ticks: u32,
     /// the interface a form or an edit is for
     target: String,
+    /// the firewall rule the open Edit form changes
+    editing_rule: Option<manage::Rule>,
 }
 
 /// A context for the real system, for the interface plans.
@@ -178,6 +180,20 @@ impl Network {
                 Field::new("MTU", c.mtu, "empty for the default (usually 1500)"),
             ],
         }
+    }
+}
+
+/// The firewall rule form: action and protocol as options, port and source as text.
+fn rule_form(tool: &str, title: String, tag: &'static str, (action, port, proto, from): (&str, &str, &str, &str)) -> Act {
+    Act::Form {
+        title,
+        tag,
+        fields: vec![
+            Field::choice("Action", action, if tool == "ufw" { &["allow", "deny", "reject", "limit"] } else { &["allow", "deny", "reject"] }, "limit: allow, but block an address that connects 6 times in 30 seconds (ufw)"),
+            Field::new("Port", port, "a number, a range like 6000:6007, or a service name (ssh, http)"),
+            Field::choice("Protocol", proto, &["tcp", "udp", "any"], "the transport protocol"),
+            Field::new("From", from, "any, an address, or a network like 192.0.2.0/24"),
+        ],
     }
 }
 
@@ -383,17 +399,17 @@ impl View for Network {
         if self.sub == 5 {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             match k.code {
-                KeyCode::Char('n') if !tool.is_empty() => {
-                    return Act::Form {
-                        title: format!(" New {tool} rule "),
-                        tag: "rule",
-                        fields: vec![
-                            Field::choice("Action", "allow", if tool == "ufw" { &["allow", "deny", "reject", "limit"] } else { &["allow", "deny", "reject"] }, "limit: allow, but block an address that connects 6 times in 30 seconds (ufw)"),
-                            Field::new("Port", "", "a number, a range like 6000:6007, or a service name (ssh, http)"),
-                            Field::choice("Protocol", "tcp", &["tcp", "udp", "any"], "the transport protocol"),
-                            Field::new("From", "any", "any, an address, or a network like 192.0.2.0/24"),
-                        ],
+                KeyCode::Char('n') if !tool.is_empty() => return rule_form(&tool, format!(" New {tool} rule "), "rule", ("allow", "", "tcp", "any")),
+                // Edit: the same form, filled from the selected rule; the change deletes it and adds
+                // the new one together
+                KeyCode::Char('e') if !tool.is_empty() => {
+                    let r = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|n| self.data.rules.as_ref().ok().and_then(|(_, v)| v.get(n).cloned()));
+                    let Some(r) = r else { return Act::info("select a rule to edit it") };
+                    let Some((a, p, pr, fr)) = manage::fw_fields(&r.text) else {
+                        return Act::info(format!("\"{}\" doesn't fit the form (an app profile, an interface rule or a custom rich rule): delete it and add a new one, or change it with {tool}", r.text));
                     };
+                    self.editing_rule = Some(r.clone());
+                    return rule_form(&tool, format!(" Edit: {} ", r.text), "rule_edit", (&a, &p, &pr, &fr));
                 }
                 KeyCode::Char('x') => {
                     let r = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|n| self.data.rules.as_ref().ok().and_then(|(_, v)| v.get(n).cloned()));
@@ -431,6 +447,15 @@ impl View for Network {
 
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "rule_edit" {
+            let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+            let old = self.editing_rule.clone().ok_or("the rule being edited is gone")?;
+            let new = manage::fw_rule(&tool, get(0), get(1), get(2), get(3))?;
+            if new.text == old.text {
+                return Err("nothing changed".into());
+            }
+            return Ok(Act::Confirm(manage::fw_replace_plan(&old, &new, crate::util::which("systemd-run"))));
+        }
         if tag == "rule" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             let r = manage::fw_rule(&tool, get(0), get(1), get(2), get(3))?;
@@ -494,6 +519,7 @@ impl View for Network {
                 Chip::button("▼ Down (d)", KeyCode::Char('d')),
             ],
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
+            5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
             _ => Vec::new(),
         }
     }
@@ -514,7 +540,7 @@ impl View for Network {
         match self.sub {
             0 => vec![("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
             3 => vec![("e", "edit DNS settings"), ("r", "edit the routes' interface file")],
-            5 => vec![("n", "new rule"), ("x", "delete")],
+            5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
             _ => vec![],
         }
     }
