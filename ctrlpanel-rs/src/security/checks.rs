@@ -272,14 +272,27 @@ pub fn audit_rules_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String
 /// ctrlpanel's journald drop-in.
 const JOURNALD_DROPIN: &str = "/etc/systemd/journald.conf.d/60-ctrlpanel.conf";
 
-/// Storage=persistent: the journal survives a reboot. Storage=auto, the default, stores in
-/// /var/log/journal only if that directory exists, else in /run (journald.conf(5)).
+/// Storage=persistent: the journal survives a reboot. Explicit values are judged as they are.
+/// When Storage= isn't set, the default depends on the systemd release (journald.conf(5) of
+/// systemd 262 documents persistent; older releases documented auto), so the evidence decides:
+/// the default the system's own journald.conf shows as a comment, then where the journal files
+/// really are.
 pub fn journald_storage_detect(ctx: &Ctx, _: &Check) -> Finding {
-    match systemd_conf_value(ctx, "systemd/journald.conf", "Journal", "Storage") {
+    let has_files = |base: &str| ctx.list(base).iter().any(|id| ctx.list(&format!("{base}/{id}")).iter().any(|f| f.contains(".journal")));
+    let (on_disk, in_run) = (has_files("/var/log/journal"), has_files("/run/log/journal"));
+    let set = systemd_conf_value(ctx, "systemd/journald.conf", "Journal", "Storage");
+    let shipped = ["/etc/systemd/journald.conf", "/usr/lib/systemd/journald.conf"]
+        .iter()
+        .filter_map(|f| ctx.file(f))
+        .find_map(|t| t.lines().find_map(|l| l.trim().strip_prefix("#Storage=").map(|v| v.trim().to_string())).filter(|v| !v.is_empty()));
+    match set {
         Some((v, f)) if v == "persistent" => Finding::pass(format!("Storage=persistent ({f})")),
         Some((v, f)) if v != "auto" => Finding::fail(format!("Storage={v} ({f}): logs are lost at reboot")),
-        _ if ctx.exists("/var/log/journal") => Finding::warn("Storage=auto with /var/log/journal present: persistent in practice, but not pinned"),
-        _ => Finding::fail("Storage=auto and /var/log/journal doesn't exist: logs live in /run and are lost at reboot"),
+        None if shipped.as_deref() == Some("persistent") => Finding::pass("Storage isn't set, and this system's journald.conf shows persistent as the default"),
+        _ if on_disk || ctx.exists("/var/log/journal") => Finding::warn("persistent in practice (/var/log/journal exists), but Storage=persistent isn't set, so a missing directory would make it volatile"),
+        _ if in_run => Finding::fail("the journal is only in /run/log/journal: logs are lost at reboot"),
+        Some(_) => Finding::fail("Storage=auto and /var/log/journal doesn't exist: logs live in /run and are lost at reboot"),
+        None => Finding::warn("Storage isn't set; its default depends on the systemd release, and no journal files were found to tell"),
     }
 }
 

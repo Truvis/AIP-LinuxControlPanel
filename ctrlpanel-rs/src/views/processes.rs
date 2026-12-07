@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::{Act, Loader, Shared, View};
 use crate::engine::{Plan, Step};
+use crate::sys::preload::Level;
 use crate::sys::proc::{self, Proc};
 use crate::ui::*;
 use crate::util::fmt_bytes;
@@ -30,6 +31,8 @@ pub struct Processes {
     procs: Vec<Proc>,
     /// Total memory, for the MEM% column.
     mem_total: u64,
+    /// Show only processes with a sign (see sys::suspect).
+    flagged_only: bool,
 }
 
 impl Processes {
@@ -41,11 +44,19 @@ impl Processes {
         let total = self.mem_total.max(1);
         let rows = v
             .iter()
+            .filter(|p| !self.flagged_only || crate::sys::suspect::worst(&p.signs).is_some_and(|l| l != Level::Info))
             .map(|p| {
                 let mp = 100.0 * p.rss as f64 / total as f64;
+                let (flag, fc) = match crate::sys::suspect::worst(&p.signs) {
+                    Some(Level::Alert) => ("⚠ ALERT", RED),
+                    Some(Level::Review) => ("review", YELLOW),
+                    Some(Level::Info) => ("note", DIM),
+                    None => ("", FG),
+                };
                 let mut r = TRow::new(
                     p.pid.to_string(),
                     vec![
+                        flag.to_string(),
                         p.pid.to_string(),
                         crate::util::ellipsize(&p.user, 10),
                         format!("{:.1}", p.cpu),
@@ -56,8 +67,10 @@ impl Processes {
                         p.cmd.clone(),
                     ],
                 )
-                .color(2, if p.cpu > 50.0 { RED } else if p.cpu > 10.0 { YELLOW } else { FG })
-                .color(6, match p.state {
+                .color(0, fc)
+                .search(p.signs.iter().map(|x| x.what.clone()).collect::<Vec<_>>().join(" "))
+                .color(3, if p.cpu > 50.0 { RED } else if p.cpu > 10.0 { YELLOW } else { FG })
+                .color(7, match p.state {
                     'R' => GREEN,
                     'D' => YELLOW,
                     'Z' => RED,
@@ -65,7 +78,7 @@ impl Processes {
                 });
                 // kernel threads have no command line and show as [name]: dimmed
                 if p.cmd.starts_with('[') {
-                    r = r.color(7, DIM);
+                    r = r.color(8, DIM);
                 }
                 r
             })
@@ -146,8 +159,8 @@ impl View for Processes {
             f,
             area,
             "Processes",
-            &["PID", "USER", "CPU%", "RSS", "MEM%", "THR", "S", "COMMAND"],
-            &[Constraint::Length(8), Constraint::Length(10), Constraint::Length(6), Constraint::Length(10), Constraint::Length(5), Constraint::Length(4), Constraint::Length(2), Constraint::Min(20)],
+            &["SIGNS", "PID", "USER", "CPU%", "RSS", "MEM%", "THR", "S", "COMMAND"],
+            &[Constraint::Length(8), Constraint::Length(8), Constraint::Length(10), Constraint::Length(6), Constraint::Length(10), Constraint::Length(5), Constraint::Length(4), Constraint::Length(2), Constraint::Min(20)],
             true,
         );
     }
@@ -161,7 +174,31 @@ impl View for Processes {
             KeyCode::Enter => {
                 let Some(row) = self.table.selected() else { return Act::None };
                 let pid: i32 = row.key.parse().unwrap_or(0);
-                Act::Detail(format!("Process {pid}"), detail_lines(pid))
+                // the signs first, with their techniques, then the internals
+                let mut lines = Vec::new();
+                if let Some(p) = self.procs.iter().find(|p| p.pid == pid)
+                    && !p.signs.is_empty()
+                {
+                    lines.push(heading("Signs"));
+                    for x in &p.signs {
+                        let (l, c) = match x.level {
+                            Level::Alert => ("ALERT ", RED),
+                            Level::Review => ("review", YELLOW),
+                            Level::Info => ("note  ", DIM),
+                        };
+                        let t = if x.attack.is_empty() { String::new() } else { format!("  [{}]", x.attack) };
+                        lines.push(Line::from(vec![Span::styled(format!("  {l} "), fg(c)), Span::styled(format!("{}{t}", x.what), fg(FG))]));
+                    }
+                    lines.push(Line::from(Span::styled("  A kernel rootkit can hide from these reads; their absence proves nothing.", fg(DIM))));
+                    lines.push(Line::from(""));
+                }
+                lines.extend(detail_lines(pid));
+                Act::Detail(format!("Process {pid}"), lines)
+            }
+            KeyCode::Char('f') => {
+                self.flagged_only = !self.flagged_only;
+                self.rebuild();
+                Act::None
             }
             KeyCode::Char('x') => self.signal(libc::SIGTERM, "SIGTERM (ask to exit)"),
             KeyCode::Char('K') => self.signal(libc::SIGKILL, "SIGKILL (force)"),
@@ -171,6 +208,11 @@ impl View for Processes {
     }
 
     /// The keys of this section.
+    /// Only processes with a sign (f).
+    fn chips(&self) -> Vec<Chip> {
+        vec![Chip::new("Suspicious only", KeyCode::Char('f'), self.flagged_only)]
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         vec![("Enter", "internals"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP")]
     }

@@ -1566,71 +1566,109 @@ impl App {
             }
             Some(Dialog::About) => draw_about(f, area),
             Some(Dialog::Form { title, fields, focus, error, edit, .. }) => {
-                // Labels right-aligned to the longest. Text fields show their value, the focused one
-                // with a block cursor; choice fields their options (◉ the chosen one), a yes/no field a
-                // checkbox. Hidden fields leave no line. The focused field's hint goes below.
-                let w = fields.iter().map(|f| f.label.chars().count()).max().unwrap_or(0);
+                // A centred card: each field a label above an input box (a dark well, lit when it
+                // has the focus); options as pills, a yes/no field as a checkbox; the focused
+                // field's hint right under its box. Hidden fields leave no space.
+                let w = 64.min(area.width.saturating_sub(4)).max(30);
+                let box_w = (w as usize).saturating_sub(6);
                 let rows: Vec<usize> = (0..fields.len()).filter(|&i| shown(fields, i)).collect();
-                let mut text: Vec<Line> = Vec::new();
-                // per shown row: the options' columns, relative to the start of the line
-                let mut opts: Vec<Vec<(u16, u16)>> = Vec::new();
+                let mut text: Vec<Line> = vec![Line::from("")];
+                // (field, row of its label, the options' columns on its box row)
+                let mut layout: Vec<(usize, u16, Vec<(u16, u16)>)> = Vec::new();
                 for &i in &rows {
                     let f = &fields[i];
                     let on = i == *focus;
-                    let lab = format!("{:>w$}  ", f.label);
-                    let mut x = lab.chars().count() as u16;
-                    let mut spans = vec![Span::styled(lab, if on { bold(ACCENT) } else { fg(MUTED) })];
+                    let label_y = text.len() as u16;
+                    text.push(Line::from(Span::styled(format!("  {}", f.label), if on { bold(ACCENT) } else { fg(MUTED) })));
                     let mut cols = Vec::new();
                     if f.is_check() {
-                        let t = format!("[{}] {}", if f.value == "yes" { "x" } else { " " }, if f.value == "yes" { "yes" } else { "no" });
-                        cols.push((x, t.chars().count() as u16));
-                        spans.push(Span::styled(t, if on { bold(FG) } else { fg(FG) }));
+                        let yes = f.value == "yes";
+                        let t = format!(" [{}] {} ", if yes { "x" } else { " " }, if yes { "yes" } else { "no" });
+                        cols.push((2u16, t.chars().count() as u16));
+                        text.push(Line::from(vec![Span::raw("  "), Span::styled(t, if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) })]));
                     } else if !f.choices.is_empty() {
+                        let mut spans = vec![Span::raw("  ")];
+                        let mut x = 2u16;
                         for c in &f.choices {
-                            let t = format!("{} {c}", if *c == f.value { "◉" } else { "○" });
+                            let t = format!(" {c} ");
                             let n = t.chars().count() as u16;
                             cols.push((x, n));
-                            spans.push(Span::styled(t, if *c == f.value { bold(if on { ACCENT } else { FG }) } else { fg(MUTED) }));
-                            spans.push(Span::raw("   "));
-                            x += n + 3;
+                            let style = if *c == f.value { Style::new().fg(BG).bg(if on { ACCENT } else { MUTED }).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) };
+                            spans.push(Span::styled(t, style));
+                            spans.push(Span::raw(" "));
+                            x += n + 1;
                         }
+                        text.push(Line::from(spans));
                     } else {
-                        spans.push(Span::styled(f.value.clone(), if on { bold(FG) } else { fg(FG) }));
+                        // the value, the cursor, and the rest of the box filled
+                        let shown_v: String = { let n = f.value.chars().count(); if n + 2 > box_w { f.value.chars().skip(n + 2 - box_w).collect() } else { f.value.clone() } };
+                        let used = shown_v.chars().count() + 1 + usize::from(on);
+                        let mut spans = vec![Span::raw("  "), Span::styled(format!(" {shown_v}"), if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) })];
                         if on {
-                            spans.push(Span::styled("█", fg(ACCENT)));
+                            spans.push(Span::styled("▏", Style::new().fg(ACCENT).bg(SEL)));
                         }
+                        spans.push(Span::styled(" ".repeat(box_w.saturating_sub(used)), Style::new().bg(if on { SEL } else { BG })));
+                        text.push(Line::from(spans));
                     }
-                    opts.push(cols);
-                    text.push(Line::from(spans));
-                }
-                text.push(Line::from(""));
-                if let Some(f) = fields.get(*focus) {
-                    text.push(Line::from(Span::styled(f.hint.clone(), fg(MUTED))));
+                    if on && !f.hint.is_empty() {
+                        text.push(Line::from(Span::styled(format!("  {}", crate::util::ellipsize(&f.hint, box_w)), fg(DIM))));
+                    }
+                    text.push(Line::from(""));
+                    layout.push((i, label_y, cols));
                 }
                 if !error.is_empty() {
-                    text.push(Line::from(Span::styled(error.clone(), fg(RED))));
+                    text.push(Line::from(Span::styled(format!("  {}", crate::util::ellipsize(error, box_w)), bold(RED))));
                 }
-                let h = (text.len() as u16 + 6).min(area.height);
-                let r = area.centered(Constraint::Length(84.min(area.width)), Constraint::Length(h));
+                let h = (text.len() as u16 + 4).min(area.height);
+                let r = area.centered(Constraint::Length(w), Constraint::Length(h));
                 let mut buttons = vec![("Enter  Preview", KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }
                 buttons.push(("Esc  Cancel", KeyCode::Esc, MUTED));
-                dialog_buttons(f, r, title, text, 0, ACCENT, &buttons);
-                // a click on a field's line focuses it; on an option, chooses it
-                for (row, &i) in rows.iter().enumerate().take(r.height.saturating_sub(4) as usize) {
-                    let y = r.y + 1 + row as u16;
-                    hit(Rect { x: r.x + 1, y, width: r.width.saturating_sub(2), height: 1 }, Hit::Field(i));
-                    for (c, (x, n)) in opts[row].iter().enumerate() {
-                        hit(Rect { x: r.x + 1 + x, y, width: *n, height: 1 }, Hit::Choice(i, c));
+                dialog_buttons(f, r, title.trim(), text, 0, ACCENT, &buttons);
+                // a click on a field's label or box focuses it; on an option, chooses it
+                for (i, label_y, cols) in layout {
+                    let y = r.y + 1 + label_y;
+                    if y + 1 >= r.y + r.height.saturating_sub(3) {
+                        break;
+                    }
+                    hit(Rect { x: r.x + 1, y, width: r.width.saturating_sub(2), height: 2 }, Hit::Field(i));
+                    for (c, (x, n)) in cols.iter().enumerate() {
+                        hit(Rect { x: r.x + 1 + x, y: y + 1, width: *n, height: 1 }, Hit::Choice(i, c));
                     }
                 }
             }
             Some(Dialog::Input { prompt, value, .. }) => {
-                let r = area.centered(Constraint::Length(70.min(area.width)), Constraint::Length(7));
-                let text = vec![Line::from(Span::styled(prompt.clone(), fg(MUTED))), Line::from(vec![Span::styled(format!("> {value}"), bold(FG)), Span::styled("█", fg(ACCENT))])];
-                dialog_buttons(f, r, "Input", text, 0, ACCENT, &[("Enter  OK", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
+                // the question, then the answer in a lit input box, centred
+                let w = 64.min(area.width.saturating_sub(4)).max(30);
+                let box_w = (w as usize).saturating_sub(6);
+                let n = value.chars().count();
+                let shown_v: String = if n + 2 > box_w { value.chars().skip(n + 2 - box_w).collect() } else { value.clone() };
+                let mut q: Vec<Line> = vec![Line::from("")];
+                // the prompt, wrapped by hand to the box width so the box stays put
+                let mut cur = String::new();
+                for word in prompt.split_whitespace() {
+                    if cur.chars().count() + word.chars().count() + 1 > box_w {
+                        q.push(Line::from(Span::styled(format!("  {cur}"), bold(FG))));
+                        cur.clear();
+                    }
+                    if !cur.is_empty() {
+                        cur.push(' ');
+                    }
+                    cur.push_str(word);
+                }
+                q.push(Line::from(Span::styled(format!("  {cur}"), bold(FG))));
+                q.push(Line::from(""));
+                let used = shown_v.chars().count() + 2;
+                q.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(format!(" {shown_v}"), Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD)),
+                    Span::styled("▏", Style::new().fg(ACCENT).bg(SEL)),
+                    Span::styled(" ".repeat(box_w.saturating_sub(used)), Style::new().bg(SEL)),
+                ]));
+                let r = area.centered(Constraint::Length(w), Constraint::Length(q.len() as u16 + 5));
+                dialog_buttons(f, r, "Input", q, 0, ACCENT, &[("Enter  OK", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
             None => {}
         }

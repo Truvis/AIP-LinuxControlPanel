@@ -485,3 +485,14 @@ fn sysctl_set_by_hand() {
     assert_eq!(root.read_string(SYSCTL_CUSTOM).unwrap(), "vm.swappiness = 10\n");
     let _ = std::fs::remove_dir_all(&root.0);
 }
+
+/// The journal check when Storage= isn't set: the shipped default and the files decide.
+#[test]
+fn journald_storage_unset() {
+    let case = |tag: &str, files: &[(&str, &str)]| evaluate(&Ctx::fake(tree(tag, files), Family::Debian, &[]), &check("log-journald-persistent"));
+    assert_eq!(case("jd-shipped", &[("/etc/systemd/journald.conf", "[Journal]\n#Storage=persistent\n")]).status, Status::Pass);
+    assert_eq!(case("jd-run", &[("/etc/systemd/journald.conf", "[Journal]\n#Storage=auto\n"), ("/run/log/journal/abc/system.journal", "x")]).status, Status::Fail);
+    assert_eq!(case("jd-disk", &[("/etc/systemd/journald.conf", "[Journal]\n#Storage=auto\n"), ("/var/log/journal/abc/system.journal", "x")]).status, Status::Warn);
+    assert_eq!(case("jd-none", &[("/etc/systemd/journald.conf", "[Journal]\n")]).status, Status::Warn);
+    assert_eq!(case("jd-set", &[("/etc/systemd/journald.conf", "[Journal]\nStorage=persistent\n")]).status, Status::Pass);
+}
