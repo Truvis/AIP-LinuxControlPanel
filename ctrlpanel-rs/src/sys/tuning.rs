@@ -517,12 +517,16 @@ pub fn knob_by_id(id: &str) -> Option<usize> {
     KNOBS.iter().position(|k| n(k.id()) == n(id))
 }
 
+/// A built-in profile: name, what it is for, where the values come from, and (setting, value)
+/// pairs.
+pub type Builtin = (&'static str, &'static str, &'static str, &'static [(&'static str, &'static str)]);
+
 /// The built-in profiles: name, what it is for, where the values come from, and the values.
 /// The tuned ones carry tuned's own values (profiles/NAME/tuned.conf at
 /// github.com/redhat-performance/tuned, master 7e72aef), for the settings this list has;
 /// "a|b|c" is tuned's "the first one this system offers". tuned's dirty_bytes=40% is the
 /// dirty ratio 40 (its vm plugin writes a percentage to dirty_ratio).
-pub const BUILTIN: &[(&str, &str, &str, &[(&str, &str)])] = &[
+pub const BUILTIN: &[Builtin] = &[
     (
         "throughput-performance",
         "servers: throughput over power saving (tuned)",
@@ -706,7 +710,7 @@ pub fn read(ctx: &Ctx) -> Vec<Row> {
 pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, String> {
     let k = row.knob();
     let value = norm(value);
-    if !row.choices.is_empty() && !row.choices.iter().any(|c| *c == value) {
+    if !row.choices.is_empty() && !row.choices.contains(&value) {
         return Err(format!("{} takes one of: {}", k.name, row.choices.join(", ")));
     }
     match k.source {

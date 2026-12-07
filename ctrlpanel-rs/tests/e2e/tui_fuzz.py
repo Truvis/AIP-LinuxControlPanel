@@ -123,6 +123,10 @@ def session(n):
     if pid == 0:
         # a clean environment: nothing of the caller's (EDITOR, SUDO_USER, ...) reaches the panel
         env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM": term, "LANG": lang, "HOME": "/root"}
+        # The editor the panel opens on e (or j, s, a, r, F2...) is `true`: the edit path runs and
+        # returns at once with the file unchanged. Without it the panel falls back to nano or vi
+        # where installed, which random keys and Esc Esc Esc q don't close.
+        env["SUDO_EDITOR"] = "true"
         if a.user:
             pw = pwd.getpwnam(a.user)
             # Become the user: supplementary groups and the group first, as once the uid has changed there

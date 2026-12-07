@@ -166,8 +166,18 @@ impl Security {
         if checks.is_empty() {
             return Act::None;
         }
-        let ctx = Ctx::system(self.family);
-        Act::plan(security::plan_fix(&ctx, &checks))
+        // Each fix reads files and runs checkers (sshd -T, visudo...): many take seconds, so the
+        // plan is worked out in the background while the panel says so.
+        let owned: Vec<Check> = checks.into_iter().cloned().collect();
+        let family = self.family;
+        let n = owned.len();
+        Act::Prepare {
+            title: if n == 1 { format!("Fix: {}", owned[0].title) } else { format!("Fix {n} checks") },
+            job: Box::new(move || {
+                let refs: Vec<&Check> = owned.iter().collect();
+                security::plan_fix(&Ctx::system(family), &refs)
+            }),
+        }
     }
 
     /// The line above the table: score, counts per status, the selection and the audit time.
