@@ -368,8 +368,8 @@ for _ in range(5):  # the Firewall section above left Network on its last view
 check("Interfaces names the tool for each interface", wait_for("Interfaces · configured by", 10) and "ifupdown" in text())
 dump("net-interfaces")
 find("tui0")
-# "1/" is the filter's count in the table's title: 1 of N rows
-check("tui0 is configured by ifupdown, static", wait_for("tui0", 4) and "static" in text() and "1/" in text())
+# "1 of" is the filter's count in the table's title: 1 of N rows
+check("tui0 is configured by ifupdown, static", wait_for("tui0", 4) and "static" in text() and "1 of" in text())
 key("s", 1)
 check("s opens the form with the current settings", wait_for("Addresses", 4) and "10.10.9.2/24" in text() and "Method" in text())
 if "Addresses" not in text():
@@ -385,12 +385,14 @@ check("the keep dialog appears", wait_for("roll back now", 20))
 key("k")
 check("k keeps it", wait_for("kept: ", 10))
 check("the interface has the new address", until(lambda: "10.10.9.5/24" in sh("ip -4 -o address show dev tui0")))
-# a bad Method: the form stays open and says why; Esc closes it
+# a bad address (Method is a choice now, so it can't be mistyped): the form stays open and
+# says why; Esc closes it
 key("s", 1)
+key("\x1b[B", 0.3)  # down: the Addresses field
 key("\x15", 0.2)
 typed("bogus")
 key(ENTER, 0.8)
-check("a bad value keeps the form open with the reason", wait_for("method must be dhcp or static", 4) and "Addresses" in text())
+check("a bad value keeps the form open with the reason", wait_for("isn't an IPv4 address with a prefix length", 4) and "Addresses" in text())
 key(ESC, 0.6)
 # Enter: the interface's details, with what ifquery makes of its configuration
 key(ENTER, 1)

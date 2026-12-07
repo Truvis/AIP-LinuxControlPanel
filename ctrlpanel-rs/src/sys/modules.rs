@@ -456,6 +456,9 @@ pub struct Inventory {
     pub config: Vec<Directive>,
     /// Every module, by name.
     pub modules: Vec<Avail>,
+    /// Every loaded module with where it came from and a verdict, worst first (filled in by
+    /// [`with_provenance`]).
+    pub loaded: Vec<Prov>,
 }
 
 /// Everything about modules: settings, problems, modprobe.d, and every module that is loaded
@@ -569,7 +572,7 @@ pub fn inventory(root: &Root) -> Inventory {
     findings.extend(visibility(root));
     // Alerts first.
     findings.sort_by_key(|a| a.level);
-    Inventory { release: rel, dir, settings: settings(root), findings, config, modules }
+    Inventory { release: rel, dir, settings: settings(root), findings, config, modules, loaded: Vec::new() }
 }
 
 /// modinfo fields for module files, from `modinfo FILE...` output (blocks start at filename:).
@@ -590,6 +593,215 @@ pub fn parse_modinfo(out: &str) -> Vec<BTreeMap<String, String>> {
         }
     }
     v
+}
+
+// ------------------------------------------------------------------------------- provenance
+
+/// Names that known LKM rootkits load under (the compiled-in name lsmod and /sys/module show,
+/// from the build's obj-m line, - written as _): the name, the family, and the source that
+/// states it. Only names a source states are here. Left out on purpose: names inferred from
+/// file names or too generic to tell apart from real modules (PUMAKIT's "audit", Skidmap's
+/// "iproute" and "netlink", Mélofée's "intel_audio"), and families whose module name isn't
+/// published (Drovorub, Syslogk).
+///
+/// A match is weak evidence on its own: each name is one Makefile line (Reptile and KoviD
+/// make it a build variable), and most of these families unlink themselves from the module
+/// list, which the hidden-module check catches whatever the name. A clean name proves nothing.
+pub const ROOTKIT_NAMES: [(&str, &str, &str); 12] = [
+    ("diamorphine", "Diamorphine", "github.com/m0nad/Diamorphine, Makefile obj-m"),
+    ("reptile_module", "Reptile (payload)", "github.com/f0rb1dd3n/Reptile, kernel/Kbuild MODNAME; AhnLab ASEC 55785"),
+    ("reptile", "Reptile (kmatryoshka loader)", "github.com/f0rb1dd3n/Reptile, kernel/kmatryoshka/Kbuild TARGET"),
+    ("suterusu", "Suterusu", "github.com/mncoppola/suterusu, Makefile obj-m"),
+    ("kovid", "KoviD", "github.com/carloslack/KoviD, Makefile OBJNAME"),
+    ("adore_ng", "adore-ng", "github.com/yaoyumeng/adore-ng, Makefile obj-m"),
+    ("singularity", "Singularity", "github.com/MatheuZSecurity/Singularity; Elastic Security Labs, Linux rootkits 2"),
+    ("rkduck", "rkduck", "github.com/QuokkaLight/rkduck, Makefile obj-m"),
+    ("enyelkm", "EnyeLKM", "github.com/therealdreg/enyelkm (mirror), Makefile obj-m"),
+    ("rootkit", "Nuk3Gh0st (and many tutorial rootkits)", "github.com/juanschallibaum/Nuk3Gh0st, Makefile obj-m"),
+    ("T1547006", "Atomic Red Team test module (T1547.006)", "redcanaryco/atomic-red-team atomics/T1547.006"),
+    ("T1014", "Atomic Red Team test module (T1014)", "redcanaryco/atomic-red-team atomics/T1014"),
+];
+
+/// How far a loaded module can be trusted, worst first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trust {
+    /// Hidden from /proc/modules or from sysfs.
+    Hidden,
+    /// Its name is a known rootkit's.
+    RootkitName,
+    /// No file for this kernel, or a file depmod never indexed.
+    NoFile,
+    /// In the kernel's own directory but tainted as out-of-tree or unsigned.
+    OddTaint,
+    /// Built outside the kernel: DKMS, a kmod package, or a file in updates/ or extra/.
+    ThirdParty,
+    /// Shipped with the kernel.
+    Kernel,
+}
+
+impl Trust {
+    /// The verdict as the table shows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Trust::Hidden => "HIDDEN",
+            Trust::RootkitName => "ROOTKIT NAME",
+            Trust::NoFile => "no known file",
+            Trust::OddTaint => "odd taint",
+            Trust::ThirdParty => "third-party",
+            Trust::Kernel => "kernel",
+        }
+    }
+
+    /// How serious it is, for colors and the CLI's exit status.
+    pub fn level(self) -> Level {
+        match self {
+            Trust::Hidden | Trust::RootkitName => Level::Alert,
+            Trust::NoFile | Trust::OddTaint => Level::Review,
+            Trust::ThirdParty | Trust::Kernel => Level::Info,
+        }
+    }
+}
+
+/// A loaded module: where it came from, what owns it, its taint, and how far to trust it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Prov {
+    /// The module name.
+    pub name: String,
+    /// The verdict.
+    pub trust: Trust,
+    /// Where its file is: in-tree, dkms, updates, extra, weak-updates, other, no file.
+    pub origin: String,
+    /// The package (or DKMS module) its file belongs to; empty when none was found.
+    pub package: String,
+    /// Its taint letters from /sys/module/NAME/taint.
+    pub taint: String,
+    /// Its file, relative to the module directory.
+    pub path: String,
+    /// Why the verdict, in words.
+    pub why: String,
+}
+
+/// What a module's taint letters mean (kernel admin-guide, tainted-kernels).
+pub fn taint_words(t: &str) -> String {
+    t.chars()
+        .filter_map(|c| match c {
+            'P' => Some("proprietary license"),
+            'O' => Some("built outside the kernel tree"),
+            'E' => Some("unsigned"),
+            'F' => Some("force-loaded"),
+            'C' => Some("staging driver"),
+            'X' => Some("auxiliary (vendor-supported)"),
+            'T' => Some("built with struct randomization"),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// DKMS builds: kernel module name → "DKMS package version", from
+/// /var/lib/dkms/PACKAGE/VERSION/KERNEL/ARCH/module/NAME.ko*.
+pub fn dkms_modules(root: &Root) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let base = "/var/lib/dkms";
+    for pkg in root.list(base) {
+        for ver in root.list(&format!("{base}/{pkg}")).into_iter().filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+            for k in root.list(&format!("{base}/{pkg}/{ver}")) {
+                for arch in root.list(&format!("{base}/{pkg}/{ver}/{k}")) {
+                    for f in root.list(&format!("{base}/{pkg}/{ver}/{k}/{arch}/module")) {
+                        if let Some(stem) = ko_stem(&f) {
+                            m.insert(norm(stem), format!("DKMS {pkg} {ver}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// The packages that own these module files (absolute paths): one dpkg-query, rpm or pacman
+/// call for all of them. Only on the real system; files no package owns are left out.
+pub fn owners(root: &Root, family: crate::distro::Family, paths: &[String]) -> BTreeMap<String, String> {
+    use crate::distro::Family;
+    let mut m = BTreeMap::new();
+    if paths.is_empty() || !root.is_real() {
+        return m;
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let argv: Vec<&str> = match family {
+        Family::Debian => [&["dpkg-query", "-S"][..], &refs].concat(),
+        Family::Rhel => [&["rpm", "-qf", "--qf", "%{NAME}\n"][..], &refs].concat(),
+        Family::Arch => [&["pacman", "-Qoq"][..], &refs].concat(),
+        _ => return m,
+    };
+    let o = crate::util::run(&argv);
+    match family {
+        // "package: /path" (a diversion line starts with "diversion by")
+        Family::Debian => {
+            for l in o.out.lines().filter(|l| !l.starts_with("diversion")) {
+                if let Some((pkg, path)) = l.split_once(": ") {
+                    m.insert(path.trim().to_string(), pkg.trim().to_string());
+                }
+            }
+        }
+        // one line per path, in order: a name, or "file ... is not owned by any package"
+        _ => {
+            for (p, l) in paths.iter().zip(o.out.lines()) {
+                if !l.contains(' ') && !l.is_empty() {
+                    m.insert(p.clone(), l.trim().to_string());
+                }
+            }
+        }
+    }
+    m
+}
+
+/// The inventory with [`Inventory::loaded`] filled in: the packages owning the loaded
+/// modules' files that didn't ship with the kernel are looked up first.
+pub fn with_provenance(root: &Root, family: crate::distro::Family, mut inv: Inventory) -> Inventory {
+    let dir = inv.dir.clone().unwrap_or_default();
+    let paths: Vec<String> = inv.modules.iter().filter(|m| m.state == "loaded" && m.origin != "in-tree" && !m.path.is_empty()).map(|m| format!("{dir}/{}", m.path)).collect();
+    inv.loaded = provenance(root, &inv, &owners(root, family, &paths));
+    inv
+}
+
+/// Every loaded module (hidden ones too) with its verdict, worst first. `owners` maps module
+/// files (absolute) to packages; see [`owners`].
+pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String>) -> Vec<Prov> {
+    let dkms = dkms_modules(root);
+    let hidden: BTreeSet<String> = inv.findings.iter().filter(|h| h.kind == "hidden").filter_map(|h| h.place.strip_prefix("module ").map(str::to_string)).collect();
+    let mut names: BTreeSet<String> = proc_modules(root);
+    names.extend(hidden.iter().cloned());
+    let dir = inv.dir.clone().unwrap_or_default();
+    let mut out = Vec::new();
+    for n in names {
+        let file = inv.modules.iter().find(|m| m.name == n && m.state != "built in");
+        let taint = root.read_string(&format!("/sys/module/{n}/taint")).unwrap_or_default().trim().to_string();
+        let origin = file.map_or("no file", |f| f.origin).to_string();
+        let path = file.map(|f| f.path.clone()).unwrap_or_default();
+        let package = dkms.get(&n).cloned().or_else(|| owners.get(&format!("{dir}/{path}")).cloned()).unwrap_or_default();
+        let rootkit = ROOTKIT_NAMES.iter().find(|(name, _, _)| norm(name) == n);
+        let (trust, why) = if hidden.contains(&n) {
+            (Trust::Hidden, "loaded but missing from /proc/modules or /sys/module: hiding is what LKM rootkits do (ATT&CK T1014)".to_string())
+        } else if let Some((_, family, src)) = rootkit {
+            (Trust::RootkitName, format!("the name {family} loads under ({src}); names are easy to change, so check its file, package and signature"))
+        } else if file.is_none() {
+            (Trust::NoFile, "no file for the running kernel has this name: loaded from elsewhere (insmod with a path), or its file was removed".to_string())
+        } else if file.is_some_and(|f| !f.indexed) {
+            (Trust::NoFile, "its file isn't in modules.dep: put there by hand rather than by a package".to_string())
+        } else if origin == "in-tree" && (taint.contains('O') || taint.contains('E')) {
+            (Trust::OddTaint, format!("in the kernel's own directory but tainted {} ({}): a kernel module wouldn't be", taint, taint_words(&taint)))
+        } else if origin != "in-tree" || taint.contains('O') || taint.contains('P') {
+            let from = if package.is_empty() { "no package owns its file".to_string() } else { format!("from {package}") };
+            (Trust::ThirdParty, format!("built outside the kernel ({origin}), {from}{}", if taint.is_empty() { String::new() } else { format!("; {}", taint_words(&taint)) }))
+        } else {
+            (Trust::Kernel, "shipped with the kernel".to_string())
+        };
+        out.push(Prov { name: n, trust, origin, package, taint, path, why });
+    }
+    out.sort_by(|a, b| a.trust.cmp(&b.trust).then(a.name.cmp(&b.name)));
+    out
 }
 
 /// Module configuration, files and visibility against temporary trees.
@@ -722,6 +934,67 @@ mod tests {
         files.extend(extra.iter().map(|(a, b)| (a.to_string(), b.to_string())));
         let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         tree(tag, &refs)
+    }
+
+    /// Every loaded module gets one verdict, worst first: hidden, no known file (none, or one
+    /// depmod never indexed), odd taint on a kernel module, third-party (with its DKMS package),
+    /// kernel.
+    #[test]
+    fn provenance_verdicts() {
+        let rel = "6.8.0-49-generic";
+        let root = kernel_tree(
+            "prov",
+            &[
+                ("/proc/modules", "zfs 6463488 6 - Live 0x0 (PO)\nghost 16384 0 - Live 0x0 (OE)\nrtl_fix 16384 0 - Live 0x0\ncrc_itu_t 16384 1 udf, Live 0x0 (OE)\nudf 118784 0 - Live 0x0\n"),
+                ("/sys/module/rtl_fix/initstate", "live\n"),
+                ("/sys/module/crc_itu_t/initstate", "live\n"),
+                ("/sys/module/crc_itu_t/taint", "OE\n"),
+                ("/sys/module/udf/initstate", "live\n"),
+                // hidden: in sysfs only
+                ("/sys/module/reptile_mod/initstate", "live\n"),
+                (&format!("/var/lib/dkms/zfs/2.2.2/{rel}/x86_64/module/zfs.ko.zst"), ""),
+            ],
+        );
+        let inv = inventory(&root);
+        let p = provenance(&root, &inv, &BTreeMap::new());
+        let got: Vec<(&str, Trust)> = p.iter().map(|x| (x.name.as_str(), x.trust)).collect();
+        assert_eq!(
+            got,
+            [
+                ("reptile_mod", Trust::Hidden),
+                // the /proc/modules above leaves it out, so it is in sysfs only: hidden too
+                ("sysfs_only_ok", Trust::Hidden),
+                ("ghost", Trust::NoFile),
+                ("rtl_fix", Trust::NoFile),
+                ("crc_itu_t", Trust::OddTaint),
+                ("zfs", Trust::ThirdParty),
+                ("udf", Trust::Kernel),
+            ],
+            "{p:#?}"
+        );
+        let zfs = p.iter().find(|x| x.name == "zfs").unwrap();
+        assert_eq!((zfs.package.as_str(), zfs.origin.as_str(), zfs.taint.as_str()), ("DKMS zfs 2.2.2", "dkms", "PO"));
+        assert!(zfs.why.contains("proprietary license"), "{}", zfs.why);
+        assert!(p.iter().find(|x| x.name == "rtl_fix").unwrap().why.contains("modules.dep"));
+        assert_eq!(taint_words("OE"), "built outside the kernel tree, unsigned");
+        // a module that loads under a known rootkit's name, visible and with a file in updates/
+        let root = kernel_tree(
+            "prov-name",
+            &[
+                ("/proc/modules", "diamorphine 16384 0 - Live 0x0 (OE)\nudf 118784 0 - Live 0x0\n"),
+                ("/sys/module/diamorphine/initstate", "live\n"),
+                ("/sys/module/udf/initstate", "live\n"),
+                (&format!("/lib/modules/{rel}/updates/diamorphine.ko"), ""),
+                (&format!("/lib/modules/{rel}/modules.dep"), "updates/diamorphine.ko:\nkernel/fs/udf/udf.ko.zst:\n"),
+            ],
+        );
+        let p = provenance(&root, &inventory(&root), &BTreeMap::new());
+        let d = p.iter().find(|x| x.name == "diamorphine").unwrap();
+        assert_eq!(d.trust, Trust::RootkitName, "{p:#?}");
+        assert!(d.why.contains("Diamorphine"), "{}", d.why);
+        // worst first: after the hidden ones (the fixture's sysfs-only modules), before the kernel's
+        let at = |n: &str| p.iter().position(|x| x.name == n).unwrap();
+        assert!(at("ghost") < at("diamorphine") && at("diamorphine") < at("udf"), "{p:#?}");
     }
 
     /// Each module's state, origin and boot file, and the findings for an unindexed file, a loaded

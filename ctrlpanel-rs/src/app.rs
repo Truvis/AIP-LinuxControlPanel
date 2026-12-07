@@ -105,8 +105,6 @@ pub enum Act {
     Input { prompt: String, initial: String, tag: &'static str },
     /// A form of labelled fields; the values go to [`View::form`] in order.
     Form { title: String, fields: Vec<Field>, tag: &'static str },
-    /// Switch to a section, passing an optional target to its [`View::goto`].
-    Goto(usize, Option<String>),
     /// Open a file in the user's editor; `initial` is the content for a new file (None: the
     /// file as it is). The result goes to [`View::edited`].
     Edit { path: String, initial: Option<String> },
@@ -121,13 +119,50 @@ pub struct Field {
     pub value: String,
     /// Shown under the form while this field has the focus.
     pub hint: String,
+    /// The values it can take, drawn as options to click (← → or space step through them);
+    /// empty for free text. yes and no alone draw as a checkbox.
+    pub choices: Vec<String>,
+    /// Shown only while field `.0` holds the value `.1`; hidden, it is submitted empty.
+    pub show_if: Option<(usize, String)>,
 }
 
 impl Field {
-    /// A field with its label, starting value and hint.
+    /// A text field with its label, starting value and hint.
     pub fn new(label: &str, value: impl Into<String>, hint: &str) -> Field {
-        Field { label: label.into(), value: value.into(), hint: hint.into() }
+        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None }
     }
+
+    /// A field that takes one of `choices` (the value starts as given, or the first choice).
+    /// More than six choices, or none, don't fit as options: that is a text field whose hint
+    /// lists them.
+    pub fn choice(label: &str, value: &str, choices: &[&str], hint: &str) -> Field {
+        if choices.is_empty() || choices.len() > 6 {
+            return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
+        }
+        let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
+        Field { choices: choices.iter().map(|c| c.to_string()).collect(), ..Field::new(label, value, hint) }
+    }
+
+    /// A yes or no field, drawn as a checkbox.
+    pub fn check(label: &str, on: bool, hint: &str) -> Field {
+        Field::choice(label, if on { "yes" } else { "no" }, &["yes", "no"], hint)
+    }
+
+    /// Show this field only while field `field` holds `value`.
+    pub fn when(mut self, field: usize, value: &str) -> Field {
+        self.show_if = Some((field, value.to_string()));
+        self
+    }
+
+    /// A checkbox rather than a list of options.
+    fn is_check(&self) -> bool {
+        self.choices == ["yes", "no"]
+    }
+}
+
+/// Whether a form's field `i` is shown, given the values of the fields it depends on.
+fn shown(fields: &[Field], i: usize) -> bool {
+    fields[i].show_if.as_ref().is_none_or(|(j, v)| fields.get(*j).is_some_and(|f| f.value == *v))
 }
 
 impl Act {
@@ -218,12 +253,41 @@ pub trait View {
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act;
     /// The view's keys, for the hint bar and the help dialog.
     fn hints(&self) -> Vec<(&'static str, &'static str)>;
-    /// The table that `/` filters, if any.
+    /// The table that the filter box filters and a click on a header sorts, if any.
     fn table(&mut self) -> Option<&mut TableView> {
         None
     }
+    /// The section's tabs, drawn above it by the shell: clicked, or ← and → (v too).
+    fn tabs(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        0
+    }
+    /// Show tab `i` (in range): reset what belongs to the old one and load what the new one
+    /// needs. What it returns is handled like a key's [`Act`] (a message when it can't).
+    fn set_tab(&mut self, _i: usize, _sh: &Shared) -> Act {
+        Act::None
+    }
+    /// A short note after the tabs (what the section reads its data from, a warning).
+    fn tab_note(&self, _sh: &Shared) -> String {
+        String::new()
+    }
+    /// On/off toggles for the toolbar; a click sends the chip's key to [`View::key`].
+    fn chips(&self) -> Vec<Chip> {
+        Vec::new()
+    }
     /// The answer to an [`Act::Input`] prompt, trimmed.
     fn input(&mut self, _tag: &str, _value: String, _sh: &Shared) -> Act {
+        Act::None
+    }
+    /// Whether a form has a file behind it, which its Edit file button (F2) opens instead.
+    fn form_file(&self, _tag: &str) -> bool {
+        false
+    }
+    /// The form's Edit file button: what to do instead of the form (usually an [`Act::Edit`]).
+    fn form_edit(&mut self, _tag: &str, _sh: &Shared) -> Act {
         Act::None
     }
     /// A form was submitted; an error keeps it open with the message.
@@ -234,9 +298,8 @@ pub trait View {
     fn applied(&mut self, sh: &Shared) {
         self.activate(sh);
     }
-    /// Another view sent the person here ([`Act::Goto`]), with an optional target to select.
-    fn goto(&mut self, _arg: Option<String>, _sh: &Shared) {}
-    /// The `/` filter (or the selection while filtering) changed.
+    /// The filter, the sort or the selection changed outside [`View::key`] (typing in the filter
+    /// box, a click on a row or a header).
     fn on_filter(&mut self) {}
     /// A short coloured marker after the sidebar label (a count of failures, say).
     fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
@@ -303,13 +366,8 @@ fn draw_about(f: &mut Frame, area: Rect) {
     for (k, v) in links {
         text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(CYAN))]));
     }
-    text.extend([
-        Line::from(""),
-        Line::from(Span::styled("   OK   ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD))).centered(),
-        Line::from(""),
-        Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered(),
-    ]);
-    dialog_box(f, r, "About", text, 0, ACCENT);
+    text.extend([Line::from(""), Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered()]);
+    dialog_buttons(f, r, "About", text, 0, ACCENT, &[("OK", KeyCode::Enter, ACCENT)]);
 }
 
 // ------------------------------------------------------------------------------- dialogs
@@ -331,7 +389,8 @@ enum Dialog {
     /// A one-line prompt; Enter hands the value to the view that asked, with `tag`.
     Input { prompt: String, value: String, tag: &'static str },
     /// Labelled fields: `focus` is the field being edited, `error` the view's last objection.
-    Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String },
+    /// `edit`: the view has a file behind the form, which F2 (or the Edit file button) opens.
+    Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String, edit: bool },
     /// The key help.
     Help { pane: TextPane },
     /// The About box: product, version, copyright, website, contact and GitHub; any of
@@ -359,10 +418,8 @@ pub struct App {
     status: Option<(String, Level, Instant)>,
     /// Typing edits the current table's filter.
     filtering: bool,
-    /// Where the sidebar was last drawn, for mouse clicks.
-    sidebar: Rect,
-    /// Where the header's About label was drawn, so a click on it opens About.
-    about_at: Rect,
+    /// The last click on a table row (table, row, when), to tell a double click.
+    last_click: Option<(usize, usize, Instant)>,
     /// First sidebar row shown when the sections don't fit.
     side_offset: usize,
     /// Leave the event loop.
@@ -429,7 +486,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, filtering: false, sidebar: Rect::default(), about_at: Rect::default(), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, filtering: false, last_click: None, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -506,21 +563,8 @@ impl App {
                     Event::Mouse(m) => match m.kind {
                         MouseEventKind::ScrollDown => self.scroll(true),
                         MouseEventKind::ScrollUp => self.scroll(false),
-                        // A click on a sidebar row, inside its borders, switches to that section.
-                        MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
-                            let a = self.about_at;
-                            if m.row == a.y && m.column >= a.x && m.column < a.x + a.width {
-                                self.open_about();
-                                continue;
-                            }
-                            let s = self.sidebar;
-                            if m.column >= s.x && m.column < s.x + s.width && m.row > s.y && m.row < s.y + s.height.saturating_sub(1) {
-                                let row = (m.row - s.y - 1) as usize + self.side_offset;
-                                if let Some(Some(i)) = self.side_rows().get(row) {
-                                    self.switch(*i);
-                                }
-                            }
-                        }
+                        // Whatever was drawn under the pointer says what a click does (ui::hit).
+                        MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
                         _ => {}
                     },
                     _ => {}
@@ -628,13 +672,8 @@ impl App {
             }
             Act::Form { title, fields, tag } => {
                 self.origin = self.cur;
-                self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new() });
-            }
-            Act::Goto(i, arg) => {
-                if i < self.views.len() {
-                    self.switch(i);
-                    self.views[i].goto(arg, &self.sh);
-                }
+                let edit = self.views[self.cur].form_file(tag);
+                self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new(), edit });
             }
             // The file is read here, as root, before the terminal is handed over; the editor only ever
             // sees a copy (see editor.rs). `existed` tells the view whether it is creating the file.
@@ -825,6 +864,26 @@ impl App {
             self.switch(i);
             return;
         }
+        // ← and → (and v, as before) step through the section's tabs; < and > through the sort
+        // columns of its table.
+        let tabs = self.views[self.cur].tabs().len();
+        match k.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('v') if tabs > 1 => {
+                let t = self.views[self.cur].tab();
+                let next = if k.code == KeyCode::Left { (t + tabs - 1) % tabs } else { (t + 1) % tabs };
+                let a = self.views[self.cur].set_tab(next, &self.sh);
+                self.handle(a);
+                return;
+            }
+            KeyCode::Char(c @ ('<' | '>')) => {
+                if let Some(t) = self.views[self.cur].table() {
+                    t.sort_step(c == '>');
+                    self.views[self.cur].on_filter();
+                }
+                return;
+            }
+            _ => {}
+        }
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab => self.switch((self.cur + 1) % self.views.len()),
@@ -941,14 +1000,31 @@ impl App {
                 }
                 _ => self.dialog = Some(Dialog::Input { prompt, value, tag }),
             },
-            Dialog::Form { title, mut fields, mut focus, tag, mut error } => {
+            Dialog::Form { title, mut fields, mut focus, tag, mut error, edit } => {
                 let n = fields.len().max(1);
+                // the next shown field after (or before) the focus
+                let step = |fields: &[Field], from: usize, fwd: bool| {
+                    let mut i = from;
+                    for _ in 0..n {
+                        i = if fwd { (i + 1) % n } else { (i + n - 1) % n };
+                        if shown(fields, i) {
+                            return i;
+                        }
+                    }
+                    from
+                };
+                let choice = fields.get(focus).is_some_and(|f| !f.choices.is_empty());
                 match k.code {
                     KeyCode::Esc => return,
+                    KeyCode::F(2) if edit => {
+                        let a = self.views[self.origin].form_edit(tag, &self.sh);
+                        self.handle(a);
+                        return;
+                    }
                     // The trimmed values go to the view that asked, which returns what to do next, or
-                    // an error that keeps the form open.
+                    // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
-                        let values = fields.iter().map(|f| f.value.trim().to_string()).collect();
+                        let values = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
                         match self.views[self.origin].form(tag, values, &self.sh) {
                             Ok(a) => {
                                 self.handle(a);
@@ -957,8 +1033,17 @@ impl App {
                             Err(e) => error = e,
                         }
                     }
-                    KeyCode::Tab | KeyCode::Down => focus = (focus + 1) % n,
-                    KeyCode::BackTab | KeyCode::Up => focus = (focus + n - 1) % n,
+                    KeyCode::Tab | KeyCode::Down => focus = step(&fields, focus, true),
+                    KeyCode::BackTab | KeyCode::Up => focus = step(&fields, focus, false),
+                    // options: ← → step through them, space too (a checkbox flips)
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if choice => {
+                        let f = &mut fields[focus];
+                        let at = f.choices.iter().position(|c| *c == f.value).unwrap_or(0);
+                        let m = f.choices.len();
+                        let next = if k.code == KeyCode::Left { (at + m - 1) % m } else { (at + 1) % m };
+                        f.value = f.choices[next].clone();
+                    }
+                    _ if choice => {}
                     KeyCode::Backspace => {
                         if let Some(f) = fields.get_mut(focus) {
                             f.value.pop();
@@ -977,7 +1062,7 @@ impl App {
                     }
                     _ => {}
                 }
-                self.dialog = Some(Dialog::Form { title, fields, focus, tag, error });
+                self.dialog = Some(Dialog::Form { title, fields, focus, tag, error, edit });
             }
         }
     }
@@ -988,8 +1073,11 @@ impl App {
         for (k, d) in [
             ("1-9 0 - =", "jump to a section (or click it)"),
             ("Tab / Shift-Tab", "next / previous section"),
-            ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel)"),
-            ("/", "filter the list; Esc clears"),
+            ("Left Right", "previous / next tab of the section (or click a tab)"),
+            ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
+            ("Enter", "open the selected row (or double-click it)"),
+            ("/", "type in the filter box (or click it); Esc clears"),
+            ("< >", "sort by the previous / next column (or click a column header)"),
             ("R", "refresh this section"),
             ("?", "this help"),
             ("A", "about ctrlpanel (or click About in the header)"),
@@ -1006,15 +1094,81 @@ impl App {
         v.push(heading("Changes"));
         for l in [
             "Every change opens a preview first: the exact commands and a diff for every file.",
-            "y applies it, n cancels. Files are backed up and the change is recorded in",
-            "/var/lib/ctrlpanel/changes and the system journal (tag ctrlpanel), so it can be",
-            "rolled back later from Security > history (z), or with `ctrlpanel rollback`.",
+            "y (or the Apply button) applies it, n cancels. Files are backed up and the change is",
+            "recorded in /var/lib/ctrlpanel/changes and the journal (tag ctrlpanel), so it can be",
+            "rolled back later from Security > Change history, or with `ctrlpanel rollback`.",
         ] {
             v.push(Line::from(Span::styled(format!("  {l}"), fg(MUTED))));
         }
         v.push(Line::from(""));
         v.extend(about_lines());
         v
+    }
+
+    /// A left click at column `x`, row `y`: whatever the frame on screen registered there.
+    fn click(&mut self, x: u16, y: u16) {
+        let Some(h) = hit_at(x, y) else { return };
+        let cur = self.cur;
+        match h {
+            Hit::Key(code) => self.on_key(KeyEvent::new(code, KeyModifiers::NONE)),
+            Hit::Section(i) if self.dialog.is_none() && i < self.views.len() => self.switch(i),
+            Hit::Open(i, t) if self.dialog.is_none() && i < self.views.len() => {
+                self.switch(i);
+                if t < self.views[i].tabs().len() {
+                    let a = self.views[i].set_tab(t, &self.sh);
+                    self.handle(a);
+                }
+            }
+            Hit::Tab(i) if self.dialog.is_none() && i < self.views[cur].tabs().len() => {
+                self.filtering = false;
+                let a = self.views[cur].set_tab(i, &self.sh);
+                self.handle(a);
+            }
+            // a row: select it; a second click on it within half a second opens it, as Enter does
+            Hit::Row(id, pos) if self.dialog.is_none() => {
+                let again = match self.views[cur].table() {
+                    Some(t) if t.id() == id => t.click_row(pos),
+                    _ => return,
+                };
+                self.filtering = false;
+                let now = Instant::now();
+                let double = again && self.last_click.is_some_and(|(i, p, t)| i == id && p == pos && now.duration_since(t) < Duration::from_millis(500));
+                self.last_click = if double { None } else { Some((id, pos, now)) };
+                self.views[cur].on_filter();
+                if double {
+                    self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            }
+            Hit::Header(id, col) if self.dialog.is_none() => {
+                if let Some(t) = self.views[cur].table()
+                    && t.id() == id
+                {
+                    t.sort_by(col);
+                    self.views[cur].on_filter();
+                }
+            }
+            Hit::Filter if self.dialog.is_none() && self.views[cur].table().is_some() => self.filtering = true,
+            Hit::About if self.dialog.is_none() => self.open_about(),
+            Hit::Field(i) => {
+                if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
+                    && i < fields.len()
+                {
+                    *focus = i;
+                }
+            }
+            Hit::Choice(i, c) => {
+                if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
+                    && let Some(f) = fields.get_mut(i)
+                    && let Some(v) = f.choices.get(c)
+                {
+                    *focus = i;
+                    // a checkbox flips wherever it is clicked
+                    f.value = if f.is_check() { if f.value == "yes" { "no".into() } else { "yes".into() } } else { v.clone() };
+                }
+            }
+            Hit::Close => self.dialog = None,
+            _ => {}
+        }
     }
 
     /// Open the About box.
@@ -1034,24 +1188,98 @@ impl App {
             f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
             return;
         }
+        // Everything drawn below registers what a click on it does.
+        clear_hits();
         // Rows: header, body, status line, key hints. The body is a 22-column sidebar and the view.
         let [header, body, status, hints] = Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
-        let [side, main] = Layout::horizontal([Constraint::Length(22), Constraint::Min(30)]).areas(body);
-        // Remembered for mouse clicks.
-        self.sidebar = side;
+        let [side, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Min(30)]).areas(body);
         self.draw_header(f, header);
         self.draw_sidebar(f, side);
+        // The section's tabs, then the toolbar of its table, then the section itself.
+        if !self.views[self.cur].tabs().is_empty() {
+            let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
+            self.draw_tabs(f, t);
+            main = rest;
+        }
+        let chips = self.views[self.cur].chips();
+        if self.views[self.cur].table().is_some() || !chips.is_empty() {
+            let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
+            self.draw_toolbar(f, t, chips);
+            main = rest;
+        }
         self.views[self.cur].draw(f, main, &self.sh);
         self.draw_status(f, status);
-        self.draw_hints(f, hints);
-        if self.dialog.is_some() {
+        // A dialog takes every click: one that only shows something closes on a click beside it,
+        // one that waits for an answer ignores it.
+        if let Some(d) = &self.dialog {
+            clear_hits();
+            let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. } | Dialog::About);
+            hit(area, if shows { Hit::Close } else { Hit::Inert });
             self.draw_dialog(f, area);
         }
+        self.draw_hints(f, hints);
+    }
+
+    /// The section's tabs: the current one highlighted, each clickable, ← → to step.
+    fn draw_tabs(&self, f: &mut Frame, area: Rect) {
+        let v = &self.views[self.cur];
+        let cur = v.tab();
+        let mut parts = vec![(Span::raw(" "), None)];
+        for (i, n) in v.tabs().iter().enumerate() {
+            let style = if i == cur { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(PANEL) };
+            parts.push((Span::styled(format!(" {n} "), style), Some(Hit::Tab(i))));
+            parts.push((Span::raw(" "), None));
+        }
+        parts.push((Span::styled(" ← → ", fg(DIM)), None));
+        let note = v.tab_note(&self.sh);
+        if !note.is_empty() {
+            parts.push((Span::styled(format!("  {note}"), fg(YELLOW)), None));
+        }
+        clickable_line(f, area, parts, Style::new());
+    }
+
+    /// The toolbar over a section's table: the filter box (click or /), how many rows match, the
+    /// section's toggles, and the sort (click a column header, or < and >).
+    fn draw_toolbar(&mut self, f: &mut Frame, area: Rect, chips: Vec<Chip>) {
+        let filtering = self.filtering;
+        let info = self.views[self.cur].table().map(|t| (t.filter.clone(), t.len(), t.rows.len(), t.sort_label()));
+        let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::raw(" "), None)];
+        if let Some((filter, shown, total, sort)) = info {
+            parts.push((Span::styled("Filter ", fg(MUTED)), Some(Hit::Filter)));
+            let text = if filtering {
+                format!(" {filter}█")
+            } else if filter.is_empty() {
+                " / or click to type".to_string()
+            } else {
+                format!(" {filter}")
+            };
+            let pad = 22usize.saturating_sub(text.chars().count());
+            let style = if filtering { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else if filter.is_empty() { Style::new().fg(DIM).bg(PANEL) } else { Style::new().fg(FG).bg(PANEL).add_modifier(Modifier::BOLD) };
+            parts.push((Span::styled(format!("{text}{} ", " ".repeat(pad)), style), Some(Hit::Filter)));
+            if !filter.is_empty() {
+                parts.push((Span::styled(format!(" {shown} of {total} "), fg(ACCENT)), None));
+                parts.push((Span::styled(" ✕ clear ", fg(MUTED)), Some(Hit::Key(KeyCode::Esc))));
+            }
+            parts.push((Span::raw("  "), None));
+            for c in &chips {
+                parts.push(chip_span(c));
+                parts.push((Span::raw(" "), None));
+            }
+            parts.push((Span::styled("  Sort ", fg(MUTED)), Some(Hit::Key(KeyCode::Char('>')))));
+            parts.push((Span::styled(format!(" {sort} "), Style::new().fg(FG).bg(PANEL)), Some(Hit::Key(KeyCode::Char('>')))));
+            parts.push((Span::styled(" click a column, or < > ", fg(DIM)), None));
+        } else {
+            for c in &chips {
+                parts.push(chip_span(c));
+                parts.push((Span::raw(" "), None));
+            }
+        }
+        clickable_line(f, area, parts, Style::new());
     }
 
     /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
     /// and uptime on the left; About, the dry-run and root markers and the local time on the right.
-    fn draw_header(&mut self, f: &mut Frame, area: Rect) {
+    fn draw_header(&self, f: &mut Frame, area: Rect) {
         let host = crate::util::read_trim("/proc/sys/kernel/hostname");
         let kernel = crate::util::read_trim("/proc/sys/kernel/osrelease");
         let up = fmt_duration(crate::sys::proc::uptime_secs());
@@ -1075,8 +1303,8 @@ impl App {
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
         let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
-        // The About label is the first thing on the right; remembered for clicks.
-        self.about_at = Rect { x: r.x, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width), height: 1 };
+        // The About label is the first thing on the right.
+        hit(Rect { x: r.x, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width), height: 1 }, Hit::About);
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
         f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
     }
@@ -1096,6 +1324,11 @@ impl App {
             self.side_offset = pos + 1 - height;
         }
         self.side_offset = self.side_offset.min(rows.len().saturating_sub(height));
+        for (j, r) in rows.iter().skip(self.side_offset).take(height).enumerate() {
+            if let Some(i) = r {
+                hit(Rect { x: area.x + 1, y: area.y + 1 + j as u16, width: area.width.saturating_sub(2), height: 1 }, Hit::Section(*i));
+            }
+        }
         let lines: Vec<Line> = rows
             .iter()
             .skip(self.side_offset)
@@ -1155,23 +1388,38 @@ impl App {
             Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
-            Some(Dialog::Form { .. }) => vec![("Tab ↑↓", "field"), ("Ctrl-U", "clear"), ("Enter", "preview"), ("Esc", "cancel")],
+            Some(Dialog::Form { edit, .. }) => {
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", "preview")];
+                if *edit {
+                    h.push(("F2", "edit the file"));
+                }
+                h.push(("Esc", "cancel"));
+                h
+            }
             Some(Dialog::About) => vec![("Enter/Esc", "ok")],
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
             None => {
                 let mut h = self.views[self.cur].hints();
-                h.extend([("/", "filter"), ("?", "help"), ("q", "quit")]);
+                h.extend([("?", "help"), ("q", "quit")]);
                 h
             }
         };
-        let mut spans = vec![Span::raw(" ")];
+        // Each key is clickable. A hint for several keys ("s/x/r", "start/stop/restart") is shown
+        // as one hint per key when its words split the same way.
+        let mut parts = vec![(Span::raw(" "), None)];
         for (k, d) in hints {
-            if !k.is_empty() {
-                spans.push(Span::styled(format!(" {k} "), Style::new().fg(BG).bg(MUTED)));
+            let ks: Vec<&str> = k.split('/').collect();
+            let ds: Vec<&str> = d.split('/').collect();
+            let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
+            for (k, d) in pairs {
+                let h = hint_key(k).map(Hit::Key);
+                if !k.is_empty() {
+                    parts.push((Span::styled(format!(" {k} "), Style::new().fg(BG).bg(MUTED)), h.clone()));
+                }
+                parts.push((Span::styled(format!(" {d}  "), fg(MUTED)), h));
             }
-            spans.push(Span::styled(format!(" {d}  "), fg(MUTED)));
         }
-        f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), area);
+        clickable_line(f, area, parts, Style::new().bg(PANEL));
     }
 
     /// Draw the open dialog, centred over a cleared area; the large ones shrink to their content.
@@ -1191,23 +1439,14 @@ impl App {
                     };
                     Line::from(Span::styled(l.text.clone(), fg(c)))
                 }));
-                text.push(Line::from(""));
-                text.push(Line::from(vec![
-                    Span::styled(" y ", Style::new().fg(BG).bg(GREEN).add_modifier(Modifier::BOLD)),
-                    Span::styled(" apply     ", fg(FG)),
-                    Span::styled(" n ", Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD)),
-                    Span::styled(" cancel", fg(FG)),
-                ]));
-                let r = fit(big, &text);
-                dialog_box(f, r, "Preview: nothing has changed yet", text, *scroll, ACCENT);
+                let r = fit(big, &text, 2);
+                dialog_buttons(f, r, "Preview: nothing has changed yet", text, *scroll, ACCENT, &[("y  Apply", KeyCode::Char('y'), GREEN), ("n  Cancel", KeyCode::Char('n'), MUTED)]);
             }
             Some(Dialog::Rollback { rec, lines, scroll }) => {
                 let mut text = vec![Line::from(Span::styled(format!("Roll back: {}", rec.title), bold(FG))), Line::from(Span::styled(format!("change {} applied {} by {}", rec.id, rec.time, rec.actor), fg(MUTED))), Line::from("")];
                 text.extend(lines.iter().map(|l| Line::from(Span::styled(l.clone(), fg(if l.starts_with('!') { YELLOW } else { CYAN })))));
-                text.push(Line::from(""));
-                text.push(Line::from(vec![Span::styled(" y ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(" roll back     ", fg(FG)), Span::styled(" n ", Style::new().fg(BG).bg(MUTED)), Span::styled(" cancel", fg(FG))]));
-                let r = fit(big, &text);
-                dialog_box(f, r, "Roll back a change", text, *scroll, YELLOW);
+                let r = fit(big, &text, 2);
+                dialog_buttons(f, r, "Roll back a change", text, *scroll, YELLOW, &[("y  Roll back", KeyCode::Char('y'), YELLOW), ("n  Cancel", KeyCode::Char('n'), MUTED)]);
             }
             Some(Dialog::Busy { title, since, verb, .. }) => {
                 let r = area.centered(Constraint::Length(70.min(area.width)), Constraint::Length(7));
@@ -1226,31 +1465,56 @@ impl App {
                     Line::from(""),
                     Line::from(Span::styled("Check that you can still connect: open a NEW ssh session now.", fg(YELLOW))),
                     Line::from(Span::styled(if unit.is_empty() { format!("If nothing is confirmed it is rolled back in {left}s. Without systemd, nothing undoes it if this session drops.") } else { format!("If nothing is confirmed it is rolled back in {left}s. If this session drops, {unit} undoes it on its own.") }, fg(FG))),
-                    Line::from(""),
-                    Line::from(vec![Span::styled(" k ", Style::new().fg(BG).bg(GREEN).add_modifier(Modifier::BOLD)), Span::styled(" keep it     ", fg(FG)), Span::styled(" r ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)), Span::styled(" roll back now", fg(FG))]),
                 ];
-                dialog_box(f, r, &format!("Confirm within {left}s"), text, 0, YELLOW);
+                dialog_buttons(f, r, &format!("Confirm within {left}s"), text, 0, YELLOW, &[("k  Keep it", KeyCode::Char('k'), GREEN), ("r  Roll back now", KeyCode::Char('r'), RED)]);
             }
             Some(Dialog::Detail { title, pane }) => {
                 f.render_widget(Clear, big);
                 pane.render(f, big, title, true);
+                hit(big, Hit::Inert);
             }
             Some(Dialog::Help { pane }) => {
                 f.render_widget(Clear, big);
                 pane.render(f, big, "Help", true);
+                hit(big, Hit::Inert);
             }
             Some(Dialog::About) => draw_about(f, area),
-            Some(Dialog::Form { title, fields, focus, error, .. }) => {
-                // Labels right-aligned to the longest; the focused field is bold with a block cursor, and its
-                // hint shows below the fields.
+            Some(Dialog::Form { title, fields, focus, error, edit, .. }) => {
+                // Labels right-aligned to the longest. Text fields show their value, the focused one
+                // with a block cursor; choice fields their options (◉ the chosen one), a yes/no field a
+                // checkbox. Hidden fields leave no line. The focused field's hint goes below.
                 let w = fields.iter().map(|f| f.label.chars().count()).max().unwrap_or(0);
+                let rows: Vec<usize> = (0..fields.len()).filter(|&i| shown(fields, i)).collect();
                 let mut text: Vec<Line> = Vec::new();
-                for (i, f) in fields.iter().enumerate() {
+                // per shown row: the options' columns, relative to the start of the line
+                let mut opts: Vec<Vec<(u16, u16)>> = Vec::new();
+                for &i in &rows {
+                    let f = &fields[i];
                     let on = i == *focus;
-                    let mut spans = vec![Span::styled(format!("{:>w$}  ", f.label), if on { bold(ACCENT) } else { fg(MUTED) }), Span::styled(f.value.clone(), if on { bold(FG) } else { fg(FG) })];
-                    if on {
-                        spans.push(Span::styled("█", fg(ACCENT)));
+                    let lab = format!("{:>w$}  ", f.label);
+                    let mut x = lab.chars().count() as u16;
+                    let mut spans = vec![Span::styled(lab, if on { bold(ACCENT) } else { fg(MUTED) })];
+                    let mut cols = Vec::new();
+                    if f.is_check() {
+                        let t = format!("[{}] {}", if f.value == "yes" { "x" } else { " " }, if f.value == "yes" { "yes" } else { "no" });
+                        cols.push((x, t.chars().count() as u16));
+                        spans.push(Span::styled(t, if on { bold(FG) } else { fg(FG) }));
+                    } else if !f.choices.is_empty() {
+                        for c in &f.choices {
+                            let t = format!("{} {c}", if *c == f.value { "◉" } else { "○" });
+                            let n = t.chars().count() as u16;
+                            cols.push((x, n));
+                            spans.push(Span::styled(t, if *c == f.value { bold(if on { ACCENT } else { FG }) } else { fg(MUTED) }));
+                            spans.push(Span::raw("   "));
+                            x += n + 3;
+                        }
+                    } else {
+                        spans.push(Span::styled(f.value.clone(), if on { bold(FG) } else { fg(FG) }));
+                        if on {
+                            spans.push(Span::styled("█", fg(ACCENT)));
+                        }
                     }
+                    opts.push(cols);
                     text.push(Line::from(spans));
                 }
                 text.push(Line::from(""));
@@ -1260,14 +1524,27 @@ impl App {
                 if !error.is_empty() {
                     text.push(Line::from(Span::styled(error.clone(), fg(RED))));
                 }
-                let h = (text.len() as u16 + 4).min(area.height);
+                let h = (text.len() as u16 + 6).min(area.height);
                 let r = area.centered(Constraint::Length(84.min(area.width)), Constraint::Length(h));
-                dialog_box(f, r, title, text, 0, ACCENT);
+                let mut buttons = vec![("Enter  Preview", KeyCode::Enter, ACCENT)];
+                if *edit {
+                    buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
+                }
+                buttons.push(("Esc  Cancel", KeyCode::Esc, MUTED));
+                dialog_buttons(f, r, title, text, 0, ACCENT, &buttons);
+                // a click on a field's line focuses it; on an option, chooses it
+                for (row, &i) in rows.iter().enumerate().take(r.height.saturating_sub(4) as usize) {
+                    let y = r.y + 1 + row as u16;
+                    hit(Rect { x: r.x + 1, y, width: r.width.saturating_sub(2), height: 1 }, Hit::Field(i));
+                    for (c, (x, n)) in opts[row].iter().enumerate() {
+                        hit(Rect { x: r.x + 1 + x, y, width: *n, height: 1 }, Hit::Choice(i, c));
+                    }
+                }
             }
             Some(Dialog::Input { prompt, value, .. }) => {
-                let r = area.centered(Constraint::Length(70.min(area.width)), Constraint::Length(5));
+                let r = area.centered(Constraint::Length(70.min(area.width)), Constraint::Length(7));
                 let text = vec![Line::from(Span::styled(prompt.clone(), fg(MUTED))), Line::from(vec![Span::styled(format!("> {value}"), bold(FG)), Span::styled("█", fg(ACCENT))])];
-                dialog_box(f, r, "Input", text, 0, ACCENT);
+                dialog_buttons(f, r, "Input", text, 0, ACCENT, &[("Enter  OK", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
             None => {}
         }
@@ -1275,12 +1552,12 @@ impl App {
 }
 
 /// Shrink a large dialog area to fit `lines` (each wrapped to the inner width).
-fn fit(r: Rect, lines: &[Line]) -> Rect {
+fn fit(r: Rect, lines: &[Line], extra: u16) -> Rect {
     let w = r.width.saturating_sub(2).max(1) as usize;
     let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
-    // Content plus borders, at least 8 rows. clamp panics if 8 > r.height; the 17-row minimum in
-    // `draw` keeps the large area taller than that.
-    let h = (rows as u16 + 2).clamp(8, r.height);
+    // Content, `extra` rows (the buttons) and borders, at least 8 rows. clamp panics if 8 >
+    // r.height; the 17-row minimum in `draw` keeps the large area taller than that.
+    let h = (rows as u16 + extra + 2).clamp(8, r.height);
     Rect { y: r.y + (r.height - h) / 2, height: h, ..r }
 }
 
@@ -1293,6 +1570,54 @@ fn dialog_box(f: &mut Frame, r: Rect, title: &str, text: Vec<Line>, scroll: u16,
         .title(Span::styled(format!(" {title} "), bold(color)))
         .style(Style::new().bg(PANEL).fg(FG));
     f.render_widget(Paragraph::new(Text::from(text)).block(b).wrap(Wrap { trim: false }).scroll((scroll, 0)), r);
+    hit(r, Hit::Inert);
+}
+
+/// A dialog box with a row of buttons along its bottom edge, outside the scrolled text so
+/// they stay in view; each button is clickable and sends its key.
+fn dialog_buttons(f: &mut Frame, r: Rect, title: &str, text: Vec<Line>, scroll: u16, color: Color, buttons: &[(&str, KeyCode, Color)]) {
+    f.render_widget(Clear, r);
+    let b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(color))
+        .title(Span::styled(format!(" {title} "), bold(color)))
+        .style(Style::new().bg(PANEL).fg(FG));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    hit(r, Hit::Inert);
+    let [body, _, row] = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+    f.render_widget(Paragraph::new(Text::from(text)).wrap(Wrap { trim: false }).scroll((scroll, 0)), body);
+    let total: usize = buttons.iter().map(|(l, _, _)| l.chars().count() + 4).sum::<usize>() + 3 * buttons.len().saturating_sub(1);
+    let x = row.x + (row.width.saturating_sub(total as u16)) / 2;
+    let mut parts = Vec::new();
+    for (i, (label, key, c)) in buttons.iter().enumerate() {
+        if i > 0 {
+            parts.push((Span::raw("   "), None));
+        }
+        parts.push((Span::styled(format!("  {label}  "), Style::new().fg(BG).bg(*c).add_modifier(Modifier::BOLD)), Some(Hit::Key(*key))));
+    }
+    clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
+}
+
+/// A toolbar toggle: ● and highlighted when on, ○ when off; a click sends its key.
+fn chip_span(c: &Chip) -> (Span<'static>, Option<Hit>) {
+    let style = if c.on { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(PANEL) };
+    (Span::styled(format!(" {} {} ", if c.on { "●" } else { "○" }, c.label), style), Some(Hit::Key(c.key)))
+}
+
+/// The key a hint names, for a click on it: a single character, or Enter, Esc, Tab, space or
+/// Backspace; for alternatives ("n/Esc") the first. Arrows, ranges and chords give none.
+fn hint_key(k: &str) -> Option<KeyCode> {
+    match k.split(['/', ' ']).next().unwrap_or("") {
+        "Enter" => Some(KeyCode::Enter),
+        "Esc" => Some(KeyCode::Esc),
+        "Tab" => Some(KeyCode::Tab),
+        "space" | "Space" => Some(KeyCode::Char(' ')),
+        "Backspace" => Some(KeyCode::Backspace),
+        "F2" => Some(KeyCode::F(2)),
+        s if s.chars().count() == 1 => s.chars().next().filter(|c| !c.is_control()).map(KeyCode::Char),
+        _ => None,
+    }
 }
 
 /// The scroll position after a key in the preview and rollback dialogs: by 1 or by 15,

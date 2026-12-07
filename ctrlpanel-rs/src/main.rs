@@ -1227,10 +1227,13 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     let root = fsys::Root::default();
     match rest.first().map(String::as_str) {
         None | Some("list") => {
-            let inv = sys::modules::inventory(&root);
+            let inv = sys::modules::with_provenance(&root, d.family, sys::modules::inventory(&root));
+            // a rootkit name among the loaded modules is an alert too (hidden ones already are)
+            let named = inv.loaded.iter().any(|p| p.trust == sys::modules::Trust::RootkitName);
+            let code = |c: ExitCode| if named { ExitCode::from(2) } else { c };
             if o.json {
                 println!("{}", serde_json::to_string_pretty(&inv).unwrap_or_default());
-                return alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>());
+                return code(alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>()));
             }
             println!("{} {}  ({})", paint("kernel", "1"), inv.release, inv.dir.as_deref().unwrap_or("no module directory for it"));
             print_hits(&inv.settings);
@@ -1261,7 +1264,21 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 let rest = inv.modules.len() - shown.len();
                 println!("{rest} more modules from the kernel package; --all lists them");
             }
-            alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>())
+            // Loaded modules: everything that isn't plainly the kernel's (with --all, those too).
+            let flagged: Vec<&sys::modules::Prov> = inv.loaded.iter().filter(|p| o.all || p.trust != sys::modules::Trust::Kernel).collect();
+            if !flagged.is_empty() {
+                println!("\n{}", paint("loaded modules", "1"));
+            }
+            for p in flagged {
+                let colour = match p.trust.level() {
+                    sys::preload::Level::Alert => "1;31",
+                    sys::preload::Level::Review => "33",
+                    sys::preload::Level::Info => "36",
+                };
+                let pkg = if p.package.is_empty() { String::new() } else { format!("  [{}]", p.package) };
+                println!("{:<24} {:<14} {}{pkg}", p.name, paint(p.trust.label(), colour), p.why);
+            }
+            code(alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>()))
         }
         Some(verb @ ("block" | "unblock")) => {
             let Some(name) = rest.get(1) else {

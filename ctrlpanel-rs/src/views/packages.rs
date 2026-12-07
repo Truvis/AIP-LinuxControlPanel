@@ -4,7 +4,7 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 
 use crate::app::{Act, Loader, Shared, View};
@@ -135,9 +135,8 @@ impl View for Packages {
     }
 
     /// The sub-view tabs (with the package manager in use) and the current table.
-    fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        crate::views::tabs(f, t, &SUBS, self.sub, &format!("{} via {}", sh.distro.family.label(), packages::manager(sh.distro.family)));
+    fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+        let body = area;
         if self.sub == 2 {
             let title = if self.found.busy() { format!("Search {} {}", self.term, spinner()) } else if self.term.is_empty() { "Search (f finds packages)".into() } else { format!("Search: {}  (i installs, x removes)", self.term) };
             self.table.render(f, body, &title, &["PACKAGE", "", "SUMMARY"], &[Constraint::Length(32), Constraint::Length(10), Constraint::Min(20)], true);
@@ -157,16 +156,6 @@ impl View for Packages {
             return Act::None;
         }
         match k.code {
-            KeyCode::Char('v') => {
-                self.sub = (self.sub + 1) % SUBS.len();
-                self.table = TableView::default();
-                if self.sub == 1 && self.data_installed.as_ref().map_or(true, |v| v.is_empty()) {
-                    let f = sh.distro.family;
-                    self.installed.start(move || packages::installed(f));
-                }
-                self.rebuild();
-                Act::None
-            }
             KeyCode::Char('r') => match packages::refresh_argv(sh.distro.family) {
                 Some(a) => Act::Confirm(Plan::new("Refresh package metadata", "packages").step(Step::Run { argv: owned(&a), undo: None })),
                 // Arch: checkupdates syncs its own copy of the databases, so listing again is the refresh
@@ -213,12 +202,39 @@ impl View for Packages {
         }
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        if self.sub == 1 && self.data_installed.as_ref().map_or(true, |v| v.is_empty()) {
+            let f = sh.distro.family;
+            self.installed.start(move || packages::installed(f));
+        }
+        self.rebuild();
+        Act::None
+    }
+
+    /// The distribution family and its package manager.
+    fn tab_note(&self, sh: &Shared) -> String {
+        format!("{} via {}", sh.distro.family.label(), packages::manager(sh.distro.family))
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find"), ("v", "next view")],
-            1 => vec![("x", "remove"), ("f", "find"), ("v", "next view")],
-            _ => vec![("f", "find"), ("i", "install"), ("x", "remove"), ("v", "next view")],
+            0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find")],
+            1 => vec![("x", "remove"), ("f", "find")],
+            _ => vec![("f", "find"), ("i", "install"), ("x", "remove")],
         }
     }
 

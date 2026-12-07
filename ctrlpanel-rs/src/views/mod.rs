@@ -8,7 +8,7 @@ mod cleanup;
 mod dashboard;
 // kernel internals: taint, security modules, mitigations, modules, preload, sysctl, cgroups
 mod kernel;
-// the systemd journal, filtered by priority, unit, kernel messages and boot, or followed live
+// where logs go and what is logged: journal, syslog rules, audit, log files, sources
 mod logs;
 // interfaces, listening sockets, connections, routes and DNS, the firewall and its rules
 mod network;
@@ -27,11 +27,7 @@ mod storage;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 // app sections are made at run time, as discovery finds the apps
 pub use apps::AppView;
@@ -39,11 +35,18 @@ pub use apps::AppView;
 use crate::app::{Shared, View};
 use crate::ui::*;
 
-/// The Logs section's place in `all` (counting from 0), for views that jump there with a unit
-/// to filter on.
-pub const LOGS: usize = 4;
 
-/// The fixed sections, in the order of the section bar; `LOGS` must stay in step with it.
+/// Services' place in `all` (counting from 0), for the Dashboard's links.
+pub const SERVICES: usize = 2;
+/// Users' place in `all`.
+pub const USERS: usize = 7;
+/// Packages' place in `all`.
+pub const PACKAGES: usize = 8;
+/// Security's place in `all`.
+pub const SECURITY: usize = 9;
+
+/// The fixed sections, in the order of the section bar; the constants above must stay in step
+/// with it.
 pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
     vec![
         Box::new(dashboard::Dashboard::default()),
@@ -61,24 +64,6 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
     ]
 }
 
-/// Sub-view tabs drawn on one line: the current one highlighted, `v` cycles.
-pub fn tabs(f: &mut Frame, area: Rect, names: &[&str], cur: usize, extra: &str) {
-    let mut spans = vec![Span::raw(" ")];
-    for (i, n) in names.iter().enumerate() {
-        if i == cur {
-            spans.push(Span::styled(format!(" {n} "), Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)));
-        } else {
-            spans.push(Span::styled(format!(" {n} "), fg(MUTED)));
-        }
-        spans.push(Span::raw(" "));
-    }
-    spans.push(Span::styled("  v: next view", fg(DIM)));
-    if !extra.is_empty() {
-        spans.push(Span::styled(format!("   {extra}"), fg(YELLOW)));
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
 /// Detail-dialog lines from key/value pairs.
 pub fn kv_lines(pairs: &[(String, String)]) -> Vec<Line<'static>> {
     pairs.iter().map(|(k, v)| kv(k, v.clone(), FG)).collect()
@@ -87,4 +72,26 @@ pub fn kv_lines(pairs: &[(String, String)]) -> Vec<Line<'static>> {
 /// Lines of one color, for text panes and dialogs.
 pub fn plain(lines: &[String], color: ratatui::style::Color) -> Vec<Line<'static>> {
     lines.iter().map(|l| Line::from(Span::styled(l.clone(), fg(color)))).collect()
+}
+
+/// A unit's newest 200 journal entries, for the l key of Services and Startup.
+pub fn unit_log(unit: &str) -> crate::app::Act {
+    use crate::sys::systemd::{self, JournalQuery};
+    let q = JournalQuery { lines: 200, priority: None, unit: Some(unit.to_string()), kernel: false, since: None, boot: false };
+    let lines = match systemd::journal(&q) {
+        Ok(v) if v.is_empty() => vec![Line::from(Span::styled("no journal entries for this unit", fg(MUTED)))],
+        Ok(v) => v
+            .iter()
+            .map(|e| {
+                let c = match e.priority {
+                    0..=3 => RED,
+                    4 => YELLOW,
+                    _ => FG,
+                };
+                Line::from(vec![Span::styled(format!("{} ", e.time.get(5..).unwrap_or(&e.time).trim_end_matches('Z')), fg(DIM)), Span::styled(format!("{}[{}]: ", e.ident, e.pid), fg(MUTED)), Span::styled(e.message.clone(), fg(c))])
+            })
+            .collect(),
+        Err(e) => vec![Line::from(Span::styled(e, fg(RED)))],
+    };
+    crate::app::Act::Detail(format!("{unit}: newest journal entries (End jumps to the newest)"), lines)
 }

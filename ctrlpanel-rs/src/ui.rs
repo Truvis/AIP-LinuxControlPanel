@@ -4,9 +4,12 @@
 //! Every pane is drawn with an explicit background and foreground ([`BG`], [`FG`]), so the
 //! panel looks the same whatever colours the terminal itself uses.
 
+use std::cell::RefCell;
+use std::cmp::Ordering;
+
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap};
@@ -108,6 +111,181 @@ pub fn placeholder(f: &mut Frame, area: Rect, title: &str, msg: &str, color: Col
     f.render_widget(p, area);
 }
 
+// ------------------------------------------------------------------------------- clicks
+
+/// What a click on a part of the screen does. Everything clickable registers its cells with
+/// [`hit`] while it is drawn, and the shell looks a click up with [`hit_at`]: the frame on
+/// screen is always the one whose regions are registered, and what was drawn last (a dialog
+/// over a view) wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// Act as if this key had been pressed (hint bar keys, buttons, toggles).
+    Key(KeyCode),
+    /// Show this section.
+    Section(usize),
+    /// Show this tab of the current section.
+    Tab(usize),
+    /// Show section `.0` at its tab `.1`.
+    Open(usize, usize),
+    /// Select a row of the table with this id ([`TableView::id`]), by its position among the
+    /// rows shown; a second click on it soon after opens it, as Enter does.
+    Row(usize, usize),
+    /// Sort the table with this id by this column; again, the other way round.
+    Header(usize, usize),
+    /// Start typing in the filter box.
+    Filter,
+    /// Open the About box.
+    About,
+    /// Put the cursor in this field of the open form.
+    Field(usize),
+    /// Choose option `.1` of field `.0` of the open form.
+    Choice(usize, usize),
+    /// Close the dialog: a click beside one that only shows something.
+    Close,
+    /// Nothing: a click inside a dialog, or beside one that waits for an answer.
+    Inert,
+}
+
+thread_local! {
+    /// The clickable regions of the frame on screen, in the order they were drawn.
+    static HITS: RefCell<Vec<(Rect, Hit)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Forget every region: the start of a frame, or a dialog about to cover the screen.
+pub fn clear_hits() {
+    HITS.with(|h| h.borrow_mut().clear());
+}
+
+/// Make `r` clickable.
+pub fn hit(r: Rect, h: Hit) {
+    if r.width > 0 && r.height > 0 {
+        HITS.with(|v| v.borrow_mut().push((r, h)));
+    }
+}
+
+/// What a click at column `x`, row `y` does: the region drawn last that holds the cell.
+pub fn hit_at(x: u16, y: u16) -> Option<Hit> {
+    HITS.with(|v| v.borrow().iter().rev().find(|(r, _)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).map(|(_, h)| h.clone()))
+}
+
+/// Draw spans on one line of `area`, each clickable when it carries a [`Hit`]; what doesn't
+/// fit is cut off, and so is its region.
+pub fn clickable_line(f: &mut Frame, area: Rect, parts: Vec<(Span<'static>, Option<Hit>)>, style: Style) {
+    let mut x = area.x;
+    let end = area.x + area.width;
+    let mut spans = Vec::with_capacity(parts.len());
+    for (span, h) in parts {
+        let w = span.width() as u16;
+        if let Some(h) = h
+            && x < end
+        {
+            hit(Rect { x, y: area.y, width: w.min(end - x), height: 1 }, h);
+        }
+        x = x.saturating_add(w);
+        spans.push(span);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(style), Rect { height: 1, ..area });
+}
+
+/// A labelled toggle or button for a toolbar: highlighted when on.
+#[derive(Clone, Debug)]
+pub struct Chip {
+    /// What it shows.
+    pub label: String,
+    /// The key that toggles it, sent when it is clicked.
+    pub key: KeyCode,
+    /// Whether it is on.
+    pub on: bool,
+}
+
+impl Chip {
+    /// A toggle that `key` flips.
+    pub fn new(label: impl Into<String>, key: KeyCode, on: bool) -> Chip {
+        Chip { label: label.into(), key, on }
+    }
+}
+
+// ------------------------------------------------------------------------------- sorting
+
+/// A cell's number, when it reads as one: `42`, `3.5%`, `1.2 GiB` (sizes in bytes, with
+/// binary and decimal prefixes taken alike as powers of 1024, as the panel prints them), or a
+/// number followed by a word (`3 files`). Dates, versions and addresses don't parse: they sort
+/// as text, where [`natural`] orders their digit runs as numbers.
+fn number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let end = t.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(t.len());
+    if end == 0 {
+        return None;
+    }
+    let v: f64 = t[..end].parse().ok()?;
+    let rest = &t[end..];
+    // a number glued to more of a date, a time or an address (2026-12-06, 12:00, 10.0.0.1/8)
+    if rest.starts_with([':', '/', '.', '-']) {
+        return None;
+    }
+    let unit = rest.trim().to_ascii_lowercase();
+    let k = 1024f64;
+    let m = match unit.split_whitespace().next().unwrap_or("") {
+        "k" | "kb" | "kib" => k,
+        "m" | "mb" | "mib" => k * k,
+        "g" | "gb" | "gib" => k * k * k,
+        "t" | "tb" | "tib" => k * k * k * k,
+        _ => 1.0,
+    };
+    Some(v * m)
+}
+
+/// Text order that ignores case and compares runs of digits by value: `sda2` before `sda10`,
+/// `10.0.0.9` before `10.0.0.10`.
+pub fn natural(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s.trim_start_matches('0').to_string()
+                };
+                let (m, n) = (run(&mut x), run(&mut y));
+                let o = m.len().cmp(&n.len()).then_with(|| m.cmp(&n));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// An empty cell, or one that stands for no value: these sort last either way round.
+fn blank(s: &str) -> bool {
+    matches!(s.trim(), "" | "-" | "—" | "n/a" | "?" | "none")
+}
+
+/// Two cells in ascending order: numbers by value and before text, text in [`natural`] order.
+pub fn cmp_cells(a: &str, b: &str) -> Ordering {
+    match (number(a), number(b)) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => natural(a, b),
+    }
+}
+
 // ------------------------------------------------------------------------------- table
 
 /// One table row.
@@ -163,6 +341,11 @@ pub struct TableView {
     visible: Vec<usize>,
     /// How many rows fitted on screen at the last render, for PgUp and PgDn.
     pub height: usize,
+    /// The column the rows are sorted by and whether it is descending; None keeps the order the
+    /// view gave them.
+    pub sort: Option<(usize, bool)>,
+    /// The column names at the last render, for the sort keys and the toolbar.
+    headers: Vec<String>,
 }
 
 impl TableView {
@@ -181,12 +364,27 @@ impl TableView {
         });
     }
 
-    /// Recompute the visible rows from the filter, keeping the selection in range.
+    /// Recompute the visible rows from the filter, in the sort order, keeping the selection in
+    /// range.
     pub fn refilter(&mut self) {
         let f = self.filter.to_lowercase();
         self.visible = (0..self.rows.len())
             .filter(|&i| f.is_empty() || self.rows[i].cells.iter().chain(std::iter::once(&self.rows[i].search)).any(|c| c.to_lowercase().contains(&f)))
             .collect();
+        if let Some((c, desc)) = self.sort {
+            let rows = &self.rows;
+            let cell = |i: usize| rows[i].cells.get(c).map(String::as_str).unwrap_or("");
+            // a stable sort: rows that compare equal keep the view's order
+            self.visible.sort_by(|&a, &b| match (blank(cell(a)), blank(cell(b))) {
+                (false, true) => Ordering::Less,
+                (true, false) => Ordering::Greater,
+                (true, true) => Ordering::Equal,
+                (false, false) => {
+                    let o = cmp_cells(cell(a), cell(b));
+                    if desc { o.reverse() } else { o }
+                }
+            });
+        }
         if self.visible.is_empty() {
             self.state.select(None);
         } else if self.state.selected().is_none_or(|s| s >= self.visible.len()) {
@@ -198,6 +396,61 @@ impl TableView {
     pub fn set_filter(&mut self, f: String) {
         let key = self.selected().map(|r| r.key.clone());
         self.filter = f;
+        self.refilter();
+        if let Some(k) = key {
+            self.select_key(&k);
+        }
+    }
+
+    /// An identity for clicks: where the table lives, which stays put while its view does.
+    pub fn id(&self) -> usize {
+        self as *const TableView as usize
+    }
+
+    /// Sort by column `col`: a click on its header. The same column again turns the order
+    /// round; a new one starts with numbers largest first and text A to Z. The selected row
+    /// stays selected.
+    pub fn sort_by(&mut self, col: usize) {
+        let desc = match self.sort {
+            Some((c, d)) if c == col => !d,
+            _ => self.numeric(col),
+        };
+        self.resort(Some((col, desc)));
+    }
+
+    /// The next (or previous) column to sort by, from the keyboard (`>` and `<`): through every
+    /// named column, then back to the view's own order.
+    pub fn sort_step(&mut self, forward: bool) {
+        let named: Vec<usize> = (0..self.headers.len()).filter(|&i| !self.headers[i].trim().is_empty()).collect();
+        if named.is_empty() {
+            return;
+        }
+        // positions: 0 is the view's order, i + 1 is named[i]
+        let at = self.sort.and_then(|(c, _)| named.iter().position(|&n| n == c)).map_or(0, |p| p + 1);
+        let n = named.len() + 1;
+        let next = if forward { (at + 1) % n } else { (at + n - 1) % n };
+        let sort = (next > 0).then(|| (named[next - 1], self.numeric(named[next - 1])));
+        self.resort(sort);
+    }
+
+    /// What the rows are sorted by, for the toolbar.
+    pub fn sort_label(&self) -> String {
+        match self.sort {
+            Some((c, d)) => format!("{} {}", self.headers.get(c).map(|h| h.trim()).unwrap_or("?"), if d { "▼" } else { "▲" }),
+            None => "as listed".to_string(),
+        }
+    }
+
+    /// Whether most of a column's cells are numbers, so it sorts largest first.
+    fn numeric(&self, col: usize) -> bool {
+        let cells: Vec<&str> = self.rows.iter().take(50).filter_map(|r| r.cells.get(col)).map(String::as_str).filter(|c| !blank(c)).collect();
+        !cells.is_empty() && cells.iter().filter(|c| number(c).is_some()).count() * 2 > cells.len()
+    }
+
+    /// Apply a sort, keeping the selected row selected.
+    fn resort(&mut self, sort: Option<(usize, bool)>) {
+        let key = self.selected().map(|r| r.key.clone());
+        self.sort = sort;
         self.refilter();
         if let Some(k) = key {
             self.select_key(&k);
@@ -253,15 +506,17 @@ impl TableView {
         true
     }
 
-    /// Draw the table, with the row count (or the filter and "shown/total") in the title and a
-    /// scrollbar when the rows don't fit.
+    /// Draw the table, with the row count (shown/total while filtered) in the title, the sort
+    /// column marked ▲ or ▼, and a scrollbar when the rows don't fit. The headers and rows are
+    /// clickable: a header sorts, a row selects.
     pub fn render(&mut self, f: &mut Frame, area: Rect, title: &str, header: &[&str], widths: &[Constraint], focused: bool) {
         let mut t = title.to_string();
         if !self.filter.is_empty() {
-            t.push_str(&format!(" · filter \"{}\" {}/{}", self.filter, self.visible.len(), self.rows.len()));
+            t.push_str(&format!(" · {} of {}", self.visible.len(), self.rows.len()));
         } else {
             t.push_str(&format!(" · {}", self.rows.len()));
         }
+        self.headers = header.iter().map(|h| h.to_string()).collect();
         // The area minus its two borders and the header row.
         self.height = area.height.saturating_sub(3) as usize;
         let rows: Vec<Row> = self
@@ -280,12 +535,17 @@ impl TableView {
             })
             .collect();
         let table = Table::new(rows, widths.to_vec())
-            .header(Row::new(header.iter().map(|h| Cell::from(h.to_string()))).style(bold(MUTED)))
+            .header(Row::new(header.iter().enumerate().map(|(i, h)| match self.sort {
+                Some((c, d)) if c == i => Cell::from(format!("{h} {}", if d { "▼" } else { "▲" })).style(bold(ACCENT)),
+                _ => Cell::from(h.to_string()),
+            }))
+            .style(bold(MUTED)))
             .block(block(&t, focused))
             .column_spacing(1)
             .row_highlight_style(Style::new().bg(SEL).add_modifier(Modifier::BOLD))
             .highlight_symbol("▌");
         f.render_stateful_widget(table, area, &mut self.state);
+        self.register_clicks(area, widths);
         // The scrollbar goes on the right border, between the top and bottom corners.
         if self.visible.len() > self.height && area.height > 3 {
             let mut sb = ScrollbarState::new(self.visible.len()).position(self.state.selected().unwrap_or(0));
@@ -295,6 +555,41 @@ impl TableView {
                 &mut sb,
             );
         }
+    }
+}
+
+impl TableView {
+    /// Register the headers (sort) and the rows on screen (select) as clickable, with the
+    /// column positions ratatui's Table uses: after a selection column as wide as the highlight
+    /// symbol while a row is selected, `Flex::Start`, one space between columns.
+    fn register_clicks(&self, area: Rect, widths: &[Constraint]) {
+        let inner = area.inner(Margin { vertical: 1, horizontal: 1 });
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let sel = u16::from(self.state.selected().is_some());
+        let [_, cols] = Layout::horizontal([Constraint::Length(sel), Constraint::Fill(0)]).areas(Rect { height: 1, ..inner });
+        let id = self.id();
+        for (i, c) in Layout::horizontal(widths.to_vec()).flex(Flex::Start).spacing(1).split(cols).iter().enumerate() {
+            if self.headers.get(i).is_some_and(|h| !h.trim().is_empty()) {
+                hit(*c, Hit::Header(id, i));
+            }
+        }
+        let off = self.state.offset();
+        let shown = self.visible.len().saturating_sub(off).min(inner.height.saturating_sub(1) as usize);
+        for i in 0..shown {
+            hit(Rect { x: inner.x, y: inner.y + 1 + i as u16, width: inner.width, height: 1 }, Hit::Row(id, off + i));
+        }
+    }
+
+    /// Select the row at this position among those shown; true if it was selected already.
+    pub fn click_row(&mut self, pos: usize) -> bool {
+        if pos >= self.visible.len() {
+            return false;
+        }
+        let again = self.state.selected() == Some(pos);
+        self.state.select(Some(pos));
+        again
     }
 }
 
@@ -356,4 +651,94 @@ pub fn status_style(s: crate::security::Status) -> (String, Color) {
         Na => DIM,
     };
     (s.label().to_string(), c)
+}
+
+/// Sorting, and the click regions a table registers.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// Numbers by value (sizes with their units), before text; text with digit runs by value.
+    #[test]
+    fn cells_compare_as_numbers_sizes_and_natural_text() {
+        let mut v = vec!["10 GiB", "512 MiB", "2 GiB", "900", "abc"];
+        v.sort_by(|a, b| cmp_cells(a, b));
+        assert_eq!(v, ["900", "512 MiB", "2 GiB", "10 GiB", "abc"]);
+        let mut v = vec!["sda10", "sda2", "SDA1"];
+        v.sort_by(|a, b| cmp_cells(a, b));
+        assert_eq!(v, ["SDA1", "sda2", "sda10"]);
+        // addresses, dates and versions aren't numbers, and still come out in order
+        let mut v = vec!["10.0.0.10", "10.0.0.9", "9.1.1.1"];
+        v.sort_by(|a, b| cmp_cells(a, b));
+        assert_eq!(v, ["9.1.1.1", "10.0.0.9", "10.0.0.10"]);
+        assert_eq!(number("2026-12-06 10:00"), None);
+        assert_eq!(number("12:30"), None);
+        assert_eq!(number("3.5%"), Some(3.5));
+        assert_eq!(number("2 KiB"), Some(2048.0));
+    }
+
+    /// A table of three rows, sorted by a number column, then by a text column, then back to
+    /// the view's order; blank cells stay last both ways round, and the selection follows its
+    /// row.
+    #[test]
+    fn sort_by_column_toggles_and_keeps_the_selection() {
+        let mut t = TableView::default();
+        t.headers = vec!["NAME".into(), "SIZE".into()];
+        t.set_rows(vec![
+            TRow::new("a", vec!["beta".into(), "2 MiB".into()]),
+            TRow::new("b", vec!["alpha".into(), "-".into()]),
+            TRow::new("c", vec!["gamma".into(), "10 KiB".into()]),
+        ]);
+        t.select_key("c");
+        let order = |t: &TableView| t.visible.iter().map(|&i| t.rows[i].key.clone()).collect::<Vec<_>>().join("");
+        t.sort_by(1);
+        assert_eq!(t.sort, Some((1, true)), "a number column starts largest first");
+        assert_eq!(order(&t), "acb");
+        t.sort_by(1);
+        assert_eq!(order(&t), "cab", "the other way round; the blank stays last");
+        assert_eq!(t.selected().unwrap().key, "c");
+        t.sort_by(0);
+        assert_eq!(t.sort, Some((0, false)), "a text column starts A to Z");
+        assert_eq!(order(&t), "bac");
+        t.sort_step(true);
+        assert_eq!(t.sort.map(|s| s.0), Some(1));
+        t.sort_step(true);
+        assert_eq!(t.sort, None);
+        assert_eq!(order(&t), "abc", "back to the view's order");
+        t.set_filter("a".into());
+        t.sort_by(0);
+        assert_eq!(order(&t), "bac", "filtered rows sort too");
+    }
+
+    /// The header regions a table registers sit exactly over the header text ratatui drew, and
+    /// each row on screen is one region.
+    #[test]
+    fn click_regions_match_the_drawn_table() {
+        let mut term = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        let mut t = TableView::default();
+        t.set_rows((0..20).map(|i| TRow::new(i.to_string(), vec![format!("row{i}"), "x".into(), format!("{i}")])).collect());
+        let widths = [Constraint::Length(10), Constraint::Min(5), Constraint::Length(6)];
+        clear_hits();
+        term.draw(|f| t.render(f, f.area(), "T", &["NAME", "STATE", "COUNT"], &widths, true)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let line = |y: u16| (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        let header = line(1);
+        for (i, name) in ["NAME", "STATE", "COUNT"].iter().enumerate() {
+            // the column, not the byte offset: the border is a multi-byte character
+            let x = header[..header.find(name).unwrap()].chars().count() as u16;
+            assert_eq!(hit_at(x, 1), Some(Hit::Header(t.id(), i)), "{name} at column {x} in {header:?}");
+            assert_eq!(hit_at(x + name.len() as u16 - 1, 1), Some(Hit::Header(t.id(), i)));
+        }
+        // 8 rows: border, header, 5 rows, border
+        for y in 2..7u16 {
+            assert_eq!(hit_at(5, y), Some(Hit::Row(t.id(), (y - 2) as usize)), "{}", line(y));
+        }
+        assert_eq!(hit_at(5, 7), None, "the bottom border");
+        // clicking the third row selects it; again reports that it was selected already
+        assert!(!t.click_row(2));
+        assert!(t.click_row(2));
+        assert_eq!(t.selected().unwrap().key, "2");
+    }
 }

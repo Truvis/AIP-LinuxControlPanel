@@ -23,17 +23,17 @@ terminal escape sequences before it is drawn.
 
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
-| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, failed units, recent journal errors, hardening score | set host name, time zone, NTP |
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, temperatures from hwmon (CPU, NVMe, SATA through drivetemp) and SMART health (with smartctl, as root), pending updates and security updates, failed SSH logins in the last day, failed units, hardening score, recent changes (ctrlpanel's own and the package manager's log), recent journal errors | set host name, time zone, NTP; a click on a summary line or a change opens its section |
 | 2 | Processes | CPU, memory, threads, state; Enter shows executable, cgroup, every namespace (marked when it differs from PID 1), effective capabilities, seccomp, NoNewPrivs, open files, sockets (TCP, UDP and unix, with paths), environment variable names (values hidden) | TERM, KILL, HUP |
-| 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, jump to logs |
+| 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
-| 5 | Logs | the journal, colored by priority | filter by priority, unit, kernel, boot; follow live; full entry |
+| 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach | Enter: a file's rules and rotation, a rule, a program's facilities and destinations |
 | 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status | set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
-| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; change history | fix one, fix a reviewed selection, roll back |
-| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules, every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
+| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history (a second tab) | fix one, fix a reviewed selection, roll back |
+| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each (kernel; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
@@ -238,22 +238,31 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 ## Keys
 
-Everywhere: `1` to `9`, `0`, `-`, `=` jump to sections (or click them), `Tab` cycles, arrows/`j` `k`/PgUp/PgDn/Home/End
-move (mouse wheel too), `/` filters the current list, `R` refreshes, `?` shows help,
-`A` (or a click on About in the header) shows the About box, `q` quits.
-Sections with several views cycle them with `v`. In Security: `f` fixes the selected check,
-`space` selects, `a` selects every low-risk fix, `F` fixes the selection, `o` shows problems only,
-`z` opens the history (Enter rolls back), `u` undoes the last change, `J`/`K` scroll the details.
+Everywhere: `1` to `9`, `0`, `-`, `=` jump to sections (or click them), `Tab` cycles, `←` and `→`
+step through a section's tabs (or click one; `v` also steps), `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End
+move (mouse wheel too), a click selects a row and a double click (or Enter) opens it, `R`
+refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
+quits. Above every table a toolbar holds the filter box (click it or press `/`, type, Esc
+clears), the section's on/off toggles (Failed only, All units, Problems only...) and the sort:
+click a column header to sort by it, again for the other way round (▲ ▼ mark it), or step with `<`
+and `>`. Every key in the hint bar and every dialog button can be clicked; a click beside a
+dialog that only shows something closes it.
+In Security: `f` fixes the selected check, `space` selects, `a` selects every low-risk fix, `F`
+fixes the selection, `u` undoes the last change, `J`/`K` scroll the details; the Change history
+tab rolls back the selected change with Enter.
 In Startup › At boot: `e`/`d` start at boot or not, `E`/`D` the same plus start/stop now, `m`/`M`
 mask/unmask, `a` lists every unit file, `l` opens the unit's logs. In Apps & scripts and Scheduled:
 `e`/`d` on/off, `space` toggles. In VMs & containers: `e`/`d`/`space` start at boot or not, `o` sets
 the startup order (Proxmox and LXC). In Boot: `t` default target, `b` default boot entry, `w` menu
 timeout, `p`/`x` add/remove a kernel parameter. Enter shows details (for items, the file itself).
-In Kernel › Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
+In Kernel › Modules: Enter says why a module got its verdict, `f` (or the toggle) shows only
+third-party and suspicious ones; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
 `/etc/ld.so.preload` off. In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
 file, `x` removes a local one, `t` turns a `*-available` file on or off; `c` runs the app's
 check and `r` reloads it from any of its views. In Network › Interfaces: `s` sets the IPv4
-settings in a form (Tab or arrows move between fields, Ctrl-U clears one, Enter previews), `e`
+settings in a form (Tab or arrows move between fields; DHCP or static are options to click or
+step with ← and →, and the address fields show only for static; Ctrl-U clears a field; Enter or
+the Preview button previews; F2 or the Edit file button opens the file behind it instead), `e`
 edits the file behind the interface, `a` configures an unconfigured one, `x` removes a
 configuration, `u`/`d` bring it up or down, Enter shows the details; in Rules, `n` adds a
 firewall rule and `x` deletes one. In Users: `n` adds an account (in Groups, a group), `x`

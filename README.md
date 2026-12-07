@@ -163,21 +163,24 @@ The design principles that follow from that:
 ## What you get
 
 Twelve fixed sections plus one section per piece of server software found on the host. Jump
-with the number keys, cycle with `Tab`, filter any list with `/`, `?` for help.
+with the number keys or a click, cycle with `Tab`, step through a section's tabs with ← and →,
+filter any list in its toolbar (or with `/`), sort by clicking a column header, `?` for help.
+Everything on screen is clickable: tabs, rows (a double click opens one), column headers,
+toggles, the hint bar's keys and every dialog button.
 
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
-| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, failed units, recent journal errors, hardening score | set host name, time zone, NTP |
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors | set host name, time zone, NTP; click a line to open its section |
 | 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets | TERM, KILL, HUP |
-| 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, jump to logs |
+| 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, a unit's newest journal entries |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters |
-| 5 | Logs | the journal, colored by priority | filter by priority, unit, kernel, boot; follow live |
-| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall | edit IPv4 settings through the owning tool, add or delete firewall rules |
+| 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much | Enter for a file's rules and rotation |
+| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add or delete firewall rules |
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab` | add or remove fstab entries (checked with `findmnt --verify`), mount, swap |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins | add, delete, lock, unlock, set groups and shell |
 | 9 | Packages | pending updates (security flagged), installed packages, search | refresh, upgrade, security-only upgrade, install, remove |
-| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; change history | fix one, fix a reviewed selection, roll back any change |
-| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
+| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history as a second tab | fix one, fix a reviewed selection, roll back any change |
+| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (kernel, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name), every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run a task with the distribution's own tool |
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
@@ -495,7 +498,7 @@ systemd-nspawn, with demo entries created for the capture). The full sets are in
 <td><img src="ctrlpanel-rs/screenshots/10-startup-guests.png" alt="VMs and containers"><br><b>VMs and containers.</b> Proxmox, libvirt, LXC, Incus, Docker and Podman guests that start with the host.</td>
 </tr>
 <tr>
-<td><img src="ctrlpanel-rs/screenshots/12-logs.png" alt="Logs"><br><b>Logs.</b> The journal colored by priority, filterable by unit, kernel and boot.</td>
+<td><img src="ctrlpanel-rs/screenshots/12-logs.png" alt="Logs"><br><b>Logs (0.6.0).</b> The journal viewer this section was before it became "where logs go and what is logged"; a new screenshot is due.</td>
 <td><img src="ctrlpanel-rs/screenshots/13-network-listening.png" alt="Listening sockets"><br><b>Listening sockets.</b> Owner process and whether each port is reachable from the network.</td>
 </tr>
 <tr>
@@ -658,12 +661,13 @@ checks, or `preload`/`modules` found an alert. Every option is in
 |---|---|
 | `1`..`9`, `0`, `-`, `=` | jump to a section (or click it) |
 | `Tab` | next section |
-| `/` | filter the current list |
-| `v` | cycle the views of a section |
-| `Enter` | details |
+| `←` `→` (or click a tab) | previous, next tab of a section (`v` too) |
+| `/` (or click the filter box) | filter the current list; Esc clears |
+| `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
+| `Enter` (or double-click a row) | details |
 | `R`, `?`, `A`, `q` | refresh, help, About, quit |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
-| Security: `z`, `u` | history (Enter rolls back), undo the last change |
+| Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |
 | Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |
 
 ## Platform support

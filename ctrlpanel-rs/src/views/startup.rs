@@ -3,7 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 
@@ -409,13 +409,7 @@ impl View for Startup {
 
     /// The sub-view tabs (with errors or manager notes) and the current table or the Boot text.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        let extra = match (self.sub, &self.data.units_err) {
-            (0 | 2, Some(e)) => e.clone(),
-            (GUESTS, _) => self.data.guest_notes.join("; "),
-            _ => String::new(),
-        };
-        crate::views::tabs(f, t, &SUBS, self.sub, &extra);
+        let body = area;
         let busy = if self.loader.busy() { format!(" {}", spinner()) } else { String::new() };
         let widths_items = [Constraint::Length(30), Constraint::Length(15), Constraint::Length(24), Constraint::Length(16), Constraint::Length(12), Constraint::Min(16)];
         match self.sub {
@@ -447,13 +441,6 @@ impl View for Startup {
     /// or a kernel parameter. Elsewhere: unit actions (e/d/E/D/m/M), toggles for items and
     /// guests, the startup order, a jump to the logs, and details.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
-        if k.code == KeyCode::Char('v') {
-            self.sub = (self.sub + 1) % SUBS.len();
-            self.table = TableView::default();
-            self.text = TextPane::default();
-            self.rebuild();
-            return Act::None;
-        }
         if self.sub == BOOT {
             let boot = self.data.report.as_ref().map(|r| r.boot.clone());
             return match k.code {
@@ -503,7 +490,7 @@ impl View for Startup {
             (0, KeyCode::Char('m')) => self.unit_act(UnitAction::Mask),
             (0, KeyCode::Char('M')) => self.unit_act(UnitAction::Unmask),
             (0 | 2, KeyCode::Char('l')) => match self.selected().and_then(|k| k.strip_prefix("unit:").map(str::to_string)) {
-                Some(u) => Act::Goto(crate::views::LOGS, Some(u)),
+                Some(u) => crate::views::unit_log(&u),
                 None => Act::info("logs are available for systemd units"),
             },
             (1 | 2, KeyCode::Char('e')) => self.toggle(Some(true)),
@@ -560,14 +547,47 @@ impl View for Startup {
         }
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        self.text = TextPane::default();
+        self.rebuild();
+        Act::None
+    }
+
+    /// Why units couldn't be listed, or what the guest tools said.
+    fn tab_note(&self, _sh: &Shared) -> String {
+        match (self.sub, &self.data.units_err) {
+            (0 | 2, Some(e)) => e.clone(),
+            (GUESTS, _) => self.data.guest_notes.join("; "),
+            _ => String::new(),
+        }
+    }
+
+    /// At boot: every unit file, not only those that start at boot (a).
+    fn chips(&self) -> Vec<Chip> {
+        if self.sub == 0 { vec![Chip::new("All units", KeyCode::Char('a'), self.all)] } else { Vec::new() }
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("e/d", "boot on/off"), ("E/D", "…and start/stop now"), ("m/M", "mask/unmask"), ("a", "all units"), ("l", "logs"), ("Enter", "details"), ("v", "view")],
-            1 => vec![("e/d", "turn on/off"), ("Space", "toggle"), ("Enter", "details"), ("v", "view")],
-            2 => vec![("e/d", "turn on/off"), ("Space", "toggle"), ("l", "logs"), ("Enter", "details"), ("v", "view")],
-            GUESTS => vec![("e/d", "start at boot on/off"), ("Space", "toggle"), ("o", "startup order"), ("Enter", "details"), ("v", "view")],
-            _ => vec![("t", "default target"), ("w", "menu timeout"), ("p/x", "add/remove kernel parameter"), ("b", "default entry"), ("v", "view")],
+            0 => vec![("e/d", "boot on/off"), ("E/D", "…and start/stop now"), ("m/M", "mask/unmask"), ("a", "all units"), ("l", "logs"), ("Enter", "details")],
+            1 => vec![("e/d", "turn on/off"), ("Space", "toggle"), ("Enter", "details")],
+            2 => vec![("e/d", "turn on/off"), ("Space", "toggle"), ("l", "logs"), ("Enter", "details")],
+            GUESTS => vec![("e/d", "start at boot on/off"), ("Space", "toggle"), ("o", "startup order"), ("Enter", "details")],
+            _ => vec![("t", "default target"), ("w", "menu timeout"), ("p/x", "add/remove kernel parameter"), ("b", "default entry")],
         }
     }
 

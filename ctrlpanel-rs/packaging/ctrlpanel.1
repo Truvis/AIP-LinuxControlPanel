@@ -481,8 +481,25 @@ shows the keys of the section,
 (or a click on About in the header) shows the About box,
 .B q
 or Ctrl\-C quits.
-Sections with several views cycle them with
-.BR v .
+Sections with several tabs step through them with the Left and Right arrows
+(or a click on a tab;
+.B v
+also steps).
+Above every table a toolbar holds the filter box (a click or
+.B /
+starts typing), the section's toggles, and the sort: a click on a column header sorts by
+it, a second click the other way round, and
+.BR < " and " >
+step through the columns.
+A click selects a row, a double click opens it, and every key in the hint bar and every
+dialog button can be clicked.
+Logs shows where logs go and what is logged: the journal and its settings, the syslog
+daemon and its rules, auditd and its rules, every log file with what writes it, and which
+programs log.
+In Kernel,
+.B Modules
+gives every loaded module a verdict (kernel, third\-party, no known file, odd taint, hidden,
+or a known rootkit's name, which alone is weak evidence).
 In Kernel,
 .B "Could load"
 lists module settings, modprobe.d lines and every module of the running kernel

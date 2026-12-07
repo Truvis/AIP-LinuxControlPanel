@@ -4,7 +4,7 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 
 use crate::app::{Act, Field, Loader, Shared, View};
@@ -161,10 +161,8 @@ impl View for Users {
     }
 
     /// The sub-view tabs (with a note when root would show more) and the current table or text.
-    fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        let extra = if !sh.is_root && matches!(self.sub, 0 | 2 | 3) { "root shows password state, sudoers and every key" } else if self.all { "showing all" } else { "" };
-        crate::views::tabs(f, t, &SUBS, self.sub, extra);
+    fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+        let body = area;
         let title = if self.loader.busy() { format!("{} {}", SUBS[self.sub], spinner()) } else { SUBS[self.sub].to_string() };
         match self.sub {
             0 => self.table.render(
@@ -206,13 +204,6 @@ impl View for Users {
     /// one, g and s change an account's groups and shell.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match k.code {
-            KeyCode::Char('v') => {
-                self.sub = (self.sub + 1) % SUBS.len();
-                self.table = TableView::default();
-                self.text = TextPane::default();
-                self.rebuild();
-                Act::None
-            }
             KeyCode::Char('a') => {
                 self.all = !self.all;
                 self.rebuild();
@@ -228,9 +219,12 @@ impl View for Users {
                     fields: vec![
                         Field::new("Name", "", "lower-case letters, digits, _ and -"),
                         Field::new("Full name", "", "optional"),
-                        Field::new("Shell", "/bin/bash", &format!("one of {}", manage::shells(&ctx).join(" "))),
+                        {
+                            let shells = manage::shells(&ctx);
+                            Field::choice("Shell", "/bin/bash", &shells.iter().map(String::as_str).collect::<Vec<_>>(), "the login shell")
+                        },
                         Field::new("Groups", "", "extra groups, comma-separated (optional)"),
-                        Field::new("Admin", "no", &format!("yes: may use sudo (group {})", manage::admin_group(&ctx))),
+                        Field::check("Admin", false, &format!("may use sudo (group {})", manage::admin_group(&ctx))),
                     ],
                 }
             }
@@ -266,12 +260,45 @@ impl View for Users {
         }
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        self.text = TextPane::default();
+        self.rebuild();
+        Act::None
+    }
+
+    /// What needs root.
+    fn tab_note(&self, sh: &Shared) -> String {
+        if !sh.is_root && matches!(self.sub, 0 | 2 | 3) { "root shows password state, sudoers and every key".to_string() } else { String::new() }
+    }
+
+    /// Accounts and groups: system ones too, not only people's (a).
+    fn chips(&self) -> Vec<Chip> {
+        match self.sub {
+            0 => vec![Chip::new("Include system accounts", KeyCode::Char('a'), self.all)],
+            1 => vec![Chip::new("Include system groups", KeyCode::Char('a'), self.all)],
+            _ => Vec::new(),
+        }
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("n", "new"), ("x", "delete"), ("g", "groups"), ("s", "shell"), ("L/U", "lock/unlock"), ("a", "all/people"), ("v", "next view")],
-            1 => vec![("n", "new group"), ("x", "delete"), ("a", "all"), ("v", "next view")],
-            _ => vec![("a", "all"), ("v", "next view")],
+            0 => vec![("n", "new"), ("x", "delete"), ("g", "groups"), ("s", "shell"), ("L/U", "lock/unlock"), ("a", "all/people")],
+            1 => vec![("n", "new group"), ("x", "delete"), ("a", "all")],
+            _ => vec![("a", "all")],
         }
     }
 

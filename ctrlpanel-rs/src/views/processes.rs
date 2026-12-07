@@ -15,20 +15,6 @@ use crate::sys::proc::{self, Proc};
 use crate::ui::*;
 use crate::util::fmt_bytes;
 
-/// The column the list is sorted by; s cycles through them.
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Sort {
-    #[default]
-    /// Busiest first (then largest memory).
-    Cpu,
-    /// Largest resident memory first.
-    Mem,
-    /// Process id, ascending.
-    Pid,
-    /// Command name, case-insensitive.
-    Name,
-}
-
 /// The Processes section: every process, refreshed each second, with its internals on Enter.
 #[derive(Default)]
 pub struct Processes {
@@ -42,22 +28,16 @@ pub struct Processes {
     prev_t: Option<Instant>,
     /// The latest snapshot, with CPU% filled in.
     procs: Vec<Proc>,
-    /// The current sort order.
-    sort: Sort,
     /// Total memory, for the MEM% column.
     mem_total: u64,
 }
 
 impl Processes {
-    /// Sort the snapshot and refill the table, keeping the selection by PID.
+    /// Refill the table busiest first (then largest memory), keeping the selection by PID; a
+    /// click on a column header sorts by that column instead.
     fn rebuild(&mut self) {
         let mut v = self.procs.clone();
-        match self.sort {
-            Sort::Cpu => v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.rss.cmp(&a.rss))),
-            Sort::Mem => v.sort_by_key(|p| std::cmp::Reverse(p.rss)),
-            Sort::Pid => v.sort_by_key(|p| p.pid),
-            Sort::Name => v.sort_by_key(|a| a.comm.to_lowercase()),
-        }
+        v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.rss.cmp(&a.rss)).then_with(|| a.comm.cmp(&b.comm)));
         let total = self.mem_total.max(1);
         let rows = v
             .iter()
@@ -160,40 +140,24 @@ impl View for Processes {
         self.activate(sh);
     }
 
-    /// The process table, titled with the sort order.
+    /// The process table.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
-        let sort = match self.sort {
-            Sort::Cpu => "CPU",
-            Sort::Mem => "memory",
-            Sort::Pid => "PID",
-            Sort::Name => "name",
-        };
         self.table.render(
             f,
             area,
-            &format!("Processes (sorted by {sort})"),
+            "Processes",
             &["PID", "USER", "CPU%", "RSS", "MEM%", "THR", "S", "COMMAND"],
             &[Constraint::Length(8), Constraint::Length(10), Constraint::Length(6), Constraint::Length(10), Constraint::Length(5), Constraint::Length(4), Constraint::Length(2), Constraint::Min(20)],
             true,
         );
     }
 
-    /// Table navigation; s sorts; Enter shows the internals; x, K and H send TERM, KILL and HUP.
+    /// Table navigation; Enter shows the internals; x, K and H send TERM, KILL and HUP.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         if self.table.nav(k.code) {
             return Act::None;
         }
         match k.code {
-            KeyCode::Char('s') => {
-                self.sort = match self.sort {
-                    Sort::Cpu => Sort::Mem,
-                    Sort::Mem => Sort::Pid,
-                    Sort::Pid => Sort::Name,
-                    Sort::Name => Sort::Cpu,
-                };
-                self.rebuild();
-                Act::None
-            }
             KeyCode::Enter => {
                 let Some(row) = self.table.selected() else { return Act::None };
                 let pid: i32 = row.key.parse().unwrap_or(0);
@@ -208,7 +172,7 @@ impl View for Processes {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "internals"), ("s", "sort"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP")]
+        vec![("Enter", "internals"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP")]
     }
 
     /// The process table, for the / filter.

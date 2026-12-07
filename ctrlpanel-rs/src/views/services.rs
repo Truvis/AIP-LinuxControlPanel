@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::Line;
 
@@ -200,9 +200,7 @@ impl View for Services {
 
     /// The sub-view tabs and the table, or the reason nothing can be listed.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
-        let [t, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(area);
-        let extra = if self.failed_only { "failed only" } else { "" };
-        crate::views::tabs(f, t, &SUBS, self.sub, extra);
+        let body = area;
         if let Some(e) = &self.err {
             placeholder(f, body, SUBS[self.sub], e, RED);
             return;
@@ -230,12 +228,6 @@ impl View for Services {
             return Act::None;
         }
         match k.code {
-            KeyCode::Char('v') => {
-                self.sub = (self.sub + 1) % SUBS.len();
-                self.table = TableView::default();
-                self.load();
-                Act::None
-            }
             KeyCode::Char('f') => {
                 self.failed_only = !self.failed_only;
                 self.rebuild();
@@ -249,7 +241,7 @@ impl View for Services {
             KeyCode::Char('l') => {
                 // for a timer, the logs of the unit it activates
                 let u = if self.sub == 1 { self.table.selected().and_then(|r| r.cells.get(3).cloned()) } else { self.selected_unit() };
-                Act::Goto(crate::views::LOGS, u)
+                u.map_or(Act::None, |u| crate::views::unit_log(&u))
             }
             KeyCode::Enter => {
                 let Some(u) = self.selected_unit() else { return Act::None };
@@ -269,9 +261,32 @@ impl View for Services {
         }
     }
 
+    /// The tabs.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show tab `i`.
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        self.load();
+        Act::None
+    }
+
+    /// Failed only (f).
+    fn chips(&self) -> Vec<Chip> {
+        vec![Chip::new("Failed only", KeyCode::Char('f'), self.failed_only)]
+    }
+
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("l", "logs"), ("f", "failed"), ("v", "view")]
+        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("l", "logs"), ("f", "failed")]
     }
 
     /// The current table, for the / filter.
