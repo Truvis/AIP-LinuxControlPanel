@@ -510,6 +510,14 @@ impl App {
         // Start on the dashboard with one start-up message: read-only, a change that was cut off,
         // or the dry run (set last, so it wins).
         self.switch(0);
+        // The package check and the hardening audit start now, in the background, so their
+        // figures (the Dashboard's, the sidebar badges) are there without visiting them first.
+        for i in [crate::views::PACKAGES, crate::views::SECURITY] {
+            if i < self.views.len() && !self.activated[i] {
+                self.activated[i] = true;
+                self.views[i].activate(&self.sh);
+            }
+        }
         if !self.sh.is_root {
             self.set_status("read-only: some details and every change need root (sudo ctrlpanel)", Level::Warn);
         } else if let Some(r) = self.sh.engine().history().into_iter().find(|r| r.interrupted.is_some() && r.undoable()) {
@@ -1626,8 +1634,11 @@ fn dialog_buttons(f: &mut Frame, r: Rect, title: &str, text: Vec<Line>, scroll: 
     clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
 }
 
-/// A toolbar toggle: ● and highlighted when on, ○ when off; a click sends its key.
+/// A toolbar toggle (● and highlighted when on, ○ when off) or button; a click sends its key.
 fn chip_span(c: &Chip) -> (Span<'static>, Option<Hit>) {
+    if c.button {
+        return (Span::styled(format!(" {} ", c.label), Style::new().fg(BG).bg(CYAN).add_modifier(Modifier::BOLD)), Some(Hit::Key(c.key)));
+    }
     let style = if c.on { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(PANEL) };
     (Span::styled(format!(" {} {} ", if c.on { "●" } else { "○" }, c.label), style), Some(Hit::Key(c.key)))
 }

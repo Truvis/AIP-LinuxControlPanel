@@ -460,3 +460,28 @@ fn block_and_unblock_a_module_from_the_kernel_section() {
     let err = unblock_module_plan(&ctx, "floppy").unwrap_err();
     assert!(err.contains("/etc/modprobe.d/vendor.conf:1"), "{err}");
 }
+
+/// Kernel › sysctl: a value set now only, or now and at boot in the custom file (which keeps
+/// what it held and sorts last); the same value is refused, as is an unknown key; applying and
+/// rolling back puts both the running value and the file back.
+#[test]
+fn sysctl_set_by_hand() {
+    let root = tree("sysctl-hand", &[("/proc/sys/net/ipv4/ip_forward", "0\n"), ("/proc/sys/vm/swappiness", "60\n"), (SYSCTL_CUSTOM, "vm.swappiness = 10\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let p = set_sysctl_plan(&ctx, "net.ipv4.ip_forward", "1", false).unwrap();
+    assert!(matches!(p.steps.as_slice(), [Step::Sysctl { key, value }] if key == "net.ipv4.ip_forward" && value == "1"), "{:?}", p.steps);
+    let p = set_sysctl_plan(&ctx, "net.ipv4.ip_forward", "1", true).unwrap();
+    let Some(Step::Write { path, content, .. }) = p.steps.first() else { panic!("{:?}", p.steps) };
+    assert_eq!(path, SYSCTL_CUSTOM);
+    assert!(content.contains("net.ipv4.ip_forward = 1") && content.contains("vm.swappiness = 10"), "{content}");
+    assert!(set_sysctl_plan(&ctx, "vm.swappiness", "60", false).is_err(), "already that value");
+    assert!(set_sysctl_plan(&ctx, "no.such.key", "1", false).is_err());
+    assert!(set_sysctl_plan(&ctx, "vm.swappiness", "1\n2", false).is_ok(), "whitespace, newlines too, is folded to spaces");
+    let e = Engine::new(root.clone(), false);
+    let rec = e.apply(&p).unwrap();
+    assert_eq!(root.read_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "1");
+    e.rollback(&rec.id).unwrap();
+    assert_eq!(root.read_string("/proc/sys/net/ipv4/ip_forward").unwrap().trim(), "0");
+    assert_eq!(root.read_string(SYSCTL_CUSTOM).unwrap(), "vm.swappiness = 10\n");
+    let _ = std::fs::remove_dir_all(&root.0);
+}

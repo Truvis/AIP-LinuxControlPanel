@@ -8,7 +8,7 @@ use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::Line;
 
-use crate::app::{Act, Loader, Shared, View};
+use crate::app::{Act, Field, Loader, Shared, View};
 use crate::fsys::Root;
 use crate::security::{self, Ctx};
 use crate::sys::kernel::{self, Cgroup, Module};
@@ -83,6 +83,27 @@ pub struct Kernel {
     integ: Option<Integ>,
     /// Modules: only third-party and suspicious ones.
     flagged_only: bool,
+    /// sysctl: the parameter the open form sets.
+    sysctl_key: String,
+}
+
+impl Kernel {
+    /// The sysctl form: the plan that sets the value now (and at boot when kept).
+    fn sysctl_form(&self, v: &[String], sh: &Shared) -> Result<Act, String> {
+        let persist = v.get(1).is_some_and(|x| x == "yes");
+        security::set_sysctl_plan(&Ctx::system(sh.distro.family), &self.sysctl_key, v.first().map(String::as_str).unwrap_or(""), persist).map(Act::Confirm)
+    }
+}
+
+/// Load (or unload) a module now with modprobe; the undo does the opposite. Not kept across a
+/// reboot: blocking (b) or Startup's boot modules do that.
+fn module_plan(name: &str, load: bool) -> crate::engine::Plan {
+    use crate::engine::{Plan, Step};
+    let (on, off) = (vec!["modprobe".to_string(), name.to_string()], vec!["modprobe".to_string(), "-r".to_string(), name.to_string()]);
+    let mut p = Plan::new(format!("{} kernel module {name}", if load { "Load" } else { "Unload" }), "kernel");
+    p.steps.push(if load { Step::Run { argv: on, undo: Some(off) } } else { Step::Run { argv: off, undo: Some(on) } });
+    p.notes.push("for now only: after a reboot the module loads (or not) as before".into());
+    p
 }
 
 /// The first column for a finding: ALERT in red, review in yellow, nothing for information.
@@ -185,10 +206,11 @@ impl Kernel {
                             };
                             TRow::new(
                                 p.name.clone(),
-                                vec![p.name.clone(), p.trust.label().to_string(), p.origin.clone(), p.package.clone(), p.taint.clone(), m.map(|m| fmt_bytes(m.size)).unwrap_or_default(), m.map(|m| m.used.to_string()).unwrap_or_default(), m.map(|m| m.by.clone()).unwrap_or_default()],
+                                vec![p.name.clone(), p.trust.label().to_string(), if p.origin == "in-tree" { "yes".into() } else { "no".into() }, p.origin.clone(), p.package.clone(), p.taint.clone(), m.map(|m| fmt_bytes(m.size)).unwrap_or_default(), m.map(|m| m.used.to_string()).unwrap_or_default(), m.map(|m| m.by.clone()).unwrap_or_default()],
                             )
                             .color(1, c)
-                            .color(4, if p.taint.is_empty() { FG } else { YELLOW })
+                            .color(2, if p.origin == "in-tree" { GREEN } else { CYAN })
+                            .color(5, if p.taint.is_empty() { FG } else { YELLOW })
                             .search(p.why.clone())
                         })
                         .collect();
@@ -197,7 +219,7 @@ impl Kernel {
                 None => self.table.set_rows(
                     d.modules
                         .iter()
-                        .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), "checking…".into(), String::new(), String::new(), m.taint.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone()]).color(1, DIM).color(4, if m.taint.is_empty() { FG } else { YELLOW }))
+                        .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), "checking…".into(), String::new(), String::new(), String::new(), m.taint.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone()]).color(1, DIM).color(5, if m.taint.is_empty() { FG } else { YELLOW }))
                         .collect(),
                 ),
             },
@@ -397,8 +419,8 @@ impl View for Kernel {
                 f,
                 body,
                 "Loaded modules: where each came from (Enter: why)",
-                &["MODULE", "VERDICT", "ORIGIN", "PACKAGE", "TAINT", "SIZE", "USE", "USED BY"],
-                &[Constraint::Length(22), Constraint::Length(14), Constraint::Length(9), Constraint::Length(24), Constraint::Length(6), Constraint::Length(10), Constraint::Length(4), Constraint::Min(14)],
+                &["MODULE", "VERDICT", "SHIPS WITH LINUX", "ORIGIN", "PACKAGE", "TAINT", "SIZE", "USE", "USED BY"],
+                &[Constraint::Length(22), Constraint::Length(16), Constraint::Length(16), Constraint::Length(9), Constraint::Length(22), Constraint::Length(6), Constraint::Length(10), Constraint::Length(4), Constraint::Min(12)],
                 true,
             ),
             COULD => {
@@ -452,6 +474,45 @@ impl View for Kernel {
                 None => Act::info("select a module row to unblock it"),
             },
             KeyCode::Char('o') if self.sub == PRELOAD => Act::plan(preload::off_plan(&Root::default())),
+            // sysctl: a form for the selected parameter's new value, and whether it lasts
+            KeyCode::Enter | KeyCode::Char('e') if self.sub == SYSCTL => {
+                let Some(row) = self.table.selected() else { return Act::info("select a parameter to change it") };
+                let (key, cur) = (row.key.clone(), row.cells.get(1).cloned().unwrap_or_default());
+                self.sysctl_key = key.clone();
+                Act::Form {
+                    title: format!(" {key} "),
+                    tag: "sysctl",
+                    fields: vec![
+                        Field::new("Value", cur, "the new value, as sysctl prints it (several numbers separated by spaces)"),
+                        Field::check("Keep after reboot", true, &format!("also write it to {}", security::SYSCTL_CUSTOM)),
+                    ],
+                }
+            }
+            // Modules: block or unblock the selected one (modprobe.d), unload it now; Could load:
+            // load the selected one now. Each is previewed and recorded, with its opposite as undo.
+            KeyCode::Char('b') if self.sub == LOADED => match self.table.selected().map(|r| r.key.clone()) {
+                Some(name) => Act::plan(security::block_modules_plan(&Ctx::system(sh.distro.family), &[name.as_str()])),
+                None => Act::info("select a module to block it"),
+            },
+            KeyCode::Char('u') if self.sub == LOADED => match self.table.selected().map(|r| r.key.clone()) {
+                Some(name) => Act::plan(security::unblock_module_plan(&Ctx::system(sh.distro.family), &name)),
+                None => Act::info("select a module to unblock it"),
+            },
+            KeyCode::Char('x') if self.sub == LOADED => {
+                let Some(name) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("select a module to unload it") };
+                let used = self.data.as_ref().and_then(|d| d.modules.iter().find(|m| m.name == name)).map_or(0, |m| m.used);
+                if used > 0 {
+                    return Act::warn(format!("{name} is in use ({used} references): unload what uses it first"));
+                }
+                Act::Confirm(module_plan(&name, false))
+            }
+            KeyCode::Char('l') if self.sub == COULD => match self.selected_module() {
+                Some(m) if m.state == "built in" => Act::info(format!("{} is built into the kernel: always there", m.name)),
+                Some(m) if m.state == "loaded" => Act::info(format!("{} is loaded already", m.name)),
+                Some(m) if m.state == "blocked" || m.state == "blacklisted" => Act::warn(format!("{} is {} ({}): unblock it first", m.name, m.state, m.by)),
+                Some(m) => Act::Confirm(module_plan(&m.name.clone(), true)),
+                None => Act::info("select a module row to load it"),
+            },
             code => {
                 if self.is_table() {
                     self.table.nav(code);
@@ -485,16 +546,32 @@ impl View for Kernel {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            COULD => vec![("Enter", "details"), ("b", "block module"), ("u", "unblock")],
+            COULD => vec![("Enter", "details"), ("l", "load now"), ("b", "block module"), ("u", "unblock")],
             PRELOAD => vec![("Enter", "details"), ("o", "turn ld.so.preload off")],
-            LOADED => vec![("Enter", "why")],
+            LOADED => vec![("Enter", "why"), ("b", "block"), ("u", "unblock"), ("x", "unload now")],
+            SYSCTL => vec![("Enter", "change value")],
             _ => vec![],
         }
     }
 
+    /// The sysctl form was submitted.
+    fn form(&mut self, tag: &str, values: Vec<String>, sh: &Shared) -> Result<Act, String> {
+        if tag == "sysctl" { self.sysctl_form(&values, sh) } else { Ok(Act::None) }
+    }
+
     /// Modules: third-party and suspicious only (f).
     fn chips(&self) -> Vec<Chip> {
-        if self.sub == LOADED { vec![Chip::new("Third-party and suspicious only", KeyCode::Char('f'), self.flagged_only)] } else { Vec::new() }
+        match self.sub {
+            LOADED => vec![
+                Chip::new("Third-party and suspicious only", KeyCode::Char('f'), self.flagged_only),
+                Chip::button("⊘ Block (b)", KeyCode::Char('b')),
+                Chip::button("✓ Unblock (u)", KeyCode::Char('u')),
+                Chip::button("⏏ Unload now (x)", KeyCode::Char('x')),
+            ],
+            COULD => vec![Chip::button("▶ Load now (l)", KeyCode::Char('l')), Chip::button("⊘ Block (b)", KeyCode::Char('b')), Chip::button("✓ Unblock (u)", KeyCode::Char('u'))],
+            SYSCTL => vec![Chip::button("✎ Change value (e)", KeyCode::Char('e'))],
+            _ => Vec::new(),
+        }
     }
 
     /// The table, for the / filter, in the table sub-views.

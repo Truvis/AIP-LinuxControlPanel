@@ -1026,6 +1026,51 @@ fn fix_sysctl(ctx: &Ctx, keys: &[&str], want: Want, set: &str) -> Result<Plan, S
     Ok(plan)
 }
 
+/// ctrlpanel's file for kernel parameters set by hand (Kernel › sysctl). It sorts after the
+/// hardening file, so a value chosen by hand wins at boot.
+pub const SYSCTL_CUSTOM: &str = "/etc/sysctl.d/99-zzz-ctrlpanel-custom.conf";
+
+/// Set one kernel parameter now and, with `persist`, at boot too (in [`SYSCTL_CUSTOM`]).
+/// The same rules as the hardening fixes: a ONE_WAY key can't be switched back until a reboot,
+/// a read-only /proc/sys only gets the file, and a file applied later at boot is named.
+pub fn set_sysctl_plan(ctx: &Ctx, key: &str, value: &str, persist: bool) -> Result<Plan, String> {
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err("give a value: what sysctl prints for it, several numbers separated by spaces".into());
+    }
+    let Some(now) = sysctl_runtime(ctx, key) else { return Err(format!("{key} isn't a kernel parameter here")) };
+    let mut plan = Plan::new(format!("Set {key} = {value}{}", if persist { " (now and at boot)" } else { " (until reboot)" }), "kernel");
+    if now.split_whitespace().collect::<Vec<_>>().join(" ") != value {
+        if !proc_sys_writable(ctx, key) {
+            plan.notes.push(format!("{key}: /proc/sys is read-only here, so only the boot-time value changes"));
+        } else if ONE_WAY.contains(&key) {
+            plan.steps.push(Step::Run { argv: owned(&[&ctx.bin("sysctl"), "-w", &format!("{key}={value}")]), undo: None });
+            plan.notes.push(format!("{key} = {value} can't be switched back until the next reboot; a rollback restores only the file"));
+        } else {
+            plan.steps.push(Step::Sysctl { key: key.to_string(), value: value.clone() });
+        }
+    }
+    if persist {
+        let mut entries = parse_sysctl_file(&ctx.file(SYSCTL_CUSTOM).unwrap_or_default());
+        entries.insert(key.to_string(), value.clone());
+        let mut content = String::from(
+            "# Managed by ctrlpanel: kernel parameters set by hand in Kernel > sysctl.\n\
+             # The name sorts last (99-zzz-), so these values win at boot.\n\
+             # Delete a line, or roll the change back in ctrlpanel, to return to the default.\n",
+        );
+        for (k, v) in &entries {
+            content.push_str(&format!("{k} = {v}\n"));
+        }
+        plan.steps.insert(0, Step::Write { path: SYSCTL_CUSTOM.into(), content, mode: 0o644 });
+    } else if let Some((v, f)) = sysctl_persisted(ctx, key) {
+        plan.notes.push(format!("{f} sets {key} = {v} at boot, so this lasts until the next reboot"));
+    }
+    if plan.steps.is_empty() {
+        return Err(format!("{key} is {value} already"));
+    }
+    Ok(plan)
+}
+
 // ------------------------------------------------------------------------------- sshd
 
 /// The effective sshd settings, keywords in lower case.

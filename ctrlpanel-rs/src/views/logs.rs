@@ -56,6 +56,12 @@ fn prio_style(p: u8) -> (&'static str, Color) {
     (logging::priority_name(p), c)
 }
 
+/// Open a configuration file in the editor (an empty one if it doesn't exist yet).
+fn edit(path: &str) -> Act {
+    let exists = crate::fsys::Root::default().exists(path);
+    Act::Edit { path: path.to_string(), initial: if exists { None } else { Some(String::new()) } }
+}
+
 /// "5m ago" from a time in seconds since the epoch.
 fn ago(t: u64) -> String {
     match now_epoch().saturating_sub(t) {
@@ -134,6 +140,35 @@ impl Logs {
                 };
                 self.table.set_rows(rows);
             }
+        }
+    }
+
+    /// The Overview's files: j journald.conf, s the syslog daemon's main file, a auditd.conf, r
+    /// logrotate.conf; None when that program isn't there.
+    fn overview_file(&self, c: char) -> Option<String> {
+        let r = self.report.as_ref()?;
+        match c {
+            'j' => Some("/etc/systemd/journald.conf".into()),
+            's' => r.syslog_files.first().cloned(),
+            'a' => r.audit.installed.then(|| "/etc/audit/auditd.conf".into()),
+            'r' => (!r.rotations.is_empty() || r.rotate_how != "logrotate isn't installed").then(|| "/etc/logrotate.conf".into()),
+            _ => None,
+        }
+    }
+
+    /// The file behind the selected row: a rule's file; for a log file, the file of the first
+    /// rule that writes it, else its logrotate block's file.
+    fn selected_file(&self) -> Option<String> {
+        let (r, sel) = (self.report.as_ref()?, self.table.selected()?);
+        match self.sub {
+            RULES => sel.key.parse::<usize>().ok().and_then(|i| r.rules.get(i)).map(|x| x.file.clone()).filter(|f| !f.is_empty()),
+            FILES => r
+                .rules
+                .iter()
+                .find(|x| x.dest.kind == Kind::File && x.dest.target == sel.key && !x.file.is_empty())
+                .map(|x| x.file.clone())
+                .or_else(|| r.rotations.iter().find(|b| b.covers(&sel.key)).and_then(|b| b.place.rsplit_once(':').map(|(f, _)| f.to_string()))),
+            _ => None,
         }
     }
 
@@ -345,6 +380,9 @@ impl View for Logs {
     /// Enter: details of the selected file, rule or program.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         if self.sub == OVERVIEW {
+            if let KeyCode::Char(c @ ('j' | 's' | 'a' | 'r')) = k.code {
+                return self.overview_file(c).map_or_else(|| Act::info("that program isn't installed here"), |p| edit(&p));
+            }
             self.text.nav(k.code);
             return Act::None;
         }
@@ -353,7 +391,39 @@ impl View for Logs {
         }
         match k.code {
             KeyCode::Enter => self.detail(),
+            KeyCode::Char('e') => match self.selected_file() {
+                Some(p) => edit(&p),
+                None => Act::info("no configuration file is known for this row"),
+            },
             _ => Act::None,
+        }
+    }
+
+    /// The editor closed: write the file, check it with its program's own checker, reload.
+    fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
+        Act::Confirm(crate::sys::confedit::plan(path, &content, existed))
+    }
+
+    /// Buttons: in Overview, the main configuration files; in Files and Rules, the file behind
+    /// the selected row.
+    fn chips(&self) -> Vec<Chip> {
+        match self.sub {
+            OVERVIEW => {
+                let mut v = vec![Chip::button("✎ journald.conf (j)", KeyCode::Char('j'))];
+                if self.overview_file('s').is_some() {
+                    v.push(Chip::button(format!("✎ {} (s)", self.report.as_ref().map_or("syslog", |r| r.syslog.as_str())), KeyCode::Char('s')));
+                }
+                if self.overview_file('a').is_some() {
+                    v.push(Chip::button("✎ auditd.conf (a)", KeyCode::Char('a')));
+                }
+                if self.overview_file('r').is_some() {
+                    v.push(Chip::button("✎ logrotate.conf (r)", KeyCode::Char('r')));
+                }
+                v
+            }
+            RULES => vec![Chip::button("✎ Edit the rule's file (e)", KeyCode::Char('e'))],
+            FILES => vec![Chip::button("✎ Edit what writes it (e)", KeyCode::Char('e'))],
+            _ => Vec::new(),
         }
     }
 
@@ -389,7 +459,11 @@ impl View for Logs {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.sub == OVERVIEW { vec![("R", "read again")] } else { vec![("Enter", "details"), ("R", "read again")] }
+        match self.sub {
+            OVERVIEW => vec![("j/s/a/r", "edit journald/syslog/auditd/logrotate"), ("R", "read again")],
+            SOURCES => vec![("Enter", "details"), ("R", "read again")],
+            _ => vec![("Enter", "details"), ("e", "edit its file"), ("R", "read again")],
+        }
     }
 
     /// The current tab's table.

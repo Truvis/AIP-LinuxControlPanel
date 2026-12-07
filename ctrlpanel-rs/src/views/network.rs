@@ -181,6 +181,21 @@ impl Network {
     }
 }
 
+/// Where the resolver settings are edited: systemd-resolved's own file when /etc/resolv.conf
+/// is its link (an edit there would be written over), else /etc/resolv.conf.
+fn dns_file() -> String {
+    match std::fs::read_link("/etc/resolv.conf") {
+        Ok(t) if t.to_string_lossy().contains("systemd/resolve") => "/etc/systemd/resolved.conf".into(),
+        _ => "/etc/resolv.conf".into(),
+    }
+}
+
+/// Open a file in the editor (empty when it doesn't exist yet).
+fn edit_file(path: &str) -> Act {
+    let exists = crate::fsys::Root::default().exists(path);
+    Act::Edit { path: path.to_string(), initial: if exists { None } else { Some(String::new()) } }
+}
+
 impl View for Network {
     /// The section's name.
     fn name(&self) -> &'static str {
@@ -344,6 +359,27 @@ impl View for Network {
                 _ => {}
             }
         }
+        // Routes & DNS: e edits the resolver settings, r the file of the interface the default
+        // route goes through (persistent routes live in the interface's configuration)
+        if self.sub == 3 {
+            match k.code {
+                KeyCode::Char('e') => return edit_file(&dns_file()),
+                KeyCode::Char('r') => {
+                    let Some(dev) = self.data.routes.iter().find(|l| l.starts_with("default")).and_then(|l| l.split(" dev ").nth(1)).and_then(|d| d.split_whitespace().next()).map(str::to_string) else {
+                        return Act::info("there is no default route");
+                    };
+                    let Some(i) = self.net.get(&dev).cloned() else { return Act::info(format!("{dev} carries the default route, but its configuration isn't known yet")) };
+                    return match ifaces::edit_target(&ctx(sh), &i) {
+                        Ok((path, initial)) => {
+                            self.target = dev;
+                            Act::Edit { path, initial }
+                        }
+                        Err(e) => Act::warn(e),
+                    };
+                }
+                _ => {}
+            }
+        }
         if self.sub == 5 {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             match k.code {
@@ -414,8 +450,12 @@ impl View for Network {
         Ok(Act::Confirm(plan))
     }
 
-    /// The editor closed on an interface's file: the plan that writes it through its tool.
+    /// The editor closed: the resolver settings are written and checked like any configuration
+    /// file; an interface's file goes through its tool (with the keep timer when it matters).
     fn edited(&mut self, path: &str, content: String, existed: bool, sh: &Shared) -> Act {
+        if path == "/etc/resolv.conf" || path.starts_with("/etc/systemd/resolved.conf") {
+            return Act::Confirm(crate::sys::confedit::plan(path, &content, existed));
+        }
         let Some(i) = self.net.get(&self.target).cloned() else { return Act::warn(format!("{} is gone", self.target)) };
         Act::plan(ifaces::edit_plan(&ctx(sh), &self.net, &i, path, &content, existed, self.session().as_deref()))
     }
@@ -442,6 +482,22 @@ impl View for Network {
         Act::None
     }
 
+    /// Buttons: on Interfaces, what can be done to the selected one; on Routes & DNS, the files
+    /// behind them.
+    fn chips(&self) -> Vec<Chip> {
+        match self.sub {
+            0 => vec![
+                Chip::button("⚙ Settings… (s)", KeyCode::Char('s')),
+                Chip::button("+ Configure… (a)", KeyCode::Char('a')),
+                Chip::button("✎ Edit file (e)", KeyCode::Char('e')),
+                Chip::button("▲ Up (u)", KeyCode::Char('u')),
+                Chip::button("▼ Down (d)", KeyCode::Char('d')),
+            ],
+            3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
+            _ => Vec::new(),
+        }
+    }
+
     /// Why some of the tab's data or actions are missing.
     fn tab_note(&self, sh: &Shared) -> String {
         match self.sub {
@@ -457,6 +513,7 @@ impl View for Network {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => vec![("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
+            3 => vec![("e", "edit DNS settings"), ("r", "edit the routes' interface file")],
             5 => vec![("n", "new rule"), ("x", "delete")],
             _ => vec![],
         }

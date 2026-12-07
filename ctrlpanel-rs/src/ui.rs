@@ -196,12 +196,19 @@ pub struct Chip {
     pub key: KeyCode,
     /// Whether it is on.
     pub on: bool,
+    /// An action button rather than an on/off toggle.
+    pub button: bool,
 }
 
 impl Chip {
     /// A toggle that `key` flips.
     pub fn new(label: impl Into<String>, key: KeyCode, on: bool) -> Chip {
-        Chip { label: label.into(), key, on }
+        Chip { label: label.into(), key, on, button: false }
+    }
+
+    /// A button that does what `key` does.
+    pub fn button(label: impl Into<String>, key: KeyCode) -> Chip {
+        Chip { label: label.into(), key, on: false, button: true }
     }
 }
 

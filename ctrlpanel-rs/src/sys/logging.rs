@@ -339,6 +339,8 @@ pub struct Rule {
     pub dest: Dest,
     /// Where the rule is: file and line.
     pub place: String,
+    /// The file to edit to change it.
+    pub file: String,
     /// The parsed selector, when the filter is a traditional one (for working out which
     /// messages reach which file).
     #[serde(skip)]
@@ -514,7 +516,7 @@ fn rsyslog_file(ctx: &Ctx, path: &str, conf: &mut RsyslogConf, seen: &mut BTreeS
             if a.is_empty() || a == "{" {
                 return;
             }
-            conf.rules.push(Rule { source: "rsyslog".into(), filter, meaning, dest: parse_action(a), place: place.clone(), terms });
+            conf.rules.push(Rule { source: "rsyslog".into(), filter, meaning, dest: parse_action(a), place: place.clone(), file: path.to_string(), terms });
         };
         // if EXPR then ACTION | {
         if lower.starts_with("if ") || lower.starts_with("if(") {
@@ -648,7 +650,9 @@ pub fn syslog_ng(ctx: &Ctx) -> (Vec<Rule>, Vec<String>) {
         let filter = if fs.is_empty() { "every message".to_string() } else { fs.join(" and ") };
         for d in refs("destination") {
             for dest in dests.get(&d).cloned().unwrap_or_else(|| vec![Dest { kind: Kind::Other, target: d.clone(), note: String::new() }]) {
-                rules.push(Rule { source: "syslog-ng".into(), filter: filter.clone(), meaning: filter.clone(), dest, place: format!("log → destination {d}"), terms: None });
+                // the file that defines the destination, to edit
+                let file = files.iter().find(|f| ctx.file(f).is_some_and(|t| t.contains(&format!("destination {d}")))).or(files.first()).cloned().unwrap_or_default();
+                rules.push(Rule { source: "syslog-ng".into(), filter: filter.clone(), meaning: filter.clone(), dest, place: format!("log → destination {d}"), file, terms: None });
             }
         }
     }
@@ -1486,7 +1490,7 @@ pub fn collect(ctx: &Ctx) -> Report {
     r.rules = rules;
     // journald's own outputs, as rules
     let j = &r.journal;
-    let jr = |what: &str, dest: Dest| Rule { source: "journald".into(), filter: what.into(), meaning: what.into(), dest, place: "journald.conf".into(), terms: None };
+    let jr = |what: &str, dest: Dest| Rule { source: "journald".into(), filter: what.into(), meaning: what.into(), dest, place: "journald.conf".into(), file: "/etc/systemd/journald.conf".into(), terms: None };
     let upto = |l: &str| match l.split_whitespace().next().unwrap_or("debug") {
         "debug" | "7" => "everything".to_string(),
         l => format!("{l} or worse"),
@@ -1502,8 +1506,13 @@ pub fn collect(ctx: &Ctx) -> Report {
         r.rules.push(jr("everything stored", Dest { kind: Kind::Remote, target: u.clone(), note: "systemd-journal-upload".into() }));
     }
     r.audit = audit(ctx, Some(running(ctx, &["auditd"])));
+    // audit rules are edited in rules.d (augenrules builds audit.rules from it): the file that
+    // holds the rule's key or watched path, else the first one there
+    let rules_d: Vec<String> = ctx.list("/etc/audit/rules.d").into_iter().filter(|n| n.ends_with(".rules")).map(|n| format!("/etc/audit/rules.d/{n}")).collect();
     for (rule, words) in &r.audit.rules {
-        r.rules.push(Rule { source: "auditd".into(), filter: rule.clone(), meaning: words.clone(), dest: Dest { kind: Kind::File, target: r.audit.log_file.clone(), note: String::new() }, place: r.audit.rules_from.clone(), terms: None });
+        let marks: Vec<&str> = rule.split_whitespace().collect::<Vec<_>>().windows(2).filter(|w| matches!(w[0], "-k" | "-w")).map(|w| w[1]).chain(rule.split_whitespace().filter_map(|t| t.strip_prefix("key="))).collect();
+        let file = rules_d.iter().find(|f| ctx.file(f).is_some_and(|t| marks.iter().any(|m| t.contains(m)))).or(rules_d.first()).cloned().unwrap_or_else(|| "/etc/audit/rules.d/audit.rules".into());
+        r.rules.push(Rule { source: "auditd".into(), filter: rule.clone(), meaning: words.clone(), dest: Dest { kind: Kind::File, target: r.audit.log_file.clone(), note: String::new() }, place: r.audit.rules_from.clone(), file, terms: None });
     }
     (r.rotations, r.rotate_how) = logrotate(ctx);
     let open = open_logs(ctx);
@@ -1639,7 +1648,7 @@ mod tests {
         ] {
             assert!(rs.iter().any(|(f, d)| f == want.0 && d == want.1), "missing {want:?} in {rs:#?}");
         }
-        assert!(r.rules.iter().any(|x| x.place == "/etc/rsyslog.d/50-siem.conf:2"), "the multi-line action keeps its first line");
+        assert!(r.rules.iter().any(|x| x.place == "/etc/rsyslog.d/50-siem.conf:2" && x.file == "/etc/rsyslog.d/50-siem.conf"), "the multi-line action keeps its first line, and its file");
         // journald: set in a file, shown as a commented default, or documented
         let s = |k: &str| r.journal.settings.iter().find(|s| s.key == k).unwrap().clone();
         assert_eq!((s("SystemMaxUse").value, s("SystemMaxUse").from), ("500M".into(), "/etc/systemd/journald.conf".into()));

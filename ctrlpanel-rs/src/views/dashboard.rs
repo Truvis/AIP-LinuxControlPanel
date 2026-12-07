@@ -46,11 +46,9 @@ struct Info {
     pkg_changes: Vec<Change>,
 }
 
-/// The slowest facts, loaded on the first visit and every 30 minutes: pending updates (a
-/// metadata check can take a minute on dnf) and SMART (smartctl opens every drive).
+/// The slowest facts, loaded on the first visit and every 30 minutes: SMART (smartctl opens
+/// every drive). Pending updates come from the Packages section, which counts them at start.
 struct Slow {
-    /// Pending updates as (all, security), or why they couldn't be counted.
-    updates: Result<(usize, usize), String>,
     /// SMART health per drive.
     smart: Vec<Smart>,
 }
@@ -242,10 +240,7 @@ impl View for Dashboard {
         self.sample();
         let fam = sh.distro.family;
         if self.slow.is_none() && !self.slow_loader.busy() {
-            self.slow_loader.start(move || Slow {
-                updates: packages::updates(fam).map(|v| (v.len(), v.iter().filter(|u| u.security).count())),
-                smart: hw::smart(),
-            });
+            self.slow_loader.start(move || Slow { smart: hw::smart() });
         }
         self.loader.start(move || Info {
             hostname: read_trim("/proc/sys/kernel/hostname"),
@@ -271,9 +266,6 @@ impl View for Dashboard {
             }
         }
         if let Some(s) = self.slow_loader.poll() {
-            if let Ok(c) = &s.updates {
-                sh.summary.borrow_mut().updates = Some(*c);
-            }
             self.slow = Some(s);
         }
     }
@@ -324,11 +316,10 @@ impl View for Dashboard {
         hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(SECURITY));
         lines.push(kv("Hardening", score, sc));
         // pending updates; a click opens Packages
-        let (up, uc) = match self.slow.as_ref().map(|s| &s.updates) {
-            Some(Ok((0, _))) => ("none pending".to_string(), GREEN),
-            Some(Ok((n, 0))) => (format!("{n} pending"), YELLOW),
-            Some(Ok((n, sec))) => (format!("{n} pending, {sec} security"), RED),
-            Some(Err(e)) => (format!("can't check: {}", crate::util::ellipsize(e, 60)), DIM),
+        let (up, uc) = match s.updates {
+            Some((0, _)) => ("none pending".to_string(), GREEN),
+            Some((n, 0)) => (format!("{n} pending"), YELLOW),
+            Some((n, sec)) => (format!("{n} pending, {sec} security"), RED),
             None => (format!("{} checking…", spinner()), DIM),
         };
         hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(PACKAGES, 0));
