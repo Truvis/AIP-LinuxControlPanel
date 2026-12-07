@@ -678,8 +678,81 @@ pub struct Prov {
     pub taint: String,
     /// Its file, relative to the module directory.
     pub path: String,
+    /// What it is for, from where its file sits in the kernel tree (see [`kind_of`]).
+    pub kind: &'static str,
     /// Why the verdict, in words.
     pub why: String,
+}
+
+/// What a module is for, from its file's place in the kernel source tree (the module
+/// directory mirrors it: kernel/drivers/net/..., kernel/fs/...). Files in updates/, extra/ or
+/// weak-updates/ are matched on the rest of their path; a flat file there is "other".
+pub fn kind_of(path: &str) -> &'static str {
+    let mut p = path;
+    for pre in ["kernel/", "updates/", "extra/", "weak-updates/", "dkms/"] {
+        p = p.strip_prefix(pre).unwrap_or(p);
+    }
+    const KINDS: &[(&str, &str)] = &[
+        ("drivers/net/wireless/", "wireless"),
+        ("net/wireless/", "wireless"),
+        ("net/mac80211/", "wireless"),
+        ("drivers/bluetooth/", "bluetooth"),
+        ("net/bluetooth/", "bluetooth"),
+        ("drivers/net/", "network driver"),
+        ("net/netfilter/", "firewall"),
+        ("net/ipv4/netfilter/", "firewall"),
+        ("net/ipv6/netfilter/", "firewall"),
+        ("net/bridge/netfilter/", "firewall"),
+        ("net/", "networking"),
+        ("fs/", "filesystem"),
+        ("drivers/gpu/", "graphics"),
+        ("drivers/video/", "graphics"),
+        ("drivers/media/", "camera / video"),
+        ("sound/", "sound"),
+        ("drivers/usb/", "USB"),
+        ("drivers/hid/", "input"),
+        ("drivers/input/", "input"),
+        ("drivers/nvme/", "storage"),
+        ("drivers/scsi/", "storage"),
+        ("drivers/ata/", "storage"),
+        ("drivers/block/", "storage"),
+        ("drivers/md/", "storage"),
+        ("drivers/mmc/", "storage"),
+        ("drivers/virtio/", "virtualization"),
+        ("drivers/vhost/", "virtualization"),
+        ("drivers/hv/", "virtualization"),
+        ("drivers/xen/", "virtualization"),
+        ("arch/x86/kvm/", "virtualization"),
+        ("virt/", "virtualization"),
+        ("drivers/hwmon/", "sensors"),
+        ("drivers/thermal/", "sensors"),
+        ("drivers/iio/", "sensors"),
+        ("drivers/platform/", "platform"),
+        ("drivers/acpi/", "platform"),
+        ("drivers/firmware/", "platform"),
+        ("drivers/char/", "devices"),
+        ("drivers/tty/", "devices"),
+        ("drivers/i2c/", "devices"),
+        ("drivers/pci/", "devices"),
+        ("crypto/", "crypto"),
+        ("arch/", "CPU"),
+        ("drivers/cpufreq/", "CPU"),
+        ("lib/", "library"),
+        ("security/", "security"),
+        ("kernel/", "core"),
+        ("mm/", "core"),
+        ("drivers/", "other driver"),
+    ];
+    KINDS.iter().find(|(pre, _)| p.starts_with(pre)).map_or("other", |(_, k)| k)
+}
+
+/// Whether a package that owns a module file is a kernel package: Debian and Ubuntu
+/// linux-image-* and linux-modules-*, Red Hat's kernel and kernel-*, Arch's linux, linux-lts,
+/// linux-zen and other linux-* kernels, Proxmox's pve-kernel-* and proxmox-kernel-*, Gentoo's
+/// gentoo-kernel. A driver package (nvidia, zfs) is told apart by its out-of-tree taint.
+pub fn kernel_package(pkg: &str) -> bool {
+    let p = pkg.split(':').next().unwrap_or(pkg);
+    p.starts_with("linux") || p.starts_with("kernel") || p.contains("-kernel")
 }
 
 /// What a module's taint letters mean (kernel admin-guide, tainted-kernels).
@@ -728,7 +801,14 @@ pub fn owners(root: &Root, family: crate::distro::Family, paths: &[String]) -> B
     if paths.is_empty() || !root.is_real() {
         return m;
     }
-    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    // On a merged-/usr system /lib is a link to /usr/lib, and dpkg knows each file under the one
+    // spelling its package used: ask for both and answer for the path as given.
+    let alt = |p: &str| p.strip_prefix("/usr/lib/").map(|r| format!("/lib/{r}")).or_else(|| p.strip_prefix("/lib/").map(|r| format!("/usr/lib/{r}")));
+    let mut asked: Vec<String> = paths.to_vec();
+    if family == Family::Debian {
+        asked.extend(paths.iter().filter_map(|p| alt(p)));
+    }
+    let refs: Vec<&str> = asked.iter().map(String::as_str).collect();
     let argv: Vec<&str> = match family {
         Family::Debian => [&["dpkg-query", "-S"][..], &refs].concat(),
         Family::Rhel => [&["rpm", "-qf", "--qf", "%{NAME}\n"][..], &refs].concat(),
@@ -741,7 +821,9 @@ pub fn owners(root: &Root, family: crate::distro::Family, paths: &[String]) -> B
         Family::Debian => {
             for l in o.out.lines().filter(|l| !l.starts_with("diversion")) {
                 if let Some((pkg, path)) = l.split_once(": ") {
-                    m.insert(path.trim().to_string(), pkg.trim().to_string());
+                    let path = path.trim();
+                    let given = if paths.iter().any(|p| p == path) { path.to_string() } else { alt(path).unwrap_or_else(|| path.to_string()) };
+                    m.insert(given, pkg.trim().to_string());
                 }
             }
         }
@@ -761,7 +843,7 @@ pub fn owners(root: &Root, family: crate::distro::Family, paths: &[String]) -> B
 /// modules' files that didn't ship with the kernel are looked up first.
 pub fn with_provenance(root: &Root, family: crate::distro::Family, mut inv: Inventory) -> Inventory {
     let dir = inv.dir.clone().unwrap_or_default();
-    let paths: Vec<String> = inv.modules.iter().filter(|m| m.state == "loaded" && m.origin != "in-tree" && !m.path.is_empty()).map(|m| format!("{dir}/{}", m.path)).collect();
+    let paths: Vec<String> = inv.modules.iter().filter(|m| m.state == "loaded" && !m.path.is_empty()).map(|m| format!("{dir}/{}", m.path)).collect();
     inv.loaded = provenance(root, &inv, &owners(root, family, &paths));
     inv
 }
@@ -792,13 +874,19 @@ pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String
             (Trust::NoFile, "its file isn't in modules.dep: put there by hand rather than by a package".to_string())
         } else if origin == "in-tree" && (taint.contains('O') || taint.contains('E')) {
             (Trust::OddTaint, format!("in the kernel's own directory but tainted {} ({}): a kernel module wouldn't be", taint, taint_words(&taint)))
-        } else if origin != "in-tree" || taint.contains('O') || taint.contains('P') {
+        } else if dkms.contains_key(&n) || taint.contains('O') || taint.contains('P') || (!package.is_empty() && !kernel_package(&package)) {
+            // The kernel taints a module O when it lacks the intree mark modpost gives everything
+            // built inside the kernel tree (kernel/module/main.c, scripts/mod/modpost.c).
             let from = if package.is_empty() { "no package owns its file".to_string() } else { format!("from {package}") };
-            (Trust::ThirdParty, format!("built outside the kernel ({origin}), {from}{}", if taint.is_empty() { String::new() } else { format!("; {}", taint_words(&taint)) }))
+            (Trust::ThirdParty, format!("built outside the kernel tree ({origin}), {from}{}", if taint.is_empty() { String::new() } else { format!("; {}", taint_words(&taint)) }))
+        } else if origin == "in-tree" {
+            (Trust::Kernel, format!("ships with the kernel: in its own folder, indexed, and the kernel marked it as built with it (no out-of-tree taint){}", if package.is_empty() { String::new() } else { format!("; from {package}") }))
         } else {
-            (Trust::Kernel, "ships with the kernel (in the kernel package, indexed, no out-of-tree or unsigned taint)".to_string())
+            let from = if package.is_empty() { "no package owns its file".to_string() } else { format!("from {package}") };
+            (Trust::Kernel, format!("built with the kernel (no out-of-tree taint), though its file is in {origin}/; {from}"))
         };
-        out.push(Prov { name: n, trust, origin, package, taint, path, why });
+        let kind = if path.is_empty() { "unknown" } else { kind_of(&path) };
+        out.push(Prov { name: n, trust, origin, package, taint, path, kind, why });
     }
     out.sort_by(|a, b| a.trust.cmp(&b.trust).then(a.name.cmp(&b.name)));
     out
@@ -995,6 +1083,75 @@ mod tests {
         // worst first: after the hidden ones (the fixture's sysfs-only modules), before the kernel's
         let at = |n: &str| p.iter().position(|x| x.name == n).unwrap();
         assert!(at("ghost") < at("diamorphine") && at("diamorphine") < at("udf"), "{p:#?}");
+    }
+
+    /// The kernel's own modules count as shipping with Linux wherever their file sits: what
+    /// decides is the out-of-tree taint (the kernel sets O on a module without modpost's intree
+    /// mark) and the package, not the folder.
+    #[test]
+    fn kernel_modules_outside_kernel_folder() {
+        let rel = "6.8.0-49-generic";
+        let root = kernel_tree(
+            "prov-layout",
+            &[
+                ("/proc/modules", "zfs 6463488 6 - Live 0x0 (PO)\nudf 118784 0 - Live 0x0\nvhost_net 32768 0 - Live 0x0\nvendor_drv 16384 0 - Live 0x0\n"),
+                ("/sys/module/udf/initstate", "live\n"),
+                ("/sys/module/vhost_net/initstate", "live\n"),
+                ("/sys/module/vendor_drv/initstate", "live\n"),
+                (&format!("/lib/modules/{rel}/extra/drivers/vhost/vhost_net.ko.zst"), ""),
+                (&format!("/lib/modules/{rel}/extra/vendor_drv.ko"), ""),
+                (&format!("/lib/modules/{rel}/modules.dep"), "kernel/fs/udf/udf.ko.zst:\nupdates/dkms/zfs.ko.zst:\nextra/drivers/vhost/vhost_net.ko.zst:\nextra/vendor_drv.ko:\n"),
+            ],
+        );
+        let inv = inventory(&root);
+        let dir = format!("/lib/modules/{rel}");
+        let owners: BTreeMap<String, String> = [
+            (format!("{dir}/extra/drivers/vhost/vhost_net.ko.zst"), "linux-modules-6.8.0-49-generic".to_string()),
+            (format!("{dir}/extra/vendor_drv.ko"), "acme-drivers".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let p = provenance(&root, &inv, &owners);
+        let get = |n: &str| p.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(get("udf").trust, Trust::Kernel);
+        assert_eq!(get("udf").kind, "filesystem");
+        assert_eq!(get("vhost_net").trust, Trust::Kernel, "{p:#?}");
+        assert_eq!(get("vhost_net").kind, "virtualization");
+        assert!(get("vhost_net").why.contains("extra/"), "{}", get("vhost_net").why);
+        assert_eq!(get("vendor_drv").trust, Trust::ThirdParty, "a non-kernel package owns it");
+        assert_eq!(get("zfs").trust, Trust::ThirdParty);
+        // no package lookup at all (an unknown family): the taint decides
+        let p = provenance(&root, &inv, &BTreeMap::new());
+        assert_eq!(p.iter().find(|x| x.name == "vendor_drv").unwrap().trust, Trust::Kernel);
+        for (pkg, kernel) in [
+            ("linux-image-6.12.9-amd64", true),
+            ("linux-modules-extra-6.8.0-49-generic", true),
+            ("kernel-modules-core", true),
+            ("kernel", true),
+            ("linux", true),
+            ("linux-cachyos", true),
+            ("proxmox-kernel-6.8.12-4-pve-signed", true),
+            ("pve-kernel-5.15.158-2-pve", true),
+            ("gentoo-kernel", true),
+            ("zfs-dkms", false),
+            ("nvidia-kernel-dkms", true),
+            ("virtualbox-dkms", false),
+        ] {
+            assert_eq!(kernel_package(pkg), kernel, "{pkg}");
+        }
+        for (path, kind) in [
+            ("kernel/drivers/net/wireless/intel/iwlwifi/iwlwifi.ko.zst", "wireless"),
+            ("kernel/drivers/net/ethernet/intel/e1000e/e1000e.ko", "network driver"),
+            ("kernel/net/netfilter/nf_tables.ko", "firewall"),
+            ("kernel/net/ipv4/tcp_bbr.ko", "networking"),
+            ("kernel/drivers/gpu/drm/i915/i915.ko", "graphics"),
+            ("kernel/sound/pci/hda/snd-hda-intel.ko", "sound"),
+            ("kernel/arch/x86/kvm/kvm-intel.ko", "virtualization"),
+            ("kernel/crypto/aesni-intel.ko", "crypto"),
+            ("updates/dkms/zfs.ko", "other"),
+        ] {
+            assert_eq!(kind_of(path), kind, "{path}");
+        }
     }
 
     /// Each module's state, origin and boot file, and the findings for an unindexed file, a loaded

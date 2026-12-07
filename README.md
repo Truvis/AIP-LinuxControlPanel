@@ -180,13 +180,14 @@ toggles, the hint bar's keys and every dialog button.
 | 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, a unit's newest journal entries |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters |
 | 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much | Enter for a file's rules and rotation |
-| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept) |
+| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept) |
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab` | add or remove fstab entries (checked with `findmnt --verify`), mount, swap |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins | add, delete, lock, unlock, set groups and shell |
 | 9 | Packages | pending updates (security flagged), installed packages, search | refresh, upgrade, security-only upgrade, install, remove |
 | 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history as a second tab | fix one, fix a reviewed selection, roll back any change |
-| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (kernel, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name), every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
+| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run a task with the distribution's own tool |
+| + | Tuning | common kernel settings with the value now, the default and what each does; suggestions for this machine, each citing the software's own advice; profiles (tuned's, kernel defaults, your own) | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
 Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`,
@@ -664,13 +665,14 @@ checks, or `preload`/`modules` found an alert. Every option is in
 
 | Key | Action |
 |---|---|
-| `1`..`9`, `0`, `-`, `=` | jump to a section (or click it) |
+| `1`..`9`, `0`, `-`, `=`, `+` | jump to a section (or click it; `+` is Tuning) |
 | `Tab` | next section |
 | `←` `→` (or click a tab) | previous, next tab of a section (`v` too) |
 | `/` (or click the filter box) | filter the current list; Esc clears |
 | `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
 | `Enter` (or double-click a row) | details |
 | `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
+| `,` (or click Settings) | Settings: colour theme, animations, the section to open at (saved in `~/.config/ctrlpanel/config`) |
 | `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
 | Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |

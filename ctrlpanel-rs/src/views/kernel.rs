@@ -81,8 +81,8 @@ pub struct Kernel {
     iloader: Loader<Integ>,
     /// The slower scans, once done.
     integ: Option<Integ>,
-    /// Modules: only third-party and suspicious ones.
-    flagged_only: bool,
+    /// Modules: the group shown (see GROUPS).
+    group: usize,
     /// sysctl: the parameter the open form sets.
     sysctl_key: String,
 }
@@ -92,6 +92,34 @@ impl Kernel {
     fn sysctl_form(&self, v: &[String], sh: &Shared) -> Result<Act, String> {
         let persist = v.get(1).is_some_and(|x| x == "yes");
         security::set_sysctl_plan(&Ctx::system(sh.distro.family), &self.sysctl_key, v.first().map(String::as_str).unwrap_or(""), persist).map(Act::Confirm)
+    }
+}
+
+/// The Modules groups: chip label, title text, key. "Needs a look" is every verdict worse than
+/// third-party (hidden, a rootkit's name, no known file, odd taint).
+const GROUPS: [(&str, &str, char); 4] = [
+    ("All", "every one, worst first", 'a'),
+    ("⚠ Check", "need a look: hidden, rootkit names, unknown files, odd taint", 'n'),
+    ("Third-party", "third-party, built outside the kernel tree", 't'),
+    ("With Linux", "ship with Linux, built with the kernel", 'k'),
+];
+
+/// Whether a verdict is in group `g` (see GROUPS).
+fn in_group(g: usize, t: Trust) -> bool {
+    match g {
+        1 => t < Trust::ThirdParty,
+        2 => t == Trust::ThirdParty,
+        3 => t == Trust::Kernel,
+        _ => true,
+    }
+}
+
+/// The WITH LINUX column: yes, no, or a question for the verdicts that need a look.
+fn ships(t: Trust) -> &'static str {
+    match t {
+        Trust::Kernel => "yes",
+        Trust::ThirdParty => "no",
+        _ => "check",
     }
 }
 
@@ -195,7 +223,7 @@ impl Kernel {
                     let rows = g
                         .prov
                         .iter()
-                        .filter(|p| !self.flagged_only || p.trust != Trust::Kernel)
+                        .filter(|p| in_group(self.group, p.trust))
                         .map(|p| {
                             let m: Option<&Module> = d.modules.iter().find(|m| m.name == p.name);
                             let c = match p.trust.level() {
@@ -206,11 +234,23 @@ impl Kernel {
                             };
                             TRow::new(
                                 p.name.clone(),
-                                vec![p.name.clone(), p.trust.label().to_string(), if p.origin == "in-tree" { "yes".into() } else { "no".into() }, p.origin.clone(), p.package.clone(), p.taint.clone(), m.map(|m| fmt_bytes(m.size)).unwrap_or_default(), m.map(|m| m.used.to_string()).unwrap_or_default(), m.map(|m| m.by.clone()).unwrap_or_default()],
+                                vec![
+                                    p.name.clone(),
+                                    p.trust.label().to_string(),
+                                    ships(p.trust).into(),
+                                    p.kind.into(),
+                                    p.origin.clone(),
+                                    p.package.clone(),
+                                    p.taint.clone(),
+                                    m.map(|m| fmt_bytes(m.size)).unwrap_or_default(),
+                                    m.map(|m| m.used.to_string()).unwrap_or_default(),
+                                    m.map(|m| m.by.clone()).unwrap_or_default(),
+                                ],
                             )
                             .color(1, c)
-                            .color(2, if p.origin == "in-tree" { GREEN } else { CYAN })
-                            .color(5, if p.taint.is_empty() { FG } else { YELLOW })
+                            .color(2, match p.trust { Trust::Kernel => GREEN, Trust::ThirdParty => CYAN, _ => YELLOW })
+                            .color(3, MUTED)
+                            .color(6, if p.taint.is_empty() { FG } else { YELLOW })
                             .search(p.why.clone())
                         })
                         .collect();
@@ -219,7 +259,7 @@ impl Kernel {
                 None => self.table.set_rows(
                     d.modules
                         .iter()
-                        .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), "checking…".into(), String::new(), String::new(), String::new(), m.taint.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone()]).color(1, DIM).color(5, if m.taint.is_empty() { FG } else { YELLOW }))
+                        .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), "checking…".into(), String::new(), String::new(), String::new(), String::new(), m.taint.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone()]).color(1, DIM).color(6, if m.taint.is_empty() { FG } else { YELLOW }))
                         .collect(),
                 ),
             },
@@ -418,9 +458,9 @@ impl View for Kernel {
             LOADED => self.table.render(
                 f,
                 body,
-                "Loaded modules: where each came from (Enter: why)",
-                &["MODULE", "VERDICT", "SHIPS WITH LINUX", "ORIGIN", "PACKAGE", "TAINT", "SIZE", "USE", "USED BY"],
-                &[Constraint::Length(22), Constraint::Length(16), Constraint::Length(16), Constraint::Length(9), Constraint::Length(22), Constraint::Length(6), Constraint::Length(10), Constraint::Length(4), Constraint::Min(12)],
+                &format!("Loaded modules: {} (Enter: why)", GROUPS[self.group].1),
+                &["MODULE", "VERDICT", "WITH LINUX", "KIND", "ORIGIN", "PACKAGE", "TAINT", "SIZE", "USE", "USED BY"],
+                &[Constraint::Length(20), Constraint::Length(16), Constraint::Length(10), Constraint::Length(14), Constraint::Length(8), Constraint::Length(18), Constraint::Length(5), Constraint::Length(9), Constraint::Length(4), Constraint::Min(8)],
                 true,
             ),
             COULD => {
@@ -449,8 +489,12 @@ impl View for Kernel {
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match k.code {
             KeyCode::Enter if self.sub == LOADED => self.module_detail(),
-            KeyCode::Char('f') if self.sub == LOADED => {
-                self.flagged_only = !self.flagged_only;
+            // f steps through the groups; each group's chip has its own key too
+            KeyCode::Char(c @ ('f' | 'a' | 'n' | 't' | 'k')) if self.sub == LOADED => {
+                self.group = match c {
+                    'f' => (self.group + 1) % GROUPS.len(),
+                    _ => GROUPS.iter().position(|g| g.2 == c).unwrap_or(0),
+                };
                 self.rebuild();
                 Act::None
             }
@@ -548,7 +592,7 @@ impl View for Kernel {
         match self.sub {
             COULD => vec![("Enter", "details"), ("l", "load now"), ("b", "block module"), ("u", "unblock")],
             PRELOAD => vec![("Enter", "details"), ("o", "turn ld.so.preload off")],
-            LOADED => vec![("Enter", "why"), ("b", "block"), ("u", "unblock"), ("x", "unload now")],
+            LOADED => vec![("Enter", "why"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now")],
             SYSCTL => vec![("Enter", "change value")],
             _ => vec![],
         }
@@ -559,15 +603,22 @@ impl View for Kernel {
         if tag == "sysctl" { self.sysctl_form(&values, sh) } else { Ok(Act::None) }
     }
 
-    /// Modules: third-party and suspicious only (f).
+    /// Modules: a chip for each group (f steps through them), then the actions.
     fn chips(&self) -> Vec<Chip> {
         match self.sub {
-            LOADED => vec![
-                Chip::new("Third-party and suspicious only", KeyCode::Char('f'), self.flagged_only),
-                Chip::button("⊘ Block (b)", KeyCode::Char('b')),
-                Chip::button("✓ Unblock (u)", KeyCode::Char('u')),
-                Chip::button("⏏ Unload now (x)", KeyCode::Char('x')),
-            ],
+            LOADED => {
+                // one chip per group, with how many modules are in it
+                let mut chips: Vec<Chip> = GROUPS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (label, _, key))| {
+                        let n = self.integ.as_ref().map(|g| g.prov.iter().filter(|p| in_group(i, p.trust)).count());
+                        Chip::new(&match n { Some(n) => format!("{label} {n}"), None => label.to_string() }, KeyCode::Char(*key), self.group == i)
+                    })
+                    .collect();
+                chips.extend([Chip::button("⊘ Block", KeyCode::Char('b')), Chip::button("✓ Unblock", KeyCode::Char('u')), Chip::button("⏏ Unload", KeyCode::Char('x'))]);
+                chips
+            }
             COULD => vec![Chip::button("▶ Load now (l)", KeyCode::Char('l')), Chip::button("⊘ Block (b)", KeyCode::Char('b')), Chip::button("✓ Unblock (u)", KeyCode::Char('u'))],
             SYSCTL => vec![Chip::button("✎ Change value (e)", KeyCode::Char('e'))],
             _ => Vec::new(),

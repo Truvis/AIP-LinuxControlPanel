@@ -195,7 +195,7 @@ unknown option or command exits 1 with a pointer to `--help`.
 | `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `f` failed only, Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
 | `5` | Logs | Overview, Files, Rules, Sources | Enter details; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
-| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `r` the file of the default route's interface; Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
+| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `r` the file of the default route's interface; Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): Enter (or a double click) opens the settings window for any interface (one nothing configures yet opens filled in from what it has now, saved with the system's tool; with no network tool at all the window says so), `i` the details, `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
 | `7` | Storage | Mounts, Block devices, Disk usage, fstab | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount |
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell |
 | `9` | Packages | Updates, Installed, Search | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
@@ -218,18 +218,19 @@ Startup:
 
 | Keys | Action |
 |---|---|
-| `1`-`9`, `0`, `-`, `=`, or a click on the tab | jump to a section |
+| `1`-`9`, `0`, `-`, `=`, `+`, or a click on the tab | jump to a section (`+` is Tuning) |
 | `Tab`, `Shift-Tab` | next, previous section |
 | arrows, `j`/`k`, PgUp, PgDn, Home, End, mouse wheel | move |
 | `←`, `→`, or a click on a tab | previous, next tab of the section (`v` too) |
 | `/`, or a click on the filter box | type in the filter box; Enter keeps the filter, Esc clears it. Each word must start a word in some column (`active` shows active units, not inactive ones), every word must match, and a word that starts no word anywhere matches inside words |
 | `<`, `>`, or a click on a column header | sort by the previous, next column (again on the same header: the other way round) |
-| Enter, or a double click on a row | open it; a single click selects it |
+| Enter, or a double click on a row | open it; a single click selects it and shows the row's action bar under it (its name and a button per action; Esc hides it) |
 | a click on a toolbar toggle or a hint-bar key | as its key |
 | `R` | refresh |
 | `?` | the keys of this section |
 | `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
-| `T` | next colour theme: Night, Day, High contrast, Amber, Forest; kept in `$XDG_CONFIG_HOME/ctrlpanel/theme` (`CTRLPANEL_THEME` overrides it) |
+| `T` | next colour theme: Night, Day, High contrast, Amber, Forest; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
+| `,` (or click Settings in the header) | Settings: colour theme, animations, the section to open at; saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`), as `theme=`, `motion=on\|off`, `start=` lines |
 | a click on a toolbar button (✎, ⚙, ▶...) | as its key |
 | `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
 | Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
@@ -250,8 +251,8 @@ Startup:
 | Variable | Effect |
 |---|---|
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
-| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber or Forest (any case); otherwise the one `T` saved last |
-| `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message |
+| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber or Forest (any case); otherwise the one saved in Settings (or with `T`) |
+| `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
 | `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the editor for app configuration files, the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |

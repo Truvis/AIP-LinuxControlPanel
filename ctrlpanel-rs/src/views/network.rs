@@ -17,7 +17,9 @@ use crate::ui::*;
 use crate::util::fmt_bytes;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 6] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules"];
+const SUBS: [&str; 7] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic"];
+/// Traffic: which processes use the network and how much, with a drill-down to one's connections.
+const TRAFFIC: usize = 6;
 
 /// Everything but interface ownership, loaded together in the background.
 struct Data {
@@ -68,6 +70,12 @@ pub struct Network {
     target: String,
     /// the firewall rule the open Edit form changes
     editing_rule: Option<manage::Rule>,
+    /// Traffic: samples of the TCP byte counters, and the rates between them.
+    traffic: crate::sys::traffic::Tracker,
+    /// Takes a Traffic sample in the background (TCP connections, UDP holders).
+    tloader: Loader<(Vec<crate::sys::traffic::Conn>, std::collections::HashMap<u32, usize>)>,
+    /// Traffic: the process drilled into (pid and name), or the list of processes.
+    drill: Option<(Option<u32>, String)>,
 }
 
 /// A context for the real system, for the interface plans.
@@ -78,11 +86,63 @@ fn ctx(sh: &Shared) -> Ctx {
 impl Network {
     /// Whether the current sub-view is a table (else a text pane).
     fn is_table(&self) -> bool {
-        matches!(self.sub, 0 | 1 | 2 | 5)
+        matches!(self.sub, 0 | 1 | 2 | 5 | TRAFFIC)
+    }
+
+    /// Start a Traffic sample unless one is running.
+    fn sample(&mut self) {
+        if !self.tloader.busy() {
+            self.tloader.start(|| (crate::sys::traffic::sample(), crate::sys::traffic::udp_holders()));
+        }
+    }
+
+    /// Traffic rows: processes busiest first, or the drilled-into process's connections.
+    fn traffic_rows(&self) -> Vec<TRow> {
+        use crate::sys::traffic::fmt_rate;
+        let t = &self.traffic;
+        match &self.drill {
+            None => t
+                .by_process()
+                .into_iter()
+                .map(|p| {
+                    let key = format!("{}:{}", p.pid.map(|x| x.to_string()).unwrap_or_default(), p.name);
+                    let remote = if p.remotes > 1 { format!("{} (+{} more)", p.top_remote, p.remotes - 1) } else { p.top_remote.clone() };
+                    let busy = p.rx_rate + p.tx_rate >= 1.0;
+                    TRow::new(
+                        key,
+                        vec![p.name.clone(), p.pid.map(|x| x.to_string()).unwrap_or_else(|| "?".into()), fmt_rate(p.rx_rate), fmt_rate(p.tx_rate), fmt_bytes(p.rx), fmt_bytes(p.tx), p.conns.to_string(), if p.udp > 0 { p.udp.to_string() } else { String::new() }, remote],
+                    )
+                    .color(0, if busy { CYAN } else { FG })
+                    .color(1, MUTED)
+                    .color(2, GREEN)
+                    .color(3, YELLOW)
+                    .color(4, MUTED)
+                    .color(5, MUTED)
+                })
+                .collect(),
+            Some((pid, name)) => t
+                .of(*pid, name)
+                .into_iter()
+                .map(|r| {
+                    let c = &r.conn;
+                    TRow::new(format!("{}>{}", c.local, c.remote), vec![c.remote.clone(), c.local.clone(), c.state.clone(), fmt_rate(r.rx_rate), fmt_rate(r.tx_rate), fmt_bytes(c.rx), fmt_bytes(c.tx)])
+                        .color(0, if r.rx_rate + r.tx_rate >= 1.0 { CYAN } else { FG })
+                        .color(1, MUTED)
+                        .color(2, if c.state == "ESTAB" { GREEN } else { YELLOW })
+                        .color(3, GREEN)
+                        .color(4, YELLOW)
+                })
+                .collect(),
+        }
     }
 
     /// Refill the current sub-view from the loaded data.
     fn rebuild(&mut self) {
+        if self.sub == TRAFFIC {
+            let rows = self.traffic_rows();
+            self.table.set_rows(rows);
+            return;
+        }
         let d = &self.data;
         match self.sub {
             0 => self.table.set_rows(
@@ -159,13 +219,42 @@ impl Network {
         ifaces::session_iface(&self.data.ifaces.iter().map(|i| (i.name.clone(), i.addrs.clone())).collect::<Vec<_>>())
     }
 
-    /// The address form for an interface, filled with its current settings (DHCP for a new
-    /// configuration). `tag` is set or add.
+    /// The settings window for an interface, always: its tool's settings ("set"); for one that
+    /// nothing configures yet, a new configuration with the system's tool ("add"), filled in
+    /// from what the interface has now; with no tool at all, the same window, which says on
+    /// Preview why it can't apply ("none"). A locked interface (Proxmox VE pending changes)
+    /// says why instead.
+    fn settings_window(&mut self, i: &ifaces::Iface) -> Act {
+        if !i.block.is_empty() {
+            return Act::warn(i.block.clone());
+        }
+        if i.owner != Owner::None && i.cfg.is_some() {
+            return self.form(i, "set");
+        }
+        if i.owner != Owner::None {
+            return Act::warn(format!("{}'s settings can't be read: {}; Edit file (e) opens its configuration", i.name, i.notes.join("; ")));
+        }
+        self.form(i, if self.net.default == Owner::None { "none" } else { "add" })
+    }
+
+    /// What an interface has now, for a window on one that nothing configures: its IPv4
+    /// addresses, the default route through it, the resolver's servers.
+    fn live_cfg(&self, name: &str) -> Cfg {
+        let addrs: Vec<String> = self.data.ifaces.iter().find(|x| x.name == name).map(|x| x.addrs.iter().filter(|a| a.contains('.')).cloned().collect()).unwrap_or_default();
+        let gateway = self.data.routes.iter().find(|l| l.starts_with("default") && l.contains(&format!(" dev {name}"))).and_then(|l| l.split(" via ").nth(1)).and_then(|g| g.split_whitespace().next()).unwrap_or("").to_string();
+        let dns: Vec<String> = self.data.dns.iter().filter_map(|l| l.strip_prefix("nameserver")).map(|v| v.trim().to_string()).filter(|v| !v.starts_with("127.")).collect();
+        Cfg { dhcp: addrs.is_empty(), addrs, gateway, dns, mtu: String::new() }
+    }
+
+    /// The address form for an interface, filled with its current settings (what it has now,
+    /// for one nothing configures). `tag` is set, add or none.
     fn form(&mut self, i: &ifaces::Iface, tag: &'static str) -> Act {
-        let c = i.cfg.clone().unwrap_or(Cfg { dhcp: true, ..Default::default() });
+        let c = i.cfg.clone().unwrap_or_else(|| self.live_cfg(&i.name));
         self.target = i.name.clone();
         let title = if tag == "add" {
-            format!(" Configure {} with {} ", i.name, self.net.default.label())
+            format!("{} · new configuration ({})", i.name, self.net.default.label())
+        } else if tag == "none" {
+            format!("{} · no network tool installed", i.name)
         } else {
             format!(" {} ({}) ", i.name, if i.via.is_empty() { i.owner.label().to_string() } else { format!("netplan → {}", i.via) })
         };
@@ -256,12 +345,22 @@ impl View for Network {
             self.net = n;
             self.rebuild();
         }
+        if let Some((conns, udp)) = self.tloader.poll() {
+            self.traffic.update(conns, udp, std::time::Instant::now());
+            if self.sub == TRAFFIC {
+                self.rebuild();
+            }
+        }
     }
 
     /// Refresh the first three sub-views every 5 seconds, and ownership at the start and every
     /// 30 seconds on Interfaces.
     fn tick(&mut self, sh: &Shared) {
         self.ticks += 1;
+        // Traffic samples every second while it is shown
+        if self.sub == TRAFFIC {
+            self.sample();
+        }
         if self.ticks.is_multiple_of(5) && self.sub < 3 {
             self.activate(sh);
         }
@@ -289,6 +388,27 @@ impl View for Network {
             }
             1 => self.table.render(f, body, &title, &["PROTO", "ADDRESS", "REACHABLE FROM", "PROCESS"], &[Constraint::Length(6), Constraint::Length(30), Constraint::Length(15), Constraint::Min(20)], true),
             2 => self.table.render(f, body, &title, &["PROTO", "LOCAL", "REMOTE", "STATE", "PROCESS"], &[Constraint::Length(6), Constraint::Length(28), Constraint::Length(28), Constraint::Length(11), Constraint::Min(16)], true),
+            TRAFFIC => {
+                let wait = if self.traffic.rated() { String::new() } else { format!(" {} measuring…", spinner()) };
+                match &self.drill {
+                    None => self.table.render(
+                        f,
+                        body,
+                        &format!("Traffic by process: TCP byte counters, live (Enter: its connections){wait}"),
+                        &["PROCESS", "PID", "↓ IN/S", "↑ OUT/S", "IN", "OUT", "TCP", "UDP", "TALKS TO MOST"],
+                        &[Constraint::Length(18), Constraint::Length(8), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10), Constraint::Length(10), Constraint::Length(4), Constraint::Length(4), Constraint::Min(16)],
+                        true,
+                    ),
+                    Some((pid, name)) => self.table.render(
+                        f,
+                        body,
+                        &format!("{name} (pid {}): its TCP connections, live (Esc: all processes){wait}", pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())),
+                        &["REMOTE", "LOCAL", "STATE", "↓ IN/S", "↑ OUT/S", "IN", "OUT"],
+                        &[Constraint::Min(24), Constraint::Length(24), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10), Constraint::Length(10)],
+                        true,
+                    ),
+                }
+            }
             5 => {
                 let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
                 let title = if tool.is_empty() { "Rules".to_string() } else { format!("Rules added to {tool}  (n adds, x deletes; every change waits to be kept)") };
@@ -301,11 +421,40 @@ impl View for Network {
     /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.sub == TRAFFIC {
+            match (k.code, &self.drill) {
+                (KeyCode::Enter, None) => {
+                    let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("no process is using TCP right now") };
+                    let (pid, name) = key.split_once(':').unwrap_or(("", &key));
+                    self.drill = Some((pid.parse().ok(), name.to_string()));
+                    self.table = TableView::default();
+                    self.rebuild();
+                    return Act::None;
+                }
+                (KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('b'), Some(_)) => {
+                    let back = self.drill.take().map(|(p, n)| format!("{}:{n}", p.map(|x| x.to_string()).unwrap_or_default()));
+                    self.table = TableView::default();
+                    self.rebuild();
+                    if let Some(k) = back {
+                        self.table.select_key(&k);
+                    }
+                    return Act::None;
+                }
+                (KeyCode::Enter, Some(_)) => {
+                    let Some(row) = self.table.selected() else { return Act::None };
+                    let lines = ["Remote", "Local", "State", "In now", "Out now", "In total", "Out total"].iter().zip(row.cells.iter()).map(|(k, v)| kv(k, if v.is_empty() { "0".to_string() } else { v.clone() }, FG)).collect();
+                    return Act::Detail("Connection".into(), lines);
+                }
+                _ => {}
+            }
+        }
         if self.sub == 0 {
             let sel = self.selected();
             let session = self.session();
             match (k.code, sel) {
-                (KeyCode::Enter, Some(i)) => {
+                // Enter (or a double click) and s: the settings window, whatever manages the interface
+                (KeyCode::Enter | KeyCode::Char('s'), Some(i)) => return self.settings_window(&i),
+                (KeyCode::Char('i'), Some(i)) => {
                     let mut lines = vec![heading(&format!("{} ({})", i.name, i.owner.label()))];
                     let row = |k: &str, v: &str| (!v.is_empty()).then(|| kv(k, v.to_string(), FG));
                     lines.extend(
@@ -335,31 +484,10 @@ impl View for Network {
                     }));
                     lines.extend(crate::views::plain(&ifaces::details(&ctx(sh), &i), FG));
                     lines.push(Line::from(""));
-                    lines.push(Line::from("s: set addresses   e: edit the file   a: add a configuration   x: remove it   u/d: up/down"));
+                    lines.push(Line::from("Enter or s: the settings window   e: edit the file   x: remove the configuration   u/d: up/down"));
                     return Act::Detail(format!("Interface {}", i.name), lines);
                 }
-                (KeyCode::Char('s'), Some(i)) => {
-                    return if i.owner == Owner::None {
-                        Act::info(format!("nothing configures {} yet: a adds a configuration ({})", i.name, self.net.default.label()))
-                    } else if !i.block.is_empty() {
-                        Act::warn(i.block.clone())
-                    } else if i.cfg.is_none() {
-                        Act::warn(format!("{}'s settings can't be read: {}", i.name, i.notes.join("; ")))
-                    } else {
-                        self.form(&i, "set")
-                    };
-                }
-                (KeyCode::Char('a'), Some(i)) => {
-                    return if i.owner != Owner::None {
-                        Act::info(format!("{} is configured by {}: s sets its addresses, e edits the file", i.name, i.owner.label()))
-                    } else if self.net.default == Owner::None {
-                        Act::warn("no network configuration tool found (netplan, NetworkManager, systemd-networkd or ifupdown)")
-                    } else if !i.block.is_empty() {
-                        Act::warn(i.block.clone())
-                    } else {
-                        self.form(&i, "add")
-                    };
-                }
+                (KeyCode::Char('a'), Some(i)) => return self.settings_window(&i),
                 (KeyCode::Char('e'), Some(i)) => {
                     return match ifaces::edit_target(&ctx(sh), &i) {
                         Ok((path, initial)) => {
@@ -450,6 +578,9 @@ impl View for Network {
 
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "none" {
+            return Err("nothing here can save interface settings: install netplan, NetworkManager, systemd-networkd or ifupdown, or edit the configuration by hand".into());
+        }
         if tag == "rule_edit" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             let old = self.editing_rule.clone().ok_or("the rule being edited is gone")?;
@@ -501,6 +632,10 @@ impl View for Network {
     /// Show tab `i`.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.sub = i;
+        self.drill = None;
+        if self.sub == TRAFFIC {
+            self.sample();
+        }
         if self.sub == 5 {
             self.activate(sh);
         }
@@ -515,14 +650,16 @@ impl View for Network {
     fn chips(&self) -> Vec<Chip> {
         match self.sub {
             0 => vec![
-                Chip::button("⚙ Settings… (s)", KeyCode::Char('s')),
-                Chip::button("+ Configure… (a)", KeyCode::Char('a')),
+                Chip::button("⚙ Settings… (Enter)", KeyCode::Enter),
+                Chip::button("ℹ Info (i)", KeyCode::Char('i')),
                 Chip::button("✎ Edit file (e)", KeyCode::Char('e')),
                 Chip::button("▲ Up (u)", KeyCode::Char('u')),
                 Chip::button("▼ Down (d)", KeyCode::Char('d')),
             ],
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
             5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
+            TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
+            TRAFFIC => vec![Chip::button("⤵ Connections (Enter)", KeyCode::Enter)],
             _ => Vec::new(),
         }
     }
@@ -532,7 +669,8 @@ impl View for Network {
         match self.sub {
             0 if !self.net.pending.is_empty() => "changes are waiting in Proxmox VE: interfaces are locked",
             0 if !sh.is_root => "settings need root",
-            1 | 2 if !sh.is_root => "processes of other users need root",
+            1 | 2 | TRAFFIC if !sh.is_root => "processes of other users need root",
+            TRAFFIC => "TCP only: UDP has no byte counters (shown as a socket count)",
             _ => "",
         }
         .to_string()
@@ -541,9 +679,11 @@ impl View for Network {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("Enter", "details"), ("s", "set"), ("e", "edit"), ("a", "add"), ("x", "remove"), ("u/d", "up/down")],
+            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down")],
             3 => vec![("e", "edit DNS settings"), ("r", "edit the routes' interface file")],
             5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
+            TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
+            TRAFFIC => vec![("Enter", "its connections")],
             _ => vec![],
         }
     }

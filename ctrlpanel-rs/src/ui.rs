@@ -42,11 +42,13 @@ pub const PANEL: Color = Color::Rgb(0x24, 0x28, 0x3b);
 pub const SEL: Color = Color::Rgb(0x2e, 0x3c, 0x64);
 /// Unfocused borders and the scrollbar track.
 pub const BORDER: Color = Color::Rgb(0x3b, 0x42, 0x61);
+/// Every other table row, a shade off the background.
+pub const ZEBRA: Color = Color::Rgb(0x1f, 0x21, 0x2e);
 
 // ------------------------------------------------------------------------------- themes
 
 /// The palette above, in the order every theme lists its colours.
-const BASE: [Color; 13] = [FG, DIM, MUTED, ACCENT, PURPLE, CYAN, GREEN, RED, YELLOW, BG, PANEL, SEL, BORDER];
+const BASE: [Color; 14] = [FG, DIM, MUTED, ACCENT, PURPLE, CYAN, GREEN, RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA];
 
 /// A colour from its hex value.
 const fn hex(v: u32) -> Color {
@@ -54,15 +56,15 @@ const fn hex(v: u32) -> Color {
 }
 
 /// The themes: a name and, in [`BASE`]'s order (FG, DIM, MUTED, ACCENT, PURPLE, CYAN, GREEN,
-/// RED, YELLOW, BG, PANEL, SEL, BORDER), what each colour becomes. Everything is drawn in the
+/// RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA), what each colour becomes. Everything is drawn in the
 /// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
 /// view follows without knowing about themes.
-pub const THEMES: [(&str, [Color; 13]); 5] = [
+pub const THEMES: [(&str, [Color; 14]); 5] = [
     ("Night", BASE),
-    ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8)]),
-    ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080)]),
-    ("Amber", [hex(0xffb000), hex(0x8a6100), hex(0xc78a00), hex(0xffcc33), hex(0xff9e40), hex(0xffd27a), hex(0xe0c040), hex(0xff5a36), hex(0xffe066), hex(0x120c02), hex(0x22170a), hex(0x3b2a0c), hex(0x5a4214)]),
-    ("Forest", [hex(0xd6e8d8), hex(0x5f7d67), hex(0x93b19a), hex(0x6fd08c), hex(0xb39ddb), hex(0x7fd6c2), hex(0xa5d86f), hex(0xef6f6c), hex(0xe8c468), hex(0x0f1a14), hex(0x17261d), hex(0x23412e), hex(0x2f4a38)]),
+    ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8), hex(0xebebe6)]),
+    ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080), hex(0x111111)]),
+    ("Amber", [hex(0xffb000), hex(0x8a6100), hex(0xc78a00), hex(0xffcc33), hex(0xff9e40), hex(0xffd27a), hex(0xe0c040), hex(0xff5a36), hex(0xffe066), hex(0x120c02), hex(0x22170a), hex(0x3b2a0c), hex(0x5a4214), hex(0x1a1206)]),
+    ("Forest", [hex(0xd6e8d8), hex(0x5f7d67), hex(0x93b19a), hex(0x6fd08c), hex(0xb39ddb), hex(0x7fd6c2), hex(0xa5d86f), hex(0xef6f6c), hex(0xe8c468), hex(0x0f1a14), hex(0x17261d), hex(0x23412e), hex(0x2f4a38), hex(0x132019)]),
 ];
 
 thread_local! {
@@ -102,13 +104,18 @@ pub fn recolor(buf: &mut ratatui::buffer::Buffer) {
 // ------------------------------------------------------------------------------- motion
 
 thread_local! {
-    /// Motion is on unless CTRLPANEL_MOTION=off (or 0, no, false).
-    static MOTION: bool = !matches!(std::env::var("CTRLPANEL_MOTION").map(|v| v.to_ascii_lowercase()).as_deref(), Ok("off" | "0" | "no" | "false"));
+    /// Motion is on unless CTRLPANEL_MOTION=off (or 0, no, false), or Settings turned it off.
+    static MOTION: std::cell::Cell<bool> = std::cell::Cell::new(!matches!(std::env::var("CTRLPANEL_MOTION").map(|v| v.to_ascii_lowercase()).as_deref(), Ok("off" | "0" | "no" | "false")));
 }
 
 /// Whether small animations run (CTRLPANEL_MOTION=off turns them off).
 pub fn motion() -> bool {
-    MOTION.with(|m| *m)
+    MOTION.with(|m| m.get())
+}
+
+/// Turn the animations on or off (Settings).
+pub fn set_motion(on: bool) {
+    MOTION.with(|m| m.set(on));
 }
 
 /// One frame of easing from `from` toward `to`: a third of the distance each frame (about
@@ -118,6 +125,25 @@ pub fn ease(from: f64, to: f64) -> f64 {
         return to;
     }
     from + (to - from) / 3.0
+}
+
+/// Fade a drawn frame toward the background: `amount` 0 leaves it, 1 makes it the background.
+/// The backdrop behind an open dialog. Run it after [`recolor`] so it fades the theme's own
+/// colours.
+pub fn fade(buf: &mut ratatui::buffer::Buffer, amount: f64) {
+    let Color::Rgb(br, bg, bb) = THEMES[theme()].1[9] else { return };
+    let mix = |c: Color| match c {
+        Color::Rgb(r, g, b) => {
+            let m = |x: u8, y: u8| (x as f64 * (1.0 - amount) + y as f64 * amount).round() as u8;
+            Color::Rgb(m(r, br), m(g, bg), m(b, bb))
+        }
+        // the terminal's own colours have no value to fade; leave them
+        c => c,
+    };
+    for cell in &mut buf.content {
+        cell.fg = mix(cell.fg);
+        cell.bg = mix(cell.bg);
+    }
 }
 
 /// A style with only a foreground colour.
@@ -130,13 +156,40 @@ pub fn bold(c: Color) -> Style {
     Style::new().fg(c).add_modifier(Modifier::BOLD)
 }
 
+thread_local! {
+    /// The colour of the section on screen (see [`section_color`]).
+    static SECTION: std::cell::Cell<Color> = const { std::cell::Cell::new(ACCENT) };
+}
+
+/// Each section's own colour, by its place in the sidebar: it marks the section's sidebar
+/// entry, its tabs and the titles and headers of its panes, so it is plain where you are.
+pub fn section_color(i: usize) -> Color {
+    // Dashboard, Processes, Services, Startup, Logs, Network, Storage, Users, Packages,
+    // Security, Kernel, Clean-up, Tuning; then the apps
+    const C: [Color; 13] = [ACCENT, CYAN, GREEN, YELLOW, PURPLE, CYAN, GREEN, YELLOW, PURPLE, RED, ACCENT, GREEN, YELLOW];
+    C.get(i).copied().unwrap_or(CYAN)
+}
+
+/// Set the colour of the section being drawn.
+pub fn set_section(c: Color) {
+    SECTION.with(|s| s.set(c));
+}
+
+/// The colour of the section being drawn.
+pub fn section() -> Color {
+    SECTION.with(std::cell::Cell::get)
+}
+
 /// The rounded, bordered pane every view draws in. The focused pane has the accent colour on
 /// its border and title, so it is clear which pane the keys go to.
 pub fn block(title: &str, focused: bool) -> Block<'static> {
+    // the title is a label in the section's colour (filled when the pane has the focus)
+    let c = section();
+    let title_style = if focused { Style::new().fg(BG).bg(c).add_modifier(Modifier::BOLD) } else { Style::new().fg(c).bg(PANEL).add_modifier(Modifier::BOLD) };
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(fg(if focused { ACCENT } else { BORDER }))
-        .title(Span::styled(format!(" {title} "), bold(if focused { ACCENT } else { MUTED })))
+        .border_style(fg(if focused { c } else { BORDER }))
+        .title(Span::styled(format!(" {title} "), title_style))
         .style(Style::new().bg(BG).fg(FG))
 }
 
@@ -213,6 +266,8 @@ pub enum Hit {
     Filter,
     /// Open the About box.
     About,
+    /// The header's Settings label.
+    Settings,
     /// Put the cursor in this field of the open form.
     Field(usize),
     /// Choose option `.1` of field `.0` of the open form.
@@ -430,6 +485,8 @@ pub struct TableView {
     pub sort: Option<(usize, bool)>,
     /// The column names at the last render, for the sort keys and the toolbar.
     headers: Vec<String>,
+    /// Where the table was last drawn, to find the selected row on screen.
+    last_area: Rect,
 }
 
 impl TableView {
@@ -616,7 +673,8 @@ impl TableView {
         let rows: Vec<Row> = self
             .visible
             .iter()
-            .map(|&i| {
+            .enumerate()
+            .map(|(n, &i)| {
                 let r = &self.rows[i];
                 Row::new(r.cells.iter().enumerate().map(|(c, text)| {
                     let cell = Cell::from(text.clone());
@@ -625,20 +683,23 @@ impl TableView {
                         None => cell,
                     }
                 }))
-                .style(r.style)
+                // every other row a shade off, unless the view gave the row its own background
+                .style(if n % 2 == 1 && r.style.bg.is_none() { r.style.bg(ZEBRA) } else { r.style })
             })
             .collect();
         let table = Table::new(rows, widths.to_vec())
+            // the header: a band in the section's colour, the sorted column filled
             .header(Row::new(header.iter().enumerate().map(|(i, h)| match self.sort {
-                Some((c, d)) if c == i => Cell::from(format!("{h} {}", if d { "▼" } else { "▲" })).style(bold(ACCENT)),
+                Some((c, d)) if c == i => Cell::from(format!("{h} {}", if d { "▼" } else { "▲" })).style(Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD)),
                 _ => Cell::from(h.to_string()),
             }))
-            .style(bold(MUTED)))
+            .style(Style::new().fg(section()).bg(PANEL).add_modifier(Modifier::BOLD)))
             .block(block(&t, focused))
             .column_spacing(1)
             .row_highlight_style(Style::new().bg(SEL).add_modifier(Modifier::BOLD))
             .highlight_symbol("▌");
         f.render_stateful_widget(table, area, &mut self.state);
+        self.last_area = area;
         self.register_clicks(area, widths);
         // The scrollbar goes on the right border, between the top and bottom corners.
         if self.visible.len() > self.height && area.height > 3 {
@@ -674,6 +735,19 @@ impl TableView {
         for i in 0..shown {
             hit(Rect { x: inner.x, y: inner.y + 1 + i as u16, width: inner.width, height: 1 }, Hit::Row(id, off + i));
         }
+    }
+
+    /// Where the selected row is on screen (at the last render), and the bottom of the rows
+    /// area; None when no row is selected or it is scrolled out of view.
+    pub fn selected_rect(&self) -> Option<(Rect, u16)> {
+        let inner = self.last_area.inner(Margin { vertical: 1, horizontal: 1 });
+        let sel = self.state.selected()?;
+        let off = self.state.offset();
+        if sel < off || inner.height < 2 {
+            return None;
+        }
+        let y = inner.y + 1 + (sel - off) as u16;
+        (y < inner.y + inner.height).then_some((Rect { x: inner.x, y, width: inner.width, height: 1 }, inner.y + inner.height))
     }
 
     /// Select the row at this position among those shown; true if it was selected already.
@@ -880,5 +954,16 @@ mod tests {
         for (n, c) in THEMES {
             assert!(c.iter().enumerate().all(|(i, x)| i == 9 || *x != c[9]), "{n}");
         }
+    }
+
+    /// Fading mixes every colour toward the theme's background; 0 changes nothing.
+    #[test]
+    fn fade_toward_background() {
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 1, 1));
+        buf[(0, 0)].set_fg(Color::Rgb(200, 200, 200)).set_bg(BG);
+        fade(&mut buf, 0.0);
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(200, 200, 200));
+        fade(&mut buf, 1.0);
+        assert_eq!((buf[(0, 0)].fg, buf[(0, 0)].bg), (BG, BG));
     }
 }

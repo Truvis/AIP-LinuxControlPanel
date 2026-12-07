@@ -28,13 +28,14 @@ terminal escape sequences before it is drawn.
 | 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach | Enter: a file's rules and rotation, a rule, a program's facilities and destinations |
-| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status | set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
+| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture), and Enter drills into one process's connections | set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
 | 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history (a second tab) | fix one, fix a reviewed selection, roll back |
-| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each (kernel; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
+| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each and their kind, grouped as All, Check, Third-party and With Linux (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
+| + | Tuning | 39 common kernel settings in groups (memory, limits, network, security, crashes, CPU), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server), each citing the software's own advice and never lowering a limit; profiles: tuned's own (throughput-performance, latency-performance, network-latency, virtual-guest, balanced, powersave; the one `tuned-adm recommend` would pick is starred), kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d or a tmpfiles.d `w` line), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
 Screenshots of every section are in [screenshots/](screenshots/) (taken in the Ubuntu 26.10 test
@@ -238,11 +239,17 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 ## Keys
 
-Everywhere: `1` to `9`, `0`, `-`, `=` jump to sections (or click them), `Tab` cycles, `←` and `→`
+Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles, `←` and `→`
 step through a section's tabs (or click one; `v` also steps), `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End
-move (mouse wheel too), a click selects a row and a double click (or Enter) opens it, `R`
+move (mouse wheel too), a click selects a row (and shows its action bar right under it: the
+row's name and a button for each action; Esc hides it) and a double click (or Enter) opens it, `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
 quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest; remembered).
+`,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
+off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
+`~/.config/ctrlpanel/config`; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
+section has its own colour (its sidebar key, tabs, pane titles and table headers), and the
+latest message sits in a bordered status box in its level's colour (thick while it is new).
 Above every table a toolbar holds the filter box (click it or press `/`, type, Esc clears; each
 word must start a word somewhere, so `active` leaves out inactive), the section's on/off
 toggles (Failed only, All units, Problems only...), buttons for its actions, and the sort:
@@ -263,17 +270,30 @@ default route's interface file), Users › sudo rules (`e`), Startup items (F2).
 checked with the program's own checker (`rsyslogd -N1`, `visudo -c`, `logrotate -d`...), the
 program reloads, and the change can be rolled back. Kernel › sysctl: Enter changes a value,
 now and (Keep after reboot) at boot.
-In Kernel › Modules: Enter says why a module got its verdict, `f` (or the toggle) shows only
-third-party and suspicious ones, `b`/`u` block or unblock, `x` unloads, and the SHIPS WITH
-LINUX column says whether it came with the kernel; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
+In Tuning › Settings: Enter (or ✎ Change) changes the selected setting in a form (its choices
+as options; Keep after reboot writes `/etc/sysctl.d/99-zzz-ctrlpanel-custom.conf` or, for /sys
+settings, `/etc/tmpfiles.d/ctrlpanel-tuning.conf`), `i` shows its details and documentation, `c`
+shows only changed ones. Suggestions: Enter previews one, `a` applies all in one plan, `i` says
+why and whose advice. Profiles: Enter applies one, `n` saves the current values as a profile
+(`/etc/ctrlpanel/profiles/NAME.conf`, lines of `setting = value`), `e` edits a saved one, `x`
+deletes it, `i` lists its values against the current ones. In Network › Traffic: Enter drills
+into a process's connections, Esc goes back; rates need two samples (a second).
+In Kernel › Modules: Enter says why a module got its verdict; the group chips (with counts)
+show All, ⚠ Check (hidden, rootkit names, unknown files, odd taint), Third-party or With Linux
+(`a` `n` `t` `k`, or `f` steps through them); the KIND column says what a module is for (network
+driver, filesystem, graphics, storage, firewall...); `b`/`u` block or unblock, `x` unloads. A
+module ships with Linux when the kernel did not taint it out-of-tree (`O`: the loader sets it
+on any module without the intree mark that kbuild gives everything built inside the kernel
+tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
 `/etc/ld.so.preload` off. In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
 file, `x` removes a local one, `t` turns a `*-available` file on or off; `c` runs the app's
-check and `r` reloads it from any of its views. In Network › Interfaces: `s` sets the IPv4
-settings in a form (Tab or arrows move between fields; DHCP or static are options to click or
+check and `r` reloads it from any of its views. In Network › Interfaces: Enter (or a double click, or `s`) opens the
+settings window for any interface, also one nothing configures yet (filled in from what it
+has now), `i` shows the details; the IPv4 settings form (Tab or arrows move between fields; DHCP or static are options to click or
 step with ← and →, and the address fields show only for static; Ctrl-U clears a field; Enter or
 the Preview button previews; F2 or the Edit file button opens the file behind it instead), `e`
 edits the file behind the interface, `a` configures an unconfigured one, `x` removes a
-configuration, `u`/`d` bring it up or down, Enter shows the details; in Rules, `n` adds a
+configuration, `u`/`d` bring it up or down; in Rules, `n` adds a
 firewall rule, `e` edits the selected one (the same form, filled in from the rule; the old rule
 is deleted and the new one added as one change, kept or rolled back together) and `x` deletes one. In Users: `n` adds an account (in Groups, a group), `x`
 deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`

@@ -1,0 +1,401 @@
+//! Tuning: the kernel settings people change most, in one list with the value now, the
+//! default, what each does and where it is documented; suggestions for this machine, each
+//! with the advice it follows; and profiles (built-in and saved) that set many at once. Every
+//! change is previewed, recorded and can be rolled back.
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Rect};
+use ratatui::style::Color;
+use ratatui::text::Line;
+
+use crate::app::{Act, Field, Loader, Shared, View};
+use crate::engine::{Plan, Step};
+use crate::fsys::Root;
+use crate::security::Ctx;
+use crate::sys::tuning::{self as tn, Facts, Profile, Row, Suggestion, KNOBS};
+use crate::ui::*;
+
+/// The tabs.
+const SUBS: [&str; 3] = ["Settings", "Suggestions", "Profiles"];
+const SETTINGS: usize = 0;
+const SUGGEST: usize = 1;
+const PROFILES: usize = 2;
+
+/// What the section shows, read together in the background.
+#[derive(Default)]
+struct Data {
+    rows: Vec<Row>,
+    facts: Facts,
+    suggestions: Vec<Suggestion>,
+    profiles: Vec<Profile>,
+}
+
+/// The Tuning section.
+#[derive(Default)]
+pub struct Tuning {
+    sub: usize,
+    table: TableView,
+    loader: Loader<Data>,
+    data: Option<Data>,
+    /// Settings: only those changed from the default.
+    changed_only: bool,
+    /// The setting the open form changes.
+    editing: Option<usize>,
+    /// The profile the open form applies.
+    applying: Option<usize>,
+    family: Option<crate::distro::Family>,
+}
+
+/// A group's colour, so the list reads in bands.
+fn group_color(g: &str) -> Color {
+    match g {
+        "Memory" => GREEN,
+        "Limits" => YELLOW,
+        "Network" => CYAN,
+        "Security" => RED,
+        "Crashes" => PURPLE,
+        _ => ACCENT,
+    }
+}
+
+impl Tuning {
+    fn ctx(&self) -> Ctx {
+        Ctx::system(self.family.unwrap_or(crate::distro::Family::Other))
+    }
+
+    fn rows(&self) -> &[Row] {
+        self.data.as_ref().map_or(&[], |d| d.rows.as_slice())
+    }
+
+    /// Refill the table for the tab shown.
+    fn rebuild(&mut self) {
+        let Some(d) = &self.data else { return };
+        let rows = match self.sub {
+            SETTINGS => d
+                .rows
+                .iter()
+                .filter(|r| !self.changed_only || r.changed())
+                .map(|r| {
+                    let k = r.knob();
+                    let now = r.value.clone().unwrap_or_else(|| "not here".into());
+                    let boot = r.boot.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
+                    // on a systemd system its value is the one in effect unless something else sets one
+                    let default = if k.systemd.is_empty() { k.default.to_string() } else { format!("{} (systemd)", k.systemd) };
+                    TRow::new(r.knob.to_string(), vec![k.category.into(), k.name.into(), now, default, boot, k.about.into()])
+                        .color(0, group_color(k.category))
+                        .color(2, if r.value.is_none() { DIM } else if r.changed() { YELLOW } else { GREEN })
+                        .color(3, MUTED)
+                        .color(5, MUTED)
+                        .search(format!("{} {}", k.place(), k.values))
+                })
+                .collect(),
+            SUGGEST => d
+                .suggestions
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let k = &KNOBS[s.knob];
+                    let now = d.rows.iter().find(|r| r.knob == s.knob).and_then(|r| r.value.clone()).unwrap_or_default();
+                    TRow::new(i.to_string(), vec![k.category.into(), k.name.into(), now, s.want.clone(), s.why.clone()])
+                        .color(0, group_color(k.category))
+                        .color(2, YELLOW)
+                        .color(3, GREEN)
+                        .search(format!("{} {}", k.place(), s.source))
+                })
+                .collect(),
+            _ => d
+                .profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let differ = p.values.iter().filter(|(k, v)| d.rows.iter().find(|r| r.knob == *k).is_some_and(|r| r.value.as_deref().is_some_and(|now| now.split_whitespace().collect::<Vec<_>>() != v.split_whitespace().collect::<Vec<_>>()))).count();
+                    let kind = if p.path.is_some() { "saved" } else if p.name == tn::recommended(&d.facts) { "★ suggested" } else { "built-in" };
+                    let here = p.values.iter().filter(|(k, _)| d.rows.iter().any(|r| r.knob == *k && r.value.is_some())).count();
+                    let count = if here == p.values.len() { format!("{here} settings, {differ} differ") } else { format!("{here} of {} here, {differ} differ", p.values.len()) };
+                    TRow::new(i.to_string(), vec![p.name.clone(), kind.into(), count, p.about.clone()])
+                        .color(0, if differ == 0 { GREEN } else { FG })
+                        .color(1, if p.path.is_some() { CYAN } else if kind.starts_with('★') { YELLOW } else { MUTED })
+                        .color(2, if differ == 0 { GREEN } else { YELLOW })
+                        .search(p.source.clone())
+                })
+                .collect(),
+        };
+        self.table.set_rows(rows);
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        self.table.selected().and_then(|r| r.key.parse().ok())
+    }
+
+    /// The form that changes one setting.
+    fn setting_form(&mut self, knob: usize) -> Act {
+        let Some(row) = self.rows().iter().find(|r| r.knob == knob).cloned() else { return Act::None };
+        let k = row.knob();
+        let Some(now) = row.value.clone() else { return Act::info(format!("{} isn't on this system", k.name)) };
+        self.editing = Some(knob);
+        let hint = format!("now {now} · default {}{}", k.default, if k.systemd.is_empty() { String::new() } else { format!(" · systemd {}", k.systemd) });
+        let choices: Vec<&str> = row.choices.iter().map(String::as_str).collect();
+        let value = if choices.is_empty() { Field::new("Value", now.clone(), &format!("{hint}. {}", k.values)) } else { Field::choice("Value", &now, &choices, &format!("{hint}. {}", k.values)) };
+        Act::Form { title: format!(" {} ({}) ", k.name, k.place()), fields: vec![value, Field::check("Keep after reboot", true, "also set at boot (sysctl.d or tmpfiles.d)")], tag: "tuning-set" }
+    }
+
+    /// Details: what a setting does, its values, default, the file that sets it at boot, the doc.
+    fn setting_detail(&self, knob: usize) -> Act {
+        let Some(row) = self.rows().iter().find(|r| r.knob == knob) else { return Act::None };
+        let k = row.knob();
+        let mut lines = vec![
+            kv("Setting", k.place(), FG),
+            kv("Now", row.value.clone().unwrap_or_else(|| "not on this system".into()), if row.changed() { YELLOW } else { GREEN }),
+            kv("Kernel default", k.default, FG),
+        ];
+        if !k.systemd.is_empty() {
+            lines.push(kv("systemd sets", k.systemd, FG));
+        }
+        lines.push(kv("At boot", row.boot.as_ref().map_or("nothing sets it".to_string(), |(v, f)| format!("{v} (from {f})")), FG));
+        if !row.choices.is_empty() {
+            lines.push(kv("Takes", row.choices.join(", "), FG));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!("{}.", k.about)));
+        lines.push(Line::from(format!("Values: {}.", k.values)));
+        lines.push(Line::from(""));
+        lines.push(kv("Documented", k.doc, CYAN));
+        Act::Detail(k.name.to_string(), lines)
+    }
+
+    fn profile(&self, i: usize) -> Option<&Profile> {
+        self.data.as_ref().and_then(|d| d.profiles.get(i))
+    }
+}
+
+impl View for Tuning {
+    fn name(&self) -> &'static str {
+        "Tuning"
+    }
+
+    fn activate(&mut self, sh: &Shared) {
+        let family = sh.distro.family;
+        self.family = Some(family);
+        self.loader.start(move || {
+            let ctx = Ctx::system(family);
+            let rows = tn::read(&ctx);
+            let facts = Facts::gather(&Root::default());
+            let suggestions = tn::suggest(&rows, &facts);
+            let profiles = tn::profiles(&ctx);
+            Data { rows, facts, suggestions, profiles }
+        });
+    }
+
+    fn poll(&mut self, _sh: &Shared) {
+        if let Some(d) = self.loader.poll() {
+            self.data = Some(d);
+            self.rebuild();
+        }
+    }
+
+    fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+        let busy = if self.loader.busy() { format!(" {}", spinner()) } else { String::new() };
+        match self.sub {
+            SETTINGS => self.table.render(
+                f,
+                area,
+                &format!("Common kernel settings: now, the default, what each does (Enter: change · i: details){busy}"),
+                &["GROUP", "SETTING", "NOW", "DEFAULT", "AT BOOT", "WHAT IT DOES"],
+                &[Constraint::Length(8), Constraint::Length(26), Constraint::Length(13), Constraint::Length(18), Constraint::Length(9), Constraint::Min(20)],
+                true,
+            ),
+            SUGGEST => {
+                let n = self.data.as_ref().map_or(0, |d| d.suggestions.len());
+                let title = if let Some(d) = self.data.as_ref().filter(|_| n == 0) {
+                    let kind = if d.facts.virt.is_some() { "a VM or container" } else if d.facts.battery { "a laptop" } else if d.facts.graphical { "a desktop" } else { "a server" };
+                    format!("Suggestions: nothing to suggest for {kind} running what runs here (rules cover Redis, PostgreSQL, MongoDB, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, laptops, servers){busy}")
+                } else { format!("Suggestions for this machine, each from the software's own advice (Enter: preview · a: all · i: source){busy}") };
+                self.table.render(f, area, &title, &["GROUP", "SETTING", "NOW", "SUGGESTED", "WHY"], &[Constraint::Length(8), Constraint::Length(26), Constraint::Length(12), Constraint::Length(12), Constraint::Min(30)], true)
+            }
+            _ => self.table.render(
+                f,
+                area,
+                &format!("Profiles: many settings at once (Enter: apply · n: save current · e: edit · x: delete · i: values){busy}"),
+                &["PROFILE", "KIND", "SETTINGS", "FOR"],
+                &[Constraint::Length(24), Constraint::Length(12), Constraint::Length(24), Constraint::Min(30)],
+                true,
+            ),
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        match (self.sub, k.code) {
+            (SETTINGS, KeyCode::Enter | KeyCode::Char('e')) => match self.selected_index() {
+                Some(i) => self.setting_form(i),
+                None => Act::info("select a setting to change it"),
+            },
+            (SETTINGS, KeyCode::Char('i')) => self.selected_index().map_or(Act::None, |i| self.setting_detail(i)),
+            (SETTINGS, KeyCode::Char('c')) => {
+                self.changed_only = !self.changed_only;
+                self.rebuild();
+                Act::None
+            }
+            (SUGGEST, KeyCode::Enter) => {
+                let Some(s) = self.selected_index().and_then(|i| self.data.as_ref()?.suggestions.get(i).cloned()) else { return Act::info("nothing to suggest") };
+                Act::plan(tn::set_many_plan(&self.ctx(), self.rows(), &[(s.knob, s.want.clone())], true, &format!("Set {} = {} (now and at boot)", KNOBS[s.knob].name, s.want)))
+            }
+            (SUGGEST, KeyCode::Char('a')) => {
+                let Some(d) = &self.data else { return Act::None };
+                if d.suggestions.is_empty() {
+                    return Act::info("nothing to suggest");
+                }
+                let changes: Vec<(usize, String)> = d.suggestions.iter().map(|s| (s.knob, s.want.clone())).collect();
+                Act::plan(tn::set_many_plan(&self.ctx(), &d.rows, &changes, true, &format!("Apply {} tuning suggestions (now and at boot)", changes.len())))
+            }
+            (SUGGEST, KeyCode::Char('i')) => {
+                let Some(s) = self.selected_index().and_then(|i| self.data.as_ref()?.suggestions.get(i)) else { return Act::None };
+                let mut a = self.setting_detail(s.knob);
+                if let Act::Detail(_, lines) = &mut a {
+                    lines.insert(0, Line::from(""));
+                    lines.insert(0, kv("Advice from", s.source.clone(), CYAN));
+                    lines.insert(0, kv("Why", s.why.clone(), FG));
+                    lines.insert(0, kv("Suggested", s.want.clone(), GREEN));
+                }
+                a
+            }
+            (PROFILES, KeyCode::Enter) => {
+                let Some((i, p)) = self.selected_index().and_then(|i| self.profile(i).map(|p| (i, p.clone()))) else { return Act::info("select a profile to apply it") };
+                self.applying = Some(i);
+                Act::Form { title: format!(" Apply profile {} ", p.name), fields: vec![Field::check("Keep after reboot", true, &format!("{}; {} settings", p.about, p.values.len()))], tag: "tuning-apply" }
+            }
+            (PROFILES, KeyCode::Char('n')) => {
+                if self.data.is_none() {
+                    return Act::None;
+                }
+                Act::Form {
+                    title: " Save the current values as a profile ".into(),
+                    fields: vec![Field::new("Name", "", "letters, digits, - and _; saved in /etc/ctrlpanel/profiles"), Field::new("What it is for", "", "a line of description")],
+                    tag: "tuning-save",
+                }
+            }
+            (PROFILES, KeyCode::Char('e')) => match self.selected_index().and_then(|i| self.profile(i)) {
+                Some(Profile { path: Some(p), .. }) => Act::Edit { path: p.clone(), initial: None },
+                Some(p) => Act::info(format!("{} is built in: n saves the current values as a profile you can edit", p.name)),
+                None => Act::info("select a profile"),
+            },
+            (PROFILES, KeyCode::Char('x')) => match self.selected_index().and_then(|i| self.profile(i)) {
+                Some(Profile { path: Some(path), name, .. }) => {
+                    let mut plan = Plan::new(format!("Delete tuning profile {name}"), "tuning");
+                    plan.steps.push(Step::Remove { path: path.clone() });
+                    Act::Confirm(plan)
+                }
+                Some(p) => Act::info(format!("{} is built in and can't be deleted", p.name)),
+                None => Act::info("select a profile"),
+            },
+            (PROFILES, KeyCode::Char('i')) => {
+                let Some(p) = self.selected_index().and_then(|i| self.profile(i)) else { return Act::None };
+                let mut lines = vec![kv("For", p.about.clone(), FG)];
+                if !p.source.is_empty() {
+                    lines.push(kv("Values from", p.source.clone(), CYAN));
+                }
+                if let Some(path) = &p.path {
+                    lines.push(kv("File", path.clone(), FG));
+                }
+                lines.push(Line::from(""));
+                for (k, v) in &p.values {
+                    let now = self.rows().iter().find(|r| r.knob == *k).and_then(|r| r.value.clone()).unwrap_or_else(|| "not here".into());
+                    let same = now.split_whitespace().eq(v.split_whitespace());
+                    lines.push(kvw(KNOBS[*k].name, format!("{v}   (now {now})"), 30, if same { GREEN } else { YELLOW }));
+                }
+                if !p.unknown.is_empty() {
+                    lines.push(kv("Unknown", p.unknown.join(", "), YELLOW));
+                }
+                Act::Detail(format!("Profile {}", p.name), lines)
+            }
+            (_, code) => {
+                self.table.nav(code);
+                let _ = sh;
+                Act::None
+            }
+        }
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        match self.sub {
+            SETTINGS => vec![("Enter", "change"), ("i", "details"), ("c", "changed only")],
+            SUGGEST => vec![("Enter", "preview"), ("a", "apply all"), ("i", "why")],
+            _ => vec![("Enter", "apply"), ("n", "save current"), ("e", "edit"), ("x", "delete"), ("i", "values")],
+        }
+    }
+
+    fn table(&mut self) -> Option<&mut TableView> {
+        Some(&mut self.table)
+    }
+
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        self.table = TableView::default();
+        self.rebuild();
+        Act::None
+    }
+
+    fn tab_note(&self, _sh: &Shared) -> String {
+        match &self.data {
+            Some(d) => {
+                let changed = d.rows.iter().filter(|r| r.changed()).count();
+                format!("{changed} changed · {} suggested · {} profiles", d.suggestions.len(), d.profiles.len())
+            }
+            None => String::new(),
+        }
+    }
+
+    fn chips(&self) -> Vec<Chip> {
+        match self.sub {
+            SETTINGS => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::button("✎ Change", KeyCode::Char('e')), Chip::button("ⓘ Details", KeyCode::Char('i'))],
+            SUGGEST => vec![Chip::button("▶ Preview", KeyCode::Enter), Chip::button("▶▶ Apply all", KeyCode::Char('a')), Chip::button("ⓘ Why", KeyCode::Char('i'))],
+            _ => vec![
+                Chip::button("▶ Apply", KeyCode::Enter),
+                Chip::button("💾 Save current", KeyCode::Char('n')),
+                Chip::button("✎ Edit", KeyCode::Char('e')),
+                Chip::button("✗ Delete", KeyCode::Char('x')),
+                Chip::button("ⓘ Values", KeyCode::Char('i')),
+            ],
+        }
+    }
+
+    fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        let keep = |i: usize| values.get(i).is_some_and(|v| v == "yes");
+        match tag {
+            "tuning-set" => {
+                let knob = self.editing.ok_or("no setting")?;
+                let row = self.rows().iter().find(|r| r.knob == knob).cloned().ok_or("no setting")?;
+                tn::set_plan(&self.ctx(), &row, values.first().map(String::as_str).unwrap_or(""), keep(1)).map(Act::Confirm)
+            }
+            "tuning-apply" => {
+                let p = self.applying.and_then(|i| self.profile(i)).cloned().ok_or("no profile")?;
+                tn::apply_profile_plan(&self.ctx(), self.rows(), &p, keep(0)).map(Act::Confirm)
+            }
+            "tuning-save" => {
+                let name = values.first().cloned().unwrap_or_default();
+                if self.data.as_ref().is_some_and(|d| d.profiles.iter().any(|p| p.name == name && p.path.is_none())) {
+                    return Err(format!("{name} is a built-in profile's name: pick another"));
+                }
+                tn::save_profile_plan(self.rows(), &name, values.get(1).map(String::as_str).unwrap_or("")).map(Act::Confirm)
+            }
+            _ => Ok(Act::None),
+        }
+    }
+
+    fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
+        Act::Confirm(crate::sys::confedit::plan(path, &content, existed))
+    }
+
+    fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
+        let n = self.data.as_ref()?.suggestions.len();
+        (n > 0).then(|| (n.to_string(), YELLOW))
+    }
+}

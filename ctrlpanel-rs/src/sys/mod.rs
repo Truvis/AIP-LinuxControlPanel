@@ -22,6 +22,10 @@ pub mod hw;
 pub mod suspect;
 // Where logs go and what goes into them: journald, rsyslog or syslog-ng, auditd, logrotate.
 pub mod logging;
+// Which processes use the network, and how much (TCP byte counters via sock_diag).
+pub mod traffic;
+// Common kernel settings, curated: value now, default, what each does; set by plan.
+pub mod tuning;
 // Kernel modules: loaded, loadable, and the configuration that decides it.
 pub mod modules;
 // Interfaces, addresses, routes, DNS and listening sockets.

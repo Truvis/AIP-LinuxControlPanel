@@ -332,6 +332,10 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
 
 /// The header's About label (A, or a click, opens it).
 const ABOUT_LABEL: &str = " About ";
+/// The header's Settings label, just left of About.
+const SETTINGS_LABEL: &str = " ⚙ Settings ";
+/// The tag of the Settings form, which the App answers itself.
+const SETTINGS_TAG: &str = "settings";
 
 /// The About heading and its lines (version, copyright, website, GitHub, issues), shared by the
 /// About dialog and the end of the help.
@@ -423,6 +427,11 @@ pub struct App {
     /// Where the tab underline is drawn now (x, width) and for which section: it slides to the
     /// current tab.
     tab_line: std::cell::Cell<(f64, f64, usize)>,
+    /// The selected row's action bar is showing: after a row was clicked or moved to, until Esc
+    /// or another section or tab.
+    context: bool,
+    /// When the open dialog appeared, for the fading backdrop.
+    dialog_since: std::cell::Cell<Option<Instant>>,
     /// The last click on a table row (table, row, when), to tell a double click.
     last_click: Option<(usize, usize, Instant)>,
     /// First sidebar row shown when the sections don't fit.
@@ -491,7 +500,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, context: false, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -512,13 +521,18 @@ impl App {
     /// Draw and handle events until the person quits. A terminal that went away returns an
     /// error; ratatui still restores what it can, and `main_loop` lets a running change finish.
     fn event_loop(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
-        // The colour theme: CTRLPANEL_THEME, else the one saved last time.
-        if let Some(i) = std::env::var("CTRLPANEL_THEME").ok().or_else(|| theme_file().and_then(|p| std::fs::read_to_string(p).ok())).and_then(|n| theme_named(&n)) {
+        // The saved settings; CTRLPANEL_THEME and CTRLPANEL_MOTION win over them.
+        let cfg = Config::load();
+        if let Some(i) = std::env::var("CTRLPANEL_THEME").ok().and_then(|n| theme_named(&n)).or_else(|| theme_named(&cfg.theme)) {
             set_theme(i);
         }
-        // Start on the dashboard with one start-up message: read-only, a change that was cut off,
-        // or the dry run (set last, so it wins).
-        self.switch(0);
+        if std::env::var_os("CTRLPANEL_MOTION").is_none() {
+            set_motion(cfg.motion);
+        }
+        // Start on the chosen section (the Dashboard unless Settings says otherwise) with one
+        // start-up message: read-only, a change that was cut off, or the dry run (set last, so it
+        // wins).
+        self.switch(cfg.start_index().min(self.views.len() - 1));
         // The package check and the hardening audit start now, in the background, so their
         // figures (the Dashboard's, the sidebar badges) are there without visiting them first.
         for i in [crate::views::PACKAGES, crate::views::SECURITY] {
@@ -619,6 +633,7 @@ impl App {
     fn switch(&mut self, i: usize) {
         self.cur = i;
         self.filtering = false;
+        self.context = false;
         if !self.activated[i] {
             self.activated[i] = true;
             self.views[i].activate(&self.sh);
@@ -873,13 +888,14 @@ impl App {
             }
             return;
         }
-        // 1-9, 0, - and = jump to the first twelve sections, which are the fixed ones; apps are
+        // 1-9, 0, -, = and + jump to the fixed sections; apps are
         // reached with Tab or a click.
         let idx = match k.code {
             KeyCode::Char(c @ '1'..='9') => Some(c as usize - '1' as usize),
             KeyCode::Char('0') => Some(9),
             KeyCode::Char('-') => Some(10),
             KeyCode::Char('=') => Some(11),
+            KeyCode::Char('+') => Some(crate::views::TUNING),
             _ => None,
         };
         if let Some(i) = idx
@@ -895,6 +911,7 @@ impl App {
             KeyCode::Left | KeyCode::Right | KeyCode::Char('v') if tabs > 1 => {
                 let t = self.views[self.cur].tab();
                 let next = if k.code == KeyCode::Left { (t + tabs - 1) % tabs } else { (t + 1) % tabs };
+                self.context = false;
                 let a = self.views[self.cur].set_tab(next, &self.sh);
                 self.handle(a);
                 return;
@@ -918,10 +935,12 @@ impl App {
                 self.dialog = Some(Dialog::Help { pane });
             }
             KeyCode::Char('A') => self.open_about(),
+            KeyCode::Char(',') => self.open_settings(),
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
                 let name = THEMES[theme()].0;
-                match save_theme(name) {
+                let cfg = Config { theme: name.into(), ..Config::load() };
+                match cfg.save() {
                     Ok(p) => self.set_status(format!("theme: {name} (T for the next; saved in {p})"), Level::Info),
                     Err(e) => self.set_status(format!("theme: {name} (not saved: {e})"), Level::Warn),
                 }
@@ -937,7 +956,9 @@ impl App {
                 self.views[self.cur].activate(&self.sh);
                 self.set_status(format!("refreshing {}", self.views[self.cur].name()), Level::Info);
             }
-            // Esc first clears an active filter; otherwise the view gets it.
+            // Esc first hides the row's action bar, then clears an active filter; otherwise the
+            // view gets it.
+            KeyCode::Esc if self.context => self.context = false,
             KeyCode::Esc => {
                 if let Some(t) = self.views[self.cur].table()
                     && !t.filter.is_empty()
@@ -952,6 +973,9 @@ impl App {
             // Anything else goes to the view. An action it advertises that did nothing because its
             // list is empty, or no row is selected, says so, rather than look like a dead key.
             _ => {
+                if matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k')) && self.views[self.cur].table().is_some() {
+                    self.context = true;
+                }
                 let v = &mut self.views[self.cur];
                 let advertised = v.hints().iter().flat_map(|(h, _)| h.split('/')).filter_map(hint_key).any(|c| c == k.code);
                 // an on/off toggle changes what is shown even with nothing selected; a button doesn't
@@ -1066,7 +1090,11 @@ impl App {
                     // The trimmed values go to the view that asked, which returns what to do next, or
                     // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
-                        let values = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
+                        let values: Vec<String> = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
+                        if tag == SETTINGS_TAG {
+                            self.apply_settings(&values);
+                            return;
+                        }
                         match self.views[self.origin].form(tag, values, &self.sh) {
                             Ok(a) => {
                                 self.handle(a);
@@ -1124,6 +1152,7 @@ impl App {
             ("?", "this help"),
             ("A", "about ctrlpanel (or click About in the header)"),
             ("T", "next colour theme (Night, Day, High contrast, Amber, Forest)"),
+            (",", "settings: theme, animations, the section to open at (or click Settings in the header)"),
             ("q / Ctrl-C", "quit"),
         ] {
             v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
@@ -1171,6 +1200,7 @@ impl App {
             }
             Hit::Tab(i) if self.dialog.is_none() && i < self.views[cur].tabs().len() => {
                 self.filtering = false;
+                self.context = false;
                 let a = self.views[cur].set_tab(i, &self.sh);
                 self.handle(a);
             }
@@ -1181,6 +1211,7 @@ impl App {
                     _ => return,
                 };
                 self.filtering = false;
+                self.context = true;
                 let now = Instant::now();
                 let double = again && self.last_click.is_some_and(|(i, p, t)| i == id && p == pos && now.duration_since(t) < Duration::from_millis(500));
                 self.last_click = if double { None } else { Some((id, pos, now)) };
@@ -1199,6 +1230,7 @@ impl App {
             }
             Hit::Filter if self.dialog.is_none() && self.views[cur].table().is_some() => self.filtering = true,
             Hit::About if self.dialog.is_none() => self.open_about(),
+            Hit::Settings if self.dialog.is_none() => self.open_settings(),
             Hit::Field(i) => {
                 if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
                     && i < fields.len()
@@ -1226,6 +1258,39 @@ impl App {
         self.dialog = Some(Dialog::About);
     }
 
+    /// Open Settings: the panel's own defaults, kept for next time. Its form is answered here,
+    /// not by a view (the tag "settings").
+    fn open_settings(&mut self) {
+        let c = Config::load();
+        let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
+        let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
+        let fields = vec![
+            Field::choice("Colour theme", THEMES[theme()].0, &themes, "the colours of every screen (T also cycles them)"),
+            Field::check("Animations", motion(), "sliding tab underline, easing gauges, the fade behind windows"),
+            Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts"),
+        ];
+        self.origin = self.cur;
+        self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
+    }
+
+    /// Apply and save what the Settings form holds.
+    fn apply_settings(&mut self, values: &[String]) {
+        let get = |i: usize| values.get(i).cloned().unwrap_or_default();
+        let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}", get(0), get(1), get(2)));
+        if get(1).is_empty() {
+            c.motion = motion();
+        }
+        if let Some(i) = theme_named(&c.theme) {
+            set_theme(i);
+        }
+        set_motion(c.motion);
+        let what = format!("theme {}, animations {}, opens at {}", c.theme, if c.motion { "on" } else { "off" }, c.start);
+        match c.save() {
+            Ok(p) => self.set_status(format!("settings saved: {what} ({p})"), Level::Ok),
+            Err(e) => self.set_status(format!("settings applied, not saved: {e}"), Level::Warn),
+        }
+    }
+
     // --------------------------------------------------------------------------- drawing
 
     /// Draw one frame: header, sidebar, the current view, status and key hints, then the dialog.
@@ -1238,11 +1303,15 @@ impl App {
             f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
             return;
         }
-        // Everything drawn below registers what a click on it does.
+        // Everything drawn below registers what a click on it does, and takes the colour of the
+        // section on screen.
         clear_hits();
+        set_section(section_color(self.cur));
         // Rows: the header (a padded bar), the body, the status line, the key hints (padded too).
         // The body is a 22-column sidebar, a one-column gutter and the view.
-        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        // The status line is a bordered box when the terminal has the rows for it.
+        let sh_rows = if area.height >= 24 { 3 } else { 1 };
+        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(3)]).areas(area);
         let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
         self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
@@ -1260,18 +1329,60 @@ impl App {
             main = rest;
         }
         self.views[self.cur].draw(f, main, &self.sh);
+        if self.context && self.dialog.is_none() {
+            self.draw_context(f, main);
+        }
         self.draw_status(f, status);
         // A dialog takes every click: one that only shows something closes on a click beside it,
         // one that waits for an answer ignores it.
         if let Some(d) = &self.dialog {
+            // The view behind fades toward the background, over a fifth of a second (at once with
+            // motion off): the theme first, so the fade is of the colours on screen.
+            let since = self.dialog_since.get().unwrap_or_else(Instant::now);
+            self.dialog_since.set(Some(since));
+            let t = if motion() { (since.elapsed().as_secs_f64() / 0.2).min(1.0) } else { 1.0 };
+            recolor(f.buffer_mut());
+            fade(f.buffer_mut(), 0.55 * t);
             clear_hits();
             let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. } | Dialog::About);
             hit(area, if shows { Hit::Close } else { Hit::Inert });
             self.draw_dialog(f, area);
         }
+        if self.dialog.is_none() {
+            self.dialog_since.set(None);
+        }
         self.draw_hints(f, hints);
-        // the colour theme, over everything drawn
+        // the colour theme, over everything drawn (the faded backdrop has its colours already)
         recolor(f.buffer_mut());
+    }
+
+    /// The selected row's action bar: just under the row (above it near the bottom), the row's
+    /// name and a button for each of the section's keys. Every button is clickable.
+    fn draw_context(&mut self, f: &mut Frame, main: Rect) {
+        let hints = self.views[self.cur].hints();
+        let Some(t) = self.views[self.cur].table() else { return };
+        let Some((row, bottom)) = t.selected_rect() else { return };
+        let name = t.selected().map(|r| r.key.trim_start_matches("unit:").to_string()).unwrap_or_default();
+        if hints.is_empty() {
+            return;
+        }
+        let y = if row.y + 1 < bottom { row.y + 1 } else { row.y.saturating_sub(1) };
+        let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::styled(format!(" ▶ {} ", crate::util::ellipsize(&name, 28)), Style::new().fg(BG).bg(PURPLE).add_modifier(Modifier::BOLD)), None), (Span::raw(" "), None)];
+        for (k, d) in hints {
+            let ks: Vec<&str> = k.split('/').collect();
+            let ds: Vec<&str> = d.split('/').collect();
+            let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
+            for (k, d) in pairs {
+                let Some(code) = hint_key(k) else { continue };
+                parts.push((Span::styled(format!(" {d} "), Style::new().fg(BG).bg(CYAN).add_modifier(Modifier::BOLD)), Some(Hit::Key(code))));
+                parts.push((Span::styled(format!("{k} "), Style::new().fg(MUTED).bg(PANEL)), Some(Hit::Key(code))));
+            }
+        }
+        parts.push((Span::styled(" Esc hides ", Style::new().fg(DIM).bg(PANEL)), Some(Hit::Key(KeyCode::Esc))));
+        let w: u16 = parts.iter().map(|(s, _)| s.width() as u16).sum::<u16>().min(main.width.saturating_sub(4));
+        let r = Rect { x: row.x + 2, y, width: w.min(main.x + main.width - row.x - 2), height: 1 };
+        f.render_widget(Clear, r);
+        clickable_line(f, r, parts, Style::new().bg(PANEL));
     }
 
     /// The section's tabs, three rows: filled tab boxes two rows tall (the current one bright
@@ -1288,7 +1399,7 @@ impl App {
         let (mut x, mut under) = (1usize, (0usize, 0usize));
         for (i, n) in v.tabs().iter().enumerate() {
             let (text, style) = if i == cur {
-                (format!(" ▸ {n}  "), Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD))
+                (format!(" ▸ {n}  "), Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD))
             } else {
                 (format!("   {n}  "), Style::new().fg(FG).bg(SEL))
             };
@@ -1318,7 +1429,7 @@ impl App {
         let (ux, uw) = (under.0.min(w), under.1.min(w.saturating_sub(under.0)));
         let line = Line::from(vec![
             Span::styled("─".repeat(ux), fg(BORDER)),
-            Span::styled("━".repeat(uw), fg(ACCENT)),
+            Span::styled("━".repeat(uw), fg(section())),
             Span::styled("─".repeat(w.saturating_sub(ux + uw)), fg(BORDER)),
         ]);
         f.render_widget(Paragraph::new(line), rule);
@@ -1360,7 +1471,8 @@ impl App {
                 parts.push((Span::raw(" "), None));
             }
         }
-        clickable_line(f, area, parts, Style::new());
+        // a band of its own, so the tools read as one area apart from the list
+        clickable_line(f, area, parts, Style::new().bg(PANEL));
     }
 
     /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
@@ -1381,6 +1493,8 @@ impl App {
         }
         spans.push(Span::styled(format!("  {kernel}  up {up}"), fg(MUTED)));
         let right = vec![
+            Span::styled(SETTINGS_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
+            Span::raw(" "),
             Span::styled(ABOUT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
             Span::raw(" "),
             if self.sh.dry_run { Span::styled(" DRY RUN ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)) } else { Span::raw("") },
@@ -1389,8 +1503,10 @@ impl App {
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
         let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
-        // The About label is the first thing on the right.
-        hit(Rect { x: r.x, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width), height: 1 }, Hit::About);
+        // The Settings and About labels are the first things on the right.
+        let sw = SETTINGS_LABEL.chars().count() as u16;
+        hit(Rect { x: r.x, y: r.y, width: sw.min(r.width), height: 1 }, Hit::Settings);
+        hit(Rect { x: r.x + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(sw + 1)), height: 1 }, Hit::About);
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
         f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
     }
@@ -1398,7 +1514,7 @@ impl App {
     /// The section list with each one's key and badge, scrolled to keep the current section in
     /// view; the discovered apps follow an "Apps" separator.
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        const KEYS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+        const KEYS: [&str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+"];
         let w = area.width.saturating_sub(2) as usize;
         let rows = self.side_rows();
         let height = area.height.saturating_sub(2) as usize;
@@ -1426,7 +1542,9 @@ impl App {
                 };
                 let v = &self.views[i];
                 let sel = i == self.cur;
-                let base = if sel { Style::new().bg(SEL).fg(FG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
+                // the current section filled with its colour; the others with their key in it
+                let sc = section_color(i);
+                let base = if sel { Style::new().bg(sc).fg(BG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
                 let badge = v.badge(&self.sh);
                 let bw = badge.as_ref().map_or(0, |(b, _)| b.chars().count() + 1);
                 // The label's room: the width minus the key column and the badge. A longer label is cut, with
@@ -1434,8 +1552,9 @@ impl App {
                 let room = w.saturating_sub(4 + bw);
                 let full = v.label();
                 let label: String = if full.chars().count() > room && room > 1 { full.chars().take(room - 1).chain(['…']).collect() } else { full.chars().take(room).collect() };
-                let name = format!(" {} {label}", KEYS.get(i).unwrap_or(&" "));
-                let mut spans = vec![Span::styled(name.clone(), base)];
+                let key = format!(" {} ", KEYS.get(i).unwrap_or(&" "));
+                let name = format!("{key}{label}");
+                let mut spans = vec![Span::styled(key, if sel { base } else { bold(sc) }), Span::styled(label.clone(), base)];
                 let pad = w.saturating_sub(name.chars().count() + bw);
                 spans.push(Span::styled(" ".repeat(pad), base));
                 if let Some((b, c)) = badge {
@@ -1451,6 +1570,15 @@ impl App {
 
     /// The status line: help while filtering, else the last message, dimmed after 12 seconds.
     fn draw_status(&self, f: &mut Frame, area: Rect) {
+        // The box's colour: the filter's, the message's level, or dim with nothing to say.
+        let (edge, fresh) = if self.filtering {
+            (ACCENT, false)
+        } else {
+            match &self.status {
+                Some((_, l, t)) if t.elapsed() <= Duration::from_secs(12) => (if *l == Level::Info { ACCENT } else { l.color() }, t.elapsed() < Duration::from_millis(700)),
+                _ => (DIM, false),
+            }
+        };
         let line = if self.filtering {
             Line::from(vec![Span::styled(" filter: ", bold(ACCENT)), Span::styled("type to narrow the list, Enter keeps it, Esc clears", fg(MUTED))])
         } else {
@@ -1468,10 +1596,23 @@ impl App {
                     };
                     Line::from(Span::styled(format!(" {s} "), style))
                 }
-                None => Line::from(""),
+                None => Line::from(Span::styled(" ready ", fg(DIM))),
             }
         };
-        f.render_widget(Paragraph::new(line).style(Style::new().bg(BG)), area);
+        if area.height < 3 {
+            f.render_widget(Paragraph::new(line).style(Style::new().bg(BG)), area);
+            return;
+        }
+        // A rounded box in the message's colour, thick while the message is new, with the
+        // message inside.
+        let block = Block::bordered()
+            .border_type(if fresh { BorderType::Thick } else { BorderType::Rounded })
+            .border_style(fg(edge))
+            .title(Span::styled(" status ", if edge == DIM { fg(DIM) } else { Style::new().fg(BG).bg(edge).add_modifier(Modifier::BOLD) }))
+            .style(Style::new().bg(BG));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(line).style(Style::new().bg(BG)), inner);
     }
 
     /// The bottom bar: the keys that work right now (the dialog's, or the view's and the global
@@ -1483,8 +1624,8 @@ impl App {
             Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
-            Some(Dialog::Form { edit, .. }) => {
-                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", "preview")];
+            Some(Dialog::Form { edit, tag, .. }) => {
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if *tag == SETTINGS_TAG { "save" } else { "preview" })];
                 if *edit {
                     h.push(("F2", "edit the file"));
                 }
@@ -1499,19 +1640,24 @@ impl App {
                 h
             }
         };
-        // Each key is clickable. A hint for several keys ("s/x/r", "start/stop/restart") is shown
-        // as one hint per key when its words split the same way. Two columns of padding first.
-        let mut parts = vec![(Span::raw("  "), None)];
+        // A padded bar: the keys on its middle row as filled key caps, the section's own bright,
+        // help and quit quieter. Each key is clickable. A hint for several keys ("s/x/r",
+        // "start/stop/restart") is shown as one hint per key when its words split the same way.
+        f.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
+        let area = Rect { x: area.x + 1, y: area.y + area.height / 2, width: area.width.saturating_sub(2), height: 1 };
+        let mut parts = vec![(Span::raw(" "), None)];
         for (k, d) in hints {
             let ks: Vec<&str> = k.split('/').collect();
             let ds: Vec<&str> = d.split('/').collect();
             let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
             for (k, d) in pairs {
                 let h = hint_key(k).map(Hit::Key);
+                let quiet = matches!(k, "?" | "q") && self.dialog.is_none();
                 if !k.is_empty() {
-                    parts.push((Span::styled(format!(" {k} "), Style::new().fg(BG).bg(MUTED)), h.clone()));
+                    let cap = if quiet { Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD) } else { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) };
+                    parts.push((Span::styled(format!(" {k} "), cap), h.clone()));
                 }
-                parts.push((Span::styled(format!(" {d}  "), fg(MUTED)), h));
+                parts.push((Span::styled(format!(" {d}   "), if quiet { fg(MUTED) } else { fg(FG) }), h));
             }
         }
         clickable_line(f, area, parts, Style::new().bg(PANEL));
@@ -1574,7 +1720,7 @@ impl App {
                 hit(big, Hit::Inert);
             }
             Some(Dialog::About) => draw_about(f, area),
-            Some(Dialog::Form { title, fields, focus, error, edit, .. }) => {
+            Some(Dialog::Form { title, fields, focus, error, edit, tag }) => {
                 // A centred card: each field a label above an input box (a dark well, lit when it
                 // has the focus); options as pills, a yes/no field as a checkbox; the focused
                 // field's hint right under its box. Hidden fields leave no space.
@@ -1630,7 +1776,8 @@ impl App {
                 }
                 let h = (text.len() as u16 + 4).min(area.height);
                 let r = area.centered(Constraint::Length(w), Constraint::Length(h));
-                let mut buttons = vec![("Enter  Preview", KeyCode::Enter, ACCENT)];
+                // Settings saves at once; everything else is previewed before it changes anything.
+                let mut buttons = vec![(if *tag == SETTINGS_TAG { "Enter  Save" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }
@@ -1732,20 +1879,97 @@ fn dialog_buttons(f: &mut Frame, r: Rect, title: &str, text: Vec<Line>, scroll: 
     clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
 }
 
-/// Where the chosen theme is kept: $XDG_CONFIG_HOME/ctrlpanel/theme, or ~/.config/ctrlpanel/theme.
-fn theme_file() -> Option<std::path::PathBuf> {
+/// The folder for the panel's own settings: $XDG_CONFIG_HOME/ctrlpanel, or ~/.config/ctrlpanel.
+fn config_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    Some(base.join("ctrlpanel").join("theme"))
+    Some(base.join("ctrlpanel"))
 }
 
-/// Remember the theme for next time; the path written, or why not.
-fn save_theme(name: &str) -> Result<String, String> {
-    let p = theme_file().ok_or("no HOME")?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+/// The sections Settings offers to open at.
+const START_AT: [(&str, usize); 5] = [("Dashboard", 0), ("Processes", 1), ("Services", crate::views::SERVICES), ("Network", 5), ("Security", crate::views::SECURITY)];
+
+/// The panel's defaults, kept in `config` (key=value lines) in the config folder. Earlier
+/// versions kept only the theme, in `theme`: that is still read when there is no `config`.
+#[derive(Clone, Debug, PartialEq)]
+struct Config {
+    theme: String,
+    motion: bool,
+    start: String,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into() }
     }
-    std::fs::write(&p, format!("{name}\n")).map_err(|e| e.to_string())?;
-    Ok(p.display().to_string())
+}
+
+impl Config {
+    /// Read `key=value` lines; unknown keys and bad values are skipped (the default stays).
+    fn parse(text: &str) -> Config {
+        let mut c = Config::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "theme" => {
+                    if let Some(i) = theme_named(v) {
+                        c.theme = THEMES[i].0.into();
+                    }
+                }
+                "motion" | "animations" => match v.to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => c.motion = true,
+                    "off" | "no" | "false" | "0" => c.motion = false,
+                    _ => {}
+                },
+                "start" => {
+                    if let Some((n, _)) = START_AT.iter().find(|(n, _)| n.eq_ignore_ascii_case(v)) {
+                        c.start = (*n).into();
+                    }
+                }
+                _ => {}
+            }
+        }
+        c
+    }
+
+    fn render(&self) -> String {
+        format!(
+            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\n",
+            self.theme,
+            if self.motion { "on" } else { "off" },
+            self.start
+        )
+    }
+
+    /// The saved settings: `config`, else the old `theme` file, else the defaults.
+    fn load() -> Config {
+        let Some(d) = config_dir() else { return Config::default() };
+        if let Ok(t) = std::fs::read_to_string(d.join("config")) {
+            return Config::parse(&t);
+        }
+        match std::fs::read_to_string(d.join("theme")) {
+            Ok(t) => Config::parse(&format!("theme={}", t.trim())),
+            Err(_) => Config::default(),
+        }
+    }
+
+    /// Write the settings; the path written, or why not.
+    fn save(&self) -> Result<String, String> {
+        let d = config_dir().ok_or("no HOME")?;
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        let p = d.join("config");
+        std::fs::write(&p, self.render()).map_err(|e| e.to_string())?;
+        Ok(p.display().to_string())
+    }
+
+    /// The section to open at.
+    fn start_index(&self) -> usize {
+        START_AT.iter().find(|(n, _)| *n == self.start).map(|(_, i)| *i).unwrap_or(0)
+    }
 }
 
 /// A toolbar toggle (● and highlighted when on, ○ when off) or button; a click sends its key.
@@ -1823,4 +2047,29 @@ fn local_time() -> String {
         return String::new();
     }
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_parses_and_round_trips() {
+        let c = Config::parse("# note\ntheme=amber\nmotion=off\nstart=security\nbogus=1\n");
+        assert_eq!(c, Config { theme: "Amber".into(), motion: false, start: "Security".into() });
+        assert_eq!(Config::parse(&c.render()), c);
+        assert_eq!(c.start_index(), crate::views::SECURITY);
+        // bad values keep the defaults
+        assert_eq!(Config::parse("theme=Neon\nmotion=maybe\nstart=Nowhere"), Config::default());
+        assert_eq!(Config::default().start_index(), 0);
+    }
+
+    #[test]
+    fn start_sections_match_the_section_list() {
+        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default() };
+        let views = crate::views::all(&sh);
+        for (name, i) in START_AT {
+            assert_eq!(views[i].name(), name);
+        }
+    }
 }

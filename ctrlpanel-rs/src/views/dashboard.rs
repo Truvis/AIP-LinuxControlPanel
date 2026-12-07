@@ -205,6 +205,8 @@ impl Dashboard {
             lines.push(Line::from(Span::styled("smartmontools.", fg(DIM))));
         }
         let title = if smart_bad > 0 { format!("Temperatures · {smart_bad} drive(s) FAILING") } else { "Temperatures and drives".to_string() };
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(RED);
         f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
     }
 
@@ -238,6 +240,8 @@ impl Dashboard {
             None => vec![],
         };
         let n = self.info.as_ref().map_or(0, |i| i.sessions.len());
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(CYAN);
         f.render_widget(Paragraph::new(lines).block(block(&format!("Logged in now · {n}"), false)), area);
     }
 
@@ -259,6 +263,8 @@ impl Dashboard {
                 .collect(),
             None => vec![],
         };
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(GREEN);
         f.render_widget(Paragraph::new(lines).block(block("Recent logins", false)), area);
     }
 
@@ -287,6 +293,8 @@ impl Dashboard {
             })
             .collect();
         let lines = if lines.is_empty() { vec![Line::from(Span::styled("no changes recorded yet", fg(MUTED)))] } else { lines };
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(PURPLE);
         f.render_widget(Paragraph::new(lines).block(block("Recent changes (click one for details)", false)), area);
     }
 }
@@ -398,9 +406,13 @@ impl View for Dashboard {
         };
         hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(USERS, 5));
         lines.push(kv("SSH failures", fl, fc));
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(ACCENT);
         f.render_widget(Paragraph::new(lines).block(block("System", false)), sys);
 
         // cpu
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(CYAN);
         let b = block(&format!("CPU {:.0}%  ({} cores)", self.cpu, self.cores.len()), false);
         let inner = b.inner(cpu);
         f.render_widget(b, cpu);
@@ -423,6 +435,8 @@ impl View for Dashboard {
         // the gauge eases to a new value rather than jump (in percent, so the easing has a scale)
         self.mem_shown = ease(self.mem_shown * 100.0, target * 100.0) / 100.0;
         let ratio = self.mem_shown.clamp(0.0, 1.0);
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(GREEN);
         let b = block("Memory", false);
         let inner = b.inner(mem);
         f.render_widget(b, mem);
@@ -442,6 +456,8 @@ impl View for Dashboard {
         f.render_widget(Paragraph::new(Line::from(psi_line)), l2);
 
         // network
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(PURPLE);
         let b = block(&format!("Network  ↓ {}/s  ↑ {}/s", fmt_bytes(self.rx), fmt_bytes(self.tx)), false);
         let inner = b.inner(net);
         f.render_widget(b, net);
@@ -478,6 +494,8 @@ impl View for Dashboard {
                 .collect(),
             None => vec![],
         };
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(RED);
         f.render_widget(Paragraph::new(errs).block(block("Recent errors (journal, this boot)", false)), problems);
         // the bar takes what the panel has left after the name, the percentage and the free space
         let bw = (bottom.width as usize).saturating_sub(2 + 18 + 7 + 15).clamp(4, 24);
@@ -494,6 +512,8 @@ impl View for Dashboard {
                 ])
             })
             .collect();
+        // each panel in its own colour, so the dashboard reads at a glance
+        set_section(YELLOW);
         f.render_widget(Paragraph::new(lines).block(block("Disks", false)), bottom);
     }
 
