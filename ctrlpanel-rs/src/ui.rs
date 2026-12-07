@@ -104,13 +104,18 @@ pub fn recolor(buf: &mut ratatui::buffer::Buffer) {
 // ------------------------------------------------------------------------------- motion
 
 thread_local! {
-    /// Motion is on unless CTRLPANEL_MOTION=off (or 0, no, false).
-    static MOTION: bool = !matches!(std::env::var("CTRLPANEL_MOTION").map(|v| v.to_ascii_lowercase()).as_deref(), Ok("off" | "0" | "no" | "false"));
+    /// Motion is on unless CTRLPANEL_MOTION=off (or 0, no, false), or Settings turned it off.
+    static MOTION: std::cell::Cell<bool> = std::cell::Cell::new(!matches!(std::env::var("CTRLPANEL_MOTION").map(|v| v.to_ascii_lowercase()).as_deref(), Ok("off" | "0" | "no" | "false")));
 }
 
 /// Whether small animations run (CTRLPANEL_MOTION=off turns them off).
 pub fn motion() -> bool {
-    MOTION.with(|m| *m)
+    MOTION.with(|m| m.get())
+}
+
+/// Turn the animations on or off (Settings).
+pub fn set_motion(on: bool) {
+    MOTION.with(|m| m.set(on));
 }
 
 /// One frame of easing from `from` toward `to`: a third of the distance each frame (about
@@ -261,6 +266,8 @@ pub enum Hit {
     Filter,
     /// Open the About box.
     About,
+    /// The header's Settings label.
+    Settings,
     /// Put the cursor in this field of the open form.
     Field(usize),
     /// Choose option `.1` of field `.0` of the open form.

@@ -494,10 +494,15 @@ step through the columns.
 A click selects a row, a double click opens it, and every key in the hint bar and every
 dialog button can be clicked.
 .B T
-switches the colour theme (Night, Day, High contrast, Amber, Forest), kept in
-.IR $XDG_CONFIG_HOME/ctrlpanel/theme ;
-.B CTRLPANEL_THEME
-overrides it.
+switches the colour theme (Night, Day, High contrast, Amber, Forest).
+.B ,
+(or a click on Settings in the header) opens Settings: the colour theme, animations, and the
+section to open at, kept in
+.I $XDG_CONFIG_HOME/ctrlpanel/config
+(else
+.IR ~/.config/ctrlpanel/config );
+.BR CTRLPANEL_THEME " and " CTRLPANEL_MOTION
+override it.
 A configuration file the panel shows (logging rules, resolver settings, sudoers, startup
 items) can be edited with
 .B e
@@ -638,8 +643,7 @@ status message).
 .TP
 .B CTRLPANEL_THEME
 The panel's colour theme: Night, Day, High contrast, Amber or Forest; otherwise the one
-.B T
-saved last.
+saved in Settings.
 .TP
 .B TERM
 The panel refuses to start when it is

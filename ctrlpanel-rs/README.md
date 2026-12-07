@@ -244,6 +244,11 @@ move (mouse wheel too), a click selects a row (and shows its action bar right un
 row's name and a button for each action; Esc hides it) and a double click (or Enter) opens it, `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
 quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest; remembered).
+`,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
+off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
+`~/.config/ctrlpanel/config`; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
+section has its own colour (its sidebar key, tabs, pane titles and table headers), and the
+latest message sits in a bordered status box in its level's colour (thick while it is new).
 Above every table a toolbar holds the filter box (click it or press `/`, type, Esc clears; each
 word must start a word somewhere, so `active` leaves out inactive), the section's on/off
 toggles (Failed only, All units, Problems only...), buttons for its actions, and the sort:
@@ -264,9 +269,13 @@ default route's interface file), Users › sudo rules (`e`), Startup items (F2).
 checked with the program's own checker (`rsyslogd -N1`, `visudo -c`, `logrotate -d`...), the
 program reloads, and the change can be rolled back. Kernel › sysctl: Enter changes a value,
 now and (Keep after reboot) at boot.
-In Kernel › Modules: Enter says why a module got its verdict, `f` (or the toggle) shows only
-third-party and suspicious ones, `b`/`u` block or unblock, `x` unloads, and the SHIPS WITH
-LINUX column says whether it came with the kernel; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
+In Kernel › Modules: Enter says why a module got its verdict; the group chips (with counts)
+show All, ⚠ Check (hidden, rootkit names, unknown files, odd taint), Third-party or With Linux
+(`a` `n` `t` `k`, or `f` steps through them); the KIND column says what a module is for (network
+driver, filesystem, graphics, storage, firewall...); `b`/`u` block or unblock, `x` unloads. A
+module ships with Linux when the kernel did not taint it out-of-tree (`O`: the loader sets it
+on any module without the intree mark that kbuild gives everything built inside the kernel
+tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
 `/etc/ld.so.preload` off. In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
 file, `x` removes a local one, `t` turns a `*-available` file on or off; `c` runs the app's
 check and `r` reloads it from any of its views. In Network › Interfaces: Enter (or a double click, or `s`) opens the

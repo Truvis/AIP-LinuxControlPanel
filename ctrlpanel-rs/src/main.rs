@@ -1266,9 +1266,14 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             // Loaded modules: everything that isn't plainly the kernel's (with --all, those too).
             let flagged: Vec<&sys::modules::Prov> = inv.loaded.iter().filter(|p| o.all || p.trust != sys::modules::Trust::Kernel).collect();
-            if !flagged.is_empty() {
-                println!("\n{}", paint("loaded modules", "1"));
-            }
+            let count = |f: &dyn Fn(sys::modules::Trust) -> bool| inv.loaded.iter().filter(|p| f(p.trust)).count();
+            println!(
+                "\n{}: {} ship with Linux, {} third-party, {} need a look",
+                paint("loaded modules", "1"),
+                count(&|t| t == sys::modules::Trust::Kernel),
+                count(&|t| t == sys::modules::Trust::ThirdParty),
+                count(&|t| t < sys::modules::Trust::ThirdParty)
+            );
             for p in flagged {
                 let colour = match p.trust.level() {
                     sys::preload::Level::Alert => "1;31",
@@ -1276,7 +1281,7 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     sys::preload::Level::Info => "36",
                 };
                 let pkg = if p.package.is_empty() { String::new() } else { format!("  [{}]", p.package) };
-                println!("{:<24} {:<14} {}{pkg}", p.name, paint(p.trust.label(), colour), p.why);
+                println!("{:<24} {:<16} {:<14} {}{pkg}", p.name, paint(p.trust.label(), colour), p.kind, p.why);
             }
             code(alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>()))
         }

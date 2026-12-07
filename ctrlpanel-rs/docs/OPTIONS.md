@@ -229,7 +229,8 @@ Startup:
 | `R` | refresh |
 | `?` | the keys of this section |
 | `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
-| `T` | next colour theme: Night, Day, High contrast, Amber, Forest; kept in `$XDG_CONFIG_HOME/ctrlpanel/theme` (`CTRLPANEL_THEME` overrides it) |
+| `T` | next colour theme: Night, Day, High contrast, Amber, Forest; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
+| `,` (or click Settings in the header) | Settings: colour theme, animations, the section to open at; saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`), as `theme=`, `motion=on\|off`, `start=` lines |
 | a click on a toolbar button (✎, ⚙, ▶...) | as its key |
 | `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
 | Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
@@ -250,7 +251,7 @@ Startup:
 | Variable | Effect |
 |---|---|
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
-| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber or Forest (any case); otherwise the one `T` saved last |
+| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber or Forest (any case); otherwise the one saved in Settings (or with `T`) |
 | `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
