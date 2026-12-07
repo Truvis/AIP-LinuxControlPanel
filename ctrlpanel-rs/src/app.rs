@@ -119,13 +119,50 @@ pub struct Field {
     pub value: String,
     /// Shown under the form while this field has the focus.
     pub hint: String,
+    /// The values it can take, drawn as options to click (← → or space step through them);
+    /// empty for free text. yes and no alone draw as a checkbox.
+    pub choices: Vec<String>,
+    /// Shown only while field `.0` holds the value `.1`; hidden, it is submitted empty.
+    pub show_if: Option<(usize, String)>,
 }
 
 impl Field {
-    /// A field with its label, starting value and hint.
+    /// A text field with its label, starting value and hint.
     pub fn new(label: &str, value: impl Into<String>, hint: &str) -> Field {
-        Field { label: label.into(), value: value.into(), hint: hint.into() }
+        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None }
     }
+
+    /// A field that takes one of `choices` (the value starts as given, or the first choice).
+    /// More than six choices, or none, don't fit as options: that is a text field whose hint
+    /// lists them.
+    pub fn choice(label: &str, value: &str, choices: &[&str], hint: &str) -> Field {
+        if choices.is_empty() || choices.len() > 6 {
+            return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
+        }
+        let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
+        Field { choices: choices.iter().map(|c| c.to_string()).collect(), ..Field::new(label, value, hint) }
+    }
+
+    /// A yes or no field, drawn as a checkbox.
+    pub fn check(label: &str, on: bool, hint: &str) -> Field {
+        Field::choice(label, if on { "yes" } else { "no" }, &["yes", "no"], hint)
+    }
+
+    /// Show this field only while field `field` holds `value`.
+    pub fn when(mut self, field: usize, value: &str) -> Field {
+        self.show_if = Some((field, value.to_string()));
+        self
+    }
+
+    /// A checkbox rather than a list of options.
+    fn is_check(&self) -> bool {
+        self.choices == ["yes", "no"]
+    }
+}
+
+/// Whether a form's field `i` is shown, given the values of the fields it depends on.
+fn shown(fields: &[Field], i: usize) -> bool {
+    fields[i].show_if.as_ref().is_none_or(|(j, v)| fields.get(*j).is_some_and(|f| f.value == *v))
 }
 
 impl Act {
@@ -245,6 +282,14 @@ pub trait View {
     fn input(&mut self, _tag: &str, _value: String, _sh: &Shared) -> Act {
         Act::None
     }
+    /// Whether a form has a file behind it, which its Edit file button (F2) opens instead.
+    fn form_file(&self, _tag: &str) -> bool {
+        false
+    }
+    /// The form's Edit file button: what to do instead of the form (usually an [`Act::Edit`]).
+    fn form_edit(&mut self, _tag: &str, _sh: &Shared) -> Act {
+        Act::None
+    }
     /// A form was submitted; an error keeps it open with the message.
     fn form(&mut self, _tag: &str, _values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
         Ok(Act::None)
@@ -344,7 +389,8 @@ enum Dialog {
     /// A one-line prompt; Enter hands the value to the view that asked, with `tag`.
     Input { prompt: String, value: String, tag: &'static str },
     /// Labelled fields: `focus` is the field being edited, `error` the view's last objection.
-    Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String },
+    /// `edit`: the view has a file behind the form, which F2 (or the Edit file button) opens.
+    Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String, edit: bool },
     /// The key help.
     Help { pane: TextPane },
     /// The About box: product, version, copyright, website, contact and GitHub; any of
@@ -626,7 +672,8 @@ impl App {
             }
             Act::Form { title, fields, tag } => {
                 self.origin = self.cur;
-                self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new() });
+                let edit = self.views[self.cur].form_file(tag);
+                self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new(), edit });
             }
             // The file is read here, as root, before the terminal is handed over; the editor only ever
             // sees a copy (see editor.rs). `existed` tells the view whether it is creating the file.
@@ -953,14 +1000,31 @@ impl App {
                 }
                 _ => self.dialog = Some(Dialog::Input { prompt, value, tag }),
             },
-            Dialog::Form { title, mut fields, mut focus, tag, mut error } => {
+            Dialog::Form { title, mut fields, mut focus, tag, mut error, edit } => {
                 let n = fields.len().max(1);
+                // the next shown field after (or before) the focus
+                let step = |fields: &[Field], from: usize, fwd: bool| {
+                    let mut i = from;
+                    for _ in 0..n {
+                        i = if fwd { (i + 1) % n } else { (i + n - 1) % n };
+                        if shown(fields, i) {
+                            return i;
+                        }
+                    }
+                    from
+                };
+                let choice = fields.get(focus).is_some_and(|f| !f.choices.is_empty());
                 match k.code {
                     KeyCode::Esc => return,
+                    KeyCode::F(2) if edit => {
+                        let a = self.views[self.origin].form_edit(tag, &self.sh);
+                        self.handle(a);
+                        return;
+                    }
                     // The trimmed values go to the view that asked, which returns what to do next, or
-                    // an error that keeps the form open.
+                    // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
-                        let values = fields.iter().map(|f| f.value.trim().to_string()).collect();
+                        let values = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
                         match self.views[self.origin].form(tag, values, &self.sh) {
                             Ok(a) => {
                                 self.handle(a);
@@ -969,8 +1033,17 @@ impl App {
                             Err(e) => error = e,
                         }
                     }
-                    KeyCode::Tab | KeyCode::Down => focus = (focus + 1) % n,
-                    KeyCode::BackTab | KeyCode::Up => focus = (focus + n - 1) % n,
+                    KeyCode::Tab | KeyCode::Down => focus = step(&fields, focus, true),
+                    KeyCode::BackTab | KeyCode::Up => focus = step(&fields, focus, false),
+                    // options: ← → step through them, space too (a checkbox flips)
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if choice => {
+                        let f = &mut fields[focus];
+                        let at = f.choices.iter().position(|c| *c == f.value).unwrap_or(0);
+                        let m = f.choices.len();
+                        let next = if k.code == KeyCode::Left { (at + m - 1) % m } else { (at + 1) % m };
+                        f.value = f.choices[next].clone();
+                    }
+                    _ if choice => {}
                     KeyCode::Backspace => {
                         if let Some(f) = fields.get_mut(focus) {
                             f.value.pop();
@@ -989,7 +1062,7 @@ impl App {
                     }
                     _ => {}
                 }
-                self.dialog = Some(Dialog::Form { title, fields, focus, tag, error });
+                self.dialog = Some(Dialog::Form { title, fields, focus, tag, error, edit });
             }
         }
     }
@@ -1074,6 +1147,16 @@ impl App {
                     && i < fields.len()
                 {
                     *focus = i;
+                }
+            }
+            Hit::Choice(i, c) => {
+                if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
+                    && let Some(f) = fields.get_mut(i)
+                    && let Some(v) = f.choices.get(c)
+                {
+                    *focus = i;
+                    // a checkbox flips wherever it is clicked
+                    f.value = if f.is_check() { if f.value == "yes" { "no".into() } else { "yes".into() } } else { v.clone() };
                 }
             }
             Hit::Close => self.dialog = None,
@@ -1298,7 +1381,14 @@ impl App {
             Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
-            Some(Dialog::Form { .. }) => vec![("Tab ↑↓", "field"), ("Ctrl-U", "clear"), ("Enter", "preview"), ("Esc", "cancel")],
+            Some(Dialog::Form { edit, .. }) => {
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", "preview")];
+                if *edit {
+                    h.push(("F2", "edit the file"));
+                }
+                h.push(("Esc", "cancel"));
+                h
+            }
             Some(Dialog::About) => vec![("Enter/Esc", "ok")],
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
             None => {
@@ -1382,17 +1472,42 @@ impl App {
                 hit(big, Hit::Inert);
             }
             Some(Dialog::About) => draw_about(f, area),
-            Some(Dialog::Form { title, fields, focus, error, .. }) => {
-                // Labels right-aligned to the longest; the focused field is bold with a block cursor, and its
-                // hint shows below the fields.
+            Some(Dialog::Form { title, fields, focus, error, edit, .. }) => {
+                // Labels right-aligned to the longest. Text fields show their value, the focused one
+                // with a block cursor; choice fields their options (◉ the chosen one), a yes/no field a
+                // checkbox. Hidden fields leave no line. The focused field's hint goes below.
                 let w = fields.iter().map(|f| f.label.chars().count()).max().unwrap_or(0);
+                let rows: Vec<usize> = (0..fields.len()).filter(|&i| shown(fields, i)).collect();
                 let mut text: Vec<Line> = Vec::new();
-                for (i, f) in fields.iter().enumerate() {
+                // per shown row: the options' columns, relative to the start of the line
+                let mut opts: Vec<Vec<(u16, u16)>> = Vec::new();
+                for &i in &rows {
+                    let f = &fields[i];
                     let on = i == *focus;
-                    let mut spans = vec![Span::styled(format!("{:>w$}  ", f.label), if on { bold(ACCENT) } else { fg(MUTED) }), Span::styled(f.value.clone(), if on { bold(FG) } else { fg(FG) })];
-                    if on {
-                        spans.push(Span::styled("█", fg(ACCENT)));
+                    let lab = format!("{:>w$}  ", f.label);
+                    let mut x = lab.chars().count() as u16;
+                    let mut spans = vec![Span::styled(lab, if on { bold(ACCENT) } else { fg(MUTED) })];
+                    let mut cols = Vec::new();
+                    if f.is_check() {
+                        let t = format!("[{}] {}", if f.value == "yes" { "x" } else { " " }, if f.value == "yes" { "yes" } else { "no" });
+                        cols.push((x, t.chars().count() as u16));
+                        spans.push(Span::styled(t, if on { bold(FG) } else { fg(FG) }));
+                    } else if !f.choices.is_empty() {
+                        for c in &f.choices {
+                            let t = format!("{} {c}", if *c == f.value { "◉" } else { "○" });
+                            let n = t.chars().count() as u16;
+                            cols.push((x, n));
+                            spans.push(Span::styled(t, if *c == f.value { bold(if on { ACCENT } else { FG }) } else { fg(MUTED) }));
+                            spans.push(Span::raw("   "));
+                            x += n + 3;
+                        }
+                    } else {
+                        spans.push(Span::styled(f.value.clone(), if on { bold(FG) } else { fg(FG) }));
+                        if on {
+                            spans.push(Span::styled("█", fg(ACCENT)));
+                        }
                     }
+                    opts.push(cols);
                     text.push(Line::from(spans));
                 }
                 text.push(Line::from(""));
@@ -1404,11 +1519,19 @@ impl App {
                 }
                 let h = (text.len() as u16 + 6).min(area.height);
                 let r = area.centered(Constraint::Length(84.min(area.width)), Constraint::Length(h));
-                let n = fields.len();
-                dialog_buttons(f, r, title, text, 0, ACCENT, &[("Enter  Preview", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
-                // a click on a field's line puts the cursor there
-                for i in 0..n.min(r.height.saturating_sub(4) as usize) {
-                    hit(Rect { x: r.x + 1, y: r.y + 1 + i as u16, width: r.width.saturating_sub(2), height: 1 }, Hit::Field(i));
+                let mut buttons = vec![("Enter  Preview", KeyCode::Enter, ACCENT)];
+                if *edit {
+                    buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
+                }
+                buttons.push(("Esc  Cancel", KeyCode::Esc, MUTED));
+                dialog_buttons(f, r, title, text, 0, ACCENT, &buttons);
+                // a click on a field's line focuses it; on an option, chooses it
+                for (row, &i) in rows.iter().enumerate().take(r.height.saturating_sub(4) as usize) {
+                    let y = r.y + 1 + row as u16;
+                    hit(Rect { x: r.x + 1, y, width: r.width.saturating_sub(2), height: 1 }, Hit::Field(i));
+                    for (c, (x, n)) in opts[row].iter().enumerate() {
+                        hit(Rect { x: r.x + 1 + x, y, width: *n, height: 1 }, Hit::Choice(i, c));
+                    }
                 }
             }
             Some(Dialog::Input { prompt, value, .. }) => {
@@ -1484,6 +1607,7 @@ fn hint_key(k: &str) -> Option<KeyCode> {
         "Tab" => Some(KeyCode::Tab),
         "space" | "Space" => Some(KeyCode::Char(' ')),
         "Backspace" => Some(KeyCode::Backspace),
+        "F2" => Some(KeyCode::F(2)),
         s if s.chars().count() == 1 => s.chars().next().filter(|c| !c.is_control()).map(KeyCode::Char),
         _ => None,
     }

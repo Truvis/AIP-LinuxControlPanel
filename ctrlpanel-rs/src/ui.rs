@@ -136,6 +136,8 @@ pub enum Hit {
     About,
     /// Put the cursor in this field of the open form.
     Field(usize),
+    /// Choose option `.1` of field `.0` of the open form.
+    Choice(usize, usize),
     /// Close the dialog: a click beside one that only shows something.
     Close,
     /// Nothing: a click inside a dialog, or beside one that waits for an answer.

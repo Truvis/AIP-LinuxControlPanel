@@ -171,9 +171,9 @@ impl Network {
             title,
             tag,
             fields: vec![
-                Field::new("Method", if c.dhcp { "dhcp" } else { "static" }, "dhcp or static"),
-                Field::new("Addresses", c.addrs.join(", "), "IPv4 with prefix length, comma-separated: 192.0.2.10/24 (empty with DHCP)"),
-                Field::new("Gateway", c.gateway, "IPv4 default gateway; empty for none (and with DHCP)"),
+                Field::choice("Method", if c.dhcp { "dhcp" } else { "static" }, &["dhcp", "static"], "dhcp: a DHCP server hands out the address; static: the addresses below"),
+                Field::new("Addresses", c.addrs.join(", "), "IPv4 with prefix length, comma-separated: 192.0.2.10/24").when(0, "static"),
+                Field::new("Gateway", c.gateway, "IPv4 default gateway; empty for none").when(0, "static"),
                 Field::new("DNS servers", c.dns.join(", "), "IPv4 or IPv6, comma-separated; empty for none"),
                 Field::new("MTU", c.mtu, "empty for the default (usually 1500)"),
             ],
@@ -352,9 +352,9 @@ impl View for Network {
                         title: format!(" New {tool} rule "),
                         tag: "rule",
                         fields: vec![
-                            Field::new("Action", "allow", if tool == "ufw" { "allow, deny, reject or limit" } else { "allow, deny or reject" }),
+                            Field::choice("Action", "allow", if tool == "ufw" { &["allow", "deny", "reject", "limit"] } else { &["allow", "deny", "reject"] }, "limit: allow, but block an address that connects 6 times in 30 seconds (ufw)"),
                             Field::new("Port", "", "a number, a range like 6000:6007, or a service name (ssh, http)"),
-                            Field::new("Protocol", "tcp", "tcp, udp or any"),
+                            Field::choice("Protocol", "tcp", &["tcp", "udp", "any"], "the transport protocol"),
                             Field::new("From", "any", "any, an address, or a network like 192.0.2.0/24"),
                         ],
                     };
@@ -380,6 +380,19 @@ impl View for Network {
 
     /// A submitted form: a new firewall rule (refused if it is already there), or interface
     /// settings to set or add.
+    fn form_file(&self, tag: &str) -> bool {
+        matches!(tag, "set" | "add")
+    }
+
+    /// Edit file in the interface form: the file behind the interface, in the editor.
+    fn form_edit(&mut self, _tag: &str, sh: &Shared) -> Act {
+        let Some(i) = self.net.get(&self.target).cloned() else { return Act::None };
+        match ifaces::edit_target(&ctx(sh), &i) {
+            Ok((path, initial)) => Act::Edit { path, initial },
+            Err(e) => Act::warn(e),
+        }
+    }
+
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
         if tag == "rule" {

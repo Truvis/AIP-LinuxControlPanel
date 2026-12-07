@@ -219,9 +219,12 @@ impl View for Users {
                     fields: vec![
                         Field::new("Name", "", "lower-case letters, digits, _ and -"),
                         Field::new("Full name", "", "optional"),
-                        Field::new("Shell", "/bin/bash", &format!("one of {}", manage::shells(&ctx).join(" "))),
+                        {
+                            let shells = manage::shells(&ctx);
+                            Field::choice("Shell", "/bin/bash", &shells.iter().map(String::as_str).collect::<Vec<_>>(), "the login shell")
+                        },
                         Field::new("Groups", "", "extra groups, comma-separated (optional)"),
-                        Field::new("Admin", "no", &format!("yes: may use sudo (group {})", manage::admin_group(&ctx))),
+                        Field::check("Admin", false, &format!("may use sudo (group {})", manage::admin_group(&ctx))),
                     ],
                 }
             }

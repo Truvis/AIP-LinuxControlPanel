@@ -193,7 +193,7 @@ impl View for Storage {
                             Field::new("Mount point", "", "an absolute path (made if it's missing); none for swap"),
                             Field::new("Type", "", "ext4, xfs, btrfs, vfat, nfs, cifs, tmpfs, swap..."),
                             Field::new("Options", "defaults,nofail", "comma-separated; nofail keeps a missing disk from stopping the boot"),
-                            Field::new("Mount now", "yes", "yes or no"),
+                            Field::check("Mount now", true, "also mount it right away"),
                         ],
                     };
                 }
@@ -268,6 +268,16 @@ impl View for Storage {
     /// The current table, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
         Some(&mut self.table)
+    }
+
+    /// The fstab form has /etc/fstab behind it.
+    fn form_file(&self, tag: &str) -> bool {
+        tag == "fstab"
+    }
+
+    /// Edit file in the fstab form: /etc/fstab in the editor.
+    fn form_edit(&mut self, _tag: &str, _sh: &Shared) -> Act {
+        Act::Edit { path: "/etc/fstab".into(), initial: None }
     }
 
     /// The fstab form: the plan that adds the entry (and mounts it, unless Mount now is no).
