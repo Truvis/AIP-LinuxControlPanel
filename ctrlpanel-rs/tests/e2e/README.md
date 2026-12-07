@@ -7,6 +7,11 @@ with the system's own tools, rolls it back, and checks the original state. Run t
 disposable host or VM: the containers are isolated (private network namespace), but you are
 booting full operating systems as root.
 
+`ui_click_test.py` needs no container: it drives the panel with `--dry-run` in a pseudo-terminal
+on any machine, clicks every toolbar button and hint-bar key of every tab and presses the same
+keys, and reports each action that shows no reaction. Run it with a section list to split it
+across several terminals: `python3 tests/e2e/ui_click_test.py target/release/ctrlpanel 123`.
+
 | Container | Suites | Checks |
 |---|---|---|
 | Ubuntu 24.04, systemd 255 | `e2e.sh` (hardening), `e2e-fw.sh` (firewall), `e2e-startup.sh`, `e2e-hooks.sh`, `e2e-interrupt.py`, `e2e-preload.sh` (loader hijacks), `e2e-apps.sh` (apps, with nginx and haproxy installed), `e2e-manage.sh` (accounts, fstab, packages, firewall rules) | 97, 19, 119, 70, 28, 24, 31, 47 |

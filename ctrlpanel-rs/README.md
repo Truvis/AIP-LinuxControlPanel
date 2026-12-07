@@ -274,7 +274,8 @@ step with ← and →, and the address fields show only for static; Ctrl-U clear
 the Preview button previews; F2 or the Edit file button opens the file behind it instead), `e`
 edits the file behind the interface, `a` configures an unconfigured one, `x` removes a
 configuration, `u`/`d` bring it up or down, Enter shows the details; in Rules, `n` adds a
-firewall rule and `x` deletes one. In Users: `n` adds an account (in Groups, a group), `x`
+firewall rule, `e` edits the selected one (the same form, filled in from the rule; the old rule
+is deleted and the new one added as one change, kept or rolled back together) and `x` deletes one. In Users: `n` adds an account (in Groups, a group), `x`
 deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`
 removes one, `e` edits the file, `m` mounts or unmounts. In Packages: `f` searches, `i`
 installs, `x` removes.
@@ -884,6 +885,11 @@ couldn't be fetched in the build environment.
     grub-editenv (a failing grub-editenv is reported, where grub-set-default exits 0), a pending
     grub-reboot is left alone, and GRUB_DEFAULT mode runs the menu generator. SysV scripts are
     listed as not run, and rc.local runs through the replacement unit.
+  - `tests/e2e/ui_click_test.py`: every section, every tab, every toolbar button and every key
+    in the hint bar, by mouse and by keyboard, each of which must show a reaction (a dialog, a
+    status message or any change on screen). It runs the panel with `--dry-run`, a no-op
+    `$EDITOR`, and answers every dialog with Esc, so it changes nothing; it needs only pyte, no
+    containers: `python3 tests/e2e/ui_click_test.py target/release/ctrlpanel [SECTIONS]`.
   - `tests/e2e/tui_test.py`: 83 checks of the full-screen panel through a pseudo-terminal and the
     pyte terminal emulator: enable a unit from Startup and confirm, roll back from Security (`u`)
     and from the history list (`z`, Enter), cancel a preview, stop ssh.socket and roll back from

@@ -5,12 +5,15 @@ dialog, a status message, or any other change on screen); the ones that show not
 reported. Read-only: the panel runs with --dry-run, $EDITOR is a no-op, and every dialog is
 answered with Esc (never y), so nothing on the machine changes.
 
-usage: python3 tests/e2e/ui_click_test.py [BINARY]   (needs pyte: pip install pyte)
+usage: python3 tests/e2e/ui_click_test.py [BINARY [SECTIONS]]   (needs pyte: pip install pyte)
+SECTIONS is the section keys to test (default all: 1234567890-=); run several at once to
+go faster, each in its own pseudo-terminal.
 exit status: 0 when every action reacted, 1 otherwise."""
 import fcntl, os, pty, select, struct, sys, termios, time, tempfile
 import pyte
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else "target/release/ctrlpanel"
+SECTIONS = sys.argv[2] if len(sys.argv) > 2 else "1234567890-="
 COLS, ROWS = 160, 46
 # the palette's colours as pyte reports them (Night theme)
 MUTED, CYAN, ACCENT, SEL = "737aa2", "7dcfff", "7aa2f7", "2e3c64"
@@ -22,7 +25,8 @@ os.chmod(noop.name, 0o755)
 
 pid, fd = pty.fork()
 if pid == 0:
-    os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", EDITOR=noop.name, VISUAL=noop.name, CTRLPANEL_THEME="Night")
+    # CTRLPANEL_STATUS_SEQ numbers the status messages, so a message set again counts as a reaction
+    os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", EDITOR=noop.name, VISUAL=noop.name, CTRLPANEL_THEME="Night", CTRLPANEL_STATUS_SEQ="1")
     os.execv(BIN, [BIN, "--dry-run"])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 scr = pyte.Screen(COLS, ROWS)
@@ -88,8 +92,8 @@ def find_row(needle):
 
 def reset():
     """Close whatever opened: Esc twice (a dialog, a form, the filter)."""
-    key("\x1b", 0.4)
-    key("\x1b", 0.4)
+    key("\x1b", 0.25)
+    key("\x1b", 0.35)
 
 
 results = []  # (where, control, how, reacted, what)
@@ -107,27 +111,36 @@ def reaction(before):
     return True, status
 
 
+def report(r):
+    results.append(r)
+    where, label, how, ok, what = r
+    print(f"{'ok ' if ok else 'NO '} {where:<22} {label[:38]:<38} {how:<10} {what[:60]}", flush=True)
+
+
 def try_control(where, label, keyname, x, y, restore):
-    """The control by click, then (when it has a key) by keyboard; restore() puts the tab back."""
-    before = snap()
-    click(x + max(1, len(label) // 2), y, 1.4)
-    ok, what = reaction(before)
-    results.append((where, label, "click", ok, what))
+    """The control by click, then (when it has a key) by keyboard; restore() puts the section
+    and tab back when the action moved away from them."""
+    home = snap()
+    click(x + max(1, len(label) // 2), y, 1.0)
+    ok, what = reaction(home)
+    report((where, label, "click", ok, what))
     reset()
-    restore()
+    if snap() != home:
+        restore()
     if keyname:
         before = snap()
         k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ"}.get(keyname, keyname)
-        key(k, 1.4)
+        key(k, 1.0)
         ok, what = reaction(before)
-        results.append((where, label, f"key {keyname}", ok, what))
+        report((where, label, f"key {keyname}", ok, what))
         reset()
-        restore()
+        if snap() != home:
+            restore()
 
 
 SKIP_HINTS = {"q", "?", "R", "/", "↑↓", "Ctrl-U"}
 pump(5)
-for sec in "1234567890-=":
+for sec in SECTIONS:
     key(sec, 3)
     name = text(5).strip()[:20]
     tab_row = find_row("← → or click a tab")
@@ -162,8 +175,6 @@ for sec in "1234567890-=":
 
 key("q", 1)
 bad = [r for r in results if not r[3]]
-for where, label, how, ok, what in results:
-    print(f"{'ok ' if ok else 'NO '} {where:<22} {label[:38]:<38} {how:<10} {what[:60]}")
 print(f"\n{len(results)} actions, {len(bad)} with no visible reaction")
 os.unlink(noop.name)
 sys.exit(1 if bad else 0)

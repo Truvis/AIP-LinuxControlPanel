@@ -416,6 +416,8 @@ pub struct App {
     origin: usize,
     /// The status message, its level and when it was set (it dims after 12 seconds).
     status: Option<(String, Level, Instant)>,
+    /// How many status messages were set (shown only with CTRLPANEL_STATUS_SEQ, for the tests).
+    status_seq: u64,
     /// Typing edits the current table's filter.
     filtering: bool,
     /// The last click on a table row (table, row, when), to tell a double click.
@@ -486,7 +488,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, filtering: false, last_click: None, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -622,7 +624,14 @@ impl App {
 
     /// Set the status message. It is sanitized, as it can quote file content or command output.
     fn set_status(&mut self, s: impl Into<String>, l: Level) {
-        self.status = Some((sanitize(&s.into()), l, Instant::now()));
+        let mut s = sanitize(&s.into());
+        // For the UI tests (CTRLPANEL_STATUS_SEQ set): number each message, so the same message
+        // twice still shows as a new one.
+        if std::env::var_os("CTRLPANEL_STATUS_SEQ").is_some() {
+            self.status_seq += 1;
+            s = format!("#{} {s}", self.status_seq);
+        }
+        self.status = Some((s, l, Instant::now()));
     }
 
     /// The mouse wheel: three lines in a scrollable dialog, or three Up or Down presses for the
@@ -937,8 +946,17 @@ impl App {
                     self.handle(a);
                 }
             }
+            // Anything else goes to the view. An action it advertises that did nothing because its
+            // list is empty, or no row is selected, says so, rather than look like a dead key.
             _ => {
-                let a = self.views[self.cur].key(k, &self.sh);
+                let v = &mut self.views[self.cur];
+                let advertised = v.hints().iter().flat_map(|(h, _)| h.split('/')).filter_map(hint_key).any(|c| c == k.code);
+                let toggle = v.chips().iter().any(|c| c.key == k.code);
+                let (empty, unselected) = v.table().map_or((false, false), |t| (t.len() == 0, t.selected().is_none()));
+                let a = v.key(k, &self.sh);
+                if matches!(a, Act::None) && advertised && !toggle && (empty || unselected) {
+                    self.set_status(if empty { "nothing to act on: the list is empty" } else { "select a row first" }, Level::Info);
+                }
                 self.handle(a);
             }
         }
@@ -1428,9 +1446,18 @@ impl App {
             Line::from(vec![Span::styled(" filter: ", bold(ACCENT)), Span::styled("type to narrow the list, Enter keeps it, Esc clears", fg(MUTED))])
         } else {
             match &self.status {
+                // A new message flashes for a moment (so the same message again still shows that a key
+                // did something), then reads normally, and dims after 12 seconds.
                 Some((s, l, t)) => {
-                    let c = if t.elapsed() > Duration::from_secs(12) { DIM } else { l.color() };
-                    Line::from(Span::styled(format!(" {s}"), fg(c)))
+                    let age = t.elapsed();
+                    let style = if age < Duration::from_millis(700) {
+                        Style::new().fg(BG).bg(l.color()).add_modifier(Modifier::BOLD)
+                    } else if age > Duration::from_secs(12) {
+                        fg(DIM)
+                    } else {
+                        fg(l.color())
+                    };
+                    Line::from(Span::styled(format!(" {s} "), style))
                 }
                 None => Line::from(""),
             }
