@@ -108,6 +108,11 @@ ssh -t admin@host 'sudo sh /tmp/install.sh --bin /tmp/ctrlpanel && rm /tmp/insta
 git pull && cargo build --release --locked && sudo sh packaging/install.sh --bin target/release/ctrlpanel
 ```
 
+Already root (or no `sudo` on the machine)? Leave `sudo` out of the install commands:
+`sh packaging/install.sh --bin target/release/ctrlpanel`. If an install line fails, the
+running `ctrlpanel` is still the old build; `ls -l /usr/local/bin/ctrlpanel` shows when it was
+installed.
+
 ```bash
 sudo sh packaging/install.sh --uninstall
 ```

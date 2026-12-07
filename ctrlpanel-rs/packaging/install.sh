@@ -358,5 +358,6 @@ if [ "$user" = 1 ]; then
     esac
     say "Without root the panel is read-only; changes need: sudo $bindir/ctrlpanel"
 elif [ -z "$destdir" ] && [ "$dry" = 0 ]; then
-    say "Next: sudo ctrlpanel   (or ctrlpanel --help)"
+    # root already: no sudo needed (and some systems have none)
+    if [ "$(id -u)" = 0 ]; then say "Next: ctrlpanel   (or ctrlpanel --help)"; else say "Next: sudo ctrlpanel   (or ctrlpanel --help)"; fi
 fi
