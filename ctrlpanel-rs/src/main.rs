@@ -23,6 +23,8 @@ mod cleanup;
 mod report;
 // System profiles: areas of the configuration exported to a file, and loaded as one change.
 mod sysprofile;
+// The terminal panel: a shell in a pseudo-terminal at the bottom of the screen.
+mod term;
 // Editing a file in the user's editor, the way sudoedit does it.
 mod editor;
 // The inline editor's text buffer (cursor, keys, scrolling).

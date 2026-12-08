@@ -614,6 +614,14 @@ pub struct App {
     side_focus: bool,
     /// The open drop-down list of a form field: the field and the highlighted choice.
     dropdown: Option<(usize, usize)>,
+    /// The terminal panel's shell, kept running while the panel is hidden.
+    term: Option<crate::term::Term>,
+    /// The terminal panel is shown.
+    term_open: bool,
+    /// The terminal panel has the keyboard.
+    term_focus: bool,
+    /// Where the terminal's screen was last drawn (for the mouse wheel).
+    term_area: std::cell::Cell<Rect>,
     /// The current section's note, for the toolbar (the tabs used to carry it).
     toolbar_note: String,
     /// The scrollbar being dragged (its track), from a press on it until the button is let go.
@@ -700,7 +708,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, dropdown: None, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, dropdown: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -801,6 +809,15 @@ impl App {
                 }
                 dirty = true;
             }
+            // the terminal panel's shell wrote something
+            if let Some(t) = &mut self.term
+                && t.pump()
+            {
+                if t.exited {
+                    crate::term::journal("terminal panel: the shell ended");
+                }
+                dirty = self.term_open || dirty;
+            }
             if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
                 t.draw(|f| self.draw(f))?;
                 last_draw = Instant::now();
@@ -821,6 +838,12 @@ impl App {
                         MouseEventKind::ScrollUp if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(false),
                         MouseEventKind::ScrollRight => self.hscroll(true),
                         MouseEventKind::ScrollLeft => self.hscroll(false),
+                        // over the terminal panel, the wheel scrolls its history
+                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if self.in_term(m.column, m.row) => {
+                            if let Some(t) = &mut self.term {
+                                t.scroll(if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 });
+                            }
+                        }
                         MouseEventKind::ScrollDown => self.scroll(true),
                         MouseEventKind::ScrollUp => self.scroll(false),
                         // Whatever was drawn under the pointer says what a click does (ui::hit).
@@ -997,6 +1020,12 @@ impl App {
     /// Text pasted into the terminal (bracketed paste): where something is being typed, it goes
     /// in there, in one piece.
     fn on_paste(&mut self, text: String) {
+        if self.term_open && self.term_focus && self.dialog.is_none() {
+            if let Some(t) = &mut self.term {
+                t.paste(&text);
+            }
+            return;
+        }
         match &mut self.dialog {
             Some(Dialog::Editor { text: t, .. }) => t.paste(&text),
             Some(Dialog::Input { value, .. }) => {
@@ -1270,6 +1299,48 @@ impl App {
     /// A key press. Ctrl-C quits; otherwise the open dialog, the filter, the section keys or the
     /// global keys take it, and anything else goes to the view.
     fn on_key(&mut self, k: KeyEvent) {
+        // The terminal panel, while it has the keyboard, gets every key (Ctrl-C included) but F12,
+        // which hides it, and Ctrl-], which gives the keyboard back to the panel.
+        if self.term_open && self.term_focus && self.dialog.is_none() {
+            let rows = self.term_area.get().height as i32;
+            match k.code {
+                KeyCode::F(12) => self.toggle_terminal(),
+                // Ctrl-] is byte 0x1d, which crossterm reports as Ctrl+5
+                KeyCode::Char(']' | '5') if k.modifiers.contains(KeyModifiers::CONTROL) => self.term_focus = false,
+                KeyCode::PageUp if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if let Some(t) = &mut self.term {
+                        t.scroll(rows / 2);
+                    }
+                }
+                KeyCode::PageDown if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if let Some(t) = &mut self.term {
+                        t.scroll(-rows / 2);
+                    }
+                }
+                // the shell ended: Enter starts a new one
+                KeyCode::Enter if self.term.as_ref().is_some_and(|t| t.exited) => {
+                    self.term = None;
+                    self.start_terminal();
+                }
+                _ => {
+                    if let Some(t) = self.term.as_mut().filter(|t| !t.exited) {
+                        let app = t.parser.screen().application_cursor();
+                        let b = crate::term::key_bytes(k, app);
+                        if !b.is_empty() {
+                            // typing returns to the bottom of the history
+                            t.parser.screen_mut().set_scrollback(0);
+                            t.write(&b);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // F12 shows (and gives the keyboard to) or hides the terminal panel
+        if k.code == KeyCode::F(12) && self.dialog.is_none() {
+            self.toggle_terminal();
+            return;
+        }
         // In raw mode Ctrl-C is a key press, not SIGINT. It doesn't quit while a change runs or
         // waits for confirmation: the panel has to see that through.
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
@@ -1875,7 +1946,10 @@ impl App {
     fn click(&mut self, x: u16, y: u16) {
         let Some(h) = hit_at(x, y) else { return };
         let cur = self.cur;
+        // a click on the terminal gives it the keyboard; anywhere else, back to the panel
+        self.term_focus = matches!(h, Hit::Terminal);
         match h {
+            Hit::Terminal => {}
             Hit::Bar { track, .. } => {
                 self.dragging = Some(track);
                 self.bar_to(track, x, y);
@@ -2121,6 +2195,51 @@ impl App {
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
     }
 
+    /// Whether a point is on the terminal panel's screen.
+    fn in_term(&self, x: u16, y: u16) -> bool {
+        let a = self.term_area.get();
+        self.term_open && x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height
+    }
+
+    /// Show the terminal panel (starting its shell when there is none) and give it the keyboard,
+    /// or hide it; a hidden panel's shell keeps running. Off in --dry-run, where nothing may
+    /// change the system.
+    fn toggle_terminal(&mut self) {
+        if self.term_open {
+            self.term_open = false;
+            self.term_focus = false;
+            return;
+        }
+        if self.sh.dry_run {
+            self.set_status("the terminal is off in --dry-run: commands typed there would change the system".to_string(), Level::Warn);
+            return;
+        }
+        if self.term.as_ref().is_none_or(|t| t.exited) {
+            self.term = None;
+            self.start_terminal();
+            if self.term.is_none() {
+                return;
+            }
+        }
+        self.term_open = true;
+        self.term_focus = true;
+    }
+
+    /// Start the shell, and say so in the journal (who, which shell): commands there run outside
+    /// the change engine, so the audit trail at least shows that a shell was used.
+    fn start_terminal(&mut self) {
+        let a = self.term_area.get();
+        let (rows, cols) = if a.width > 0 { (a.height, a.width) } else { (12, 100) };
+        match crate::term::Term::spawn(rows, cols) {
+            Ok(t) => {
+                let who = std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "?".into());
+                crate::term::journal(&format!("terminal panel: shell started (uid {}, user {who}); commands there aren't recorded as changes", unsafe { libc::getuid() }));
+                self.term = Some(t);
+            }
+            Err(e) => self.set_status(format!("the terminal couldn't start: {e}"), Level::Warn),
+        }
+    }
+
     /// Export a system profile: its name and the areas to put in it.
     fn open_profile_export(&mut self) {
         let host: String = crate::util::read("/proc/sys/kernel/hostname").trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
@@ -2216,7 +2335,14 @@ impl App {
         // The key bar: one row of keys, padded; two when they don't fit on one.
         let items = self.bar_items();
         let bar_lines = bar_rows(&items, area.width.saturating_sub(4 + area.width / 3) as usize).len().clamp(1, 2) as u16;
-        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(bar_lines + 2)]).areas(area);
+        let [header, mut body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(bar_lines + 2)]).areas(area);
+        // the terminal panel, when shown, takes the lower two fifths of the body
+        if self.term_open && body.height >= 14 {
+            let th = (body.height * 2 / 5).max(8);
+            let [top, panel] = Layout::vertical([Constraint::Min(6), Constraint::Length(th)]).areas(body);
+            body = top;
+            self.draw_terminal(f, panel);
+        }
         let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
         self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
@@ -2413,6 +2539,31 @@ impl App {
         f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
     }
 
+    /// The terminal panel: a bordered screen of the shell, lit when it has the keyboard.
+    fn draw_terminal(&mut self, f: &mut Frame, area: Rect) {
+        let on = self.term_focus && self.dialog.is_none();
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let title = format!(" Terminal ({shell}) · runs outside the change engine: not previewed or recorded · {} ", if on { "Ctrl-] back to the panel · F12 hides" } else { "click to type · F12 hides" });
+        let b = Block::bordered().border_type(BorderType::Rounded).border_style(fg(if on { ACCENT } else { BORDER })).title(Span::styled(title, if on { bold(ACCENT) } else { fg(MUTED) })).style(Style::new().bg(BG));
+        let inner = b.inner(area);
+        f.render_widget(b, area);
+        self.term_area.set(inner);
+        hit(inner, Hit::Terminal);
+        let Some(t) = &mut self.term else { return };
+        t.resize(inner.height, inner.width);
+        let cursor = t.render(f.buffer_mut(), inner, FG, BG);
+        if t.exited {
+            let y = inner.y + inner.height.saturating_sub(1);
+            f.render_widget(Paragraph::new(Span::styled(" the shell ended: Enter starts a new one, F12 hides ", Style::new().fg(BG).bg(YELLOW))), Rect { y, height: 1, ..inner });
+        } else if t.parser.screen().scrollback() > 0 {
+            let s = format!(" history: {} lines up (Shift+PgDn, or type, to return) ", t.parser.screen().scrollback());
+            f.render_widget(Paragraph::new(Span::styled(s, Style::new().fg(BG).bg(MUTED))), Rect { height: 1, ..inner });
+        }
+        if on && let Some((x, y)) = cursor {
+            f.set_cursor_position((x, y));
+        }
+    }
+
     /// The section list with each one's key and badge, scrolled to keep the current section in
     /// view; the discovered apps follow an "Apps" separator.
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
@@ -2573,6 +2724,8 @@ impl App {
                 h
             }
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
+            // the terminal has the keyboard: only its own keys
+            None if self.term_open && self.term_focus => vec![("Ctrl-]", "back to the panel"), ("F12", "hide the terminal"), ("Shift+PgUp/PgDn", "scroll back")],
             // the sidebar's keys, then the section's actions (their keys work either way; Enter goes
             // into the section)
             None if self.side_focus => {
@@ -2587,7 +2740,9 @@ impl App {
             }
         };
         let mut items = Vec::new();
+        let term_keys = self.term_open && self.term_focus;
         if self.dialog.is_none()
+            && !term_keys
             && let Some(name) = self.views[self.cur].table().and_then(|t| t.selected()).map(|r| r.cells.first().filter(|c| !c.trim().is_empty()).cloned().unwrap_or_else(|| r.key.clone()))
         {
             items.push(BarItem::Selected(crate::util::ellipsize(name.trim_start_matches("unit:"), 28)));
@@ -2605,12 +2760,13 @@ impl App {
                 items.push(BarItem::Key { cap: k.to_string(), text: d.to_string(), code, quiet: false });
             }
         }
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && !term_keys {
             // the section's buttons that its keys don't already list
             for c in self.views[self.cur].chips().into_iter().filter(|c| c.button && !keys.contains(&c.key)) {
                 let text = c.label.rsplit_once(" (").map_or(c.label.as_str(), |(l, _)| l).trim_start_matches(|ch: char| !ch.is_alphanumeric()).trim().to_lowercase();
                 items.push(BarItem::Key { cap: key_name(c.key), text, code: Some(c.key), quiet: false });
             }
+            items.push(BarItem::Key { cap: "F12".into(), text: "terminal".into(), code: Some(KeyCode::F(12)), quiet: true });
             items.push(BarItem::Key { cap: "?".into(), text: "help".into(), code: Some(KeyCode::Char('?')), quiet: true });
             items.push(BarItem::Key { cap: "q".into(), text: "quit".into(), code: Some(KeyCode::Char('q')), quiet: true });
         }
@@ -3408,6 +3564,7 @@ fn hint_key(k: &str) -> Option<KeyCode> {
         "space" | "Space" => Some(KeyCode::Char(' ')),
         "Backspace" => Some(KeyCode::Backspace),
         "F2" => Some(KeyCode::F(2)),
+        "F12" => Some(KeyCode::F(12)),
         "←" => Some(KeyCode::Left),
         "→" => Some(KeyCode::Right),
         "↑↓" => Some(KeyCode::Down),

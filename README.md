@@ -754,6 +754,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `e` where offered | edit the file in the panel's editor (Ctrl-S saves to a preview, F2 opens `$EDITOR`, Esc closes) |
 | `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
 | `,` (or click Settings) | Settings: colour theme, animations, the section to open at (saved in `~/.config/ctrlpanel/config`) |
+| `F12` (or click F12 terminal) | the terminal panel: a shell in the lower part of the window; F12 hides it, `Ctrl-]` gives the keys back to the panel, Shift-PgUp/PgDn scroll. It runs outside the change engine (no preview, no roll back), opening it is logged to the journal, and it is off in `--dry-run` |
 | `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
 | Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |

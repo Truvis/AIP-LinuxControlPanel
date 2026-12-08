@@ -290,6 +290,13 @@ off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/co
 `~/.config/ctrlpanel/config`; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
 section has its own colour (its sidebar key, tabs, pane titles and table headers), and the
 latest message sits in a bordered status box in its level's colour (thick while it is new).
+`F12` (or F12 terminal in the key bar) flips up a terminal panel in the lower part of the window:
+a shell (`$SHELL`, else `/bin/sh`) as the user the panel runs as, so you can work without leaving
+the panel. `F12` hides it and the shell keeps running; while it has focus every key goes to the
+shell, `Ctrl-]` gives the keys back to the panel and a click on it takes them again; Shift-PgUp
+and Shift-PgDn (or the mouse wheel) scroll its history, and Enter starts a new shell after `exit`.
+What you type there runs outside the change engine (no preview, no roll back); opening it is
+logged to the journal under the `ctrlpanel` tag, and it is off in `--dry-run`.
 Above every table a toolbar holds the filter box (click it or press `/`, type, Esc clears; each
 word must start a word somewhere, so `active` leaves out inactive), the section's on/off
 toggles (Failed only, All units, Problems only...), and the sort; the actions are all in the

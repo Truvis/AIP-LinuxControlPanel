@@ -669,6 +669,23 @@ opens it (its details and a button for each action), and every key in the hint b
 dialog button can be clicked.
 .B T
 switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura); in Settings the theme can also be Auto, a day and a night theme by the clock.
+.B F12
+opens the terminal panel: a shell (
+.BR $SHELL ,
+else
+.IR /bin/sh )
+in the lower part of the window, as the user the panel runs as; F12 again hides it and the
+shell keeps running.
+While it has focus every key goes to the shell;
+.B Ctrl-]
+gives the keys back to the panel, a click on the terminal takes them again, and
+.BR Shift-PgUp " and " Shift-PgDn
+(or the mouse wheel) scroll its history.
+Commands typed there run outside the change engine, with no preview and no roll back;
+opening it is logged to the journal with the tag
+.BR ctrlpanel ,
+and it is off with
+.BR \-\-dry\-run .
 .B ,
 (or a click on Settings in the header) opens Settings: the colour theme, animations, and the
 section to open at, kept in
