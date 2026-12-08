@@ -226,7 +226,7 @@ impl View for Processes {
 /// The internals of one process, for the detail dialog: identity and memory from
 /// /proc/PID/status, isolation (cgroup, namespaces, seccomp, no_new_privs, capabilities),
 /// sockets, open files, and the names (never the values) of its environment variables.
-fn detail_lines(pid: i32) -> Vec<Line<'static>> {
+pub(crate) fn detail_lines(pid: i32) -> Vec<Line<'static>> {
     let d = proc::detail(pid, &proc::socket_descriptions());
     if let Some(e) = &d.error
         && d.status.is_empty()

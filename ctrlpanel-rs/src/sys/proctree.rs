@@ -1,0 +1,223 @@
+//! A set of processes (an app's) as a tree with their activity: CPU, memory, threads, disk
+//! reads and writes per second (/proc/PID/io, proc_pid_io(5)), open files and sockets; and the
+//! raw /proc files of one of them for a drill-down. Rates come from two samples.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::time::Instant;
+
+use crate::util::sanitize;
+
+/// One process at one moment.
+#[derive(Clone, Debug, Default)]
+pub struct Sample {
+    pub pid: i32,
+    pub ppid: i32,
+    pub comm: String,
+    pub cmd: String,
+    pub uid: u32,
+    pub state: char,
+    pub threads: u64,
+    /// Resident memory, bytes.
+    pub rss: u64,
+    /// CPU time used, clock ticks (utime + stime).
+    pub ticks: u64,
+    /// When it started, clock ticks after boot (tells a reused PID apart).
+    pub start: u64,
+    /// Bytes read from and written to storage (read_bytes, write_bytes); None without access.
+    pub io: Option<(u64, u64)>,
+    /// Open file descriptors, and how many are sockets; None without access.
+    pub fds: Option<(usize, usize)>,
+}
+
+/// Read the processes in `pids` now (those that exit meanwhile are left out).
+pub fn sample(pids: &BTreeSet<i32>) -> Vec<Sample> {
+    let page = crate::sys::proc::page_size();
+    pids.iter()
+        .filter_map(|&pid| {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (comm, state, ppid, ticks, _nice, threads, start, rss) = crate::sys::proc::parse_stat(&stat)?;
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
+            let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let cmd = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>().join(" ");
+            let io = fs::read_to_string(format!("/proc/{pid}/io")).ok().map(|t| {
+                let field = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+                (field("read_bytes:"), field("write_bytes:"))
+            });
+            let fds = fs::read_dir(format!("/proc/{pid}/fd")).ok().map(|rd| {
+                let mut n = 0;
+                let mut socks = 0;
+                for e in rd.flatten() {
+                    n += 1;
+                    if fs::read_link(e.path()).is_ok_and(|t| t.to_string_lossy().starts_with("socket:[")) {
+                        socks += 1;
+                    }
+                }
+                (n, socks)
+            });
+            let comm = sanitize(&comm);
+            Some(Sample { pid, ppid, cmd: if cmd.is_empty() { format!("[{comm}]") } else { sanitize(&cmd) }, comm, uid, state, threads, rss: rss * page, ticks, start, io, fds })
+        })
+        .collect()
+}
+
+/// A process with its rates since the sample before, and its depth in the tree.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub s: Sample,
+    pub depth: usize,
+    /// Whether it is its parent's last child (for the tree's branches).
+    pub last: bool,
+    /// Percent of one CPU.
+    pub cpu: f64,
+    /// Storage bytes per second read and written.
+    pub read_rate: f64,
+    pub write_rate: f64,
+}
+
+/// Samples over time, for rates.
+#[derive(Default)]
+pub struct Tracker {
+    prev: HashMap<i32, (u64, Option<(u64, u64)>)>,
+    at: Option<Instant>,
+    pub rows: Vec<Row>,
+}
+
+impl Tracker {
+    /// Take a sample: rates against the last one, and the tree order (parents before children,
+    /// children by PID).
+    pub fn update(&mut self, samples: Vec<Sample>, now: Instant) {
+        let secs = self.at.map(|a| now.duration_since(a).as_secs_f64()).filter(|s| *s > 0.05);
+        let tck = crate::sys::proc::clk_tck().max(1) as f64;
+        let by_pid: BTreeMap<i32, Sample> = samples.into_iter().map(|s| (s.pid, s)).collect();
+        let mut children: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+        let mut roots = Vec::new();
+        for s in by_pid.values() {
+            if by_pid.contains_key(&s.ppid) && s.ppid != s.pid {
+                children.entry(s.ppid).or_default().push(s.pid);
+            } else {
+                roots.push(s.pid);
+            }
+        }
+        let mut rows = Vec::new();
+        // depth-first, an explicit stack (a deep tree can't overflow it)
+        let mut stack: Vec<(i32, usize, bool)> = roots.iter().rev().enumerate().map(|(i, p)| (*p, 0, i == 0)).collect();
+        let mut seen = BTreeSet::new();
+        while let Some((pid, depth, last)) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let Some(s) = by_pid.get(&pid).cloned() else { continue };
+            let (cpu, read_rate, write_rate) = match (secs, self.prev.get(&pid)) {
+                (Some(t), Some((pticks, pio))) => {
+                    let cpu = s.ticks.saturating_sub(*pticks) as f64 / tck / t * 100.0;
+                    let (r, w) = match (s.io, pio) {
+                        (Some((r1, w1)), Some((r0, w0))) => (r1.saturating_sub(*r0) as f64 / t, w1.saturating_sub(*w0) as f64 / t),
+                        _ => (0.0, 0.0),
+                    };
+                    (cpu, r, w)
+                }
+                _ => (0.0, 0.0, 0.0),
+            };
+            if let Some(kids) = children.get(&pid) {
+                for (i, k) in kids.iter().rev().enumerate() {
+                    stack.push((*k, depth + 1, i == 0));
+                }
+            }
+            rows.push(Row { s, depth, last, cpu, read_rate, write_rate });
+        }
+        self.prev = rows.iter().map(|r| (r.s.pid, (r.s.ticks, r.s.io))).collect();
+        self.at = Some(now);
+        self.rows = rows;
+    }
+
+    /// Whether two samples have been taken (rates are known).
+    pub fn rated(&self) -> bool {
+        self.at.is_some()
+    }
+}
+
+/// The command column with tree branches: "├─ ", "└─ " under the parent's indentation.
+pub fn tree_label(r: &Row) -> String {
+    if r.depth == 0 {
+        return r.s.cmd.clone();
+    }
+    format!("{}{}{}", "   ".repeat(r.depth - 1), if r.last { "└─ " } else { "├─ " }, r.s.cmd)
+}
+
+/// The raw /proc files of `pid` as (heading, lines): status in full, limits, io, sched policy
+/// (stat), wchan, the memory map summarised (regions, and the files mapped), the environment's
+/// names. Files it can't read say why.
+pub fn raw(pid: i32) -> Vec<(String, Vec<String>)> {
+    let read = |f: &str| fs::read_to_string(format!("/proc/{pid}/{f}")).map_err(|e| e.to_string());
+    let lines = |r: Result<String, String>| match r {
+        Ok(t) => t.lines().map(sanitize).collect(),
+        Err(e) => vec![format!("can't read: {e}")],
+    };
+    let mut out = vec![
+        (format!("/proc/{pid}/status"), lines(read("status"))),
+        (format!("/proc/{pid}/limits"), lines(read("limits"))),
+        (format!("/proc/{pid}/io (bytes; read_bytes and write_bytes reached storage)"), lines(read("io"))),
+        (format!("/proc/{pid}/wchan (where it waits in the kernel)"), lines(read("wchan"))),
+        (format!("/proc/{pid}/stat"), lines(read("stat"))),
+    ];
+    // the memory map: how many regions, how much is mapped from files, the files
+    match read("maps") {
+        Ok(t) => {
+            let mut files: BTreeMap<String, usize> = BTreeMap::new();
+            let mut regions = 0;
+            for l in t.lines() {
+                regions += 1;
+                if let Some(p) = l.split_whitespace().nth(5).filter(|p| p.starts_with('/') || p.starts_with('[')) {
+                    *files.entry(sanitize(p)).or_default() += 1;
+                }
+            }
+            let mut v = vec![format!("{regions} regions; {} distinct files and areas", files.len())];
+            v.extend(files.into_iter().take(80).map(|(f, n)| format!("{n:>4}  {f}")));
+            out.push((format!("/proc/{pid}/maps (summary)"), v));
+        }
+        Err(e) => out.push((format!("/proc/{pid}/maps"), vec![format!("can't read: {e}")])),
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn s(pid: i32, ppid: i32, ticks: u64, io: (u64, u64)) -> Sample {
+        Sample { pid, ppid, comm: format!("p{pid}"), cmd: format!("p{pid}"), ticks, io: Some(io), ..Default::default() }
+    }
+
+    #[test]
+    fn tree_order_and_rates() {
+        let mut t = Tracker::default();
+        let t0 = Instant::now();
+        // 10 is the main process; 11 and 12 its workers; 13 a child of 12; 99's parent is outside
+        t.update(vec![s(12, 10, 0, (0, 0)), s(10, 1, 0, (0, 0)), s(13, 12, 0, (0, 0)), s(11, 10, 0, (0, 0)), s(99, 5, 0, (0, 0))], t0);
+        let order: Vec<(i32, usize, bool)> = t.rows.iter().map(|r| (r.s.pid, r.depth, r.last)).collect();
+        assert_eq!(order, [(10, 0, false), (11, 1, false), (12, 1, true), (13, 2, true), (99, 0, true)]);
+        assert_eq!(tree_label(&t.rows[3]), "   └─ p13");
+        // a second later: 50 ticks of CPU and 4096 bytes written by 11
+        let tck = crate::sys::proc::clk_tck() as u64;
+        t.update(vec![s(10, 1, 0, (0, 0)), s(11, 10, tck / 2, (0, 4096)), s(12, 10, 0, (0, 0))], t0 + Duration::from_secs(1));
+        let r = t.rows.iter().find(|r| r.s.pid == 11).unwrap();
+        assert!((r.cpu - 50.0).abs() < 1.0, "{}", r.cpu);
+        assert_eq!(r.write_rate, 4096.0);
+        assert!(t.rows.iter().all(|r| r.s.pid != 13), "an exited process is gone");
+    }
+
+    #[test]
+    fn raw_files_of_this_process() {
+        let me = std::process::id() as i32;
+        let r = raw(me);
+        assert!(r.iter().any(|(h, l)| h.ends_with("/status") && l.iter().any(|x| x.starts_with("Name:"))));
+        assert!(r.iter().any(|(h, l)| h.contains("limits") && l.iter().any(|x| x.contains("Max open files"))));
+        assert!(r.iter().any(|(h, l)| h.contains("maps") && l[0].contains("regions")));
+        let samples = sample(&[me].into_iter().collect());
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].rss > 0 && samples[0].fds.is_some());
+    }
+}
