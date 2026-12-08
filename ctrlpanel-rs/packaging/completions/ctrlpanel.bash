@@ -76,7 +76,7 @@ _ctrlpanel() {
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans ]] && cand+=(--json) ;;
-            pkg) [[ $sub == search ]] && cand+=(--json) ;;
+            pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
             startup)
                 case $sub in
@@ -234,7 +234,7 @@ _ctrlpanel() {
                 fi
                 ;;
             pkg)
-                ((n == 1)) && cand=(search install remove hold unhold)
+                ((n == 1)) && cand=(search install remove hold unhold recommended)
                 ;;
             fw)
                 if ((n == 1)); then

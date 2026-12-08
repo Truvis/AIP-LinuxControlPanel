@@ -132,7 +132,8 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab' -a 'list add remove edit mount
 # fstab entries by mount point, or by device for swap, which has none; comment lines skipped
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab remove; or __ctrlpanel_at 2 fstab mount; or __ctrlpanel_at 2 fstab umount' -a '(awk \'$1 !~ /^#/ && NF >= 3 { print ($3 == "swap" ? $1 : $2) }\' /etc/fstab)'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab add' -l now -d 'Mount it too'
-complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold recommended'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg recommended' -a install
 complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'list add delete bans unban'
 complete -c ctrlpanel -n '__ctrlpanel_cmd fw bans' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a service -d 'Resource limits of a service'

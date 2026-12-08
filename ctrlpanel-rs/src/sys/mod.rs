@@ -43,6 +43,8 @@ pub mod aging;
 pub mod certs;
 // A new scheduled job: a systemd timer or a cron.d entry.
 pub mod schedule;
+// Recommended tools: what each adds, and the package that provides it.
+pub mod recommend;
 // Repositories (on, off) and package holds.
 pub mod repos;
 // Docker and Podman containers and libvirt VMs.

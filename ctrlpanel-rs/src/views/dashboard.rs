@@ -60,6 +60,8 @@ struct Info {
 struct Slow {
     /// SMART health per drive.
     smart: Vec<Smart>,
+    /// The packages of the recommended tools that are missing.
+    missing: Vec<&'static str>,
 }
 
 /// The Dashboard section: live CPU, memory, pressure and network figures sampled every second,
@@ -376,7 +378,7 @@ impl View for Dashboard {
         self.sample();
         let fam = sh.distro.family;
         if self.slow.is_none() && !self.slow_loader.busy() {
-            self.slow_loader.start(move || Slow { smart: hw::smart() });
+            self.slow_loader.start(move || Slow { smart: hw::smart(), missing: crate::sys::recommend::missing(fam) });
         }
         self.loader.start(move || Info {
             hostname: read_trim("/proc/sys/kernel/hostname"),
@@ -497,6 +499,11 @@ impl View for Dashboard {
         };
         hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(USERS, 5));
         lines.push(kv("SSH failures", fl, fc));
+        // recommended tools that would let the panel show more; a click opens the list to install them
+        if let Some(sl) = self.slow.as_ref().filter(|sl| !sl.missing.is_empty()) {
+            hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(PACKAGES, crate::views::packages::RECOMMENDED));
+            lines.push(kv("Tools", format!("{} recommended missing ({}): click to install", sl.missing.len(), sl.missing.join(", ")), YELLOW));
+        }
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(ACCENT);
         f.render_widget(Paragraph::new(lines).block(block("System", false)), sys);

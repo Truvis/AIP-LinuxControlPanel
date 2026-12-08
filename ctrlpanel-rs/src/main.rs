@@ -134,6 +134,8 @@ USAGE
   ctrlpanel pkg search TERM                   search package names (apt-cache, dnf, pacman)
   ctrlpanel pkg install|remove PACKAGE        install or remove a package, previewed with a dry run
   ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or let it update again
+  ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
+  ctrlpanel pkg recommended install           install the missing ones (one change; rollback removes them)
   ctrlpanel fw [--json]                       the firewall rules added to ufw or firewalld
   ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
                                               add a rule (ACTION: allow, deny, reject, limit);
@@ -1220,7 +1222,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans")) | ("pkg", Some("search")));
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none());
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -1301,6 +1303,28 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             };
         }
         ("pkg", Some("install")) => m::install(&ctx, &arg(1)),
+        ("pkg", Some("recommended")) => {
+            if arg(1) == "install" {
+                sys::recommend::install_plan(d.family, &sys::recommend::missing(d.family))
+            } else if rest.len() > 1 {
+                Err("usage: ctrlpanel pkg recommended [install]".into())
+            } else {
+                let st = sys::recommend::status(d.family);
+                if o.json {
+                    let v: Vec<serde_json::Value> = st.iter().map(|(t, p, here)| serde_json::json!({"tool": t.probe, "package": p, "installed": here, "adds": t.adds})).collect();
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                } else {
+                    for (t, p, here) in &st {
+                        println!("{:<10} {:<14} {:<32} {}", if *here { paint("installed", "32") } else { paint("missing", "33") }, t.probe.rsplit('/').next().unwrap_or(t.probe), p, t.adds);
+                    }
+                    let n = st.iter().filter(|x| !x.2).count();
+                    if n > 0 {
+                        println!("install the {n} missing with: ctrlpanel pkg recommended install");
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+        }
         ("pkg", Some(v @ ("hold" | "unhold"))) => {
             if m::valid_package(&arg(1)) { sys::repos::hold_plan(d.family, &arg(1), v == "hold") } else { Err("usage: ctrlpanel pkg hold|unhold PACKAGE".into()) }
         }

@@ -364,6 +364,13 @@ Search package names
 Install or remove a package; the preview lists what the package manager's dry run would
 install or remove with it.
 .TP
+.BR "pkg recommended" " [" install "] [" \-\-json ]
+The tools that let the panel show more (smartmontools for disk health, pciutils and usbutils
+for hardware, iproute2, openssl, traceroute, systemd\-coredump, the audit tools, and the
+family's package helpers), whether each is installed, and what it adds;
+.B install
+installs the missing ones as one change.
+.TP
 .BR "pkg hold" | unhold " \fIPACKAGE\fP"
 Keep a package at its version (apt\-mark hold, dnf versionlock, pacman IgnorePkg), or let it
 update again.

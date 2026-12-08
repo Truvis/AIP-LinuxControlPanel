@@ -228,7 +228,7 @@ _ctrlpanel() {
             _arguments $common '--json[JSON output]' '--now[mount it too]' '1:subcommand:((list\:"entries" add\:"add an entry" remove\:"remove an entry" edit\:"edit the file" mount\:"mount an entry" umount\:"unmount an entry"))' && ret=0
           fi
           ;;
-        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again"))' && ret=0 ;;
+        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" recommended\:"tools that let the panel show more"))' && ret=0 ;;
         fw)
           # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one
           # word late: at the action itself only the options are offered. From 5 on, a protocol or the

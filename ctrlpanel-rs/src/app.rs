@@ -1640,6 +1640,11 @@ impl App {
                         let values: Vec<String> = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
                         if tag == SETTINGS_TAG {
                             self.apply_settings(&values);
+                            // the tools ticked for install: a plan like any other
+                            if values.get(7).is_some_and(|v| v == "yes") {
+                                let a = Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &crate::sys::recommend::missing(self.sh.distro.family)));
+                                self.handle(a);
+                            }
                             return;
                         }
                         match self.views[self.origin].form(tag, values, &self.sh) {
@@ -1950,6 +1955,12 @@ impl App {
             auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
             auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
         ];
+        // the recommended tools that are missing, offered for install on saving
+        let missing = crate::sys::recommend::missing(self.sh.distro.family);
+        let mut fields = fields;
+        if !missing.is_empty() {
+            fields.push(Field::check("Install recommended tools", false, &format!("{} missing ({}): each lets the panel show more; previewed before anything installs", missing.len(), missing.join(", "))));
+        }
         self.origin = self.cur;
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
     }
