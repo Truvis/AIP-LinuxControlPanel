@@ -23,19 +23,20 @@ terminal escape sequences before it is drawn.
 
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
-| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, temperatures from hwmon (CPU, NVMe, SATA through drivetemp) and SMART health (with smartctl, as root), pending updates and security updates, who is logged in now (terminal, where from, idle time and the command in the foreground of each terminal), recent logins (last), failed SSH logins in the last day, failed units, hardening score, recent changes (ctrlpanel's own and the package manager's log), recent journal errors | set host name, time zone, NTP; a click on a summary line or a change opens its section |
-| 2 | Processes | CPU, memory, threads, state; Enter shows executable, cgroup, every namespace (marked when it differs from PID 1), effective capabilities, seccomp, NoNewPrivs, open files, sockets (TCP, UDP and unix, with paths), environment variable names (values hidden). The SIGNS column flags what hides what it is: a user process named like a kernel thread (ATT&CK T1036.004; real kernel threads carry PF_KTHREAD), a program running from memory (memfd, T1620), from /tmp, /var/tmp or /dev/shm, or deleted since it started with nothing in its place (T1070.004), and raw or packet sockets that see traffic without a listening port (T1205.002, the BPFDoor technique; DHCP clients, tcpdump and the like are noted, not flagged) | TERM, KILL, HUP; `f` (or "Suspicious only") shows just the flagged ones |
-| 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries |
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, temperatures from hwmon (CPU, NVMe, SATA through drivetemp) and SMART health (with smartctl, as root), pending updates and security updates, who is logged in now (terminal, where from, idle time and the command in the foreground of each terminal), recent logins (last), failed SSH logins in the last day, failed units, hardening score, recent changes (ctrlpanel's own and the package manager's log), recent journal errors, disk I/O per disk (reads and writes per second with sparklines, the busiest disk), activity (context switches and new processes per second, running and blocked tasks), language, keyboard layout and time synchronization | set host name, time zone, NTP, language and keyboard layout (`l`); `s` shows the time sources and offset (chrony or timesyncd); reboot or power off now or at a time; a click on a summary line or a change opens its section |
+| 2 | Processes | CPU, memory, threads, state; Enter shows executable, cgroup, every namespace (marked when it differs from PID 1), effective capabilities, seccomp, NoNewPrivs, open files, sockets (TCP, UDP and unix, with paths), environment variable names (values hidden). The SIGNS column flags what hides what it is: a user process named like a kernel thread (ATT&CK T1036.004; real kernel threads carry PF_KTHREAD), a program running from memory (memfd, T1620), from /tmp, /var/tmp or /dev/shm, or deleted since it started with nothing in its place (T1070.004), and raw or packet sockets that see traffic without a listening port (T1205.002, the BPFDoor technique; DHCP clients, tcpdump and the like are noted, not flagged). Tree, the second tab, is a view for triage: every process under its parent with user, age, CPU, memory, the ports it listens on, the hosts it talks to, its signs, threads, disk reads and writes per second, open files and sockets, state and command line; branches fold, and Enter shows everything about one, including the chain of parents up to PID 1 and its raw /proc files | TERM, KILL, HUP, freeze and resume, any signal; priority, scheduling, I/O class, CPU affinity, OOM adjustment and open-files limit (`p`); `f` (or "Suspicious only") shows just the flagged ones |
+| 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries, edit the unit or an override drop-in, set resource limits (memory, CPU quota, tasks, nice, open files) as a drop-in (`L`) |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
-| 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach | Enter: a file's rules and rotation, a rule, a program's facilities and destinations |
-| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture), and Enter drills into one process's connections | set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
-| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off |
-| 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group |
+| 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
+| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture), and Enter drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
+| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
+| 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
-| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history (a second tab) | fix one, fix a reviewed selection, roll back |
-| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each and their kind, grouped as All, Check, Third-party and With Linux (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
+| 0 | Security | 121 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
+| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each and their kind, grouped as All, Check, Third-party and With Linux (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
-| + | Tuning | 39 common kernel settings in groups (memory, limits, network, security, crashes, CPU), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server), each citing the software's own advice and never lowering a limit; profiles: tuned's own (throughput-performance, latency-performance, network-latency, virtual-guest, balanced, powersave; the one `tuned-adm recommend` would pick is starred), kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d or a tmpfiles.d `w` line), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
+| + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
+| * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
 Screenshots of every section are in [screenshots/](screenshots/) (taken in the Ubuntu 26.10 test
@@ -105,7 +106,10 @@ Lockout protection:
   firewall, USB storage, IP forwarding, strict reverse-path filtering, router advertisements,
   kexec, TMOUT, `/dev/shm` noexec, system account shells, world-writable files. Those are fixed
   one at a time.
-- PAM is never changed. It isn't audited yet either (see the limits below).
+- PAM is changed only through the distribution's own tools (pam-auth-update on Debian,
+  authselect on the RHEL family) and the modules' settings files (faillock.conf,
+  pwquality.conf); the generated stack files are never edited by hand. The one exception is the
+  pam_wheel line in /etc/pam.d/su.
 
 Interruptions:
 
@@ -250,7 +254,9 @@ in a popup with a button for each of its actions, Edit among them (a row with no
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
-quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate; remembered).
+quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, and
+the two with drawn backgrounds, Neon and Starship; remembered). In Settings the theme can be
+"Auto (time of day)": a day theme and a night theme with the times each starts (`T` turns Auto off).
 `,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
 off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
 `~/.config/ctrlpanel/config`; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
@@ -278,8 +284,10 @@ checked with the program's own checker (`rsyslogd -N1`, `visudo -c`, `logrotate 
 program reloads, and the change can be rolled back. Kernel › sysctl: Enter changes a value,
 now and (Keep after reboot) at boot.
 In Tuning › Settings: Enter (or ✎ Change) changes the selected setting in a form (its choices
-as options; Keep after reboot writes `/etc/sysctl.d/99-zzz-ctrlpanel-custom.conf` or, for /sys
-settings, `/etc/tmpfiles.d/ctrlpanel-tuning.conf`), `i` shows its details and documentation, `c`
+as options; Keep after reboot writes `/etc/sysctl.d/99-zzz-ctrlpanel-custom.conf`, for /sys
+settings `/etc/tmpfiles.d/ctrlpanel-tuning.conf`, and for a disk's I/O scheduler or read-ahead a
+udev rule in `/etc/udev/rules.d/60-ctrlpanel-block.rules`, which also applies when the disk is
+plugged in again), `i` shows its details and documentation, `c`
 shows only changed ones. Suggestions: Enter previews one, `a` applies all in one plan, `i` says
 why and whose advice. Profiles: Enter applies one, `n` saves the current values as a profile
 (`/etc/ctrlpanel/profiles/NAME.conf`, lines of `setting = value`), `e` edits a saved one, `x`
@@ -312,8 +320,21 @@ is deleted and the new one added as one change, kept or rolled back together) an
 deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`
 removes one, `e` edits the file, `m` mounts or unmounts. In Packages: `f` searches, `i`
 installs, `x` removes.
-Ctrl or Alt with a letter does nothing (only Ctrl-C, which quits, and Ctrl-U in a form), so a
-habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y` or `s`.
+In Processes › Tree (and Network › Processes, and an app's Processes): Enter shows everything
+about a process, `space` folds a branch, `[` and `]` fold and unfold all, `t` shows kernel
+threads. In Storage › Disks: `t` a new partition table, `n` a new partition, `f` format, `m`
+mount, `u` unmount, `d` delete, `r` read again. In Network › Tools: `f` runs a tool; in Routes &
+DNS, `h` edits /etc/hosts. In Services: `L` sets resource limits. In Users › Login environment:
+Enter shows a file, `e` edits it, `n` adds a limits.d or profile.d file; in Failed logins, `b`
+lists fail2ban's bans and `u` unbans the selected address. On the Dashboard: `l` language and
+keyboard layout, `s` time synchronization. In Logs › Crashes: Enter runs `coredumpctl info`.
+In the editor: Ctrl-C copies, Ctrl-X cuts, Ctrl-V pastes (a paste from the terminal works too),
+Ctrl-A selects all, Ctrl-Z undoes; Shift with the arrow keys, or a mouse drag, selects. Copying
+goes to the terminal's clipboard (OSC 52, which most terminals and tmux with `set-clipboard on`
+pass on, also over SSH).
+Ctrl or Alt with a letter does nothing (only Ctrl-C, which copies while you type in a field or
+the editor and otherwise quits, Ctrl-U in a form, and the editor's keys above), so a habitual
+Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y` or `s`.
 
 ## Apps
 
@@ -589,6 +610,17 @@ Details that matter:
 - **`sshd -T`** is how SSH settings are read. On socket-activated sshd (Ubuntu 22.10 and later)
   it needs `/run/sshd`, which systemd only creates when the service starts, so ctrlpanel
   creates it the same way (empty, 0755, on tmpfs).
+- **PAM** checks read the shared stacks (common-auth and common-password on Debian, system-auth
+  and password-auth on the RHEL family and Arch), with a module's own options winning over
+  faillock.conf and pwquality.conf, as PAM has it. Fixes write the settings files and turn the
+  modules on with pam-auth-update or authselect; password history and `nullok` are reported,
+  not changed.
+- **New since 0.6.0** (from CIS, the DISA STIGs and ANSSI-BP-028): account lockout, password
+  quality, AIDE, auditd's disk-full and boot settings, the rest of the CIS 6.2.3 audit rule
+  groups, mount options for /var/tmp, /home, /var and /var/log, cron and at allow lists, SSH
+  forwarding, PAM, access list and banner, sudo without a password and its timeout, su limited
+  to an empty group, USBGuard, and the ANSSI kernel and network settings (SysRq,
+  mmap_min_addr, ARP, route_localnet, RFC 1337).
 - **IP forwarding** is N/A on hosts that route for containers, VMs or VPNs: Docker, Podman,
   Proxmox, libvirt, LXD, Incus, LXC, Kubernetes, or interfaces such as `vmbr0`, `docker0`,
   `tailscale0`, `wg0`.
@@ -600,6 +632,7 @@ Details that matter:
   `/proc/modules` and `/sys/module` (Diamorphine does) is only visible through the taint flag it
   leaves; one that hooks system calls can hide from all of this, which is why the checks say
   what they compare rather than "clean".
+
 
 #### Kernel
 
@@ -619,6 +652,8 @@ Details that matter:
 | `kernel-ldisc-autoload` | Don't autoload TTY line disciplines | low | auto |  |  |  |  |  | KSPP |
 | `kernel-tiocsti` | Block TIOCSTI terminal input injection | low | auto |  |  |  |  |  | KSPP |
 | `kernel-userfaultfd` | Disable unprivileged userfaultfd | low | auto |  |  |  |  |  | KSPP |
+| `kernel-sysrq` | Magic SysRq keys off | low | auto, single |  |  |  |  |  | ANSSI-BP-028 R9 |
+| `kernel-mmap-min-addr` | Low memory can't be mapped | medium | auto |  |  |  |  |  | ANSSI-BP-028 R8; KSPP |
 | `kernel-mac` | Mandatory access control (AppArmor or SELinux) | medium | guidance | 1.3.1.1-1.3.1.4 | UBTU-24-100500, UBTU-24-100510 | 1.3.1.1-1.3.1.4 | 1.3.1.2, 1.3.1.3, 1.3.1.5 | RHEL-09-431010, RHEL-09-431015 |  |
 | `kernel-coredumps` | Disable core dumps | medium | auto | 1.5.3 |  | 1.5.3 | 1.5.3, 1.5.4 | RHEL-09-213085, RHEL-09-213090, RHEL-09-213095 |  |
 
@@ -637,6 +672,10 @@ Details that matter:
 | `net-icmp-bogus` | Ignore bogus ICMP error responses | low | auto | 3.3.3 |  | 3.3.3 | 3.3.3 | RHEL-09-253060 |  |
 | `net-log-martians` | Log packets with impossible addresses | low | auto | 3.3.9 |  | 3.3.9 | 3.3.9 | RHEL-09-253025, RHEL-09-253030 |  |
 | `net-accept-ra` | Ignore IPv6 router advertisements | medium | auto, single | 3.3.11 |  | 3.3.11 | 3.3.11 | RHEL-09-254010, RHEL-09-254030 |  |
+| `net-arp-ignore` | Answer ARP only for addresses on the asking interface | low | auto, single |  |  |  |  |  | ANSSI-BP-028 R12 |
+| `net-arp-filter` | ARP filtered per interface; gratuitous ARP dropped | low | auto, single |  |  |  |  |  | ANSSI-BP-028 R12 |
+| `net-route-localnet` | 127.0.0.0/8 is not routed | medium | auto |  |  |  |  |  | ANSSI-BP-028 R12 |
+| `net-tcp-rfc1337` | TIME-WAIT assassination protection (RFC 1337) | low | auto |  |  |  |  |  | ANSSI-BP-028 R12 |
 
 #### SSH server
 
@@ -659,6 +698,10 @@ Details that matter:
 | `ssh-max-sessions` | At most 10 sessions per connection | medium | auto | 5.1.17 |  | 5.1.17 | 5.1.18 |  |  |
 | `ssh-gssapi` | GSSAPI authentication off | medium | auto | 5.1.9 |  | 5.1.9 | 5.1.11 | RHEL-09-255135 |  |
 | `ssh-user-env` | Users can't set environment variables for sshd | medium | auto | 5.1.21 | UBTU-24-300031 | 5.1.21 | 5.1.21 | RHEL-09-255085 |  |
+| `ssh-disable-forwarding` | SSH forwarding off (DisableForwarding) | medium | auto, single | 5.1.8 |  |  |  |  |  |
+| `ssh-use-pam` | sshd uses PAM | high | auto | 5.1.22 |  |  |  |  |  |
+| `ssh-access-list` | SSH limited to listed users or groups | medium | guidance | 5.1.4 |  |  |  |  |  |
+| `ssh-banner` | SSH shows a warning banner | low | auto | 5.1.5 |  |  |  | RHEL-09-255025 |  |
 | `ssh-config-perms` | sshd configuration readable by root only | medium | auto | 5.1.1 |  | 5.1.1 | 5.1.1 | RHEL-09-255115 |  |
 | `ssh-hostkey-private` | SSH host private keys readable by root only | medium | auto | 5.1.2 |  | 5.1.2 | 5.1.2 | RHEL-09-255120 |  |
 | `ssh-hostkey-public` | SSH host public keys not writable by others | medium | auto | 5.1.3 |  | 5.1.3 | 5.1.3 | RHEL-09-255125 |  |
@@ -673,6 +716,7 @@ Details that matter:
 | `files-gshadow` | /etc/gshadow permissions | medium | auto | 7.1.7 |  | 7.1.7 | 7.1.7 | RHEL-09-232065 |  |
 | `files-crontab` | /etc/crontab readable by root only | medium | auto | 2.4.1.2 |  | 2.4.1.2 | 2.4.1.2 |  |  |
 | `files-cron-dirs` | cron directories accessible by root only | medium | auto | 2.4.1.3-2.4.1.7 |  | 2.4.1.3-2.4.1.7 | 2.4.1.3-2.4.1.7 |  |  |
+| `files-cron-allow` | cron and at limited to listed users | medium | auto, single | 2.4.1.8, 2.4.2.1 |  |  |  |  |  |
 | `files-world-writable` | No world-writable files | medium | auto, single | 7.1.11 |  | 7.1.11 | 7.1.11 |  |  |
 | `files-sticky` | World-writable directories have the sticky bit | medium | auto |  | UBTU-24-600150 |  | 7.1.11 | RHEL-09-232245 |  |
 | `files-suid` | Setuid and setgid programs (inventory) | low | guidance |  |  |  |  |  |  |
@@ -684,6 +728,7 @@ Details that matter:
 | `mod-legacy-fs` | Block unneeded filesystem modules | low | auto | 1.1.1.1-1.1.1.5 |  | 1.1.1.1-1.1.1.5 | 1.1.1.1-1.1.1.5 | RHEL-09-231195 |  |
 | `mod-udf` | Block the udf filesystem module | low | auto | 1.1.1.8 |  | 1.1.1.8 | 1.1.1.7 |  |  |
 | `mod-usb-storage` | Block USB storage | medium | auto, single | 1.1.1.9 | UBTU-24-300039 | 1.1.1.9 | 1.1.1.8 | RHEL-09-291010 |  |
+| `dev-usbguard` | USB devices allow-listed (USBGuard) | medium | auto, single |  |  |  |  | RHEL-09-291015, RHEL-09-291020, RHEL-09-291025, RHEL-09-291030 |  |
 | `mod-net-protocols` | Block rare network protocols (DCCP, SCTP, RDS, TIPC) | medium | auto | 3.2.1-3.2.4 |  | 3.2.1-3.2.4 | 3.2.1-3.2.4 | RHEL-09-213060, RHEL-09-213065 |  |
 | `mod-autoload-helper` | Module autoloading runs the real modprobe | high | guidance |  |  |  |  |  | Documentation/admin-guide/sysctl/kernel.rst (modprobe); ATT&CK T1547.006 |
 | `mod-install-hooks` | modprobe.d runs no commands of its own | medium | guidance |  |  |  |  |  | modprobe.d(5); ATT&CK T1547.006; Elastic rule Loadable Kernel Module Configuration File Creation |
@@ -708,7 +753,8 @@ Details that matter:
 | ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
 |---|---|---|---|---|---|---|---|---|---|
 | `log-auditd` | auditd installed and running | medium | auto | 6.2.1.1, 6.2.1.2 | UBTU-24-100400, UBTU-24-100410 | 6.2.1.1, 6.2.1.2 | 6.3.1.1, 6.3.1.4 | RHEL-09-653010, RHEL-09-653015 |  |
-| `log-audit-rules` | Audit rules for accounts, sudo, time, modules and logins | medium | auto | 6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19 | UBTU-24-200280-200320, UBTU-24-900250, UBTU-24-900260, UBTU-24-900340, UBTU-24-900350, UBTU-24-500010 | 6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19 | 6.3.3.1, 6.3.3.3-6.3.3.5, 6.3.3.8, 6.3.3.12, 6.3.3.14, 6.3.3.19 | RHEL-09-654225-654245, RHEL-09-654255, RHEL-09-654075, RHEL-09-654080 |  |
+| `log-audit-rules` | Audit rules for the CIS 6.2.3 groups | medium | auto | 6.2.3.1-6.2.3.13, 6.2.3.15-6.2.3.19 | UBTU-24-200280-200320, UBTU-24-900250, UBTU-24-900260, UBTU-24-900340, UBTU-24-900350, UBTU-24-500010 | 6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19 | 6.3.3.1, 6.3.3.3-6.3.3.5, 6.3.3.8, 6.3.3.12, 6.3.3.14, 6.3.3.19 | RHEL-09-654225-654245, RHEL-09-654255, RHEL-09-654075, RHEL-09-654080 |  |
+| `log-auditd-config` | auditd keeps logs and acts on a full disk; auditing from boot | high | auto, single | 6.2.1.3, 6.2.1.4, 6.2.2.1-6.2.2.4 |  |  |  | RHEL-09-212055, RHEL-09-653020-RHEL-09-653070, RHEL-09-653120 |  |
 | `log-journald-persistent` | Journal kept across reboots | medium | auto | 6.1.2.4 |  | 6.1.2.4 | 6.2.2.4 |  |  |
 | `log-journald-compress` | Journal compression on | low | auto | 6.1.2.3 |  | 6.1.2.3 | 6.2.2.3 |  |  |
 | `log-sudo-logfile` | sudo keeps its own log file | low | auto | 5.2.3 |  | 5.2.3 | 5.2.3 |  |  |
@@ -724,6 +770,11 @@ Details that matter:
 | `acct-pass-min-days` | Passwords can't be changed again immediately | medium | auto | 5.4.1.2 | UBTU-24-400300 | 5.4.1.2 | 5.4.1.2 | RHEL-09-611075 |  |
 | `acct-pass-warn-age` | Users are warned 7 days before a password expires | low | auto | 5.4.1.3 |  | 5.4.1.3 | 5.4.1.3 |  |  |
 | `acct-umask` | Default umask 027 | medium | auto | 5.4.3.3 | UBTU-24-300030 | 5.4.3.3 | 5.4.3.3 | RHEL-09-412065 |  |
+| `acct-faillock` | Failed logins lock the account (pam_faillock) | high | auto, single | 5.3.2.2, 5.3.3.1.1-5.3.3.1.3 | UBTU-24-200610 |  |  | RHEL-09-411075, RHEL-09-411080, RHEL-09-411085, RHEL-09-411090 |  |
+| `acct-pwquality` | Password quality, history, no empty passwords | high | auto | 5.3.3.2.x, 5.3.3.3.x, 5.3.3.4.1 |  |  |  | RHEL-09-611010-RHEL-09-611130 |  |
+| `sudo-auth-required` | sudo always asks for a password | high | guidance | 5.2.4, 5.2.5 | UBTU-24-300020, UBTU-24-300021 |  |  |  |  |
+| `sudo-timeout` | sudo asks again after 15 minutes | low | auto | 5.2.6 |  |  |  |  |  |
+| `su-restricted` | su only for root (pam_wheel and an empty group) | medium | auto, single | 5.2.7 |  |  |  |  |  |
 | `acct-tmout` | Idle shells time out after 15 minutes | medium | auto, single | 5.4.3.2 | UBTU-24-200060 | 5.4.3.2 | 5.4.3.2 | RHEL-09-412035 |  |
 | `acct-system-shells` | System accounts can't log in | medium | auto, single | 5.4.2.7 |  | 5.4.2.7 | 5.4.2.7 | RHEL-09-411035 |  |
 
@@ -733,6 +784,9 @@ Details that matter:
 |---|---|---|---|---|---|---|---|---|---|
 | `mnt-tmp` | /tmp is a separate nodev,nosuid,noexec mount | medium | guidance | 1.1.2.1.1-1.1.2.1.4 |  | 1.1.2.1.1-1.1.2.1.4 | 1.1.2.1.1-1.1.2.1.4 | RHEL-09-231015, RHEL-09-231125, RHEL-09-231135, RHEL-09-231130 |  |
 | `mnt-dev-shm` | /dev/shm mounted nodev,nosuid,noexec | medium | auto, single | 1.1.2.2.2-1.1.2.2.4 |  | 1.1.2.2.2-1.1.2.2.4 | 1.1.2.2.2-1.1.2.2.4 | RHEL-09-231110, RHEL-09-231120, RHEL-09-231115 |  |
+| `mnt-var-tmp` | /var/tmp mounted nodev,nosuid,noexec | medium | auto, single | 1.1.2.7 |  |  |  | RHEL-09-231045-RHEL-09-231185 |  |
+| `mnt-home` | /home mounted nodev,nosuid | medium | auto | 1.1.2.3 |  |  |  | RHEL-09-231045-RHEL-09-231185 |  |
+| `mnt-var-log` | /var, /var/log and /var/log/audit with restrictive options | low | auto | 1.1.2.4-1.1.2.6 |  |  |  | RHEL-09-231045-RHEL-09-231185 |  |
 
 #### Boot
 
@@ -749,10 +803,11 @@ Details that matter:
 | `upd-pending-security` | No pending security updates | high | auto |  |  |  |  |  |  |
 | `upd-crypto-policy` | System-wide crypto policy isn't LEGACY | medium | auto |  |  |  | 1.6.1 |  |  |
 
-#### Loader and rootkit indicators
+#### File integrity, loader and rootkit indicators
 
 | ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
 |---|---|---|---|---|---|---|---|---|---|
+| `int-aide` | File integrity checking (AIDE) | high | auto, single | 6.3.1-6.3.3 |  |  |  | RHEL-09-651010-RHEL-09-651035 | ANSSI-BP-028 R76; Lynis FINT-4350 |
 | `preload-file` | No system-wide preload library (/etc/ld.so.preload) | high | auto, single |  |  |  |  |  | ATT&CK T1574.006; ld.so(8); glibc elf/rtld.c; Elastic rule Modification of Dynamic Linker Preload Shared Object |
 | `preload-env` | No LD_PRELOAD or LD_AUDIT in login, shell or service settings | medium | guidance |  |  |  |  |  | ATT&CK T1574.006 (APT41, Ebury); ld.so(8); systemd.exec(5); pam_env.conf(5) |
 | `preload-running` | Running programs started with a preload library (inventory) | low | guidance |  |  |  |  |  | ATT&CK T1574.006 analytic AN1209; proc_pid_environ(5); proc_pid_maps(5) |
@@ -760,7 +815,7 @@ Details that matter:
 | `ld-search-path` | Only root can add libraries to the search path | medium | guidance |  |  |  |  |  | ldconfig(8); ATT&CK T1574.006; Elastic rule Dynamic Linker Modification (ld.so.conf) |
 | `hidden-processes` | No processes hidden from /proc listings | high | guidance |  |  |  |  |  | ATT&CK T1014, T1574.006 (libprocesshider used by TeamTNT) |
 
-99 checks.
+121 checks.
 
 ## Clean-up tasks
 
@@ -786,19 +841,27 @@ file by file in the preview. All clean-ups are one-way.
 |---|---|---|
 | Debian, Ubuntu, Proxmox VE | `ID`/`ID_LIKE` debian or ubuntu | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261, where SysV and rc.local support are gone), below. GRUB's grub-editenv ran for real; update-grub, Proxmox's qm, pct and proxmox-boot-tool, and Incus are unit-tested only |
 | RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. dnf, firewalld, crypto policies, auditd and grubby are implemented from upstream documentation and untested |
-| Arch, CachyOS | `ID`/`ID_LIKE` arch | **Untested**: implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
+| Arch, CachyOS | `ID`/`ID_LIKE` arch | **Command line tested** in an Arch container (below); the full panel on a real Arch system is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
 | Other | | views work; package and some hardening features report "unsupported" |
 
 The header shows "untested" or "partly tested" for those families. Linux only: building for
 another system stops with a compile error. The AlmaLinux root filesystems came from AlmaLinux's
 container-images repository; Debian 12 and 13 and Fedora 45 from their official container images,
-which have no systemd, so they test robustness rather than the systemd features. Arch and Rocky
-have no test containers yet, and only x86-64 was built and run: the ARM64 and musl targets
-couldn't be fetched in the build environment.
+which have no systemd, so they test robustness rather than the systemd features. Only x86-64 was
+built and run: the ARM64 and musl targets couldn't be fetched in the build environment.
+
+Compatibility matrix (`tests/e2e/compat.sh`, the glibc 2.17 build from `cargo zigbuild`): the
+command-line matrix (every command and option, as root and as an unprivileged user) passes in
+Debian 11 and 12, Ubuntu 22.04, Rocky 8, AlmaLinux 9, CentOS Stream 9, Fedora 41, Amazon Linux
+2023 and Arch containers, and the panel fuzzer (`--fuzz`) passes in Rocky 8, Debian 11, Arch and
+AlmaLinux 9. These images have no systemd and few tools, which is the point: every view must
+work with what is there. Programs are found on PATH and then in /usr/local/sbin, /usr/sbin,
+/sbin and the bin directories, so a reduced PATH doesn't hide them, and without `ip` the network
+interfaces come from sysfs and getifaddrs.
 
 ## Tests
 
-- `cargo test`: 125 unit tests (one of them, against a real kernel module tree, runs only when
+- `cargo test`: 210 unit tests (one of them, against a real kernel module tree, runs only when
   `CTRLPANEL_KROOT` points at one). The loader tests read /etc/ld.so.preload the way glibc does,
   scan shell, unit, `EnvironmentFile=`, sudoers and dotfile settings, read a fake /proc with
   environments, auxv and memory maps, and compare libc's and the kernel's listing of a
@@ -947,7 +1010,7 @@ couldn't be fetched in the build environment.
   applies a change lets the change finish and be recorded, then the panel exits instead of
   spinning. A second change waits 15 seconds for the first, then refuses. SIGTERM restores the
   terminal. Output into a closed pipe ends with SIGPIPE, not a panic.
-- `tests/e2e/cli_matrix.py`: 139 cases, every command-line form with valid, invalid, missing,
+- `tests/e2e/cli_matrix.py`: 177 cases, every command-line form with valid, invalid, missing,
   oversized and hostile arguments (escape sequences, `-` prefixes, 5,000-character ids), run as
   root and as an unprivileged user in seven systems: Ubuntu 24.04 and 26.10, AlmaLinux 9 and 10,
   and Debian 12, Debian 13 and Fedora 45 without systemd. No panics, no hangs, the documented exit
@@ -1022,7 +1085,13 @@ couldn't be fetched in the build environment.
   (`sshd -T` without `-C` shows the global settings).
 - The world-writable and setuid scan walks local disk filesystems with a budget of 500,000
   entries; on bigger systems it says that the results are partial.
-- PAM (faillock, password quality, pam_wheel) isn't covered yet: no checks and no fixes.
+- PAM: password history (pam_pwhistory) and `nullok` are reported, not changed, because they
+  live in the distribution's generated stack files; lockout is turned on only through
+  pam-auth-update or authselect, so a hand-edited stack gets guidance instead.
+- Per-disk tuning rules name the disk as the kernel does (sda, nvme0n1), and those names can
+  change between boots when disks are added or removed.
+- The SSH access list (`ssh-access-list`) and passwordless sudo (`sudo-auth-required`) are
+  reported only: an automatic fix could lock people or automation out.
 - Apps: discovery, package data and edits ran for real with nginx, HAProxy, cron, auditd,
   socket-activated sshd and a local unit on Ubuntu 24.04 (dpkg), and on AlmaLinux 9 and 10 with a
   stand-in unit (`rpm -qf`, `rpm -qc`, `rpm -V`); their images have no server software and their
@@ -1081,7 +1150,7 @@ src/ui.rs              theme, filterable tables, text panes
 src/views/*.rs         one file per section
 src/engine.rs          plans, preview/diff, apply with backups, rollback, audit log, the lock and
                        the signal handling while a change runs
-src/security/          catalog.rs (the checks), mod.rs (kinds, context, fixes), checks.rs (custom checks), tests.rs
+src/security/          catalog.rs (the checks), mod.rs (kinds, context, fixes), checks.rs and pro.rs (custom checks), tests.rs
 src/cleanup.rs         clean-up estimates and plans
 src/sys/*.rs           collectors: proc, systemd, net, storage, users, kernel, packages;
                        apps.rs (discovered apps, their configuration and edit plans), preload.rs
