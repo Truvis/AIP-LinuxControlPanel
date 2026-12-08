@@ -7,7 +7,7 @@ use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 
-use crate::app::{Act, Loader, Shared, View};
+use crate::app::{Act, Field, Loader, Shared, View};
 use crate::distro::Family;
 use crate::fsys::Root;
 use crate::sys::startup::{self as st, BootReport, Guest, Item, UnitAction, UnitFile};
@@ -453,6 +453,26 @@ impl View for Startup {
     /// or a kernel parameter. Elsewhere: unit actions (e/d/E/D/m/M), toggles for items and
     /// guests, the startup order, a jump to the logs, and details.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
+        // Scheduled: a new job, as a systemd timer or a cron.d entry
+        if self.sub == 2 && k.code == KeyCode::Char('n') {
+            use crate::sys::schedule::PRESETS;
+            let who = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
+            let timer = crate::util::which("systemctl") && std::path::Path::new("/run/systemd/system").exists();
+            return Act::Form {
+                title: " New scheduled job ".into(),
+                tag: "schedule",
+                fields: vec![
+                    Field::new("Name", "", "letters, digits, - and _: it names the files"),
+                    Field::new("Command", "", "one line, run by /bin/sh (pipes and redirections work)"),
+                    Field::new("Run as", who, "the account it runs as"),
+                    Field::choice("Kind", if timer { "systemd timer" } else { "cron" }, &["systemd timer", "cron"], "a timer logs to the journal and can catch up missed runs; cron is everywhere"),
+                    Field::choice("Schedule", "daily", &PRESETS, "how often"),
+                    Field { show_if: Some((4, "custom".into())), ..Field::new("Custom", "", "timer: an OnCalendar= expression (Mon *-*-* 02:00, *:0/15); cron: five fields (30 2 * * 1-5)") },
+                    Field { show_if: Some((3, "systemd timer".into())), ..Field::new("Random delay", "0", "minutes to spread the start over (timer only)") },
+                    Field { show_if: Some((3, "systemd timer".into())), ..Field::check("Catch up", true, "run a missed run when the machine is next up (timer only)") },
+                ],
+            };
+        }
         if self.sub == BOOT {
             let boot = self.data.report.as_ref().map(|r| r.boot.clone());
             return match k.code {
@@ -592,6 +612,19 @@ impl View for Startup {
         }
     }
 
+    /// The new scheduled job's form.
+    fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        if tag != "schedule" {
+            return Ok(Act::None);
+        }
+        use crate::sys::schedule;
+        let get = |i: usize| v.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+        let delay: u32 = if get(6).is_empty() { 0 } else { get(6).parse().map_err(|_| "Random delay: minutes, a whole number")? };
+        let job = schedule::Job { name: get(0), command: get(1), user: get(2), cron: get(3) == "cron", preset: get(4), custom: get(5), delay_min: delay, catch_up: get(7) == "yes" };
+        let root = Root::default();
+        schedule::plan(&job, |p| root.exists(p), schedule::next_elapse).map(Act::Confirm)
+    }
+
     /// The editor closed on a file this section shows: write it, check it, reload.
     fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
         Act::Confirm(crate::sys::confedit::plan(path, &content, existed))
@@ -611,7 +644,7 @@ impl View for Startup {
         match self.sub {
             0 => vec![("e/d", "boot on/off"), ("E/D", "…and start/stop now"), ("m/M", "mask/unmask"), ("a", "all units"), ("l", "logs"), ("Enter", "details")],
             1 => vec![("e/d", "turn on/off"), ("Space", "toggle"), ("Enter", "details")],
-            2 => vec![("e/d", "turn on/off"), ("Space", "toggle"), ("l", "logs"), ("Enter", "details")],
+            2 => vec![("n", "new job"), ("e/d", "turn on/off"), ("Space", "toggle"), ("l", "logs"), ("Enter", "details")],
             GUESTS => vec![("e/d", "start at boot on/off"), ("Space", "toggle"), ("o", "startup order"), ("Enter", "details")],
             _ => vec![("t", "default target"), ("w", "menu timeout"), ("p/x", "add/remove kernel parameter"), ("b", "default entry")],
         }

@@ -38,6 +38,8 @@ pub mod sshkeys;
 pub mod aging;
 // TLS certificates in use here and CAs added to the trust store.
 pub mod certs;
+// A new scheduled job: a systemd timer or a cron.d entry.
+pub mod schedule;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
