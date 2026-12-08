@@ -167,7 +167,7 @@ The design principles that follow from that:
 
 ## What you get
 
-Twelve fixed sections plus one section per piece of server software found on the host. Jump
+Fourteen fixed sections plus one section per piece of server software found on the host. Jump
 with the number keys or a click, cycle with `Tab`, move between the sidebar and the content with ← and →,
 filter any list in its toolbar (or with `/`), sort by clicking a column header, `?` for help.
 Everything on screen is clickable: tabs, rows (a double click opens one), column headers,
@@ -178,16 +178,17 @@ toggles, the hint bar's keys and every dialog button.
 | 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, who is logged in now (terminal, address, idle time, what runs in the foreground), recent logins, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors | set host name, time zone, NTP; reboot or power off now or at a time (a scheduled one is cancelled by rolling it back); see whether a reboot is required and restart the services still running replaced libraries; click a line to open its section |
 | 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors) | TERM, KILL, HUP, freeze and resume, any signal; set priority (nice), scheduling policy, I/O class, CPU affinity, OOM adjustment and the open-files limit, each undone by the old value; open the scripts and files it refers to; "Suspicious only" |
 | 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it |
-| 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters |
-| 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much | Enter for a file's rules and rotation |
+| 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters; create a scheduled job as a systemd timer or a cron.d entry |
+| 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one |
 | 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept) |
-| 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab` | add or remove fstab entries (checked with `findmnt --verify`), mount, swap |
+| 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions |
-| 9 | Packages | pending updates (security flagged), installed packages, search | refresh, upgrade, security-only upgrade, install, remove |
-| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history as a second tab | fix one, fix a reviewed selection, roll back any change |
+| 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key | refresh, upgrade, security-only upgrade, install, remove, hold a package at its version, turn a repository on or off |
+| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
 | + | Tuning | common kernel settings with the value now, the default and what each does; suggestions for this machine, each citing the software's own advice; profiles (tuned's, kernel defaults, your own) | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
+| * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
 Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`,
@@ -721,7 +722,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 
 | Key | Action |
 |---|---|
-| `1`..`9`, `0`, `-`, `=`, `+` | jump to a section (or click it; `+` is Tuning) |
+| `1`..`9`, `0`, `-`, `=`, `+`, `*` | jump to a section (or click it; `+` is Tuning, `*` Containers) |
 | `Tab` | next section |
 | `←`, then `↑` `↓` | the sidebar tree: sections and their sub-sections (`→` or Enter back into the section; a click works too) |
 | `/` (or click the filter box) | filter the current list; Esc clears |
@@ -740,6 +741,12 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Processes: `p`, `z`/`c`, `s` | priority, CPUs and limits; freeze and resume; send any signal |
 | Services: `u`, `o` | edit the unit file, or its override drop-in |
 | Users: `p`, `e`, `F`; SSH keys: `n`, `x`, `f` | password, aging and expiry, reset failed logins; add, remove a key, fix permissions |
+| Logs > Journal: `f`, `e`, `p`, `k`, `a` | filters; errors this boot, errors in the previous boot, kernel, everything |
+| Startup > Scheduled: `n` | a new job (systemd timer or cron) |
+| Packages: `h` (Installed), `t`, `e` (Sources) | hold or release; a repository on or off, edit its file |
+| Security > Certificates: `n`, `x`; Access control: Enter, `m`, `c`, `e` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce |
+| Storage > Volumes and swap: `g`, `n` | grow a logical volume, add a swap file |
+| `*` (Containers): `s`/`x`/`r`, `l`, `p`, `D` | start, stop, restart; logs; restart policy; delete a stopped one |
 
 ## Platform support
 

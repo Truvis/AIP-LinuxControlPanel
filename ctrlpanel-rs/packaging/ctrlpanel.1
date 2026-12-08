@@ -472,7 +472,9 @@ Kernel,
 .B =
 Clean\-up,
 .B +
-Tuning.
+Tuning,
+.B *
+Containers.
 .PP
 Everywhere: the section keys or a click jump to a section,
 .B Tab
@@ -558,6 +560,39 @@ changes password aging and expiry
 resets failed logins
 .RB ( F ),
 and adds, removes and fixes the permissions of SSH keys.
+Logs has a
+.B Journal
+tab that queries the journal by boot, priority, unit, program, time and text
+.RB ( f
+sets the filters;
+.BR e ", " p ", " k
+are presets: errors this boot, errors in the previous boot, kernel messages).
+Startup > Scheduled makes a new job with
+.BR n :
+a systemd timer (its calendar checked with
+.BR systemd\-analyze (1))
+or a cron.d entry.
+Packages holds a package at its version
+.RB ( h
+in Installed) and lists every repository in
+.BR Sources ,
+where
+.B t
+turns one on or off.
+Security has
+.B Certificates
+(TLS certificates in server configurations, Let's Encrypt and on listening ports, with their
+expiry; a CA can be trusted or no longer trusted) and
+.B Access control
+(SELinux mode and booleans, or AppArmor profiles in complain or enforce mode).
+Storage > Volumes and swap grows an LVM logical volume with its file system
+.RB ( g ,
+one\-way) and adds a swap file
+.RB ( n ).
+Containers
+.RB ( * )
+lists Docker and Podman containers and libvirt VMs: start, stop, restart, logs, settings,
+Docker restart policy, and deleting a stopped container.
 Startup marks items whose command runs from a temporary or hidden
 directory, downloads and runs something, decodes base64 or looks like a reverse shell.
 Logs shows where logs go and what is logged: the journal and its settings, the syslog
