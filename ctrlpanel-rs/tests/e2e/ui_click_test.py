@@ -143,20 +143,34 @@ pump(5)
 for sec in SECTIONS:
     key(sec, 3)
     name = text(5).strip()[:20]
+    # Sub-sections: the built-in sections list them in the sidebar tree (├ and └ under the
+    # section); an app's section has a tab row on top.
+    subs = []
+    for y in range(ROWS):
+        side = text(y)[:22]
+        for mark in ("├ ", "└ "):
+            i = side.find(mark)
+            if i >= 0:
+                subs.append((i + 2, y, side[i + 2 :].strip("│ ").strip()))
     tab_row = find_row("← → or click a tab")
-    tabs = [(x, t) for x, t in runs(tab_row - 0, ACCENT) + runs(tab_row, SEL)] if tab_row is not None else [(None, "")]
-    # the selected tab is filled with its section's colour: find it by its ▸ marker instead
-    if tab_row is not None:
-        line = "".join(scr.buffer[tab_row][i].data for i in range(COLS))
-        at = line.find("▸")
-        if at >= 0 and not any(t.startswith("▸") for _, t in tabs):
-            name = line[at:].split("   ")[0].strip()
-            tabs.append((at - 1, name))
-    tabs.sort()
+    if subs:
+        tabs = [((x, y), t) for x, y, t in subs]
+    else:
+        tabs = [(x, t) for x, t in runs(tab_row - 0, ACCENT) + runs(tab_row, SEL)] if tab_row is not None else [(None, "")]
+        # the selected tab is filled with its section's colour: find it by its ▸ marker instead
+        if tab_row is not None:
+            line = "".join(scr.buffer[tab_row][i].data for i in range(COLS))
+            at = line.find("▸")
+            if at >= 0 and not any(t.startswith("▸") for _, t in tabs):
+                name = line[at:].split("   ")[0].strip()
+                tabs.append((at - 1, name))
+        tabs.sort()
     for tx, tname in tabs:
         def restore(tx=tx, tab_row=tab_row):
             key(sec, 1.2)
-            if tx is not None:
+            if isinstance(tx, tuple):
+                click(tx[0] + 1, tx[1], 1.5)
+            elif tx is not None:
                 click(tx + 2, tab_row, 1.5)
         restore()
         where = f"{sec} {tname.strip('▸ ').strip()}" if tname else f"{sec}"
