@@ -112,7 +112,7 @@ impl Processes {
         }
         // the start time lets the engine check that the PID still names this process, and not a new
         // one that reused the number, before it signals
-        let mut plan = Plan::new(format!("Send {name} to process {pid}"), "processes").step(Step::Signal { pid, sig, label: crate::util::ellipsize(&comm, 60), start });
+        let mut plan = Plan::new(format!("Send {name} to process {pid}"), "processes").step(Step::Signal { pid, sig, label: crate::util::ellipsize(comm, 60), start });
         if sig == libc::SIGKILL {
             plan.notes.push("SIGKILL can't be caught: the process gets no chance to save state or clean up".into());
         }

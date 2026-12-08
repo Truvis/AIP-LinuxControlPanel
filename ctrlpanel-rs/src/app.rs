@@ -633,6 +633,11 @@ impl App {
                     // repeats.
                     Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
                     Event::Mouse(m) => match m.kind {
+                        // Shift turns the wheel sideways, as in most terminals and browsers
+                        MouseEventKind::ScrollDown if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(true),
+                        MouseEventKind::ScrollUp if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(false),
+                        MouseEventKind::ScrollRight => self.hscroll(true),
+                        MouseEventKind::ScrollLeft => self.hscroll(false),
                         MouseEventKind::ScrollDown => self.scroll(true),
                         MouseEventKind::ScrollUp => self.scroll(false),
                         // Whatever was drawn under the pointer says what a click does (ui::hit).
@@ -640,7 +645,7 @@ impl App {
                         // dragging a scrollbar's thumb; letting go ends it
                         MouseEventKind::Drag(MouseButton::Left) => {
                             if let Some(track) = self.dragging {
-                                self.bar_to(track, m.row);
+                                self.bar_to(track, m.column, m.row);
                             }
                         }
                         MouseEventKind::Up(MouseButton::Left) => self.dragging = None,
@@ -758,6 +763,15 @@ impl App {
                     self.handle(a);
                 }
             }
+        }
+    }
+
+    /// A sideways wheel turn: the view's table scrolls its columns.
+    fn hscroll(&mut self, right: bool) {
+        if self.dialog.is_none()
+            && let Some(t) = self.views[self.cur].table()
+        {
+            t.hstep(right);
         }
     }
 
@@ -1070,6 +1084,13 @@ impl App {
         // ← and → step through them first (← on the first tab goes to the sidebar). v still steps
         // through any section's tabs; < and > through the sort columns of its table.
         let top_tabs = tabs > 1 && self.cur >= self.fixed;
+        // a table wider than its pane: ← and → scroll its columns first
+        if matches!(k.code, KeyCode::Left | KeyCode::Right)
+            && let Some(t) = self.views[self.cur].table()
+            && t.hstep(k.code == KeyCode::Right)
+        {
+            return;
+        }
         if k.code == KeyCode::Left && !(top_tabs && self.views[self.cur].tab() > 0) {
             self.side_focus = true;
             return;
@@ -1437,7 +1458,7 @@ impl App {
         match h {
             Hit::Bar { track, .. } => {
                 self.dragging = Some(track);
-                self.bar_to(track, y);
+                self.bar_to(track, x, y);
             }
             Hit::EditorText => {
                 let a = self.editor_area.get();
@@ -1531,10 +1552,21 @@ impl App {
 
     /// Move what the scrollbar in `track` scrolls to the place at row `y` on it: a table selects
     /// that row; a text pane or dialog scrolls by as many lines (as the arrow keys would).
-    fn bar_to(&mut self, track: Rect, y: u16) {
+    fn bar_to(&mut self, track: Rect, x: u16, y: u16) {
         // the scrollbar as drawn last: where it is now and how long its content is
-        let Some(Hit::Bar { pos, total, table, .. }) = hit_at(track.x, track.y) else { return };
+        let Some(Hit::Bar { pos, total, table, across, .. }) = hit_at(track.x, track.y) else { return };
         if total == 0 || track.height == 0 {
+            return;
+        }
+        // a horizontal bar: the place across it, the columns of its table
+        if across {
+            let rel = x.clamp(track.x, track.x + track.width - 1) - track.x;
+            let target = if track.width <= 1 { 0 } else { (rel as usize * (total - 1) + (track.width as usize - 1) / 2) / (track.width as usize - 1) };
+            if let Some(t) = self.views[self.cur].table()
+                && Some(t.id()) == table
+            {
+                t.hscroll = target.min(t.hmax);
+            }
             return;
         }
         let rel = y.clamp(track.y, track.y + track.height - 1) - track.y;
