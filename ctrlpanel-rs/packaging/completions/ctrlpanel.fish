@@ -113,7 +113,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a history -d 'List recorded changes
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a cleanup -d 'What each clean-up task would free'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a checks -d 'List every hardening check'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a tune -d 'Kernel settings, suggestions and profiles'
-complete -c ctrlpanel -n '__ctrlpanel_at 1 tune' -a 'suggest apply set profiles profile'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 tune' -a 'suggest apply set profiles profile buffers'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a startup -d 'What starts at boot, at login and on a schedule'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a apps -d 'Installed server software and its configuration'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a net -d 'Network interfaces and the tool that configures each one'
@@ -166,6 +166,9 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a edit -d 'Edit a configuratio
 complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a reload -d 'Check, then reload'
 # app ids: the first column of the app list
 complete -c ctrlpanel -n '__ctrlpanel_at 2 apps show; or __ctrlpanel_at 2 apps check; or __ctrlpanel_at 2 apps edit; or __ctrlpanel_at 2 apps reload' -a '(command ctrlpanel apps 2>/dev/null | awk \'{ print $1 }\')'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a idle -d 'What uses each loaded module; the idle ones'
+complete -c ctrlpanel -n '__ctrlpanel_cmd modules idle' -l all -d 'Every loaded module'
+complete -c ctrlpanel -n '__ctrlpanel_cmd modules idle' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a block -d 'Stop a module from loading'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a unblock -d 'Let a blocked module load again'
 # modules from the full list whose state column says loaded, can (load) or blacklisted

@@ -255,6 +255,15 @@ impl View for Tuning {
                 None => Act::info("select a setting to change it"),
             },
             (SETTINGS, KeyCode::Char('i')) => self.selected_index().map_or(Act::None, |i| self.setting_detail(i)),
+            // TCP buffers sized for a link, from any tab
+            (_, KeyCode::Char('b')) => Act::Form {
+                title: " TCP buffers for a link (ESnet's cases) ".into(),
+                fields: vec![
+                    Field::new("Link speed (Mbit/s)", "10000", "the slowest link on the path, in megabits per second (1 Gbit/s is 1000)"),
+                    Field::new("Round-trip time (ms)", "50", "ping the far end: the avg in rtt min/avg/max"),
+                ],
+                tag: "tuning-bdp",
+            },
             (SETTINGS, KeyCode::Char('c')) => {
                 self.changed_only = !self.changed_only;
                 self.rebuild();
@@ -343,7 +352,7 @@ impl View for Tuning {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            SETTINGS => vec![("Enter", "change"), ("i", "details"), ("c", "changed only")],
+            SETTINGS => vec![("Enter", "change"), ("i", "details"), ("c", "changed only"), ("b", "TCP buffers for a link")],
             SUGGEST => vec![("Enter", "preview"), ("a", "apply all"), ("i", "why")],
             _ => vec![("Enter", "apply"), ("n", "save current"), ("e", "edit"), ("x", "delete"), ("i", "values")],
         }
@@ -380,7 +389,7 @@ impl View for Tuning {
 
     fn chips(&self) -> Vec<Chip> {
         match self.sub {
-            SETTINGS => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::button("✎ Change", KeyCode::Char('e')), Chip::button("ⓘ Details", KeyCode::Char('i'))],
+            SETTINGS => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::button("✎ Change", KeyCode::Char('e')), Chip::button("ⓘ Details", KeyCode::Char('i')), Chip::button("⇄ TCP buffers… (b)", KeyCode::Char('b'))],
             SUGGEST => vec![Chip::button("▶ Preview", KeyCode::Enter), Chip::button("▶▶ Apply all", KeyCode::Char('a')), Chip::button("ⓘ Why", KeyCode::Char('i'))],
             _ => vec![
                 Chip::button("▶ Apply", KeyCode::Enter),
@@ -399,6 +408,19 @@ impl View for Tuning {
                 let pos = self.editing.ok_or("no setting")?;
                 let row = self.rows().get(pos).cloned().ok_or("no setting")?;
                 tn::set_plan(&self.ctx(), &row, values.first().map(String::as_str).unwrap_or(""), keep(1)).map(Act::Confirm)
+            }
+            "tuning-bdp" => {
+                let num = |i: usize| values.get(i).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+                let (mbit, rtt) = (num(0), num(1));
+                let (bdp, changes) = tn::bdp_changes(mbit, rtt)?;
+                let mb = bdp as f64 / 1_048_576.0;
+                if changes.is_empty() {
+                    return Ok(Act::info(format!("{mbit} Mbit/s at {rtt} ms needs {mb:.1} MiB of buffer: the kernel's defaults (up to 6 MiB) already cover it")));
+                }
+                let pairs: Vec<(usize, String)> = changes.iter().filter_map(|(k, v)| tn::knob_by_id(k).map(|i| (i, v.clone()))).collect();
+                let mut plan = tn::set_many_plan(&self.ctx(), self.rows(), &pairs, true, &format!("TCP buffers for {mbit} Mbit/s at {rtt} ms (bandwidth-delay product {mb:.0} MiB)"))?;
+                plan.notes.push(format!("values from ESnet's host tuning cases ({})", tn::ESNET));
+                Ok(Act::Confirm(plan))
             }
             "tuning-apply" => {
                 let p = self.applying.and_then(|i| self.profile(i)).cloned().ok_or("no profile")?;

@@ -173,7 +173,7 @@ _ctrlpanel() {
           _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
-        tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest apply set profiles profile)' '*::argument:' && ret=0 ;;
+        tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
         manpage) ret=0 ;;
         startup) _ctrlpanel_startup && ret=0 ;;
@@ -250,7 +250,7 @@ _ctrlpanel() {
             local -a mods=(${(f)"$(awk '$1 == "blacklist" { print $2 }' /etc/modprobe.d/60-ctrlpanel-hardening.conf 2>/dev/null)"})
             _wanted modules expl 'blocked module' compadd -a mods && ret=0
           else
-            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((block\:"stop a module from loading" unblock\:"let a blocked module load again"))' && ret=0
+            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((idle\:"what uses each loaded module" block\:"stop a module from loading" unblock\:"let a blocked module load again"))' && ret=0
           fi
           ;;
       esac

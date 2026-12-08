@@ -832,6 +832,17 @@ pub const KNOBS: &[Knob] = &[
         doc: KERNEL,
     },
     Knob {
+        category: "Network",
+        name: "Path MTU probing",
+        source: Source::Sysctl("net.ipv4.tcp_mtu_probing"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "TCP finds a working packet size itself when ICMP \"fragmentation needed\" messages are blocked",
+        values: "0 off; 1 when a black hole is detected (ESnet recommends it for fast paths and jumbo frames); 2 always",
+        doc: IP,
+    },
+    Knob {
         category: "Disks",
         name: "I/O scheduler",
         source: Source::Block { id: "io_scheduler", file: "queue/scheduler" },
@@ -1024,6 +1035,42 @@ pub fn knob_by_id(id: &str) -> Option<usize> {
     KNOBS.iter().position(|k| n(k.id()) == n(id))
 }
 
+/// ESnet's Linux host tuning page, where the TCP buffer cases come from.
+pub const ESNET: &str = "https://fasterdata.es.net/host-tuning/linux/";
+
+/// TCP buffer settings for a link: the bandwidth-delay product of `mbit` megabits per second
+/// over `rtt_ms` milliseconds, and the changes that let one connection fill it. The values are
+/// ESnet's three published cases (up to 64 MB for 10 Gbit/s at 100 ms, 128 MB for 10 Gbit/s at
+/// 200 ms or 40 Gbit/s at 50 ms, 2 GB for 100 Gbit/s), chosen by the product; below 4 MB the
+/// kernel's defaults already suffice. Limits are raised, never lowered (">N").
+pub fn bdp_changes(mbit: u64, rtt_ms: u64) -> Result<(u64, Vec<(&'static str, String)>), String> {
+    if mbit == 0 || rtt_ms == 0 || mbit > 1_000_000 || rtt_ms > 2_000 {
+        return Err("give the link speed in Mbit/s (1 to 1000000) and the round-trip time in ms (1 to 2000)".into());
+    }
+    // bits per second times seconds, in bytes
+    let bdp = mbit * 1_000_000 / 8 * rtt_ms / 1000;
+    let (core, rmem, wmem) = if bdp <= 4 << 20 {
+        return Ok((bdp, Vec::new()));
+    } else if bdp <= 125_000_000 {
+        ("67108864", "4096 87380 33554432", "4096 65536 33554432")
+    } else if bdp <= 250_000_000 {
+        ("134217728", "4096 87380 67108864", "4096 65536 67108864")
+    } else {
+        ("2147483647", "4096 131072 1073741824", "4096 16384 1073741824")
+    };
+    Ok((
+        bdp,
+        vec![
+            ("net.core.rmem_max", format!(">{core}")),
+            ("net.core.wmem_max", format!(">{core}")),
+            ("net.ipv4.tcp_rmem", format!(">{rmem}")),
+            ("net.ipv4.tcp_wmem", format!(">{wmem}")),
+            ("net.ipv4.tcp_mtu_probing", "1".to_string()),
+            ("net.core.default_qdisc", "fq".to_string()),
+        ],
+    ))
+}
+
 /// A built-in profile: name, what it is for, where the values come from, and (setting, value)
 /// pairs.
 pub type Builtin = (&'static str, &'static str, &'static str, &'static [(&'static str, &'static str)]);
@@ -1039,13 +1086,21 @@ pub const BUILTIN: &[Builtin] = &[
         "servers: throughput over power saving (tuned)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/throughput-performance/tuned.conf",
         // ">2048" is tuned's "at least 2048": a higher value is left alone
-        &[("cpu_governor", "performance"), ("vm.swappiness", "10"), ("vm.dirty_ratio", "40"), ("vm.dirty_background_ratio", "10"), ("net.core.somaxconn", ">2048")],
+        &[
+            ("cpu_governor", "performance"),
+            ("energy_preference", "performance"),
+            ("platform_profile", "performance"),
+            ("vm.swappiness", "10"),
+            ("vm.dirty_ratio", "40"),
+            ("vm.dirty_background_ratio", "10"),
+            ("net.core.somaxconn", ">2048"),
+        ],
     ),
     (
         "latency-performance",
         "low latency over power saving (tuned)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/latency-performance/tuned.conf",
-        &[("cpu_governor", "performance"), ("vm.swappiness", "10"), ("vm.dirty_ratio", "10"), ("vm.dirty_background_ratio", "3")],
+        &[("cpu_governor", "performance"), ("platform_profile", "performance"), ("vm.swappiness", "10"), ("vm.dirty_ratio", "10"), ("vm.dirty_background_ratio", "3")],
     ),
     (
         "network-latency",
@@ -1053,6 +1108,7 @@ pub const BUILTIN: &[Builtin] = &[
         "https://github.com/redhat-performance/tuned/blob/master/profiles/network-latency/tuned.conf",
         &[
             ("cpu_governor", "performance"),
+            ("platform_profile", "performance"),
             ("vm.swappiness", "10"),
             ("vm.dirty_ratio", "10"),
             ("vm.dirty_background_ratio", "3"),
@@ -1066,21 +1122,35 @@ pub const BUILTIN: &[Builtin] = &[
     ),
     (
         "virtual-guest",
-        "virtual machines: throughput-performance with less swapping (tuned)",
+        "virtual machines: throughput-performance with more swapping allowed and a lower dirty limit (tuned)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/virtual-guest/tuned.conf",
-        &[("cpu_governor", "performance"), ("vm.swappiness", "30"), ("vm.dirty_ratio", "40"), ("vm.dirty_background_ratio", "10")],
+        &[
+            ("cpu_governor", "performance"),
+            ("energy_preference", "performance"),
+            ("platform_profile", "performance"),
+            ("vm.swappiness", "30"),
+            ("vm.dirty_ratio", "30"),
+            ("vm.dirty_background_ratio", "10"),
+            ("net.core.somaxconn", ">2048"),
+        ],
     ),
     (
         "balanced",
         "desktops and general use: performance and power balanced (tuned)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/balanced/tuned.conf",
-        &[("cpu_governor", "schedutil|ondemand|powersave")],
+        &[("cpu_governor", "schedutil|ondemand|powersave"), ("energy_preference", "balance_performance"), ("platform_profile", "balanced")],
     ),
     (
         "powersave",
         "laptops on battery: saves power over speed (tuned)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/powersave/tuned.conf",
-        &[("cpu_governor", "schedutil|conservative|powersave"), ("kernel.nmi_watchdog", "0")],
+        &[
+            ("cpu_governor", "schedutil|conservative|powersave"),
+            ("energy_preference", "power"),
+            ("platform_profile", "low-power|quiet"),
+            ("vm.dirty_writeback_centisecs", "1500"),
+            ("kernel.nmi_watchdog", "0"),
+        ],
     ),
     (
         "hardened-kspp",
@@ -1155,7 +1225,12 @@ pub const BUILTIN: &[Builtin] = &[
         "https://github.com/redhat-performance/tuned/blob/master/profiles/hpc-compute/tuned.conf",
         &[
             ("cpu_governor", "performance"),
+            ("platform_profile", "performance"),
+            ("vm.swappiness", "10"),
+            ("vm.dirty_ratio", "10"),
+            ("vm.dirty_background_ratio", "3"),
             ("transparent_hugepage", "always"),
+            ("vm.zone_reclaim_mode", "1"),
             ("kernel.numa_balancing", "0"),
             ("net.core.busy_read", "50"),
             ("net.core.busy_poll", "50"),
@@ -1168,9 +1243,12 @@ pub const BUILTIN: &[Builtin] = &[
         "https://github.com/redhat-performance/tuned/blob/master/profiles/network-throughput/tuned.conf",
         &[
             ("cpu_governor", "performance"),
+            ("energy_preference", "performance"),
+            ("platform_profile", "performance"),
             ("vm.swappiness", "10"),
             ("vm.dirty_ratio", "40"),
             ("vm.dirty_background_ratio", "10"),
+            ("net.core.somaxconn", ">2048"),
             ("net.ipv4.tcp_notsent_lowat", "131072"),
             ("net.ipv4.tcp_slow_start_after_idle", "0"),
             ("net.ipv4.tcp_rmem", "4096 131072 16777216"),
@@ -1181,13 +1259,26 @@ pub const BUILTIN: &[Builtin] = &[
         "postgresql",
         "PostgreSQL servers: little swapping, no task autogroups, no transparent huge pages (tuned's postgresql profile)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/postgresql/tuned.conf",
-        &[("vm.swappiness", "3"), ("kernel.sched_autogroup_enabled", "0"), ("transparent_hugepage", "never")],
+        // tuned's absolute dirty_bytes (512 MiB, background 64 MiB) have no setting here
+        &[
+            ("cpu_governor", "performance"),
+            ("energy_preference", "performance"),
+            ("platform_profile", "performance"),
+            ("vm.swappiness", "3"),
+            ("kernel.sched_autogroup_enabled", "0"),
+            ("transparent_hugepage", "never"),
+            ("net.core.somaxconn", ">2048"),
+        ],
     ),
     (
         "mssql",
         "Microsoft SQL Server on Linux (tuned's mssql profile, matching Microsoft's guidance)",
         "https://learn.microsoft.com/en-us/sql/linux/sql-server-linux-performance-best-practices",
         &[
+            ("cpu_governor", "performance"),
+            ("energy_preference", "performance"),
+            ("platform_profile", "performance"),
+            ("net.core.somaxconn", ">2048"),
             ("vm.swappiness", "1"),
             ("vm.dirty_ratio", "80"),
             ("vm.dirty_background_ratio", "3"),
@@ -1514,9 +1605,17 @@ pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, S
 /// number of N or more.
 pub fn meets(now: &str, want: &str) -> bool {
     match want.trim().strip_prefix('>') {
-        Some(n) => now.trim().parse::<i64>().ok().zip(n.trim().parse::<i64>().ok()).is_some_and(|(a, b)| a >= b),
+        Some(n) => raised(now, n).is_some_and(|r| norm(&r) == norm(now)),
         None => norm(now) == norm(want),
     }
+}
+
+/// `now` raised to at least `want`, number by number (for "min default max" triples such as
+/// tcp_rmem, each part on its own); None when either isn't all numbers or their counts differ.
+pub fn raised(now: &str, want: &str) -> Option<String> {
+    let a: Vec<i64> = now.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let b: Vec<i64> = want.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    (a.len() == b.len() && !a.is_empty()).then(|| a.iter().zip(&b).map(|(x, y)| (*x).max(*y).to_string()).collect::<Vec<_>>().join(" "))
 }
 
 /// Several settings in one plan (one preview, one rollback): each is built on the writes of the
@@ -1549,7 +1648,8 @@ fn set_rows_plan(ctx: &Ctx, items: &[(&Row, String)], keep: bool, title: &str) -
                 same.push(row.label());
                 continue;
             }
-            Some(n) => n.trim().to_string(),
+            // raised part by part; a value that isn't numbers takes the wanted one as it is
+            Some(n) => raised(now, n).unwrap_or_else(|| n.trim().to_string()),
             None => first_available(value, &row.choices),
         };
         if norm(now) == norm(&value) && (!keep || row.boot.as_ref().is_some_and(|(v, _)| norm(v) == norm(&value))) {
@@ -2217,6 +2317,27 @@ mod tests {
         assert!(suggest(&rows, &z).is_empty());
         let e = Facts { installed: ["elasticsearch".to_string()].into(), graphical: true, ..Facts::default() };
         assert!(suggest(&rows, &e).iter().any(|s| KNOBS[s.knob].id() == "net.ipv4.tcp_retries2" && s.want == "5"));
+    }
+
+    /// The buffer cases follow ESnet's table; small products need nothing.
+    #[test]
+    fn bandwidth_delay_product() {
+        let (b, c) = bdp_changes(1000, 10).unwrap();
+        assert_eq!(b, 1_250_000);
+        assert!(c.is_empty());
+        let (b, c) = bdp_changes(10_000, 100).unwrap();
+        assert_eq!(b, 125_000_000);
+        assert_eq!(c[0], ("net.core.rmem_max", ">67108864".to_string()));
+        assert_eq!(bdp_changes(40_000, 50).unwrap().1[2].1, ">4096 87380 67108864");
+        // each part only raised
+        assert_eq!(raised("4096 131072 6291456", "4096 87380 33554432").as_deref(), Some("4096 131072 33554432"));
+        assert!(meets("4096 131072 67108864", ">4096 87380 33554432") && !meets("4096 131072 6291456", ">4096 87380 33554432"));
+        assert!(raised("cubic", "1").is_none());
+        assert_eq!(bdp_changes(100_000, 200).unwrap().1[0].1, ">2147483647");
+        assert!(bdp_changes(0, 10).is_err() && bdp_changes(10, 0).is_err());
+        for (k, _) in bdp_changes(10_000, 100).unwrap().1 {
+            assert!(knob_by_id(k).is_some(), "{k}");
+        }
     }
 
     #[test]

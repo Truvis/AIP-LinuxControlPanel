@@ -69,7 +69,7 @@ _ctrlpanel() {
             history | cleanup) cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
-            modules) [[ -z $sub ]] && cand+=(--all --json) ;;
+            modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
@@ -112,7 +112,7 @@ _ctrlpanel() {
                 ;;
             tune)
                 if ((n == 1)); then
-                    cand=(suggest apply set profiles profile)
+                    cand=(suggest apply set profiles profile buffers)
                 elif ((n == 2)) && [[ $sub == set ]]; then
                     # setting names: the second column of `ctrlpanel tune`
                     mapfile -t cand < <(_ctrlpanel_run tune | awk 'NF > 2 && $1 != "change" { print $2 }')
@@ -207,7 +207,7 @@ _ctrlpanel() {
                 ;;
             modules)
                 if ((n == 1)); then
-                    cand=(block unblock)
+                    cand=(idle block unblock)
                 elif ((n == 2)) && [[ $sub == block ]]; then
                     # modules from the full list whose state column says loaded, can (load) or blacklisted
                     mapfile -t cand < <(_ctrlpanel_run modules --all | awk 'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }')
