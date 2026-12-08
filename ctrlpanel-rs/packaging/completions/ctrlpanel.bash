@@ -106,7 +106,7 @@ _ctrlpanel() {
                 if ((n == 1)); then
                     cand=(run)
                 elif ((n == 2)) && [[ $sub == run ]]; then
-                    cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions)
+                    cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)
                 fi
                 ;;
             completions)

@@ -170,7 +170,7 @@ _ctrlpanel() {
         history) _arguments '--json[JSON output]' && ret=0 ;;
         cleanup)
           _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
-            '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions)' && ret=0 ;;
+            '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
         manpage) ret=0 ;;

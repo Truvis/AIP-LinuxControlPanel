@@ -142,7 +142,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a manpage -d 'Print the manual page
 complete -c ctrlpanel -n '__ctrlpanel_cmd fix' -a '(__ctrlpanel_checks)'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 rollback' -a '(__ctrlpanel_changes)'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 cleanup' -a run -d 'Preview and run one clean-up task'
-complete -c ctrlpanel -n '__ctrlpanel_at 2 cleanup run' -a 'pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 cleanup run' -a 'pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 completions' -a 'bash zsh fish'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 preload' -a off -d 'Turn /etc/ld.so.preload off'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a list -d 'Interfaces and who configures them'

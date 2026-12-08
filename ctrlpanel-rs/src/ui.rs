@@ -323,6 +323,8 @@ pub enum Hit {
     /// A scrollbar's track: a click or a drag puts the thumb there. `pos` of `total` is where it
     /// is now; `table` names the table it scrolls (else the text pane or dialog drawn there).
     Bar { track: Rect, pos: usize, total: usize, table: Option<usize> },
+    /// Open file `.0` of the open popup's list of files it refers to.
+    Link(usize),
 }
 
 thread_local! {
