@@ -73,7 +73,7 @@ _ctrlpanel() {
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
-            fw) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
+            fw) [[ -z $sub || $sub == list || $sub == bans ]] && cand+=(--json) ;;
             pkg) [[ $sub == search ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
             startup)
@@ -86,7 +86,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks tune startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks tune service startup apps net user group fstab pkg fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -108,6 +108,15 @@ _ctrlpanel() {
                     cand=(run)
                 elif ((n == 2)) && [[ $sub == run ]]; then
                     cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)
+                fi
+                ;;
+            service)
+                if ((n == 1)); then
+                    cand=(limits)
+                elif ((n == 2)); then
+                    mapfile -t cand < <(systemctl list-units --type=service --no-legend --plain 2>/dev/null | awk '{ print $1 }')
+                elif ((n >= 3)) && ((n % 2 == 1)); then
+                    cand=(memory cpu tasks nice nofile)
                 fi
                 ;;
             tune)
@@ -141,7 +150,7 @@ _ctrlpanel() {
                 ;;
             user)
                 if ((n == 1)); then
-                    cand=(add del groups shell)
+                    cand=(add del groups shell lock unlock reset)
                 elif ((n == 2)) && [[ $sub != add ]]; then
                     # accounts with regular-user ids, 1000 up to 60000 (login.defs' default UID_MIN and
                     # UID_MAX)
@@ -179,11 +188,11 @@ _ctrlpanel() {
                 fi
                 ;;
             pkg)
-                ((n == 1)) && cand=(search install remove)
+                ((n == 1)) && cand=(search install remove hold unhold)
                 ;;
             fw)
                 if ((n == 1)); then
-                    cand=(list add delete)
+                    cand=(list add delete bans unban)
                 elif ((n == 2)) && [[ $sub == add ]]; then
                     # the action of a new rule; after the port, a protocol or the from keyword
                     cand=(allow deny reject limit)

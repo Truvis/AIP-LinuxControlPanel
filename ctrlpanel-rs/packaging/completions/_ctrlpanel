@@ -146,6 +146,7 @@ _ctrlpanel() {
         'cleanup:what each clean-up task would free'
         'checks:list every hardening check'
         'tune:kernel settings, suggestions and profiles'
+        'service:resource limits of a service'
         'startup:what starts at boot, at login and on a schedule'
         'apps:installed server software and its configuration'
         'net:network interfaces and the tool that configures each one'
@@ -173,6 +174,7 @@ _ctrlpanel() {
           _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
+        service) _arguments $common '1:subcommand:(limits)' '2:service: ' '*:limit:(memory cpu tasks nice nofile)' && ret=0 ;;
         tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
         manpage) ret=0 ;;
@@ -192,7 +194,7 @@ _ctrlpanel() {
           fi
           ;;
         user)
-          if (( CURRENT == 3 )) && [[ $words[2] == (del|groups|shell) ]]; then
+          if (( CURRENT == 3 )) && [[ $words[2] == (del|groups|shell|lock|unlock|reset) ]]; then
             # accounts with regular-user ids, 1000 up to 60000 (login.defs' default UID_MIN and UID_MAX)
             local -a us=(${(f)"$(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)"})
             _wanted users expl 'user' compadd -a us && ret=0
@@ -200,7 +202,7 @@ _ctrlpanel() {
             # the keywords that may follow a new account's name
             _values 'setting' 'shell[login shell]' 'groups[extra groups]' 'name[full name]' 'admin[may use sudo]' && ret=0
           else
-            _arguments $common '1:subcommand:((add\:"add an account" del\:"delete an account" groups\:"set its groups" shell\:"set its shell"))' && ret=0
+            _arguments $common '1:subcommand:((add\:"add an account" del\:"delete an account" groups\:"set its groups" shell\:"set its shell" lock\:"lock its password" unlock\:"unlock its password" reset\:"reset its failed logins"))' && ret=0
           fi
           ;;
         group) _arguments $common '1:subcommand:((add\:"add a group" del\:"delete a group"))' && ret=0 ;;
@@ -212,7 +214,7 @@ _ctrlpanel() {
             _arguments $common '--json[JSON output]' '--now[mount it too]' '1:subcommand:((list\:"entries" add\:"add an entry" remove\:"remove an entry" edit\:"edit the file" mount\:"mount an entry" umount\:"unmount an entry"))' && ret=0
           fi
           ;;
-        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package"))' && ret=0 ;;
+        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again"))' && ret=0 ;;
         fw)
           # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one
           # word late: at the action itself only the options are offered. From 5 on, a protocol or the
@@ -222,7 +224,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
             _values 'option' tcp udp any from && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"the rules" add\:"add a rule" delete\:"delete a rule"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"the rules" add\:"add a rule" delete\:"delete a rule" bans\:"fail2ban's bans" unban\:"lift a fail2ban ban"))' && ret=0
           fi
           ;;
         net)
