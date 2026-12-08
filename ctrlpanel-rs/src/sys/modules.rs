@@ -682,6 +682,64 @@ pub struct Prov {
     pub kind: &'static str,
     /// Why the verdict, in words.
     pub why: String,
+    /// When its file arrived on this disk: the inode's change time (inode(7): set when the file
+    /// is written or its attributes change, and not settable with touch); 0 when unknown.
+    pub on_disk: i64,
+    /// The file's modification time (kept from the build by package managers, so often older).
+    pub modified: i64,
+    /// When its package was installed (dpkg, rpm or pacman); 0 when unknown or not packaged.
+    pub pkg_installed: i64,
+}
+
+/// When packages were installed: seconds since 1970 by package name. dpkg: its file list's
+/// modification time (written at install or upgrade); rpm: INSTALLTIME; pacman: the local
+/// database's %INSTALLDATE%. Only on the real system.
+pub fn install_times(root: &Root, family: crate::distro::Family, pkgs: &[String]) -> BTreeMap<String, i64> {
+    use crate::distro::Family;
+    use std::os::unix::fs::MetadataExt;
+    let mut m = BTreeMap::new();
+    if pkgs.is_empty() {
+        return m;
+    }
+    match family {
+        Family::Debian => {
+            for p in pkgs {
+                // the file list is NAME.list, or NAME:ARCH.list for a multi-arch package
+                let base = p.split(':').next().unwrap_or(p);
+                let mut cands = vec![format!("/var/lib/dpkg/info/{p}.list"), format!("/var/lib/dpkg/info/{base}.list")];
+                cands.extend(root.list("/var/lib/dpkg/info").into_iter().filter(|f| f.starts_with(&format!("{base}:")) && f.ends_with(".list")).map(|f| format!("/var/lib/dpkg/info/{f}")));
+                if let Some(t) = cands.iter().find_map(|c| std::fs::metadata(root.p(c)).ok()).map(|md| md.mtime()) {
+                    m.insert(p.clone(), t);
+                }
+            }
+        }
+        Family::Rhel if root.is_real() => {
+            let refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
+            let o = crate::util::run(&[&["rpm", "-q", "--qf", "%{NAME} %{INSTALLTIME}\n"][..], &refs].concat());
+            for l in o.out.lines() {
+                if let Some((n, t)) = l.split_once(' ')
+                    && let Ok(t) = t.trim().parse::<i64>()
+                {
+                    m.insert(n.to_string(), t);
+                }
+            }
+        }
+        Family::Arch => {
+            // /var/lib/pacman/local/NAME-VERSION-REL/desc: %NAME% then %INSTALLDATE%, a line each
+            for d in root.list("/var/lib/pacman/local") {
+                let Some(text) = root.read_string(&format!("/var/lib/pacman/local/{d}/desc")) else { continue };
+                let field = |f: &str| text.split("\n\n").find_map(|b| b.strip_prefix(&format!("%{f}%\n")).map(|v| v.lines().next().unwrap_or("").to_string()));
+                if let (Some(n), Some(t)) = (field("NAME"), field("INSTALLDATE"))
+                    && pkgs.contains(&n)
+                    && let Ok(t) = t.parse::<i64>()
+                {
+                    m.insert(n, t);
+                }
+            }
+        }
+        _ => {}
+    }
+    m
 }
 
 /// What a module is for, from its file's place in the kernel source tree (the module
@@ -845,6 +903,19 @@ pub fn with_provenance(root: &Root, family: crate::distro::Family, mut inv: Inve
     let dir = inv.dir.clone().unwrap_or_default();
     let paths: Vec<String> = inv.modules.iter().filter(|m| m.state == "loaded" && !m.path.is_empty()).map(|m| format!("{dir}/{}", m.path)).collect();
     inv.loaded = provenance(root, &inv, &owners(root, family, &paths));
+    // when each file arrived, and when its package was installed
+    let pkgs: Vec<String> = inv.loaded.iter().filter(|p| !p.package.is_empty() && !p.package.starts_with("DKMS ")).map(|p| p.package.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let installed = install_times(root, family, &pkgs);
+    for p in &mut inv.loaded {
+        if !p.path.is_empty() {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(md) = std::fs::metadata(root.p(&format!("{dir}/{}", p.path))) {
+                p.on_disk = md.ctime();
+                p.modified = md.mtime();
+            }
+        }
+        p.pkg_installed = installed.get(&p.package).copied().unwrap_or(0);
+    }
     inv
 }
 
@@ -886,7 +957,7 @@ pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String
             (Trust::Kernel, format!("built with the kernel (no out-of-tree taint), though its file is in {origin}/; {from}"))
         };
         let kind = if path.is_empty() { "unknown" } else { kind_of(&path) };
-        out.push(Prov { name: n, trust, origin, package, taint, path, kind, why });
+        out.push(Prov { name: n, trust, origin, package, taint, path, kind, why, on_disk: 0, modified: 0, pkg_installed: 0 });
     }
     out.sort_by(|a, b| a.trust.cmp(&b.trust).then(a.name.cmp(&b.name)));
     out

@@ -210,7 +210,7 @@ impl Kernel {
             Level::Info => FG,
         };
         let dir = g.inv.dir.clone().unwrap_or_default();
-        let lines = vec![
+        let mut lines = vec![
             kv("Module", p.name.clone(), CYAN),
             kv("Verdict", p.trust.label(), c),
             kv("Why", p.why.clone(), FG),
@@ -218,10 +218,20 @@ impl Kernel {
             kv("File", if p.path.is_empty() { "none for this kernel".into() } else { format!("{dir}/{}", p.path) }, FG),
             kv("Package", if p.package.is_empty() { "none found".into() } else { p.package.clone() }, FG),
             kv("Taint", if p.taint.is_empty() { "none".into() } else { format!("{} ({})", p.taint, kmods::taint_words(&p.taint)) }, if p.taint.is_empty() { FG } else { YELLOW }),
+            kv("On disk since", if p.on_disk > 0 { format!("{}  (the file's change time: when it was written here)", crate::util::fmt_local(p.on_disk)) } else { "unknown".into() }, FG),
+            kv("Modified", if p.modified > 0 { format!("{}  (packages keep the build's time)", crate::util::fmt_local(p.modified)) } else { "unknown".into() }, MUTED),
+            kv("Package installed", if p.pkg_installed > 0 { crate::util::fmt_local(p.pkg_installed) } else if p.package.is_empty() { "not from a package".into() } else { "unknown".into() }, FG),
+        ];
+        // a packaged file that changed well after its package was installed: a reinstall, a
+        // chmod or chown, or a replacement
+        if p.pkg_installed > 0 && p.on_disk > p.pkg_installed + 86_400 {
+            lines.push(kv("Note", "the file changed after its package was installed: a reinstall, a permission change, or a replaced file (compare with the package: dpkg -V / rpm -V)", YELLOW));
+        }
+        lines.extend([
             Line::from(""),
             Line::from("A rootkit-name match is weak on its own: those names are chosen at build time. Hiding, a file no package"),
             Line::from("installed and an unexplained taint are stronger signs. modinfo NAME shows the signer and the source."),
-        ];
+        ]);
         Act::Detail(p.name.clone(), lines)
     }
 
@@ -279,6 +289,7 @@ impl Kernel {
                                     p.kind.into(),
                                     p.origin.clone(),
                                     p.package.clone(),
+                                    crate::util::fmt_local(p.on_disk).get(..10).unwrap_or("").to_string(),
                                     p.taint.clone(),
                                     m.map(|m| fmt_bytes(m.size)).unwrap_or_default(),
                                     m.map(|m| m.used.to_string()).unwrap_or_default(),
@@ -288,7 +299,8 @@ impl Kernel {
                             .color(1, c)
                             .color(2, match p.trust { Trust::Kernel => GREEN, Trust::ThirdParty => CYAN, _ => YELLOW })
                             .color(3, MUTED)
-                            .color(6, if p.taint.is_empty() { FG } else { YELLOW })
+                            .color(6, if p.pkg_installed > 0 && p.on_disk > p.pkg_installed + 86_400 { YELLOW } else { MUTED })
+                            .color(7, if p.taint.is_empty() { FG } else { YELLOW })
                             .search(p.why.clone())
                         })
                         .collect();
@@ -297,7 +309,7 @@ impl Kernel {
                 None => self.table.set_rows(
                     d.modules
                         .iter()
-                        .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), "checking…".into(), String::new(), String::new(), String::new(), String::new(), m.taint.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone()]).color(1, DIM).color(6, if m.taint.is_empty() { FG } else { YELLOW }))
+                        .map(|m| TRow::new(m.name.clone(), vec![m.name.clone(), "checking…".into(), String::new(), String::new(), String::new(), String::new(), String::new(), m.taint.clone(), fmt_bytes(m.size), m.used.to_string(), m.by.clone()]).color(1, DIM).color(7, if m.taint.is_empty() { FG } else { YELLOW }))
                         .collect(),
                 ),
             },
@@ -310,8 +322,10 @@ impl Kernel {
                         // a known default that the value now differs from is marked
                         let changed = !info.defaults.is_empty() && !info.defaults.iter().any(|x| norm(x) == norm(v));
                         let (boot, file) = info.boot.clone().unwrap_or_default();
-                        TRow::new(k.clone(), vec![k.clone(), v.clone(), info.default.clone(), boot, file])
+                        let what = crate::sys::sysctl_docs::describe(k).map(|(d, _)| d).unwrap_or("");
+                        TRow::new(k.clone(), vec![k.clone(), v.clone(), info.default.clone(), boot, file, what.to_string()])
                             .color(0, MUTED)
+                            .color(5, MUTED)
                             .color(1, if changed { YELLOW } else if info.defaults.is_empty() { FG } else { GREEN })
                             .color(2, DIM)
                             .color(4, DIM)
@@ -510,8 +524,8 @@ impl View for Kernel {
                 f,
                 body,
                 &format!("Loaded modules: {} (Enter: why)", GROUPS[self.group].1),
-                &["MODULE", "VERDICT", "WITH LINUX", "KIND", "ORIGIN", "PACKAGE", "TAINT", "SIZE", "USE", "USED BY"],
-                &[Constraint::Length(20), Constraint::Length(16), Constraint::Length(10), Constraint::Length(14), Constraint::Length(8), Constraint::Length(18), Constraint::Length(5), Constraint::Length(9), Constraint::Length(4), Constraint::Min(8)],
+                &["MODULE", "VERDICT", "WITH LINUX", "KIND", "ORIGIN", "PACKAGE", "ON DISK", "TAINT", "SIZE", "USE", "USED BY"],
+                &[Constraint::Length(20), Constraint::Length(16), Constraint::Length(10), Constraint::Length(14), Constraint::Length(8), Constraint::Length(18), Constraint::Length(10), Constraint::Length(5), Constraint::Length(9), Constraint::Length(4), Constraint::Min(8)],
                 true,
             ),
             COULD => {
@@ -533,8 +547,8 @@ impl View for Kernel {
                 f,
                 body,
                 "Kernel parameters: now, the default (kernel docs, or the distribution's sysctl.d), and what boot sets (Enter: change)",
-                &["KEY", "NOW", "DEFAULT", "AT BOOT", "SET BY"],
-                &[Constraint::Percentage(36), Constraint::Length(18), Constraint::Length(20), Constraint::Length(12), Constraint::Min(16)],
+                &["KEY", "NOW", "DEFAULT", "AT BOOT", "SET BY", "WHAT IT DOES"],
+                &[Constraint::Length(36), Constraint::Length(14), Constraint::Length(16), Constraint::Length(9), Constraint::Length(16), Constraint::Min(24)],
                 true,
             ),
             CGROUPS => self.table.render(f, body, "cgroup v2 (3 levels)", &["CGROUP", "MEMORY", "TASKS", "CPU TIME"], &[Constraint::Min(30), Constraint::Length(10), Constraint::Length(7), Constraint::Length(12)], true),
@@ -590,7 +604,10 @@ impl View for Kernel {
                     title: format!(" {key} "),
                     tag: "sysctl",
                     fields: vec![
-                        Field::new("New value", cur.clone(), &format!("now {cur} · default {default}{boot}")),
+                        Field::new("New value", cur.clone(), &{
+                            let what = crate::sys::sysctl_docs::describe(&key).map(|(d, u)| format!("{d}. ({u}) ")).unwrap_or_default();
+                            format!("{what}now {cur} · default {default}{boot}")
+                        }),
                         Field::check("Keep after reboot", true, "also set at boot (/etc/sysctl.d)"),
                     ],
                 }

@@ -315,8 +315,8 @@ pub trait View {
     }
 }
 
-/// Mouse reporting for what the panel uses, clicks and the wheel: button events (xterm mode
-/// 1000) in the SGR format (1006). crossterm's EnableMouseCapture also turns on drag (1002) and
+/// Mouse reporting for what the panel uses, clicks, drags and the wheel: button events (xterm
+/// mode 1000) and motion while a button is held (1002), in the SGR format (1006). crossterm's EnableMouseCapture also turns on drag (1002) and
 /// every-motion (1003) reporting, which the panel ignores; if the session drops before the
 /// panel can turn reporting off (an SSH disconnect), the terminal window keeps reporting, and a
 /// shell started in it then prints a sequence for every mouse movement. With buttons only, it
@@ -325,7 +325,9 @@ struct MouseClicks;
 
 impl ratatui::crossterm::Command for MouseClicks {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
-        f.write_str("\x1b[?1000h\x1b[?1006h")
+        // 1002 adds motion while a button is held (dragging a scrollbar); plain mouse moves are
+        // still not reported
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
     }
 
     #[cfg(windows)]
@@ -455,6 +457,10 @@ pub struct App {
     /// The terminal is below the size the panel needs: only its "enlarge" message is shown, so
     /// keys and clicks must not act on what can't be seen (q still quits).
     too_small: std::cell::Cell<bool>,
+    /// The current section's note, for the toolbar (the tabs used to carry it).
+    toolbar_note: String,
+    /// The scrollbar being dragged (its track), from a press on it until the button is let go.
+    dragging: Option<Rect>,
     /// Where the inline editor's text was drawn, for placing the cursor on a click.
     editor_area: std::cell::Cell<Rect>,
     /// When the open dialog appeared, for the fading backdrop.
@@ -527,7 +533,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -624,6 +630,13 @@ impl App {
                         MouseEventKind::ScrollUp => self.scroll(false),
                         // Whatever was drawn under the pointer says what a click does (ui::hit).
                         MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
+                        // dragging a scrollbar's thumb; letting go ends it
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            if let Some(track) = self.dragging {
+                                self.bar_to(track, m.row);
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => self.dragging = None,
                         _ => {}
                     },
                     _ => {}
@@ -646,12 +659,21 @@ impl App {
         Ok(())
     }
 
-    /// Sidebar rows: a section index, or None for the line that starts the apps.
-    fn side_rows(&self) -> Vec<Option<usize>> {
-        let mut v: Vec<Option<usize>> = (0..self.fixed).map(Some).collect();
+    /// Sidebar rows: the sections, the current one's sub-sections under it, and the line that
+    /// starts the apps.
+    fn side_rows(&self) -> Vec<Side> {
+        let mut v = Vec::new();
+        for i in 0..self.fixed {
+            v.push(Side::Section(i));
+            // the current section's sub-sections, under it
+            if i == self.cur {
+                let n = self.views[i].tabs().len();
+                v.extend((0..n).filter(|_| n > 1).map(|t| Side::Sub(i, t)));
+            }
+        }
         if self.views.len() > self.fixed {
-            v.push(None);
-            v.extend((self.fixed..self.views.len()).map(Some));
+            v.push(Side::Apps);
+            v.extend((self.fixed..self.views.len()).map(Side::Section));
         }
         v
     }
@@ -1280,6 +1302,10 @@ impl App {
         let Some(h) = hit_at(x, y) else { return };
         let cur = self.cur;
         match h {
+            Hit::Bar { track, .. } => {
+                self.dragging = Some(track);
+                self.bar_to(track, y);
+            }
             Hit::EditorText => {
                 let a = self.editor_area.get();
                 if let Some(Dialog::Editor { text, .. }) = &mut self.dialog {
@@ -1352,6 +1378,41 @@ impl App {
             }
             Hit::Close => self.dialog = None,
             _ => {}
+        }
+    }
+
+    /// Move what the scrollbar in `track` scrolls to the place at row `y` on it: a table selects
+    /// that row; a text pane or dialog scrolls by as many lines (as the arrow keys would).
+    fn bar_to(&mut self, track: Rect, y: u16) {
+        // the scrollbar as drawn last: where it is now and how long its content is
+        let Some(Hit::Bar { pos, total, table, .. }) = hit_at(track.x, track.y) else { return };
+        if total == 0 || track.height == 0 {
+            return;
+        }
+        let rel = y.clamp(track.y, track.y + track.height - 1) - track.y;
+        let target = if track.height <= 1 { 0 } else { (rel as usize * (total - 1) + (track.height as usize - 1) / 2) / (track.height as usize - 1) };
+        match table {
+            Some(id) => {
+                if let Some(t) = self.views[self.cur].table()
+                    && t.id() == id
+                {
+                    t.select_pos(target);
+                    self.views[self.cur].on_filter();
+                }
+            }
+            None => match &mut self.dialog {
+                Some(Dialog::Detail { pane, .. } | Dialog::Help { pane }) => pane.scroll_to(target),
+                Some(Dialog::Confirm { scroll, .. } | Dialog::Rollback { scroll, .. }) => *scroll = target as u16,
+                Some(_) => {}
+                // a view's text pane: the arrow keys, as many as the distance
+                None => {
+                    let (code, n) = if target > pos { (KeyCode::Down, target - pos) } else { (KeyCode::Up, pos - target) };
+                    for _ in 0..n.min(10_000) {
+                        let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
+                        self.handle(a);
+                    }
+                }
+            },
         }
     }
 
@@ -1470,13 +1531,23 @@ impl App {
         self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
-        if !self.views[self.cur].tabs().is_empty() {
+        // (The built-in sections list their sub-sections in the sidebar tree; an app's section
+        // keeps its tabs on top.)
+        if !self.views[self.cur].tabs().is_empty() && self.cur >= self.fixed {
             let [t, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(main);
             self.draw_tabs(f, t);
             main = rest;
         }
         // The toolbar holds the filter, the on/off toggles and the sort; actions are in the key bar.
         let chips: Vec<Chip> = self.views[self.cur].chips().into_iter().filter(|c| !c.button).collect();
+        // the section's note (what needs root, counts...), shown beside its tabs before
+        let note = if self.cur < self.fixed { self.views[self.cur].tab_note(&self.sh) } else { String::new() };
+        if !note.is_empty() && self.views[self.cur].table().is_none() && chips.is_empty() {
+            let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
+            f.render_widget(Paragraph::new(Span::styled(format!(" {note}"), fg(YELLOW))), t);
+            main = rest;
+        }
+        self.toolbar_note = note;
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
             let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
             self.draw_toolbar(f, t, chips);
@@ -1591,6 +1662,9 @@ impl App {
             parts.push((Span::styled("  Sort ", fg(MUTED)), Some(Hit::Key(KeyCode::Char('>')))));
             parts.push((Span::styled(format!(" {sort} "), Style::new().fg(FG).bg(PANEL)), Some(Hit::Key(KeyCode::Char('>')))));
             parts.push((Span::styled(" click a column, or < > ", fg(DIM)), None));
+            if !self.toolbar_note.is_empty() {
+                parts.push((Span::styled(format!("   {}", self.toolbar_note), fg(YELLOW)), None));
+            }
         } else {
             for c in &chips {
                 parts.push(chip_span(c));
@@ -1644,49 +1718,70 @@ impl App {
         let w = area.width.saturating_sub(2) as usize;
         let rows = self.side_rows();
         let height = area.height.saturating_sub(2) as usize;
-        // keep the current section in view
-        let pos = rows.iter().position(|r| *r == Some(self.cur)).unwrap_or(0);
+        // keep the current section (and its current sub-section) in view
+        let cur_tab = self.views[self.cur].tab();
+        let pos = rows.iter().position(|r| *r == Side::Sub(self.cur, cur_tab)).or_else(|| rows.iter().position(|r| *r == Side::Section(self.cur))).unwrap_or(0);
         if pos < self.side_offset {
-            self.side_offset = pos;
+            self.side_offset = pos.saturating_sub(1);
         } else if height > 0 && pos >= self.side_offset + height {
             self.side_offset = pos + 1 - height;
         }
         self.side_offset = self.side_offset.min(rows.len().saturating_sub(height));
         for (j, r) in rows.iter().skip(self.side_offset).take(height).enumerate() {
-            if let Some(i) = r {
-                hit(Rect { x: area.x + 1, y: area.y + 1 + j as u16, width: area.width.saturating_sub(2), height: 1 }, Hit::Section(*i));
+            let at = Rect { x: area.x + 1, y: area.y + 1 + j as u16, width: area.width.saturating_sub(2), height: 1 };
+            match r {
+                Side::Section(i) => hit(at, Hit::Section(*i)),
+                Side::Sub(i, t) => hit(at, Hit::Open(*i, *t)),
+                Side::Apps => {}
             }
         }
-        let lines: Vec<Line> = rows
+        let shown: Vec<&Side> = rows.iter().skip(self.side_offset).take(height).collect();
+        let lines: Vec<Line> = shown
             .iter()
-            .skip(self.side_offset)
-            .take(height)
-            .map(|r| {
-                let Some(i) = *r else {
+            .enumerate()
+            .map(|(j, r)| match **r {
+                Side::Apps => {
                     let label = " Apps ";
-                    return Line::from(Span::styled(format!("{label}{}", "─".repeat(w.saturating_sub(label.len()))), fg(DIM)));
-                };
-                let v = &self.views[i];
-                let sel = i == self.cur;
-                // the current section filled with its colour; the others with their key in it
-                let sc = section_color(i);
-                let base = if sel { Style::new().bg(sc).fg(BG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
-                let badge = v.badge(&self.sh);
-                let bw = badge.as_ref().map_or(0, |(b, _)| b.chars().count() + 1);
-                // The label's room: the width minus the key column and the badge. A longer label is cut, with
-                // an ellipsis as its last character.
-                let room = w.saturating_sub(4 + bw);
-                let full = v.label();
-                let label: String = if full.chars().count() > room && room > 1 { full.chars().take(room - 1).chain(['…']).collect() } else { full.chars().take(room).collect() };
-                let key = format!(" {} ", KEYS.get(i).unwrap_or(&" "));
-                let name = format!("{key}{label}");
-                let mut spans = vec![Span::styled(key, if sel { base } else { bold(sc) }), Span::styled(label.clone(), base)];
-                let pad = w.saturating_sub(name.chars().count() + bw);
-                spans.push(Span::styled(" ".repeat(pad), base));
-                if let Some((b, c)) = badge {
-                    spans.push(Span::styled(format!("{b} "), if sel { base.fg(c) } else { Style::new().fg(c) }));
+                    Line::from(Span::styled(format!("{label}{}", "─".repeat(w.saturating_sub(label.len()))), fg(DIM)))
                 }
-                Line::from(spans)
+                // a sub-section: a tree branch, the current one marked and in the section's colour
+                Side::Sub(i, t) => {
+                    let last = !matches!(shown.get(j + 1), Some(Side::Sub(..)));
+                    let name = self.views[i].tabs().get(t).copied().unwrap_or("");
+                    let on = t == cur_tab;
+                    let sc = section_color(i);
+                    let branch = if last { "  └ " } else { "  ├ " };
+                    let label: String = name.chars().take(w.saturating_sub(6)).collect();
+                    let text = format!("{}{label}", if on { "▸ " } else { "" });
+                    let pad = w.saturating_sub(branch.chars().count() + text.chars().count());
+                    Line::from(vec![
+                        Span::styled(branch, fg(sc)),
+                        Span::styled(format!("{text}{}", " ".repeat(pad)), if on { Style::new().fg(sc).bg(SEL).add_modifier(Modifier::BOLD) } else { fg(MUTED) }),
+                    ])
+                }
+                Side::Section(i) => {
+                    let v = &self.views[i];
+                    let sel = i == self.cur;
+                    // the current section filled with its colour; the others with their key in it
+                    let sc = section_color(i);
+                    let base = if sel { Style::new().bg(sc).fg(BG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
+                    let badge = v.badge(&self.sh);
+                    let bw = badge.as_ref().map_or(0, |(b, _)| b.chars().count() + 1);
+                    // The label's room: the width minus the key column and the badge. A longer label is cut,
+                    // with an ellipsis as its last character.
+                    let room = w.saturating_sub(4 + bw);
+                    let full = v.label();
+                    let label: String = if full.chars().count() > room && room > 1 { full.chars().take(room - 1).chain(['…']).collect() } else { full.chars().take(room).collect() };
+                    let key = format!(" {} ", KEYS.get(i).unwrap_or(&" "));
+                    let name = format!("{key}{label}");
+                    let mut spans = vec![Span::styled(key, if sel { base } else { bold(sc) }), Span::styled(label.clone(), base)];
+                    let pad = w.saturating_sub(name.chars().count() + bw);
+                    spans.push(Span::styled(" ".repeat(pad), base));
+                    if let Some((b, c)) = badge {
+                        spans.push(Span::styled(format!("{b} "), if sel { base.fg(c) } else { Style::new().fg(c) }));
+                    }
+                    Line::from(spans)
+                }
             })
             .collect();
         // When the list scrolls, the title says where the current section is.
@@ -2119,6 +2214,17 @@ fn fit(r: Rect, lines: &[Line]) -> Rect {
     let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
     let h = (rows as u16 + POPUP_CHROME).clamp(12.min(r.height), r.height);
     Rect { y: r.y + (r.height - h) / 2, height: h, ..r }
+}
+
+/// A sidebar row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    /// A section (its index).
+    Section(usize),
+    /// A sub-section (tab `.1`) of the current section `.0`.
+    Sub(usize, usize),
+    /// The line that starts the discovered apps.
+    Apps,
 }
 
 /// One thing in the key bar.

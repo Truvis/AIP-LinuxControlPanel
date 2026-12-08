@@ -314,6 +314,9 @@ pub enum Hit {
     Inert,
     /// The text of the inline editor (the click's position picks the cursor's place).
     EditorText,
+    /// A scrollbar's track: a click or a drag puts the thumb there. `pos` of `total` is where it
+    /// is now; `table` names the table it scrolls (else the text pane or dialog drawn there).
+    Bar { track: Rect, pos: usize, total: usize, table: Option<usize> },
 }
 
 thread_local! {
@@ -739,14 +742,15 @@ impl TableView {
         f.render_stateful_widget(table, area, &mut self.state);
         self.last_area = area;
         self.register_clicks(area, widths);
-        // The scrollbar goes on the right border, between the top and bottom corners.
+        // The scrollbar goes on the right border, between the top and bottom corners; a click or
+        // a drag on it moves there.
         if self.visible.len() > self.height && area.height > 3 {
-            let mut sb = ScrollbarState::new(self.visible.len()).position(self.state.selected().unwrap_or(0));
-            f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)),
-                area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 0 }),
-                &mut sb,
-            );
+            let pos = self.state.selected().unwrap_or(0);
+            let mut sb = ScrollbarState::new(self.visible.len()).position(pos);
+            let track = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 0 });
+            f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
+            let track = Rect { x: track.x + track.width - 1, width: 1, ..track };
+            hit(track, Hit::Bar { track, pos, total: self.visible.len(), table: Some(self.id()) });
         }
     }
 }
@@ -772,6 +776,13 @@ impl TableView {
         let shown = self.visible.len().saturating_sub(off).min(inner.height.saturating_sub(1) as usize);
         for i in 0..shown {
             hit(Rect { x: inner.x, y: inner.y + 1 + i as u16, width: inner.width, height: 1 }, Hit::Row(id, off + i));
+        }
+    }
+
+    /// Select the row at position `pos` among those shown (a scrollbar click or drag).
+    pub fn select_pos(&mut self, pos: usize) {
+        if !self.visible.is_empty() {
+            self.state.select(Some(pos.min(self.visible.len() - 1)));
         }
     }
 
@@ -825,10 +836,30 @@ impl TextPane {
     }
 
     /// Draw the pane's text alone (no border or title) at its scroll position: the body of a
-    /// popup.
+    /// popup. A scrollbar on its right edge when the text is longer than the area.
     pub fn render_bare(&mut self, f: &mut Frame, area: Rect) {
         self.height = area.height;
-        f.render_widget(Paragraph::new(Text::from(self.lines.clone())).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), area);
+        let long = self.lines.len() > area.height as usize && area.width > 2;
+        let text_area = if long { Rect { width: area.width - 1, ..area } } else { area };
+        f.render_widget(Paragraph::new(Text::from(self.lines.clone())).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), text_area);
+        if long {
+            let track = Rect { x: area.x + area.width - 1, width: 1, ..area };
+            self.bar(f, track);
+        }
+    }
+
+    /// The pane's scrollbar in `track`, clickable and draggable.
+    fn bar(&self, f: &mut Frame, track: Rect) {
+        let total = self.lines.len();
+        let mut sb = ScrollbarState::new(total).position(self.scroll as usize);
+        f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
+        hit(track, Hit::Bar { track, pos: self.scroll as usize, total, table: None });
+    }
+
+    /// Scroll so line `line` is at the top (a scrollbar click or drag).
+    pub fn scroll_to(&mut self, line: usize) {
+        let max = self.lines.len().saturating_sub(1);
+        self.scroll = line.min(max) as u16;
     }
 
     /// Draw the pane at its scroll position.
@@ -836,6 +867,11 @@ impl TextPane {
         self.height = area.height.saturating_sub(2);
         let p = Paragraph::new(Text::from(self.lines.clone())).block(block(title, focused)).wrap(Wrap { trim: false }).scroll((self.scroll, 0));
         f.render_widget(p, area);
+        // on the right border, as a table's, when the text is longer than the pane
+        if self.lines.len() > self.height as usize && area.height > 3 {
+            let track = Rect { x: area.x + area.width - 1, y: area.y + 1, width: 1, height: area.height - 2 };
+            self.bar(f, track);
+        }
     }
 }
 
