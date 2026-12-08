@@ -112,6 +112,16 @@ pub enum Act {
     Rollback(Record),
     /// Show a titled, scrollable text pane.
     Detail(String, Vec<Line<'static>>),
+    /// Open another section (by its place in the section list) at one of its tabs.
+    Open(usize, usize),
+    /// Work that only reads or writes the panel's own output (a report): run on a background
+    /// thread with a progress dialog; what it returns goes to the status line.
+    Background {
+        /// What is running, shown while it does.
+        title: String,
+        /// The work: a message for the status line, or why it failed.
+        job: Box<dyn FnOnce() -> Result<String, String> + Send>,
+    },
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
     Input {
         /// The question, shown before the answer.
@@ -163,10 +173,10 @@ impl Field {
     }
 
     /// A field that takes one of `choices` (the value starts as given, or the first choice).
-    /// More than twelve choices, or none, don't fit as options: that is a text field whose hint
-    /// lists them.
+    /// Up to six draw as options to click; more draw as a drop-down list (see `is_dropdown`).
+    /// None, or more than 64, make a text field whose hint lists them.
     pub fn choice(label: &str, value: &str, choices: &[&str], hint: &str) -> Field {
-        if choices.is_empty() || choices.len() > 12 {
+        if choices.is_empty() || choices.len() > 64 {
             return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
         }
         let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
@@ -187,6 +197,12 @@ impl Field {
     /// A checkbox rather than a list of options.
     fn is_check(&self) -> bool {
         self.choices == ["yes", "no"]
+    }
+
+    /// Too many choices for a row of options: drawn as a box that opens a list (a click, space
+    /// or Alt+Down), whose arrows, Enter and Esc work as in any drop-down.
+    pub fn is_dropdown(&self) -> bool {
+        self.choices.len() > 6
     }
 }
 
@@ -388,6 +404,23 @@ const ABOUT_LABEL: &str = " About ";
 const SETTINGS_LABEL: &str = " ⚙ Settings ";
 /// The tag of the Settings form, which the App answers itself.
 const SETTINGS_TAG: &str = "settings";
+/// The header's Report label, left of Settings.
+const REPORT_LABEL: &str = " ▤ Report ";
+/// The tag of the Report form, which the App answers itself.
+const REPORT_TAG: &str = "report";
+
+/// The tag of the Export profile form, which the App answers itself.
+const PROFILE_EXPORT_TAG: &str = "profile-export";
+/// The tag of the Load profile form, which the App answers itself.
+const PROFILE_LOAD_TAG: &str = "profile-load";
+
+/// What background work brings back: a plan to preview, or a message.
+enum Ready {
+    /// A plan, previewed next.
+    Plan(Plan),
+    /// Done; this goes to the status line.
+    Done(String),
+}
 
 /// The About heading and its lines (version, copyright, website, GitHub, issues), shared by the
 /// About dialog and the end of the help.
@@ -470,8 +503,10 @@ enum Dialog {
         title: String,
         /// When it started, for the seconds shown.
         since: Instant,
-        /// Brings the plan, or why there is none.
-        rx: Receiver<Result<Plan, String>>,
+        /// Brings the plan (or, for background work, its message), or why there is none.
+        rx: Receiver<Result<Ready, String>>,
+        /// What the dialog says under the title.
+        note: &'static str,
     },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
@@ -577,6 +612,16 @@ pub struct App {
     too_small: std::cell::Cell<bool>,
     /// The sidebar has the keyboard (↑ ↓ walk the tree); otherwise the section does.
     side_focus: bool,
+    /// The open drop-down list of a form field: the field and the highlighted choice.
+    dropdown: Option<(usize, usize)>,
+    /// The terminal panel's shell, kept running while the panel is hidden.
+    term: Option<crate::term::Term>,
+    /// The terminal panel is shown.
+    term_open: bool,
+    /// The terminal panel has the keyboard.
+    term_focus: bool,
+    /// Where the terminal's screen was last drawn (for the mouse wheel).
+    term_area: std::cell::Cell<Rect>,
     /// The current section's note, for the toolbar (the tabs used to carry it).
     toolbar_note: String,
     /// The scrollbar being dragged (its track), from a press on it until the button is let go.
@@ -663,7 +708,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, dropdown: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -764,6 +809,15 @@ impl App {
                 }
                 dirty = true;
             }
+            // the terminal panel's shell wrote something
+            if let Some(t) = &mut self.term
+                && t.pump()
+            {
+                if t.exited {
+                    crate::term::journal("terminal panel: the shell ended");
+                }
+                dirty = self.term_open || dirty;
+            }
             if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
                 t.draw(|f| self.draw(f))?;
                 last_draw = Instant::now();
@@ -784,6 +838,12 @@ impl App {
                         MouseEventKind::ScrollUp if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(false),
                         MouseEventKind::ScrollRight => self.hscroll(true),
                         MouseEventKind::ScrollLeft => self.hscroll(false),
+                        // over the terminal panel, the wheel scrolls its history
+                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if self.in_term(m.column, m.row) => {
+                            if let Some(t) = &mut self.term {
+                                t.scroll(if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 });
+                            }
+                        }
                         MouseEventKind::ScrollDown => self.scroll(true),
                         MouseEventKind::ScrollUp => self.scroll(false),
                         // Whatever was drawn under the pointer says what a click does (ui::hit).
@@ -960,6 +1020,12 @@ impl App {
     /// Text pasted into the terminal (bracketed paste): where something is being typed, it goes
     /// in there, in one piece.
     fn on_paste(&mut self, text: String) {
+        if self.term_open && self.term_focus && self.dialog.is_none() {
+            if let Some(t) = &mut self.term {
+                t.paste(&text);
+            }
+            return;
+        }
         match &mut self.dialog {
             Some(Dialog::Editor { text: t, .. }) => t.paste(&text),
             Some(Dialog::Input { value, .. }) => {
@@ -998,11 +1064,28 @@ impl App {
                 self.origin = self.cur;
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(job());
+                    let _ = tx.send(job().map(Ready::Plan));
                 });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx });
+                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "working out the preview; nothing changes until you confirm it" });
+            }
+            Act::Background { title, job } => {
+                self.origin = self.cur;
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(job().map(Ready::Done));
+                });
+                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "reading the system; nothing changes" });
             }
             Act::Status(s, l) => self.set_status(s, l),
+            Act::Open(i, t) if i < self.views.len() => {
+                self.side_focus = false;
+                self.switch(i);
+                if t < self.views[i].tabs().len() {
+                    let a = self.views[i].set_tab(t, &self.sh);
+                    self.handle(a);
+                }
+            }
+            Act::Open(..) => {}
             // Root only. The snapshot records the files the plan touches, so apply refuses if one of
             // them changes between this preview and the y. `origin` remembers who asked.
             Act::Confirm(mut plan) => {
@@ -1038,6 +1121,7 @@ impl App {
             Act::Form { title, fields, tag } => {
                 self.origin = self.cur;
                 let edit = self.views[self.cur].form_file(tag);
+                self.dropdown = None;
                 self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new(), edit });
             }
             // The file is read here, as root, before the terminal is handed over; the editor only ever
@@ -1111,7 +1195,11 @@ impl App {
             };
             if let Some(r) = got {
                 self.dialog = None;
-                self.handle(Act::plan(r));
+                match r {
+                    Ok(Ready::Plan(p)) => self.handle(Act::Confirm(p)),
+                    Ok(Ready::Done(m)) => self.set_status(m, Level::Ok),
+                    Err(e) => self.handle(Act::plan(Err(e))),
+                }
             }
             return;
         }
@@ -1211,6 +1299,48 @@ impl App {
     /// A key press. Ctrl-C quits; otherwise the open dialog, the filter, the section keys or the
     /// global keys take it, and anything else goes to the view.
     fn on_key(&mut self, k: KeyEvent) {
+        // The terminal panel, while it has the keyboard, gets every key (Ctrl-C included) but F12,
+        // which hides it, and Ctrl-], which gives the keyboard back to the panel.
+        if self.term_open && self.term_focus && self.dialog.is_none() {
+            let rows = self.term_area.get().height as i32;
+            match k.code {
+                KeyCode::F(12) => self.toggle_terminal(),
+                // Ctrl-] is byte 0x1d, which crossterm reports as Ctrl+5
+                KeyCode::Char(']' | '5') if k.modifiers.contains(KeyModifiers::CONTROL) => self.term_focus = false,
+                KeyCode::PageUp if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if let Some(t) = &mut self.term {
+                        t.scroll(rows / 2);
+                    }
+                }
+                KeyCode::PageDown if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if let Some(t) = &mut self.term {
+                        t.scroll(-rows / 2);
+                    }
+                }
+                // the shell ended: Enter starts a new one
+                KeyCode::Enter if self.term.as_ref().is_some_and(|t| t.exited) => {
+                    self.term = None;
+                    self.start_terminal();
+                }
+                _ => {
+                    if let Some(t) = self.term.as_mut().filter(|t| !t.exited) {
+                        let app = t.parser.screen().application_cursor();
+                        let b = crate::term::key_bytes(k, app);
+                        if !b.is_empty() {
+                            // typing returns to the bottom of the history
+                            t.parser.screen_mut().set_scrollback(0);
+                            t.write(&b);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // F12 shows (and gives the keyboard to) or hides the terminal panel
+        if k.code == KeyCode::F(12) && self.dialog.is_none() {
+            self.toggle_terminal();
+            return;
+        }
         // In raw mode Ctrl-C is a key press, not SIGINT. It doesn't quit while a change runs or
         // waits for confirmation: the panel has to see that through.
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
@@ -1603,6 +1733,39 @@ impl App {
                 _ => self.dialog = Some(Dialog::Input { prompt, value, tag }),
             },
             Dialog::Form { title, mut fields, mut focus, tag, mut error, edit } => {
+                // an open drop-down list has the keys: move, choose, close
+                if let Some((fi, mut hl)) = self.dropdown {
+                    let m = fields.get(fi).map_or(0, |f| f.choices.len());
+                    if m == 0 {
+                        self.dropdown = None;
+                    } else {
+                        let mut open = true;
+                        match k.code {
+                            KeyCode::Up => hl = (hl + m - 1) % m,
+                            KeyCode::Down => hl = (hl + 1) % m,
+                            KeyCode::PageUp => hl = hl.saturating_sub(8),
+                            KeyCode::PageDown => hl = (hl + 8).min(m - 1),
+                            KeyCode::Home => hl = 0,
+                            KeyCode::End => hl = m - 1,
+                            KeyCode::Enter | KeyCode::Char(' ') => {
+                                fields[fi].value = fields[fi].choices[hl].clone();
+                                open = false;
+                            }
+                            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => open = false,
+                            // a letter jumps to the next choice starting with it
+                            KeyCode::Char(c) => {
+                                let c = c.to_ascii_lowercase();
+                                if let Some(j) = (1..=m).map(|d| (hl + d) % m).find(|&j| fields[fi].choices[j].to_ascii_lowercase().starts_with(c)) {
+                                    hl = j;
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.dropdown = open.then_some((fi, hl));
+                        self.dialog = Some(Dialog::Form { title, fields, focus, tag, error, edit });
+                        return;
+                    }
+                }
                 let n = fields.len().max(1);
                 // the next shown field after (or before) the focus
                 let step = |fields: &[Field], from: usize, fwd: bool| {
@@ -1627,8 +1790,68 @@ impl App {
                     // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
                         let values: Vec<String> = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
+                        if tag == PROFILE_EXPORT_TAG {
+                            let name = values.first().cloned().unwrap_or_default();
+                            let areas: Vec<&'static str> = crate::sysprofile::AREAS.iter().enumerate().filter(|(i, _)| values.get(i + 1).is_some_and(|v| v == "yes")).map(|(_, a)| a.0).collect();
+                            let fam = self.sh.distro.family;
+                            let a = Act::Prepare {
+                                title: format!("Exporting system profile {name}"),
+                                job: Box::new(move || {
+                                    let ctx = crate::security::Ctx::system(fam);
+                                    let p = crate::sysprofile::export(&ctx, fam, &name, &areas)?;
+                                    crate::sysprofile::export_plan(&p, &format!("{}/{name}.json", crate::sysprofile::DIR))
+                                }),
+                            };
+                            self.handle(a);
+                            return;
+                        }
+                        if tag == PROFILE_LOAD_TAG {
+                            let path = values.first().cloned().unwrap_or_default();
+                            let firewall = values.get(1).is_some_and(|v| v.starts_with("firewall"));
+                            let fam = self.sh.distro.family;
+                            let a = Act::Prepare {
+                                title: format!("Loading {path}"),
+                                job: Box::new(move || {
+                                    let ctx = crate::security::Ctx::system(fam);
+                                    let p = crate::sysprofile::read(&path)?;
+                                    if firewall { crate::sysprofile::firewall_plan(&ctx, &p) } else { crate::sysprofile::load_plan(&ctx, fam, &p) }
+                                }),
+                            };
+                            self.handle(a);
+                            return;
+                        }
+                        if tag == REPORT_TAG {
+                            let section = values.first().map(|v| v.split(':').next().unwrap_or("full").trim().to_string()).unwrap_or_else(|| "full".into());
+                            let dir = values.get(1).cloned().filter(|d| d.starts_with('/')).unwrap_or_else(crate::report::default_dir);
+                            let d = self.sh.distro.clone();
+                            let a = Act::Background {
+                                title: format!("Writing the {section} report"),
+                                job: Box::new(move || {
+                                    let md = crate::report::build(&d, &section)?;
+                                    crate::report::save(&dir, &section, &md).map(|p| format!("report saved: {p} (Markdown; diagrams in Mermaid)"))
+                                }),
+                            };
+                            self.handle(a);
+                            return;
+                        }
                         if tag == SETTINGS_TAG {
                             self.apply_settings(&values);
+                            match values.get(7).map(String::as_str) {
+                                Some("export…") => {
+                                    self.open_profile_export();
+                                    return;
+                                }
+                                Some("load…") => {
+                                    self.open_profile_load();
+                                    return;
+                                }
+                                _ => {}
+                            }
+                            // the tools ticked for install: a plan like any other
+                            if values.get(8).is_some_and(|v| v == "yes") {
+                                let a = Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &crate::sys::recommend::missing(self.sh.distro.family)));
+                                self.handle(a);
+                            }
                             return;
                         }
                         match self.views[self.origin].form(tag, values, &self.sh) {
@@ -1638,6 +1861,11 @@ impl App {
                             }
                             Err(e) => error = e,
                         }
+                    }
+                    // a drop-down: space or Alt+Down opens its list at the current value
+                    KeyCode::Char(' ') | KeyCode::Down if choice && fields[focus].is_dropdown() && (k.code == KeyCode::Char(' ') || k.modifiers.contains(KeyModifiers::ALT)) => {
+                        let f = &fields[focus];
+                        self.dropdown = Some((focus, f.choices.iter().position(|c| *c == f.value).unwrap_or(0)));
                     }
                     KeyCode::Tab | KeyCode::Down => focus = step(&fields, focus, true),
                     KeyCode::BackTab | KeyCode::Up => focus = step(&fields, focus, false),
@@ -1718,7 +1946,10 @@ impl App {
     fn click(&mut self, x: u16, y: u16) {
         let Some(h) = hit_at(x, y) else { return };
         let cur = self.cur;
+        // a click on the terminal gives it the keyboard; anywhere else, back to the panel
+        self.term_focus = matches!(h, Hit::Terminal);
         match h {
+            Hit::Terminal => {}
             Hit::Bar { track, .. } => {
                 self.dragging = Some(track);
                 self.bar_to(track, x, y);
@@ -1783,11 +2014,22 @@ impl App {
             Hit::Filter if self.dialog.is_none() && self.views[cur].table().is_some() => self.filtering = true,
             Hit::About if self.dialog.is_none() => self.open_about(),
             Hit::Settings if self.dialog.is_none() => self.open_settings(),
+            Hit::Report if self.dialog.is_none() => self.open_report(),
             Hit::Field(i) => {
                 if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
                     && i < fields.len()
                 {
                     *focus = i;
+                    self.dropdown = None;
+                }
+            }
+            Hit::Dropdown(i) => {
+                if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
+                    && let Some(f) = fields.get(i)
+                {
+                    *focus = i;
+                    // a second click on the box closes the list
+                    self.dropdown = if self.dropdown.is_some_and(|(fi, _)| fi == i) { None } else { Some((i, f.choices.iter().position(|c| *c == f.value).unwrap_or(0))) };
                 }
             }
             Hit::Choice(i, c) => {
@@ -1796,6 +2038,7 @@ impl App {
                     && let Some(v) = f.choices.get(c)
                 {
                     *focus = i;
+                    self.dropdown = None;
                     // a checkbox flips wherever it is clicked
                     f.value = if f.is_check() { if f.value == "yes" { "no".into() } else { "yes".into() } } else { v.clone() };
                 }
@@ -1939,8 +2182,106 @@ impl App {
             auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
             auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
         ];
+        // the recommended tools that are missing, offered for install on saving
+        let missing = crate::sys::recommend::missing(self.sh.distro.family);
+        let mut fields = fields;
+        // system profiles: export areas to a file, or load one (each opens its own form)
+        fields.push(Field::choice("System profile", "keep as is", &["keep as is", "export…", "load…"], "export chosen areas of this machine's configuration to a file, or load one here: previewed, one change"));
+        if !missing.is_empty() {
+            fields.push(Field::check("Install recommended tools", false, &format!("{} missing ({}): each lets the panel show more; previewed before anything installs", missing.len(), missing.join(", "))));
+        }
         self.origin = self.cur;
+        self.dropdown = None;
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
+    }
+
+    /// Whether a point is on the terminal panel's screen.
+    fn in_term(&self, x: u16, y: u16) -> bool {
+        let a = self.term_area.get();
+        self.term_open && x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height
+    }
+
+    /// Show the terminal panel (starting its shell when there is none) and give it the keyboard,
+    /// or hide it; a hidden panel's shell keeps running. Off in --dry-run, where nothing may
+    /// change the system.
+    fn toggle_terminal(&mut self) {
+        if self.term_open {
+            self.term_open = false;
+            self.term_focus = false;
+            return;
+        }
+        if self.sh.dry_run {
+            self.set_status("the terminal is off in --dry-run: commands typed there would change the system".to_string(), Level::Warn);
+            return;
+        }
+        if self.term.as_ref().is_none_or(|t| t.exited) {
+            self.term = None;
+            self.start_terminal();
+            if self.term.is_none() {
+                return;
+            }
+        }
+        self.term_open = true;
+        self.term_focus = true;
+    }
+
+    /// Start the shell, and say so in the journal (who, which shell): commands there run outside
+    /// the change engine, so the audit trail at least shows that a shell was used.
+    fn start_terminal(&mut self) {
+        let a = self.term_area.get();
+        let (rows, cols) = if a.width > 0 { (a.height, a.width) } else { (12, 100) };
+        match crate::term::Term::spawn(rows, cols) {
+            Ok(t) => {
+                let who = std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "?".into());
+                crate::term::journal(&format!("terminal panel: shell started (uid {}, user {who}); commands there aren't recorded as changes", unsafe { libc::getuid() }));
+                self.term = Some(t);
+            }
+            Err(e) => self.set_status(format!("the terminal couldn't start: {e}"), Level::Warn),
+        }
+    }
+
+    /// Export a system profile: its name and the areas to put in it.
+    fn open_profile_export(&mut self) {
+        let host: String = crate::util::read("/proc/sys/kernel/hostname").trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let mut fields = vec![Field::new("Name", host, &format!("letters, digits, - and _; saved as {}/NAME.json", crate::sysprofile::DIR))];
+        for (id, what) in crate::sysprofile::AREAS {
+            fields.push(Field::check(&format!("Include {id}"), true, what));
+        }
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(Dialog::Form { title: "Export a system profile".into(), fields, focus: 0, tag: PROFILE_EXPORT_TAG, error: String::new(), edit: false });
+    }
+
+    /// Load a system profile: which file, and what of it.
+    fn open_profile_load(&mut self) {
+        let saved: Vec<String> = crate::sysprofile::list(crate::sysprofile::DIR).into_iter().map(|(p, _)| p).collect();
+        let file = if saved.is_empty() {
+            Field::new("Profile file", "", &format!("the path of a profile (.json); none saved in {} yet", crate::sysprofile::DIR))
+        } else {
+            let refs: Vec<&str> = saved.iter().map(String::as_str).collect();
+            Field::choice("Profile file", refs[0], &refs, &format!("saved in {}; another file: ctrlpanel profile load FILE", crate::sysprofile::DIR))
+        };
+        let fields = vec![
+            file,
+            Field::choice("Load", "settings, checks, modules, holds, limits", &["settings, checks, modules, holds, limits", "firewall rules"], "firewall rules load as their own change, which waits to be kept"),
+        ];
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(Dialog::Form { title: "Load a system profile".into(), fields, focus: 0, tag: PROFILE_LOAD_TAG, error: String::new(), edit: false });
+    }
+
+    /// The Report form: which section (or the full report) and where to save it.
+    fn open_report(&mut self) {
+        let mut choices: Vec<String> = vec!["full: every section".into()];
+        choices.extend(crate::report::SECTIONS.iter().map(|(id, t)| format!("{id}: {t}")));
+        let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+        let fields = vec![
+            Field::choice("Report", refs[0], &refs, "a Markdown snapshot: tables, usage bars, and the firewall's traffic path as a Mermaid diagram"),
+            Field::new("Save in", crate::report::default_dir(), "a folder; the file is named after the section, the host and the time, mode 0600"),
+        ];
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(Dialog::Form { title: "Report".into(), fields, focus: 0, tag: REPORT_TAG, error: String::new(), edit: false });
     }
 
     /// Apply and save what the Settings form holds.
@@ -1994,7 +2335,14 @@ impl App {
         // The key bar: one row of keys, padded; two when they don't fit on one.
         let items = self.bar_items();
         let bar_lines = bar_rows(&items, area.width.saturating_sub(4 + area.width / 3) as usize).len().clamp(1, 2) as u16;
-        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(bar_lines + 2)]).areas(area);
+        let [header, mut body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(bar_lines + 2)]).areas(area);
+        // the terminal panel, when shown, takes the lower two fifths of the body
+        if self.term_open && body.height >= 14 {
+            let th = (body.height * 2 / 5).max(8);
+            let [top, panel] = Layout::vertical([Constraint::Min(6), Constraint::Length(th)]).areas(body);
+            body = top;
+            self.draw_terminal(f, panel);
+        }
         let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
         self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
@@ -2169,6 +2517,8 @@ impl App {
         }
         spans.push(Span::styled(format!("  {kernel}  up {up}"), fg(MUTED)));
         let right = vec![
+            Span::styled(REPORT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
+            Span::raw(" "),
             Span::styled(SETTINGS_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
             Span::raw(" "),
             Span::styled(ABOUT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
@@ -2179,12 +2529,39 @@ impl App {
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
         let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
-        // The Settings and About labels are the first things on the right.
+        // The Report, Settings and About labels are the first things on the right.
+        let rw0 = REPORT_LABEL.chars().count() as u16;
         let sw = SETTINGS_LABEL.chars().count() as u16;
-        hit(Rect { x: r.x, y: r.y, width: sw.min(r.width), height: 1 }, Hit::Settings);
-        hit(Rect { x: r.x + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(sw + 1)), height: 1 }, Hit::About);
+        hit(Rect { x: r.x, y: r.y, width: rw0.min(r.width), height: 1 }, Hit::Report);
+        hit(Rect { x: r.x + rw0 + 1, y: r.y, width: sw.min(r.width.saturating_sub(rw0 + 1)), height: 1 }, Hit::Settings);
+        hit(Rect { x: r.x + rw0 + 1 + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(rw0 + sw + 2)), height: 1 }, Hit::About);
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
         f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
+    }
+
+    /// The terminal panel: a bordered screen of the shell, lit when it has the keyboard.
+    fn draw_terminal(&mut self, f: &mut Frame, area: Rect) {
+        let on = self.term_focus && self.dialog.is_none();
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let title = format!(" Terminal ({shell}) · runs outside the change engine: not previewed or recorded · {} ", if on { "Ctrl-] back to the panel · F12 hides" } else { "click to type · F12 hides" });
+        let b = Block::bordered().border_type(BorderType::Rounded).border_style(fg(if on { ACCENT } else { BORDER })).title(Span::styled(title, if on { bold(ACCENT) } else { fg(MUTED) })).style(Style::new().bg(BG));
+        let inner = b.inner(area);
+        f.render_widget(b, area);
+        self.term_area.set(inner);
+        hit(inner, Hit::Terminal);
+        let Some(t) = &mut self.term else { return };
+        t.resize(inner.height, inner.width);
+        let cursor = t.render(f.buffer_mut(), inner, FG, BG);
+        if t.exited {
+            let y = inner.y + inner.height.saturating_sub(1);
+            f.render_widget(Paragraph::new(Span::styled(" the shell ended: Enter starts a new one, F12 hides ", Style::new().fg(BG).bg(YELLOW))), Rect { y, height: 1, ..inner });
+        } else if t.parser.screen().scrollback() > 0 {
+            let s = format!(" history: {} lines up (Shift+PgDn, or type, to return) ", t.parser.screen().scrollback());
+            f.render_widget(Paragraph::new(Span::styled(s, Style::new().fg(BG).bg(MUTED))), Rect { height: 1, ..inner });
+        }
+        if on && let Some((x, y)) = cursor {
+            f.set_cursor_position((x, y));
+        }
     }
 
     /// The section list with each one's key and badge, scrolled to keep the current section in
@@ -2347,6 +2724,8 @@ impl App {
                 h
             }
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
+            // the terminal has the keyboard: only its own keys
+            None if self.term_open && self.term_focus => vec![("Ctrl-]", "back to the panel"), ("F12", "hide the terminal"), ("Shift+PgUp/PgDn", "scroll back")],
             // the sidebar's keys, then the section's actions (their keys work either way; Enter goes
             // into the section)
             None if self.side_focus => {
@@ -2361,7 +2740,9 @@ impl App {
             }
         };
         let mut items = Vec::new();
+        let term_keys = self.term_open && self.term_focus;
         if self.dialog.is_none()
+            && !term_keys
             && let Some(name) = self.views[self.cur].table().and_then(|t| t.selected()).map(|r| r.cells.first().filter(|c| !c.trim().is_empty()).cloned().unwrap_or_else(|| r.key.clone()))
         {
             items.push(BarItem::Selected(crate::util::ellipsize(name.trim_start_matches("unit:"), 28)));
@@ -2379,12 +2760,13 @@ impl App {
                 items.push(BarItem::Key { cap: k.to_string(), text: d.to_string(), code, quiet: false });
             }
         }
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && !term_keys {
             // the section's buttons that its keys don't already list
             for c in self.views[self.cur].chips().into_iter().filter(|c| c.button && !keys.contains(&c.key)) {
                 let text = c.label.rsplit_once(" (").map_or(c.label.as_str(), |(l, _)| l).trim_start_matches(|ch: char| !ch.is_alphanumeric()).trim().to_lowercase();
                 items.push(BarItem::Key { cap: key_name(c.key), text, code: Some(c.key), quiet: false });
             }
+            items.push(BarItem::Key { cap: "F12".into(), text: "terminal".into(), code: Some(KeyCode::F(12)), quiet: true });
             items.push(BarItem::Key { cap: "?".into(), text: "help".into(), code: Some(KeyCode::Char('?')), quiet: true });
             items.push(BarItem::Key { cap: "q".into(), text: "quit".into(), code: Some(KeyCode::Char('q')), quiet: true });
         }
@@ -2450,13 +2832,13 @@ impl App {
                 ];
                 popup(f, small(76, 3), "Working", ACCENT, text, 0, &[]);
             }
-            Some(Dialog::Preparing { title, since, .. }) => {
+            Some(Dialog::Preparing { title, since, note, .. }) => {
                 let text = vec![
                     Line::from(Span::styled(format!("{} {title}", spinner()), bold(FG))),
                     Line::from(""),
-                    Line::from(Span::styled(format!("working out the preview ({}s); nothing changes until you confirm it", since.elapsed().as_secs()), fg(MUTED))),
+                    Line::from(Span::styled(format!("{note} ({}s)", since.elapsed().as_secs()), fg(MUTED))),
                 ];
-                popup(f, small(76, 3), "Preparing the preview", ACCENT, text, 0, &[("Esc  Cancel", KeyCode::Esc, MUTED)]);
+                popup(f, small(76, 3), "Working", ACCENT, text, 0, &[("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
             Some(Dialog::Keep { rec, deadline, unit }) => {
                 let left = deadline.saturating_duration_since(Instant::now()).as_secs();
@@ -2581,6 +2963,13 @@ impl App {
                         let t = format!("  [{}] {}  ", if yes { "x" } else { " " }, if yes { "yes" } else { "no" });
                         cols.push((1u16, 0u16, t.chars().count() as u16));
                         text.push(Line::from(Span::styled(t, if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) })));
+                    } else if f.is_dropdown() {
+                        // a drop-down: the value in a box with ▾; the list opens under it
+                        let v = crate::util::ellipsize(&f.value, box_w.saturating_sub(5));
+                        let pad = box_w.saturating_sub(v.chars().count() + 4);
+                        cols.push((1u16, 0u16, box_w as u16));
+                        let st = if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) };
+                        text.push(Line::from(vec![Span::styled(format!(" {v}{}", " ".repeat(pad)), st), Span::styled(" ▾ ", Style::new().fg(if on { ACCENT } else { MUTED }).bg(if on { SEL } else { BG }))]));
                     } else if !f.choices.is_empty() {
                         // the options as pills, wrapping onto more rows when they don't fit
                         let mut spans = Vec::new();
@@ -2626,23 +3015,60 @@ impl App {
                 }
                 let r = small(w, text.len() as u16);
                 // Settings saves at once; everything else is previewed before it changes anything.
-                let mut buttons = vec![(if *tag == SETTINGS_TAG { "Enter  Save" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
+                let mut buttons = vec![(if *tag == SETTINGS_TAG { "Enter  Save" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }
                 buttons.push(("Esc  Cancel", KeyCode::Esc, MUTED));
                 let body = popup(f, r, title.trim(), ACCENT, text, 0, &buttons);
                 // a click on a field's label or box focuses it; on an option, chooses it
+                let mut anchor: Option<(usize, u16)> = None;
                 for (i, label_y, cols) in layout {
                     let y = body.y + label_y;
                     if y + 1 >= body.y + body.height {
                         break;
                     }
                     hit(Rect { x: body.x, y, width: body.width, height: 2 }, Hit::Field(i));
+                    let dd = fields[i].is_dropdown();
                     for (c, (dy, x, n)) in cols.iter().enumerate() {
                         if y + dy < body.y + body.height {
-                            hit(Rect { x: body.x + x, y: y + dy, width: *n, height: 1 }, Hit::Choice(i, c));
+                            hit(Rect { x: body.x + x, y: y + dy, width: *n, height: 1 }, if dd { Hit::Dropdown(i) } else { Hit::Choice(i, c) });
                         }
+                    }
+                    // the open list is drawn after every field, so its rows take the clicks
+                    if self.dropdown.is_some_and(|(fi, _)| fi == i) {
+                        anchor = Some((i, y));
+                    }
+                }
+                // the open list, under its box (above it when there is no room below)
+                if let (Some((i, y)), Some((_, hl))) = (anchor, self.dropdown) {
+                    let f2 = &fields[i];
+                    let m = f2.choices.len();
+                    let rows_n = m.min(12) as u16;
+                    let bx = Rect { x: body.x, y: y + 1, width: (box_w as u16).min(body.width), height: 1 };
+                    let below = area.y + area.height - (bx.y + 1);
+                    let h = rows_n + 2;
+                    let ly = if below >= h { bx.y + 1 } else { bx.y.saturating_sub(h) };
+                    let lr = Rect { x: bx.x, y: ly, width: bx.width, height: h.min(area.height) };
+                    let top = hl.saturating_sub(rows_n as usize - 1).min(m.saturating_sub(rows_n as usize));
+                    f.render_widget(Clear, lr);
+                    let b = Block::bordered().border_type(BorderType::Rounded).border_style(fg(ACCENT)).style(Style::new().bg(PANEL).fg(FG));
+                    let inner = b.inner(lr);
+                    f.render_widget(b, lr);
+                    let lines: Vec<Line> = (top..(top + rows_n as usize).min(m))
+                        .map(|j| {
+                            let c = &f2.choices[j];
+                            let mark = if *c == f2.value { "✓ " } else { "  " };
+                            let st = if j == hl { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(PANEL) };
+                            Line::from(Span::styled(format!("{mark}{c:<w$}", w = inner.width.saturating_sub(2) as usize), st))
+                        })
+                        .collect();
+                    for (row, j) in (top..(top + rows_n as usize).min(m)).enumerate() {
+                        hit(Rect { x: inner.x, y: inner.y + row as u16, width: inner.width, height: 1 }, Hit::Choice(i, j));
+                    }
+                    f.render_widget(Paragraph::new(lines), inner);
+                    if m > rows_n as usize {
+                        f.render_widget(Paragraph::new(Span::styled(format!(" {}/{m} ", hl + 1), fg(MUTED))), Rect { x: lr.x + lr.width.saturating_sub(10), y: lr.y + lr.height - 1, width: 9.min(lr.width), height: 1 });
                     }
                 }
             }
@@ -3138,6 +3564,7 @@ fn hint_key(k: &str) -> Option<KeyCode> {
         "space" | "Space" => Some(KeyCode::Char(' ')),
         "Backspace" => Some(KeyCode::Backspace),
         "F2" => Some(KeyCode::F(2)),
+        "F12" => Some(KeyCode::F(12)),
         "←" => Some(KeyCode::Left),
         "→" => Some(KeyCode::Right),
         "↑↓" => Some(KeyCode::Down),

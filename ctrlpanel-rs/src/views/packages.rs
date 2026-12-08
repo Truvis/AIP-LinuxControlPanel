@@ -18,9 +18,11 @@ use crate::sys::packages::{self, Update};
 use crate::ui::*;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 4] = ["Updates", "Installed", "Search", "Sources"];
+const SUBS: [&str; 5] = ["Updates", "Installed", "Search", "Sources", "Recommended"];
 /// The repositories tab.
 const SOURCES: usize = 3;
+/// The recommended tools tab.
+pub const RECOMMENDED: usize = 4;
 
 /// The Packages section.
 pub struct Packages {
@@ -48,6 +50,8 @@ pub struct Packages {
     repos: Vec<crate::sys::repos::Repo>,
     /// Packages held at their version, read with the installed list.
     holds: Vec<String>,
+    /// The recommended tools for this family: the tool, its package, whether it is here.
+    rec: Vec<(crate::sys::recommend::Tool, &'static str, bool)>,
 }
 
 impl Packages {
@@ -77,6 +81,16 @@ impl Packages {
                     .collect(),
                 Err(e) => err(e),
             }
+        } else if self.sub == RECOMMENDED {
+            self.rec
+                .iter()
+                .map(|(t, p, here)| {
+                    // keyed by tool: ss and ip share a package
+                    TRow::new(t.probe.to_string(), vec![if *here { "installed".into() } else { "missing".into() }, t.probe.rsplit('/').next().unwrap_or(t.probe).trim_end_matches(".py").to_string(), p.to_string(), t.adds.to_string()])
+                        .color(0, if *here { GREEN } else { YELLOW })
+                        .color(3, MUTED)
+                })
+                .collect()
         } else if self.sub == SOURCES {
             self.repos
                 .iter()
@@ -168,6 +182,10 @@ impl View for Packages {
         } else if self.sub == 0 {
             let title = if self.updates.busy() { format!("Pending updates {} (from cached metadata; r refreshes)", spinner()) } else { "Pending updates (from cached metadata; r refreshes)".into() };
             self.table.render(f, body, &title, &["PACKAGE", "INSTALLED", "AVAILABLE", ""], &[Constraint::Min(24), Constraint::Length(28), Constraint::Length(28), Constraint::Length(9)], true);
+        } else if self.sub == RECOMMENDED {
+            let missing = self.rec.iter().filter(|r| !r.2).count();
+            let title = if missing == 0 { "Recommended tools: all installed".to_string() } else { format!("Recommended tools: {missing} missing; each lets the panel show more (Enter: install · a: install all missing)") };
+            self.table.render(f, body, &title, &["", "TOOL", "PACKAGE", "WHAT IT ADDS"], &[Constraint::Length(10), Constraint::Length(14), Constraint::Length(30), Constraint::Min(30)], true);
         } else if self.sub == SOURCES {
             self.table.render(
                 f,
@@ -229,6 +247,12 @@ impl View for Packages {
                 }
                 None => Act::None,
             },
+            KeyCode::Enter if self.sub == RECOMMENDED => match self.table.selected() {
+                Some(r) if r.cells.first().is_some_and(|c| c == "missing") => Act::plan(crate::sys::recommend::install_plan(sh.distro.family, &[r.cells.get(2).map(String::as_str).unwrap_or("")])),
+                Some(r) => Act::info(format!("{} is installed", r.cells.get(1).cloned().unwrap_or_default())),
+                None => Act::None,
+            },
+            KeyCode::Char('a') if self.sub == RECOMMENDED => Act::plan(crate::sys::recommend::install_plan(sh.distro.family, &crate::sys::recommend::missing(sh.distro.family))),
             KeyCode::Char('U') => self.upgrade(sh, false),
             KeyCode::Char('S') => self.upgrade(sh, true),
             _ => Act::None,
@@ -251,6 +275,10 @@ impl View for Packages {
 
     /// After a change: list updates and installed packages again.
     fn applied(&mut self, sh: &Shared) {
+        self.rec = crate::sys::recommend::status(sh.distro.family);
+        if self.sub == RECOMMENDED {
+            self.rebuild();
+        }
         self.repos = crate::sys::repos::all(sh.distro.family);
         self.holds = crate::sys::repos::holds(sh.distro.family);
         if self.sub == SOURCES {
@@ -287,6 +315,9 @@ impl View for Packages {
         if i == SOURCES {
             self.repos = crate::sys::repos::all(sh.distro.family);
         }
+        if i == RECOMMENDED {
+            self.rec = crate::sys::recommend::status(sh.distro.family);
+        }
         if i == 1 {
             self.holds = crate::sys::repos::holds(sh.distro.family);
         }
@@ -309,6 +340,7 @@ impl View for Packages {
             0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find")],
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
+            RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
             _ => vec![("f", "find"), ("i", "install"), ("x", "remove")],
         }
     }
@@ -331,6 +363,6 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), holds: Vec::new() }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), holds: Vec::new(), rec: Vec::new() }
     }
 }

@@ -61,6 +61,59 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 Undo a recorded change.
 .B latest
 is the newest change that can still be undone.
+.SS System profiles
+.TP
+.B profile list
+The profiles saved in
+.IR /etc/ctrlpanel/system\-profiles .
+.TP
+.BI "profile show" " FILE"
+What a profile holds.
+.TP
+.BI "profile export" " NAME" "\fR [\fIAREA\fP...]"
+Save areas of this machine's configuration as a profile (JSON, mode 0640): tuning (values that
+differ from the defaults), checks (the hardening checks that pass here), modules (blocked by
+ctrlpanel), holds, limits (service resource limits), firewall; all of them by default.
+Also in Settings, System profile.
+.TP
+.BI "profile load" " FILE" "\fR [" firewall "\fR]"
+Bring this machine to a profile as one previewed change that rolls back as one: tuning values set,
+failing checks fixed, modules blocked, holds added, limits written; what already matches is
+left out and what this machine lacks is noted.
+.B firewall
+loads its firewall rules instead, as a change that waits to be kept.
+.SS Reports
+.TP
+.BR report " [" full | summary | security | firewall | network | users | services | packages | storage | certificates | modules | tuning ]
+A Markdown report of the machine on standard output: the full snapshot (the default), or one
+section. The firewall section draws the traffic path as a Mermaid diagram (other hosts, the
+firewall and its incoming policy, each listening port and whether traffic reaches it) and lists
+every listening port with its verdict; the audit section has a bar per category and every
+failing check with its evidence and references. In the panel, Report in the header saves one
+to
+.I /var/lib/ctrlpanel/reports
+(mode 0600). Reports only read.
+.TP
+.BI "report process " PID
+Everything about one process, for an incident ticket or a case folder, as Markdown on standard
+output: its signs with their ATT&CK techniques, its arguments one per line, the login user
+(\fI/proc/PID/loginuid\fP), the chain of parents and every process started from it with full
+command lines, its network use, its capabilities, seccomp, LSM label and namespaces, the
+executable's SHA-256 (read through \fI/proc/PID/exe\fP, so a deleted program is hashed as it
+runs) and the package that owns it, open files, the memory map (with anonymous executable and
+writable-and-executable regions counted), the environment it started with, and its raw
+\fI/proc\fP files.
+Environment values are kept only for variables that say how it was started or change what it
+loads (such as
+.BR LD_PRELOAD ,
+.BR PATH ,
+.BR SSH_CONNECTION );
+every other variable is listed by name, and credentials are taken out of proxy URLs.
+Command lines are kept as they ran.
+In the panel,
+.B E
+in Processes (each tab), Network \(fc Processes and an app's Processes tab, or the button in a
+process's popup, saves the same file to the reports folder (mode 0600).
 .SS Tuning
 .TP
 .BR tune " [" \-\-json ]
@@ -364,6 +417,13 @@ Search package names
 Install or remove a package; the preview lists what the package manager's dry run would
 install or remove with it.
 .TP
+.BR "pkg recommended" " [" install "] [" \-\-json ]
+The tools that let the panel show more (smartmontools for disk health, pciutils and usbutils
+for hardware, iproute2, openssl, traceroute, systemd\-coredump, the audit tools, and the
+family's package helpers), whether each is installed, and what it adds;
+.B install
+installs the missing ones as one change.
+.TP
 .BR "pkg hold" | unhold " \fIPACKAGE\fP"
 Keep a package at its version (apt\-mark hold, dnf versionlock, pacman IgnorePkg), or let it
 update again.
@@ -397,6 +457,67 @@ Resource limits of a service as ctrlpanel's drop-in
 starting from the ones already there;
 .B none
 removes one. They apply when the service next starts.
+.SS SSH keys, trust, access control, storage, containers and power
+.TP
+.BR sshkey " \fIUSER\fP [" \-\-json ]
+The user's authorized SSH keys with type, fingerprint, comment and options.
+.TP
+.BI "sshkey add" " USER KEY..."
+Add a public key line, checked first, to the user's
+.I ~/.ssh/authorized_keys
+with the right owner and permissions.
+.TP
+.BI "sshkey remove" " USER FINGERPRINT"
+Remove a key by its fingerprint; the key this session logged in with is refused.
+.TP
+.BI "sshkey fix" " USER"
+Fix the owner and permissions of
+.I ~/.ssh
+and the keys file.
+.TP
+.BR "ca trust" | untrust " \fIFILE\fP"
+Add a CA certificate (PEM) to the system trust store, or remove one that was added (a file in
+the trust store's directory).
+.TP
+.BR mac " [" \-\-json ]
+SELinux or AppArmor: the mode, and the booleans or profiles.
+.TP
+.BR "mac bool" " \fINAME\fP " on | off
+Set an SELinux boolean, now and at boot.
+.TP
+.BR "mac mode" " " enforcing | permissive
+The SELinux mode, now and in
+.IR /etc/selinux/config .
+.TP
+.BR "mac profile" " \fINAME\fP " complain | enforce
+Put an AppArmor profile in complain or enforce mode.
+.TP
+.BI "swap add" " PATH SIZE"
+Create a swap file (SIZE such as 2G), turn it on and add it to
+.IR /etc/fstab .
+.TP
+.BI "lv grow" " VG/LV SIZE"
+Grow a logical volume and its file system by SIZE.
+.TP
+.BR container " [" \-\-json ]
+Docker and Podman containers and libvirt VMs.
+.TP
+.BR "container start" | stop | restart " \fINAME\fP"
+Start, stop or restart one (starting is undone by stopping, and the reverse).
+.TP
+.BI "container policy" " NAME POLICY"
+A Docker restart policy: no, always, unless\-stopped, on\-failure.
+.TP
+.BI "container rm" " NAME"
+Delete a stopped container.
+.TP
+.BR "power reboot" | poweroff " [" now | \fI+MINUTES\fP | \fIHH:MM\fP "] [\fIMESSAGE\fP...]"
+Reboot or power off now or later; logged\-in users are told. A scheduled one is cancelled by
+rolling it back, or with
+.BR "power cancel" .
+.TP
+.B power cancel
+Cancel a scheduled reboot or power off.
 .SS Loader and kernel modules
 .TP
 .BR preload " [" \-\-json ]
@@ -568,8 +689,24 @@ A click selects a row (the key bar at the bottom names it and lists its actions)
 opens it (its details and a button for each action), and every key in the hint bar and every
 dialog button can be clicked.
 .B T
-switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon,
-Starship); in Settings the theme can also be Auto, a day and a night theme by the clock.
+switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura); in Settings the theme can also be Auto, a day and a night theme by the clock.
+.B F12
+opens the terminal panel: a shell (
+.BR $SHELL ,
+else
+.IR /bin/sh )
+in the lower part of the window, as the user the panel runs as; F12 again hides it and the
+shell keeps running.
+While it has focus every key goes to the shell;
+.B Ctrl-]
+gives the keys back to the panel, a click on the terminal takes them again, and
+.BR Shift-PgUp " and " Shift-PgDn
+(or the mouse wheel) scroll its history.
+Commands typed there run outside the change engine, with no preview and no roll back;
+opening it is logged to the journal with the tag
+.BR ctrlpanel ,
+and it is off with
+.BR \-\-dry\-run .
 .B ,
 (or a click on Settings in the header) opens Settings: the colour theme, animations, and the
 section to open at, kept in
@@ -822,7 +959,7 @@ stops the small animations (the tab underline's slide, easing gauges, the flash 
 status message).
 .TP
 .B CTRLPANEL_THEME
-The panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon or Starship; otherwise the one
+The panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper or Sakura; otherwise the one
 saved in Settings.
 .TP
 .B TERM

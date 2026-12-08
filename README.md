@@ -176,7 +176,7 @@ toggles, the hint bar's keys and every dialog button.
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
 | 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, who is logged in now (terminal, address, idle time, what runs in the foreground), recent logins, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors, disk I/O per disk with sparklines, activity (context switches, new processes, running and blocked tasks), language and time sync | set host name, time zone, NTP, language and keyboard layout; reboot or power off now or at a time (a scheduled one is cancelled by rolling it back); see whether a reboot is required and restart the services still running replaced libraries; click a line to open its section |
-| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors). Tree: every process under its parent for triage, with user, age, CPU, memory, listening ports, remote hosts, signs, threads, disk rates, open files and sockets; Enter for everything, including the chain of parents and the raw /proc files | TERM, KILL, HUP, freeze and resume, any signal; set priority (nice), scheduling policy, I/O class, CPU affinity, OOM adjustment and the open-files limit, each undone by the old value; open the scripts and files it refers to; "Suspicious only" |
+| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors). Disk I/O: which processes read and write storage now (also a click on the Dashboard's Disk I/O panel). Tree: every process under its parent for triage, with user, age, CPU, memory, listening ports, remote hosts, signs, threads, disk rates, open files and sockets; Enter for everything, including the chain of parents and the raw /proc files | TERM, KILL, HUP, freeze and resume, any signal; set priority (nice), scheduling policy, I/O class, CPU affinity, OOM adjustment and the open-files limit, each undone by the old value; open the scripts and files it refers to; "Suspicious only" |
 | 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it; set resource limits (memory, CPU, tasks, nice, open files) |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters; create a scheduled job as a systemd timer or a cron.d entry |
 | 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one; Crashes: core dumps with `coredumpctl info` |
@@ -192,10 +192,30 @@ toggles, the hint bar's keys and every dialog button.
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
 The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying uses the terminal's
-clipboard, also over SSH). Ten colour themes, two of them with drawn neon and starship-console
-backgrounds, and an Auto setting that switches between a day and a night theme by the clock.
+clipboard, also over SSH). Twenty colour themes, picked from a drop-down list in Settings, two of them with
+drawn neon and starship-console backgrounds and three light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock.
 
-Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`, `tune`, `service`,
+**Reports.** `ctrlpanel report` (or Report in the header) writes a Markdown snapshot of the
+machine for an audit trail, a ticket or a change review: the hardening audit with a bar per
+category and every failing check's evidence and references, the firewall's traffic path drawn as
+a Mermaid diagram with each listening port's verdict (reaches it, blocked by a rule, blocked by
+the default policy), accounts and sudo, services, updates, storage bars, certificates, modules
+and tuning. Each section can be written on its own (`ctrlpanel report firewall`).
+For an incident, `E` on any process (Processes, Network › Processes, an app's processes, or the
+button in its popup) or `ctrlpanel report process PID` writes everything about one process: its
+signs with ATT&CK techniques, the chain of parents and every process it started, its network use,
+privileges and namespaces, the executable's SHA-256 (read through /proc/PID/exe, so a program
+deleted after it started is hashed as it runs) and owning package, open files, the memory map,
+the environment it started with (values only for variables such as `LD_PRELOAD` that change what
+it loads) and its raw /proc files.
+
+**System profiles.** Settings > System profile (or `ctrlpanel profile export NAME`) saves chosen
+areas of a machine's configuration to a JSON file: tuning values that differ from the defaults,
+the hardening checks that pass, blocked modules, package holds, service limits and firewall rules.
+Loading one on another machine (`ctrlpanel profile load FILE`) brings it there as one previewed
+change that rolls back as one; the firewall rules load as their own change, which waits to be kept.
+
+Everything in the panel is also scriptable: `ctrlpanel audit`, `report`, `fix`, `rollback`, `history`, `tune`, `service`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
 `--json` and `--dry-run`. See [Quick start](#quick-start).
 
@@ -741,6 +761,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `e` where offered | edit the file in the panel's editor (Ctrl-S saves to a preview, F2 opens `$EDITOR`, Esc closes) |
 | `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
 | `,` (or click Settings) | Settings: colour theme, animations, the section to open at (saved in `~/.config/ctrlpanel/config`) |
+| `F12` (or click F12 terminal) | the terminal panel: a shell in the lower part of the window; F12 hides it, `Ctrl-]` gives the keys back to the panel, Shift-PgUp/PgDn scroll. It runs outside the change engine (no preview, no roll back), opening it is logged to the journal, and it is off in `--dry-run` |
 | `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
 | Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |

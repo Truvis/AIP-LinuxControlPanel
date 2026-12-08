@@ -24,7 +24,7 @@ terminal escape sequences before it is drawn.
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
 | 1 | Dashboard | host, OS, uptime, load, CPU per core, memory and swap, pressure stall (PSI), network throughput, disks, temperatures from hwmon (CPU, NVMe, SATA through drivetemp) and SMART health (with smartctl, as root), pending updates and security updates, who is logged in now (terminal, where from, idle time and the command in the foreground of each terminal), recent logins (last), failed SSH logins in the last day, failed units, hardening score, recent changes (ctrlpanel's own and the package manager's log), recent journal errors, disk I/O per disk (reads and writes per second with sparklines, the busiest disk), activity (context switches and new processes per second, running and blocked tasks), language, keyboard layout and time synchronization | set host name, time zone, NTP, language and keyboard layout (`l`); `s` shows the time sources and offset (chrony or timesyncd); reboot or power off now or at a time; a click on a summary line or a change opens its section |
-| 2 | Processes | CPU, memory, threads, state; Enter shows executable, cgroup, every namespace (marked when it differs from PID 1), effective capabilities, seccomp, NoNewPrivs, open files, sockets (TCP, UDP and unix, with paths), environment variable names (values hidden). The SIGNS column flags what hides what it is: a user process named like a kernel thread (ATT&CK T1036.004; real kernel threads carry PF_KTHREAD), a program running from memory (memfd, T1620), from /tmp, /var/tmp or /dev/shm, or deleted since it started with nothing in its place (T1070.004), and raw or packet sockets that see traffic without a listening port (T1205.002, the BPFDoor technique; DHCP clients, tcpdump and the like are noted, not flagged). Tree, the second tab, is a view for triage: every process under its parent with user, age, CPU, memory, the ports it listens on, the hosts it talks to, its signs, threads, disk reads and writes per second, open files and sockets, state and command line; branches fold, and Enter shows everything about one, including the chain of parents up to PID 1 and its raw /proc files | TERM, KILL, HUP, freeze and resume, any signal; priority, scheduling, I/O class, CPU affinity, OOM adjustment and open-files limit (`p`); `f` (or "Suspicious only") shows just the flagged ones |
+| 2 | Processes | CPU, memory, threads, state; Enter shows executable, cgroup, every namespace (marked when it differs from PID 1), effective capabilities, seccomp, NoNewPrivs, open files, sockets (TCP, UDP and unix, with paths), environment variable names (values hidden). The SIGNS column flags what hides what it is: a user process named like a kernel thread (ATT&CK T1036.004; real kernel threads carry PF_KTHREAD), a program running from memory (memfd, T1620), from /tmp, /var/tmp or /dev/shm, or deleted since it started with nothing in its place (T1070.004), and raw or packet sockets that see traffic without a listening port (T1205.002, the BPFDoor technique; DHCP clients, tcpdump and the like are noted, not flagged). Tree, the second tab, is a view for triage: every process under its parent with user, age, CPU, memory, the ports it listens on, the hosts it talks to, its signs, threads, disk reads and writes per second, open files and sockets, state and command line; branches fold, and Enter shows everything about one, including the chain of parents up to PID 1 and its raw /proc files. Disk I/O, the third tab (or `d`, or a click on the Dashboard's Disk I/O panel): the processes reading and writing storage now, busiest first, with their totals (`a`: everything since each started) | TERM, KILL, HUP, freeze and resume, any signal; priority, scheduling, I/O class, CPU affinity, OOM adjustment and open-files limit (`p`); `f` (or "Suspicious only") shows just the flagged ones |
 | 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries, edit the unit or an override drop-in, set resource limits (memory, CPU quota, tasks, nice, open files) as a drop-in (`L`) |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
@@ -175,6 +175,12 @@ ctrlpanel history [--json]                  list recorded changes
 ctrlpanel cleanup [--json]                  what each clean-up task would free
 ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
 ctrlpanel checks [--markdown]               the check catalog with references
+ctrlpanel profile export NAME [AREA...]     save areas of this machine's configuration as a profile
+ctrlpanel profile load FILE [firewall]      bring a machine to a profile as one reversible change
+ctrlpanel report [SECTION]                  a Markdown report: the full snapshot, or summary, security,
+                                            firewall, network, users, services, packages, storage,
+                                            certificates, modules or tuning (Mermaid diagrams, usage bars)
+ctrlpanel report process PID                everything about one process for an incident (E in the panel)
 ctrlpanel tune [--json]                     kernel settings: now, default, at boot (disk settings per disk)
 ctrlpanel tune suggest [--json]             suggestions for this machine, with evidence and source
 ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change
@@ -189,6 +195,12 @@ ctrlpanel user lock|unlock NAME             lock or unlock an account's password
 ctrlpanel user reset NAME                   reset its failed logins
 ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or release it
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
+ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
+ctrlpanel ca trust|untrust FILE             the system CA trust store
+ctrlpanel mac [bool|mode|profile ...]       SELinux booleans and mode, AppArmor profiles
+ctrlpanel swap add PATH SIZE; lv grow VG/LV SIZE   a swap file; grow a logical volume
+ctrlpanel container [start|stop|restart|policy|rm NAME]   containers and VMs
+ctrlpanel power reboot|poweroff [now|+MIN|HH:MM] [MESSAGE]; power cancel
 ctrlpanel apps [--json]                     installed server software and where its configuration lives
 ctrlpanel apps show APP [--json]            units, ports, configuration files (package, changed, local)
 ctrlpanel apps check APP                    the app's own configuration check (nginx -t, sshd -t...)
@@ -268,14 +280,24 @@ in a popup with a button for each of its actions, Edit among them (a row with no
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
-quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, and
-the two with drawn backgrounds, Neon and Starship; remembered). In Settings the theme can be
+quits. `T` switches the colour theme, one of twenty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
+Slate, Neon and Starship with drawn backgrounds, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor,
+Graphite, and the light Solar, Paper and Sakura; remembered; every one is held to WCAG contrast
+by a test). In Settings the theme is a drop-down list (a click, space or Alt+Down opens it; ↑ ↓,
+a letter, Enter, Esc), as is every choice with more than six options. In Settings the theme can be
 "Auto (time of day)": a day theme and a night theme with the times each starts (`T` turns Auto off).
 `,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
 off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
 `~/.config/ctrlpanel/config`; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
 section has its own colour (its sidebar key, tabs, pane titles and table headers), and the
 latest message sits in a bordered status box in its level's colour (thick while it is new).
+`F12` (or F12 terminal in the key bar) flips up a terminal panel in the lower part of the window:
+a shell (`$SHELL`, else `/bin/sh`) as the user the panel runs as, so you can work without leaving
+the panel. `F12` hides it and the shell keeps running; while it has focus every key goes to the
+shell, `Ctrl-]` gives the keys back to the panel and a click on it takes them again; Shift-PgUp
+and Shift-PgDn (or the mouse wheel) scroll its history, and Enter starts a new shell after `exit`.
+What you type there runs outside the change engine (no preview, no roll back); opening it is
+logged to the journal under the `ctrlpanel` tag, and it is off in `--dry-run`.
 Above every table a toolbar holds the filter box (click it or press `/`, type, Esc clears; each
 word must start a word somewhere, so `active` leaves out inactive), the section's on/off
 toggles (Failed only, All units, Problems only...), and the sort; the actions are all in the
@@ -1037,7 +1059,7 @@ interfaces come from sysfs and getifaddrs.
   applies a change lets the change finish and be recorded, then the panel exits instead of
   spinning. A second change waits 15 seconds for the first, then refuses. SIGTERM restores the
   terminal. Output into a closed pipe ends with SIGPIPE, not a panic.
-- `tests/e2e/cli_matrix.py`: 204 cases, every command-line form with valid, invalid, missing,
+- `tests/e2e/cli_matrix.py`: 231 cases, every command-line form with valid, invalid, missing,
   oversized and hostile arguments (escape sequences, `-` prefixes, 5,000-character ids), run as
   root and as an unprivileged user in seven systems: Ubuntu 24.04 and 26.10, AlmaLinux 9 and 10,
   and Debian 12, Debian 13 and Fedora 45 without systemd. No panics, no hangs, the documented exit

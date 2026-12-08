@@ -26,6 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 sha2 = "0.10"
+vt100 = "0.18.1"
 
 # Release builds: link-time optimisation across every crate and one codegen unit (a smaller,
 # faster binary for a longer build), with symbols stripped.

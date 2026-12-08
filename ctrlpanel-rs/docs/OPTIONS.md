@@ -49,6 +49,22 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `rollback ID` | Undo one change | `--yes`, `--dry-run` | yes |
 | `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
 
+### System profiles
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `profile list` | The profiles saved in `/etc/ctrlpanel/system-profiles` | | no |
+| `profile show FILE` | What a profile holds (its JSON) | | no |
+| `profile export NAME [AREA...]` | Save areas of this machine's configuration (tuning, checks, modules, holds, limits, firewall; all by default) as `/etc/ctrlpanel/system-profiles/NAME.json`; also Settings > System profile | `--yes`, `--dry-run` | yes |
+| `profile load FILE [firewall]` | Bring this machine to the profile as one change (tuning set, failing checks fixed, modules blocked, holds, limits); `firewall` loads its firewall rules as a change that waits to be kept | `--yes`, `--dry-run` | yes |
+
+### Reports
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `report [full\|summary\|security\|firewall\|network\|users\|services\|packages\|storage\|certificates\|modules\|tuning]` | A Markdown report on standard output: the full snapshot (default) or one section. Firewall: a Mermaid diagram of the traffic path and each listening port's verdict; audit: a bar per category, failing checks with evidence and references; storage: usage bars. The panel's Report (header) saves one to `/var/lib/ctrlpanel/reports`, mode 0600 | | no (root reads more) |
+| `report process PID` | Everything about one process as Markdown, for an incident: signs with ATT&CK techniques, arguments one per line, login user, the chain of parents and every process under it with full commands, network use, capabilities, seccomp, LSM label, namespaces, the executable's SHA-256 (through /proc/PID/exe, so a deleted program is hashed as it runs) and owning package, open files, the memory map (anonymous executable and writable-and-executable regions counted), the environment it started with (values only for variables that say how it started or change what it loads, such as `LD_PRELOAD`; credentials taken out of proxy URLs) and the raw /proc files. In the panel: `E` in Processes, Network › Processes and an app's Processes tab, or the button in a process's popup | `PID` | no (another user's process needs root for its exe, environment, files and map) |
+
 ### Tuning
 
 | Command | What it does | Options | Root |
@@ -60,6 +76,28 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `tune profiles` | The built-in profiles and those saved in /etc/ctrlpanel/profiles | `--json` | no |
 | `tune profile NAME` | Apply a profile, now and at boot, as one change | `--yes`, `--dry-run` | yes |
 | `tune buffers MBIT RTT_MS` | TCP buffer limits for a link (ESnet's cases by bandwidth-delay product; limits only raised) | `--yes`, `--dry-run` | yes |
+
+### SSH keys, trust, access control, storage, containers and power
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `sshkey USER` | The user's authorized keys: type, fingerprint, comment, options | `--json` | no (reads what it can) |
+| `sshkey add USER KEY...` | Add a public key line, checked, with the right owner and permissions | `--yes`, `--dry-run` | yes |
+| `sshkey remove USER FINGERPRINT` | Remove a key by fingerprint (never the one this session logged in with) | `--yes`, `--dry-run` | yes |
+| `sshkey fix USER` | Fix the owner and permissions of `~/.ssh` and the keys file | `--yes`, `--dry-run` | yes |
+| `ca trust FILE`, `ca untrust FILE` | Add a CA certificate to the system trust store, or remove one added there | `--yes`, `--dry-run` | yes |
+| `mac` | SELinux or AppArmor: mode, booleans or profiles | `--json` | no |
+| `mac bool NAME on\|off` | Set an SELinux boolean, now and at boot | `--yes`, `--dry-run` | yes |
+| `mac mode enforcing\|permissive` | The SELinux mode, now and at boot | `--yes`, `--dry-run` | yes |
+| `mac profile NAME complain\|enforce` | An AppArmor profile's mode | `--yes`, `--dry-run` | yes |
+| `swap add PATH SIZE` | A swap file, on now and in `/etc/fstab` | `--yes`, `--dry-run` | yes |
+| `lv grow VG/LV SIZE` | Grow a logical volume and its file system | `--yes`, `--dry-run` | yes |
+| `container` | Docker and Podman containers and libvirt VMs | `--json` | no |
+| `container start\|stop\|restart NAME` | Start, stop or restart one | `--yes`, `--dry-run` | yes |
+| `container policy NAME POLICY` | A Docker restart policy (no, always, unless-stopped, on-failure) | `--yes`, `--dry-run` | yes |
+| `container rm NAME` | Delete a stopped container | `--yes`, `--dry-run` | yes |
+| `power reboot\|poweroff [now\|+MINUTES\|HH:MM] [MESSAGE...]` | Reboot or power off, now or later; a scheduled one is cancelled by rollback | `--yes`, `--dry-run` | yes |
+| `power cancel` | Cancel a scheduled reboot or power off | `--yes`, `--dry-run` | yes |
 
 ### Clean-up
 
@@ -147,6 +185,8 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `fstab edit` | Edit `/etc/fstab` in the editor, checked the same way | `--yes`, `--dry-run` | yes |
 | `fstab mount\|umount MOUNTPOINT\|DEVICE` | Mount or unmount an entry (swap: on or off) | `--yes`, `--dry-run` | yes |
 | `pkg search TERM` | Search package names (`apt-cache search --names-only`, `dnf search`, `pacman -Ss`) | `--json` | no |
+| `pkg recommended` | The tools that let the panel show more (disk health, hardware, sockets, certificates, route tracing, crashes, audit rules, the family's package helpers), whether each is installed, and what it adds | `--json` | no |
+| `pkg recommended install` | Install the missing ones as one change (rollback removes them); also in Settings and Packages > Recommended | `--yes`, `--dry-run` | yes |
 | `pkg hold PACKAGE`, `pkg unhold PACKAGE` | Keep a package at its version, or let it update again | `--yes`, `--dry-run` | yes |
 | `pkg install PACKAGE`, `pkg remove PACKAGE` | Install or remove a package; the preview lists what the dry run pulls in or takes away | `--yes`, `--dry-run` | yes |
 | `fw` | The rules added to ufw (`ufw show added`) or firewalld's default zone, numbered | `--json` | yes |
@@ -212,15 +252,15 @@ unknown option or command exits 1 with a pointer to `--help`.
 
 | Key | Section | Tabs (← →, a click, or `v`) | Keys of its own |
 |---|---|---|---|
-| `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off, `l` language and keyboard layout, `s` time synchronization (sources and offset), `b` reboot or power off (now or scheduled), `r` restart what needs it; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
-| `2` | Processes | List, Tree | `x` TERM, `K` KILL, `H` HUP, `z`/`c` freeze and resume, `s` any signal, `p` priority, CPUs and limits, Enter internals (with the process's signs first), `f` suspicious only; Tree: Enter everything about the process (signs, network, the chain of parents, the raw /proc files), `space` fold, `[`/`]` fold or unfold all, `t` kernel threads |
+| `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off, `l` language and keyboard layout, `d` (or a click on the Disk I/O panel) which processes use the disks, `s` time synchronization (sources and offset), `b` reboot or power off (now or scheduled), `r` restart what needs it; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
+| `2` | Processes | List, Tree, Disk I/O | `x` TERM, `K` KILL, `H` HUP, `z`/`c` freeze and resume, `s` any signal, `p` priority, CPUs and limits, Enter internals (with the process's signs first), `f` suspicious only; Tree: Enter everything about the process (signs, network, the chain of parents, the raw /proc files), `E` (in every tab, and as a button in the popup) export everything about it to a Markdown file in the reports folder (see `report process`), `space` fold, `[`/`]` fold or unfold all, `t` kernel threads; Disk I/O: processes reading or writing storage now with their rates (from /proc/PID/io), `a` totals since each started, Enter internals |
 | `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `u` edit the unit file, `o` an override drop-in, `L` resource limits (memory, CPU quota, tasks, nice, open files, as a drop-in), `f` failed only, Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
 | `5` | Logs | Overview, Files, Rules, Sources, Journal, Crashes | Enter details; Journal: `f` filters, `e` errors this boot, `p` errors in the previous boot, `K` kernel, `a` everything; Crashes: Enter runs `coredumpctl info`; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
 | `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules, Traffic, Tools, Processes | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `h` /etc/hosts, `r` the file of the default route's interface; Traffic: Enter a process's connections; Tools: `f` runs ping, a route lookup, a DNS lookup or a TCP port test; Processes: the process tree of processes with sockets (keys as in Processes › Tree); Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): Enter (or a double click) opens the settings window for any interface (one nothing configures yet opens filled in from what it has now, saved with the system's tool; with no network tool at all the window says so), `i` the details, `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
 | `7` | Storage | Mounts, Block devices, Disk usage, fstab, Volumes and swap, Disks | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount; Volumes and swap: `e` extend a logical volume, `n` a new swap file; Disks: `t` new partition table (GPT or MBR), `n` new partition, `f` format, `m` mount, `u` unmount, `d` delete, `r` read again (destructive steps ask for the device name; the old partition table is saved, so a rollback restores it; formatting is one-way) |
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins, Login environment | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell, `p` password, `e` aging and expiry, `F` reset failed logins; SSH keys: `n` add, `x` remove, `f` fix permissions; Failed logins: `b` fail2ban's bans, `u` unban the selected address; Login environment: Enter show, `e` edit, `n` a new limits.d or profile.d file |
-| `9` | Packages | Updates, Installed, Search, Sources | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
+| `9` | Packages | Updates, Installed, Search, Sources, Recommended | Recommended: Enter installs the selected tool, `a` every missing one; `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
 | `0` | Security | Checks, Change history, Certificates, Access control | Certificates: `n` trust a CA, `x` stop trusting one; Access control: Enter flip a boolean, `m` SELinux mode, `c`/`e` AppArmor complain or enforce; Checks: `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` the other tab, `u` undo last, `J`/`K` scroll details; Change history: Enter rolls back |
 | `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict and what uses it, `a` `n` `t` `k` `i` the groups (All, Check, Third-party, With Linux, Idle), `f` the next group, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
@@ -256,9 +296,10 @@ Startup:
 | `R` | refresh |
 | `?` | the keys of this section |
 | `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
-| `T` | next colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship (and turns Auto off); kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
+| `T` | next colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura (and turns Auto off); in Settings a drop-down list; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
 | `,` (or click Settings in the header) | Settings: colour theme, animations, the section to open at; saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`), as `theme=` (a theme, or `auto`), `motion=on\|off`, `start=`, `day_theme=`, `night_theme=`, `day_start=HH:MM` and `night_start=HH:MM` lines |
 | a click on a key in the key bar | as the key (every action of the section is there; the toolbar above a table holds only the filter, the toggles and the sort) |
+| F12, or a click on F12 terminal in the key bar | the terminal panel: a shell (`$SHELL`, else `/bin/sh`) in the lower part of the window, as the user the panel runs as; F12 again hides it and the shell keeps running; while it has focus every key goes to the shell; Ctrl-] gives the keys back to the panel and a click on the terminal takes them again; Shift-PgUp and Shift-PgDn (or the mouse wheel) scroll its history; Enter starts a new shell after `exit`. Commands typed there run outside the change engine (no preview, no roll back); opening it is logged to the journal (`ctrlpanel` tag); off in `--dry-run` |
 | `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
 | Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
 
@@ -278,7 +319,7 @@ Startup:
 | Variable | Effect |
 |---|---|
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
-| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon or Starship (any case); otherwise the one saved in Settings (or with `T`) |
+| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper or Sakura (any case); otherwise the one saved in Settings (or with `T`) |
 | `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |

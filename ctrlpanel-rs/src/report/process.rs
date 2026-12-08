@@ -1,0 +1,501 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
+//! Everything about one process as a Markdown file, for an incident ticket or a case folder:
+//! what it is and how it was started, the chain of processes above it and everything it started,
+//! what it listens on and talks to, its privileges and isolation, what it has open and mapped,
+//! the signs that it hides what it is, its executable's SHA-256 and package, and its raw /proc
+//! files. It only reads.
+//!
+//! /proc is live: the file is what the process looked like when it was written. Reading another
+//! user's exe link, environ, fd and maps needs root (a ptrace PTRACE_MODE_READ_FSCREDS check,
+//! proc_pid_exe(5), proc_pid_environ(5)); without it those parts say they couldn't be read.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+use super::{cell, header, table};
+use crate::distro::Distro;
+use crate::security::Ctx;
+use crate::sys::preload::Level;
+use crate::sys::proc;
+use crate::sys::proctree::{self, Sample};
+use crate::util::{fmt_bytes, fmt_local, sanitize};
+
+/// Environment variables whose values the file keeps: what a responder reads to tell how the
+/// process was started and whether its loading was tampered with. Every other variable is listed
+/// by name only, because environments carry passwords and tokens under any name.
+const ENV_SHOWN: &[&str] = &[
+    "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LD_BIND_NOW", "PATH", "PWD", "OLDPWD", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG",
+    "SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "DISPLAY", "XDG_SESSION_ID", "INVOCATION_ID",
+    "HISTFILE", "HISTSIZE", "HISTFILESIZE", "HISTCONTROL", "PROMPT_COMMAND", "BASH_ENV", "ENV", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+    "NODE_OPTIONS", "NODE_PATH", "PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "http_proxy", "https_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY", "container",
+];
+
+/// Variables that make a program load or run more code than its own, and why each matters.
+const ENV_LOADS: &[(&str, &str)] = &[
+    ("LD_PRELOAD", "libraries loaded into it before all others (ATT&CK T1574.006, Dynamic Linker Hijacking)"),
+    ("LD_AUDIT", "libraries the dynamic linker loads to watch it (ld.so(8))"),
+    ("LD_LIBRARY_PATH", "directories searched for libraries before the system ones (ld.so(8))"),
+    ("BASH_ENV", "a file bash runs before a script (bash(1))"),
+    ("PROMPT_COMMAND", "a command bash runs before every prompt (bash(1))"),
+    ("PYTHONSTARTUP", "a file Python runs when it starts interactively"),
+    ("NODE_OPTIONS", "options (such as --require) Node.js takes for every start"),
+    ("PERL5OPT", "options (such as -M) Perl takes for every start"),
+    ("RUBYOPT", "options (such as -r) Ruby takes for every start"),
+    ("JAVA_TOOL_OPTIONS", "options (such as -javaagent) every JVM takes"),
+];
+
+/// A code block's text: sanitized, and unable to close the block early.
+fn code(s: &str) -> String {
+    sanitize(s).replace("```", "'''")
+}
+
+/// `value` with any user:password@ in a URL taken out (proxy variables carry them).
+fn without_userinfo(value: &str) -> String {
+    match value.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('@').filter(|(u, _)| !u.contains('/')) {
+            Some((_, host)) => format!("{scheme}://(credentials removed)@{host}"),
+            None => value.to_string(),
+        },
+        None => value.to_string(),
+    }
+}
+
+/// The environment as (name, value shown or None), from /proc/PID/environ's NUL-separated text.
+fn environment(raw: &[u8]) -> Vec<(String, Option<String>)> {
+    raw.split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let e = String::from_utf8_lossy(e);
+            let (name, value) = e.split_once('=').unwrap_or((&e, ""));
+            let shown = ENV_SHOWN.contains(&name).then(|| sanitize(&without_userinfo(value)));
+            (sanitize(name), shown)
+        })
+        .collect()
+}
+
+/// One mapped file or area of /proc/PID/maps: the permission sets of its regions, how many.
+#[derive(Default)]
+struct Mapped {
+    /// Each region's permissions as maps shows them, such as `r-xp` (no repeats).
+    perms: BTreeSet<String>,
+    /// How many regions.
+    regions: usize,
+}
+
+/// What the memory map holds besides the files.
+#[derive(Default, Debug, PartialEq)]
+struct MapCounts {
+    /// Anonymous executable regions: code that came from no file (JIT compilers make these,
+    /// and so does injected code).
+    anon_exec: usize,
+    /// Regions writable and executable at once, file-backed or not.
+    write_exec: usize,
+}
+
+/// The memory map: each file or [area] with its regions' permissions, and the counts above.
+fn maps(text: &str) -> (BTreeMap<String, Mapped>, MapCounts) {
+    let mut out: BTreeMap<String, Mapped> = BTreeMap::new();
+    let mut n = MapCounts::default();
+    for l in text.lines() {
+        // address perms offset dev inode pathname (proc_pid_maps(5)); the path may hold spaces
+        let mut rest = l;
+        let mut fields = Vec::with_capacity(5);
+        for _ in 0..5 {
+            rest = rest.trim_start();
+            let end = rest.find(' ').unwrap_or(rest.len());
+            fields.push(&rest[..end]);
+            rest = &rest[end..];
+        }
+        let perms = fields.get(1).copied().unwrap_or("");
+        let path = rest.trim();
+        n.write_exec += usize::from(perms.contains('w') && perms.contains('x'));
+        if path.is_empty() {
+            n.anon_exec += usize::from(perms.contains('x'));
+            continue;
+        }
+        let m = out.entry(sanitize(path)).or_default();
+        m.regions += 1;
+        m.perms.insert(sanitize(perms));
+    }
+    (out, n)
+}
+
+/// The executable's SHA-256, read through /proc/PID/exe: that opens the program the process runs
+/// even when its file has been deleted or replaced since (proc_pid_exe(5)).
+fn exe_sha256(pid: i32) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// When a process started, from its start time in clock ticks after boot.
+fn started(start_ticks: u64, tck: u64, boot: u64) -> String {
+    fmt_local((boot + start_ticks / tck.max(1)) as i64)
+}
+
+/// The processes under `pid`, depth first: (depth, sample), at most `max`.
+fn descendants<'a>(pid: i32, by_parent: &HashMap<i32, Vec<&'a Sample>>, max: usize) -> Vec<(usize, &'a Sample)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, &Sample)> = by_parent.get(&pid).map(|v| v.iter().rev().map(|s| (1, *s)).collect()).unwrap_or_default();
+    while let Some((depth, s)) = stack.pop() {
+        if out.len() >= max {
+            break;
+        }
+        out.push((depth, s));
+        // a cycle can't happen in /proc, but a PID reused between reads could make one
+        if depth < 64
+            && let Some(kids) = by_parent.get(&s.pid)
+        {
+            stack.extend(kids.iter().rev().map(|k| (depth + 1, *k)));
+        }
+    }
+    out
+}
+
+/// The Markdown for process `pid`. `start` is its start time as the caller last saw it: when the
+/// process has gone and its PID belongs to another one now, that is an error, not a wrong file.
+pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String> {
+    let all: BTreeSet<i32> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    if !all.contains(&pid) {
+        return Err(format!("process {pid} has exited"));
+    }
+    let samples = proctree::sample(&all);
+    let by_pid: HashMap<i32, &Sample> = samples.iter().map(|s| (s.pid, s)).collect();
+    let me = *by_pid.get(&pid).ok_or_else(|| format!("process {pid} has exited"))?;
+    if start.is_some_and(|t| t != me.start) {
+        return Err(format!("process {pid} has exited; its PID now belongs to another process ({})", me.comm));
+    }
+    let names = proc::user_names();
+    let user = |uid: u32| names.get(&uid).cloned().unwrap_or_else(|| uid.to_string());
+    let signs: HashMap<i32, Vec<crate::sys::suspect::Sign>> = proc::processes(&names).into_iter().filter(|p| !p.signs.is_empty()).map(|p| (p.pid, p.signs)).collect();
+    let net = proctree::net_by_pid();
+    let detail = proc::detail(pid, &proc::socket_descriptions());
+    let tck = proc::clk_tck().max(1);
+    let up = proc::uptime_secs();
+    let boot = crate::util::now_epoch().saturating_sub(up);
+    let ctx = Ctx::system(d.family);
+
+    let mut s = header(d, &format!("Process {pid} ({})", cell(&me.comm)));
+    s.push_str("A snapshot of one process from /proc, taken by the time above; it reads, it changes nothing.\n\n");
+
+    // ---- what it is
+    s.push_str("## The process\n\n");
+    let status = |k: &str| detail.status.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let loginuid = crate::util::read(&format!("/proc/{pid}/loginuid")).trim().to_string();
+    let sessionid = crate::util::read(&format!("/proc/{pid}/sessionid")).trim().to_string();
+    // 4294967295 is (uid_t)-1: no login set it (pam_loginuid(8) sets it at login)
+    let login = match loginuid.as_str() {
+        "" => "unknown".to_string(),
+        "4294967295" => "none (not started from a login: a service, or the system)".to_string(),
+        u => format!("{} (uid {u}), audit session {sessionid}", u.parse().map(user).unwrap_or_else(|_| u.to_string())),
+    };
+    let mut rows = vec![
+        vec!["PID".into(), pid.to_string()],
+        vec!["Name".into(), me.comm.clone()],
+        vec!["Command".into(), me.cmd.clone()],
+        vec!["Executable".into(), detail.exe.clone()],
+        vec!["Working directory".into(), detail.cwd.clone()],
+        vec!["User".into(), format!("{} (uid {})", user(me.uid), me.uid)],
+        vec!["IDs real/effective/saved/fs".into(), format!("uid {}; gid {}", status("Uid"), status("Gid"))],
+        vec!["Groups".into(), status("Groups")],
+        vec!["Login user".into(), login],
+        vec!["Parent".into(), by_pid.get(&me.ppid).map(|p| format!("{} ({})", p.comm, p.pid)).unwrap_or_else(|| me.ppid.to_string())],
+        vec!["Started".into(), format!("{} ({} after boot)", started(me.start, tck, boot), crate::util::fmt_duration(me.start / tck))],
+        vec!["State".into(), status("State")],
+        vec!["Threads".into(), me.threads.to_string()],
+        vec!["CPU time".into(), format!("{:.1} s", me.ticks as f64 / tck as f64)],
+        vec!["Memory".into(), format!("{} resident, {} virtual, {} swapped", fmt_bytes(me.rss), status("VmSize"), status("VmSwap"))],
+        vec!["OOM score".into(), detail.oom_score.clone()],
+    ];
+    if let Some((r, w)) = me.io {
+        rows.push(vec!["Storage I/O".into(), format!("{} read, {} written since it started", fmt_bytes(r), fmt_bytes(w))]);
+    }
+    s.push_str(&table(&["", ""], &rows));
+    if !detail.cmdline.is_empty() {
+        s.push_str("\nIts arguments, one per line (argv[0] first):\n\n```\n");
+        for (i, a) in detail.cmdline.iter().enumerate() {
+            let _ = writeln!(s, "[{i}] {}", code(a));
+        }
+        s.push_str("```\n");
+    }
+    if let Some(e) = &detail.error {
+        let _ = writeln!(s, "\n> {}", cell(e));
+    }
+    s.push('\n');
+
+    // ---- signs
+    s.push_str("## Signs\n\n");
+    match signs.get(&pid) {
+        Some(v) => {
+            let rows: Vec<Vec<String>> = v
+                .iter()
+                .map(|x| vec![match x.level {
+                    Level::Alert => "ALERT",
+                    Level::Review => "review",
+                    Level::Info => "note",
+                }
+                .into(), x.what.clone(), x.attack.to_string()])
+                .collect();
+            s.push_str(&table(&["Level", "What", "ATT&CK"], &rows));
+        }
+        None => s.push_str("None of the panel's checks fired for it (a program running from memory, a deleted or temporary file, a kernel-thread name, raw sockets and the like).\n"),
+    }
+    s.push('\n');
+
+    // ---- the executable
+    s.push_str("## The executable\n\n");
+    let deleted = detail.exe.ends_with(" (deleted)");
+    let path = detail.exe.trim_end_matches(" (deleted)").to_string();
+    let mut rows = vec![vec!["Path".into(), detail.exe.clone()]];
+    rows.push(vec!["SHA-256".into(), exe_sha256(pid).unwrap_or_else(|e| format!("can't read: {e}"))]);
+    // metadata() follows /proc/PID/exe to the file itself, deleted or not
+    if let Ok(m) = std::fs::metadata(format!("/proc/{pid}/exe")) {
+        use std::os::unix::fs::MetadataExt;
+        rows.push(vec!["Size".into(), format!("{} ({} bytes)", fmt_bytes(m.len()), m.len())]);
+        rows.push(vec!["Mode, owner".into(), format!("{:o}, {}:{}", m.mode() & 0o7777, user(m.uid()), m.gid())]);
+        rows.push(vec!["Modified".into(), fmt_local(m.mtime())]);
+        rows.push(vec!["Changed (inode)".into(), fmt_local(m.ctime())]);
+    }
+    let owner = if deleted {
+        "deleted from disk since it started: the hash above is of the running copy".to_string()
+    } else if path.starts_with('/') {
+        crate::sys::apps::owners(&ctx, std::slice::from_ref(&path)).into_values().next().map(|p| format!("package {p}")).unwrap_or_else(|| "no package owns it (installed by hand, built here, or put there)".into())
+    } else {
+        "unknown".into()
+    };
+    rows.push(vec!["Package".into(), owner]);
+    s.push_str(&table(&["", ""], &rows));
+    s.push('\n');
+
+    // ---- where it sits
+    s.push_str("## Started by\n\nThe chain of parents, from the first process down to this one.\n\n");
+    let mut chain = Vec::new();
+    let mut at = me.ppid;
+    while let Some(p) = by_pid.get(&at) {
+        chain.push(*p);
+        if p.ppid == p.pid || chain.len() > 64 {
+            break;
+        }
+        at = p.ppid;
+    }
+    chain.reverse();
+    let rows: Vec<Vec<String>> = chain.iter().chain(std::iter::once(&me)).map(|p| vec![p.pid.to_string(), user(p.uid), p.comm.clone(), started(p.start, tck, boot), p.cmd.clone()]).collect();
+    s.push_str(&table(&["PID", "User", "Name", "Started", "Command"], &rows));
+    s.push('\n');
+
+    let mut by_parent: HashMap<i32, Vec<&Sample>> = HashMap::new();
+    for x in &samples {
+        if x.pid != x.ppid {
+            by_parent.entry(x.ppid).or_default().push(x);
+        }
+    }
+    let kids = descendants(pid, &by_parent, 2000);
+    let _ = writeln!(s, "## Started from it\n\n{} processes under it.\n", kids.len());
+    if !kids.is_empty() {
+        s.push_str("```\n");
+        let _ = writeln!(s, "{} {}", pid, code(&me.comm));
+        for (depth, k) in &kids {
+            let flag = signs.get(&k.pid).map(|v| format!("  [{} sign{}]", v.len(), if v.len() == 1 { "" } else { "s" })).unwrap_or_default();
+            let _ = writeln!(s, "{}└ {} {} ({}){}  {}", "  ".repeat(*depth - 1), k.pid, code(&k.comm), code(&user(k.uid)), flag, code(&crate::util::ellipsize(&k.cmd, 120)));
+        }
+        s.push_str("```\n\nEach with its full command:\n\n");
+        let rows: Vec<Vec<String>> = kids.iter().map(|(_, k)| vec![k.pid.to_string(), k.ppid.to_string(), user(k.uid), started(k.start, tck, boot), k.cmd.clone()]).collect();
+        s.push_str(&table(&["PID", "Parent", "User", "Started", "Command"], &rows));
+    }
+    s.push('\n');
+
+    // ---- network
+    s.push_str("## Network\n\n");
+    match net.get(&pid) {
+        Some(n) => {
+            s.push_str(&table(&["", ""], &[vec!["Listens on".into(), n.listen.join(", ")], vec!["Connections".into(), n.conns.to_string()], vec!["Talks to".into(), n.remote.join(", ")]]));
+        }
+        None => s.push_str("No sockets of its own that the panel could see.\n"),
+    }
+    if !detail.sockets.is_empty() {
+        let _ = writeln!(s, "\nSocket descriptors ({}):\n\n```", detail.sockets.len());
+        for x in &detail.sockets {
+            let _ = writeln!(s, "{}", code(x));
+        }
+        s.push_str("```\n");
+    }
+    s.push('\n');
+
+    // ---- privileges and isolation
+    s.push_str("## Privileges and isolation\n\n");
+    let caps = if detail.caps_full { "all capabilities (unconfined root)".to_string() } else if detail.caps_eff.is_empty() { "none".to_string() } else { detail.caps_eff.join(", ") };
+    let mut rows = vec![
+        vec!["Capabilities".into(), caps],
+        vec!["Seccomp".into(), detail.seccomp.clone()],
+        vec!["NoNewPrivs".into(), if detail.no_new_privs == "1" { "yes".into() } else { "no".into() }],
+        vec!["cgroup".into(), detail.cgroup.clone()],
+    ];
+    let lsm = crate::util::read(&format!("/proc/{pid}/attr/current")).trim_end_matches('\0').trim().to_string();
+    if !lsm.is_empty() {
+        rows.push(vec!["LSM label".into(), lsm]);
+    }
+    for (ns, id, own) in &detail.namespaces {
+        rows.push(vec![format!("ns {ns}"), format!("{id}{}", if *own { " (own: isolated from the host)" } else { "" })]);
+    }
+    s.push_str(&table(&["", ""], &rows));
+    s.push('\n');
+
+    // ---- files
+    let _ = writeln!(s, "## Open files\n\n{} descriptors{}.\n", detail.fd_count, if detail.fds.len() >= 200 { "; the first 200 that aren't sockets" } else { "" });
+    if !detail.fds.is_empty() {
+        s.push_str("```\n");
+        for x in &detail.fds {
+            let _ = writeln!(s, "{}", code(x));
+        }
+        s.push_str("```\n");
+    }
+    s.push('\n');
+
+    s.push_str("## Memory map\n\n");
+    match std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+        Ok(t) => {
+            let (files, n) = maps(&t);
+            let deleted: Vec<&String> = files.keys().filter(|f| f.ends_with(" (deleted)") || f.starts_with("/memfd:")).collect();
+            let _ = writeln!(
+                s,
+                "{} files and areas mapped; {} anonymous executable regions (code from no file: JIT compilers such as Java's, Node's and browsers' make these, and so does injected code); {} regions writable and executable at once (the same JIT compilers aside, ordinary programs have none).\n",
+                files.len(),
+                n.anon_exec,
+                n.write_exec
+            );
+            if !deleted.is_empty() {
+                let _ = writeln!(s, "Mapped from a deleted file or from memory (memfd): {}.\n", deleted.iter().map(|f| format!("`{}`", code(f).replace('`', "'"))).collect::<Vec<_>>().join(", "));
+            }
+            let rows: Vec<Vec<String>> = files.iter().map(|(f, m)| vec![m.perms.iter().cloned().collect::<Vec<_>>().join(" "), m.regions.to_string(), f.clone()]).collect();
+            s.push_str(&table(&["Region permissions", "Regions", "File or area"], &rows));
+        }
+        Err(e) => {
+            let _ = writeln!(s, "Can't read /proc/{pid}/maps: {e}");
+        }
+    }
+    s.push('\n');
+
+    // ---- environment
+    s.push_str("## Environment\n\nThe environment it was started with (/proc/PID/environ does not show later changes, proc_pid_environ(5)). Values are kept only for variables that say how it was started or change what it loads; every other value is left out, since environments carry passwords and tokens.\n\n");
+    match std::fs::read(format!("/proc/{pid}/environ")) {
+        Ok(raw) => {
+            let env = environment(&raw);
+            let loads: Vec<Vec<String>> = env.iter().filter_map(|(n, v)| ENV_LOADS.iter().find(|(x, _)| x == n).map(|(_, why)| vec![n.clone(), v.clone().unwrap_or_default(), why.to_string()])).collect();
+            if !loads.is_empty() {
+                s.push_str("**Set, and changes what it loads or runs:**\n\n");
+                s.push_str(&table(&["Variable", "Value", "Why it matters"], &loads));
+                s.push('\n');
+            }
+            let rows: Vec<Vec<String>> = env.iter().map(|(n, v)| vec![n.clone(), v.clone().unwrap_or_else(|| "(value left out)".into())]).collect();
+            s.push_str(&table(&["Variable", "Value"], &rows));
+        }
+        Err(e) => {
+            let _ = writeln!(s, "Can't read /proc/{pid}/environ: {e}");
+        }
+    }
+    s.push('\n');
+
+    // ---- raw
+    s.push_str("## Raw /proc files\n\n");
+    for f in ["status", "stat", "limits", "io", "wchan", "cgroup", "mountinfo"] {
+        let _ = writeln!(s, "### /proc/{pid}/{f}\n\n```");
+        match std::fs::read_to_string(format!("/proc/{pid}/{f}")) {
+            Ok(t) => {
+                for l in t.lines().take(400) {
+                    let _ = writeln!(s, "{}", code(l));
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(s, "can't read: {e}");
+            }
+        }
+        s.push_str("```\n\n");
+    }
+    s.push_str("---\n\n*Generated by ctrlpanel (AIP Linux Control Panel). A snapshot: it reads, it changes nothing.*\n");
+    Ok(s)
+}
+
+/// The file name part for process `pid`: `process-PID-NAME`, the name cut to safe characters.
+pub fn file_part(pid: i32, comm: &str) -> String {
+    let name: String = comm.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(32).collect();
+    if name.is_empty() { format!("process-{pid}") } else { format!("process-{pid}-{name}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Values only for the listed variables; credentials out of proxy URLs; names always.
+    #[test]
+    fn environment_values() {
+        let raw = b"PATH=/usr/bin\0DB_PASSWORD=hunter2\0https_proxy=http://bob:s3cret@proxy:3128\0LD_PRELOAD=/tmp/x.so\0\0";
+        let env = environment(raw);
+        assert_eq!(env[0], ("PATH".into(), Some("/usr/bin".into())));
+        assert_eq!(env[1], ("DB_PASSWORD".into(), None));
+        assert_eq!(env[2].1.as_deref(), Some("http://(credentials removed)@proxy:3128"));
+        assert_eq!(env[3].1.as_deref(), Some("/tmp/x.so"));
+        assert_eq!(env.len(), 4);
+        assert_eq!(without_userinfo("http://proxy:3128/a@b"), "http://proxy:3128/a@b", "an @ in the path is not userinfo");
+    }
+
+    /// Paths with spaces, deleted files, and anonymous executable regions.
+    #[test]
+    fn memory_map() {
+        let t = "\
+55d0c000-55d0e000 r--p 00000000 08:01 131  /usr/bin/cat
+55d0e000-55d12000 r-xp 00002000 08:01 131  /usr/bin/cat
+7f00-7f01 rwxp 00000000 00:00 0
+7f01-7f02 r-xp 00000000 00:05 9    /memfd:x (deleted)
+7f02-7f03 r--p 00000000 08:01 77   /opt/my app/lib.so
+7ffd-7ffe rw-p 00000000 00:00 0    [stack]
+";
+        let (files, n) = maps(t);
+        assert_eq!(n, MapCounts { anon_exec: 1, write_exec: 1 });
+        assert_eq!(files["/usr/bin/cat"].regions, 2);
+        assert_eq!(files["/usr/bin/cat"].perms.iter().cloned().collect::<Vec<_>>(), vec!["r--p", "r-xp"]);
+        assert!(files.contains_key("/memfd:x (deleted)") && files.contains_key("/opt/my app/lib.so") && files.contains_key("[stack]"));
+    }
+
+    /// Children depth first, each under its parent.
+    #[test]
+    fn tree_order() {
+        let p = |pid, ppid| Sample { pid, ppid, comm: format!("p{pid}"), cmd: String::new(), uid: 0, state: 'S', threads: 1, rss: 0, ticks: 0, start: 0, io: None, fds: None };
+        let all = [p(1, 0), p(10, 1), p(11, 10), p(12, 1), p(13, 11)];
+        let mut by_parent: HashMap<i32, Vec<&Sample>> = HashMap::new();
+        for x in &all {
+            by_parent.entry(x.ppid).or_default().push(x);
+        }
+        let d: Vec<(usize, i32)> = descendants(1, &by_parent, 100).into_iter().map(|(d, s)| (d, s.pid)).collect();
+        assert_eq!(d, vec![(1, 10), (2, 11), (3, 13), (1, 12)]);
+        assert_eq!(descendants(1, &by_parent, 2).len(), 2);
+        assert_eq!(file_part(7, "kworker/0:1"), "process-7-kworker01");
+    }
+
+    /// This test's own process: every section is there, and nothing breaks a code block.
+    #[test]
+    fn own_process() {
+        let d = crate::distro::detect();
+        let pid = std::process::id() as i32;
+        let md = build(&d, pid, None).expect("own process");
+        for h in ["## The process", "## Signs", "## The executable", "## Started by", "## Network", "## Privileges and isolation", "## Open files", "## Memory map", "## Environment", "## Raw /proc files"] {
+            assert!(md.contains(h), "missing {h}");
+        }
+        assert!(md.contains("SHA-256") && !md.contains("SHA-256 | can't read"));
+        assert_eq!(md.matches("```").count() % 2, 0, "every code block closed");
+        assert!(build(&d, pid, Some(u64::MAX)).is_err(), "a different start time is another process");
+        assert!(build(&d, i32::MAX, None).is_err());
+    }
+}

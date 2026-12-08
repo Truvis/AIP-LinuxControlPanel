@@ -60,6 +60,8 @@ struct Info {
 struct Slow {
     /// SMART health per drive.
     smart: Vec<Smart>,
+    /// The packages of the recommended tools that are missing.
+    missing: Vec<&'static str>,
 }
 
 /// The Dashboard section: live CPU, memory, pressure and network figures sampled every second,
@@ -376,7 +378,7 @@ impl View for Dashboard {
         self.sample();
         let fam = sh.distro.family;
         if self.slow.is_none() && !self.slow_loader.busy() {
-            self.slow_loader.start(move || Slow { smart: hw::smart() });
+            self.slow_loader.start(move || Slow { smart: hw::smart(), missing: crate::sys::recommend::missing(fam) });
         }
         self.loader.start(move || Info {
             hostname: read_trim("/proc/sys/kernel/hostname"),
@@ -497,6 +499,11 @@ impl View for Dashboard {
         };
         hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(USERS, 5));
         lines.push(kv("SSH failures", fl, fc));
+        // recommended tools that would let the panel show more; a click opens the list to install them
+        if let Some(sl) = self.slow.as_ref().filter(|sl| !sl.missing.is_empty()) {
+            hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(PACKAGES, crate::views::packages::RECOMMENDED));
+            lines.push(kv("Tools", format!("{} recommended missing ({}): click to install", sl.missing.len(), sl.missing.join(", ")), YELLOW));
+        }
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(ACCENT);
         f.render_widget(Paragraph::new(lines).block(block("System", false)), sys);
@@ -579,9 +586,11 @@ impl View for Dashboard {
         set_section(YELLOW);
         let rd = self.rd_hist.back().copied().unwrap_or(0);
         let wr = self.wr_hist.back().copied().unwrap_or(0);
-        let b = block(&format!("Disk I/O  read {}/s  write {}/s", fmt_bytes(rd), fmt_bytes(wr)), false);
+        let b = block(&format!("Disk I/O  read {}/s  write {}/s  (click: by process)", fmt_bytes(rd), fmt_bytes(wr)), false);
         let inner = b.inner(dio);
         f.render_widget(b, dio);
+        // a click anywhere on the panel opens Processes at Disk I/O: who is reading and writing
+        hit(dio, Hit::Open(crate::views::PROCESSES, crate::views::processes::DISK_IO));
         let per_disk = (inner.height as usize).saturating_sub(2).min(self.disk_rates.len());
         let [g1, g2, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         let w = g1.width as usize;
@@ -666,6 +675,8 @@ impl View for Dashboard {
                 Act::Confirm(Plan::new(format!("Turn NTP time synchronization {}", if on { "off" } else { "on" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
             }
             KeyCode::Char('b') => self.power_form(),
+            // who is using the disks: Processes at Disk I/O
+            KeyCode::Char('d') => Act::Open(crate::views::PROCESSES, crate::views::processes::DISK_IO),
             KeyCode::Char('l') => {
                 let (lang, keymap) = crate::sys::locale::current();
                 Act::Form {
@@ -751,6 +762,6 @@ impl View for Dashboard {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("s", "time sync"), ("l", "language, keyboard"), ("b", "reboot / power off"), ("r", "restart what needs it")]
+        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("s", "time sync"), ("l", "language, keyboard"), ("d", "disk I/O by process"), ("b", "reboot / power off"), ("r", "restart what needs it")]
     }
 }

@@ -68,13 +68,15 @@ _ctrlpanel() {
             fix) cand+=(--failed) ;;
             history | cleanup) cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
+            mac | container) [[ -z $sub ]] && cand+=(--json) ;;
+            sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans ]] && cand+=(--json) ;;
-            pkg) [[ $sub == search ]] && cand+=(--json) ;;
+            pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
             startup)
                 case $sub in
@@ -86,7 +88,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks tune service startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -108,6 +110,68 @@ _ctrlpanel() {
                     cand=(run)
                 elif ((n == 2)) && [[ $sub == run ]]; then
                     cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)
+                fi
+                ;;
+            profile)
+                if ((n == 1)); then
+                    cand=(list show export load)
+                elif ((n == 2)) && [[ $sub == show || $sub == load ]]; then
+                    mapfile -t cand < <(compgen -f -X '!*.json' -- "${cur:-/etc/ctrlpanel/system-profiles/}")
+                elif ((n >= 2)) && [[ $sub == export ]] && ((n >= 3)); then
+                    cand=(tuning checks modules holds limits firewall)
+                elif ((n == 3)) && [[ $sub == load ]]; then
+                    cand=(firewall)
+                fi
+                ;;
+            report)
+                if ((n == 1)); then
+                    cand=(full summary security firewall network users services packages storage certificates modules tuning process)
+                elif ((n == 2)) && [[ $sub == process ]]; then
+                    mapfile -t cand < <(ls /proc | grep -E '^[0-9]+$')
+                fi
+                ;;
+            sshkey)
+                if ((n == 1)); then
+                    cand=(add remove fix)
+                    mapfile -t -O "${#cand[@]}" cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
+                elif ((n == 2)) && [[ $sub == add || $sub == remove || $sub == fix ]]; then
+                    mapfile -t cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
+                fi
+                ;;
+            ca)
+                ((n == 1)) && cand=(trust untrust)
+                ;;
+            mac)
+                if ((n == 1)); then
+                    cand=(bool mode profile)
+                elif ((n == 2)) && [[ $sub == mode ]]; then
+                    cand=(enforcing permissive)
+                elif ((n == 3)) && [[ $sub == bool ]]; then
+                    cand=(on off)
+                elif ((n == 3)) && [[ $sub == profile ]]; then
+                    cand=(complain enforce)
+                fi
+                ;;
+            swap)
+                ((n == 1)) && cand=(add)
+                ;;
+            lv)
+                ((n == 1)) && cand=(grow)
+                ;;
+            container)
+                if ((n == 1)); then
+                    cand=(start stop restart policy rm)
+                elif ((n == 2)); then
+                    mapfile -t cand < <(_ctrlpanel_run container | awk 'NF >= 3 { print $2 }')
+                elif ((n == 3)) && [[ $sub == policy ]]; then
+                    cand=(no always unless-stopped on-failure)
+                fi
+                ;;
+            power)
+                if ((n == 1)); then
+                    cand=(reboot poweroff cancel)
+                elif ((n == 2)) && [[ $sub == reboot || $sub == poweroff ]]; then
+                    cand=(now +5 +15 +60)
                 fi
                 ;;
             service)
@@ -188,7 +252,7 @@ _ctrlpanel() {
                 fi
                 ;;
             pkg)
-                ((n == 1)) && cand=(search install remove hold unhold)
+                ((n == 1)) && cand=(search install remove hold unhold recommended)
                 ;;
             fw)
                 if ((n == 1)); then

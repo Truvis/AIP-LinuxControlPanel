@@ -19,8 +19,10 @@ use crate::sys::proc::{self, Proc};
 use crate::ui::*;
 use crate::util::fmt_bytes;
 
-/// The tabs: the flat list, and the tree for triage.
-const SUBS: [&str; 2] = ["List", "Tree"];
+/// The tabs: the flat list, the tree for triage, and who uses the disks.
+const SUBS: [&str; 3] = ["List", "Tree", "Disk I/O"];
+/// The Disk I/O tab.
+pub const DISK_IO: usize = 2;
 
 /// The Processes section: every process, refreshed each second, with its internals on Enter.
 pub struct Processes {
@@ -45,16 +47,85 @@ pub struct Processes {
     /// The process the control form (p) or the signal prompt is for: its PID, command, start
     /// time and its settings when the form opened.
     ctl: Option<(i32, String, u64, crate::sys::sched::Sched)>,
+    /// Disk I/O: every process's read and write counters, sampled each second for rates.
+    io: crate::sys::proctree::Tracker,
+    /// Reads the counters on a background thread.
+    io_loader: Loader<Vec<crate::sys::proctree::Sample>>,
+    /// The Disk I/O table.
+    io_table: TableView,
+    /// Disk I/O: every process that has read or written since it started, not only the busy ones.
+    io_all: bool,
+    /// User names by uid, for the Disk I/O table.
+    users: HashMap<u32, String>,
 }
 
 impl Default for Processes {
     /// The list, nothing read yet.
     fn default() -> Processes {
-        Processes { sub: 0, tree: crate::views::ptree::ProcTree::new(crate::views::ptree::Scope::All), table: TableView::default(), loader: Loader::default(), prev: HashMap::new(), prev_t: None, procs: Vec::new(), mem_total: 0, flagged_only: false, ctl: None }
+        Processes {
+            sub: 0,
+            tree: crate::views::ptree::ProcTree::new(crate::views::ptree::Scope::All),
+            table: TableView::default(),
+            loader: Loader::default(),
+            prev: HashMap::new(),
+            prev_t: None,
+            procs: Vec::new(),
+            mem_total: 0,
+            flagged_only: false,
+            ctl: None,
+            io: Default::default(),
+            io_loader: Loader::default(),
+            io_table: TableView::default(),
+            io_all: false,
+            users: HashMap::new(),
+        }
     }
 }
 
 impl Processes {
+    /// Disk I/O: sample every process's storage counters in the background.
+    fn io_refresh(&mut self) {
+        if self.users.is_empty() {
+            self.users = proc::user_names();
+        }
+        if !self.io_loader.busy() {
+            self.io_loader.start(|| {
+                let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+                crate::sys::proctree::sample(&pids)
+            });
+        }
+    }
+
+    /// Disk I/O: the processes reading or writing now, busiest first (with `io_all`, every
+    /// process that has touched storage since it started, by total).
+    fn io_rebuild(&mut self) {
+        let mut rows: Vec<&crate::sys::proctree::Row> = self.io.rows.iter().filter(|r| if self.io_all { r.s.io.is_some_and(|(a, b)| a + b > 0) } else { r.read_rate + r.write_rate > 0.0 }).collect();
+        if self.io_all {
+            rows.sort_by_key(|r| std::cmp::Reverse(r.s.io.map_or(0, |(a, b)| a + b)));
+        } else {
+            rows.sort_by(|a, b| (b.read_rate + b.write_rate).total_cmp(&(a.read_rate + a.write_rate)));
+        }
+        let rate = |x: f64| if x > 0.0 { format!("{}/s", fmt_bytes(x as u64)) } else { String::new() };
+        let t = rows
+            .iter()
+            .map(|r| {
+                let (rd, wr) = r.s.io.unwrap_or((0, 0));
+                let user = self.users.get(&r.s.uid).cloned().unwrap_or_else(|| r.s.uid.to_string());
+                TRow::new(
+                    r.s.pid.to_string(),
+                    vec![r.s.pid.to_string(), crate::util::ellipsize(&user, 10), rate(r.read_rate), rate(r.write_rate), fmt_bytes(rd), fmt_bytes(wr), r.s.state.to_string(), r.s.cmd.clone()],
+                )
+                .color(2, CYAN)
+                .color(3, YELLOW)
+                .color(4, MUTED)
+                .color(5, MUTED)
+                // D: waiting on I/O (uninterruptible sleep)
+                .color(6, if r.s.state == 'D' { YELLOW } else { DIM })
+            })
+            .collect();
+        self.io_table.set_rows(t);
+    }
+
     /// Refill the table busiest first (then largest memory), keeping the selection by PID; a
     /// click on a column header sorts by that column instead.
     fn rebuild(&mut self) {
@@ -114,6 +185,11 @@ impl Processes {
 
     /// The selected process: PID, command and start time.
     fn picked(&self) -> Option<(i32, String, u64)> {
+        if self.sub == DISK_IO {
+            let pid: i32 = self.io_table.selected()?.key.parse().ok()?;
+            let r = self.io.rows.iter().find(|r| r.s.pid == pid)?;
+            return Some((pid, r.s.cmd.clone(), r.s.start));
+        }
         if self.sub == 1 {
             let pid = self.tree.selected_pid()?;
             let p = self.procs.iter().find(|p| p.pid == pid);
@@ -176,6 +252,10 @@ impl View for Processes {
 
     /// Take a new snapshot in the background, unless one is being taken.
     fn activate(&mut self, _sh: &Shared) {
+        if self.sub == DISK_IO {
+            self.io_refresh();
+            return;
+        }
         // the tree samples on its own; the list's sample isn't needed while it is shown
         if self.sub == 1 {
             self.tree.refresh();
@@ -193,6 +273,10 @@ impl View for Processes {
     /// table.
     fn poll(&mut self, _sh: &Shared) {
         self.tree.poll();
+        if let Some(samples) = self.io_loader.poll() {
+            self.io.update(samples, Instant::now());
+            self.io_rebuild();
+        }
         let Some((t, mut procs)) = self.loader.poll() else { return };
         let hz = proc::clk_tck() as f64;
         let dt = self.prev_t.map(|p| t.duration_since(p).as_secs_f64()).unwrap_or(0.0);
@@ -227,6 +311,24 @@ impl View for Processes {
             self.tree.draw(f, area, "Process tree");
             return;
         }
+        if self.sub == DISK_IO {
+            let title = if self.io_all {
+                "Disk I/O: every process that has read or written storage since it started, by total (Enter: internals)"
+            } else if self.io.rows.is_empty() {
+                "Disk I/O: reading…"
+            } else {
+                "Disk I/O: processes reading or writing storage now, busiest first (rates need two samples; Enter: internals)"
+            };
+            self.io_table.render(
+                f,
+                area,
+                title,
+                &["PID", "USER", "READ/S", "WRITE/S", "READ", "WRITTEN", "S", "COMMAND"],
+                &[Constraint::Length(8), Constraint::Length(10), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10), Constraint::Length(10), Constraint::Length(2), Constraint::Min(20)],
+                true,
+            );
+            return;
+        }
         self.table.render(
             f,
             area,
@@ -243,6 +345,32 @@ impl View for Processes {
         if self.sub == 1 {
             if let Some(a) = self.tree.key(k) {
                 return a;
+            }
+        } else if self.sub == DISK_IO {
+            if self.io_table.nav(k.code) {
+                return Act::None;
+            }
+            match k.code {
+                KeyCode::Enter => {
+                    let Some((pid, _, _)) = self.picked() else { return Act::None };
+                    let mut lines = vec![heading("Storage I/O (/proc/PID/io)")];
+                    if let Some(r) = self.io.rows.iter().find(|r| r.s.pid == pid) {
+                        let (rd, wr) = r.s.io.unwrap_or((0, 0));
+                        lines.push(kv("Reading now", format!("{}/s", fmt_bytes(r.read_rate as u64)), CYAN));
+                        lines.push(kv("Writing now", format!("{}/s", fmt_bytes(r.write_rate as u64)), YELLOW));
+                        lines.push(kv("Since it started", format!("{} read, {} written (bytes that reached storage; the page cache absorbs the rest)", fmt_bytes(rd), fmt_bytes(wr)), FG));
+                        lines.push(kv("State", if r.s.state == 'D' { "D: waiting on I/O right now".into() } else { r.s.state.to_string() }, FG));
+                    }
+                    lines.push(Line::from(""));
+                    lines.extend(detail_lines(pid));
+                    return Act::Detail(format!("Process {pid}"), lines);
+                }
+                KeyCode::Char('a') => {
+                    self.io_all = !self.io_all;
+                    self.io_rebuild();
+                    return Act::None;
+                }
+                _ => {}
             }
         } else if self.table.nav(k.code) {
             return Act::None;
@@ -294,6 +422,10 @@ impl View for Processes {
                 self.rebuild();
                 Act::None
             }
+            KeyCode::Char('E') => match self.picked() {
+                Some((pid, _, start)) => crate::views::ptree::export(pid, (start > 0).then_some(start)),
+                None => Act::None,
+            },
             KeyCode::Char('x') => self.signal(libc::SIGTERM, "SIGTERM (ask to exit)"),
             KeyCode::Char('K') => self.signal(libc::SIGKILL, "SIGKILL (force)"),
             KeyCode::Char('H') => self.signal(libc::SIGHUP, "SIGHUP (reload)"),
@@ -315,6 +447,9 @@ impl View for Processes {
         if self.sub == 1 {
             return self.tree.chips();
         }
+        if self.sub == DISK_IO {
+            return vec![Chip::new("Totals since start", KeyCode::Char('a'), self.io_all), Chip::button("ⓘ Internals", KeyCode::Enter)];
+        }
         vec![Chip::new("Suspicious only", KeyCode::Char('f'), self.flagged_only)]
     }
 
@@ -334,22 +469,31 @@ impl View for Processes {
         if i == 1 {
             self.tree.refresh();
         }
+        if i == DISK_IO {
+            self.io_refresh();
+        }
         Act::None
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.sub == DISK_IO {
+            return vec![("Enter", "internals"), ("a", "totals since start"), ("E", "export it all"), ("p", "priority, I/O class"), ("x", "TERM"), ("K", "KILL"), ("z/c", "freeze/resume")];
+        }
         if self.sub == 1 {
             let mut h = self.tree.hints();
             h.extend([("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("z/c", "freeze/resume"), ("s", "any signal")]);
             return h;
         }
-        vec![("Enter", "internals"), ("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP"), ("z/c", "freeze/resume"), ("s", "any signal")]
+        vec![("Enter", "internals"), ("E", "export it all"), ("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP"), ("z/c", "freeze/resume"), ("s", "any signal")]
     }
 
     /// The process table, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
         if self.sub == 1 {
             return Some(&mut self.tree.table);
+        }
+        if self.sub == DISK_IO {
+            return Some(&mut self.io_table);
         }
         Some(&mut self.table)
     }

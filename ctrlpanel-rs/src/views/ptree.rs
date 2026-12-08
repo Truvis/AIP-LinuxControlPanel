@@ -231,6 +231,10 @@ impl ProcTree {
                 let pid = self.selected_pid()?;
                 Some(self.detail(pid))
             }
+            KeyCode::Char('E') => {
+                let pid = self.selected_pid()?;
+                Some(export(pid, self.sample_of(pid).map(|s| s.start)))
+            }
             _ => None,
         }
     }
@@ -292,6 +296,22 @@ impl ProcTree {
 
     /// The keys, for the bar.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "everything about it"), ("space", "fold"), ("[ ]", "fold, unfold all"), ("t", "kernel threads")]
+        vec![("Enter", "everything about it"), ("E", "export it all"), ("space", "fold"), ("[ ]", "fold, unfold all"), ("t", "kernel threads")]
+    }
+}
+
+/// Write everything about process `pid` to a Markdown file in the reports folder, on a
+/// background thread (see report::process). `start` is its start time as last sampled, so a PID
+/// taken over by another process since is refused rather than exported.
+pub fn export(pid: i32, start: Option<u64>) -> Act {
+    Act::Background {
+        title: format!("Exporting process {pid}"),
+        job: Box::new(move || {
+            let d = crate::distro::detect();
+            let md = crate::report::process::build(&d, pid, start)?;
+            let comm = crate::util::read(&format!("/proc/{pid}/comm"));
+            let path = crate::report::save(&crate::report::default_dir(), &crate::report::process::file_part(pid, comm.trim()), &md)?;
+            Ok(format!("process {pid} exported: {path} (Markdown, mode 0600)"))
+        }),
     }
 }
