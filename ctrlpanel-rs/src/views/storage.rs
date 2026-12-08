@@ -16,7 +16,9 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 4] = ["Mounts", "Block devices", "Disk usage", "fstab"];
+const SUBS: [&str; 5] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap"];
+/// LVM and swap.
+const VOLUMES: usize = 4;
 
 /// The Storage section.
 pub struct Storage {
@@ -38,12 +40,14 @@ pub struct Storage {
     entries: Vec<(String, u64, bool)>,
     /// /etc/fstab's entries, with whether each is mounted.
     fstab: Vec<Entry>,
+    /// Volume groups, logical volumes and swap areas, read when shown.
+    vols: (Vec<crate::sys::volumes::Vg>, Vec<crate::sys::volumes::Lv>, Vec<crate::sys::volumes::Swap>),
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![] }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default() }
     }
 }
 
@@ -51,6 +55,23 @@ impl Storage {
     /// Refill the table of the current sub-view.
     fn rebuild(&mut self) {
         let rows = match self.sub {
+            VOLUMES => {
+                let (vgs, lvs, swaps) = &self.vols;
+                let mut v: Vec<TRow> = Vec::new();
+                for g in vgs {
+                    v.push(TRow::new(format!("vg:{}", g.name), vec!["volume group".into(), g.name.clone(), fmt_bytes(g.size), format!("{} free", fmt_bytes(g.free)), String::new()]).color(0, ACCENT).color(3, if g.free > 0 { GREEN } else { DIM }));
+                }
+                for l in lvs {
+                    v.push(TRow::new(format!("lv:{}/{}", l.vg, l.name), vec!["logical volume".into(), format!("{}/{}", l.vg, l.name), fmt_bytes(l.size), String::new(), if l.origin.is_empty() { l.path.clone() } else { format!("snapshot of {}", l.origin) }]).color(0, CYAN));
+                }
+                for sw in swaps {
+                    v.push(TRow::new(format!("swap:{}", sw.path), vec![format!("swap {}", sw.kind), sw.path.clone(), fmt_bytes(sw.size), format!("{} used", fmt_bytes(sw.used)), format!("priority {}", sw.priority)]).color(0, PURPLE));
+                }
+                if v.is_empty() {
+                    v.push(TRow::new("none", vec![String::new(), "no LVM volumes and no swap (n adds a swap file)".into()]).color(1, DIM));
+                }
+                v
+            }
             0 => self
                 .mounts
                 .iter()
@@ -160,6 +181,14 @@ impl View for Storage {
                 &[Constraint::Length(20), Constraint::Length(10), Constraint::Length(6), Constraint::Length(10), Constraint::Min(16), Constraint::Length(20), Constraint::Length(12)],
                 true,
             ),
+            VOLUMES => self.table.render(
+                f,
+                body,
+                "Volumes and swap (g: grow a logical volume · n: new swap file)",
+                &["KIND", "NAME", "SIZE", "FREE / USED", "DETAIL"],
+                &[Constraint::Length(16), Constraint::Length(30), Constraint::Length(11), Constraint::Length(16), Constraint::Min(20)],
+                true,
+            ),
             3 => self.table.render(
                 f,
                 body,
@@ -202,6 +231,24 @@ impl View for Storage {
                 (KeyCode::Char('m'), Some(e)) => return Act::plan(manage::mount_toggle(&e)),
                 _ => {}
             }
+        }
+        if self.sub == VOLUMES {
+            let key = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
+            return match k.code {
+                KeyCode::Char('g') => match key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)) {
+                    Some(l) => {
+                        let free = self.vols.0.iter().find(|g| g.name == l.vg).map_or(0, |g| g.free);
+                        Act::Form { title: format!(" Grow {}/{} ", l.vg, l.name), tag: "grow", fields: vec![Field::new("Add", "", &format!("how much, such as 5G or 500M ({} free in {})", fmt_bytes(free), l.vg))] }
+                    }
+                    None => Act::info("select a logical volume to grow"),
+                },
+                KeyCode::Char('n') => Act::Form {
+                    title: " New swap file ".into(),
+                    tag: "swap",
+                    fields: vec![Field::new("Path", "/swapfile", "where the file goes (on ext4, XFS or btrfs)"), Field::new("Size", "2G", "such as 2G or 512M")],
+                },
+                _ => Act::None,
+            };
         }
         match k.code {
             KeyCode::Enter if self.sub == 2 => {
@@ -251,6 +298,9 @@ impl View for Storage {
     fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
         self.sub = i;
         self.table = TableView::default();
+        if i == VOLUMES {
+            self.vols = crate::sys::volumes::read();
+        }
         if self.sub == 2 && self.entries.is_empty() {
             self.rescan();
         } else {
@@ -259,12 +309,22 @@ impl View for Storage {
         Act::None
     }
 
+    /// A change finished: read everything again, the volumes too when shown.
+    fn applied(&mut self, sh: &Shared) {
+        if self.sub == VOLUMES {
+            self.vols = crate::sys::volumes::read();
+            self.rebuild();
+        }
+        self.activate(sh);
+    }
+
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => vec![("Enter", "what uses the space")],
             2 => vec![("Enter", "open"), ("Backspace", "up")],
             3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
+            VOLUMES => vec![("g", "grow volume"), ("n", "new swap file")],
             _ => vec![],
         }
     }
@@ -285,8 +345,23 @@ impl View for Storage {
     }
 
     /// The fstab form: the plan that adds the entry (and mounts it, unless Mount now is no).
-    fn form(&mut self, _tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
+    fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).cloned().unwrap_or_default();
+        use crate::sys::volumes;
+        if tag == "grow" {
+            let key = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
+            let lv = key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)).ok_or("the volume is no longer selected")?;
+            let vg = self.vols.0.iter().find(|g| g.name == lv.vg).ok_or("its volume group wasn't found")?;
+            let add = volumes::parse_size(&get(0)).ok_or("Add: a size such as 5G or 500M")?;
+            return volumes::grow_plan(lv, vg, add).map(Act::Confirm);
+        }
+        if tag == "swap" {
+            let path = get(0).trim().to_string();
+            let size = volumes::parse_size(&get(1)).ok_or("Size: such as 2G or 512M")?;
+            let dir = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or("/").to_string();
+            let fstype = crate::util::run(&["findmnt", "-no", "FSTYPE", "-T", &dir]).out.trim().to_string();
+            return volumes::swapfile_plan(&Ctx::system(sh.distro.family), &path, size, &fstype).map(Act::Confirm);
+        }
         let now = match get(4).to_ascii_lowercase().as_str() {
             "yes" | "y" | "" => true,
             "no" | "n" => false,

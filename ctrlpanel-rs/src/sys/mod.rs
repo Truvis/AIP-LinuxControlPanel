@@ -46,6 +46,8 @@ pub mod repos;
 pub mod containers;
 // SELinux and AppArmor.
 pub mod mac;
+// LVM volumes (grow) and swap (add a swap file).
+pub mod volumes;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
