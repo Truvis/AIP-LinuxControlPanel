@@ -488,6 +488,13 @@ All screenshots come from the project's end-to-end test containers (Ubuntu 26.10
 systemd-nspawn, with demo entries created for the capture). The full sets are in
 [`ctrlpanel-rs/screenshots/`](ctrlpanel-rs/screenshots/).
 
+### Colour themes
+
+The eight themes (Settings, `,`, or `T` to cycle), each with a process's details open. Captured
+with `--dry-run` in a pseudo-terminal rather than the test containers.
+
+![The eight colour themes](ctrlpanel-rs/screenshots/themes.png)
+
 ### Seeing the system
 
 <table>
