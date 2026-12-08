@@ -36,6 +36,8 @@ pub mod power;
 pub mod sshkeys;
 // Password aging, setting a password through passwd, and the failed-login counter.
 pub mod aging;
+// TLS certificates in use here and CAs added to the trust store.
+pub mod certs;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

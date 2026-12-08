@@ -18,6 +18,8 @@ mod packages;
 pub(crate) mod processes;
 // the hardening audit, its fixes, and the change history with rollback
 mod security;
+// Security > Certificates.
+mod certs;
 // systemd services, timers and sockets
 mod services;
 // everything that starts by itself, and boot settings
