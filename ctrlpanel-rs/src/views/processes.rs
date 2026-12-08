@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::text::{Line, Span};
 
-use crate::app::{Act, Loader, Shared, View};
+use crate::app::{Act, Field, Loader, Shared, View};
 use crate::engine::{Plan, Step};
 use crate::sys::preload::Level;
 use crate::sys::proc::{self, Proc};
@@ -33,6 +33,9 @@ pub struct Processes {
     mem_total: u64,
     /// Show only processes with a sign (see sys::suspect).
     flagged_only: bool,
+    /// The process the control form (p) or the signal prompt is for: its PID, command, start
+    /// time and its settings when the form opened.
+    ctl: Option<(i32, String, u64, crate::sys::sched::Sched)>,
 }
 
 impl Processes {
@@ -89,20 +92,58 @@ impl Processes {
     /// Offer to send a signal to the selected process. PID 1 and ctrlpanel itself are refused:
     /// signalling init can bring the system down, and signalling the panel ends it mid-change.
     fn signal(&self, sig: i32, name: &str) -> Act {
-        let Some(row) = self.table.selected() else { return Act::None };
-        let pid: i32 = row.key.parse().unwrap_or(0);
+        let Some((pid, comm, start)) = self.picked() else { return Act::None };
+        Self::signal_plan(pid, &comm, start, sig, name)
+    }
+
+    /// The selected process: PID, command and start time.
+    fn picked(&self) -> Option<(i32, String, u64)> {
+        let row = self.table.selected()?;
+        let pid: i32 = row.key.parse().ok()?;
+        let comm = row.cells.get(8).cloned().unwrap_or_default();
+        let start = self.procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.start_ticks);
+        Some((pid, comm, start))
+    }
+
+    /// The plan that sends `sig` to process `pid`.
+    fn signal_plan(pid: i32, comm: &str, start: u64, sig: i32, name: &str) -> Act {
         if pid <= 1 || pid == std::process::id() as i32 {
             return Act::warn("refusing to signal PID 1 or ctrlpanel itself");
         }
-        let comm = row.cells.get(7).cloned().unwrap_or_default();
         // the start time lets the engine check that the PID still names this process, and not a new
         // one that reused the number, before it signals
-        let start = self.procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.start_ticks);
         let mut plan = Plan::new(format!("Send {name} to process {pid}"), "processes").step(Step::Signal { pid, sig, label: crate::util::ellipsize(&comm, 60), start });
         if sig == libc::SIGKILL {
             plan.notes.push("SIGKILL can't be caught: the process gets no chance to save state or clean up".into());
         }
+        if sig == libc::SIGSTOP {
+            plan.notes.push("the process is frozen until it gets SIGCONT (c in Processes); a stopped service looks hung to its clients".into());
+        }
         Act::Confirm(plan)
+    }
+
+    /// The control form for the selected process: its priority, policy, I/O class, CPUs, OOM
+    /// adjustment and open-files limit, each starting at the value it has now.
+    fn control(&mut self) -> Act {
+        use crate::sys::sched::{self, IO_CLASSES, POLICIES};
+        let Some((pid, comm, start)) = self.picked() else { return Act::None };
+        let s = match sched::read(pid) {
+            Ok(s) => s,
+            Err(e) => return Act::warn(e),
+        };
+        let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let fields = vec![
+            Field::new("Priority (nice)", s.nice.to_string(), "-20 runs first, 19 last; 0 is the default (below 0 needs root)"),
+            Field::choice("Policy", &s.policy, &POLICIES, "other: normal; batch: CPU-bound, fewer wake-ups; idle: only when the CPU is free; fifo, rr: realtime"),
+            Field::new("RT priority", s.rt_prio.to_string(), "1 to 99, for the fifo and rr policies only"),
+            Field::choice("I/O class", &s.io_class, &IO_CLASSES, "none: follows the nice value; idle: only when the disk is free; realtime: first"),
+            Field::new("I/O level", s.io_level.to_string(), "0 (first) to 7, for best-effort and realtime"),
+            Field::new("CPUs", s.cpus.clone(), &format!("the CPUs it may run on, such as 0-3,6 (this machine: 0-{})", ncpu - 1)),
+            Field::new("OOM adjust", s.oom_adj.to_string(), "-1000: never killed for lack of memory; 1000: killed first"),
+            Field::new("Open files", s.nofile.clone(), "the limit, SOFT:HARD (numbers or unlimited)"),
+        ];
+        self.ctl = Some((pid, comm.clone(), start, s));
+        Act::Form { title: format!("Control process {pid} ({})", crate::util::ellipsize(&comm, 40)), fields, tag: "control" }
     }
 }
 
@@ -193,6 +234,23 @@ impl View for Processes {
                     lines.push(Line::from(""));
                 }
                 lines.extend(detail_lines(pid));
+                // how it is scheduled and limited (p changes these)
+                if let Ok(sc) = crate::sys::sched::read(pid) {
+                    lines.push(Line::from(""));
+                    lines.push(heading("Scheduling and limits (p changes them)"));
+                    let rt = if matches!(sc.policy.as_str(), "fifo" | "rr") { format!(", RT priority {}", sc.rt_prio) } else { String::new() };
+                    for (k, v) in [
+                        ("Priority", format!("nice {}", sc.nice)),
+                        ("Policy", format!("{}{rt}", sc.policy)),
+                        ("I/O", if matches!(sc.io_class.as_str(), "best-effort" | "realtime") { format!("{}, level {}", sc.io_class, sc.io_level) } else { sc.io_class.clone() }),
+                        ("CPUs", sc.cpus.clone()),
+                        ("OOM adjust", sc.oom_adj.to_string()),
+                        ("Open files", format!("{} (soft:hard)", sc.nofile)),
+                        ("Threads", sc.tids.len().to_string()),
+                    ] {
+                        lines.push(kv(k, v, FG));
+                    }
+                }
                 Act::Detail(format!("Process {pid}"), lines)
             }
             KeyCode::Char('f') => {
@@ -203,6 +261,14 @@ impl View for Processes {
             KeyCode::Char('x') => self.signal(libc::SIGTERM, "SIGTERM (ask to exit)"),
             KeyCode::Char('K') => self.signal(libc::SIGKILL, "SIGKILL (force)"),
             KeyCode::Char('H') => self.signal(libc::SIGHUP, "SIGHUP (reload)"),
+            KeyCode::Char('z') => self.signal(libc::SIGSTOP, "SIGSTOP (freeze)"),
+            KeyCode::Char('c') => self.signal(libc::SIGCONT, "SIGCONT (resume)"),
+            KeyCode::Char('p') => self.control(),
+            KeyCode::Char('s') => {
+                let Some((pid, comm, start)) = self.picked() else { return Act::None };
+                self.ctl = Some((pid, comm, start, Default::default()));
+                Act::Input { prompt: format!("Signal to send to process {pid} (a name such as USR1 or TERM, or a number)"), initial: String::new(), tag: "signal" }
+            }
             _ => Act::None,
         }
     }
@@ -214,12 +280,46 @@ impl View for Processes {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "internals"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP")]
+        vec![("Enter", "internals"), ("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP"), ("z/c", "freeze/resume"), ("s", "any signal")]
     }
 
     /// The process table, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
         Some(&mut self.table)
+    }
+
+    /// The control form's values: the plan that changes what changed.
+    fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        if tag != "control" {
+            return Ok(Act::None);
+        }
+        let Some((pid, comm, _, cur)) = self.ctl.clone() else { return Ok(Act::None) };
+        let num = |i: usize, what: &str| -> Result<i64, String> { v.get(i).map(|s| s.trim()).unwrap_or("").parse::<i64>().map_err(|_| format!("{what}: a whole number")) };
+        let new = crate::sys::sched::Sched {
+            nice: num(0, "priority")? as i32,
+            policy: v.get(1).cloned().unwrap_or_default(),
+            rt_prio: num(2, "RT priority")?.max(0) as u32,
+            io_class: v.get(3).cloned().unwrap_or_default(),
+            io_level: num(4, "I/O level")?.max(0) as u32,
+            cpus: v.get(5).map(|s| s.trim().to_string()).unwrap_or_default(),
+            oom_adj: num(6, "OOM adjust")? as i32,
+            nofile: v.get(7).map(|s| s.trim().to_string()).unwrap_or_default(),
+            tids: cur.tids.clone(),
+        };
+        let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
+        crate::sys::sched::plan(pid, &comm, &cur, &new, ncpu).map(Act::Confirm)
+    }
+
+    /// The signal prompt's answer.
+    fn input(&mut self, tag: &str, value: String, _sh: &Shared) -> Act {
+        if tag != "signal" {
+            return Act::None;
+        }
+        let Some((pid, comm, start, _)) = self.ctl.clone() else { return Act::None };
+        match crate::sys::sched::parse_signal(&value) {
+            Some((name, n)) => Self::signal_plan(pid, &comm, start, n, &name),
+            None => Act::warn(format!("\"{value}\" isn't a signal: a name such as TERM, USR1, STOP, or a number from 1 to 64")),
+        }
     }
 }
 
