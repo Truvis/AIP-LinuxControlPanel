@@ -17,6 +17,7 @@
 //! repeated as comments. The list's order is the audit's order.
 
 use super::checks::*;
+use super::pro::{guard_kube, guard_vrrp};
 use super::Category as C;
 use super::Kind::*;
 use super::Severity::*;
@@ -132,6 +133,17 @@ pub fn all() -> Vec<Check> {
             "userfaultfd lets a user pause the kernel mid-copy, a standard way to win the race in use-after-free exploits.")
             .risk("live-migration tools such as CRIU need root")
             .refs(r("", "", "", "", "", "").also("KSPP")),
+        Check::new("kernel-sysrq", "Magic SysRq keys off", C::Kernel, Low,
+            Sysctl { keys: &["kernel.sysrq"], want: Eq("0"), set: "0" },
+            "SysRq key combinations on a console (or written to /proc/sysrq-trigger) can kill every process, remount disks or reboot without a login.")
+            .risk("no emergency SysRq keys on the console (Alt+SysRq+REISUB); distributions ship 16, 176 or 438 to keep some")
+            .single()
+            .refs(r("", "", "", "", "", "").also("ANSSI-BP-028 R9")),
+        Check::new("kernel-mmap-min-addr", "Low memory can't be mapped", C::Kernel, Medium,
+            Sysctl { keys: &["vm.mmap_min_addr"], want: Ge(65536), set: "65536" },
+            "Keeping the first 64 KiB unmapped turns kernel NULL-pointer bugs into crashes instead of privilege escalations.")
+            .risk("very old 16-bit emulators (dosemu) need a lower value")
+            .refs(r("", "", "", "", "", "").also("ANSSI-BP-028 R8; KSPP")),
         Check::new("kernel-mac", "Mandatory access control (AppArmor or SELinux)", C::Kernel, Medium,
             Custom { detect: mac_detect, fix: None },
             "Confines services to the files and capabilities their policy allows, so a compromised daemon can't read the rest of the system.")
@@ -194,6 +206,29 @@ pub fn all() -> Vec<Check> {
             .risk("hosts that get their IPv6 address or default route from router advertisements (SLAAC) lose IPv6; systemd-networkd handles advertisements itself and isn't affected. Check how the network is configured first")
             .single()
             .refs(r("sysctl_net_ipv6_conf_all_accept_ra, sysctl_net_ipv6_conf_default_accept_ra", "3.3.11", "", "3.3.11", "3.3.11", "RHEL-09-254010, RHEL-09-254030")),
+        Check::new("net-arp-ignore", "Answer ARP only for addresses on the asking interface", C::Network, Low,
+            Sysctl { keys: &["net.ipv4.conf.all.arp_ignore"], want: Ge(1), set: "1" },
+            "By default Linux answers ARP for any of its addresses on any interface, which leaks addresses between networks on a multi-homed host.")
+            .risk("floating addresses that rely on default ARP replies (keepalived/VRRP, some load balancers) can stop failing over")
+            .guard(guard_vrrp)
+            .single()
+            .refs(r("", "", "", "", "", "").also("ANSSI-BP-028 R12")),
+        Check::new("net-arp-filter", "ARP filtered per interface; gratuitous ARP dropped", C::Network, Low,
+            Sysctl { keys: &["net.ipv4.conf.all.arp_filter", "net.ipv4.conf.all.drop_gratuitous_arp"], want: Eq("1"), set: "1" },
+            "Unsolicited (gratuitous) ARP is how a neighbour on the LAN redirects traffic to itself (ARP spoofing).")
+            .risk("failover that announces a moved address with gratuitous ARP (keepalived/VRRP, clusters) stops working")
+            .guard(guard_vrrp)
+            .single()
+            .refs(r("", "", "", "", "", "").also("ANSSI-BP-028 R12")),
+        Check::new("net-route-localnet", "127.0.0.0/8 is not routed", C::Network, Medium,
+            Sysctl { keys: &["net.ipv4.conf.all.route_localnet"], want: Eq("0"), set: "0" },
+            "With route_localnet on, packets from the network can reach services that listen on 127.0.0.1 and think they are private.")
+            .guard(guard_kube)
+            .refs(r("", "", "", "", "", "").also("ANSSI-BP-028 R12")),
+        Check::new("net-tcp-rfc1337", "TIME-WAIT assassination protection (RFC 1337)", C::Network, Low,
+            Sysctl { keys: &["net.ipv4.tcp_rfc1337"], want: Eq("1"), set: "1" },
+            "Drops RST segments for sockets in TIME-WAIT, so a forged reset can't end the wait early and let old packets into a new connection.")
+            .refs(r("", "", "", "", "", "").also("ANSSI-BP-028 R12")),
         // ------------------------------------------------------------------ ssh
         Check::new("ssh-root-login", "No root logins over SSH", C::Ssh, Medium,
             Sshd { key: "PermitRootLogin", want: Eq("no"), set: "no" },
@@ -271,6 +306,24 @@ pub fn all() -> Vec<Check> {
             Sshd { key: "PermitUserEnvironment", want: Eq("no"), set: "no" },
             "~/.ssh/environment could set LD_PRELOAD and similar variables to get around restrictions such as forced commands.")
             .refs(r("sshd_do_not_permit_user_env", "5.1.21", "UBTU-24-300031", "5.1.21", "5.1.21", "RHEL-09-255085")),
+        Check::new("ssh-disable-forwarding", "SSH forwarding off (DisableForwarding)", C::Ssh, Medium,
+            Sshd { key: "DisableForwarding", want: Eq("yes"), set: "yes" },
+            "Port, agent, X11 and socket forwarding turn an SSH login into a tunnel past the firewall; one keyword turns all of them off.")
+            .risk("ssh -L/-R/-D tunnels, agent forwarding (ssh -A) and jump-host use (ProxyJump through this host) stop working")
+            .single()
+            .refs(r("", "5.1.8", "", "", "", "")),
+        Check::new("ssh-use-pam", "sshd uses PAM", C::Ssh, High,
+            Sshd { key: "UsePAM", want: Eq("yes"), set: "yes" },
+            "Without PAM, SSH logins skip account lockout, password expiry, login limits and session logging.")
+            .refs(r("sshd_enable_pam", "5.1.22", "", "", "", "")),
+        Check::new("ssh-access-list", "SSH limited to listed users or groups", C::Ssh, Medium,
+            Custom { detect: crate::security::pro::ssh_access_detect, fix: None },
+            "An allow list means a service or forgotten account with a weak password still can't log in over the network.")
+            .refs(r("sshd_limit_user_access", "5.1.4", "", "", "", "")),
+        Check::new("ssh-banner", "SSH shows a warning banner", C::Ssh, Low,
+            Custom { detect: crate::security::pro::ssh_banner_detect, fix: Some(crate::security::pro::ssh_banner_fix) },
+            "A notice before login that access is authorized and monitored; many jurisdictions and policies need it to act on misuse.")
+            .refs(r("sshd_enable_warning_banner_net", "5.1.5", "", "", "", "RHEL-09-255025")),
         Check::new("ssh-config-perms", "sshd configuration readable by root only", C::Ssh, Medium,
             Files { paths: &["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*.conf"], max: 0o600, groups: &["root"] },
             "The config reveals which users and methods are allowed; only root needs to read or change it.")
@@ -308,6 +361,12 @@ pub fn all() -> Vec<Check> {
             Files { paths: &["/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/etc/cron.d"], max: 0o700, groups: &["root"] },
             "Everything in these directories runs as root; nobody else should be able to read or add to them.")
             .refs(r("file_permissions_cron_hourly, _daily, _weekly, _monthly, file_permissions_cron_d", "2.4.1.3-2.4.1.7", "", "2.4.1.3-2.4.1.7", "2.4.1.3-2.4.1.7", "")),
+        Check::new("files-cron-allow", "cron and at limited to listed users", C::Files, Medium,
+            Custom { detect: crate::security::pro::cron_allow_detect, fix: Some(crate::security::pro::cron_allow_fix) },
+            "Scheduled jobs are a common way to keep a foothold; allow files make every user who may schedule one a deliberate choice.")
+            .risk("users not in /etc/cron.allow can no longer edit their crontab (the fix lists everyone who has one now)")
+            .single()
+            .refs(r("", "2.4.1.8, 2.4.2.1", "", "", "", "")),
         Check::new("files-world-writable", "No world-writable files", C::Files, Medium,
             Custom { detect: ww_files_detect, fix: Some(ww_files_fix) },
             "Any user can change a world-writable file; if root ever reads or runs it, that is a privilege escalation.")
@@ -340,6 +399,12 @@ pub fn all() -> Vec<Check> {
             .risk("USB drives, card readers and phones in storage mode stop working")
             .single()
             .refs(r("kernel_module_usb-storage_disabled", "1.1.1.9", "UBTU-24-300039", "1.1.1.9", "1.1.1.8", "RHEL-09-291010")),
+        Check::new("dev-usbguard", "USB devices allow-listed (USBGuard)", C::Modules, Medium,
+            Custom { detect: crate::security::pro::usbguard_detect, fix: Some(crate::security::pro::usbguard_fix) },
+            "A USB device can pose as a keyboard and type commands, or as a network card and take over traffic; USBGuard admits only known devices.")
+            .risk("devices plugged in after the policy is generated, keyboards included, are blocked until allowed (usbguard allow-device)")
+            .single()
+            .refs(r("package_usbguard_installed, service_usbguard_enabled, usbguard_generate_policy, configure_usbguard_auditbackend", "", "", "", "", "RHEL-09-291015, RHEL-09-291020, RHEL-09-291025, RHEL-09-291030")),
         Check::new("mod-net-protocols", "Block rare network protocols (DCCP, SCTP, RDS, TIPC)", C::Modules, Medium,
             Modules { names: &["dccp", "sctp", "rds", "tipc"] },
             "These protocols load on demand when any program opens a socket for them, and each has had remotely or locally exploitable bugs.")
@@ -406,10 +471,17 @@ pub fn all() -> Vec<Check> {
             Custom { detect: auditd_detect, fix: Some(auditd_fix) },
             "The kernel audit trail records who changed accounts, sudo rules, the clock or kernel modules, independent of application logs.")
             .refs(r("package_audit_installed, service_auditd_enabled", "6.2.1.1, 6.2.1.2", "UBTU-24-100400, UBTU-24-100410", "6.2.1.1, 6.2.1.2", "6.3.1.1, 6.3.1.4", "RHEL-09-653010, RHEL-09-653015")),
-        Check::new("log-audit-rules", "Audit rules for accounts, sudo, time, modules and logins", C::Logging, Medium,
+        Check::new("log-audit-rules", "Audit rules for the CIS 6.2.3 groups", C::Logging, Medium,
             Custom { detect: audit_rules_detect, fix: Some(audit_rules_fix) },
-            "auditd records nothing useful without rules. These cover the CIS 6.2.3 groups: identity files, sudoers, clock and host name changes, module loading, login and session records, MAC policy.")
-            .refs(r("audit_rules_usergroup_modification_*, audit_rules_sysadmin_actions, audit_rules_time_*, audit_rules_kernel_module_loading_*, audit_rules_login_events_*, audit_rules_session_events", "6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19", "UBTU-24-200280-200320, UBTU-24-900250, UBTU-24-900260, UBTU-24-900340, UBTU-24-900350, UBTU-24-500010", "6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19", "6.3.3.1, 6.3.3.3-6.3.3.5, 6.3.3.8, 6.3.3.12, 6.3.3.14, 6.3.3.19", "RHEL-09-654225-654245, RHEL-09-654255, RHEL-09-654075, RHEL-09-654080")),
+            "auditd records nothing useful without rules. These cover the CIS 6.2.3 groups: identity files, sudoers, clock and host name changes, module loading, login and session records, MAC policy, commands run as another user, setuid programs, refused file access, permission changes, mounts, deletions, ACL and usermod use.")
+            .risk("the access, delete and perm_mod rules add audit log volume on busy multi-user machines")
+            .refs(r("audit_rules_usergroup_modification_*, audit_rules_sysadmin_actions, audit_rules_time_*, audit_rules_kernel_module_loading_*, audit_rules_login_events_*, audit_rules_session_events", "6.2.3.1-6.2.3.13, 6.2.3.15-6.2.3.19", "UBTU-24-200280-200320, UBTU-24-900250, UBTU-24-900260, UBTU-24-900340, UBTU-24-900350, UBTU-24-500010", "6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19", "6.3.3.1, 6.3.3.3-6.3.3.5, 6.3.3.8, 6.3.3.12, 6.3.3.14, 6.3.3.19", "RHEL-09-654225-654245, RHEL-09-654255, RHEL-09-654075, RHEL-09-654080")),
+        Check::new("log-auditd-config", "auditd keeps logs and acts on a full disk; auditing from boot", C::Logging, High,
+            Custom { detect: crate::security::pro::auditd_conf_detect, fix: Some(crate::security::pro::auditd_conf_fix) },
+            "Audit records are evidence: auditd must not rotate them away or keep running blind when the disk fills, and processes started before auditd must be audited too.")
+            .risk("keep_logs never deletes audit logs; when the disk is nearly full the machine drops to single-user mode")
+            .single()
+            .refs(r("auditd_data_retention_max_log_file_action, auditd_data_retention_space_left_action, auditd_data_retention_admin_space_left_action, auditd_data_disk_full_action, auditd_data_disk_error_action, grub2_audit_argument, grub2_audit_backlog_limit_argument", "6.2.1.3, 6.2.1.4, 6.2.2.1-6.2.2.4", "", "", "", "RHEL-09-212055, RHEL-09-653020-RHEL-09-653070, RHEL-09-653120")),
         Check::new("log-journald-persistent", "Journal kept across reboots", C::Logging, Medium,
             Custom { detect: journald_storage_detect, fix: Some(journald_storage_fix) },
             "With volatile storage, the logs that explain a crash or an intrusion are gone after the next reboot.")
@@ -453,6 +525,31 @@ pub fn all() -> Vec<Check> {
             "New files aren't readable by every user on the system by default. CIS allows 027; the DISA STIGs require 077.")
             .risk("files users create are no longer world-readable; shared directories need group permissions instead")
             .refs(r("accounts_umask_etc_login_defs", "5.4.3.3", "UBTU-24-300030", "5.4.3.3", "5.4.3.3", "RHEL-09-412065")),
+        Check::new("acct-faillock", "Failed logins lock the account (pam_faillock)", C::Accounts, High,
+            Custom { detect: crate::security::pro::faillock_detect, fix: Some(crate::security::pro::faillock_fix) },
+            "Without a lockout, a password can be guessed at the speed of the login service; a few failures should lock the account for a while.")
+            .risk("someone who mistypes their password several times is locked out for 15 minutes; `faillock --user NAME --reset` unlocks")
+            .single()
+            .refs(r("accounts_passwords_pam_faillock_deny, accounts_passwords_pam_faillock_unlock_time, accounts_passwords_pam_faillock_deny_root", "5.3.2.2, 5.3.3.1.1-5.3.3.1.3", "UBTU-24-200610", "", "", "RHEL-09-411075, RHEL-09-411080, RHEL-09-411085, RHEL-09-411090")),
+        Check::new("acct-pwquality", "Password quality, history, no empty passwords", C::Accounts, High,
+            Custom { detect: crate::security::pro::pwquality_detect, fix: Some(crate::security::pro::pwquality_fix) },
+            "Length is what makes a password hard to guess; quality rules keep people from choosing a dictionary word or reusing the last one.")
+            .risk("new passwords must have 14 characters; existing passwords keep working until changed")
+            .refs(r("accounts_password_pam_minlen, accounts_password_pam_difok, accounts_password_pam_maxrepeat, accounts_password_pam_dictcheck, accounts_password_pam_enforce_root, accounts_password_pam_unix_remember, no_empty_passwords", "5.3.3.2.x, 5.3.3.3.x, 5.3.3.4.1", "", "", "", "RHEL-09-611010-RHEL-09-611130")),
+        Check::new("sudo-auth-required", "sudo always asks for a password", C::Accounts, High,
+            Custom { detect: crate::security::pro::sudo_auth_detect, fix: None },
+            "A NOPASSWD rule makes the account's session as good as root: malware running as that user escalates with no prompt.")
+            .refs(r("sudo_remove_nopasswd, sudo_remove_no_authenticate", "5.2.4, 5.2.5", "UBTU-24-300020, UBTU-24-300021", "", "", "")),
+        Check::new("sudo-timeout", "sudo asks again after 15 minutes", C::Accounts, Low,
+            Custom { detect: crate::security::pro::sudo_timeout_detect, fix: Some(crate::security::pro::sudo_timeout_fix) },
+            "A long or endless sudo timestamp lets anything that reaches the terminal later run commands as root without a password.")
+            .refs(r("sudo_require_reauthentication", "5.2.6", "", "", "", "")),
+        Check::new("su-restricted", "su only for root (pam_wheel and an empty group)", C::Accounts, Medium,
+            Custom { detect: crate::security::pro::su_detect, fix: Some(crate::security::pro::su_fix) },
+            "su with someone else's password leaves no record of who did what; limited to an empty group, people use sudo, which logs each command.")
+            .risk("only root can use su; everyone else switches users with sudo")
+            .single()
+            .refs(r("use_pam_wheel_group_for_su", "5.2.7", "", "", "", "")),
         Check::new("acct-tmout", "Idle shells time out after 15 minutes", C::Accounts, Medium,
             Custom { detect: tmout_detect, fix: Some(tmout_fix) },
             "An unattended root shell is an open door; TMOUT closes idle interactive shells.")
@@ -476,6 +573,20 @@ pub fn all() -> Vec<Check> {
             .risk("software that executes code from shared memory can fail with noexec")
             .single()
             .refs(r("mount_option_dev_shm_nodev, mount_option_dev_shm_nosuid, mount_option_dev_shm_noexec", "1.1.2.2.2-1.1.2.2.4", "", "1.1.2.2.2-1.1.2.2.4", "1.1.2.2.2-1.1.2.2.4", "RHEL-09-231110, RHEL-09-231120, RHEL-09-231115")),
+        Check::new("mnt-var-tmp", "/var/tmp mounted nodev,nosuid,noexec", C::Mounts, Medium,
+            Custom { detect: crate::security::pro::var_tmp_detect, fix: Some(crate::security::pro::var_tmp_fix) },
+            "/var/tmp is world-writable and survives reboots: a place to stage tools and setuid binaries unless its mount forbids them.")
+            .risk("installers and build tools that run scripts from /var/tmp fail with noexec")
+            .single()
+            .refs(r("partition_for_var_tmp, mount_option_var_tmp_nodev, mount_option_var_tmp_nosuid, mount_option_var_tmp_noexec", "1.1.2.7", "", "", "", "RHEL-09-231045-RHEL-09-231185")),
+        Check::new("mnt-home", "/home mounted nodev,nosuid", C::Mounts, Medium,
+            Custom { detect: crate::security::pro::home_detect, fix: Some(crate::security::pro::home_fix) },
+            "Users can write to /home, so device files and setuid programs there must be ignored.")
+            .refs(r("partition_for_home, mount_option_home_nodev, mount_option_home_nosuid", "1.1.2.3", "", "", "", "RHEL-09-231045-RHEL-09-231185")),
+        Check::new("mnt-var-log", "/var, /var/log and /var/log/audit with restrictive options", C::Mounts, Low,
+            Custom { detect: crate::security::pro::var_log_detect, fix: Some(crate::security::pro::var_log_fix) },
+            "Separate log file systems keep a log flood from filling the root disk, and nodev,nosuid (noexec for logs) stop them being used to run code.")
+            .refs(r("mount_option_var_nodev, mount_option_var_nosuid, mount_option_var_log_*, mount_option_var_log_audit_*", "1.1.2.4-1.1.2.6", "", "", "", "RHEL-09-231045-RHEL-09-231185")),
         // ------------------------------------------------------------------ boot
         Check::new("boot-grub-password", "Boot loader password", C::Boot, High,
             Custom { detect: grub_pw_detect, fix: None },
@@ -502,6 +613,12 @@ pub fn all() -> Vec<Check> {
             .only(RHEL)
             .refs(r("configure_custom_crypto_policy_cis", "", "", "", "1.6.1", "")),
         // ------------------------------------------------------------------ integrity
+        Check::new("int-aide", "File integrity checking (AIDE)", C::Integrity, High,
+            Custom { detect: crate::security::pro::aide_detect, fix: Some(crate::security::pro::aide_fix) },
+            "AIDE keeps a database of system file hashes and reports what changed: replaced binaries, new setuid files, edited configuration.")
+            .risk("building the first database reads every system file (minutes); after updates run `aide --update`")
+            .single()
+            .refs(r("package_aide_installed, aide_build_database, aide_periodic_cron_checking", "6.3.1-6.3.3", "", "", "", "RHEL-09-651010-RHEL-09-651035").also("ANSSI-BP-028 R76; Lynis FINT-4350")),
         Check::new("preload-file", "No system-wide preload library (/etc/ld.so.preload)", C::Integrity, High,
             Custom { detect: preload_file_detect, fix: Some(preload_file_fix) },
             "glibc loads every library in /etc/ld.so.preload into every program, setuid ones included. It is the classic userland rootkit spot (TeamTNT, Rocke, Hildegard, HiddenWasp); legitimate uses are rare.")

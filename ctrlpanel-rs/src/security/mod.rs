@@ -17,6 +17,9 @@
 pub mod catalog;
 // The detectors and fixes of the Custom checks.
 pub mod checks;
+/// The checks added from the professional-practice research: PAM lockout and password
+/// quality, file integrity, auditd settings, more mounts, cron access, sudo and su, USBGuard.
+pub mod pro;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -173,7 +176,7 @@ impl Category {
             Category::Mounts => "Mounts",
             Category::Boot => "Boot",
             Category::Updates => "Updates",
-            Category::Integrity => "Loader and rootkit indicators",
+            Category::Integrity => "File integrity, loader and rootkit indicators",
         }
     }
 }
@@ -1238,7 +1241,7 @@ pub struct Sshd {
 
 /// OpenSSH's own defaults (sshd_config(5)) for the keywords the checks read. Used only when
 /// `sshd -T` can't run and the files don't set the keyword.
-const SSHD_DEFAULTS: [(&str, &str); 16] = [
+const SSHD_DEFAULTS: [(&str, &str); 19] = [
     ("permitrootlogin", "prohibit-password"),
     ("permitemptypasswords", "no"),
     ("x11forwarding", "no"),
@@ -1255,6 +1258,9 @@ const SSHD_DEFAULTS: [(&str, &str); 16] = [
     ("permituserenvironment", "no"),
     ("passwordauthentication", "yes"),
     ("port", "22"),
+    ("disableforwarding", "no"),
+    ("usepam", "no"),
+    ("banner", "none"),
 ];
 
 /// The OpenSSH server is installed: its configuration or its binary is there.
@@ -1587,7 +1593,7 @@ fn fix_algos(ctx: &Ctx, key: &str, weak: &[&str]) -> Result<Plan, String> {
 // ------------------------------------------------------------------------------- files
 
 /// A group's name from /etc/group (or the number, when no entry has it).
-fn group_name(ctx: &Ctx, gid: u32) -> String {
+pub(crate) fn group_name(ctx: &Ctx, gid: u32) -> String {
     name_of(&ctx.root, "/etc/group", gid)
 }
 
