@@ -250,7 +250,7 @@ in a popup with a button for each of its actions, Edit among them (a row with no
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
-quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest; remembered).
+quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate; remembered).
 `,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
 off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
 `~/.config/ctrlpanel/config`; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each

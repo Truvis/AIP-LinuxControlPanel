@@ -59,12 +59,18 @@ const fn hex(v: u32) -> Color {
 /// RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA), what each colour becomes. Everything is drawn in the
 /// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
 /// view follows without knowing about themes.
-pub const THEMES: [(&str, [Color; 14]); 5] = [
+pub const THEMES: [(&str, [Color; 14]); 8] = [
     ("Night", BASE),
     ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8), hex(0xebebe6)]),
     ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080), hex(0x111111)]),
     ("Amber", [hex(0xffb000), hex(0x8a6100), hex(0xc78a00), hex(0xffcc33), hex(0xff9e40), hex(0xffd27a), hex(0xe0c040), hex(0xff5a36), hex(0xffe066), hex(0x120c02), hex(0x22170a), hex(0x3b2a0c), hex(0x5a4214), hex(0x1a1206)]),
     ("Forest", [hex(0xd6e8d8), hex(0x5f7d67), hex(0x93b19a), hex(0x6fd08c), hex(0xb39ddb), hex(0x7fd6c2), hex(0xa5d86f), hex(0xef6f6c), hex(0xe8c468), hex(0x0f1a14), hex(0x17261d), hex(0x23412e), hex(0x2f4a38), hex(0x132019)]),
+    // deep blue-green water, sea-foam highlights
+    ("Ocean", [hex(0xcfe8ef), hex(0x4f7385), hex(0x7fa3b3), hex(0x38bdf8), hex(0x9f8cf0), hex(0x5eead4), hex(0x86d993), hex(0xff7a85), hex(0xf2c46d), hex(0x081a24), hex(0x0e2533), hex(0x123d55), hex(0x1d4459), hex(0x0b202c)]),
+    // warm dark, rose and peach accents
+    ("Rose", [hex(0xf1dfe3), hex(0x7d6470), hex(0xa98f9b), hex(0xf27ea9), hex(0xc8a2f5), hex(0xf5b48a), hex(0xa8d38b), hex(0xff6b6b), hex(0xf7c873), hex(0x1c1418), hex(0x281c22), hex(0x47283a), hex(0x4a3540), hex(0x22181d)]),
+    // quiet neutral greys, one blue accent
+    ("Slate", [hex(0xd4d7dd), hex(0x6b7079), hex(0x959aa4), hex(0x6ea8fe), hex(0xa99bd8), hex(0x8fbcd4), hex(0x9cc68a), hex(0xe77b7b), hex(0xd8b56a), hex(0x1b1d21), hex(0x24272c), hex(0x343a46), hex(0x3a3e46), hex(0x202226)]),
 ];
 
 thread_local! {

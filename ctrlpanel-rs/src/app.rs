@@ -136,10 +136,10 @@ impl Field {
     }
 
     /// A field that takes one of `choices` (the value starts as given, or the first choice).
-    /// More than six choices, or none, don't fit as options: that is a text field whose hint
+    /// More than ten choices, or none, don't fit as options: that is a text field whose hint
     /// lists them.
     pub fn choice(label: &str, value: &str, choices: &[&str], hint: &str) -> Field {
-        if choices.is_empty() || choices.len() > 6 {
+        if choices.is_empty() || choices.len() > 10 {
             return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
         }
         let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
@@ -1329,7 +1329,7 @@ impl App {
             ("R", "refresh this section"),
             ("?", "this help"),
             ("A", "about ctrlpanel (or click About in the header)"),
-            ("T", "next colour theme (Night, Day, High contrast, Amber, Forest)"),
+            ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
             (",", "settings: theme, animations, the section to open at (or click Settings in the header)"),
             ("q / Ctrl-C", "quit"),
         ] {
@@ -2112,15 +2112,22 @@ impl App {
                     if f.is_check() {
                         let yes = f.value == "yes";
                         let t = format!("  [{}] {}  ", if yes { "x" } else { " " }, if yes { "yes" } else { "no" });
-                        cols.push((0u16, t.chars().count() as u16));
+                        cols.push((1u16, 0u16, t.chars().count() as u16));
                         text.push(Line::from(Span::styled(t, if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) })));
                     } else if !f.choices.is_empty() {
+                        // the options as pills, wrapping onto more rows when they don't fit
                         let mut spans = Vec::new();
-                        let mut x = 0u16;
+                        let (mut x, mut dy) = (0u16, 1u16);
                         for c in &f.choices {
                             let t = format!("  {c}  ");
                             let n = t.chars().count() as u16;
-                            cols.push((x, n));
+                            if x > 0 && (x + n) as usize > box_w {
+                                text.push(Line::from(std::mem::take(&mut spans)));
+                                text.push(Line::from(""));
+                                x = 0;
+                                dy += 2;
+                            }
+                            cols.push((dy, x, n));
                             let style = if *c == f.value { Style::new().fg(BG).bg(if on { ACCENT } else { MUTED }).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) };
                             spans.push(Span::styled(t, style));
                             spans.push(Span::raw(" "));
@@ -2165,8 +2172,10 @@ impl App {
                         break;
                     }
                     hit(Rect { x: body.x, y, width: body.width, height: 2 }, Hit::Field(i));
-                    for (c, (x, n)) in cols.iter().enumerate() {
-                        hit(Rect { x: body.x + x, y: y + 1, width: *n, height: 1 }, Hit::Choice(i, c));
+                    for (c, (dy, x, n)) in cols.iter().enumerate() {
+                        if y + dy < body.y + body.height {
+                            hit(Rect { x: body.x + x, y: y + dy, width: *n, height: 1 }, Hit::Choice(i, c));
+                        }
                     }
                 }
             }
@@ -2378,9 +2387,9 @@ fn hint_actions(hints: &[(&'static str, &'static str)]) -> Vec<(String, KeyCode)
     out
 }
 
-/// Where a form field was drawn: its index, the row of its label, and the columns of its
-/// options on its box row (for clicks).
-type FieldLayout = (usize, u16, Vec<(u16, u16)>);
+/// Where a form field was drawn: its index, the row of its label, and each option's row (from
+/// the label's), column and width (for clicks).
+type FieldLayout = (usize, u16, Vec<(u16, u16, u16)>);
 
 /// The folder for the panel's own settings: $XDG_CONFIG_HOME/ctrlpanel, or ~/.config/ctrlpanel.
 fn config_dir() -> Option<std::path::PathBuf> {
