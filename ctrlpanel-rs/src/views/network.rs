@@ -20,11 +20,13 @@ use crate::ui::*;
 use crate::util::fmt_bytes;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 8] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools"];
+const SUBS: [&str; 9] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes"];
 /// Traffic: which processes use the network and how much, with a drill-down to one's connections.
 const TRAFFIC: usize = 6;
 /// Tools: ping, the route, DNS, a TCP port.
 const TOOLS: usize = 7;
+/// Processes: the tree of processes with sockets (see views::ptree).
+const PROCS: usize = 8;
 
 /// Everything but interface ownership, loaded together in the background.
 struct Data {
@@ -87,6 +89,8 @@ pub struct Network {
     tool_loader: Loader<Vec<String>>,
     /// Tools: the last tool and target, to start the form from.
     tool_last: (String, String),
+    /// Processes: the processes with sockets, as a tree; made when first shown.
+    ptree: Option<crate::views::ptree::ProcTree>,
 }
 
 /// A context for the real system, for the interface plans.
@@ -149,8 +153,8 @@ impl Network {
 
     /// Refill the current sub-view from the loaded data.
     fn rebuild(&mut self) {
-        // Tools shows the last tool's output, set when it finishes
-        if self.sub == TOOLS {
+        // Tools shows the last tool's output, set when it finishes; Processes has its own table
+        if self.sub == TOOLS || self.sub == PROCS {
             return;
         }
         if self.sub == TRAFFIC {
@@ -349,6 +353,9 @@ impl View for Network {
 
     /// Take in finished loads; rules that weren't loaded this time keep their previous value.
     fn poll(&mut self, _sh: &Shared) {
+        if let Some(t) = &mut self.ptree {
+            t.poll();
+        }
         if let Some(out) = self.tool_loader.poll() {
             self.tool_out = out;
             if self.sub == TOOLS {
@@ -382,6 +389,13 @@ impl View for Network {
         if self.sub == TRAFFIC {
             self.sample();
         }
+        // Processes: a new sample every other second
+        if self.sub == PROCS
+            && self.ticks.is_multiple_of(2)
+            && let Some(t) = &mut self.ptree
+        {
+            t.refresh();
+        }
         if self.ticks.is_multiple_of(5) && self.sub < 3 {
             self.activate(sh);
         }
@@ -394,6 +408,12 @@ impl View for Network {
     /// table or text.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
         let body = area;
+        if self.sub == PROCS {
+            if let Some(t) = &mut self.ptree {
+                t.draw(f, body, "Processes on the network: what each listens on and talks to, under what started it");
+            }
+            return;
+        }
         if self.sub == TOOLS {
             let (t, target) = &self.tool_last;
             let title = if self.tool_loader.busy() { format!("{t} {target} {}", spinner()) } else if t.is_empty() { "Tools: ping, the route, DNS, a TCP port (f: run one)".into() } else { format!("{t} {target} (f: run another)") };
@@ -452,6 +472,9 @@ impl View for Network {
     /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.sub == PROCS {
+            return self.ptree.as_mut().and_then(|t| t.key(k)).unwrap_or(Act::None);
+        }
         if self.sub == TOOLS {
             if k.code == KeyCode::Char('f') {
                 let (t, target) = &self.tool_last;
@@ -703,6 +726,10 @@ impl View for Network {
             self.text.set(crate::views::plain(&self.tool_out, FG));
             return Act::None;
         }
+        if i == PROCS {
+            self.ptree.get_or_insert_with(|| crate::views::ptree::ProcTree::new(crate::views::ptree::Scope::Network)).refresh();
+            return Act::None;
+        }
         self.rebuild();
         Act::None
     }
@@ -747,12 +774,16 @@ impl View for Network {
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
             TRAFFIC => vec![("Enter", "its connections")],
             TOOLS => vec![("f", "run a tool")],
+            PROCS => self.ptree.as_ref().map(|t| t.hints()).unwrap_or_default(),
             _ => vec![],
         }
     }
 
     /// The table, for the / filter, in the table sub-views.
     fn table(&mut self) -> Option<&mut TableView> {
+        if self.sub == PROCS {
+            return self.ptree.as_mut().map(|t| &mut t.table);
+        }
         if self.is_table() { Some(&mut self.table) } else { None }
     }
 }

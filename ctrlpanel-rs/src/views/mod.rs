@@ -21,6 +21,8 @@ mod network;
 mod packages;
 // processes with their namespaces, cgroup, capabilities, seccomp and open files; signals
 pub(crate) mod processes;
+// The process tree shared by Processes, Network and the apps.
+pub(crate) mod ptree;
 // the hardening audit, its fixes, and the change history with rollback
 mod security;
 // Security > Certificates.

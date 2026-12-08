@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 use crate::app::{Act, Loader, Shared, View};
 use crate::fsys::Root;
@@ -67,18 +67,18 @@ pub struct AppView {
     loader: Loader<Data>,
     /// What was loaded last.
     data: Option<Data>,
-    /// Processes: samples over time, and the sampler running in the background.
-    procs: crate::sys::proctree::Tracker,
-    /// Takes the samples for `procs` in the background.
-    ploader: Loader<Vec<crate::sys::proctree::Sample>>,
-    /// User names by uid, for the Processes table.
-    users: std::collections::HashMap<u32, String>,
+    /// Processes: the app's processes as a tree (see views::ptree).
+    ptree: crate::views::ptree::ProcTree,
+
 }
 
 impl AppView {
     /// A section for a newly discovered app, nothing loaded yet.
     pub fn new(app: App) -> AppView {
-        AppView { app, sub: 0, table: TableView::default(), text: TextPane::default(), loader: Loader::default(), data: None, procs: Default::default(), ploader: Loader::default(), users: Default::default() }
+        // the Processes tab: this app's processes (its units' cgroups), as a tree
+        let a = app.clone();
+        let ptree = crate::views::ptree::ProcTree::new(crate::views::ptree::Scope::Pids(std::sync::Arc::new(move || apps::app_pids(&a))));
+        AppView { app, sub: 0, table: TableView::default(), text: TextPane::default(), loader: Loader::default(), data: None, ptree }
     }
 
     /// Where `n` puts a new file: the selected file's directory if it is one of the app's,
@@ -91,71 +91,14 @@ impl AppView {
             .unwrap_or_default()
     }
 
-    /// Start a sample of the app's processes unless one is running.
-    fn sample(&mut self) {
-        if self.ploader.busy() {
-            return;
-        }
-        let app = self.app.clone();
-        self.ploader.start(move || crate::sys::proctree::sample(&apps::app_pids(&app)));
-    }
-
-    /// The Processes table: the tree, with each process's activity.
-    fn proc_rows(&self) -> Vec<TRow> {
-        use crate::sys::traffic::fmt_rate;
-        self.procs
-            .rows
-            .iter()
-            .map(|r| {
-                let s = &r.s;
-                let user = self.users.get(&s.uid).cloned().unwrap_or_else(|| s.uid.to_string());
-                let (fds, socks) = s.fds.map_or(("?".to_string(), "?".to_string()), |(f, k)| (f.to_string(), k.to_string()));
-                TRow::new(
-                    s.pid.to_string(),
-                    vec![
-                        s.pid.to_string(),
-                        user,
-                        format!("{:.1}", r.cpu),
-                        fmt_bytes(s.rss),
-                        s.threads.to_string(),
-                        fmt_rate(r.read_rate),
-                        fmt_rate(r.write_rate),
-                        fds,
-                        socks,
-                        s.state.to_string(),
-                        crate::sys::proctree::tree_label(r),
-                    ],
-                )
-                .color(0, MUTED)
-                .color(2, if r.cpu >= 50.0 { YELLOW } else if r.cpu >= 1.0 { CYAN } else { FG })
-                .color(5, GREEN)
-                .color(6, YELLOW)
-                .color(10, if r.depth == 0 { FG } else { MUTED })
-            })
-            .collect()
-    }
-
-    /// A process's details: what the Processes section shows (signs aside), then its raw
-    /// /proc files.
-    fn proc_detail(&self, pid: i32) -> Act {
-        let mut lines = crate::views::processes::detail_lines(pid);
-        for (h, body) in crate::sys::proctree::raw(pid) {
-            lines.push(Line::from(""));
-            lines.push(heading(&h));
-            lines.extend(body.into_iter().map(|l| Line::from(Span::styled(format!("  {l}"), fg(FG)))));
-        }
-        let comm = self.procs.rows.iter().find(|r| r.s.pid == pid).map(|r| r.s.comm.clone()).unwrap_or_default();
-        Act::Detail(format!("{}: {comm} (process {pid})", self.app.title), lines)
-    }
-
     /// Offer to signal the selected process (as the Processes section does).
     fn signal(&self, sig: i32, name: &str) -> Act {
-        let Some(pid) = self.table.selected().and_then(|r| r.key.parse::<i32>().ok()) else { return Act::None };
+        let Some(pid) = self.ptree.selected_pid() else { return Act::None };
         if pid <= 1 || pid == std::process::id() as i32 {
             return Act::warn("refusing to signal PID 1 or ctrlpanel itself");
         }
-        let Some(r) = self.procs.rows.iter().find(|r| r.s.pid == pid) else { return Act::None };
-        let plan = crate::engine::Plan::new(format!("Send {name} to process {pid} ({})", self.app.title), "apps").step(crate::engine::Step::Signal { pid, sig, label: crate::util::ellipsize(&r.s.cmd, 60), start: r.s.start });
+        let Some(r) = self.ptree.sample_of(pid) else { return Act::None };
+        let plan = crate::engine::Plan::new(format!("Send {name} to process {pid} ({})", self.app.title), "apps").step(crate::engine::Step::Signal { pid, sig, label: crate::util::ellipsize(&r.cmd, 60), start: r.start });
         Act::Confirm(plan)
     }
 
@@ -358,13 +301,7 @@ impl View for AppView {
 
     /// Take in a finished load, with the rediscovered app replacing the old one.
     fn poll(&mut self, _sh: &Shared) {
-        if let Some(samples) = self.ploader.poll() {
-            self.procs.update(samples, std::time::Instant::now());
-            if self.sub == PROCS {
-                let rows = self.proc_rows();
-                self.table.set_rows(rows);
-            }
-        }
+        self.ptree.poll();
         if let Some(mut d) = self.loader.poll() {
             if let Some(a) = d.app.take() {
                 self.app = a;
@@ -388,19 +325,7 @@ impl View for AppView {
                 let title = format!("{}: configuration files (Enter: view  e: edit  n: new file  x: remove  t: on/off  c: check)", self.app.title);
                 self.table.render(f, body, &title, &["STATE", "FILE", "SIZE", "NOTE"], &[Constraint::Length(9), Constraint::Min(30), Constraint::Length(9), Constraint::Length(28)], true)
             }
-            PROCS => {
-                let n = self.procs.rows.len();
-                let wait = if self.procs.rated() { String::new() } else { format!(" {}", spinner()) };
-                let title = format!("{}: {n} processes, live (Enter: everything about one · x TERM · K KILL · H HUP){wait}", self.app.title);
-                self.table.render(
-                    f,
-                    body,
-                    &title,
-                    &["PID", "USER", "CPU%", "MEM", "THR", "READ/S", "WRITE/S", "FDS", "SOCK", "S", "PROCESS TREE"],
-                    &[Constraint::Length(8), Constraint::Length(10), Constraint::Length(6), Constraint::Length(9), Constraint::Length(4), Constraint::Length(10), Constraint::Length(10), Constraint::Length(5), Constraint::Length(5), Constraint::Length(2), Constraint::Min(20)],
-                    true,
-                )
-            }
+            PROCS => self.ptree.draw(f, body, &format!("{}: its processes", self.app.title)),
             s => self.text.render(f, body, &format!("{}: {}", self.app.title, SUBS[s]), true),
         }
     }
@@ -409,10 +334,7 @@ impl View for AppView {
     /// e edits it, n makes a new one, x removes one, t turns a site, conf or module on or off.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         match k.code {
-            KeyCode::Enter if self.sub == PROCS => match self.table.selected().and_then(|r| r.key.parse::<i32>().ok()) {
-                Some(pid) => self.proc_detail(pid),
-                None => Act::info("no process of this app is running"),
-            },
+            _ if self.sub == PROCS && !matches!(k.code, KeyCode::Char('x' | 'K' | 'H' | 'c' | 'r')) => self.ptree.key(k).unwrap_or(Act::None),
             KeyCode::Char('x') if self.sub == PROCS => self.signal(libc::SIGTERM, "SIGTERM (ask to exit)"),
             KeyCode::Char('K') if self.sub == PROCS => self.signal(libc::SIGKILL, "SIGKILL (end at once)"),
             KeyCode::Char('H') if self.sub == PROCS => self.signal(libc::SIGHUP, "SIGHUP (reload, for most daemons)"),
@@ -448,7 +370,7 @@ impl View for AppView {
                 None => Act::None,
             },
             code => {
-                if self.sub == CONFIG || self.sub == PROCS {
+                if self.sub == CONFIG {
                     self.table.nav(code);
                 } else {
                     self.text.nav(code);
@@ -495,12 +417,7 @@ impl View for AppView {
         self.table = TableView::default();
         self.text = TextPane::default();
         if i == PROCS {
-            if self.users.is_empty() {
-                self.users = crate::sys::proc::user_names();
-            }
-            self.sample();
-            let rows = self.proc_rows();
-            self.table.set_rows(rows);
+            self.ptree.refresh();
             return Act::None;
         }
         self.rebuild();
@@ -510,14 +427,16 @@ impl View for AppView {
     /// Processes: a new sample each second while shown.
     fn tick(&mut self, _sh: &Shared) {
         if self.sub == PROCS {
-            self.sample();
+            self.ptree.refresh();
         }
     }
 
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.sub == PROCS {
-            vec![("Enter", "everything about it"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP")]
+            let mut h = self.ptree.hints();
+            h.extend([("x", "TERM"), ("K", "KILL"), ("H", "HUP")]);
+            h
         } else if self.sub == CONFIG {
             vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]
         } else {
@@ -527,7 +446,11 @@ impl View for AppView {
 
     /// The file table, for the / filter, in Config.
     fn table(&mut self) -> Option<&mut TableView> {
-        if self.sub == CONFIG || self.sub == PROCS { Some(&mut self.table) } else { None }
+        match self.sub {
+            CONFIG => Some(&mut self.table),
+            PROCS => Some(&mut self.ptree.table),
+            _ => None,
+        }
     }
 }
 
