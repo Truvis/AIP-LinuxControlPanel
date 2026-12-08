@@ -670,7 +670,8 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `←` `→` (or click a tab) | previous, next tab of a section (`v` too) |
 | `/` (or click the filter box) | filter the current list; Esc clears |
 | `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
-| `Enter` (or double-click a row) | details |
+| `Enter` (or double-click a row) | details, with a button for each of the row's actions |
+| `e` where offered | edit the file in the panel's editor (Ctrl-S saves to a preview, F2 opens `$EDITOR`, Esc closes) |
 | `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
 | `,` (or click Settings) | Settings: colour theme, animations, the section to open at (saved in `~/.config/ctrlpanel/config`) |
 | `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |

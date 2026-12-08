@@ -18,6 +18,8 @@ mod app;
 mod cleanup;
 // Editing a file in the user's editor, the way sudoedit does it.
 mod editor;
+// The inline editor's text buffer (cursor, keys, scrolling).
+mod textedit;
 // Which distribution family this is, and what differs between the families.
 mod distro;
 // Plans: preview, apply, roll back, and the change history.
