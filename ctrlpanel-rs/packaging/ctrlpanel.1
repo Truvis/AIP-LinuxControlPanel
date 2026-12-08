@@ -523,7 +523,42 @@ Processes flags processes that hide what they are (a user process named like a k
 thread, a program running from memory, a temporary directory or a deleted file, raw or
 packet sockets);
 .B f
-shows only those. Startup marks items whose command runs from a temporary or hidden
+shows only those;
+.B p
+sets a process's nice value, scheduling policy, I/O class, CPUs, OOM adjustment and
+open\-files limit (each undone by the old value),
+.BR z " and " c
+freeze and resume it, and
+.B s
+sends any signal.
+A popup lists the files its text refers to (scripts on a command line, include lines);
+.B Tab
+picks one,
+.B Enter
+opens it on top, and
+.B Esc
+goes back one level.
+A table wider than its pane scrolls by whole columns with the Right and Left arrows,
+Shift and the wheel, or the bar on its bottom edge.
+The Dashboard's
+.B b
+reboots or powers off, now or at a time (rolling a scheduled one back cancels it), and
+.B r
+restarts the services still running replaced libraries.
+Services edits a unit file
+.RB ( u )
+or its override drop\-in
+.RB ( o );
+saving a file that a running service reads offers to restart it.
+Users sets a password by handing the terminal to
+.BR passwd (1)
+.RB ( p ),
+changes password aging and expiry
+.RB ( e ),
+resets failed logins
+.RB ( F ),
+and adds, removes and fixes the permissions of SSH keys.
+Startup marks items whose command runs from a temporary or hidden
 directory, downloads and runs something, decodes base64 or looks like a reverse shell.
 Logs shows where logs go and what is logged: the journal and its settings, the syslog
 daemon and its rules, auditd and its rules, every log file with what writes it, and which
