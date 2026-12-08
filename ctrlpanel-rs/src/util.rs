@@ -129,7 +129,9 @@ pub fn run_timeout(argv: &[&str], timeout: Duration) -> Output {
     //   `less` when they think a human is reading.
     // - DEBIAN_FRONTEND=noninteractive: apt and dpkg never open a debconf dialog; they take the
     //   default answers instead of waiting on a closed stdin.
-    let spawned = Command::new(argv[0])
+    // found the way `which` finds it (PATH, then the sbin and bin directories), so a program
+    // `which` reports is one that runs, under a reduced PATH (sudo's secure_path) too
+    let spawned = Command::new(bin_path(argv[0]))
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -205,10 +207,9 @@ pub fn run_timeout(argv: &[&str], timeout: Duration) -> Output {
 /// non-root shells on Debian don't put /usr/sbin and /sbin on PATH, where most
 /// administration tools live.
 pub fn which(cmd: &str) -> bool {
-    let path = std::env::var("PATH").unwrap_or_default();
-    path.split(':')
-        .chain(["/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/bin", "/bin"])
-        .any(|dir| is_executable(&Path::new(dir).join(cmd)))
+    // the same search run() uses, so what is reported installed is what runs
+    let p = bin_path(cmd);
+    p.contains('/') && is_executable(Path::new(&p))
 }
 
 /// Absolute path of `cmd` from PATH or the sbin directories, or `cmd` unchanged if not found.

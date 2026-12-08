@@ -59,6 +59,8 @@ pub fn interfaces() -> Vec<Iface> {
                 Iface { name: s("ifname"), state: s("operstate"), mac: s("address"), mtu: s("mtu"), addrs, ..Default::default() }
             })
             .collect(),
+        // without ip at all: sysfs and getifaddrs(3), which ask the kernel directly
+        _ if !crate::util::which("ip") => interfaces_sys(),
         _ => interfaces_text(),
     };
     for i in &mut list {
@@ -103,6 +105,71 @@ fn interfaces_text() -> Vec<Iface> {
         }
     }
     by_name
+}
+
+/// The interfaces without the ip command: names, state, MAC and MTU from /sys/class/net, and the
+/// addresses from getifaddrs(3) (netmasks turned into prefix lengths).
+fn interfaces_sys() -> Vec<Iface> {
+    let mut list: Vec<Iface> = std::fs::read_dir("/sys/class/net")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let f = |x: &str| read_trim(&format!("/sys/class/net/{name}/{x}"));
+            Iface { state: f("operstate").to_uppercase(), mac: f("address"), mtu: f("mtu"), name: sanitize(&name), ..Default::default() }
+        })
+        .collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    for (name, addr) in getifaddrs() {
+        if let Some(i) = list.iter_mut().find(|i| i.name == name) {
+            i.addrs.push(addr);
+        }
+    }
+    list
+}
+
+/// Every interface address as (interface, "address/prefix"), from getifaddrs(3).
+fn getifaddrs() -> Vec<(String, String)> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list it allocates; it is walked read-only below and
+    // freed once with freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return out;
+    }
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a node of the list getifaddrs returned, not yet freed.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: ifa_name is a NUL-terminated string owned by the list.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+        // SAFETY: ifa_addr is non-null; its family says which sockaddr it is.
+        let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+        // prefix length: the number of 1 bits in the netmask
+        let bits = |mask: &[u8]| mask.iter().map(|b| b.count_ones()).sum::<u32>();
+        if family == libc::AF_INET {
+            // SAFETY: an AF_INET address is a sockaddr_in, and so is its netmask when present.
+            let a = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr));
+            let prefix = if ifa.ifa_netmask.is_null() { 32 } else { bits(&unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) }.sin_addr.s_addr.to_ne_bytes()) };
+            out.push((name, format!("{ip}/{prefix}")));
+        } else if family == libc::AF_INET6 {
+            // SAFETY: an AF_INET6 address is a sockaddr_in6, and so is its netmask when present.
+            let a = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+            let ip = Ipv6Addr::from(a.sin6_addr.s6_addr);
+            let prefix = if ifa.ifa_netmask.is_null() { 128 } else { bits(&unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in6) }.sin6_addr.s6_addr) };
+            out.push((name, format!("{ip}/{prefix}")));
+        }
+    }
+    // SAFETY: `head` came from getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    out
 }
 
 /// IPv4 then IPv6 routes, one line each in `ip route` style (destination, via, dev, proto,
@@ -244,4 +311,17 @@ impl IfEmpty for String {
 /// Per-interface rx/tx byte totals, for throughput deltas.
 pub fn counters() -> HashMap<String, (u64, u64)> {
     proc::net_counters().into_iter().map(|(n, r, t)| (n, (r, t))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without the ip command: loopback from sysfs, with 127.0.0.1/8 from getifaddrs.
+    #[test]
+    fn interfaces_without_ip() {
+        let l = interfaces_sys();
+        let lo = l.iter().find(|i| i.name == "lo").expect("every Linux machine has lo");
+        assert!(lo.addrs.iter().any(|a| a == "127.0.0.1/8"), "{:?}", lo.addrs);
+    }
 }
