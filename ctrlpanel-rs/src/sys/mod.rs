@@ -32,6 +32,8 @@ pub mod traffic;
 pub mod sysctl_docs;
 // Reboot and power off, now or scheduled; whether a reboot or a service restart is needed.
 pub mod power;
+// The public keys that may log in to each account: list, add, remove, fix permissions.
+pub mod sshkeys;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

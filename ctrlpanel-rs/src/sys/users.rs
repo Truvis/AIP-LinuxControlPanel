@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::util::{read, run, sanitize, sanitize_lines, which};
+use crate::util::{read, run, sanitize, sanitize_lines};
 
 /// One account, as the Users view lists it.
 #[derive(Clone, Debug, Default)]
@@ -156,54 +156,6 @@ pub fn sudoers() -> Vec<String> {
                 }
             }
             Err(e) => out.push(format!("== {f}: {} (root needed)", e.kind())),
-        }
-    }
-    out
-}
-
-/// One authorized_keys file.
-#[derive(Clone, Debug, Default)]
-pub struct KeyFile {
-    /// The account it belongs to.
-    pub user: String,
-    /// Where it is.
-    pub path: String,
-    /// A fingerprint per key (ssh-keygen -l), or the shortened lines when ssh-keygen isn't
-    /// installed; then the option prefixes, if any.
-    pub keys: Vec<String>,
-    /// Why it couldn't be read.
-    pub error: Option<String>,
-}
-
-/// The authorized_keys and authorized_keys2 files (sshd's default AuthorizedKeysFile) of root
-/// and the human accounts. Other AuthorizedKeysFile locations aren't looked at.
-pub fn authorized_keys(accts: &[Account]) -> Vec<KeyFile> {
-    let mut out = Vec::new();
-    for a in accts.iter().filter(|a| a.human || a.uid == 0) {
-        for name in ["authorized_keys", "authorized_keys2"] {
-            let path = format!("{}/.ssh/{name}", a.home);
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let fp = if which("ssh-keygen") { run(&["ssh-keygen", "-lf", &path]).out } else { String::new() };
-                    let mut keys: Vec<String> = fp.lines().map(sanitize).collect();
-                    // A line that doesn't start with a key type starts with options (from="...",
-                    // command="..."), which change what the key may do: they are shown on their own.
-                    let options: Vec<String> = text
-                        .lines()
-                        .filter(|l| !l.trim().is_empty() && !l.starts_with('#') && !l.starts_with("ssh-") && !l.starts_with("ecdsa-") && !l.starts_with("sk-"))
-                        .map(|l| format!("  options: {}", sanitize(&crate::util::ellipsize(l, 80))))
-                        .collect();
-                    if keys.is_empty() {
-                        keys = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).map(|l| sanitize(&crate::util::ellipsize(l, 60))).collect();
-                    }
-                    keys.extend(options);
-                    out.push(KeyFile { user: a.name.clone(), path: sanitize(&path), keys, error: None });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    out.push(KeyFile { user: a.name.clone(), path: sanitize(&path), keys: vec![], error: Some("permission denied (root needed)".into()) });
-                }
-                Err(_) => {}
-            }
         }
     }
     out
