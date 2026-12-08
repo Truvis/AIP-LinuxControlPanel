@@ -15,7 +15,7 @@ mod network;
 // updates (security ones flagged), installed packages, search, install and remove
 mod packages;
 // processes with their namespaces, cgroup, capabilities, seccomp and open files; signals
-mod processes;
+pub(crate) mod processes;
 // the hardening audit, its fixes, and the change history with rollback
 mod security;
 // systemd services, timers and sockets

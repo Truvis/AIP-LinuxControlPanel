@@ -920,10 +920,9 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
     apps
 }
 
-/// Listening sockets of an app's processes ("tcp 0.0.0.0:80"). A process belongs to the app
-/// when /proc/PID/cgroup puts it in one of the app's units, which works on cgroup v2, on v1
-/// (the name=systemd hierarchy) and inside containers whose /sys/fs/cgroup is a different view.
-pub fn ports(app: &App) -> Vec<String> {
+/// The processes of an app: those whose /proc/PID/cgroup puts them in one of the app's units'
+/// cgroups, or in one below it.
+pub fn app_pids(app: &App) -> BTreeSet<i32> {
     let groups: Vec<&str> = app.units.iter().map(|u| u.cgroup.as_str()).filter(|c| !c.is_empty()).collect();
     let mut pids = BTreeSet::new();
     if !groups.is_empty() {
@@ -937,6 +936,14 @@ pub fn ports(app: &App) -> Vec<String> {
             }
         }
     }
+    pids
+}
+
+/// Listening sockets of an app's processes ("tcp 0.0.0.0:80"). A process belongs to the app
+/// when /proc/PID/cgroup puts it in one of the app's units, which works on cgroup v2, on v1
+/// (the name=systemd hierarchy) and inside containers whose /sys/fs/cgroup is a different view.
+pub fn ports(app: &App) -> Vec<String> {
+    let pids = app_pids(app);
     let mut inodes = BTreeSet::new();
     // each socket a process holds is an fd link to `socket:[INODE]` (proc_pid_fd(5)); another
     // user's fds need root to read, so an unprivileged run sees fewer ports

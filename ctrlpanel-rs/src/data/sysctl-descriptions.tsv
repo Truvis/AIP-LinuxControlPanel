@@ -1,0 +1,636 @@
+abi.vsyscall32	Map a vDSO page into 32-bit processes (x86)	https://docs.kernel.org/admin-guide/sysctl/abi.html#vsyscall32-x86
+fs.aio-max-nr	Maximum number of asynchronous I/O requests allowed system-wide	https://docs.kernel.org/admin-guide/sysctl/fs.html#aio-nr-aio-max-nr
+fs.aio-nr	Current number of asynchronous I/O requests in use system-wide (read only)	https://docs.kernel.org/admin-guide/sysctl/fs.html#aio-nr-aio-max-nr
+fs.dentry-negative	Always delete the dentry of a removed file instead of keeping it as a negative entry	https://docs.kernel.org/admin-guide/sysctl/fs.html#dentry-negative
+fs.dentry-state	Directory entry cache statistics: total, unused, negative and others (read only)	https://docs.kernel.org/admin-guide/sysctl/fs.html#dentry-state
+fs.epoll.max_user_watches	Maximum number of files each user may watch through epoll	https://docs.kernel.org/admin-guide/sysctl/fs.html#max-user-watches
+fs.file-max	Maximum number of open file handles the kernel will allocate system-wide	https://docs.kernel.org/admin-guide/sysctl/fs.html#file-max-file-nr
+fs.file-nr	Allocated file handles, free handles (always 0) and the maximum (read only)	https://docs.kernel.org/admin-guide/sysctl/fs.html#file-max-file-nr
+fs.fuse.default_request_timeout	Seconds a FUSE server has to answer a request when it set no timeout (0 is none)	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-fuse-configuration-options-for-fuse-filesystems
+fs.fuse.max_pages_limit	Maximum number of pages FUSE may use to service a single request	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-fuse-configuration-options-for-fuse-filesystems
+fs.fuse.max_request_timeout	Upper limit in seconds on any FUSE request timeout (0 is no limit)	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-fuse-configuration-options-for-fuse-filesystems
+fs.inode-nr	Number of allocated inodes and free inodes (read only)	https://docs.kernel.org/admin-guide/sysctl/fs.html#inode-nr-inode-state
+fs.inode-state	Allocated inodes, free inodes and a pruning flag (read only)	https://docs.kernel.org/admin-guide/sysctl/fs.html#inode-nr-inode-state
+fs.mount-max	Maximum number of mounts allowed in a mount namespace	https://docs.kernel.org/admin-guide/sysctl/fs.html#mount-max
+fs.mqueue.msg_default	Default message capacity of a POSIX queue created without attributes	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-mqueue-posix-message-queues-filesystem
+fs.mqueue.msg_max	Maximum number of messages a POSIX message queue can hold	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-mqueue-posix-message-queues-filesystem
+fs.mqueue.msgsize_default	Default maximum message size of a POSIX queue created without attributes	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-mqueue-posix-message-queues-filesystem
+fs.mqueue.msgsize_max	Maximum size in bytes of a POSIX message queue message	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-mqueue-posix-message-queues-filesystem
+fs.mqueue.queues_max	Maximum number of POSIX message queues on the system	https://docs.kernel.org/admin-guide/sysctl/fs.html#proc-sys-fs-mqueue-posix-message-queues-filesystem
+fs.nr_open	Maximum number of file descriptors a single process can open	https://docs.kernel.org/admin-guide/sysctl/fs.html#nr-open
+fs.overflowgid	GID written to 16-bit filesystems when the real GID does not fit	https://docs.kernel.org/admin-guide/sysctl/fs.html#overflowgid-overflowuid
+fs.overflowuid	UID written to 16-bit filesystems when the real UID does not fit	https://docs.kernel.org/admin-guide/sysctl/fs.html#overflowgid-overflowuid
+fs.pipe-user-pages-hard	Total pipe pages an unprivileged user may hold before new pipes fail (0 is no limit)	https://docs.kernel.org/admin-guide/sysctl/fs.html#pipe-user-pages-hard
+fs.pipe-user-pages-soft	Pipe pages an unprivileged user may hold before new pipes shrink to two pages	https://docs.kernel.org/admin-guide/sysctl/fs.html#pipe-user-pages-soft
+fs.protected_fifos	Block O_CREAT opens of other users' FIFOs in sticky writable directories	https://docs.kernel.org/admin-guide/sysctl/fs.html#protected-fifos
+fs.protected_hardlinks	Only let users hardlink files they own or can read and write	https://docs.kernel.org/admin-guide/sysctl/fs.html#protected-hardlinks
+fs.protected_regular	Block O_CREAT opens of other users' regular files in sticky writable directories	https://docs.kernel.org/admin-guide/sysctl/fs.html#protected-regular
+fs.protected_symlinks	Restrict following symlinks in sticky world-writable directories like /tmp	https://docs.kernel.org/admin-guide/sysctl/fs.html#protected-symlinks
+fs.suid_dumpable	Core dumps for setuid programs: 0 none, 1 always (insecure), 2 root-only safe mode	https://docs.kernel.org/admin-guide/sysctl/fs.html#suid-dumpable
+kernel.acct	Free-space thresholds (resume %, suspend %, check seconds) for BSD process accounting	https://docs.kernel.org/admin-guide/sysctl/kernel.html#acct
+kernel.acpi_video_flags	Bit flags selecting how video is restored when resuming from ACPI S3 sleep	https://docs.kernel.org/admin-guide/sysctl/kernel.html#acpi-video-flags
+kernel.arch	Machine hardware architecture name, as reported by uname -m	https://docs.kernel.org/admin-guide/sysctl/kernel.html#arch
+kernel.auto_msgmni	Obsolete; has no effect and always reads 0	https://docs.kernel.org/admin-guide/sysctl/kernel.html#auto-msgmni
+kernel.bootloader_type	Encoded type and version of the bootloader that started the kernel (x86 only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#bootloader-type-x86-only
+kernel.bootloader_version	Full version number reported by the bootloader that started the kernel (x86 only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#bootloader-version-x86-only
+kernel.bpf_stats_enabled	Collect run count and run time statistics for BPF programs, at a small speed cost	https://docs.kernel.org/admin-guide/sysctl/kernel.html#bpf-stats-enabled
+kernel.cad_pid	PID of the process that is signaled when Ctrl-Alt-Del or a reboot request occurs	https://docs.kernel.org/admin-guide/sysctl/kernel.html#cad-pid
+kernel.cap_last_cap	Highest capability number supported by the running kernel (read only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#cap-last-cap
+kernel.core_pattern	Template for core dump file names, or a pipe to a helper program if it starts with |	https://docs.kernel.org/admin-guide/sysctl/kernel.html#core-pattern
+kernel.core_pipe_limit	How many crashing processes may be piped to a core helper at once (0 means no limit)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#core-pipe-limit
+kernel.core_sort_vma	Write memory areas into core dumps from smallest to largest instead of by address	https://docs.kernel.org/admin-guide/sysctl/kernel.html#core-sort-vma
+kernel.core_uses_pid	Append the process ID to core dump file names when the pattern lacks %p	https://docs.kernel.org/admin-guide/sysctl/kernel.html#core-uses-pid
+kernel.ctrl-alt-del	0 passes Ctrl-Alt-Del to init for a clean reboot; nonzero reboots immediately	https://docs.kernel.org/admin-guide/sysctl/kernel.html#ctrl-alt-del
+kernel.dmesg_restrict	Require CAP_SYSLOG for reading the kernel log with dmesg	https://docs.kernel.org/admin-guide/sysctl/kernel.html#dmesg-restrict
+kernel.domainname	NIS/YP domain name of the system	https://docs.kernel.org/admin-guide/sysctl/kernel.html#domainname-hostname
+kernel.firmware_config.force_sysfs_fallback	Always use the sysfs fallback mechanism when loading firmware	https://docs.kernel.org/admin-guide/sysctl/kernel.html#firmware-config
+kernel.firmware_config.ignore_sysfs_fallback	Never use the sysfs fallback mechanism when loading firmware	https://docs.kernel.org/admin-guide/sysctl/kernel.html#firmware-config
+kernel.ftrace_dump_on_oops	Dump ftrace buffers to the console when an oops or panic occurs	https://docs.kernel.org/admin-guide/sysctl/kernel.html#ftrace-dump-on-oops
+kernel.ftrace_enabled	Globally enable or disable the ftrace function tracer	https://docs.kernel.org/admin-guide/sysctl/kernel.html#ftrace-enabled-stack-tracer-enabled
+kernel.hardlockup_all_cpu_backtrace	Dump stack traces of all CPUs when a hard lockup is detected	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hardlockup-all-cpu-backtrace
+kernel.hardlockup_panic	Panic the kernel when a hard lockup is detected	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hardlockup-panic
+kernel.hardlockup_sys_info	Comma-separated list of extra system info to dump on a hard lockup	https://docs.kernel.org/admin-guide/sysctl/kernel.html#softlockup-sys-info-hardlockup-sys-info
+kernel.hostname	Host name of the system	https://docs.kernel.org/admin-guide/sysctl/kernel.html#domainname-hostname
+kernel.hotplug	Path of the legacy uevent helper program run on hotplug events (often empty)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hotplug
+kernel.hung_task_all_cpu_backtrace	Dump stack traces of all CPUs when a hung task is detected	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-all-cpu-backtrace
+kernel.hung_task_check_count	Maximum number of tasks examined by the hung task detector	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-check-count
+kernel.hung_task_check_interval_secs	Interval between hung task checks in seconds (0 uses the timeout value)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-check-interval-secs
+kernel.hung_task_detect_count	Count of hung tasks detected since boot; write 0 to reset it	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-detect-count
+kernel.hung_task_panic	Panic when this many hung tasks are found in one scan (0 disables)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-panic
+kernel.hung_task_sys_info	Comma-separated list of extra system info to dump when a hung task is detected	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-sys-info
+kernel.hung_task_timeout_secs	Seconds a task may sit in D state before a hung task warning (0 disables)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-timeout-secs
+kernel.hung_task_warnings	Maximum number of hung task warnings to print (-1 means unlimited)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hung-task-warnings
+kernel.hyperv_record_panic_msg	Send kernel log data from a panic to the Hyper-V host	https://docs.kernel.org/admin-guide/sysctl/kernel.html#hyperv-record-panic-msg
+kernel.ignore-unaligned-usertrap	Log only the first unaligned access trap per process instead of every one	https://docs.kernel.org/admin-guide/sysctl/kernel.html#ignore-unaligned-usertrap
+kernel.io_uring_disabled	Restrict creation of io_uring instances: 0 allow, 1 limit to a group, 2 deny all	https://docs.kernel.org/admin-guide/sysctl/kernel.html#io-uring-disabled
+kernel.io_uring_group	Group allowed to create io_uring instances when io_uring_disabled is 1	https://docs.kernel.org/admin-guide/sysctl/kernel.html#io-uring-group
+kernel.kernel_sys_info	Default list of extra system info dumped when kernel code requests a system report	https://docs.kernel.org/admin-guide/sysctl/kernel.html#kernel-sys-info
+kernel.kexec_load_disabled	Permanently disable the kexec_load and kexec_file_load syscalls once set to 1	https://docs.kernel.org/admin-guide/sysctl/kernel.html#kexec-load-disabled
+kernel.kexec_load_limit_panic	Remaining number of times a crash kernel image may be loaded (-1 is unlimited)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#kexec-load-limit-panic
+kernel.kexec_load_limit_reboot	Remaining number of times a normal kexec image may be loaded (-1 is unlimited)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#kexec-load-limit-reboot
+kernel.kptr_restrict	Hide kernel addresses shown in /proc and elsewhere: 0 hashed, 1 or 2 zeroed	https://docs.kernel.org/admin-guide/sysctl/kernel.html#kptr-restrict
+kernel.max_rcu_stall_to_panic	Number of RCU stalls allowed before panicking when panic_on_rcu_stall is set	https://docs.kernel.org/admin-guide/sysctl/kernel.html#max-rcu-stall-to-panic
+kernel.modprobe	Path of the helper run to auto-load kernel modules; empty disables auto-loading	https://docs.kernel.org/admin-guide/sysctl/kernel.html#modprobe
+kernel.modules_disabled	Permanently block loading and unloading of kernel modules once set to 1	https://docs.kernel.org/admin-guide/sysctl/kernel.html#modules-disabled
+kernel.msg_next_id	Requested ID for the next System V message queue (-1 for automatic)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#msg-next-id-sem-next-id-and-shm-next-id-system-v-ipc
+kernel.msgmax	Maximum size in bytes of a single System V IPC message	https://docs.kernel.org/admin-guide/sysctl/kernel.html#msgmax-msgmnb-and-msgmni
+kernel.msgmnb	Maximum total size in bytes of a System V IPC message queue	https://docs.kernel.org/admin-guide/sysctl/kernel.html#msgmax-msgmnb-and-msgmni
+kernel.msgmni	Maximum number of System V IPC message queues	https://docs.kernel.org/admin-guide/sysctl/kernel.html#msgmax-msgmnb-and-msgmni
+kernel.ngroups_max	Maximum number of supplementary groups a process can have (read only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#ngroups-max
+kernel.nmi_watchdog	Enable the NMI watchdog, which detects hard lockups	https://docs.kernel.org/admin-guide/sysctl/kernel.html#nmi-watchdog
+kernel.nmi_wd_lpm_factor	Percent added to the NMI watchdog timeout during live partition migration (PowerPC)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#nmi-wd-lpm-factor-ppc-only
+kernel.ns_last_pid	Last PID allocated in the current PID namespace	https://docs.kernel.org/admin-guide/sysctl/kernel.html#ns-last-pid
+kernel.numa_balancing	Automatic NUMA balancing mode: moves memory toward the nodes that use it	https://docs.kernel.org/admin-guide/sysctl/kernel.html#numa-balancing
+kernel.numa_balancing_promote_rate_limit_MBps	Per-node cap in MB/s on promoting pages to faster memory tiers	https://docs.kernel.org/admin-guide/sysctl/kernel.html#numa-balancing-promote-rate-limit-mbps
+kernel.oops_all_cpu_backtrace	Dump stack traces of all CPUs when a kernel oops occurs	https://docs.kernel.org/admin-guide/sysctl/kernel.html#oops-all-cpu-backtrace
+kernel.oops_limit	Panic after this many oopses even if panic_on_oops is off (0 disables)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#oops-limit
+kernel.osrelease	Kernel release string, as shown by uname -r (read only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#osrelease-ostype-version
+kernel.ostype	Operating system name, normally Linux (read only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#osrelease-ostype-version
+kernel.overflowgid	GID reported to old 16-bit syscalls when the real GID does not fit	https://docs.kernel.org/admin-guide/sysctl/kernel.html#overflowgid-overflowuid
+kernel.overflowuid	UID reported to old 16-bit syscalls when the real UID does not fit	https://docs.kernel.org/admin-guide/sysctl/kernel.html#overflowgid-overflowuid
+kernel.panic	Seconds to wait before rebooting after a panic (0 hangs, negative reboots at once)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic
+kernel.panic_on_io_nmi	Panic when an NMI signals an I/O error	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-on-io-nmi
+kernel.panic_on_oops	Panic instead of trying to continue when an oops or BUG occurs	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-on-oops
+kernel.panic_on_rcu_stall	Panic after reporting an RCU stall	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-on-rcu-stall
+kernel.panic_on_stackoverflow	Panic when a kernel, IRQ or exception stack overflow is detected	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-on-stackoverflow
+kernel.panic_on_unrecovered_nmi	Panic on memory or unknown NMIs, such as uncorrected ECC errors	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-on-unrecovered-nmi
+kernel.panic_on_warn	Panic whenever a kernel WARN() is hit	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-on-warn
+kernel.panic_print	Bitmask of extra system information to print when the kernel panics	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-print
+kernel.panic_sys_info	Comma-separated list of extra information to dump on panic (tasks, mem, timers...)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#panic-sys-info
+kernel.perf_cpu_time_max_percent	Percent of CPU time perf sampling may use before its sample rate is lowered	https://docs.kernel.org/admin-guide/sysctl/kernel.html#perf-cpu-time-max-percent
+kernel.perf_event_max_contexts_per_stack	Maximum context entries recorded in perf call chains	https://docs.kernel.org/admin-guide/sysctl/kernel.html#perf-event-max-contexts-per-stack
+kernel.perf_event_max_stack	Maximum stack frames captured in perf call chains	https://docs.kernel.org/admin-guide/sysctl/kernel.html#perf-event-max-stack
+kernel.perf_event_mlock_kb	Per-CPU perf buffer size in KB not counted against the mlock limit	https://docs.kernel.org/admin-guide/sysctl/kernel.html#perf-event-mlock-kb
+kernel.perf_event_paranoid	How much perf events access unprivileged users get (-1 open, higher is stricter)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#perf-event-paranoid
+kernel.perf_user_access	Let user space read performance counters directly (arm64 and RISC-V)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#perf-user-access-arm64-and-riscv-only
+kernel.pid_max	PIDs wrap around once they reach this value	https://docs.kernel.org/admin-guide/sysctl/kernel.html#pid-max
+kernel.powersave-nap	Use nap power-saving mode instead of doze on PowerPC	https://docs.kernel.org/admin-guide/sysctl/kernel.html#powersave-nap-ppc-only
+kernel.printk	Console log levels: current, default message, minimum and default console level	https://docs.kernel.org/admin-guide/sysctl/kernel.html#printk
+kernel.printk_delay	Milliseconds to pause after each printk message (0 to 10000)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#printk-delay
+kernel.printk_devkmsg	Control user space writes to /dev/kmsg: ratelimit, on or off	https://docs.kernel.org/admin-guide/sysctl/kernel.html#printk-devkmsg
+kernel.printk_ratelimit	Minimum seconds between rate-limited kernel messages (0 disables limiting)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#printk-ratelimit
+kernel.printk_ratelimit_burst	Number of rate-limited messages allowed in a burst before limiting starts	https://docs.kernel.org/admin-guide/sysctl/kernel.html#printk-ratelimit-burst
+kernel.pty.max	Maximum number of pseudo-terminals	https://docs.kernel.org/admin-guide/sysctl/kernel.html#pty
+kernel.pty.nr	Number of pseudo-terminals currently allocated (read only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#pty
+kernel.pty.reserve	Pseudo-terminals reserved for the initial devpts mount	https://docs.kernel.org/admin-guide/sysctl/kernel.html#pty
+kernel.random.boot_id	Random UUID fixed for the current boot	https://docs.kernel.org/admin-guide/sysctl/kernel.html#random
+kernel.random.entropy_avail	Current entropy count of the random pool in bits	https://docs.kernel.org/admin-guide/sysctl/kernel.html#random
+kernel.random.poolsize	Size of the entropy pool in bits	https://docs.kernel.org/admin-guide/sysctl/kernel.html#random
+kernel.random.urandom_min_reseed_secs	Obsolete; writable for compatibility but has no effect	https://docs.kernel.org/admin-guide/sysctl/kernel.html#random
+kernel.random.uuid	Returns a fresh random UUID each time it is read	https://docs.kernel.org/admin-guide/sysctl/kernel.html#random
+kernel.random.write_wakeup_threshold	Obsolete; writable for compatibility but has no effect	https://docs.kernel.org/admin-guide/sysctl/kernel.html#random
+kernel.randomize_va_space	Address space layout randomization: 0 off, 1 mmap and stack, 2 also heap	https://docs.kernel.org/admin-guide/sysctl/kernel.html#randomize-va-space
+kernel.reboot-cmd	Argument passed to the SPARC boot ROM on reboot (SPARC only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#reboot-cmd-sparc-only
+kernel.sched_energy_aware	Enable Energy Aware Scheduling on platforms that support it	https://docs.kernel.org/admin-guide/sysctl/kernel.html#sched-energy-aware
+kernel.sched_schedstats	Collect scheduler statistics, at a small overhead	https://docs.kernel.org/admin-guide/sysctl/kernel.html#sched-schedstats
+kernel.sched_util_clamp_max	Upper limit on the maximum utilization clamp tasks may request	https://docs.kernel.org/admin-guide/sysctl/kernel.html#sched-util-clamp-max
+kernel.sched_util_clamp_min	Upper limit on the minimum utilization clamp tasks may request	https://docs.kernel.org/admin-guide/sysctl/kernel.html#sched-util-clamp-min
+kernel.sched_util_clamp_min_rt_default	Default minimum utilization boost for real-time tasks (1024 is full speed)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#sched-util-clamp-min-rt-default
+kernel.seccomp.actions_avail	Seccomp filter return actions supported by the kernel (read only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#seccomp
+kernel.seccomp.actions_logged	Seccomp filter return actions that are allowed to be logged	https://docs.kernel.org/admin-guide/sysctl/kernel.html#seccomp
+kernel.sem_next_id	Requested ID for the next System V semaphore set (-1 for automatic)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#msg-next-id-sem-next-id-and-shm-next-id-system-v-ipc
+kernel.shm_next_id	Requested ID for the next System V shared memory segment (-1 for automatic)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#msg-next-id-sem-next-id-and-shm-next-id-system-v-ipc
+kernel.shm_rmid_forced	Destroy shared memory segments automatically once no process has them attached	https://docs.kernel.org/admin-guide/sysctl/kernel.html#shm-rmid-forced
+kernel.shmall	Total number of shared memory pages allowed in the IPC namespace	https://docs.kernel.org/admin-guide/sysctl/kernel.html#shmall
+kernel.shmmax	Maximum size in bytes of a single shared memory segment	https://docs.kernel.org/admin-guide/sysctl/kernel.html#shmmax
+kernel.shmmni	Maximum number of shared memory segments	https://docs.kernel.org/admin-guide/sysctl/kernel.html#shmmni
+kernel.soft_watchdog	Enable the soft lockup detector	https://docs.kernel.org/admin-guide/sysctl/kernel.html#soft-watchdog
+kernel.softlockup_all_cpu_backtrace	Dump stack traces of all CPUs when a soft lockup is detected	https://docs.kernel.org/admin-guide/sysctl/kernel.html#softlockup-all-cpu-backtrace
+kernel.softlockup_panic	Panic the kernel when a soft lockup is detected	https://docs.kernel.org/admin-guide/sysctl/kernel.html#softlockup-panic
+kernel.softlockup_sys_info	Comma-separated list of extra system info to dump on a soft lockup	https://docs.kernel.org/admin-guide/sysctl/kernel.html#softlockup-sys-info-hardlockup-sys-info
+kernel.split_lock_mitigate	Slow down processes that cause split locks to protect others (x86 only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#split-lock-mitigate-x86-only
+kernel.stack_erasing	Clear the kernel stack at the end of each syscall to limit data leaks	https://docs.kernel.org/admin-guide/sysctl/kernel.html#stack-erasing
+kernel.stack_tracer_enabled	Enable the ftrace stack tracer, which records maximum kernel stack usage	https://docs.kernel.org/admin-guide/sysctl/kernel.html#ftrace-enabled-stack-tracer-enabled
+kernel.stop-a	Let Stop-A drop into the boot PROM (SPARC only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#stop-a-sparc-only
+kernel.syscall_user_dispatch	Allow processes to enable Syscall User Dispatch	https://docs.kernel.org/admin-guide/sysctl/kernel.html#syscall-user-dispatch
+kernel.sysctl_writes_strict	How file offsets are handled when writing sysctl files	https://docs.kernel.org/admin-guide/sysctl/kernel.html#sysctl-writes-strict
+kernel.sysrq	Bitmask of Magic SysRq key functions that are allowed (1 allows all)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#sysrq
+kernel.tainted	Bitmask of reasons the kernel is tainted (0 means untainted)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#tainted
+kernel.task_delayacct	Enable task delay accounting, used by tools such as iotop	https://docs.kernel.org/admin-guide/sysctl/kernel.html#task-delayacct
+kernel.threads-max	System-wide maximum number of threads	https://docs.kernel.org/admin-guide/sysctl/kernel.html#threads-max
+kernel.timer_migration	Move high-resolution timers off nohz_full CPUs onto housekeeping CPUs	https://docs.kernel.org/admin-guide/sysctl/kernel.html#timer-migration
+kernel.traceoff_on_warning	Stop ftrace tracing when a kernel WARN() is hit	https://docs.kernel.org/admin-guide/sysctl/kernel.html#traceoff-on-warning
+kernel.tracepoint_printk	Send tracepoint output to printk (only if booted with tp_printk)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#tracepoint-printk
+kernel.unaligned-trap	Emulate unaligned memory accesses that trap, instead of failing them	https://docs.kernel.org/admin-guide/sysctl/kernel.html#unaligned-trap
+kernel.unknown_nmi_panic	Panic when an unknown NMI is received	https://docs.kernel.org/admin-guide/sysctl/kernel.html#unknown-nmi-panic
+kernel.unprivileged_bpf_disabled	Block bpf() for unprivileged users: 1 permanently, 2 until changed back	https://docs.kernel.org/admin-guide/sysctl/kernel.html#unprivileged-bpf-disabled
+kernel.version	Kernel build number and build date (read only)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#osrelease-ostype-version
+kernel.warn_limit	Panic after this many WARN()s even if panic_on_warn is off (0 disables)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#warn-limit
+kernel.watchdog	Enable both the soft and hard lockup detectors	https://docs.kernel.org/admin-guide/sysctl/kernel.html#watchdog
+kernel.watchdog_cpumask	List of CPUs on which the lockup watchdog runs	https://docs.kernel.org/admin-guide/sysctl/kernel.html#watchdog-cpumask
+kernel.watchdog_thresh	Hard lockup threshold in seconds; soft lockup uses twice this (0 disables)	https://docs.kernel.org/admin-guide/sysctl/kernel.html#watchdog-thresh
+kernel.yama.ptrace_scope	Who may ptrace: 0 same user, 1 descendants only, 2 admin only, 3 nobody	https://docs.kernel.org/admin-guide/LSM/Yama.html#ptrace-scope
+net.bridge.bridge-nf-call-arptables	Pass bridged ARP traffic to the arptables FORWARD chain	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-bridge-variables
+net.bridge.bridge-nf-call-ip6tables	Pass bridged IPv6 traffic through ip6tables	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-bridge-variables
+net.bridge.bridge-nf-call-iptables	Pass bridged IPv4 traffic through iptables	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-bridge-variables
+net.bridge.bridge-nf-filter-pppoe-tagged	Pass bridged PPPoE-tagged traffic to iptables and ip6tables	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-bridge-variables
+net.bridge.bridge-nf-filter-vlan-tagged	Pass bridged VLAN-tagged traffic to arptables, iptables and ip6tables	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-bridge-variables
+net.bridge.bridge-nf-pass-vlan-input-dev	Report the matching VLAN interface, not the bridge, as the netfilter input device	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-bridge-variables
+net.core.bpf_jit_enable	Compile BPF programs to native code: 0 off, 1 on, 2 on with debug output	https://docs.kernel.org/admin-guide/sysctl/net.html#bpf-jit-enable
+net.core.bpf_jit_harden	Harden the BPF JIT against spraying: 0 off, 1 unprivileged users, 2 everyone	https://docs.kernel.org/admin-guide/sysctl/net.html#bpf-jit-harden
+net.core.bpf_jit_kallsyms	Expose JIT-compiled BPF program addresses in kallsyms to privileged users	https://docs.kernel.org/admin-guide/sysctl/net.html#bpf-jit-kallsyms
+net.core.bpf_jit_limit	Memory limit in bytes for BPF JIT code beyond which unprivileged requests fail	https://docs.kernel.org/admin-guide/sysctl/net.html#bpf-jit-limit
+net.core.busy_poll	Microseconds poll and select busy-wait for socket events (0 disables)	https://docs.kernel.org/admin-guide/sysctl/net.html#busy-poll
+net.core.busy_read	Default microseconds to busy-poll for packets on socket reads (0 disables)	https://docs.kernel.org/admin-guide/sysctl/net.html#busy-read
+net.core.bypass_prot_mem	Exclude socket buffers from per-protocol memory limits such as tcp_mem	https://docs.kernel.org/admin-guide/sysctl/net.html#bypass-prot-mem
+net.core.default_qdisc	Queueing discipline used by default on new network devices	https://docs.kernel.org/admin-guide/sysctl/net.html#default-qdisc
+net.core.dev_weight	Maximum packets a CPU processes per NAPI poll of one device	https://docs.kernel.org/admin-guide/sysctl/net.html#dev-weight
+net.core.dev_weight_rx_bias	Multiplier on dev_weight for receive packet steering (RPS) work per softirq	https://docs.kernel.org/admin-guide/sysctl/net.html#dev-weight-rx-bias
+net.core.dev_weight_tx_bias	Multiplier on dev_weight for packets processed per transmit softirq	https://docs.kernel.org/admin-guide/sysctl/net.html#dev-weight-tx-bias
+net.core.devconf_inherit_init_net	Where new network namespaces take their IPv4/IPv6 conf settings from	https://docs.kernel.org/admin-guide/sysctl/net.html#devconf-inherit-init-net
+net.core.fb_tunnels_only_for_init_net	Where fallback tunnel devices like gre0 are created: all, init namespace only, none	https://docs.kernel.org/admin-guide/sysctl/net.html#fb-tunnels-only-for-init-net
+net.core.gro_normal_batch	Number of segments batched after GRO before passing them up the stack	https://docs.kernel.org/admin-guide/sysctl/net.html#gro-normal-batch
+net.core.high_order_alloc_disable	Use single pages instead of high-order pages for socket page fragments	https://docs.kernel.org/admin-guide/sysctl/net.html#high-order-alloc-disable
+net.core.mem_pcpu_rsv	Per-CPU cache of reserved socket memory, in pages	https://docs.kernel.org/admin-guide/sysctl/net.html#mem-pcpu-rsv
+net.core.message_burst	Burst size for rate-limiting network warning messages in the kernel log	https://docs.kernel.org/admin-guide/sysctl/net.html#message-burst-and-message-cost
+net.core.message_cost	Cost factor for network log warnings; higher values allow fewer messages	https://docs.kernel.org/admin-guide/sysctl/net.html#message-burst-and-message-cost
+net.core.neigh_inherit_init_net	New network namespaces copy neighbor defaults from the initial namespace	https://docs.kernel.org/admin-guide/sysctl/net.html#neigh-inherit-init-net
+net.core.netdev_budget	Maximum packets processed across all devices in one NAPI polling cycle	https://docs.kernel.org/admin-guide/sysctl/net.html#netdev-budget
+net.core.netdev_budget_usecs	Maximum microseconds spent in one NAPI polling cycle	https://docs.kernel.org/admin-guide/sysctl/net.html#netdev-budget-usecs
+net.core.netdev_max_backlog	Maximum packets queued on input when they arrive faster than they are processed	https://docs.kernel.org/admin-guide/sysctl/net.html#netdev-max-backlog
+net.core.netdev_rss_key	Host key used by drivers for receive side scaling hashing (read only)	https://docs.kernel.org/admin-guide/sysctl/net.html#netdev-rss-key
+net.core.netdev_tstamp_prequeue	Timestamp received packets before queueing rather than after RPS steering	https://docs.kernel.org/admin-guide/sysctl/net.html#netdev-tstamp-prequeue
+net.core.netdev_unregister_timeout_secs	Seconds to wait before warning that a device being removed is still referenced	https://docs.kernel.org/admin-guide/sysctl/net.html#netdev-unregister-timeout-secs
+net.core.optmem_max	Maximum ancillary (control message) buffer size per socket in bytes	https://docs.kernel.org/admin-guide/sysctl/net.html#optmem-max
+net.core.qdisc_max_burst	Maximum packets held temporarily before they reach the queueing discipline	https://docs.kernel.org/admin-guide/sysctl/net.html#qdisc-max-burst
+net.core.rmem_default	Default socket receive buffer size in bytes	https://docs.kernel.org/admin-guide/sysctl/net.html#rmem-default
+net.core.rmem_max	Maximum socket receive buffer size in bytes that applications may set	https://docs.kernel.org/admin-guide/sysctl/net.html#rmem-max
+net.core.rps_default_mask	Default RPS CPU mask for new network devices (empty disables RPS)	https://docs.kernel.org/admin-guide/sysctl/net.html#rps-default-mask
+net.core.skb_defer_max	Maximum packets in each CPU's list of buffers waiting to be freed by their owner CPU	https://docs.kernel.org/admin-guide/sysctl/net.html#skb-defer-max
+net.core.somaxconn	Maximum listen() backlog of pending connections for a socket	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.core.tstamp_allow_data	Let unprivileged processes get transmit timestamps along with packet data	https://docs.kernel.org/admin-guide/sysctl/net.html#tstamp-allow-data
+net.core.txq_reselection_ms	Milliseconds before a busy flow may switch transmit queues (0 disables)	https://docs.kernel.org/admin-guide/sysctl/net.html#txq-reselection-ms
+net.core.txrehash	Default for SO_TXREHASH: allow rehashing the transmit path of listening sockets	https://docs.kernel.org/admin-guide/sysctl/net.html#txrehash
+net.core.warnings	Unused; network warnings are now controlled through dynamic debug	https://docs.kernel.org/admin-guide/sysctl/net.html#warnings
+net.core.wmem_default	Default socket send buffer size in bytes	https://docs.kernel.org/admin-guide/sysctl/net.html#wmem-default
+net.core.wmem_max	Maximum socket send buffer size in bytes that applications may set	https://docs.kernel.org/admin-guide/sysctl/net.html#wmem-max
+net.ipv4.cipso_cache_bucket_size	Maximum entries per bucket in the CIPSO label cache	https://docs.kernel.org/networking/ip-sysctl.html#cipsov4-variables
+net.ipv4.cipso_cache_enable	Use the CIPSO label mapping cache	https://docs.kernel.org/networking/ip-sysctl.html#cipsov4-variables
+net.ipv4.cipso_rbm_optfmt	Pad CIPSO tags with empty categories to keep packets 32-bit aligned	https://docs.kernel.org/networking/ip-sysctl.html#cipsov4-variables
+net.ipv4.cipso_rbm_strictvalid	Strictly validate CIPSO IP options	https://docs.kernel.org/networking/ip-sysctl.html#cipsov4-variables
+net.ipv4.conf.*.accept_local	Accept packets that arrive with one of this host's own source addresses	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.accept_redirects	Accept ICMP redirect messages	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.accept_source_route	Accept packets with the source route IP option	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.arp_accept	Create ARP entries from gratuitous ARP: 0 no, 1 yes, 2 only from the same subnet	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.arp_announce	Source address choice in outgoing ARP requests: 0 any, 1 same subnet, 2 best local	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.arp_evict_nocarrier	Flush the ARP cache when the link loses carrier	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.arp_filter	Answer ARP only on the interface the kernel would route the reply through	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.arp_ignore	When to answer ARP requests for local addresses, from 0 (always) to 8 (never)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.arp_notify	Send gratuitous ARP when the device comes up or its MAC address changes	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.bc_forwarding	Forward directed broadcasts (needs both the all and the input interface set)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.conf.*.bootp_relay	Accept packets from 0.x.x.x for a BOOTP relay (not implemented)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.disable_policy	Skip IPsec policy checks on this interface	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.disable_xfrm	Skip IPsec encryption on this interface, whatever the policy says	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.drop_gratuitous_arp	Drop all gratuitous ARP frames	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.drop_unicast_in_l2_multicast	Drop unicast IP packets that arrive in link-layer multicast or broadcast frames	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.force_igmp_version	Force IGMP version 1, 2 or 3 on this interface (0 allows fallback)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.forwarding	Forward packets received on this interface	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.igmpv2_unsolicited_report_interval	Milliseconds between repeats of unsolicited IGMPv1/v2 reports	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.igmpv3_unsolicited_report_interval	Milliseconds between repeats of unsolicited IGMPv3 reports	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.ignore_routes_with_linkdown	Ignore routes whose link is down during route lookups	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.log_martians	Log packets with impossible source or destination addresses	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.mc_forwarding	Whether multicast routing is active on this interface (set by a routing daemon)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.medium_id	ID of the physical medium the device is attached to, used by proxy ARP	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.promote_secondaries	Promote a secondary address when the primary one is removed, instead of dropping all	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.proxy_arp	Answer ARP requests on behalf of other hosts (proxy ARP)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.proxy_arp_pvlan	Send proxy ARP replies back out the interface they came in on (private VLAN)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.proxy_delay	Maximum random delay in jiffies before sending proxy ARP or NDP replies	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.route_localnet	Allow routing of 127.0.0.0/8 addresses instead of treating them as martian	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.rp_filter	Reverse path source validation: 0 off, 1 strict, 2 loose	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.secure_redirects	Accept ICMP redirects only for gateways already in the default gateway list	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.send_redirects	Send ICMP redirects when acting as a router	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.shared_media	Send or accept RFC 1620 shared media redirects	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.src_valid_mark	Include the packet fwmark in reverse path route lookups	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.conf.*.tag	Free-form number that can be set on an interface for your own use	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.fib_multipath_hash_fields	Bitmask of packet fields hashed for multipath routing when the policy is custom	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.fib_multipath_hash_policy	Hash used to pick a multipath route: 0 L3, 1 L4, 2 inner L3, 3 custom fields	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.fib_multipath_hash_seed	Seed for the IPv4 and IPv6 multipath route hash (0 uses a random seed)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.fib_multipath_use_neigh	Skip multipath next hops whose neighbor entry shows they are down	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.fib_notify_on_flag_change	Notify user space when a route's hardware offload flags change	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.fib_sync_mem	Dirty routing table memory allowed to build up before an RCU sync is forced	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.fwmark_reflect	Give kernel-generated replies such as RSTs and pings the fwmark of the original packet	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.icmp_echo_enable_probe	Answer RFC 8335 PROBE requests	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_echo_ignore_all	Ignore all incoming ICMP echo (ping) requests	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_echo_ignore_broadcasts	Ignore ICMP echo and timestamp requests sent to broadcast or multicast addresses	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_errors_extension_mask	Bitmask of extensions, such as interface info, added to ICMP error messages	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_errors_use_inbound_ifaddr	Send ICMP errors from the address of the interface that received the packet	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_ignore_bogus_error_responses	Do not log warnings about bogus ICMP error responses to broadcasts	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_msgs_burst	Burst size for the host-wide ICMP rate limit	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_msgs_per_sec	Maximum rate-limited ICMP messages sent per second from this host	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_ratelimit	Minimum milliseconds between rate-limited ICMP messages to one target (0 disables)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.icmp_ratemask	Bitmask of ICMP message types that are rate limited	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.igmp_link_local_mcast_reports	Send IGMP reports for link-local multicast groups (224.0.0.x)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.igmp_max_memberships	Maximum multicast groups a socket can join	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.igmp_max_msf	Maximum source addresses in a multicast source filter list	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.igmp_qrv	IGMP query robustness variable	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.inet_peer_maxttl	Maximum lifetime in seconds of unused IP peer cache entries	https://docs.kernel.org/networking/ip-sysctl.html#inet-peer-storage
+net.ipv4.inet_peer_minttl	Minimum lifetime in seconds of IP peer cache entries	https://docs.kernel.org/networking/ip-sysctl.html#inet-peer-storage
+net.ipv4.inet_peer_threshold	Approximate size of the IP peer cache before entries are discarded aggressively	https://docs.kernel.org/networking/ip-sysctl.html#inet-peer-storage
+net.ipv4.ip_autobind_reuse	Let bind() auto-pick ports already bound by sockets that all use SO_REUSEADDR	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ip_default_ttl	Default TTL for locally generated IPv4 packets	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ip_dynaddr	Support dynamic address rewriting, as for dial-up links (above 1 also logs it)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ip_early_demux	Look up local sockets early on input to speed up packet delivery	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ip_forward	Route IPv4 packets between interfaces; changing it resets other settings to defaults	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ip_forward_update_priority	Set the packet priority from the IPv4 TOS field when forwarding	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ip_forward_use_pmtu	Trust learned path MTU values when forwarding (off by default, as they can be forged)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ip_local_port_range	First and last local port used for automatic TCP and UDP port assignment	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ip_local_port_step_width	Maximum jump between tries when picking an ephemeral port (0 disables)	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ip_local_reserved_ports	Ports excluded from automatic assignment, as a comma-separated list of ranges	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ip_no_pmtu_disc	Path MTU discovery mode: 0 normal, 1 and 2 disable it, 3 trust only TCP and SCTP	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ip_nonlocal_bind	Allow binding to IP addresses that are not assigned to this host	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ip_unprivileged_port_start	First port that non-root processes may bind in this network namespace	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.ipfrag_high_thresh	Maximum memory used for reassembling IPv4 fragments	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ipfrag_low_thresh	Obsolete since 4.17; former memory level for pruning fragment queues	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ipfrag_max_dist	Fragments from one source allowed between queue updates before it is dropped as lossy	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.ipfrag_time	Seconds an IPv4 fragment is kept in memory waiting for reassembly	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.*.app_solicit	Probes sent to a user space ARP daemon before falling back to multicast	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.neigh.*.gc_stale_time	Seconds an unused neighbor entry lasts before it is stale and may be removed	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.*.interval_probe_time_ms	Probe interval in milliseconds for managed neighbor entries	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.*.mcast_resolicit	Multicast probes sent after unicast and daemon probes while reconfirming an entry	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.neigh.*.mcast_solicit	Multicast probes sent to resolve an unknown hardware address	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.neigh.*.ucast_solicit	Unicast probes sent to reconfirm a known hardware address	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.neigh.*.unres_qlen	Maximum packets queued while waiting for an address to resolve (deprecated)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.*.unres_qlen_bytes	Maximum bytes of packets queued while waiting for an address to resolve	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.default.gc_interval	Neighbor table garbage collection interval in seconds (unused since 2.6.8)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.default.gc_thresh1	Neighbor (ARP) table size below which garbage collection never removes entries	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.default.gc_thresh2	Neighbor (ARP) table size above which garbage collection becomes more aggressive	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.neigh.default.gc_thresh3	Maximum number of non-permanent neighbor (ARP) entries	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.nexthop_compat_mode	Also send old-style expanded next hop data in route dumps and notifications	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv4.ping_group_range	Group ID range allowed to create unprivileged ICMP ping sockets	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.raw_l3mdev_accept	Let a global raw socket receive packets from any VRF domain	https://docs.kernel.org/networking/ip-sysctl.html#raw-variables
+net.ipv4.route.max_size	Maximum number of routes in the kernel (deprecated for IPv4 since 3.6)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.route.min_adv_mss	Lowest TCP MSS that will be advertised, whatever the route MTU	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.route.min_pmtu	Lowest path MTU the kernel will cache for a destination	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.route.mtu_expires	Seconds that cached path MTU information is kept	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv4-variables
+net.ipv4.tcp_abort_on_overflow	Reset new connections when a listening service cannot accept them fast enough	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_adv_win_scale	Obsolete since 6.6; former factor for buffer overhead in window calculation	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_allowed_congestion_control	TCP congestion control algorithms that unprivileged processes may select	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_app_win	Share of the TCP window reserved for application buffering (0 reserves none)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_autocorking	Merge small consecutive TCP writes into fewer packets when the queue is busy	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_available_congestion_control	TCP congestion control algorithms currently registered (read only)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_backlog_ack_defer	Send one ACK for a whole socket backlog queue instead of many	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_base_mss	Starting MSS for TCP packetization-layer path MTU probing	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_challenge_ack_limit	Maximum challenge ACKs sent per second per network namespace	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_child_ehash_entries	TCP socket hash table size for network namespaces created later (0 shares)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_comp_sack_delay_ns	Maximum delay in nanoseconds for compressing SACKs	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_comp_sack_nr	Maximum SACKs that can be compressed into one (0 disables compression)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_comp_sack_rtt_percent	Percent of smoothed RTT used as the SACK compression delay	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_comp_sack_slack_ns	Timer slack in nanoseconds for SACK compression	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_congestion_control	Default TCP congestion control algorithm for new connections	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_dsack	Allow TCP to send duplicate SACKs (D-SACK)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_early_demux	Early socket lookup for established TCP connections	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.tcp_early_retrans	Tail loss probe for faster recovery of lost tail segments (0 disables)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_ecn	Explicit Congestion Notification use: 0 off, 1 always, 2 when asked, 3-5 AccECN	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_ecn_fallback	Fall back to non-ECN if an ECN connection appears to misbehave	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_ecn_option	When to send the Accurate ECN TCP option once AccECN is negotiated	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_ecn_option_beacon	Minimum times per RTT the AccECN option is sent when tcp_ecn_option is 2	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_ehash_entries	Number of TCP socket hash buckets in this namespace (negative means shared)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_fack	Legacy option with no effect	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_fastopen	Bitmask enabling TCP Fast Open (data in the SYN) for clients and servers	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_fastopen_blackhole_timeout_sec	Seconds to turn off Fast Open after a firewall drops it, growing on repeats (0 off)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_fastopen_key	Primary and optional backup keys for TCP Fast Open cookies	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_fin_timeout	Seconds an orphaned connection may stay in FIN_WAIT_2 before it is dropped	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_frto	Enable Forward RTO-Recovery, which helps after spurious timeouts (0 disables)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_fwmark_accept	Mark accepted sockets with the fwmark of the incoming SYN packet	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_invalid_ratelimit	Minimum milliseconds between duplicate ACKs sent for invalid TCP segments	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_keepalive_intvl	Seconds between TCP keepalive probes	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_keepalive_probes	Unanswered keepalive probes before a TCP connection is declared dead	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_keepalive_time	Idle seconds before TCP sends the first keepalive probe	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_l3mdev_accept	Let a global listening socket accept connections across VRF domains	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_limit_output_bytes	Maximum bytes per TCP socket waiting in qdisc or device queues (TCP Small Queues)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_low_latency	Legacy option with no effect	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_max_orphans	Maximum TCP sockets not attached to any process before they are reset	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_max_reordering	Maximum packet reordering level TCP will adapt to	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_max_syn_backlog	Maximum half-open connection requests remembered per listener	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_max_tw_buckets	Maximum TIME_WAIT sockets held at once; extras are destroyed	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_mem	TCP memory thresholds in pages: low, pressure and maximum	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_migrate_req	Move pending connections to another SO_REUSEPORT listener when one closes	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_min_rtt_wlen	Seconds of history used to track the minimum round-trip time	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_min_snd_mss	Smallest MSS TCP will accept from a peer; lower advertised values are raised	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_min_tso_segs	Minimum number of segments in each TSO frame	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_moderate_rcvbuf	Automatically size TCP receive buffers to fit the path	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_mtu_probe_floor	Lowest MSS that TCP MTU probing will search down to	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_mtu_probing	TCP path MTU probing: 0 off, 1 when a black hole is found, 2 always	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_no_metrics_save	Do not cache TCP metrics from closed connections for reuse	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_no_ssthresh_metrics_save	Do not cache the slow-start threshold from closed connections	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_notsent_lowat	Default limit on unsent bytes queued in a TCP socket before writes block	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_orphan_retries	Retransmission tries before giving up on a TCP connection closed locally	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_pacing_ca_ratio	Pacing rate as a percent of the current rate during congestion avoidance	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_pacing_ss_ratio	Pacing rate as a percent of the current rate during slow start	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_pingpong_thresh	Request-reply exchanges before TCP treats a connection as ping-pong for delayed ACKs	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_plb_cong_thresh	Share of congestion-marked packets (out of 256) that makes a round congested for PLB	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_plb_enabled	Enable Protective Load Balancing, which repaths flows under sustained congestion	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_plb_idle_rehash_rounds	Congested rounds before PLB may rehash a flow with no packets in flight	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_plb_rehash_rounds	Congested rounds before PLB forces a rehash of a flow	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_plb_suspend_rto_sec	Seconds PLB stays paused after a retransmission timeout	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_probe_interval	Seconds between TCP path MTU reprobes	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_probe_threshold	Search range width in bytes at which TCP MTU probing stops	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_rcvbuf_low_rtt	RTT in microseconds below which receive buffer auto-tuning grows more slowly	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_recovery	Bitmask of TCP loss recovery features, such as RACK options	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_reflect_tos	Reply on accepted TCP connections with the DSCP value of the incoming SYN	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_reordering	Initial packet reordering level assumed for a TCP stream	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_retrans_collapse	Send larger packets on retransmit to work around buggy TCP stacks	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_retries1	Unanswered retransmissions before TCP asks the network layer to recheck the route	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_retries2	Unanswered retransmissions before an established TCP connection is dropped	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_rfc1337	Follow RFC 1337 and drop RSTs for sockets in TIME_WAIT	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_rmem	TCP receive buffer sizes in bytes: minimum, default and auto-tuning maximum	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_rto_max_ms	Maximum TCP retransmission timeout in milliseconds	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_rto_min_us	Minimum TCP retransmission timeout in microseconds	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_sack	Enable TCP selective acknowledgments (SACK)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_shrink_window	Allow the TCP receive window to shrink to stay within memory limits	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_slow_start_after_idle	Reset the congestion window after a TCP connection has been idle	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_stdurg	Use the RFC 1122 reading of the TCP urgent pointer instead of the BSD one	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_syn_linear_timeouts	SYN retransmits with a fixed timeout before exponential backoff begins	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_syn_retries	Times an outgoing connection's SYN is retransmitted before giving up	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_synack_retries	Times a SYN-ACK is retransmitted for an incoming connection	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_syncookies	Send SYN cookies when the SYN queue overflows (2 always sends them)	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_thin_linear_timeouts	Use linear retransmit timeouts for thin TCP streams to cut latency	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_timestamps	TCP timestamps: 0 off, 1 on with random offsets, 2 on without random offsets	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_tso_rtt_log	Lets low-RTT flows use bigger TSO packets; 0 restores the old sizing	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_tso_win_divisor	Limits a single TSO frame to 1/N of the congestion window	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_tw_reuse	Reuse TIME_WAIT sockets for new outgoing connections: 0 no, 1 yes, 2 loopback only	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_tw_reuse_delay	Milliseconds before a TIME_WAIT socket may be reused	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_window_scaling	Enable TCP window scaling for windows larger than 64 KB	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_wmem	TCP send buffer sizes in bytes: minimum, default and auto-tuning maximum	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.tcp_workaround_signed_windows	Treat peers that send no window scaling option as having signed windows	https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables
+net.ipv4.udp_child_hash_entries	UDP socket hash table size for network namespaces created later (0 shares)	https://docs.kernel.org/networking/ip-sysctl.html#udp-variables
+net.ipv4.udp_early_demux	Early socket lookup for connected UDP sockets	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv4.udp_hash_entries	Number of UDP socket hash buckets in this namespace (negative means shared)	https://docs.kernel.org/networking/ip-sysctl.html#udp-variables
+net.ipv4.udp_l3mdev_accept	Let a global UDP socket receive packets from any VRF domain	https://docs.kernel.org/networking/ip-sysctl.html#udp-variables
+net.ipv4.udp_mem	Pages all UDP sockets may use for queueing: min, pressure, max	https://docs.kernel.org/networking/ip-sysctl.html#udp-variables
+net.ipv4.udp_rmem_min	Receive buffer bytes each UDP socket keeps even under memory pressure	https://docs.kernel.org/networking/ip-sysctl.html#udp-variables
+net.ipv4.udp_wmem_min	Has no effect; UDP does not account send memory	https://docs.kernel.org/networking/ip-sysctl.html#udp-variables
+net.ipv4.xfrm4_gc_thresh	Obsolete since 4.14; former IPv4 IPsec route cache garbage collection threshold	https://docs.kernel.org/networking/ip-sysctl.html#ip-variables
+net.ipv6.anycast_src_echo_reply	Allow anycast addresses as the source of ICMPv6 echo replies	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.auto_flowlabels	Generate IPv6 flow labels from a flow hash: 0 off, 1 on, 2 opt-in, 3 forced	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.bindv6only	Default for IPV6_V6ONLY: make IPv6 sockets refuse IPv4-mapped traffic	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_dad	Duplicate Address Detection: 0 off, 1 on, 2 on and disable IPv6 on MAC conflict	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra	Accept Router Advertisements: 0 no, 1 only when not forwarding, 2 always	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_defrtr	Learn a default router from Router Advertisements	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_from_local	Accept Router Advertisements whose source is an address on this host	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_min_hop_limit	Ignore hop limit values in Router Advertisements below this number	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_min_lft	Ignore Router Advertisement parts with a lifetime below this (zero is kept)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_mtu	Apply the MTU announced in Router Advertisements	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_pinfo	Learn prefix information from Router Advertisements	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_rt_info_max_plen	Ignore Router Advertisement route info with a prefix longer than this	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_rt_info_min_plen	Ignore Router Advertisement route info with a prefix shorter than this	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_ra_rtr_pref	Use the router preference carried in Router Advertisements	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_redirects	Accept ICMPv6 redirect messages	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_source_route	Accept IPv6 routing headers: 0 or more allows type 2 only, negative rejects all	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.accept_untracked_na	Create neighbor entries from advertisements for addresses not yet in the cache	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.addr_gen_mode	Address generation: 0 EUI-64, 1 no link-local, 2 stable privacy, 3 random secret	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.autoconf	Configure addresses automatically from Router Advertisement prefixes (SLAAC)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.dad_transmits	Number of Duplicate Address Detection probes to send	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.disable_ipv6	Turn off IPv6 on the interface	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.drop_unicast_in_l2_multicast	Drop unicast IPv6 packets that arrive in link-layer multicast or broadcast frames	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.drop_unsolicited_na	Drop all unsolicited neighbor advertisements	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.enhanced_dad	Add a nonce to DAD probes so looped-back probes are not seen as duplicates	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.force_forwarding	Forward IPv6 on this interface even when global forwarding is off	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.force_mld_version	Force MLD version 1 or 2 on this interface (0 allows fallback)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.force_tllao	Include the link-layer address option even in replies to unicast solicitations	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.forwarding	Act as an IPv6 router (1) or host (0) on this interface	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.hop_limit	Default hop limit for outgoing IPv6 packets	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.keep_addr_on_down	Keep static global IPv6 addresses when the interface goes down	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.max_addresses	Maximum autoconfigured addresses per interface (0 is unlimited)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.max_desync_factor	Maximum random offset in seconds for creating new temporary addresses	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.mldv1_unsolicited_report_interval	Milliseconds between repeats of unsolicited MLDv1 reports	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.mldv2_unsolicited_report_interval	Milliseconds between repeats of unsolicited MLDv2 reports	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.mtu	Default IPv6 MTU for the interface	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.ndisc_evict_nocarrier	Flush the neighbor discovery cache when the link loses carrier	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.ndisc_notify	Send unsolicited neighbor advertisements when the device comes up or its MAC changes	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.ndisc_tclass	IPv6 traffic class used for Neighbor Discovery messages	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.optimistic_dad	Use Optimistic Duplicate Address Detection (RFC 4429)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.proxy_ndp	Answer neighbor solicitations on behalf of other hosts (proxy NDP)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.ra_defrtr_metric	Route metric for default routes learned from Router Advertisements	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.ra_honor_pio_life	Always use the valid lifetime from a Router Advertisement prefix option	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.ra_honor_pio_pflag	Honor the prefix P-flag (DHCPv6-PD) and skip SLAAC for that prefix	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.regen_max_retry	Attempts to create a valid temporary address before giving up	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.regen_min_advance	Minimum seconds before expiry that a replacement temporary address is made	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.router_probe_interval	Minimum seconds between router reachability probes (RFC 4191)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.router_solicitation_delay	Seconds to wait after link up before sending Router Solicitations	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.router_solicitation_interval	Seconds between Router Solicitations	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.router_solicitations	Router Solicitations to send before assuming no router is present	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.stable_secret	Secret IPv6 address used to generate stable privacy addresses (RFC 7217)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.suppress_frag_ndisc	Drop fragmented Neighbor Discovery packets (RFC 6980)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.temp_prefered_lft	Preferred lifetime in seconds of temporary (privacy) addresses	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.temp_valid_lft	Valid lifetime in seconds of temporary (privacy) addresses	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.use_oif_addrs_only	Pick source addresses only from the outgoing interface	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.use_optimistic	Let optimistic addresses be chosen as source addresses rather than treated as deprecated	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.conf.*.use_tempaddr	Privacy addresses: 0 off, 1 on but prefer public, 2 on and prefer temporary	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.fib_multipath_hash_fields	Bitmask of packet fields hashed for IPv6 multipath routing when the policy is custom	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.fib_multipath_hash_policy	Hash used to pick an IPv6 multipath route: 0 L3, 1 L4, 2 inner L3, 3 custom fields	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.fib_notify_on_flag_change	Notify user space when an IPv6 route's hardware offload flags change	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.flowlabel_consistency	Enforce consistent, unique IPv6 flow labels (disable to use flow label reflection)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.flowlabel_reflect	Bitmask of cases where the incoming flow label is echoed in replies	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.flowlabel_state_ranges	Split flow label space into flow-manager and stateless ranges	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.fwmark_reflect	Give kernel-generated IPv6 replies the fwmark of the packet they answer	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.icmp.echo_ignore_all	Ignore all incoming ICMPv6 echo (ping) requests	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.ipv6.icmp.echo_ignore_anycast	Ignore ICMPv6 echo requests sent to anycast addresses	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.ipv6.icmp.echo_ignore_multicast	Ignore ICMPv6 echo requests sent to multicast addresses	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.ipv6.icmp.error_anycast_as_unicast	Send ICMPv6 errors for packets to anycast addresses, as for unicast	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.ipv6.icmp.errors_extension_mask	Bitmask of extensions, such as interface info, added to ICMPv6 error messages	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.ipv6.icmp.ratelimit	Minimum milliseconds between rate-limited ICMPv6 messages to one peer (0 disables)	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.ipv6.icmp.ratemask	ICMPv6 message types subject to rate limiting, as a list of ranges	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.ipv6.idgen_delay	Seconds to wait before retrying stable privacy address creation after a DAD conflict	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.idgen_retries	Retries for creating a stable privacy address after DAD conflicts	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.ioam6_id	IOAM node ID of this host (24 bits)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.ioam6_id_wide	Wide IOAM node ID of this host (56 bits)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.ip6frag_high_thresh	Maximum memory used for reassembling IPv6 fragments	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.ip6frag_low_thresh	Low memory mark for IPv6 fragment reassembly	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.ip6frag_time	Seconds an IPv6 fragment is kept in memory waiting for reassembly	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.ip_nonlocal_bind	Allow binding to IPv6 addresses that are not assigned to this host	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.max_dst_opts_length	Maximum length of an IPv6 Destination Options header	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.max_dst_opts_number	Maximum options in an IPv6 Destination Options header (negative bans unknown ones)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.max_hbh_length	Maximum length of an IPv6 Hop-by-Hop Options header	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.max_hbh_opts_number	Maximum options in an IPv6 Hop-by-Hop header (negative bans unknown ones)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.mld_qrv	MLD query robustness variable	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.route.skip_notify_on_dev_down	Skip route deletion notifications when a device goes down, as IPv4 does	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-ipv6-variables
+net.ipv6.xfrm6_gc_thresh	Obsolete since 4.14; former IPv6 IPsec route cache garbage collection threshold	https://docs.kernel.org/networking/ip-sysctl.html#icmp
+net.netfilter.nf_conntrack_acct	Keep per-connection byte and packet counters in connection tracking	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_buckets	Size of the connection tracking hash table	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_checksum	Check checksums of incoming packets and mark bad ones invalid	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_count	Number of connection tracking entries currently in use (read only)	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_events	Send connection tracking events over ctnetlink: 0 off, 1 on, 2 when someone listens	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_expect_max	Maximum size of the connection tracking expectation table	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_frag6_high_thresh	Maximum memory used by conntrack for reassembling IPv6 fragments	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_frag6_low_thresh	Memory level conntrack IPv6 reassembly drops back to once over the high mark	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_frag6_timeout	Seconds conntrack keeps an IPv6 fragment waiting for reassembly	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_generic_timeout	Timeout in seconds for connections of untracked layer 4 protocols	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_gre_timeout	Conntrack timeout in seconds for GRE flows	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_gre_timeout_stream	Longer conntrack timeout in seconds for GRE flows seen as streams	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_icmp_timeout	Timeout in seconds for tracked ICMP flows	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_icmpv6_timeout	Timeout in seconds for tracked ICMPv6 flows	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_log_invalid	Log invalid packets of the given IP protocol number (255 logs all, 0 none)	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_max	Maximum number of connection tracking entries	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_closed	Conntrack timeout in seconds for SCTP associations in CLOSED state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_cookie_echoed	Conntrack timeout in seconds for SCTP associations in COOKIE_ECHOED state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_cookie_wait	Conntrack timeout in seconds for SCTP associations in COOKIE_WAIT state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_established	Conntrack timeout in seconds for established SCTP associations	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_heartbeat_sent	Conntrack timeout in seconds for SCTP secondary paths after a heartbeat	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_shutdown_ack_sent	Conntrack timeout in seconds for SCTP associations in SHUTDOWN_ACK_SENT state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_shutdown_recd	Conntrack timeout in seconds for SCTP associations in SHUTDOWN_RECD state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_sctp_timeout_shutdown_sent	Conntrack timeout in seconds for SCTP associations in SHUTDOWN_SENT state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_be_liberal	Only mark out-of-window TCP RST packets invalid, accepting other out-of-window ones	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_ignore_invalid_rst	Do not mark out-of-window TCP RST packets as invalid	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_loose	Start tracking TCP connections that were already established	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_max_retrans	Unacknowledged TCP retransmissions before a shorter timeout applies	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_close	Conntrack timeout in seconds for TCP connections in CLOSE state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_close_wait	Conntrack timeout in seconds for TCP connections in CLOSE_WAIT state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_established	Conntrack timeout in seconds for established TCP connections	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait	Conntrack timeout in seconds for TCP connections in FIN_WAIT state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_last_ack	Conntrack timeout in seconds for TCP connections in LAST_ACK state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_max_retrans	Conntrack timeout in seconds once TCP retransmissions exceed the limit	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_syn_recv	Conntrack timeout in seconds for TCP connections in SYN_RECV state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_syn_sent	Conntrack timeout in seconds for TCP connections in SYN_SENT state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_time_wait	Conntrack timeout in seconds for TCP connections in TIME_WAIT state	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_tcp_timeout_unacknowledged	Conntrack timeout in seconds for TCP connections with unacknowledged data	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_timestamp	Record start and stop timestamps for tracked connections	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_udp_timeout	Conntrack timeout in seconds for UDP flows	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_conntrack_udp_timeout_stream	Longer conntrack timeout in seconds for UDP flows seen as streams	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_flowtable_tcp_timeout	Seconds before an idle offloaded TCP flow returns to conntrack	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_flowtable_udp_timeout	Seconds before an idle offloaded UDP flow returns to conntrack	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.netfilter.nf_hooks_lwtunnel	Enable netfilter hooks for lightweight tunnels (cannot be turned off again)	https://docs.kernel.org/networking/nf_conntrack-sysctl.html#proc-sys-net-netfilter-nf-conntrack-variables
+net.sctp.addip_enable	Enable SCTP dynamic address reconfiguration (ADD-IP)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.addip_noauth_enable	Allow SCTP ADD-IP without authentication, for older peers (insecure)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.addr_scope_policy	SCTP IPv4 address scoping policy (0 disables scoping)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.association_max_retrans	Retransmissions before an SCTP association is considered dead	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.auth_enable	Enable SCTP authenticated chunks	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.cookie_hmac_alg	HMAC algorithm used to sign SCTP cookies (sha256 or none)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.cookie_preserve_enable	Allow peers to ask for a longer SCTP cookie lifetime	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.ecn_enable	Use Explicit Congestion Notification with SCTP	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.encap_port	Default remote UDP port for sending UDP-encapsulated SCTP	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.hb_interval	Milliseconds between SCTP heartbeats on idle paths	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.intl_enable	Enable SCTP user message interleaving (RFC 8260)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.l3mdev_accept	Let a global SCTP socket receive packets from any VRF domain	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.max_burst	Maximum new packets SCTP sends in one initial burst	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.max_init_retransmits	INIT and COOKIE-ECHO retransmissions before SCTP gives up on a peer	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.path_max_retrans	Retransmissions before an SCTP path is considered unreachable	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.pf_enable	Enable the SCTP potentially-failed path state	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.pf_expose	Whether applications are told about SCTP potentially-failed paths: 0 unset, 1 no, 2 yes	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.pf_retrans	Retransmissions before an SCTP path is marked potentially failed and avoided	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.plpmtud_probe_interval	Milliseconds between SCTP path MTU probes (0 disables probing)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.prsctp_enable	Enable the SCTP partial reliability extension	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.ps_retrans	Errors on the primary SCTP path before switching to another path	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.rcvbuf_policy	Account SCTP receive buffer per socket (0) or per association (1)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.reconf_enable	Enable SCTP stream reconfiguration (RFC 6525)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.rto_initial	Initial SCTP retransmission timeout in milliseconds	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.rto_max	Maximum SCTP retransmission timeout in milliseconds	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.rto_min	Minimum SCTP retransmission timeout in milliseconds	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.sack_timeout	Milliseconds SCTP waits before sending a delayed SACK	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.sctp_mem	Pages all SCTP sockets may use for queueing: min, pressure, max	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.sctp_rmem	SCTP receive buffer sizes; only the minimum value is used	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.sctp_wmem	SCTP send buffer sizes; only the minimum value is used	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.sndbuf_policy	Account SCTP send buffer per socket (0) or per association (1)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.udp_port	Local UDP port for receiving UDP-encapsulated SCTP (0 closes it)	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.sctp.valid_cookie_life	Default lifetime in milliseconds of the SCTP handshake cookie	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-sctp-variables
+net.tipc.named_timeout	Milliseconds to hold failed TIPC name table updates while awaiting a fix	https://docs.kernel.org/admin-guide/sysctl/net.html#named-timeout
+net.tipc.tipc_rmem	TIPC receive memory limits: min, default and max	https://docs.kernel.org/admin-guide/sysctl/net.html#tipc-rmem
+net.unix.max_dgram_qlen	Maximum length of a Unix datagram socket's receive queue	https://docs.kernel.org/networking/ip-sysctl.html#proc-sys-net-unix
+net.vsock.child_ns_mode	VSOCK mode that new child network namespaces will get, global or local	https://docs.kernel.org/admin-guide/sysctl/net.html#child-ns-mode
+net.vsock.g2h_fallback	Route VSOCK connections the host-to-guest transport cannot serve via guest-to-host	https://docs.kernel.org/admin-guide/sysctl/net.html#g2h-fallback
+net.vsock.ns_mode	VSOCK mode of this network namespace, global or local (read only)	https://docs.kernel.org/admin-guide/sysctl/net.html#ns-mode
+user.max_cgroup_namespaces	Maximum cgroup namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-cgroup-namespaces
+user.max_ipc_namespaces	Maximum IPC namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-ipc-namespaces
+user.max_mnt_namespaces	Maximum mount namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-mnt-namespaces
+user.max_net_namespaces	Maximum network namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-net-namespaces
+user.max_pid_namespaces	Maximum PID namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-pid-namespaces
+user.max_time_namespaces	Maximum time namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-time-namespaces
+user.max_user_namespaces	Maximum user namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-user-namespaces
+user.max_uts_namespaces	Maximum UTS namespaces each user in this user namespace may create	https://docs.kernel.org/admin-guide/sysctl/user.html#max-uts-namespaces
+vm.admin_reserve_kbytes	Free memory in KB kept back for root so an admin can still log in and recover	https://docs.kernel.org/admin-guide/sysctl/vm.html#admin-reserve-kbytes
+vm.compact_memory	Write 1 to compact all memory zones into larger contiguous free blocks	https://docs.kernel.org/admin-guide/sysctl/vm.html#compact-memory
+vm.compact_unevictable_allowed	Allow compaction to move mlocked (unevictable) pages	https://docs.kernel.org/admin-guide/sysctl/vm.html#compact-unevictable-allowed
+vm.compaction_proactiveness	How aggressively memory is compacted in the background (0 to 100, 0 disables)	https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness
+vm.defrag_mode	Make the page allocator work harder to avoid fragmentation and keep huge pages available	https://docs.kernel.org/admin-guide/sysctl/vm.html#defrag-mode
+vm.dirty_background_bytes	Amount of dirty memory in bytes at which background writeback starts	https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-background-bytes
+vm.dirty_background_ratio	Percent of available memory that may be dirty before background writeback starts	https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-background-ratio
+vm.dirty_bytes	Amount of dirty memory in bytes at which writing processes must flush data themselves	https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-bytes
+vm.dirty_expire_centisecs	Age in hundredths of a second after which dirty data is due for writeback	https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-expire-centisecs
+vm.dirty_ratio	Percent of available memory that may be dirty before writing processes must flush	https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-ratio
+vm.dirty_writeback_centisecs	Interval in hundredths of a second between periodic writeback runs (0 disables)	https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-writeback-centisecs
+vm.dirtytime_expire_seconds	Seconds before inodes with only lazytime timestamp changes are written back	https://docs.kernel.org/admin-guide/sysctl/vm.html#dirtytime-expire-seconds
+vm.drop_caches	Write 1 to free page cache, 2 to free dentries and inodes, 3 for both	https://docs.kernel.org/admin-guide/sysctl/vm.html#drop-caches
+vm.enable_soft_offline	Allow memory pages with many corrected errors to be taken out of use	https://docs.kernel.org/admin-guide/sysctl/vm.html#enable-soft-offline
+vm.extfrag_threshold	Fragmentation index above which the kernel compacts rather than reclaims memory	https://docs.kernel.org/admin-guide/sysctl/vm.html#extfrag-threshold
+vm.highmem_is_dirtyable	Count high memory when computing dirty page limits (32-bit systems)	https://docs.kernel.org/admin-guide/sysctl/vm.html#highmem-is-dirtyable
+vm.hugetlb_optimize_vmemmap	Free unneeded struct page memory for newly allocated HugeTLB pages	https://docs.kernel.org/admin-guide/sysctl/vm.html#hugetlb-optimize-vmemmap
+vm.hugetlb_shm_group	Group ID allowed to create SysV shared memory segments backed by huge pages	https://docs.kernel.org/admin-guide/sysctl/vm.html#hugetlb-shm-group
+vm.legacy_va_layout	Use the old 2.4-style memory map layout for all processes	https://docs.kernel.org/admin-guide/sysctl/vm.html#legacy-va-layout
+vm.lowmem_reserve_ratio	Per-zone ratios that protect low memory zones from allocations that could go higher	https://docs.kernel.org/admin-guide/sysctl/vm.html#lowmem-reserve-ratio
+vm.max_map_count	Maximum number of memory map areas a single process may have	https://docs.kernel.org/admin-guide/sysctl/vm.html#max-map-count
+vm.mem_profiling	Enable memory allocation profiling, at a small cost to every allocation	https://docs.kernel.org/admin-guide/sysctl/vm.html#mem-profiling
+vm.memory_failure_early_kill	Kill processes using a page with an uncorrectable memory error as soon as it is found	https://docs.kernel.org/admin-guide/sysctl/vm.html#memory-failure-early-kill
+vm.memory_failure_recovery	Try to recover from memory failures instead of always panicking	https://docs.kernel.org/admin-guide/sysctl/vm.html#memory-failure-recovery
+vm.min_free_kbytes	Minimum free memory in KB the kernel tries to keep available	https://docs.kernel.org/admin-guide/sysctl/vm.html#min-free-kbytes
+vm.min_slab_ratio	Percent of a zone's pages in reclaimable slab that triggers slab reclaim (NUMA)	https://docs.kernel.org/admin-guide/sysctl/vm.html#min-slab-ratio
+vm.min_unmapped_ratio	Percent of reclaimable pages a zone needs before zone reclaim runs (NUMA)	https://docs.kernel.org/admin-guide/sysctl/vm.html#min-unmapped-ratio
+vm.mmap_min_addr	Lowest virtual address user processes may map, guarding against NULL pointer bugs	https://docs.kernel.org/admin-guide/sysctl/vm.html#mmap-min-addr
+vm.mmap_rnd_bits	Number of random bits used for the mmap base address (ASLR)	https://docs.kernel.org/admin-guide/sysctl/vm.html#mmap-rnd-bits
+vm.mmap_rnd_compat_bits	Number of random bits used for the mmap base address of 32-bit compat processes	https://docs.kernel.org/admin-guide/sysctl/vm.html#mmap-rnd-compat-bits
+vm.movable_gigantic_pages	Allow gigantic huge pages to be allocated from ZONE_MOVABLE	https://docs.kernel.org/admin-guide/sysctl/vm.html#movable-gigantic-pages
+vm.nr_hugepages	Number of persistent huge pages in the pool	https://docs.kernel.org/admin-guide/sysctl/vm.html#nr-hugepages
+vm.nr_hugepages_mempolicy	Huge page pool size, changed only on the NUMA nodes allowed by the memory policy	https://docs.kernel.org/admin-guide/sysctl/vm.html#nr-hugepages-mempolicy
+vm.nr_overcommit_hugepages	Extra surplus huge pages that may be allocated beyond nr_hugepages	https://docs.kernel.org/admin-guide/sysctl/vm.html#nr-overcommit-hugepages
+vm.nr_trim_pages	Trimming of excess pages from power-of-2 mmap allocations (no-MMU kernels)	https://docs.kernel.org/admin-guide/sysctl/vm.html#nr-trim-pages
+vm.numa_stat	Keep NUMA allocation statistics; 0 speeds allocation but makes counters less precise	https://docs.kernel.org/admin-guide/sysctl/vm.html#numa-stat
+vm.numa_zonelist_order	Deprecated NUMA zonelist ordering; only node order is accepted	https://docs.kernel.org/admin-guide/sysctl/vm.html#numa-zonelist-order
+vm.oom_dump_tasks	Log a table of tasks and their memory use when the OOM killer runs	https://docs.kernel.org/admin-guide/sysctl/vm.html#oom-dump-tasks
+vm.oom_kill_allocating_task	On OOM, kill the task that triggered it instead of searching for the best victim	https://docs.kernel.org/admin-guide/sysctl/vm.html#oom-kill-allocating-task
+vm.overcommit_kbytes	RAM in KB, plus swap, that may be committed when overcommit_memory is 2	https://docs.kernel.org/admin-guide/sysctl/vm.html#overcommit-kbytes
+vm.overcommit_memory	Memory overcommit policy: 0 heuristic, 1 always allow, 2 strict limit	https://docs.kernel.org/admin-guide/sysctl/vm.html#overcommit-memory
+vm.overcommit_ratio	Percent of RAM, plus swap, that may be committed when overcommit_memory is 2	https://docs.kernel.org/admin-guide/sysctl/vm.html#overcommit-ratio
+vm.page-cluster	Log2 of the number of pages read from swap at once (0 disables swap readahead)	https://docs.kernel.org/admin-guide/sysctl/vm.html#page-cluster
+vm.page_lock_unfairness	Times a page lock may be stolen from a waiter before fair handoff applies	https://docs.kernel.org/admin-guide/sysctl/vm.html#page-lock-unfairness
+vm.panic_on_oom	Panic on out-of-memory instead of killing a process (2 also covers cgroups)	https://docs.kernel.org/admin-guide/sysctl/vm.html#panic-on-oom
+vm.panic_on_unrecoverable_memory_failure	Panic when a hardware memory error hits a kernel page that cannot be recovered	https://docs.kernel.org/admin-guide/sysctl/vm.html#panic-on-unrecoverable-memory-failure
+vm.percpu_pagelist_high_fraction	Limits per-CPU page lists to 1/N of each zone (0 uses the kernel default)	https://docs.kernel.org/admin-guide/sysctl/vm.html#percpu-pagelist-high-fraction
+vm.stat_interval	Interval in seconds between VM statistics updates	https://docs.kernel.org/admin-guide/sysctl/vm.html#stat-interval
+vm.stat_refresh	Reading or writing it flushes per-CPU VM statistics into the global totals	https://docs.kernel.org/admin-guide/sysctl/vm.html#stat-refresh
+vm.swappiness	Relative cost of swapping versus dropping file cache (0 to 200, higher swaps more)	https://docs.kernel.org/admin-guide/sysctl/vm.html#swappiness
+vm.unprivileged_userfaultfd	Allow unprivileged users full use of userfaultfd, including kernel-mode faults	https://docs.kernel.org/admin-guide/sysctl/vm.html#unprivileged-userfaultfd
+vm.user_reserve_kbytes	Memory in KB kept back so a user can recover from a hog when overcommit_memory is 2	https://docs.kernel.org/admin-guide/sysctl/vm.html#user-reserve-kbytes
+vm.vfs_cache_pressure	How eagerly dentry and inode caches are reclaimed (relative to the denominator)	https://docs.kernel.org/admin-guide/sysctl/vm.html#vfs-cache-pressure
+vm.vfs_cache_pressure_denom	Denominator for vfs_cache_pressure; equal values mean a fair reclaim rate	https://docs.kernel.org/admin-guide/sysctl/vm.html#vfs-cache-pressure-denom
+vm.watermark_boost_factor	Extra reclaim, in 1/10000 of the high watermark, triggered by fragmentation events	https://docs.kernel.org/admin-guide/sysctl/vm.html#watermark-boost-factor
+vm.watermark_scale_factor	Gap between memory watermarks in 1/10000 of memory; higher makes kswapd more eager	https://docs.kernel.org/admin-guide/sysctl/vm.html#watermark-scale-factor
+vm.zone_reclaim_mode	Bitmask for reclaiming memory locally before allocating from other NUMA nodes	https://docs.kernel.org/admin-guide/sysctl/vm.html#zone-reclaim-mode

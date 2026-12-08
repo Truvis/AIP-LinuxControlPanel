@@ -127,9 +127,12 @@ def try_control(where, label, keyname, x, y, restore):
     reset()
     if snap() != home:
         restore()
+    # a key the bar no longer shows (the click moved the focus, say) isn't one to press here
+    if keyname and not any(label.replace("hint ", "").split("/")[0] in text(y) for y in range(ROWS - 4, ROWS)):
+        keyname = ""
     if keyname:
         before = snap()
-        k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ"}.get(keyname, keyname)
+        k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ", "→": "\x1b[C", "←": "\x1b[D"}.get(keyname, keyname)
         key(k, 1.0)
         ok, what = reaction(before)
         report((where, label, f"key {keyname}", ok, what))
@@ -143,20 +146,34 @@ pump(5)
 for sec in SECTIONS:
     key(sec, 3)
     name = text(5).strip()[:20]
+    # Sub-sections: the built-in sections list them in the sidebar tree (├ and └ under the
+    # section); an app's section has a tab row on top.
+    subs = []
+    for y in range(ROWS):
+        side = text(y)[:22]
+        for mark in ("├ ", "└ "):
+            i = side.find(mark)
+            if i >= 0:
+                subs.append((i + 2, y, side[i + 2 :].strip("│ ").strip()))
     tab_row = find_row("← → or click a tab")
-    tabs = [(x, t) for x, t in runs(tab_row - 0, ACCENT) + runs(tab_row, SEL)] if tab_row is not None else [(None, "")]
-    # the selected tab is filled with its section's colour: find it by its ▸ marker instead
-    if tab_row is not None:
-        line = "".join(scr.buffer[tab_row][i].data for i in range(COLS))
-        at = line.find("▸")
-        if at >= 0 and not any(t.startswith("▸") for _, t in tabs):
-            name = line[at:].split("   ")[0].strip()
-            tabs.append((at - 1, name))
-    tabs.sort()
+    if subs:
+        tabs = [((x, y), t) for x, y, t in subs]
+    else:
+        tabs = [(x, t) for x, t in runs(tab_row - 0, ACCENT) + runs(tab_row, SEL)] if tab_row is not None else [(None, "")]
+        # the selected tab is filled with its section's colour: find it by its ▸ marker instead
+        if tab_row is not None:
+            line = "".join(scr.buffer[tab_row][i].data for i in range(COLS))
+            at = line.find("▸")
+            if at >= 0 and not any(t.startswith("▸") for _, t in tabs):
+                name = line[at:].split("   ")[0].strip()
+                tabs.append((at - 1, name))
+        tabs.sort()
     for tx, tname in tabs:
         def restore(tx=tx, tab_row=tab_row):
             key(sec, 1.2)
-            if tx is not None:
+            if isinstance(tx, tuple):
+                click(tx[0] + 1, tx[1], 1.5)
+            elif tx is not None:
                 click(tx + 2, tab_row, 1.5)
         restore()
         where = f"{sec} {tname.strip('▸ ').strip()}" if tname else f"{sec}"
@@ -164,7 +181,7 @@ for sec in SECTIONS:
         bar_y = find_row("Filter ") or find_row("✎") or find_row("○")
         controls = []
         if bar_y is not None:
-            for x, t in runs(bar_y, CYAN):
+            for x, t in [(x, t) for x, t in runs(bar_y, CYAN) if x >= 23]:  # right of the sidebar
                 k = t[t.rfind("(") + 1 : -1] if t.endswith(")") else ""
                 controls.append((t, k, x, bar_y))
             line = text(bar_y)
@@ -180,6 +197,8 @@ for sec in SECTIONS:
         for hint_y in range(box_end + 1, ROWS):
             for x, t in sorted(runs(hint_y, ACCENT) + runs(hint_y, MUTED)):
                 if t and t not in SKIP_HINTS:
+                    if t.startswith("←"):
+                        continue  # ← moves the focus to the sidebar: its own check below
                     controls.append((f"hint {t}", t.split("/")[0] if len(t.split("/")[0]) == 1 or t in ("Enter", "space", "Space", "F2", "Backspace", "Esc") else "", x, hint_y))
         for label, k, x, y in controls:
             try_control(where, label, k, x, y, restore)

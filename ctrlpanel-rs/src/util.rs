@@ -366,6 +366,21 @@ pub fn now_epoch() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// A time (seconds since 1970) as local "YYYY-MM-DD HH:MM"; empty for 0 or a time the C
+/// library can't convert.
+pub fn fmt_local(epoch: i64) -> String {
+    if epoch <= 0 {
+        return String::new();
+    }
+    let t = epoch as libc::time_t;
+    // SAFETY: localtime_r writes into the provided tm; both pointers are valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return String::new();
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
 /// Civil date from a Unix timestamp (UTC), Howard Hinnant's algorithm.
 /// Returns (year, month 1-12, day 1-31, hour, minute, second).
 ///

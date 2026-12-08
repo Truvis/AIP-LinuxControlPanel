@@ -59,12 +59,18 @@ const fn hex(v: u32) -> Color {
 /// RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA), what each colour becomes. Everything is drawn in the
 /// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
 /// view follows without knowing about themes.
-pub const THEMES: [(&str, [Color; 14]); 5] = [
+pub const THEMES: [(&str, [Color; 14]); 8] = [
     ("Night", BASE),
     ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8), hex(0xebebe6)]),
     ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080), hex(0x111111)]),
     ("Amber", [hex(0xffb000), hex(0x8a6100), hex(0xc78a00), hex(0xffcc33), hex(0xff9e40), hex(0xffd27a), hex(0xe0c040), hex(0xff5a36), hex(0xffe066), hex(0x120c02), hex(0x22170a), hex(0x3b2a0c), hex(0x5a4214), hex(0x1a1206)]),
     ("Forest", [hex(0xd6e8d8), hex(0x5f7d67), hex(0x93b19a), hex(0x6fd08c), hex(0xb39ddb), hex(0x7fd6c2), hex(0xa5d86f), hex(0xef6f6c), hex(0xe8c468), hex(0x0f1a14), hex(0x17261d), hex(0x23412e), hex(0x2f4a38), hex(0x132019)]),
+    // deep blue-green water, sea-foam highlights
+    ("Ocean", [hex(0xcfe8ef), hex(0x4f7385), hex(0x7fa3b3), hex(0x38bdf8), hex(0x9f8cf0), hex(0x5eead4), hex(0x86d993), hex(0xff7a85), hex(0xf2c46d), hex(0x081a24), hex(0x0e2533), hex(0x123d55), hex(0x1d4459), hex(0x0b202c)]),
+    // warm dark, rose and peach accents
+    ("Rose", [hex(0xf1dfe3), hex(0x7d6470), hex(0xa98f9b), hex(0xf27ea9), hex(0xc8a2f5), hex(0xf5b48a), hex(0xa8d38b), hex(0xff6b6b), hex(0xf7c873), hex(0x1c1418), hex(0x281c22), hex(0x47283a), hex(0x4a3540), hex(0x22181d)]),
+    // quiet neutral greys, one blue accent
+    ("Slate", [hex(0xd4d7dd), hex(0x6b7079), hex(0x959aa4), hex(0x6ea8fe), hex(0xa99bd8), hex(0x8fbcd4), hex(0x9cc68a), hex(0xe77b7b), hex(0xd8b56a), hex(0x1b1d21), hex(0x24272c), hex(0x343a46), hex(0x3a3e46), hex(0x202226)]),
 ];
 
 thread_local! {
@@ -314,6 +320,9 @@ pub enum Hit {
     Inert,
     /// The text of the inline editor (the click's position picks the cursor's place).
     EditorText,
+    /// A scrollbar's track: a click or a drag puts the thumb there. `pos` of `total` is where it
+    /// is now; `table` names the table it scrolls (else the text pane or dialog drawn there).
+    Bar { track: Rect, pos: usize, total: usize, table: Option<usize> },
 }
 
 thread_local! {
@@ -708,14 +717,31 @@ impl TableView {
         self.headers = header.iter().map(|h| h.to_string()).collect();
         // The area minus its two borders and the header row.
         self.height = area.height.saturating_sub(3) as usize;
-        let rows: Vec<Row> = self
-            .visible
+        // Only the rows on screen are built (a frame is drawn many times a second, and a list can
+        // hold thousands): the scroll offset is kept here, as ratatui would keep it, so the
+        // selected row stays in view.
+        let h = self.height.max(1);
+        let len = self.visible.len();
+        let sel = self.state.selected().filter(|s| *s < len);
+        let mut off = self.state.offset().min(len.saturating_sub(1));
+        if let Some(s) = sel {
+            if s < off {
+                off = s;
+            } else if s >= off + h {
+                off = s + 1 - h;
+            }
+        }
+        // no empty rows at the bottom when the list got shorter
+        off = off.min(len.saturating_sub(h));
+        *self.state.offset_mut() = off;
+        let rows: Vec<Row> = self.visible[off..(off + h).min(len)]
             .iter()
             .enumerate()
-            .map(|(n, &i)| {
+            .map(|(j, &i)| {
+                let n = off + j;
                 let r = &self.rows[i];
                 Row::new(r.cells.iter().enumerate().map(|(c, text)| {
-                    let cell = Cell::from(text.clone());
+                    let cell = Cell::from(text.as_str());
                     match r.colors.get(c).copied().flatten() {
                         Some(col) => cell.style(fg(col)),
                         None => cell,
@@ -736,17 +762,19 @@ impl TableView {
             .column_spacing(1)
             .row_highlight_style(Style::new().bg(SEL).add_modifier(Modifier::BOLD))
             .highlight_symbol("▌");
-        f.render_stateful_widget(table, area, &mut self.state);
+        let mut window = TableState::default().with_selected(sel.map(|s| s - off));
+        f.render_stateful_widget(table, area, &mut window);
         self.last_area = area;
         self.register_clicks(area, widths);
-        // The scrollbar goes on the right border, between the top and bottom corners.
+        // The scrollbar goes on the right border, between the top and bottom corners; a click or
+        // a drag on it moves there.
         if self.visible.len() > self.height && area.height > 3 {
-            let mut sb = ScrollbarState::new(self.visible.len()).position(self.state.selected().unwrap_or(0));
-            f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)),
-                area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 0 }),
-                &mut sb,
-            );
+            let pos = self.state.selected().unwrap_or(0);
+            let mut sb = ScrollbarState::new(self.visible.len()).position(pos);
+            let track = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 0 });
+            f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
+            let track = Rect { x: track.x + track.width - 1, width: 1, ..track };
+            hit(track, Hit::Bar { track, pos, total: self.visible.len(), table: Some(self.id()) });
         }
     }
 }
@@ -772,6 +800,13 @@ impl TableView {
         let shown = self.visible.len().saturating_sub(off).min(inner.height.saturating_sub(1) as usize);
         for i in 0..shown {
             hit(Rect { x: inner.x, y: inner.y + 1 + i as u16, width: inner.width, height: 1 }, Hit::Row(id, off + i));
+        }
+    }
+
+    /// Select the row at position `pos` among those shown (a scrollbar click or drag).
+    pub fn select_pos(&mut self, pos: usize) {
+        if !self.visible.is_empty() {
+            self.state.select(Some(pos.min(self.visible.len() - 1)));
         }
     }
 
@@ -825,17 +860,49 @@ impl TextPane {
     }
 
     /// Draw the pane's text alone (no border or title) at its scroll position: the body of a
-    /// popup.
+    /// popup. A scrollbar on its right edge when the text is longer than the area.
     pub fn render_bare(&mut self, f: &mut Frame, area: Rect) {
         self.height = area.height;
-        f.render_widget(Paragraph::new(Text::from(self.lines.clone())).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), area);
+        let long = self.lines.len() > area.height as usize && area.width > 2;
+        let text_area = if long { Rect { width: area.width - 1, ..area } } else { area };
+        f.render_widget(Paragraph::new(Text::from(self.window())).wrap(Wrap { trim: false }), text_area);
+        if long {
+            let track = Rect { x: area.x + area.width - 1, width: 1, ..area };
+            self.bar(f, track);
+        }
+    }
+
+    /// The lines from the scroll position, as many as could show (each takes a row at least):
+    /// copying only those keeps a long pane cheap to draw.
+    fn window(&self) -> Vec<Line<'static>> {
+        let from = (self.scroll as usize).min(self.lines.len());
+        self.lines[from..(from + self.height as usize + 1).min(self.lines.len())].to_vec()
+    }
+
+    /// The pane's scrollbar in `track`, clickable and draggable.
+    fn bar(&self, f: &mut Frame, track: Rect) {
+        let total = self.lines.len();
+        let mut sb = ScrollbarState::new(total).position(self.scroll as usize);
+        f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
+        hit(track, Hit::Bar { track, pos: self.scroll as usize, total, table: None });
+    }
+
+    /// Scroll so line `line` is at the top (a scrollbar click or drag).
+    pub fn scroll_to(&mut self, line: usize) {
+        let max = self.lines.len().saturating_sub(1);
+        self.scroll = line.min(max) as u16;
     }
 
     /// Draw the pane at its scroll position.
     pub fn render(&mut self, f: &mut Frame, area: Rect, title: &str, focused: bool) {
         self.height = area.height.saturating_sub(2);
-        let p = Paragraph::new(Text::from(self.lines.clone())).block(block(title, focused)).wrap(Wrap { trim: false }).scroll((self.scroll, 0));
+        let p = Paragraph::new(Text::from(self.window())).block(block(title, focused)).wrap(Wrap { trim: false });
         f.render_widget(p, area);
+        // on the right border, as a table's, when the text is longer than the pane
+        if self.lines.len() > self.height as usize && area.height > 3 {
+            let track = Rect { x: area.x + area.width - 1, y: area.y + 1, width: 1, height: area.height - 2 };
+            self.bar(f, track);
+        }
     }
 }
 

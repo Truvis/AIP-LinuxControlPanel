@@ -22,8 +22,12 @@ pub mod hw;
 pub mod suspect;
 // Where logs go and what goes into them: journald, rsyslog or syslog-ng, auditd, logrotate.
 pub mod logging;
+// A set of processes as a tree with their activity, and the raw /proc files of one.
+pub mod proctree;
 // Which processes use the network, and how much (TCP byte counters via sock_diag).
 pub mod traffic;
+// What each kernel parameter does (own-words descriptions keyed to the kernel docs).
+pub mod sysctl_docs;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
 pub mod tuning;
 // Kernel modules: loaded, loadable, and the configuration that decides it.
