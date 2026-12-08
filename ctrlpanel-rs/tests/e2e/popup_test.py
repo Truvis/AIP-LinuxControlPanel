@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Popups, the selection bar and the inline editor, driven by mouse and keyboard in a
+"""Popups, the key bar and the inline editor, driven by mouse and keyboard in a
 pseudo-terminal with --dry-run (nothing is changed). Checks:
 
 - every popup has the same frame: a title band (◆ and the title) and its buttons;
-- each section's table has the selection bar ("Selected" and the row's actions) at the bottom;
+- the key bar at the bottom names the selected row before its actions (no second bar);
 - a double click on a row opens a popup in every section that has rows, and Esc closes it;
 - a popup's action button does the action (the popup closes, something happens);
 - the inline editor: it opens with the file, typing marks it changed, Esc warns once and closes
@@ -107,11 +107,10 @@ for k, title in (("A", "About"), (",", "Settings"), ("?", "Help")):
     close_all()
     check(f"{title}: Esc closes it", not popup_open())
 
-# 2. Each section with a table: the selection bar, and a double click on the first row
+# 2. Each section with a table: the key bar names the selected row; a double click on the first row
 for sec in "123456789-=+":
     key(sec, 2.5)
     name = (find("▸ ") and scr.display[find("▸ ")[1]][find("▸ ")[0]:].split("   ")[0].strip("▸ ")) or sec
-    bar = find("Selected ")
     if find("Filter ") is None:
         check(f"{sec} {name}: no table on this tab (nothing to select)", True)
         continue
@@ -124,7 +123,8 @@ for sec in "123456789-=+":
     if hdr is None or not scr.display[hdr + 1][23:].strip("│ "):
         check(f"{sec} {name}: no rows to try here (empty list)", True)
         continue
-    check(f"{sec} {name}: selection bar at the bottom", bar is not None and bar[1] > hdr + 2, "no 'Selected' bar")
+    # the key bar at the bottom names the selected row (▸ NAME) before its actions
+    check(f"{sec} {name}: the key bar names the selected row", any("▸ " in scr.display[y] for y in range(ROWS - 4, ROWS)), "no ▸ in the key bar")
     # inside the table (the sidebar and gutter take the first 23 columns)
     browse = "Enter opens" in screen()  # Storage > Disk usage: a double click opens the folder
     before = screen()

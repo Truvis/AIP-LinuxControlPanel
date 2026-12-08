@@ -33,7 +33,7 @@ terminal escape sequences before it is drawn.
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
 | 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history (a second tab) | fix one, fix a reviewed selection, roll back |
-| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each and their kind, grouped as All, Check, Third-party and With Linux (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
+| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each and their kind, grouped as All, Check, Third-party and With Linux (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 39 common kernel settings in groups (memory, limits, network, security, crashes, CPU), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server), each citing the software's own advice and never lowering a limit; profiles: tuned's own (throughput-performance, latency-performance, network-latency, virtual-guest, balanced, powersave; the one `tuned-adm recommend` would pick is starred), kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d or a tmpfiles.d `w` line), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
@@ -241,8 +241,8 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles, `←` and `→`
 step through a section's tabs (or click one; `v` also steps), `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End
-move (mouse wheel too), a click selects a row (the selection bar along the bottom of the section
-shows its name and a button for each action) and a double click (or Enter) opens it: its details
+move (mouse wheel too), a click selects a row (the key bar at the bottom names it, ▸ NAME, and
+lists every action for it) and a double click (or Enter) opens it: its details
 in a popup with a button for each of its actions, Edit among them (a row with nothing of its own
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
@@ -255,7 +255,8 @@ section has its own colour (its sidebar key, tabs, pane titles and table headers
 latest message sits in a bordered status box in its level's colour (thick while it is new).
 Above every table a toolbar holds the filter box (click it or press `/`, type, Esc clears; each
 word must start a word somewhere, so `active` leaves out inactive), the section's on/off
-toggles (Failed only, All units, Problems only...), buttons for its actions, and the sort:
+toggles (Failed only, All units, Problems only...), and the sort; the actions are all in the
+key bar at the bottom:
 click a column header to sort by it, again for the other way round (▲ ▼ mark it), or step with `<`
 and `>`. Every key in the hint bar and every dialog button can be clicked; a click beside a
 dialog that only shows something closes it.
@@ -911,7 +912,7 @@ couldn't be fetched in the build environment.
     grub-editenv (a failing grub-editenv is reported, where grub-set-default exits 0), a pending
     grub-reboot is left alone, and GRUB_DEFAULT mode runs the menu generator. SysV scripts are
     listed as not run, and rc.local runs through the replacement unit.
-  - `tests/e2e/ui_click_test.py`: every section, every tab, every toolbar button and every key
+  - `tests/e2e/ui_click_test.py`: every section, every tab, every toolbar toggle and every key
     in the hint bar, by mouse and by keyboard, each of which must show a reaction (a dialog, a
     status message or any change on screen). It runs the panel with `--dry-run`, a no-op
     `$EDITOR`, and answers every dialog with Esc, so it changes nothing; it needs only pyte, no

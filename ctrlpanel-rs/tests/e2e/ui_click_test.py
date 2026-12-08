@@ -175,10 +175,12 @@ for sec in SECTIONS:
                     i = line.find(mark, i + 1)
         # hint bar keys: the key caps of the padded key bar (accent; ? and q muted), on the row
         # that ends with "q quit"
-        hint_y = next((y for y in range(ROWS - 1, ROWS - 5, -1) if "quit" in text(y)), ROWS - 1)
-        for x, t in sorted(runs(hint_y, ACCENT) + runs(hint_y, MUTED)):
-            if t and t not in SKIP_HINTS:
-                controls.append((f"hint {t}", t.split("/")[0] if len(t.split("/")[0]) == 1 or t in ("Enter", "space", "Space", "F2", "Backspace", "Esc") else "", x, hint_y))
+        # (the bar's rows: below the status box, one or two of them)
+        box_end = max((y for y in range(ROWS - 8, ROWS) if "╰" in text(y)), default=ROWS - 5)
+        for hint_y in range(box_end + 1, ROWS):
+            for x, t in sorted(runs(hint_y, ACCENT) + runs(hint_y, MUTED)):
+                if t and t not in SKIP_HINTS:
+                    controls.append((f"hint {t}", t.split("/")[0] if len(t.split("/")[0]) == 1 or t in ("Enter", "space", "Space", "F2", "Backspace", "Esc") else "", x, hint_y))
         for label, k, x, y in controls:
             try_control(where, label, k, x, y, restore)
 

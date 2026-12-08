@@ -101,6 +101,25 @@ pub fn recolor(buf: &mut ratatui::buffer::Buffer) {
     }
 }
 
+/// A palette colour as the theme in use shows it (for colours worked out from it, which
+/// [`recolor`] can't map, such as a gradient's).
+pub fn themed(c: Color) -> Color {
+    let t = theme();
+    BASE.iter().position(|b| *b == c).map_or(c, |i| THEMES[t].1[i])
+}
+
+/// A colour `t` of the way from `a` to `b` (0 is `a`, 1 is `b`); the terminal's own colours,
+/// which have no value to mix, stay `a`.
+pub fn blend(a: Color, b: Color, t: f64) -> Color {
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let m = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t.clamp(0.0, 1.0)).round() as u8;
+            Color::Rgb(m(r1, r2), m(g1, g2), m(b1, b2))
+        }
+        _ => a,
+    }
+}
+
 // ------------------------------------------------------------------------------- motion
 
 thread_local! {
