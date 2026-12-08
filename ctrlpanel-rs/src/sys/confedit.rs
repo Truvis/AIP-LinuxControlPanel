@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Editing a configuration file the panel shows (a logging rule file, the resolver settings,
 //! a sudoers file...): the plan that writes it, checks it with the program's own checker, and
 //! makes the program read it again. The engine backs the old file up first, undoes the write
@@ -17,6 +20,13 @@
 //! | /etc/udev/rules.d/ | | `udevadm control --reload` | udevadm(8) |
 //! | /etc/systemd/system/ units | | `systemctl daemon-reload` | systemctl(1) |
 //! | /etc/crontab, /etc/cron.d/ | | cron rereads changed files | cron(8) |
+//! | /etc/chrony/sources.d/ | | `chronyc reload sources` | chronyc(1) |
+//! | /etc/chrony.conf, /etc/chrony/ | | `systemctl try-restart chrony.service chronyd.service` | chrony.conf(5) |
+//! | /etc/systemd/timesyncd.conf(.d) | | `systemctl try-restart systemd-timesyncd.service` | timesyncd.conf(5) |
+//! | /etc/security/limits.conf, limits.d/ | | read at each login (pam_limits); services ignore it | limits.conf(5) |
+//! | /etc/environment, /etc/profile.d/ | | read at each login | pam_env.conf(5), bash(1) |
+//! | /etc/hosts | | read at every lookup | hosts(5) |
+//! | /etc/issue, /etc/issue.net, /etc/motd | | shown at the next login | issue(5), motd(5) |
 
 use crate::engine::{Plan, Step};
 
@@ -86,6 +96,25 @@ pub fn handling(path: &str, have: impl Fn(&str) -> bool) -> Handling {
     } else if under("/etc/systemd/system/") {
         h.after.push(v(&["systemctl", "daemon-reload"]));
         h.note = "systemd reloads its units; a running unit uses the change when it restarts".into();
+    } else if under("/etc/chrony/sources.d/") {
+        if have("chronyc") {
+            h.after.push(v(&["chronyc", "reload", "sources"]));
+        }
+        h.note = "chrony reads the sources again; it keeps its time while it changes servers".into();
+    } else if is("/etc/chrony.conf") || under("/etc/chrony/") {
+        h.after.push(v(&["systemctl", "try-restart", "chrony.service", "chronyd.service"]));
+        h.note = "chrony restarts to read it, if it runs".into();
+    } else if is("/etc/systemd/timesyncd.conf") || under("/etc/systemd/timesyncd.conf.d/") {
+        h.after.push(v(&["systemctl", "try-restart", "systemd-timesyncd.service"]));
+        h.note = "systemd-timesyncd restarts to read it, if it runs".into();
+    } else if is("/etc/security/limits.conf") || under("/etc/security/limits.d/") {
+        h.note = "applies at each new login (pam_limits); services ignore it: set LimitNOFILE= and friends on the service (Services, L)".into();
+    } else if is("/etc/environment") || under("/etc/profile.d/") {
+        h.note = "applies at each new login; services don't read it (Environment= on the service does)".into();
+    } else if is("/etc/hosts") {
+        h.note = "read at every lookup, so it applies at once (where nsswitch.conf lists files first, as usual)".into();
+    } else if is("/etc/issue") || is("/etc/issue.net") || is("/etc/motd") {
+        h.note = "shown at the next login (issue on consoles before it; issue.net over SSH only when sshd's Banner names it; motd after it)".into();
     } else if is("/etc/crontab") || under("/etc/cron.d/") {
         h.note = "cron rereads changed files by itself".into();
     } else {

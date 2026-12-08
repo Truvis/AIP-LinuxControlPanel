@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Every command-line form ctrlpanel has, with valid, invalid, missing and hostile arguments,
 run inside a target system. Nothing may panic or hang; refusals must say why; JSON output must
 parse; and no case may record a change (each one is read-only, a --dry-run, invalid, or an

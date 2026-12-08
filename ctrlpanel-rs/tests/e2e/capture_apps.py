@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Screens for the app sections and the Kernel loader and module views: drive the panel in a
 pseudo-terminal inside the Ubuntu 24.04 container (nginx and haproxy installed, ssh
 socket-activated), save the raw output of each screen for render.py on the host, and run the

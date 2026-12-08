@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The man page, the shell completions and docs/OPTIONS.md must keep up with `--help`: every
 //! command, subcommand, option and clean-up task named there appears in each of them.
 

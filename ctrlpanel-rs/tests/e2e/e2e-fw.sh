@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # The firewall fix with its revert timer, end to end in a container with ufw: unconfirmed, kept,
 # and a session that dies after applying. ok and bad count results; timers counts the pending
 # ctrlpanel-fw-revert timers.

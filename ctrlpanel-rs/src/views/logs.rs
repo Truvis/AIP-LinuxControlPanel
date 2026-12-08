@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Where logs go and what is logged: the journal and the syslog daemon, every log file with
 //! what writes it, the routing and audit rules in words, and which programs log. It shows no
 //! log lines (Services and Startup show a unit's recent entries with l).
@@ -15,7 +18,7 @@ use crate::ui::*;
 use crate::util::{fmt_bytes, fmt_duration, now_epoch};
 
 /// The tabs.
-const SUBS: [&str; 5] = ["Overview", "Files", "Rules", "Sources", "Journal"];
+const SUBS: [&str; 6] = ["Overview", "Files", "Rules", "Sources", "Journal", "Crashes"];
 /// The tab indexes.
 const OVERVIEW: usize = 0;
 /// The log files.
@@ -26,6 +29,8 @@ const RULES: usize = 2;
 const SOURCES: usize = 3;
 /// The journal, queried.
 const JOURNAL: usize = 4;
+/// Programs that crashed (systemd-coredump).
+const CRASHES: usize = 5;
 
 /// The Logs section.
 #[derive(Default)]
@@ -46,6 +51,8 @@ pub struct Logs {
     sources: Option<Result<Vec<Source>, String>>,
     /// The Journal tab.
     journal: crate::views::journal::Journal,
+    /// The crashes, or why they can't be listed.
+    crashes: Option<Result<Vec<crate::sys::diag::Crash>, String>>,
 }
 
 /// A syslog priority's name and color.
@@ -347,6 +354,15 @@ impl View for Logs {
             self.journal.draw(f, area);
             return;
         }
+        if self.sub == CRASHES {
+            match &self.crashes {
+                None => placeholder(f, area, "Crashes", "reading coredumpctl…", MUTED),
+                Some(Err(e)) => placeholder(f, area, "Crashes", e, MUTED),
+                Some(Ok(v)) if v.is_empty() => placeholder(f, area, "Crashes", "no program has crashed with a core dump (coredumpctl list is empty)", GREEN),
+                Some(Ok(_)) => self.table.render(f, area, "Crashes: programs that dumped core, newest first (Enter: coredumpctl info)", &["TIME", "PROGRAM", "PID", "UID", "SIGNAL", "CORE", "SIZE"], &[Constraint::Length(28), Constraint::Min(24), Constraint::Length(8), Constraint::Length(6), Constraint::Length(8), Constraint::Length(10), Constraint::Length(8)], true),
+            }
+            return;
+        }
         let busy = if self.loader.busy() || self.src_loader.busy() { format!(" {}", spinner()) } else { String::new() };
         if self.report.is_none() {
             placeholder(f, area, "Logs", &format!("{} reading the logging configuration…", spinner()), MUTED);
@@ -390,6 +406,19 @@ impl View for Logs {
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         if self.sub == JOURNAL {
             return self.journal.key(k);
+        }
+        if self.sub == CRASHES {
+            if self.table.nav(k.code) {
+                return Act::None;
+            }
+            if k.code == KeyCode::Enter
+                && let Some(pid) = self.table.selected().map(|r| r.key.clone()).filter(|p| p.chars().all(|c| c.is_ascii_digit()))
+            {
+                let o = crate::util::run(&["coredumpctl", "info", "--no-pager", &pid]);
+                let lines: Vec<String> = o.out.lines().map(crate::util::sanitize).collect();
+                return Act::Detail(format!("Crash of process {pid}"), crate::views::plain(&lines, FG));
+            }
+            return Act::None;
         }
         if self.sub == OVERVIEW {
             if let KeyCode::Char(c @ ('j' | 's' | 'a' | 'r')) = k.code {
@@ -453,6 +482,15 @@ impl View for Logs {
     /// Show tab `i`; Sources counts the journal the first time.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.sub = i;
+        if i == CRASHES {
+            self.table = TableView::default();
+            self.crashes = Some(crate::sys::diag::coredumps());
+            if let Some(Ok(v)) = &self.crashes {
+                let rows = v.iter().map(|c| TRow::new(c.pid.clone(), vec![c.time.clone(), c.exe.clone(), c.pid.clone(), c.uid.clone(), c.signal.clone(), c.corefile.clone(), c.size.clone()]).color(4, RED).color(5, if c.corefile == "present" { FG } else { DIM })).collect();
+                self.table.set_rows(rows);
+            }
+            return Act::None;
+        }
         if i == JOURNAL {
             self.journal.load();
             return Act::None;
@@ -483,6 +521,7 @@ impl View for Logs {
             OVERVIEW => vec![("j/s/a/r", "edit journald/syslog/auditd/logrotate"), ("R", "read again")],
             SOURCES => vec![("Enter", "details"), ("R", "read again")],
             JOURNAL => self.journal.hints(),
+            CRASHES => vec![("Enter", "coredumpctl info")],
             _ => vec![("Enter", "details"), ("e", "edit its file"), ("R", "read again")],
         }
     }
@@ -492,6 +531,7 @@ impl View for Logs {
         match self.sub {
             OVERVIEW => None,
             JOURNAL => Some(&mut self.journal.table),
+            CRASHES => Some(&mut self.table),
             _ => Some(&mut self.table),
         }
     }

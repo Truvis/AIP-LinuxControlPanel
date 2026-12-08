@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! An account's password: setting it (by handing the terminal to passwd, so the panel never
 //! sees it), its aging and expiry (chage), and the failed-login counter (faillock).
 //!
@@ -17,11 +20,17 @@ use crate::engine::{Plan, Step};
 /// An account's aging, from its /etc/shadow line. None is an empty field (not set).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Aging {
+    /// The last password change, in days since 1970 (0: must change it at next login).
     pub last: Option<i64>,
+    /// Minimum days between password changes.
     pub min: Option<i64>,
+    /// Maximum days a password is valid (-1: no limit).
     pub max: Option<i64>,
+    /// Days before the password expires that the user is warned.
     pub warn: Option<i64>,
+    /// Days after the password expires before the account is locked (-1: never).
     pub inactive: Option<i64>,
+    /// The account's expiry date, in days since 1970 (-1: never).
     pub expire: Option<i64>,
 }
 
@@ -85,7 +94,7 @@ fn chage_args(a: &Aging, user: &str, force: bool) -> Vec<String> {
 /// panel (root, or who ran sudo), which may not be expired into a lockout.
 pub fn plan(user: &str, cur: &Aging, new: &Aging, force: bool, today: i64, me: &str) -> Result<Plan, String> {
     for (what, v) in [("minimum", new.min), ("maximum", new.max), ("warning", new.warn), ("inactive", new.inactive)] {
-        if v.is_some_and(|x| x < -1 || x > 99_999) {
+        if v.is_some_and(|x| !(-1..=99_999).contains(&x)) {
             return Err(format!("{what} days: a number from 0 to 99999 (empty for no limit)"));
         }
     }

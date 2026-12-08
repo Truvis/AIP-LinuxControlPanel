@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Loader-hijack detection on a real system (run as root in a test container): plants inert
 # artifacts (a copy of libz, an executable memfd mapping, settings that name missing files),
 # checks what `ctrlpanel preload` and the audit report, turns ld.so.preload off and back on,

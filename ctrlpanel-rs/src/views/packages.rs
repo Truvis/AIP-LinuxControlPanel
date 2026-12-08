@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Packages: pending updates (security ones flagged) and installed packages; refresh the
 //! metadata, upgrade everything, or install only security updates; search for packages and
 //! install or remove one (previewed with the package manager's dry run).

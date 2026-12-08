@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Randomized input tests: every parser and every reader of system files gets text built from
 //! the fragments real files contain plus the ones that break naive code (multi-byte characters
 //! at the end of a line, unterminated quotes, CRLF, NUL, escape sequences, empty fields). None of

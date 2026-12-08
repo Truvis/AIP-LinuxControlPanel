@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! TLS certificates on this machine: what each one is, when it expires and whether its chain
 //! verifies, found where administrators keep them; and the certificate authorities added to
 //! the system's trust store, which can be added and removed.

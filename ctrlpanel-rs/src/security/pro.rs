@@ -1,0 +1,1038 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
+//! Checks that professional hardening guides (CIS Benchmarks, DISA STIGs, ANSSI-BP-028) ask for
+//! beyond the first catalog: account lockout and password quality in PAM, file integrity with
+//! AIDE, auditd's disk-full behaviour, mount options on /var/tmp, /var, /var/log and /home,
+//! cron and at access lists, the SSH access list and banner, sudo authentication and timeout,
+//! su limited to a group, and USB device allow-listing with USBGuard.
+//!
+//! The control numbers each check follows are in its catalog entry (catalog.rs). Each fix keeps
+//! the same shape as the rest: a plan of reversible steps, previewed before it runs.
+
+use super::checks::{mount_opts, sudo_defaults, sudo_fix, sudoers_includes_dir};
+use super::{group_name, is_enabled, unit_states, Check, Ctx, Finding, Status};
+use crate::distro::Family;
+use crate::engine::{owned, Plan, Step};
+use crate::sys::packages;
+
+// ------------------------------------------------------------------------------- helpers
+
+/// `key = value` settings of a file in the style of faillock.conf, pwquality.conf and
+/// auditd.conf: comments (#) and blank lines skipped, keys lowercased. A line with no `=` is a
+/// flag (`enforce_for_root`) and gets an empty value. Later lines win.
+pub fn conf_values(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (k, v) = l.split_once('=').map_or((l, ""), |(k, v)| (k.trim(), v.trim()));
+        let k = k.to_ascii_lowercase();
+        out.retain(|(ek, _)| *ek != k);
+        out.push((k, v.to_string()));
+    }
+    out
+}
+
+/// The value of `key` in conf_values output.
+fn get<'a>(kv: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// `text` with each of `sets` in place: an uncommented line for the key is replaced, otherwise
+/// the setting is appended. An empty value writes the key alone (a flag). `sep` is what goes
+/// between key and value (" = " for most of these files).
+pub fn set_conf_keys(text: &str, sets: &[(&str, &str)], sep: &str) -> String {
+    let line = |k: &str, v: &str| if v.is_empty() { k.to_string() } else { format!("{k}{sep}{v}") };
+    let mut done = vec![false; sets.len()];
+    let mut out: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            if t.starts_with('#') || t.is_empty() {
+                return Some(l.to_string());
+            }
+            let key = t.split_once('=').map_or(t, |(k, _)| k).trim();
+            match sets.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                Some(i) if !done[i] => {
+                    done[i] = true;
+                    Some(line(sets[i].0, sets[i].1))
+                }
+                // a second line for the same key would override ours: drop it
+                Some(_) => None,
+                None => Some(l.to_string()),
+            }
+        })
+        .collect();
+    let missing: Vec<String> = sets.iter().zip(&done).filter(|(_, d)| !**d).map(|((k, v), _)| line(k, v)).collect();
+    if !missing.is_empty() {
+        out.push("# Set by ctrlpanel (hardening fixes).".into());
+        out.extend(missing);
+    }
+    out.join("\n") + "\n"
+}
+
+/// One line of a PAM stack: type, control, module and arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PamLine {
+    /// auth, account, password or session (a leading `-` is dropped).
+    pub typ: String,
+    /// required, requisite, sufficient, optional, include, or a [value=action ...] block.
+    pub control: String,
+    /// The module's file name (pam_unix.so), or the file an include names.
+    pub module: String,
+    /// The module's arguments.
+    pub args: Vec<String>,
+}
+
+/// The lines of a PAM configuration file (pam.conf(5)): comments skipped, `[...]` controls kept
+/// whole even when they hold spaces.
+pub fn pam_lines(text: &str) -> Vec<PamLine> {
+    let mut out = Vec::new();
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut words: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0;
+        for c in l.chars() {
+            match c {
+                '[' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ']' => {
+                    depth -= 1;
+                    cur.push(c);
+                }
+                c if c.is_whitespace() && depth == 0 => {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+        if words.len() < 3 {
+            continue;
+        }
+        out.push(PamLine {
+            typ: words[0].trim_start_matches('-').to_string(),
+            control: words[1].clone(),
+            module: words[2].rsplit('/').next().unwrap_or("").to_string(),
+            args: words[3..].to_vec(),
+        });
+    }
+    out
+}
+
+/// The value of `name=value` among a PAM line's arguments, or Some("") for a bare flag.
+fn pam_arg<'a>(l: &'a PamLine, name: &str) -> Option<&'a str> {
+    l.args.iter().find_map(|a| if a == name { Some("") } else { a.strip_prefix(name)?.strip_prefix('=') })
+}
+
+/// The PAM files that hold the shared auth and password stacks on this family: common-auth and
+/// common-password on Debian, system-auth and password-auth on the RHEL family and Arch.
+fn pam_stack_files(ctx: &Ctx, typ: &str) -> Vec<String> {
+    let debian = if typ == "auth" { "/etc/pam.d/common-auth" } else { "/etc/pam.d/common-password" };
+    let candidates: Vec<&str> = match ctx.family {
+        Family::Debian => vec![debian],
+        Family::Rhel => vec!["/etc/pam.d/system-auth", "/etc/pam.d/password-auth"],
+        Family::Arch => vec!["/etc/pam.d/system-auth"],
+        _ => vec![debian, "/etc/pam.d/system-auth", "/etc/pam.d/password-auth"],
+    };
+    candidates.into_iter().filter(|p| ctx.exists(p)).map(str::to_string).collect()
+}
+
+/// The lines of type `typ` in the family's shared stacks, each with its file.
+fn stack(ctx: &Ctx, typ: &str) -> Vec<(String, PamLine)> {
+    pam_stack_files(ctx, typ).into_iter().flat_map(|f| pam_lines(&ctx.file(&f).unwrap_or_default()).into_iter().filter(|l| l.typ == typ).map(move |l| (f.clone(), l))).collect()
+}
+
+/// A number, for the settings below.
+fn num(v: Option<&str>) -> Option<i64> {
+    v.and_then(|s| s.trim().parse().ok())
+}
+
+/// The finding for a list of problems: pass with `ok`, or fail (warn when every problem is
+/// only a warning, marked by a leading "(warn) ").
+fn verdict(problems: Vec<String>, ok: &str, failed: &str) -> Finding {
+    if problems.is_empty() {
+        return Finding::pass(ok);
+    }
+    let status = if problems.iter().all(|p| p.starts_with("(warn) ")) { Status::Warn } else { Status::Fail };
+    let items: Vec<String> = problems.iter().map(|p| p.trim_start_matches("(warn) ").to_string()).collect();
+    let detail = if items.len() == 1 { items[0].clone() } else { format!("{} {failed}", items.len()) };
+    Finding::new(status, detail).items(items)
+}
+
+// ------------------------------------------------------------------------------- faillock
+
+/// faillock.conf(5).
+const FAILLOCK_CONF: &str = "/etc/security/faillock.conf";
+
+/// pam_faillock must be in the auth stack, with `deny` 1 to 5 and `unlock_time` 0 (an admin
+/// unlocks) or at least 900 seconds; options on the module line override faillock.conf. The
+/// module's own defaults are deny=3 and unlock_time=600 (faillock.conf(5)).
+pub fn faillock_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let auth = stack(ctx, "auth");
+    if auth.is_empty() {
+        return Finding::na("no shared PAM auth stack found (common-auth or system-auth)");
+    }
+    let lines: Vec<&PamLine> = auth.iter().map(|(_, l)| l).filter(|l| l.module == "pam_faillock.so").collect();
+    if lines.is_empty() {
+        return Finding::fail("pam_faillock is not in the PAM auth stack: password guessing is never locked out").items(vec![format!("stack: {}", pam_stack_files(ctx, "auth").join(", "))]);
+    }
+    let conf = conf_values(&ctx.file(FAILLOCK_CONF).unwrap_or_default());
+    // the module line's own options win over the file
+    let opt = |name: &str| lines.iter().find_map(|l| pam_arg(l, name).map(str::to_string)).or_else(|| get(&conf, name).map(str::to_string));
+    let deny = num(opt("deny").as_deref()).unwrap_or(3);
+    let unlock = opt("unlock_time").map(|v| if v == "never" { 0 } else { v.parse().unwrap_or(600) }).unwrap_or(600);
+    let mut problems = Vec::new();
+    if !(1..=5).contains(&deny) {
+        problems.push(format!("deny = {deny}: want 1 to 5 failed attempts before the lock"));
+    }
+    if (1..900).contains(&unlock) {
+        problems.push(format!("unlock_time = {unlock}: want 0 (an admin unlocks) or at least 900 seconds"));
+    }
+    if opt("even_deny_root").is_none() {
+        problems.push("(warn) even_deny_root is not set: root is never locked (CIS level 2 asks for it)".into());
+    }
+    verdict(problems, &format!("pam_faillock locks after {deny} failures for {}", if unlock == 0 { "until an admin unlocks".to_string() } else { format!("{unlock} s") }), "faillock settings to fix")
+}
+
+/// The pam-auth-update profiles CIS Ubuntu 24.04 (5.3.2.2) has an admin create when the
+/// distribution ships none: authfail after pam_unix, preauth before it.
+const FAILLOCK_PROFILES: [(&str, &str); 2] = [
+    (
+        "/usr/share/pam-configs/faillock",
+        "Name: Enable pam_faillock to deny access\nDefault: yes\nPriority: 0\nAuth-Type: Primary\nAuth:\n\t[default=die]\tpam_faillock.so authfail\n",
+    ),
+    (
+        "/usr/share/pam-configs/faillock_notify",
+        "Name: Notify of failed login attempts and reset count upon success\nDefault: yes\nPriority: 1024\nAuth-Type: Primary\nAuth:\n\trequisite\tpam_faillock.so preauth\nAccount-Type: Primary\nAccount:\n\trequired\tpam_faillock.so\n",
+    ),
+];
+
+/// Settings first (deny 1 to 5, unlock_time 900), then the module: pam-auth-update profiles on
+/// Debian, authselect's with-faillock feature on the RHEL family. A system whose PAM files are
+/// edited by hand is left to the person.
+pub fn faillock_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    let text = ctx.file(FAILLOCK_CONF).unwrap_or_default();
+    let conf = conf_values(&text);
+    let mut sets: Vec<(&str, &str)> = Vec::new();
+    if !num(get(&conf, "deny")).is_some_and(|d| (1..=5).contains(&d)) {
+        sets.push(("deny", "3"));
+    }
+    if num(get(&conf, "unlock_time")).is_none_or(|u| (1..900).contains(&u)) {
+        sets.push(("unlock_time", "900"));
+    }
+    if !sets.is_empty() {
+        plan.steps.push(Step::Write { path: FAILLOCK_CONF.into(), content: set_conf_keys(&text, &sets, " = "), mode: 0o644 });
+    }
+    let in_stack = stack(ctx, "auth").iter().any(|(_, l)| l.module == "pam_faillock.so");
+    if !in_stack {
+        match ctx.family {
+            Family::Debian if ctx.have("pam-auth-update") => {
+                let mut names = Vec::new();
+                for (path, content) in FAILLOCK_PROFILES {
+                    if !ctx.exists(path) {
+                        plan.steps.push(Step::Write { path: path.into(), content: content.into(), mode: 0o644 });
+                    }
+                    names.push(path.rsplit('/').next().unwrap_or(""));
+                }
+                let mut on = vec!["pam-auth-update", "--enable"];
+                on.extend(&names);
+                let mut off = vec!["pam-auth-update", "--disable"];
+                off.extend(&names);
+                plan.steps.push(Step::run_undo(&on, &off));
+                // pam-auth-update leaves a hand-edited common-auth alone (and says so): then
+                // nothing changed, and the plan is rolled back
+                plan.steps.push(Step::check(&["grep", "-q", "pam_faillock.so", "/etc/pam.d/common-auth"]));
+            }
+            Family::Rhel if ctx.cmd(&["authselect", "current"]).ok() => {
+                plan.steps.push(Step::run_undo(&["authselect", "enable-feature", "with-faillock"], &["authselect", "disable-feature", "with-faillock"]));
+                plan.steps.push(Step::check(&["grep", "-q", "pam_faillock.so", "/etc/pam.d/system-auth"]));
+            }
+            _ => return Err("PAM here isn't managed by pam-auth-update or authselect: add pam_faillock.so (preauth before pam_unix, authfail after it) by hand".into()),
+        }
+    }
+    if plan.steps.is_empty() {
+        return Err(format!("nothing to change for {}", c.id));
+    }
+    plan.notes.push("a locked account is unlocked with `faillock --user NAME --reset`; keep a root shell open while testing a login".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- password quality
+
+/// pwquality.conf(5): the main file, then the drop-ins in pwquality.conf.d.
+const PWQUALITY_CONF: &str = "/etc/security/pwquality.conf";
+
+/// The effective pwquality settings: the main file, the drop-ins (in name order, later wins),
+/// then the module line's own arguments.
+fn pwquality_values(ctx: &Ctx, line: Option<&PamLine>) -> Vec<(String, String)> {
+    let mut text = ctx.file(PWQUALITY_CONF).unwrap_or_default();
+    for n in ctx.list("/etc/security/pwquality.conf.d").into_iter().filter(|n| n.ends_with(".conf")) {
+        text.push('\n');
+        text.push_str(&ctx.file(&format!("/etc/security/pwquality.conf.d/{n}")).unwrap_or_default());
+    }
+    if let Some(l) = line {
+        for a in &l.args {
+            text.push('\n');
+            text.push_str(a);
+        }
+    }
+    conf_values(&text)
+}
+
+/// The quality rules CIS Ubuntu 24.04 5.3.3.2.x asks for: what each setting must be and the
+/// value the fix writes. pwquality's own defaults (pwquality.conf(5)) apply when unset.
+const PWQ_RULES: [(&str, i64, &str); 3] = [("minlen", 9, "14"), ("difok", 1, "2"), ("dictcheck", 1, "1")];
+
+/// pam_pwquality in the password stack with minlen >= 14, difok >= 2, maxrepeat 1 to 3,
+/// dictcheck on and enforce_for_root; pam_pwhistory remembering 24 passwords; and no `nullok`
+/// on any pam_unix line (it lets accounts with an empty password log in).
+pub fn pwquality_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let pw = stack(ctx, "password");
+    if pw.is_empty() {
+        return Finding::na("no shared PAM password stack found (common-password or system-auth)");
+    }
+    let mut problems = Vec::new();
+    let q = pw.iter().map(|(_, l)| l).find(|l| l.module == "pam_pwquality.so");
+    if q.is_none() {
+        problems.push("pam_pwquality is not in the password stack: any password is accepted".to_string());
+    } else {
+        let v = pwquality_values(ctx, q);
+        for (k, default, _) in PWQ_RULES {
+            let have = num(get(&v, k)).unwrap_or(default);
+            let need = match k {
+                "minlen" => 14,
+                "difok" => 2,
+                _ => 1,
+            };
+            if have < need {
+                problems.push(format!("{k} = {have}: want at least {need}"));
+            }
+        }
+        let rep = num(get(&v, "maxrepeat")).unwrap_or(0);
+        if !(1..=3).contains(&rep) {
+            problems.push(format!("maxrepeat = {rep}: want 1 to 3 (0 allows any run of one character)"));
+        }
+        if get(&v, "enforce_for_root").is_none() {
+            problems.push("enforce_for_root is not set: root can set a weak password".into());
+        }
+    }
+    match pw.iter().map(|(_, l)| l).find(|l| l.module == "pam_pwhistory.so") {
+        None => problems.push("(warn) pam_pwhistory is not in the password stack: old passwords can be reused".into()),
+        Some(l) => {
+            let conf = conf_values(&ctx.file("/etc/security/pwhistory.conf").unwrap_or_default());
+            let r = num(pam_arg(l, "remember")).or(num(get(&conf, "remember"))).unwrap_or(10);
+            if r < 24 {
+                problems.push(format!("(warn) pam_pwhistory remembers {r} passwords: CIS asks for 24"));
+            }
+        }
+    }
+    // nullok anywhere in /etc/pam.d: on a pam_unix line it lets empty passwords in
+    for f in ctx.list("/etc/pam.d") {
+        let path = format!("/etc/pam.d/{f}");
+        for l in pam_lines(&ctx.file(&path).unwrap_or_default()) {
+            if l.module == "pam_unix.so" && pam_arg(&l, "nullok").is_some() {
+                problems.push(format!("{path}: pam_unix {} nullok allows empty passwords", l.typ));
+            }
+        }
+    }
+    verdict(problems, "passwords need 14 characters, 2 changed, no long repeats, not in the dictionary, also for root", "password rules to fix")
+}
+
+/// Write the quality settings into pwquality.conf (read by every libpwquality version, unlike
+/// the .d directory), and install the module on Debian, where it is a separate package.
+pub fn pwquality_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    let in_stack = stack(ctx, "password").iter().any(|(_, l)| l.module == "pam_pwquality.so");
+    if !in_stack {
+        match ctx.family {
+            // libpam-pwquality's pam-auth-update profile is on by default once installed
+            Family::Debian => {
+                let inst = packages::install_argv(ctx.family, &["libpam-pwquality"]).ok_or("no supported package manager")?;
+                let rm = packages::remove_argv(ctx.family, &["libpam-pwquality"]).ok_or("no supported package manager")?;
+                plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
+            }
+            _ => return Err("pam_pwquality isn't in the password stack: on the RHEL family `authselect select` a stock profile (they all include it), elsewhere add it by hand".into()),
+        }
+    }
+    let text = ctx.file(PWQUALITY_CONF).unwrap_or_default();
+    let sets = [("minlen", "14"), ("difok", "2"), ("maxrepeat", "3"), ("dictcheck", "1"), ("enforce_for_root", "")];
+    plan.steps.push(Step::Write { path: PWQUALITY_CONF.into(), content: set_conf_keys(&text, &sets, " = "), mode: 0o644 });
+    plan.notes.push("drop-ins in /etc/security/pwquality.conf.d are read after this file and can still override it".into());
+    plan.notes.push("remembering 24 passwords (pam_pwhistory) and removing nullok are left to you: they edit the distribution's generated PAM files".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- AIDE
+
+/// Where the AIDE database is kept on the families ctrlpanel knows.
+const AIDE_DBS: [&str; 3] = ["/var/lib/aide/aide.db", "/var/lib/aide/aide.db.gz", "/var/lib/aide/aide.db.new.gz"];
+/// ctrlpanel's own daily check, on families whose package doesn't schedule one.
+const AIDE_UNIT: &str = "/etc/systemd/system/ctrlpanel-aidecheck.service";
+/// Its timer.
+const AIDE_TIMER: &str = "/etc/systemd/system/ctrlpanel-aidecheck.timer";
+
+/// Whether something runs `aide --check` regularly: a timer (Debian's dailyaidecheck, a common
+/// aidecheck, or ctrlpanel's), or a cron entry naming aide.
+fn aide_scheduled(ctx: &Ctx) -> Option<String> {
+    for u in unit_states(ctx, &["dailyaidecheck.timer", "aidecheck.timer", "ctrlpanel-aidecheck.timer"]) {
+        if is_enabled(&u.enabled) {
+            return Some(u.name);
+        }
+    }
+    let mut files = vec!["/etc/crontab".to_string()];
+    for d in ["/etc/cron.d", "/etc/cron.daily", "/etc/cron.weekly"] {
+        files.extend(ctx.list(d).into_iter().map(|n| format!("{d}/{n}")));
+    }
+    files.into_iter().find(|f| ctx.file(f).is_some_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("aide"))))
+}
+
+/// AIDE installed, its database initialised, and a regular check scheduled.
+pub fn aide_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("file integrity of a container is checked from its image, not inside it");
+    }
+    if !ctx.installed().contains("aide") && !ctx.have("aide") {
+        return Finding::fail("AIDE is not installed: changed system files and planted binaries go unnoticed");
+    }
+    let mut problems = Vec::new();
+    if !AIDE_DBS.iter().take(2).any(|p| ctx.exists(p)) {
+        problems.push("no database in /var/lib/aide: AIDE was never initialised (aideinit or aide --init)".to_string());
+    }
+    if aide_scheduled(ctx).is_none() {
+        problems.push("nothing runs `aide --check` regularly (no timer or cron entry)".into());
+    }
+    match (problems.is_empty(), aide_scheduled(ctx)) {
+        (true, Some(s)) => Finding::pass(format!("AIDE has a database and runs from {s}")),
+        _ => verdict(problems, "", "parts of file integrity checking missing"),
+    }
+}
+
+/// Install AIDE, build its first database (minutes on a large system), and schedule a daily
+/// check: Debian's package schedules its own, elsewhere ctrlpanel adds a timer.
+pub fn aide_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    if !ctx.installed().contains("aide") && !ctx.have("aide") {
+        let inst = packages::install_argv(ctx.family, &["aide"]).ok_or("no supported package manager")?;
+        let rm = packages::remove_argv(ctx.family, &["aide"]).ok_or("no supported package manager")?;
+        plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
+    }
+    if !AIDE_DBS.iter().take(2).any(|p| ctx.exists(p)) {
+        let init: Vec<String> = match ctx.family {
+            // aideinit builds the database and moves it into place; -y -f answer its questions
+            Family::Debian => owned(&["aideinit", "-y", "-f"]),
+            _ => owned(&["sh", "-c", "aide --init && mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz"]),
+        };
+        plan.steps.push(Step::Run { argv: init, undo: None });
+    }
+    if aide_scheduled(ctx).is_none() && ctx.family != Family::Debian {
+        let svc = "# Managed by ctrlpanel: daily AIDE file integrity check (results in the journal).\n[Unit]\nDescription=AIDE file integrity check\n\n[Service]\nType=oneshot\nExecStart=/usr/sbin/aide --check\nNice=19\nIOSchedulingClass=idle\n";
+        let timer = "# Managed by ctrlpanel.\n[Unit]\nDescription=Daily AIDE file integrity check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
+        plan.steps.push(Step::Write { path: AIDE_UNIT.into(), content: svc.into(), mode: 0o644 });
+        plan.steps.push(Step::Write { path: AIDE_TIMER.into(), content: timer.into(), mode: 0o644 });
+        plan.steps.push(Step::run(&["systemctl", "daemon-reload"]));
+        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "ctrlpanel-aidecheck.timer"], &["systemctl", "disable", "--now", "ctrlpanel-aidecheck.timer"]));
+    }
+    if plan.steps.is_empty() {
+        return Err("nothing to change".into());
+    }
+    plan.notes.push("after planned changes (package updates) refresh the database with `aide --update`, or the next check reports them".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- auditd.conf
+
+/// auditd.conf(5).
+const AUDITD_CONF: &str = "/etc/audit/auditd.conf";
+
+/// auditd keeps its logs and reacts when the disk fills (CIS 6.2.2.x, STIG RHEL-09-653xxx), and
+/// the kernel audits from boot with a backlog big enough not to lose events.
+pub fn auditd_conf_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("the kernel audit system belongs to the container host");
+    }
+    let Some(text) = ctx.file(AUDITD_CONF) else { return Finding::na("auditd is not installed (see log-auditd)") };
+    let v = conf_values(&text);
+    let val = |k: &str| get(&v, k).unwrap_or("").to_ascii_lowercase();
+    let mut problems = Vec::new();
+    let action = val("max_log_file_action");
+    let logs = num(get(&v, "num_logs")).unwrap_or(0);
+    if !(action == "keep_logs" || (action == "rotate" && logs >= 5)) {
+        problems.push(format!("max_log_file_action = {action}{}: want keep_logs, or rotate with num_logs of 5 or more", if action == "rotate" { format!(" with num_logs {logs}") } else { String::new() }));
+    }
+    let sl = val("space_left_action");
+    if !matches!(sl.as_str(), "email" | "exec" | "single" | "halt") {
+        problems.push(format!("{}space_left_action = {sl}: want email, exec, single or halt", if sl == "syslog" { "(warn) " } else { "" }));
+    }
+    let asl = val("admin_space_left_action");
+    if !matches!(asl.as_str(), "single" | "halt") {
+        problems.push(format!("admin_space_left_action = {asl}: want single or halt"));
+    }
+    for k in ["disk_full_action", "disk_error_action"] {
+        let a = val(k);
+        match a.as_str() {
+            "single" | "halt" => {}
+            "syslog" => problems.push(format!("(warn) {k} = syslog: the STIGs accept it, CIS asks for single or halt")),
+            _ => problems.push(format!("{k} = {a}: want single, halt or syslog")),
+        }
+    }
+    let cmdline = ctx.file("/proc/cmdline").unwrap_or_default();
+    let words: Vec<&str> = cmdline.split_whitespace().collect();
+    if !words.contains(&"audit=1") {
+        problems.push("audit=1 is not on the kernel command line: processes started before auditd aren't audited".into());
+    }
+    let backlog = words.iter().find_map(|w| w.strip_prefix("audit_backlog_limit=")).and_then(|n| n.parse::<i64>().ok()).unwrap_or(0);
+    if backlog < 8192 {
+        problems.push(format!("audit_backlog_limit is {backlog} on the kernel command line: want 8192 or more so boot events aren't dropped"));
+    }
+    verdict(problems, "auditd keeps its logs, acts on a full disk, and auditing starts at boot", "auditd settings to fix")
+}
+
+/// Set the auditd.conf keys and tell auditd to reread them (SIGHUP, auditd(8)): RHEL's unit
+/// refuses a manual restart. The boot parameters are listed for Startup > Boot.
+pub fn auditd_conf_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let text = ctx.file(AUDITD_CONF).ok_or("install and start auditd first (check log-auditd)")?;
+    // email only means something with a mail transfer agent to send it
+    let mail = ctx.exists("/usr/sbin/sendmail") || ctx.exists("/usr/lib/sendmail");
+    let sets = [
+        ("max_log_file_action", "keep_logs"),
+        ("space_left_action", if mail { "email" } else { "syslog" }),
+        ("admin_space_left_action", "single"),
+        ("disk_full_action", "single"),
+        ("disk_error_action", "syslog"),
+    ];
+    let mut plan = Plan::default().step(Step::Write { path: AUDITD_CONF.into(), content: set_conf_keys(&text, &sets, " = "), mode: 0o640 });
+    plan.after.push(owned(&["pkill", "-HUP", "-x", "auditd"]));
+    if !mail {
+        plan.notes.push("no mail transfer agent, so space_left_action is syslog (a warning) instead of email".into());
+    }
+    plan.notes.push("add audit=1 audit_backlog_limit=8192 to the kernel command line in Startup > Boot; they take effect at the next boot".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- mounts
+
+/// What a mount point must carry, by path (CIS 1.1.2.x).
+pub const MOUNT_RULES: [(&str, &[&str]); 5] = [
+    ("/var/tmp", &["nodev", "nosuid", "noexec"]),
+    ("/home", &["nodev", "nosuid"]),
+    ("/var", &["nodev", "nosuid"]),
+    ("/var/log", &["nodev", "nosuid", "noexec"]),
+    ("/var/log/audit", &["nodev", "nosuid", "noexec"]),
+];
+
+/// The options a path's check wants.
+fn mount_wants(target: &str) -> &'static [&'static str] {
+    MOUNT_RULES.iter().find(|(t, _)| *t == target).map_or(&[], |(_, o)| o)
+}
+
+/// Options for one or more mount points: each that is its own file system must carry its
+/// options; one that is part of its parent is a warning (a separate partition is CIS level 2 and
+/// is decided at install time).
+pub fn mounts_detect_for(ctx: &Ctx, targets: &[&str]) -> Finding {
+    let mut problems = Vec::new();
+    let mut seen = 0;
+    for t in targets {
+        if !ctx.exists(t) {
+            continue;
+        }
+        seen += 1;
+        let want = mount_wants(t);
+        match mount_opts(ctx, t) {
+            None => problems.push(format!("(warn) {t} is not a separate file system, so these options can't be set on it ({})", want.join(","))),
+            Some((fs, opts)) => {
+                let missing: Vec<&str> = want.iter().copied().filter(|o| !opts.iter().any(|x| x == o)).collect();
+                if !missing.is_empty() {
+                    problems.push(format!("{t} ({fs}) lacks {}", missing.join(",")));
+                }
+            }
+        }
+    }
+    if seen == 0 {
+        return Finding::na("not present on this system");
+    }
+    verdict(problems, &format!("{} mounted with {}", targets.join(" and "), mount_wants(targets[0]).join(",")), "mount problems")
+}
+
+/// /var/tmp.
+pub fn var_tmp_detect(ctx: &Ctx, _: &Check) -> Finding {
+    mounts_detect_for(ctx, &["/var/tmp"])
+}
+
+/// /home.
+pub fn home_detect(ctx: &Ctx, _: &Check) -> Finding {
+    mounts_detect_for(ctx, &["/home"])
+}
+
+/// /var, /var/log and /var/log/audit.
+pub fn var_log_detect(ctx: &Ctx, _: &Check) -> Finding {
+    mounts_detect_for(ctx, &["/var", "/var/log", "/var/log/audit"])
+}
+
+/// `fstab` with `add` merged into the options of the line for `target`; None when no line
+/// mounts it.
+pub fn fstab_with_options(fstab: &str, target: &str, add: &[&str]) -> Option<String> {
+    let mut found = false;
+    let out: Vec<String> = fstab
+        .lines()
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if l.trim_start().starts_with('#') || f.len() < 4 || f[1].trim_end_matches('/') != target {
+                return l.to_string();
+            }
+            found = true;
+            // "defaults" only stands for options that are on anyway; the added ones replace it
+            let mut opts: Vec<&str> = f[3].split(',').filter(|o| *o != "defaults" || add.is_empty()).collect();
+            for a in add {
+                if !opts.contains(a) {
+                    opts.push(a);
+                }
+            }
+            if opts.is_empty() {
+                opts.push("defaults");
+            }
+            let mut nf: Vec<String> = f.iter().map(|s| s.to_string()).collect();
+            nf[3] = opts.join(",");
+            nf.join("\t")
+        })
+        .collect();
+    found.then(|| out.join("\n") + "\n")
+}
+
+/// Remount each separate mount with its missing options now, and put them in its /etc/fstab line
+/// for the next boot. A mount that /etc/fstab doesn't describe (a systemd mount unit) is refused.
+pub fn mounts_fix_for(ctx: &Ctx, targets: &[&str]) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    let mut fstab = ctx.file("/etc/fstab").unwrap_or_default();
+    let mut changed = false;
+    for t in targets {
+        let Some((_, opts)) = mount_opts(ctx, t) else { continue };
+        let missing: Vec<&str> = mount_wants(t).iter().copied().filter(|o| !opts.iter().any(|x| x == o)).collect();
+        if missing.is_empty() {
+            continue;
+        }
+        fstab = fstab_with_options(&fstab, t, &missing).ok_or_else(|| format!("{t} isn't mounted from /etc/fstab (a systemd mount unit?): add {} there", missing.join(",")))?;
+        changed = true;
+        let inverse: Vec<&str> = missing.iter().map(|o| o.trim_start_matches("no")).collect();
+        plan.steps.push(Step::Run {
+            argv: owned(&["mount", "-o", &format!("remount,{}", missing.join(",")), t]),
+            undo: Some(owned(&["mount", "-o", &format!("remount,{}", inverse.join(",")), t])),
+        });
+    }
+    if !changed {
+        return Err("nothing to change: the paths that aren't separate file systems need repartitioning".into());
+    }
+    plan.steps.insert(0, Step::Write { path: "/etc/fstab".into(), content: fstab, mode: 0o644 });
+    if ctx.have("findmnt") && ctx.cmd(&["findmnt", "--verify"]).ok() {
+        plan.steps.push(Step::check(&["findmnt", "--verify"]));
+    }
+    Ok(plan)
+}
+
+/// /var/tmp.
+pub fn var_tmp_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    mounts_fix_for(ctx, &["/var/tmp"])
+}
+
+/// /home.
+pub fn home_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    mounts_fix_for(ctx, &["/home"])
+}
+
+/// /var, /var/log and /var/log/audit.
+pub fn var_log_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    mounts_fix_for(ctx, &["/var", "/var/log", "/var/log/audit"])
+}
+
+// ------------------------------------------------------------------------------- cron and at
+
+/// An allow file: exists, owned by root, its group one of `groups`, no mode bits beyond 0640.
+fn allow_file_problems(ctx: &Ctx, path: &str, groups: &[&str]) -> Vec<String> {
+    let Some(m) = ctx.root.stat(path) else { return vec![format!("{path} doesn't exist, so every user not in the deny file may use it")] };
+    let mut p = Vec::new();
+    if m.uid != 0 {
+        p.push(format!("{path} is not owned by root"));
+    }
+    let g = group_name(ctx, m.gid);
+    if !groups.contains(&g.as_str()) {
+        p.push(format!("{path} has group {g} (want {})", groups.join(" or ")));
+    }
+    if m.mode & !0o640 != 0 {
+        p.push(format!("{path} has mode {:04o} (want 0640 or tighter)", m.mode));
+    }
+    p
+}
+
+/// Whether the at daemon's tools are here.
+fn at_present(ctx: &Ctx) -> bool {
+    ctx.have("at") || ctx.exists("/usr/bin/at")
+}
+
+/// The cron spool: the users who own a crontab now (Debian's crontabs directory, or the RHEL and
+/// Arch spool).
+fn crontab_owners(ctx: &Ctx) -> Vec<String> {
+    let mut v: Vec<String> = ["/var/spool/cron/crontabs", "/var/spool/cron"].iter().flat_map(|d| ctx.list(d)).filter(|n| n != "crontabs" && n != "root" && !n.starts_with('.')).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// cron.allow (and at.allow when at is installed) exist, root-owned, 0640 or tighter
+/// (CIS 2.4.1.8, 2.4.2.1). With an allow file present the deny file is ignored (crontab(1)).
+pub fn cron_allow_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let cron = ctx.have("crontab") || ctx.exists("/usr/bin/crontab");
+    if !cron && !at_present(ctx) {
+        return Finding::na("neither cron nor at is installed");
+    }
+    let mut problems = Vec::new();
+    if cron {
+        problems.extend(allow_file_problems(ctx, "/etc/cron.allow", &["root", "crontab"]));
+    }
+    if at_present(ctx) {
+        problems.extend(allow_file_problems(ctx, "/etc/at.allow", &["root", "daemon"]));
+    }
+    verdict(problems, "cron and at are limited to the users in their allow files", "access-list problems")
+}
+
+/// Create the missing allow files with root plus everyone who owns a crontab now (so no job
+/// stops), and correct owner and mode on existing ones.
+pub fn cron_allow_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    let mut files: Vec<(&str, Vec<String>)> = Vec::new();
+    if ctx.have("crontab") || ctx.exists("/usr/bin/crontab") {
+        files.push(("/etc/cron.allow", std::iter::once("root".to_string()).chain(crontab_owners(ctx)).collect()));
+    }
+    if at_present(ctx) {
+        files.push(("/etc/at.allow", vec!["root".into()]));
+    }
+    for (path, users) in files {
+        let Some(m) = ctx.root.stat(path) else {
+            plan.steps.push(Step::Write { path: path.into(), content: format!("{}\n", users.join("\n")), mode: 0o640 });
+            continue;
+        };
+        if m.mode & !0o640 != 0 {
+            plan.steps.push(Step::Chmod { path: path.into(), mode: m.mode & 0o640 });
+        }
+        if m.uid != 0 || !["root", "crontab", "daemon"].contains(&group_name(ctx, m.gid).as_str()) {
+            plan.steps.push(Step::Chown { path: path.into(), uid: 0, gid: 0 });
+        }
+    }
+    if plan.steps.is_empty() {
+        return Err("nothing to change".into());
+    }
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- ssh
+
+/// The effective sshd values, or the finding to return.
+fn sshd_values(ctx: &Ctx) -> Result<&std::collections::HashMap<String, String>, Finding> {
+    match ctx.sshd() {
+        Ok(s) => Ok(&s.values),
+        Err(e) if e == "not installed" => Err(Finding::na("the OpenSSH server is not installed")),
+        Err(e) => Err(Finding::error(e.clone())),
+    }
+}
+
+/// At least one of AllowUsers, AllowGroups, DenyUsers, DenyGroups limits who may log in.
+pub fn ssh_access_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let v = match sshd_values(ctx) {
+        Ok(v) => v,
+        Err(f) => return f,
+    };
+    let set: Vec<String> = ["allowusers", "allowgroups", "denyusers", "denygroups"].iter().filter_map(|k| v.get(*k).filter(|x| !x.is_empty()).map(|x| format!("{k} {x}"))).collect();
+    if set.is_empty() {
+        Finding::fail("no AllowUsers/AllowGroups: every account with a password or key can log in over SSH").items(vec![
+            "Add `AllowGroups sshusers` (or the admin group) to a file in /etc/ssh/sshd_config.d/, put the people who use SSH in that group, test a login from a second session, then reload sshd.".into(),
+        ])
+    } else {
+        Finding::pass(set.join("; "))
+    }
+}
+
+/// Banner is a file (the legal notice shown before login), not none.
+pub fn ssh_banner_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let v = match sshd_values(ctx) {
+        Ok(v) => v,
+        Err(f) => return f,
+    };
+    match v.get("banner").map(String::as_str) {
+        None | Some("none") | Some("") => Finding::fail("no SSH banner: users aren't warned that access is monitored before they log in"),
+        Some(f) => Finding::pass(format!("banner {f}")),
+    }
+}
+
+/// The notice written when /etc/issue.net has none, in the generic form CIS and the STIGs
+/// describe (no operating system or version details).
+const BANNER_TEXT: &str = "Authorized users only. All activity may be monitored and reported.\n";
+
+/// Point Banner at /etc/issue.net, writing a plain notice there if it is missing or empty.
+pub fn ssh_banner_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    if ctx.file("/etc/issue.net").is_none_or(|t| t.trim().is_empty()) {
+        plan.steps.push(Step::Write { path: "/etc/issue.net".into(), content: BANNER_TEXT.into(), mode: 0o644 });
+    }
+    let p = super::fix_sshd(ctx, &[("Banner", "/etc/issue.net".to_string())])?;
+    plan.steps.extend(p.steps);
+    plan.after.extend(p.after);
+    plan.notes.extend(p.notes);
+    plan.notes.push("edit the notice in /etc/issue.net; keep operating system and version details out of it".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- sudo and su
+
+/// The sudoers files sudo reads: /etc/sudoers and, when it includes the directory, the files
+/// there without a dot or trailing ~ in their name (sudoers(5)).
+fn sudoers_files(ctx: &Ctx) -> Vec<String> {
+    let Some(main) = ctx.file("/etc/sudoers") else { return vec![] };
+    let mut v = vec!["/etc/sudoers".to_string()];
+    if sudoers_includes_dir(&main) {
+        v.extend(ctx.list("/etc/sudoers.d").into_iter().filter(|n| !n.contains('.') && !n.ends_with('~')).map(|n| format!("/etc/sudoers.d/{n}")));
+    }
+    v
+}
+
+/// No rule lets a user run sudo without a password: no NOPASSWD tag and no !authenticate.
+/// Report only: automation accounts depend on these, so the person decides.
+pub fn sudo_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.exists("/etc/sudoers") {
+        return Finding::na("sudo is not installed");
+    }
+    if ctx.file("/etc/sudoers").is_none() {
+        return Finding::error("can't read /etc/sudoers (needs root)");
+    }
+    let mut hits = Vec::new();
+    for f in sudoers_files(ctx) {
+        for (i, l) in ctx.file(&f).unwrap_or_default().lines().enumerate() {
+            let t = l.trim();
+            // `#include` is a directive, any other # starts a comment
+            if t.starts_with('#') {
+                continue;
+            }
+            if t.contains("NOPASSWD") || t.replace(' ', "").contains("!authenticate") {
+                hits.push(format!("{f}:{}: {t}", i + 1));
+            }
+        }
+    }
+    if hits.is_empty() {
+        Finding::pass("every sudo rule asks for a password")
+    } else {
+        Finding::fail(format!("{} sudo rule{} run without a password: whoever gets that account's session is root", hits.len(), if hits.len() == 1 { "" } else { "s" })).items(hits)
+    }
+}
+
+/// timestamp_timeout at most 15 minutes and not negative (a negative value never expires). sudo
+/// defaults to 15 (sudoers(5)).
+pub fn sudo_timeout_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.exists("/etc/sudoers") {
+        return Finding::na("sudo is not installed");
+    }
+    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    match d.iter().rev().find_map(|o| o.strip_prefix("timestamp_timeout=")) {
+        None => Finding::pass("timestamp_timeout is not set: sudo's default of 15 minutes applies"),
+        Some(v) => match v.trim_matches('"').parse::<f64>() {
+            Ok(n) if (0.0..=15.0).contains(&n) => Finding::pass(format!("sudo asks again after {n} minutes")),
+            Ok(n) if n < 0.0 => Finding::fail("timestamp_timeout is negative: a sudo session never expires"),
+            Ok(n) => Finding::fail(format!("timestamp_timeout = {n}: want 15 minutes or less")),
+            Err(_) => Finding::error(format!("can't read timestamp_timeout = {v}")),
+        },
+    }
+}
+
+/// Defaults timestamp_timeout=15.
+pub fn sudo_timeout_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    sudo_fix(ctx, "Defaults timestamp_timeout=15")
+}
+
+/// The su PAM file.
+const PAM_SU: &str = "/etc/pam.d/su";
+/// The empty group the fix makes su require.
+const SU_GROUP: &str = "sugroup";
+
+/// The members of a group in /etc/group: None when the group doesn't exist.
+fn group_members(ctx: &Ctx, name: &str) -> Option<Vec<String>> {
+    ctx.file("/etc/group")?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 4 && f[0] == name).then(|| f[3].split(',').filter(|m| !m.is_empty()).map(str::to_string).collect())
+    })
+}
+
+/// su requires membership of a group (pam_wheel use_uid group=X), and that group is empty, so
+/// only root can su; admins use sudo, which is logged (CIS 5.2.7).
+pub fn su_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let Some(text) = ctx.file(PAM_SU) else { return Finding::na("su has no PAM file here") };
+    let wheel = pam_lines(&text).into_iter().find(|l| l.typ == "auth" && l.module == "pam_wheel.so" && matches!(l.control.as_str(), "required" | "requisite"));
+    let Some(w) = wheel else { return Finding::fail("any user who knows another account's password can su to it (pam_wheel is not required)") };
+    if pam_arg(&w, "use_uid").is_none() {
+        return Finding::fail("pam_wheel is on but without use_uid, so it checks the wrong user");
+    }
+    let group = pam_arg(&w, "group").filter(|g| !g.is_empty()).unwrap_or("wheel").to_string();
+    match group_members(ctx, &group) {
+        None => Finding::fail(format!("su requires group {group}, which doesn't exist")),
+        Some(m) if m.is_empty() => Finding::pass(format!("su requires the empty group {group}: only root can use it")),
+        Some(m) => Finding::warn(format!("su is limited to group {group}: {}", m.join(", "))).items(vec!["CIS asks for an empty group, so that people use sudo instead".into()]),
+    }
+}
+
+/// Create an empty group and require it in /etc/pam.d/su, right after pam_rootok (so root can
+/// still su).
+pub fn su_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let text = ctx.file(PAM_SU).ok_or("su has no PAM file here")?;
+    let mut plan = Plan::default();
+    if group_members(ctx, SU_GROUP).is_none() {
+        plan.steps.push(Step::Snapshot { path: "/etc/group".into() });
+        plan.steps.push(Step::run_undo(&["groupadd", SU_GROUP], &["groupdel", SU_GROUP]));
+    }
+    let rule = format!("auth       required   pam_wheel.so use_uid group={SU_GROUP}");
+    let mut out: Vec<String> = Vec::new();
+    let mut placed = false;
+    for l in text.lines() {
+        // an existing pam_wheel line is replaced by ours
+        if pam_lines(l).first().is_some_and(|p| p.typ == "auth" && p.module == "pam_wheel.so") {
+            if !placed {
+                out.push(rule.clone());
+                placed = true;
+            }
+            continue;
+        }
+        out.push(l.to_string());
+        if !placed && pam_lines(l).first().is_some_and(|p| p.module == "pam_rootok.so") {
+            out.push(rule.clone());
+            placed = true;
+        }
+    }
+    if !placed {
+        // no pam_rootok: before the first auth line
+        let at = out.iter().position(|l| pam_lines(l).first().is_some_and(|p| p.typ == "auth")).unwrap_or(out.len());
+        out.insert(at, rule);
+    }
+    plan.steps.push(Step::Write { path: PAM_SU.into(), content: out.join("\n") + "\n", mode: 0o644 });
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- USBGuard
+
+/// USBGuard's rules.
+const USBG_RULES: &str = "/etc/usbguard/rules.conf";
+/// USBGuard's daemon settings.
+const USBG_CONF: &str = "/etc/usbguard/usbguard-daemon.conf";
+
+/// USBGuard installed and running, with a policy, auditing to the Linux audit log (STIG
+/// RHEL-09-291015..291030). N/A with no USB bus (most VMs and containers).
+pub fn usbguard_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("devices belong to the container host");
+    }
+    if ctx.list("/sys/bus/usb/devices").is_empty() {
+        return Finding::na("no USB bus on this machine");
+    }
+    if !ctx.installed().contains("usbguard") && !ctx.have("usbguard") {
+        return Finding::fail("USBGuard is not installed: any USB device (a keyboard emulator, a network adapter) is accepted when plugged in");
+    }
+    let mut problems = Vec::new();
+    match unit_states(ctx, &["usbguard.service"]).first() {
+        Some(u) if u.active == "active" && is_enabled(&u.enabled) => {}
+        Some(u) => problems.push(format!("usbguard.service is {} and {}", u.enabled, u.active)),
+        None => problems.push("usbguard.service is missing".into()),
+    }
+    if ctx.root.stat(USBG_RULES).is_none_or(|m| m.len == 0) {
+        problems.push(format!("{USBG_RULES} is empty: no policy, so the daemon's default decides").to_string());
+    }
+    let conf = conf_values(&ctx.file(USBG_CONF).unwrap_or_default());
+    if !get(&conf, "auditbackend").is_some_and(|v| v.eq_ignore_ascii_case("LinuxAudit")) {
+        problems.push(format!("(warn) {USBG_CONF}: AuditBackend is not LinuxAudit, so decisions aren't in the audit log"));
+    }
+    verdict(problems, "USBGuard enforces a device policy", "USBGuard problems")
+}
+
+/// Install USBGuard, write a policy that allows the devices attached now, and start it.
+pub fn usbguard_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = Plan::default();
+    let installed = ctx.installed().contains("usbguard") || ctx.have("usbguard");
+    if !installed {
+        // A package that starts its daemon on install with an empty policy can block the keyboard
+        // in use before the policy below exists: the unit stays masked until then.
+        plan.steps.push(Step::run_undo(&["systemctl", "mask", "usbguard.service"], &["systemctl", "unmask", "usbguard.service"]));
+        let inst = packages::install_argv(ctx.family, &["usbguard"]).ok_or("no supported package manager")?;
+        let rm = packages::remove_argv(ctx.family, &["usbguard"]).ok_or("no supported package manager")?;
+        plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
+    }
+    if !installed || ctx.root.stat(USBG_RULES).is_none_or(|m| m.len == 0) {
+        plan.steps.push(Step::Snapshot { path: USBG_RULES.into() });
+        plan.steps.push(Step::run(&["sh", "-c", "umask 077; usbguard generate-policy > /etc/usbguard/rules.conf"]));
+        // an empty policy would block everything plugged in now
+        plan.steps.push(Step::check(&["test", "-s", USBG_RULES]));
+    }
+    if let Some(t) = ctx.file(USBG_CONF)
+        && !get(&conf_values(&t), "auditbackend").is_some_and(|v| v.eq_ignore_ascii_case("LinuxAudit"))
+    {
+        plan.steps.push(Step::Write { path: USBG_CONF.into(), content: set_conf_keys(&t, &[("AuditBackend", "LinuxAudit")], "="), mode: 0o600 });
+    }
+    if !installed {
+        plan.steps.push(Step::run(&["systemctl", "unmask", "usbguard.service"]));
+    }
+    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "usbguard.service"], &["systemctl", "disable", "--now", "usbguard.service"]));
+    plan.steps.push(Step::run(&["systemctl", "try-restart", "usbguard.service"]));
+    plan.notes.push("the policy allows the devices plugged in now; list others with `usbguard list-devices` and allow one with `usbguard allow-device ID`".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- guards
+
+/// route_localnet is how kube-proxy reaches NodePorts on 127.0.0.1: N/A on Kubernetes nodes.
+pub fn guard_kube(ctx: &Ctx) -> Option<String> {
+    ["/var/lib/kubelet", "/etc/kubernetes"].iter().find(|p| ctx.exists(p)).map(|p| format!("a Kubernetes node ({p}): kube-proxy sets route_localnet=1 for NodePorts on localhost"))
+}
+
+/// ARP hardening breaks keepalived/VRRP failover addresses: N/A where keepalived is set up.
+pub fn guard_vrrp(ctx: &Ctx) -> Option<String> {
+    ctx.exists("/etc/keepalived/keepalived.conf").then(|| "keepalived is configured: its floating addresses rely on the kernel's default ARP replies".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Brackets keep `[success=1 default=ignore]` as one control; leading `-` is dropped.
+    #[test]
+    fn pam_parsing() {
+        let l = pam_lines("# x\nauth [success=1 default=ignore] pam_unix.so nullok\n-auth optional /lib/security/pam_gnome_keyring.so\nauth required pam_faillock.so preauth deny=4\n");
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0].control, "[success=1 default=ignore]");
+        assert_eq!(l[0].module, "pam_unix.so");
+        assert_eq!(l[1].typ, "auth");
+        assert_eq!(l[1].module, "pam_gnome_keyring.so");
+        assert_eq!(pam_arg(&l[2], "deny"), Some("4"));
+        assert_eq!(pam_arg(&l[2], "preauth"), Some(""));
+        assert_eq!(pam_arg(&l[0], "nullok"), Some(""));
+    }
+
+    /// Keys are replaced in place, duplicates dropped, missing ones appended, flags written bare.
+    #[test]
+    fn conf_keys() {
+        let t = "# deny = 3\ndeny = 9\nfoo=1\ndeny=8\n";
+        let out = set_conf_keys(t, &[("deny", "3"), ("even_deny_root", "")], " = ");
+        assert!(out.contains("# deny = 3\ndeny = 3\nfoo=1\n"), "{out}");
+        assert!(!out.contains("deny=8") && out.ends_with("even_deny_root\n"), "{out}");
+        let v = conf_values(&out);
+        assert_eq!(get(&v, "deny"), Some("3"));
+        assert_eq!(get(&v, "even_deny_root"), Some(""));
+    }
+
+    /// Options go into the matching fstab line only; a missing line is None.
+    #[test]
+    fn fstab_options() {
+        let f = "UUID=1 / ext4 defaults 0 1\nUUID=2 /home ext4 defaults 0 2\n# UUID=3 /var/tmp ext4 defaults 0 2\n";
+        let out = fstab_with_options(f, "/home", &["nodev", "nosuid"]).unwrap();
+        assert!(out.contains("UUID=2\t/home\text4\tnodev,nosuid\t0\t2"), "{out}");
+        assert!(out.contains("UUID=1 / ext4 defaults 0 1"));
+        assert!(fstab_with_options(f, "/var/tmp", &["noexec"]).is_none());
+    }
+}

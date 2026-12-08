@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Where this host's logs go and what goes into them: the journal and its settings, the syslog
 //! daemon's routing rules, auditd and its rules, logrotate, every log file under /var/log (and
 //! any other `.log` file a process has open), and which programs write to the journal. Nothing

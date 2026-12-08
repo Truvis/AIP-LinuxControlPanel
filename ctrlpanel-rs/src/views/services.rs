@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! systemd services, timers and sockets: state, enablement, sandboxing exposure score,
 //! start/stop/restart/enable/disable through the change engine, and a jump to the logs.
 
@@ -9,7 +12,7 @@ use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 use ratatui::text::Line;
 
-use crate::app::{Act, Loader, Shared, View};
+use crate::app::{Act, Field, Loader, Shared, View};
 use crate::engine::{Plan, Step};
 use crate::sys::startup::{self, UnitAction, UnitFile};
 use crate::sys::systemd::{self, Timer, Unit};
@@ -42,6 +45,8 @@ pub struct Services {
     err: Option<String>,
     /// f: show only failed units.
     failed_only: bool,
+    /// The service the limits form is for.
+    limits_for: String,
     /// How many services have failed, for the sidebar badge.
     failed: usize,
 }
@@ -285,6 +290,23 @@ impl View for Services {
             KeyCode::Char('e') => self.action("enable"),
             KeyCode::Char('u') => self.edit_unit(false),
             KeyCode::Char('o') => self.edit_unit(true),
+            KeyCode::Char('L') if self.sub == 0 => {
+                let Some(u) = self.selected_unit().filter(|u| u.ends_with(".service") && !u.contains("@.")) else { return Act::info("resource limits are set on a service") };
+                use crate::sys::svclimits;
+                let cur = svclimits::parse(&std::fs::read_to_string(svclimits::path(&u)).unwrap_or_default());
+                self.limits_for = u.clone();
+                Act::Form {
+                    title: format!(" Resource limits of {u} "),
+                    tag: "limits",
+                    fields: vec![
+                        Field::new("Memory max", cur.memory_max, "512M, 2G, 25% (of RAM) or infinity; empty: no limit set here"),
+                        Field::new("CPU quota", cur.cpu_quota, "a percentage of one CPU: 50%, 200% (two CPUs)"),
+                        Field::new("Tasks max", cur.tasks_max, "the most processes and threads"),
+                        Field::new("Nice", cur.nice, "-20 (first) to 19 (last)"),
+                        Field::new("Open files", cur.nofile, "a number, or SOFT:HARD"),
+                    ],
+                }
+            }
             KeyCode::Char('d') => self.action("disable"),
             KeyCode::Char('l') => {
                 // for a timer, the logs of the unit it activates
@@ -332,6 +354,23 @@ impl View for Services {
         vec![Chip::new("Failed only", KeyCode::Char('f'), self.failed_only)]
     }
 
+    /// The limits form: a drop-in, written like any unit file (systemd reloads; a restart is
+    /// offered, which applies them).
+    fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        if tag != "limits" {
+            return Ok(Act::None);
+        }
+        use crate::sys::svclimits::{self, Limits};
+        let get = |i: usize| v.get(i).cloned().unwrap_or_default();
+        let l = Limits { memory_max: get(0), cpu_quota: get(1), tasks_max: get(2), nice: get(3), nofile: get(4) };
+        let path = svclimits::path(&self.limits_for);
+        let text = svclimits::dropin(&self.limits_for, &l)?;
+        let existed = std::path::Path::new(&path).exists();
+        let mut p = crate::sys::confedit::plan(&path, &text, existed);
+        p.title = format!("Resource limits of {}", self.limits_for);
+        Ok(Act::Confirm(p))
+    }
+
     /// A unit file or override written: systemd reloads, then a restart is offered.
     fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
         let mut p = crate::sys::confedit::plan(path, &content, existed);
@@ -343,7 +382,7 @@ impl View for Services {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("u", "edit unit"), ("o", "override"), ("l", "logs"), ("f", "failed")]
+        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("u", "edit unit"), ("o", "override"), ("L", "resource limits"), ("l", "logs"), ("f", "failed")]
     }
 
     /// The current table, for the / filter.

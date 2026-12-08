@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Interface configuration: which tool owns each network interface (NetworkManager,
 //! systemd-networkd, netplan in front of either, ifupdown or ifupdown2), the IPv4 settings it
 //! gives the interface, and plans that change them: set the method, addresses, gateway, DNS

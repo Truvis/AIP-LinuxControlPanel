@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The TUI shell: header, section sidebar, status line and key hints; dialogs for previews,
 //! input, details and help; and changes applied in a background thread so the screen stays
 //! live during long package operations.
@@ -99,18 +102,42 @@ pub enum Act {
     Confirm(Plan),
     /// Work out a plan on a background thread (it reads many files or runs commands), showing
     /// that it is being prepared; then preview it as [`Act::Confirm`] does, or show the error.
-    Prepare { title: String, job: Box<dyn FnOnce() -> Result<Plan, String> + Send> },
+    Prepare {
+        /// What is being prepared, shown while it runs.
+        title: String,
+        /// Builds the plan, on the background thread.
+        job: Box<dyn FnOnce() -> Result<Plan, String> + Send>,
+    },
     /// Show what rolling a change back does, and do it if the person confirms.
     Rollback(Record),
     /// Show a titled, scrollable text pane.
     Detail(String, Vec<Line<'static>>),
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
-    Input { prompt: String, initial: String, tag: &'static str },
+    Input {
+        /// The question, shown before the answer.
+        prompt: String,
+        /// The answer to start from.
+        initial: String,
+        /// Tells the view which question the answer is for.
+        tag: &'static str,
+    },
     /// A form of labelled fields; the values go to [`View::form`] in order.
-    Form { title: String, fields: Vec<Field>, tag: &'static str },
+    Form {
+        /// The form's title.
+        title: String,
+        /// Its fields, in order.
+        fields: Vec<Field>,
+        /// Tells the view which form the values come from.
+        tag: &'static str,
+    },
     /// Open a file in the user's editor; `initial` is the content for a new file (None: the
     /// file as it is). The result goes to [`View::edited`].
-    Edit { path: String, initial: Option<String> },
+    Edit {
+        /// The file's absolute path.
+        path: String,
+        /// The content for a new file; None opens the file as it is.
+        initial: Option<String>,
+    },
 }
 
 /// One line of a form: a label, the value being edited, and a hint shown for it.
@@ -136,10 +163,10 @@ impl Field {
     }
 
     /// A field that takes one of `choices` (the value starts as given, or the first choice).
-    /// More than ten choices, or none, don't fit as options: that is a text field whose hint
+    /// More than twelve choices, or none, don't fit as options: that is a text field whose hint
     /// lists them.
     pub fn choice(label: &str, value: &str, choices: &[&str], hint: &str) -> Field {
-        if choices.is_empty() || choices.len() > 10 {
+        if choices.is_empty() || choices.len() > 12 {
             return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
         }
         let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
@@ -327,7 +354,8 @@ impl ratatui::crossterm::Command for MouseClicks {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
         // 1002 adds motion while a button is held (dragging a scrollbar); plain mouse moves are
         // still not reported
-        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+        // and bracketed paste (2004): a terminal paste arrives as one event, not as keystrokes
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h")
     }
 
     #[cfg(windows)]
@@ -342,7 +370,7 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
     use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
     // Undo what the TUI set up (mouse capture, the alternate screen, the hidden cursor, raw
     // mode), so the editor gets an ordinary terminal; afterwards set it all up again.
-    execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show)?;
+    execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste, LeaveAlternateScreen, Show)?;
     disable_raw_mode()?;
     let r = f();
     enable_raw_mode()?;
@@ -401,31 +429,119 @@ fn draw_about(f: &mut Frame, area: Rect) {
 /// The dialog on top of the screen, if any. It takes every key while it is open.
 enum Dialog {
     /// A plan's preview, worked out once when the dialog opens; y applies it.
-    Confirm { plan: Plan, lines: Vec<PreviewLine>, scroll: u16 },
+    Confirm {
+        /// The plan to apply.
+        plan: Plan,
+        /// Its preview, worked out when the dialog opened.
+        lines: Vec<PreviewLine>,
+        /// Lines scrolled down.
+        scroll: u16,
+    },
     /// What rolling a change back does (see `undo_lines`); y does it.
-    Rollback { rec: Record, lines: Vec<String>, scroll: u16 },
+    Rollback {
+        /// The change to roll back.
+        rec: Record,
+        /// What the rollback does, one action a line (see `undo_lines`).
+        lines: Vec<String>,
+        /// Lines scrolled down.
+        scroll: u16,
+    },
     /// A change being applied or rolled back on a background thread: `rx` brings the result,
     /// `keep` is the plan's lockout guard, `verb` is "Applying" or "Rolling back".
-    Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str, restart: Vec<String>, then_run: Vec<String> },
+    Busy {
+        /// The change's title.
+        title: String,
+        /// When it started, for the seconds shown.
+        since: Instant,
+        /// Brings the change record once it is done, or the error.
+        rx: Receiver<Result<Record, String>>,
+        /// The plan's lockout guard: once applied, the countdown starts.
+        keep: Option<Keep>,
+        /// "Applying" or "Rolling back".
+        verb: &'static str,
+        /// Services to offer a restart for once it is applied (the plan's `restart`).
+        restart: Vec<String>,
+        /// The command that needs the terminal, run once it is applied (the plan's `then_run`).
+        then_run: Vec<String>,
+    },
     /// A plan being worked out on a background thread (see [`Act::Prepare`]); Esc gives up on it.
-    Preparing { title: String, since: Instant, rx: Receiver<Result<Plan, String>> },
+    Preparing {
+        /// What is being prepared.
+        title: String,
+        /// When it started, for the seconds shown.
+        since: Instant,
+        /// Brings the plan, or why there is none.
+        rx: Receiver<Result<Plan, String>>,
+    },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
-    Keep { rec: Record, unit: String, deadline: Instant },
+    Keep {
+        /// The change just applied.
+        rec: Record,
+        /// The timer that undoes it if this session drops; empty without systemd.
+        unit: String,
+        /// When it is rolled back unless kept.
+        deadline: Instant,
+    },
     /// A titled, scrollable text pane.
     /// `links` are the files its text refers to, listed under it (`sel` picked with Tab, Enter
     /// opens it on top, Esc comes back); `file` is the file it shows, when it shows one (e edits it).
-    Detail { title: String, pane: TextPane, actions: Vec<(String, KeyCode)>, links: Vec<crate::sys::links::Link>, sel: Option<usize>, file: Option<String> },
+    Detail {
+        /// The title (the path, when it shows a file).
+        title: String,
+        /// The text, scrollable.
+        pane: TextPane,
+        /// The selected row's actions as buttons: a label, and the key the view takes for it.
+        actions: Vec<(String, KeyCode)>,
+        /// The files its text refers to.
+        links: Vec<crate::sys::links::Link>,
+        /// The link picked with Tab, if any.
+        sel: Option<usize>,
+        /// The file it shows, when it shows one.
+        file: Option<String>,
+    },
     /// A file being edited in the panel: Ctrl-S hands the text to the view that asked (which
     /// previews the change), F2 opens it in the external editor, Esc closes (twice when changed).
-    Editor { path: String, text: crate::textedit::TextEdit, existed: bool, warned: bool },
+    Editor {
+        /// The file being edited.
+        path: String,
+        /// The text and the cursor.
+        text: crate::textedit::TextEdit,
+        /// Whether the file was there (false: saving creates it).
+        existed: bool,
+        /// Esc was pressed once with unsaved changes: another Esc closes without saving.
+        warned: bool,
+    },
     /// A one-line prompt; Enter hands the value to the view that asked, with `tag`.
-    Input { prompt: String, value: String, tag: &'static str },
+    Input {
+        /// The question.
+        prompt: String,
+        /// The answer so far.
+        value: String,
+        /// Tells the view which question the answer is for.
+        tag: &'static str,
+    },
     /// Labelled fields: `focus` is the field being edited, `error` the view's last objection.
     /// `edit`: the view has a file behind the form, which F2 (or the Edit file button) opens.
-    Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String, edit: bool },
+    Form {
+        /// The form's title.
+        title: String,
+        /// The fields, with their values so far.
+        fields: Vec<Field>,
+        /// The index of the field being edited.
+        focus: usize,
+        /// Tells the view which form the values come from.
+        tag: &'static str,
+        /// The view's last objection to the values (empty: none).
+        error: String,
+        /// The view has a file behind the form, which F2 opens.
+        edit: bool,
+    },
     /// The key help.
-    Help { pane: TextPane },
+    Help {
+        /// The key help, scrollable.
+        pane: TextPane,
+    },
     /// The About box: product, version, copyright, website, contact and GitHub; any of
     /// Enter, Esc, q or A closes it.
     About,
@@ -486,6 +602,11 @@ pub struct App {
     back: Vec<Dialog>,
     /// A command that needs the terminal (passwd), run between frames: see [`Plan::then_run`].
     pending_cmd: Option<Vec<String>>,
+    /// What was last copied or cut in the panel (Ctrl-V pastes it; the terminal's clipboard
+    /// gets it too, through OSC 52).
+    clipboard: String,
+    /// The settings while the theme follows the time of day (Settings: Auto).
+    auto_theme: Option<Config>,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -518,14 +639,14 @@ pub fn run_tui(sh: Shared) -> io::Result<()> {
     // terminal typing escape sequences for every mouse movement.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), DisableMouseCapture);
+        let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
         prev(info);
     }));
     ratatui::run(|terminal| {
         execute!(stdout(), MouseClicks)?;
         let mut app = App::new(sh);
         let r = app.main_loop(terminal);
-        let _ = execute!(stdout(), DisableMouseCapture);
+        let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
         r
     })
 }
@@ -542,7 +663,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -565,7 +686,11 @@ impl App {
     fn event_loop(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
         // The saved settings; CTRLPANEL_THEME and CTRLPANEL_MOTION win over them.
         let cfg = Config::load();
-        if let Some(i) = std::env::var("CTRLPANEL_THEME").ok().and_then(|n| theme_named(&n)).or_else(|| theme_named(&cfg.theme)) {
+        let env_theme = std::env::var("CTRLPANEL_THEME").ok().and_then(|n| theme_named(&n));
+        // Auto follows the clock (unless CTRLPANEL_THEME names one)
+        self.auto_theme = if env_theme.is_none() && cfg.auto { Some(cfg.clone()) } else { None };
+        let pick = env_theme.or_else(|| theme_named(if cfg.auto { theme_for(&cfg, local_minutes()) } else { &cfg.theme }));
+        if let Some(i) = pick {
             set_theme(i);
         }
         if std::env::var_os("CTRLPANEL_MOTION").is_none() {
@@ -593,6 +718,11 @@ impl App {
         }
         // In the past, so the first pass ticks at once.
         let mut last_tick = Instant::now() - Duration::from_secs(5);
+        // Drawing every pass costs CPU for nothing when nothing changed: a frame is drawn at once
+        // after input, a tick or while something moves, and otherwise four times a second (enough
+        // for spinners, countdowns and results that arrive in the background).
+        let mut last_draw = Instant::now() - Duration::from_secs(1);
+        let mut dirty = true;
         while !self.quit {
             // SIGTERM: leave as q does; `main_loop` then lets a change in flight finish.
             if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -620,20 +750,34 @@ impl App {
             // Once a second: the dashboard always (its graphs keep their history while hidden), and the
             // view on screen.
             if last_tick.elapsed() >= Duration::from_secs(1) {
+                // Auto theme: switch when the time of day crosses day or night start
+                if let Some(c) = &self.auto_theme
+                    && let Some(i) = theme_named(theme_for(c, local_minutes()))
+                    && i != theme()
+                {
+                    set_theme(i);
+                }
                 last_tick = Instant::now();
                 self.views[0].tick(&self.sh);
                 if self.cur != 0 {
                     self.views[self.cur].tick(&self.sh);
                 }
+                dirty = true;
             }
-            t.draw(|f| self.draw(f))?;
+            if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
+                t.draw(|f| self.draw(f))?;
+                last_draw = Instant::now();
+                dirty = false;
+            }
             // Wait at most 80 ms for input, so spinners and countdowns keep moving; 16 ms while
             // something slides or fades, so it moves smoothly and arrives quickly.
             if event::poll(Duration::from_millis(if moving() { 16 } else { 80 }))? {
+                dirty = true;
                 match event::read()? {
                     // Presses only: a terminal with keyboard enhancement turned on also reports releases and
                     // repeats.
                     Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
+                    Event::Paste(text) => self.on_paste(text),
                     Event::Mouse(m) => match m.kind {
                         // Shift turns the wheel sideways, as in most terminals and browsers
                         MouseEventKind::ScrollDown if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(true),
@@ -646,6 +790,15 @@ impl App {
                         MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
                         // dragging a scrollbar's thumb; letting go ends it
                         MouseEventKind::Drag(MouseButton::Left) => {
+                            // a drag in the editor's text selects
+                            let a = self.editor_area.get();
+                            if self.dragging.is_none()
+                                && let Some(Dialog::Editor { text, .. }) = &mut self.dialog
+                                && m.column >= a.x
+                                && m.row >= a.y
+                            {
+                                text.drag(m.column.saturating_sub(a.x) as usize, (m.row.saturating_sub(a.y) as usize).min(a.height.saturating_sub(1) as usize));
+                            }
                             if let Some(track) = self.dragging {
                                 self.bar_to(track, m.column, m.row);
                             }
@@ -787,6 +940,53 @@ impl App {
             && let Some(t) = self.views[self.cur].table()
         {
             t.hstep(right);
+        }
+    }
+
+    /// Copy `text`: to the panel's clipboard, and to the terminal's (and so the desktop's) with
+    /// the OSC 52 sequence, which most terminals take, over SSH too (tmux: set-clipboard on).
+    fn copy(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        use std::io::Write;
+        let _ = write!(stdout(), "\x1b]52;c;{}\x07", base64_padded(text.as_bytes()));
+        let _ = stdout().flush();
+        let n = text.chars().count();
+        self.clipboard = text;
+        self.set_status(format!("copied {n} character{} (Ctrl-V pastes it here; elsewhere it is on the clipboard where the terminal allows it)", if n == 1 { "" } else { "s" }), Level::Info);
+    }
+
+    /// Text pasted into the terminal (bracketed paste): where something is being typed, it goes
+    /// in there, in one piece.
+    fn on_paste(&mut self, text: String) {
+        match &mut self.dialog {
+            Some(Dialog::Editor { text: t, .. }) => t.paste(&text),
+            Some(Dialog::Input { value, .. }) => {
+                // one line, no control characters, at most 200 bytes, as typing allows
+                for c in text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()) {
+                    if value.len() >= 200 {
+                        break;
+                    }
+                    value.push(c);
+                }
+            }
+            Some(Dialog::Form { fields, focus, .. }) => {
+                if let Some(f) = fields.get_mut(*focus)
+                    && f.choices.is_empty()
+                {
+                    f.value.extend(text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()));
+                }
+            }
+            None if self.filtering => {
+                if let Some(t) = self.views[self.cur].table() {
+                    let mut f = t.filter.clone();
+                    f.extend(text.chars().take_while(|c| *c != '\n').filter(|c| !c.is_control()));
+                    t.set_filter(f);
+                }
+                self.views[self.cur].on_filter();
+            }
+            _ => {}
         }
     }
 
@@ -1014,6 +1214,18 @@ impl App {
         // In raw mode Ctrl-C is a key press, not SIGINT. It doesn't quit while a change runs or
         // waits for confirmation: the panel has to see that through.
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            // where text is being typed, Ctrl-C copies (as everywhere else) instead of quitting
+            let typed = match &self.dialog {
+                Some(Dialog::Editor { text, .. }) => Some(text.copy_text()),
+                Some(Dialog::Input { value, .. }) => Some(value.clone()),
+                Some(Dialog::Form { fields, focus, .. }) => Some(fields.get(*focus).map(|f| f.value.clone()).unwrap_or_default()),
+                None if self.filtering => self.views[self.cur].table().map(|t| t.filter.clone()),
+                _ => None,
+            };
+            if let Some(t) = typed {
+                self.copy(t);
+                return;
+            }
             if !matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) {
                 self.quit = true;
             }
@@ -1029,9 +1241,10 @@ impl App {
         }
         // Ctrl and Alt with a character are no key of the panel's: without this, Ctrl-Y would
         // confirm a change and Ctrl-Q (or Ctrl-S, which raw mode passes through) act as q and s.
-        // The one exception: Ctrl-U clears the field being edited in a form, as in a shell.
+        // The exceptions: Ctrl-U clears the field being edited in a form, as in a shell; in the
+        // editor, Ctrl-S saves and Ctrl-X, V, A and Z cut, paste, select all and undo.
         let clear = (k.code == KeyCode::Char('u') && k.modifiers == KeyModifiers::CONTROL && matches!(self.dialog, Some(Dialog::Form { .. })))
-            || (matches!(k.code, KeyCode::Char('s' | 'S')) && k.modifiers.contains(KeyModifiers::CONTROL) && matches!(self.dialog, Some(Dialog::Editor { .. })));
+            || (matches!(k.code, KeyCode::Char('s' | 'S' | 'x' | 'v' | 'a' | 'z')) && k.modifiers.contains(KeyModifiers::CONTROL) && matches!(self.dialog, Some(Dialog::Editor { .. })));
         if matches!(k.code, KeyCode::Char(_)) && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !clear {
             return;
         }
@@ -1150,7 +1363,9 @@ impl App {
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
                 let name = THEMES[theme()].0;
-                let cfg = Config { theme: name.into(), ..Config::load() };
+                // a theme picked by hand ends Auto
+                self.auto_theme = None;
+                let cfg = Config { theme: name.into(), auto: false, ..Config::load() };
                 match cfg.save() {
                     Ok(p) => self.set_status(format!("theme: {name} (T for the next; saved in {p})"), Level::Info),
                     Err(e) => self.set_status(format!("theme: {name} (not saved: {e})"), Level::Warn),
@@ -1303,6 +1518,31 @@ impl App {
             },
             Dialog::Editor { path, mut text, existed, warned } => {
                 let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                // the clipboard keys and undo
+                if ctrl && matches!(k.code, KeyCode::Char('x' | 'v' | 'a' | 'z')) {
+                    match k.code {
+                        KeyCode::Char('x') => {
+                            let t = text.cut();
+                            self.copy(t);
+                        }
+                        KeyCode::Char('v') => {
+                            if self.clipboard.is_empty() {
+                                self.set_status("nothing copied in the panel yet: paste from elsewhere with your terminal's paste (Ctrl-Shift-V, Shift-Insert or right-click)", Level::Info);
+                            } else {
+                                let c = self.clipboard.clone();
+                                text.paste(&c);
+                            }
+                        }
+                        KeyCode::Char('a') => text.select_all(),
+                        _ => {
+                            if !text.undo() {
+                                self.set_status("nothing to undo", Level::Info);
+                            }
+                        }
+                    }
+                    self.dialog = Some(Dialog::Editor { path, text, existed, warned: false });
+                    return;
+                }
                 match k.code {
                     // save: the view previews the change (a check, a reload, a rollback)
                     KeyCode::Char('s' | 'S') if ctrl => self.editor_save(path, text, existed, warned),
@@ -1485,6 +1725,8 @@ impl App {
                 let a = self.editor_area.get();
                 if let Some(Dialog::Editor { text, .. }) = &mut self.dialog {
                     text.click(x.saturating_sub(a.x) as usize, y.saturating_sub(a.y) as usize);
+                    // where a drag would start a selection from
+                    text.anchor = Some((text.row, text.col));
                 }
             }
             // a button or a hint is an action, never text for the filter: typing in the filter ends
@@ -1581,6 +1823,7 @@ impl App {
         }
         // a horizontal bar: the place across it, the columns of its table
         if across {
+            // the place on the track as a position from 0 to total - 1, rounded to the nearest
             let rel = x.clamp(track.x, track.x + track.width - 1) - track.x;
             let target = if track.width <= 1 { 0 } else { (rel as usize * (total - 1) + (track.width as usize - 1) / 2) / (track.width as usize - 1) };
             if let Some(t) = self.views[self.cur].table()
@@ -1590,6 +1833,7 @@ impl App {
             }
             return;
         }
+        // the same down the track
         let rel = y.clamp(track.y, track.y + track.height - 1) - track.y;
         let target = if track.height <= 1 { 0 } else { (rel as usize * (total - 1) + (track.height as usize - 1) / 2) / (track.height as usize - 1) };
         match table {
@@ -1680,10 +1924,18 @@ impl App {
         let c = Config::load();
         let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
         let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
+        let mut theme_choices = themes.clone();
+        theme_choices.push(AUTO_THEME);
+        let clock = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+        let auto_only = |f: Field| Field { show_if: Some((0, AUTO_THEME.into())), ..f };
         let fields = vec![
-            Field::choice("Colour theme", THEMES[theme()].0, &themes, "the colours of every screen (T also cycles them)"),
+            Field::choice("Colour theme", if c.auto { AUTO_THEME } else { THEMES[theme()].0 }, &theme_choices, "the colours of every screen (T also cycles them); Auto switches by the time of day"),
             Field::check("Animations", motion(), "sliding tab underline, easing gauges, the fade behind windows"),
             Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts"),
+            auto_only(Field::choice("Daytime theme", &c.day_theme, &themes, "used from day start")),
+            auto_only(Field::choice("Night theme", &c.night_theme, &themes, "used from night start")),
+            auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
+            auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
         ];
         self.origin = self.cur;
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
@@ -1692,15 +1944,22 @@ impl App {
     /// Apply and save what the Settings form holds.
     fn apply_settings(&mut self, values: &[String]) {
         let get = |i: usize| values.get(i).cloned().unwrap_or_default();
-        let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}", get(0), get(1), get(2)));
+        let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4), get(5), get(6)));
         if get(1).is_empty() {
             c.motion = motion();
+        }
+        if c.auto {
+            // the theme Auto picks now is the one shown; the clock moves it on
+            c.theme = theme_for(&c, local_minutes()).to_string();
+            self.auto_theme = Some(c.clone());
+        } else {
+            self.auto_theme = None;
         }
         if let Some(i) = theme_named(&c.theme) {
             set_theme(i);
         }
         set_motion(c.motion);
-        let what = format!("theme {}, animations {}, opens at {}", c.theme, if c.motion { "on" } else { "off" }, c.start);
+        let what = format!("theme {}, animations {}, opens at {}", if c.auto { format!("auto ({} by day, {} by night)", c.day_theme, c.night_theme) } else { c.theme.clone() }, if c.motion { "on" } else { "off" }, c.start);
         match c.save() {
             Ok(p) => self.set_status(format!("settings saved: {what} ({p})"), Level::Ok),
             Err(e) => self.set_status(format!("settings applied, not saved: {e}"), Level::Warn),
@@ -1757,10 +2016,13 @@ impl App {
         }
         self.toolbar_note = note;
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
-            // a blank row above and below the filter bar when there is room
-            let h = if main.height >= 20 { 3 } else { 1 };
-            let [t, rest] = Layout::vertical([Constraint::Length(h), Constraint::Min(3)]).areas(main);
-            self.draw_toolbar(f, Rect { y: t.y + h / 2, height: 1, ..t }, chips);
+            // the filter bar three rows tall when there is room: its text in the middle, with
+            // padding above and below inside the band (and inside the filter box and toggles), and
+            // a blank row between it and the list
+            let h = if main.height >= 22 { 3 } else { 1 };
+            let gap = u16::from(h > 1);
+            let [t, _, rest] = Layout::vertical([Constraint::Length(h), Constraint::Length(gap), Constraint::Min(3)]).areas(main);
+            self.draw_toolbar(f, t, chips);
             main = rest;
         }
         self.views[self.cur].draw(f, main, &self.sh);
@@ -1787,8 +2049,10 @@ impl App {
             self.dialog_since.set(None);
         }
         self.draw_hints(f, hints, items);
-        // the colour theme, over everything drawn (the faded backdrop has its colours already)
+        // the colour theme, over everything drawn (the faded backdrop has its colours already),
+        // then the decorated themes' background and bars
         recolor(f.buffer_mut());
+        decorate(f.buffer_mut());
     }
 
     /// The selected row's action bar: just under the row (above it near the bottom), the row's
@@ -2056,7 +2320,7 @@ impl App {
             Some(Dialog::Rollback { .. }) => vec![("y", "roll back"), ("n/Esc", "cancel")],
             Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
             Some(Dialog::Preparing { .. }) => vec![("Esc", "cancel")],
-            Some(Dialog::Editor { .. }) => vec![("Ctrl-S", "save and preview"), ("F2", "external editor"), ("Esc", "close")],
+            Some(Dialog::Editor { .. }) => vec![("Ctrl-S", "save and preview"), ("Shift+arrows", "select"), ("Ctrl-C/X/V", "copy, cut, paste"), ("Ctrl-Z", "undo"), ("F2", "external editor"), ("Esc", "close")],
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
             Some(Dialog::Form { edit, tag, .. }) => {
@@ -2254,7 +2518,31 @@ impl App {
                     num_lines.push(Line::from(Span::styled(format!("{:>w$} ", i + 1, w = gutter as usize - 1), fg(if i == text.row { ACCENT } else { DIM }))));
                     let shown: String = crate::textedit::expand(&text.lines[i]).chars().skip(text.left).take(view.width as usize).collect();
                     let style = if i == text.row { Style::new().fg(FG).bg(SEL) } else { Style::new().fg(FG) };
-                    text_lines.push(Line::from(Span::styled(format!("{shown:<w$}", w = view.width as usize), style)));
+                    let padded = format!("{shown:<w$}", w = view.width as usize);
+                    // the selected part of this line, in visual columns on screen
+                    let sel = text.selection().and_then(|((r1, c1), (r2, c2))| {
+                        if i < r1 || i > r2 {
+                            return None;
+                        }
+                        let line = &text.lines[i];
+                        let a = if i == r1 { crate::textedit::visual(line, c1) } else { 0 };
+                        // a whole line's selection shows its line end too
+                        let b = if i == r2 { crate::textedit::visual(line, c2) } else { crate::textedit::visual(line, line.chars().count()) + 1 };
+                        Some((a.saturating_sub(text.left), b.saturating_sub(text.left)))
+                    });
+                    match sel {
+                        Some((a, b)) if b > a => {
+                            let chars: Vec<char> = padded.chars().collect();
+                            let a = a.min(chars.len());
+                            let b = b.min(chars.len());
+                            text_lines.push(Line::from(vec![
+                                Span::styled(chars[..a].iter().collect::<String>(), style),
+                                Span::styled(chars[a..b].iter().collect::<String>(), Style::new().fg(BG).bg(ACCENT)),
+                                Span::styled(chars[b..].iter().collect::<String>(), style),
+                            ]));
+                        }
+                        _ => text_lines.push(Line::from(Span::styled(padded, style))),
+                    }
                 }
                 f.render_widget(Paragraph::new(num_lines), nums);
                 f.render_widget(Paragraph::new(text_lines).style(Style::new().bg(BG)), view);
@@ -2267,7 +2555,7 @@ impl App {
                 if vx < view.width && vy < view.height {
                     f.set_cursor_position((view.x + vx, view.y + vy));
                 }
-                let note = if *warned { Span::styled("unsaved changes: Esc again closes without saving", bold(YELLOW)) } else { Span::styled("Ctrl-S saves (checked, previewed, reversible) · F2 opens your $EDITOR · Esc closes", fg(DIM)) };
+                let note = if *warned { Span::styled("unsaved changes: Esc again closes without saving", bold(YELLOW)) } else { Span::styled("Ctrl-S saves (checked, previewed, reversible) · Ctrl-C/X/V copy, cut, paste · Ctrl-Z undoes · F2 opens your $EDITOR", fg(DIM)) };
                 f.render_widget(Paragraph::new(Line::from(vec![Span::styled(format!("{}   ", text.position()), fg(MUTED)), note])), foot);
             }
             Some(Dialog::Form { title, fields, focus, error, edit, tag }) => {
@@ -2483,6 +2771,15 @@ const POPUP_CHROME: u16 = 9;
 
 /// A popup's area within `r` sized to its text (wrapped to the inset width): centred, at least
 /// 12 rows, at most `r`.
+/// Standard base64 with padding (RFC 4648), for OSC 52.
+fn base64_padded(data: &[u8]) -> String {
+    let mut s = crate::sys::sshkeys::b64_encode(data);
+    while !s.len().is_multiple_of(4) {
+        s.push('=');
+    }
+    s
+}
+
 /// [`fit`] with `extra` more rows under the text (a popup's list of files).
 fn fit_rows(r: Rect, lines: &[Line], extra: u16) -> Rect {
     let w = r.width.saturating_sub(8).max(1) as usize;
@@ -2557,6 +2854,8 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
     Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()) })
 }
 
+/// A popup area within `r` for `lines`: tall enough for them wrapped (8 columns go to the
+/// border and padding), at least 12 rows when `r` allows, centred vertically.
 fn fit(r: Rect, lines: &[Line]) -> Rect {
     let w = r.width.saturating_sub(8).max(1) as usize;
     let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
@@ -2580,10 +2879,20 @@ enum BarItem {
     /// The selected row's name.
     Selected(String),
     /// A key cap and what it does; `quiet` for help and quit.
-    Key { cap: String, text: String, code: Option<KeyCode>, quiet: bool },
+    Key {
+        /// The key cap ("Enter", "F5"); empty for none.
+        cap: String,
+        /// What the key does.
+        text: String,
+        /// The key a click on it sends; None when it can't be clicked.
+        code: Option<KeyCode>,
+        /// Drawn muted (help and quit).
+        quiet: bool,
+    },
 }
 
 impl BarItem {
+    /// The item's spans, each with the click it answers to, if any.
     fn spans(&self) -> Vec<(Span<'static>, Option<Hit>)> {
         match self {
             BarItem::Selected(n) => vec![(Span::styled(format!("▸ {n}"), Style::new().fg(section()).bg(PANEL).add_modifier(Modifier::BOLD)), None), (Span::raw("     "), None)],
@@ -2600,6 +2909,7 @@ impl BarItem {
         }
     }
 
+    /// Its width in columns.
     fn width(&self) -> usize {
         self.spans().iter().map(|(s, _)| s.width()).sum()
     }
@@ -2669,15 +2979,52 @@ const START_AT: [(&str, usize); 5] = [("Dashboard", 0), ("Processes", 1), ("Serv
 /// versions kept only the theme, in `theme`: that is still read when there is no `config`.
 #[derive(Clone, Debug, PartialEq)]
 struct Config {
+    /// The colour theme's name (one of THEMES).
     theme: String,
+    /// Whether animations play.
     motion: bool,
+    /// The section opened at start (a name in START_AT).
     start: String,
+    /// The theme follows the time of day: `day_theme` from `day_start`, `night_theme` from
+    /// `night_start` (local time, minutes after midnight).
+    auto: bool,
+    /// The daytime theme's name, for `auto`.
+    day_theme: String,
+    /// The night theme's name, for `auto`.
+    night_theme: String,
+    /// When day starts, in minutes after midnight (07:00 is 420).
+    day_start: u32,
+    /// When night starts, in minutes after midnight (19:00 is 1140).
+    night_start: u32,
 }
+
+/// The theme choice that follows the time of day.
+const AUTO_THEME: &str = "Auto (time of day)";
 
 impl Default for Config {
     fn default() -> Config {
-        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into() }
+        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60 }
     }
+}
+
+/// "HH:MM" as minutes after midnight.
+fn clock_minutes(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// The theme for minute `now` of the day: the day theme between day and night start (a day
+/// that wraps past midnight works too), else the night theme.
+fn theme_for(c: &Config, now: u32) -> &str {
+    let day = if c.day_start <= c.night_start { now >= c.day_start && now < c.night_start } else { now >= c.day_start || now < c.night_start };
+    if day { &c.day_theme } else { &c.night_theme }
+}
+
+/// The local time as minutes after midnight.
+fn local_minutes() -> u32 {
+    let t = crate::util::fmt_local(crate::util::now_epoch() as i64);
+    t.get(11..16).and_then(clock_minutes).unwrap_or(12 * 60)
 }
 
 impl Config {
@@ -2693,8 +3040,22 @@ impl Config {
             let v = v.trim();
             match k.trim() {
                 "theme" => {
-                    if let Some(i) = theme_named(v) {
+                    if v.eq_ignore_ascii_case("auto") || v == AUTO_THEME {
+                        c.auto = true;
+                    } else if let Some(i) = theme_named(v) {
                         c.theme = THEMES[i].0.into();
+                        c.auto = false;
+                    }
+                }
+                "day_theme" | "night_theme" => {
+                    if let Some(i) = theme_named(v) {
+                        let n = THEMES[i].0.to_string();
+                        if k.trim() == "day_theme" { c.day_theme = n } else { c.night_theme = n }
+                    }
+                }
+                "day_start" | "night_start" => {
+                    if let Some(m) = clock_minutes(v) {
+                        if k.trim() == "day_start" { c.day_start = m } else { c.night_start = m }
                     }
                 }
                 "motion" | "animations" => match v.to_ascii_lowercase().as_str() {
@@ -2713,12 +3074,19 @@ impl Config {
         c
     }
 
+    /// The settings as the text of the `config` file.
     fn render(&self) -> String {
         format!(
-            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\n",
-            self.theme,
+            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\n",
+            if self.auto { "auto" } else { &self.theme },
             if self.motion { "on" } else { "off" },
-            self.start
+            self.start,
+            self.day_theme,
+            self.night_theme,
+            self.day_start / 60,
+            self.day_start % 60,
+            self.night_start / 60,
+            self.night_start % 60
         )
     }
 
@@ -2835,14 +3203,32 @@ fn local_time() -> String {
 mod tests {
     use super::*;
 
+    /// Auto theme: the day theme between day and night start, also across midnight; the
+    /// settings round-trip through the config file.
+    #[test]
+    fn auto_theme_follows_the_clock() {
+        let c = Config::parse("theme=auto\nday_theme=Day\nnight_theme=Ocean\nday_start=07:30\nnight_start=19:00\n");
+        assert!(c.auto);
+        assert_eq!((c.day_start, c.night_start), (450, 1140));
+        assert_eq!(theme_for(&c, 8 * 60), "Day");
+        assert_eq!(theme_for(&c, 7 * 60), "Ocean");
+        assert_eq!(theme_for(&c, 23 * 60), "Ocean");
+        // a "day" that runs across midnight (night shift)
+        let n = Config { day_start: 22 * 60, night_start: 6 * 60, ..c.clone() };
+        assert_eq!(theme_for(&n, 23 * 60), "Day");
+        assert_eq!(theme_for(&n, 12 * 60), "Ocean");
+        assert_eq!(Config::parse(&c.render()), c);
+        assert!(clock_minutes("24:00").is_none() && clock_minutes("6:05") == Some(365));
+    }
+
     #[test]
     fn config_parses_and_round_trips() {
         let c = Config::parse("# note\ntheme=amber\nmotion=off\nstart=security\nbogus=1\n");
-        assert_eq!(c, Config { theme: "Amber".into(), motion: false, start: "Security".into() });
+        assert_eq!(c, Config { theme: "Amber".into(), motion: false, start: "Security".into(), ..Config::default() });
         assert_eq!(Config::parse(&c.render()), c);
         assert_eq!(c.start_index(), crate::views::SECURITY);
         // bad values keep the defaults
-        assert_eq!(Config::parse("theme=Neon\nmotion=maybe\nstart=Nowhere"), Config::default());
+        assert_eq!(Config::parse("theme=Plaid\nmotion=maybe\nstart=Nowhere"), Config::default());
         assert_eq!(Config::default().start_index(), 0);
     }
 

@@ -1,7 +1,12 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The inline editor's text buffer: lines, a cursor, and the view's scroll position, with the
 //! keys of a plain editor (arrows, Home/End, PgUp/PgDn, Ctrl-Home/End, typing, Enter with the
-//! line's indentation, Backspace, Delete, Tab). The panel draws it in a popup; saving hands the
-//! text to the view that asked, which previews the change like any other.
+//! line's indentation, Backspace, Delete, Tab), a selection (Shift with the movement keys, a
+//! mouse drag, Ctrl-A), and undo; copy, cut and paste go through the panel, which owns the
+//! clipboard. The panel draws it in a popup; saving hands the text to the view that asked, which
+//! previews the change like any other.
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
@@ -15,12 +20,15 @@ pub struct TextEdit {
     pub lines: Vec<String>,
     /// The cursor: line, and character within it.
     pub row: usize,
+    /// The cursor's character within its line (a character index, not a visual column).
     pub col: usize,
     /// The first line and the first (visual) column shown.
     pub top: usize,
+    /// The first visual column shown (tabs expanded).
     pub left: usize,
     /// The text area's size at the last draw.
     pub height: usize,
+    /// The text area's width at the last draw, in columns.
     pub width: usize,
     /// The visual column Up and Down try to keep.
     want: usize,
@@ -28,7 +36,16 @@ pub struct TextEdit {
     original: String,
     /// The text ended with a newline (kept on save).
     trailing_nl: bool,
+    /// Where a selection started (line, character); it runs to the cursor.
+    pub anchor: Option<(usize, usize)>,
+    /// Earlier states, for Ctrl-Z: the lines and the cursor.
+    history: Vec<(Vec<String>, usize, usize)>,
+    /// The last change was typing on this line: more typing joins the same undo step.
+    typing: Option<usize>,
 }
+
+/// How many undo steps are kept.
+const UNDO: usize = 200;
 
 /// The visual column of character `col` in `line`, tabs expanded.
 pub fn visual(line: &str, col: usize) -> usize {
@@ -75,11 +92,16 @@ fn byte_at(s: &str, col: usize) -> usize {
 }
 
 impl TextEdit {
+    /// An editor on `text`, the cursor at its start (a carriage return before a newline is
+    /// dropped).
     pub fn new(text: &str) -> TextEdit {
         let trailing_nl = text.ends_with('\n');
         let body = text.strip_suffix('\n').unwrap_or(text);
         let lines: Vec<String> = if text.is_empty() { vec![String::new()] } else { body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect() };
-        TextEdit { lines, row: 0, col: 0, top: 0, left: 0, height: 20, width: 80, want: 0, original: text.to_string(), trailing_nl: trailing_nl || text.is_empty() }
+        let mut t = TextEdit { lines, row: 0, col: 0, top: 0, left: 0, height: 20, width: 80, want: 0, original: String::new(), trailing_nl: trailing_nl || text.is_empty(), anchor: None, history: Vec::new(), typing: None };
+        // what it is as read: a new, empty file gets a newline, which is no change of its own
+        t.original = t.text();
+        t
     }
 
     /// The text now, with the trailing newline it had (a new file gets one).
@@ -96,6 +118,7 @@ impl TextEdit {
         self.text() != self.original
     }
 
+    /// The length of line `row`, in characters.
     fn len(&self, row: usize) -> usize {
         self.lines[row].chars().count()
     }
@@ -110,6 +133,7 @@ impl TextEdit {
         }
         let vx = visual(&self.lines[self.row], self.col);
         let w = self.width.max(2);
+        // one column is kept free right of the cursor, so it shows when it is at the end of a line
         if vx < self.left {
             self.left = vx;
         } else if vx >= self.left + w - 1 {
@@ -117,6 +141,8 @@ impl TextEdit {
         }
     }
 
+    /// Move the cursor `by` lines (stopping at the first and last), to the visual column in
+    /// `want`.
     fn up_down(&mut self, by: isize) {
         let r = (self.row as isize + by).clamp(0, self.lines.len() as isize - 1) as usize;
         self.row = r;
@@ -144,9 +170,169 @@ impl TextEdit {
         self.col = from_visual(&self.lines[self.row], self.want);
     }
 
+    /// The selection, start before end; None when nothing is selected.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.anchor?;
+        let b = (self.row, self.col);
+        if a == b {
+            return None;
+        }
+        Some(if a < b { (a, b) } else { (b, a) })
+    }
+
+    /// The selected text, or the cursor's whole line (with its newline) when nothing is selected,
+    /// as editors copy.
+    pub fn copy_text(&self) -> String {
+        match self.selection() {
+            Some(((r1, c1), (r2, c2))) => {
+                if r1 == r2 {
+                    return self.lines[r1].chars().skip(c1).take(c2 - c1).collect();
+                }
+                let mut s: String = self.lines[r1].chars().skip(c1).collect();
+                for l in &self.lines[r1 + 1..r2] {
+                    s.push('\n');
+                    s.push_str(l);
+                }
+                s.push('\n');
+                s.extend(self.lines[r2].chars().take(c2));
+                s
+            }
+            None => format!("{}\n", self.lines[self.row]),
+        }
+    }
+
+    /// Remember the text before a change, for undo.
+    fn save(&mut self) {
+        self.history.push((self.lines.clone(), self.row, self.col));
+        if self.history.len() > UNDO {
+            self.history.remove(0);
+        }
+    }
+
+    /// Take out the selected text; true if there was a selection.
+    fn delete_selection(&mut self) -> bool {
+        let Some(((r1, c1), (r2, c2))) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        let head: String = self.lines[r1].chars().take(c1).collect();
+        let tail: String = self.lines[r2].chars().skip(c2).collect();
+        self.lines.splice(r1..=r2, [format!("{head}{tail}")]);
+        (self.row, self.col) = (r1, c1);
+        self.anchor = None;
+        true
+    }
+
+    /// Cut: the selection (or the cursor's line) out, returned for the clipboard.
+    pub fn cut(&mut self) -> String {
+        let t = self.copy_text();
+        self.save();
+        self.typing = None;
+        if !self.delete_selection() {
+            // no selection: the whole line goes, as editors cut
+            if self.lines.len() > 1 {
+                self.lines.remove(self.row);
+                self.row = self.row.min(self.lines.len() - 1);
+            } else {
+                self.lines[0].clear();
+            }
+            self.col = 0;
+        }
+        self.want = visual(&self.lines[self.row], self.col);
+        self.follow();
+        t
+    }
+
+    /// Paste `text` at the cursor, over the selection; one undo step.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if text.is_empty() {
+            return;
+        }
+        self.save();
+        self.typing = None;
+        self.delete_selection();
+        let line = &self.lines[self.row];
+        let at = byte_at(line, self.col);
+        let (head, tail) = (line[..at].to_string(), line[at..].to_string());
+        let mut parts: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let last_len = parts.last().map_or(0, |l| l.chars().count());
+        let n = parts.len();
+        parts[0] = format!("{head}{}", parts[0]);
+        if let Some(l) = parts.last_mut() {
+            l.push_str(&tail);
+        }
+        self.lines.splice(self.row..=self.row, parts);
+        self.row += n - 1;
+        self.col = if n == 1 { head.chars().count() + last_len } else { last_len };
+        self.want = visual(&self.lines[self.row], self.col);
+        self.follow();
+    }
+
+    /// Select everything.
+    pub fn select_all(&mut self) {
+        self.anchor = Some((0, 0));
+        self.row = self.lines.len() - 1;
+        self.col = self.len(self.row);
+        self.follow();
+    }
+
+    /// Back to before the last change; false when there is none.
+    pub fn undo(&mut self) -> bool {
+        let Some((lines, row, col)) = self.history.pop() else { return false };
+        self.lines = lines;
+        (self.row, self.col) = (row, col);
+        self.anchor = None;
+        self.typing = None;
+        self.want = visual(&self.lines[self.row], self.col);
+        self.follow();
+        true
+    }
+
+    /// A mouse drag to `x`, `y` in the text area: the selection runs from where the button went
+    /// down to here.
+    pub fn drag(&mut self, x: usize, y: usize) {
+        if self.anchor.is_none() {
+            self.anchor = Some((self.row, self.col));
+        }
+        let a = self.anchor;
+        self.click(x, y);
+        self.anchor = a;
+    }
+
     /// Handle an editing key; false when it isn't one (the caller's keys: Ctrl-S, Esc, F2).
+    /// Shift with a movement key selects; typing, Enter, Tab, Backspace and Delete replace the
+    /// selection.
     pub fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let moving = matches!(code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End);
+        if moving {
+            if mods.contains(KeyModifiers::SHIFT) {
+                if self.anchor.is_none() {
+                    self.anchor = Some((self.row, self.col));
+                }
+            } else {
+                self.anchor = None;
+            }
+            self.typing = None;
+        } else {
+            let text_key = matches!(code, KeyCode::Enter | KeyCode::Backspace | KeyCode::Delete | KeyCode::Tab) || matches!(code, KeyCode::Char(c) if !ctrl && !mods.contains(KeyModifiers::ALT) && !c.is_control());
+            if !text_key {
+                return false;
+            }
+            // typing on one line is one undo step; anything else is a step of its own
+            let typed = matches!(code, KeyCode::Char(_));
+            if !(typed && self.typing == Some(self.row) && self.anchor.is_none()) {
+                self.save();
+            }
+            self.typing = if typed { Some(self.row) } else { None };
+            // a selection is replaced by what is typed, or simply removed
+            if self.delete_selection() && matches!(code, KeyCode::Backspace | KeyCode::Delete) {
+                self.want = visual(&self.lines[self.row], self.col);
+                self.follow();
+                return true;
+            }
+        }
         let mut keep_want = false;
         match code {
             KeyCode::Left => {
@@ -237,6 +423,7 @@ impl TextEdit {
         true
     }
 
+    /// Insert `c` at the cursor and move past it (the key handler records the undo step).
     fn insert(&mut self, c: char) {
         let line = &mut self.lines[self.row];
         let at = byte_at(line, self.col);
@@ -293,6 +480,46 @@ mod tests {
         assert_eq!(TextEdit::new("").text(), "\n");
         // CRLF lines are read as lines
         assert_eq!(TextEdit::new("a\r\nb\r\n").lines, ["a", "b"]);
+    }
+
+    /// Selecting with Shift, copy, cut, paste over a selection, and undo.
+    #[test]
+    fn selection_clipboard_and_undo() {
+        let mut t = TextEdit::new("alpha beta\ngamma\n");
+        // Shift-Right five times selects "alpha"
+        for _ in 0..5 {
+            t.key(KeyCode::Right, KeyModifiers::SHIFT);
+        }
+        assert_eq!(t.copy_text(), "alpha");
+        // typing replaces it
+        typed(&mut t, "A");
+        assert_eq!(t.lines[0], "A beta");
+        // nothing selected: copy and cut take the whole line
+        assert_eq!(t.copy_text(), "A beta\n");
+        // a selection across lines, cut
+        t.key(KeyCode::End, KeyModifiers::NONE);
+        t.key(KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(t.cut(), "\ngamma");
+        assert_eq!(t.lines, ["A beta"]);
+        // paste back, multi-line, at the cursor
+        t.paste("\ngamma\ndelta");
+        assert_eq!(t.lines, ["A beta", "gamma", "delta"]);
+        assert_eq!((t.row, t.col), (2, 5));
+        // undo: the paste, the cut, then the typing in one step
+        assert!(t.undo());
+        assert_eq!(t.lines, ["A beta"]);
+        assert!(t.undo());
+        assert_eq!(t.lines, ["A beta", "gamma"]);
+        assert!(t.undo());
+        assert_eq!(t.lines, ["alpha beta", "gamma"]);
+        assert!(!t.undo());
+        // select all, Delete empties it
+        t.select_all();
+        t.key(KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(t.lines, [""]);
+        // Windows line ends in a paste become lines
+        t.paste("a\r\nb");
+        assert_eq!(t.lines, ["a", "b"]);
     }
 
     #[test]

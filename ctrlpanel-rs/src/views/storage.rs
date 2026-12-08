@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Storage: mounts with usage and options, block devices, and a "what uses the space"
 //! browser that stays on one filesystem.
 
@@ -16,9 +19,11 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 5] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap"];
+const SUBS: [&str; 6] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
+/// The disk map and partitioning.
+const DISKS: usize = 5;
 
 /// The Storage section.
 pub struct Storage {
@@ -42,12 +47,14 @@ pub struct Storage {
     fstab: Vec<Entry>,
     /// Volume groups, logical volumes and swap areas, read when shown.
     vols: (Vec<crate::sys::volumes::Vg>, Vec<crate::sys::volumes::Lv>, Vec<crate::sys::volumes::Swap>),
+    /// The Disks tab: the map and the partitioning.
+    disks: crate::views::disks::Disks,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default() }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default() }
     }
 }
 
@@ -145,6 +152,7 @@ impl View for Storage {
 
     /// Take in finished loads and scans.
     fn poll(&mut self, _sh: &Shared) {
+        self.disks.poll();
         if let Some((m, d, e)) = self.loader.poll() {
             self.mounts = m;
             self.devices = d;
@@ -164,6 +172,10 @@ impl View for Storage {
     /// The sub-view tabs and the current table.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
         let body = area;
+        if self.sub == DISKS {
+            self.disks.draw(f, body);
+            return;
+        }
         match self.sub {
             0 => self.table.render(
                 f,
@@ -184,7 +196,7 @@ impl View for Storage {
             VOLUMES => self.table.render(
                 f,
                 body,
-                "Volumes and swap (g: grow a logical volume · n: new swap file)",
+                "Volumes and swap (e: extend a logical volume · n: new swap file)",
                 &["KIND", "NAME", "SIZE", "FREE / USED", "DETAIL"],
                 &[Constraint::Length(16), Constraint::Length(30), Constraint::Length(11), Constraint::Length(16), Constraint::Min(20)],
                 true,
@@ -207,6 +219,9 @@ impl View for Storage {
     /// v switches sub-view. On fstab: n adds, e edits the file, x removes, m mounts or unmounts.
     /// Disk usage: Enter opens a directory, Backspace goes up. Enter on a mount opens it there.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.sub == DISKS {
+            return self.disks.key(k);
+        }
         if self.table.nav(k.code) {
             return Act::None;
         }
@@ -235,7 +250,7 @@ impl View for Storage {
         if self.sub == VOLUMES {
             let key = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
             return match k.code {
-                KeyCode::Char('g') => match key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)) {
+                KeyCode::Char('e') => match key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)) {
                     Some(l) => {
                         let free = self.vols.0.iter().find(|g| g.name == l.vg).map_or(0, |g| g.free);
                         Act::Form { title: format!(" Grow {}/{} ", l.vg, l.name), tag: "grow", fields: vec![Field::new("Add", "", &format!("how much, such as 5G or 500M ({} free in {})", fmt_bytes(free), l.vg))] }
@@ -301,6 +316,10 @@ impl View for Storage {
         if i == VOLUMES {
             self.vols = crate::sys::volumes::read();
         }
+        if i == DISKS {
+            self.disks.activate();
+            return Act::None;
+        }
         if self.sub == 2 && self.entries.is_empty() {
             self.rescan();
         } else {
@@ -311,6 +330,9 @@ impl View for Storage {
 
     /// A change finished: read everything again, the volumes too when shown.
     fn applied(&mut self, sh: &Shared) {
+        if self.sub == DISKS {
+            self.disks.activate();
+        }
         if self.sub == VOLUMES {
             self.vols = crate::sys::volumes::read();
             self.rebuild();
@@ -324,14 +346,15 @@ impl View for Storage {
             0 => vec![("Enter", "what uses the space")],
             2 => vec![("Enter", "open"), ("Backspace", "up")],
             3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
-            VOLUMES => vec![("g", "grow volume"), ("n", "new swap file")],
+            VOLUMES => vec![("e", "extend volume"), ("n", "new swap file")],
+            DISKS => self.disks.hints(),
             _ => vec![],
         }
     }
 
     /// The current table, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
-        Some(&mut self.table)
+        if self.sub == DISKS { Some(&mut self.disks.table) } else { Some(&mut self.table) }
     }
 
     /// The fstab form has /etc/fstab behind it.
@@ -346,6 +369,9 @@ impl View for Storage {
 
     /// The fstab form: the plan that adds the entry (and mounts it, unless Mount now is no).
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
+        if tag.starts_with("disk-") {
+            return self.disks.form(tag, &v, &Ctx::system(sh.distro.family));
+        }
         let get = |i: usize| v.get(i).cloned().unwrap_or_default();
         use crate::sys::volumes;
         if tag == "grow" {

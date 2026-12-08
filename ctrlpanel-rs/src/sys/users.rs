@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Users and authentication: accounts (with shadow status when root), groups and the
 //! privileged ones, sudo rules, SSH authorized keys, recent logins and failed logins.
 

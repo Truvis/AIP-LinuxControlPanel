@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Tuning: the kernel settings people change most, in one list with the value now, the
 //! default, what each does and where it is documented; suggestions for this machine, each
 //! with the advice it follows; and profiles (built-in and saved) that set many at once. Every
@@ -18,25 +21,36 @@ use crate::ui::*;
 
 /// The tabs.
 const SUBS: [&str; 3] = ["Settings", "Suggestions", "Profiles"];
+/// The Settings tab's index in SUBS.
 const SETTINGS: usize = 0;
+/// The Suggestions tab's index in SUBS.
 const SUGGEST: usize = 1;
+/// The Profiles tab's index in SUBS.
 const PROFILES: usize = 2;
 
 /// What the section shows, read together in the background.
 #[derive(Default)]
 struct Data {
+    /// Every setting with its value now.
     rows: Vec<Row>,
+    /// What was found about this machine (programs, hardware), which the suggestions rest on.
     facts: Facts,
+    /// The suggestions for this machine.
     suggestions: Vec<Suggestion>,
+    /// The built-in and saved profiles.
     profiles: Vec<Profile>,
 }
 
 /// The Tuning section.
 #[derive(Default)]
 pub struct Tuning {
+    /// Which tab is shown (SETTINGS, SUGGEST or PROFILES).
     sub: usize,
+    /// The table of the tab shown.
     table: TableView,
+    /// Reads `Data` in the background.
     loader: Loader<Data>,
+    /// What was read last; None until the first read finishes.
     data: Option<Data>,
     /// Settings: only those changed from the default.
     changed_only: bool,
@@ -44,6 +58,7 @@ pub struct Tuning {
     editing: Option<usize>,
     /// The profile the open form applies.
     applying: Option<usize>,
+    /// The distribution family, for the context plans are built in (known once activated).
     family: Option<crate::distro::Family>,
 }
 
@@ -60,10 +75,12 @@ fn group_color(g: &str) -> Color {
 }
 
 impl Tuning {
+    /// The context plans are built in: the running system, as this distribution family.
     fn ctx(&self) -> Ctx {
         Ctx::system(self.family.unwrap_or(crate::distro::Family::Other))
     }
 
+    /// The settings as last read (none before the first read).
     fn rows(&self) -> &[Row] {
         self.data.as_ref().map_or(&[], |d| d.rows.as_slice())
     }
@@ -75,14 +92,16 @@ impl Tuning {
             SETTINGS => d
                 .rows
                 .iter()
-                .filter(|r| !self.changed_only || r.changed())
-                .map(|r| {
+                .enumerate()
+                .filter(|(_, r)| !self.changed_only || r.changed())
+                .map(|(pos, r)| {
                     let k = r.knob();
                     let now = r.value.clone().unwrap_or_else(|| "not here".into());
                     let boot = r.boot.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
                     // on a systemd system its value is the one in effect unless something else sets one
                     let default = if k.systemd.is_empty() { k.default.to_string() } else { format!("{} (systemd)", k.systemd) };
-                    TRow::new(r.knob.to_string(), vec![k.category.into(), k.name.into(), now, default, boot, k.about.into()])
+                    // keyed by position: a per-disk setting has a row per disk
+                    TRow::new(pos.to_string(), vec![k.category.into(), r.label(), now, default, boot, k.about.into()])
                         .color(0, group_color(k.category))
                         .color(2, if r.value.is_none() { DIM } else if r.changed() { YELLOW } else { GREEN })
                         .color(3, MUTED)
@@ -96,8 +115,9 @@ impl Tuning {
                 .enumerate()
                 .map(|(i, s)| {
                     let k = &KNOBS[s.knob];
-                    let now = d.rows.iter().find(|r| r.knob == s.knob).and_then(|r| r.value.clone()).unwrap_or_default();
-                    TRow::new(i.to_string(), vec![k.category.into(), k.name.into(), now, s.want.clone(), s.why.clone()])
+                    let now = d.rows.iter().find(|r| r.knob == s.knob && r.dev == s.dev).and_then(|r| r.value.clone()).unwrap_or_default();
+                    let name = s.dev.as_ref().map_or(k.name.to_string(), |dv| format!("{} ({dv})", k.name));
+                    TRow::new(i.to_string(), vec![k.category.into(), name, now, s.want.clone(), s.why.clone()])
                         .color(0, group_color(k.category))
                         .color(2, YELLOW)
                         .color(3, GREEN)
@@ -109,7 +129,7 @@ impl Tuning {
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let differ = p.values.iter().filter(|(k, v)| d.rows.iter().find(|r| r.knob == *k).is_some_and(|r| r.value.as_deref().is_some_and(|now| now.split_whitespace().collect::<Vec<_>>() != v.split_whitespace().collect::<Vec<_>>()))).count();
+                    let differ = p.values.iter().filter(|(k, v)| d.rows.iter().find(|r| r.knob == *k).is_some_and(|r| r.value.as_deref().is_some_and(|now| !tn::meets(now, v)))).count();
                     let kind = if p.path.is_some() { "saved" } else if p.name == tn::recommended(&d.facts) { "★ suggested" } else { "built-in" };
                     let here = p.values.iter().filter(|(k, _)| d.rows.iter().any(|r| r.knob == *k && r.value.is_some())).count();
                     let count = if here == p.values.len() { format!("{here} settings, {differ} differ") } else { format!("{here} of {} here, {differ} differ", p.values.len()) };
@@ -124,28 +144,31 @@ impl Tuning {
         self.table.set_rows(rows);
     }
 
+    /// The selected row's key: a position in the rows read, or a suggestion's or a profile's
+    /// index, by tab.
     fn selected_index(&self) -> Option<usize> {
         self.table.selected().and_then(|r| r.key.parse().ok())
     }
 
     /// The form that changes one setting.
-    fn setting_form(&mut self, knob: usize) -> Act {
-        let Some(row) = self.rows().iter().find(|r| r.knob == knob).cloned() else { return Act::None };
+    fn setting_form(&mut self, pos: usize) -> Act {
+        let Some(row) = self.rows().get(pos).cloned() else { return Act::None };
         let k = row.knob();
         let Some(now) = row.value.clone() else { return Act::info(format!("{} isn't on this system", k.name)) };
-        self.editing = Some(knob);
+        self.editing = Some(pos);
         let hint = format!("now {now} · default {}{}", k.default, if k.systemd.is_empty() { String::new() } else { format!(" · systemd {}", k.systemd) });
         let choices: Vec<&str> = row.choices.iter().map(String::as_str).collect();
         let value = if choices.is_empty() { Field::new("Value", now.clone(), &format!("{hint}. {}", k.values)) } else { Field::choice("Value", &now, &choices, &format!("{hint}. {}", k.values)) };
-        Act::Form { title: format!(" {} ({}) ", k.name, k.place()), fields: vec![value, Field::check("Keep after reboot", true, "also set at boot (sysctl.d or tmpfiles.d)")], tag: "tuning-set" }
+        let place = row.dev.as_ref().map_or(k.place(), |d| k.place().replace('*', d));
+        Act::Form { title: format!(" {} ({place}) ", row.label()), fields: vec![value, Field::check("Keep after reboot", true, "also set at boot (sysctl.d, tmpfiles.d or a udev rule)")], tag: "tuning-set" }
     }
 
     /// Details: what a setting does, its values, default, the file that sets it at boot, the doc.
-    fn setting_detail(&self, knob: usize) -> Act {
-        let Some(row) = self.rows().iter().find(|r| r.knob == knob) else { return Act::None };
+    fn setting_detail(&self, pos: usize) -> Act {
+        let Some(row) = self.rows().get(pos) else { return Act::None };
         let k = row.knob();
         let mut lines = vec![
-            kv("Setting", k.place(), FG),
+            kv("Setting", row.dev.as_ref().map_or(k.place(), |d| k.place().replace('*', d)), FG),
             kv("Now", row.value.clone().unwrap_or_else(|| "not on this system".into()), if row.changed() { YELLOW } else { GREEN }),
             kv("Kernel default", k.default, FG),
         ];
@@ -161,9 +184,10 @@ impl Tuning {
         lines.push(Line::from(format!("Values: {}.", k.values)));
         lines.push(Line::from(""));
         lines.push(kv("Documented", k.doc, CYAN));
-        Act::Detail(k.name.to_string(), lines)
+        Act::Detail(row.label(), lines)
     }
 
+    /// Profile `i` of the last read.
     fn profile(&self, i: usize) -> Option<&Profile> {
         self.data.as_ref().and_then(|d| d.profiles.get(i))
     }
@@ -238,19 +262,20 @@ impl View for Tuning {
             }
             (SUGGEST, KeyCode::Enter) => {
                 let Some(s) = self.selected_index().and_then(|i| self.data.as_ref()?.suggestions.get(i).cloned()) else { return Act::info("nothing to suggest") };
-                Act::plan(tn::set_many_plan(&self.ctx(), self.rows(), &[(s.knob, s.want.clone())], true, &format!("Set {} = {} (now and at boot)", KNOBS[s.knob].name, s.want)))
+                let name = s.dev.as_ref().map_or(KNOBS[s.knob].name.to_string(), |dv| format!("{} ({dv})", KNOBS[s.knob].name));
+                Act::plan(tn::suggestions_plan(&self.ctx(), self.rows(), std::slice::from_ref(&s), &format!("Set {name} = {} (now and at boot)", s.want)))
             }
             (SUGGEST, KeyCode::Char('a')) => {
                 let Some(d) = &self.data else { return Act::None };
                 if d.suggestions.is_empty() {
                     return Act::info("nothing to suggest");
                 }
-                let changes: Vec<(usize, String)> = d.suggestions.iter().map(|s| (s.knob, s.want.clone())).collect();
-                Act::plan(tn::set_many_plan(&self.ctx(), &d.rows, &changes, true, &format!("Apply {} tuning suggestions (now and at boot)", changes.len())))
+                Act::plan(tn::suggestions_plan(&self.ctx(), &d.rows, &d.suggestions, &format!("Apply {} tuning suggestions (now and at boot)", d.suggestions.len())))
             }
             (SUGGEST, KeyCode::Char('i')) => {
                 let Some(s) = self.selected_index().and_then(|i| self.data.as_ref()?.suggestions.get(i)) else { return Act::None };
-                let mut a = self.setting_detail(s.knob);
+                let Some(pos) = self.rows().iter().position(|r| r.knob == s.knob && r.dev == s.dev) else { return Act::None };
+                let mut a = self.setting_detail(pos);
                 if let Act::Detail(_, lines) = &mut a {
                     lines.insert(0, Line::from(""));
                     lines.insert(0, kv("Advice from", s.source.clone(), CYAN));
@@ -300,7 +325,7 @@ impl View for Tuning {
                 lines.push(Line::from(""));
                 for (k, v) in &p.values {
                     let now = self.rows().iter().find(|r| r.knob == *k).and_then(|r| r.value.clone()).unwrap_or_else(|| "not here".into());
-                    let same = now.split_whitespace().eq(v.split_whitespace());
+                    let same = tn::meets(&now, v);
                     lines.push(kvw(KNOBS[*k].name, format!("{v}   (now {now})"), 30, if same { GREEN } else { YELLOW }));
                 }
                 if !p.unknown.is_empty() {
@@ -371,8 +396,8 @@ impl View for Tuning {
         let keep = |i: usize| values.get(i).is_some_and(|v| v == "yes");
         match tag {
             "tuning-set" => {
-                let knob = self.editing.ok_or("no setting")?;
-                let row = self.rows().iter().find(|r| r.knob == knob).cloned().ok_or("no setting")?;
+                let pos = self.editing.ok_or("no setting")?;
+                let row = self.rows().get(pos).cloned().ok_or("no setting")?;
                 tn::set_plan(&self.ctx(), &row, values.first().map(String::as_str).unwrap_or(""), keep(1)).map(Act::Confirm)
             }
             "tuning-apply" => {

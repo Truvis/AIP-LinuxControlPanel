@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Write a CycloneDX SBOM of the ctrlpanel binary (dist/ctrlpanel.cdx.json by default).
 
 cargo-cyclonedx makes the SBOM; it describes the dependency graph Cargo.lock allows, which

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Checks run against a temporary root directory with scripted command output.
 
 use super::*;
@@ -505,4 +508,146 @@ fn journald_storage_unset() {
     assert_eq!(case("jd-disk", &[("/etc/systemd/journald.conf", "[Journal]\n#Storage=auto\n"), ("/var/log/journal/abc/system.journal", "x")]).status, Status::Warn);
     assert_eq!(case("jd-none", &[("/etc/systemd/journald.conf", "[Journal]\n")]).status, Status::Warn);
     assert_eq!(case("jd-set", &[("/etc/systemd/journald.conf", "[Journal]\nStorage=persistent\n")]).status, Status::Pass);
+}
+
+/// PAM lockout: missing module fails; on the stack with the default unlock_time (600) it fails
+/// for that alone; the Debian fix writes faillock.conf and the pam-auth-update profiles.
+#[test]
+fn faillock_and_pwquality() {
+    let root = tree(
+        "pam",
+        &[
+            ("/etc/pam.d/common-auth", "auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\n"),
+            ("/etc/pam.d/common-password", "password requisite pam_pwquality.so retry=3\npassword [success=1 default=ignore] pam_unix.so obscure yescrypt\n"),
+            ("/etc/security/pwquality.conf", "# minlen = 8\nminlen = 10\n"),
+            ("/etc/security/pwquality.conf.d/50-site.conf", "difok = 4\n"),
+            ("/etc/security/faillock.conf", "# deny = 3\n"),
+        ],
+    );
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update --enable faillock faillock_notify", 0, "")]);
+    let f = evaluate(&ctx, &check("acct-faillock"));
+    assert_eq!(f.status, Status::Fail);
+    let plan = plan_fix(&ctx, &[&check("acct-faillock")]).unwrap();
+    let text = format!("{plan:?}");
+    assert!(text.contains("unlock_time = 900") && text.contains("deny = 3") && text.contains("pam-configs/faillock_notify") && text.contains("--enable"), "{text}");
+    // on the stack with deny=4 on the line but the default unlock time: only that is wrong
+    let root2 = tree("pam2", &[("/etc/pam.d/system-auth", "auth required pam_faillock.so preauth deny=4 even_deny_root\nauth sufficient pam_unix.so\nauth [default=die] pam_faillock.so authfail\n")]);
+    let ctx2 = Ctx::fake(root2.clone(), Family::Rhel, &[]);
+    let f2 = evaluate(&ctx2, &check("acct-faillock"));
+    assert_eq!(f2.status, Status::Fail);
+    assert_eq!(f2.items.len(), 1, "{:?}", f2.items);
+    assert!(f2.items[0].starts_with("unlock_time = 600"));
+    // pwquality: minlen 10 from the file, difok 4 from the drop-in, no maxrepeat, no root, nullok on pam_unix
+    let q = evaluate(&ctx, &check("acct-pwquality"));
+    assert_eq!(q.status, Status::Fail);
+    let items = q.items.join("\n");
+    assert!(items.contains("minlen = 10") && !items.contains("difok") && items.contains("maxrepeat = 0") && items.contains("enforce_for_root") && items.contains("common-auth: pam_unix auth nullok"), "{items}");
+    let p = plan_fix(&ctx, &[&check("acct-pwquality")]).unwrap();
+    assert!(format!("{p:?}").contains("minlen = 14"));
+    for r in [root, root2] {
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+}
+
+/// auditd.conf: stock Debian values fail on each key; keep_logs plus single/halt and the boot
+/// parameters pass.
+#[test]
+fn auditd_conf_values() {
+    let stock = "max_log_file_action = ROTATE\nnum_logs = 5\nspace_left_action = SYSLOG\nadmin_space_left_action = SUSPEND\ndisk_full_action = SUSPEND\ndisk_error_action = SUSPEND\n";
+    let root = tree("auditdconf", &[("/etc/audit/auditd.conf", stock), ("/proc/cmdline", "BOOT_IMAGE=/vmlinuz root=/dev/sda1 ro quiet\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let f = evaluate(&ctx, &check("log-auditd-config"));
+    assert_eq!(f.status, Status::Fail);
+    let items = f.items.join("\n");
+    assert!(!items.contains("max_log_file_action") && items.contains("admin_space_left_action = suspend") && items.contains("audit=1") && items.contains("audit_backlog_limit is 0"), "{items}");
+    let good = "max_log_file_action = keep_logs\nspace_left_action = email\nadmin_space_left_action = single\ndisk_full_action = halt\ndisk_error_action = single\n";
+    let root2 = tree("auditdconf2", &[("/etc/audit/auditd.conf", good), ("/proc/cmdline", "ro audit=1 audit_backlog_limit=8192\n")]);
+    assert_eq!(evaluate(&Ctx::fake(root2.clone(), Family::Debian, &[]), &check("log-auditd-config")).status, Status::Pass);
+    // the fix keeps other keys and writes the new values
+    let p = plan_fix(&ctx, &[&check("log-auditd-config")]).unwrap();
+    let t = format!("{p:?}");
+    assert!(t.contains("num_logs = 5") && t.contains("max_log_file_action = keep_logs") && t.contains("space_left_action = syslog"), "{t}");
+    // the new audit rule groups are written
+    let rules = checks::audit_rules_content(&ctx);
+    for k in ["-k user_emulation", "-F exit=-EACCES", "-F exit=-EPERM", "-k perm_mod", "-S mount ", "-k delete"] {
+        assert!(rules.contains(k), "{k}");
+    }
+    for r in [root, root2] {
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+}
+
+/// Mount options: /home without nodev fails and the fix edits its fstab line; /var/tmp on the
+/// root file system only warns.
+#[test]
+fn more_mount_options() {
+    let mi = "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n21 20 8:2 / /home rw,nosuid,relatime shared:2 - ext4 /dev/sda2 rw\n";
+    let root = tree("mounts", &[("/proc/self/mountinfo", mi), ("/etc/fstab", "/dev/sda1 / ext4 defaults 0 1\n/dev/sda2 /home ext4 defaults,nosuid 0 2\n"), ("/home/x", ""), ("/var/tmp/x", "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("mount -o remount,nodev /home", 0, "")]);
+    let h = evaluate(&ctx, &check("mnt-home"));
+    assert_eq!(h.status, Status::Fail, "{h:?}");
+    assert!(h.items[0].contains("lacks nodev"));
+    assert_eq!(evaluate(&ctx, &check("mnt-var-tmp")).status, Status::Warn);
+    let p = plan_fix(&ctx, &[&check("mnt-home")]).unwrap();
+    let t = format!("{p:?}");
+    assert!(t.contains("nosuid,nodev") && t.contains("remount,nodev") && t.contains("remount,dev"), "{t}");
+    assert!(plan_fix(&ctx, &[&check("mnt-var-tmp")]).is_err(), "not a separate mount: nothing to fix");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// cron.allow missing fails, and the fix lists root plus the users with a crontab; su without
+/// pam_wheel fails and the fix puts the rule after pam_rootok; NOPASSWD is reported with its
+/// line; a long sudo timeout fails.
+#[test]
+fn cron_su_and_sudo() {
+    let root = tree(
+        "cronsu",
+        &[
+            ("/usr/bin/crontab", ""),
+            ("/var/spool/cron/crontabs/alice", "* * * * * true\n"),
+            ("/etc/pam.d/su", "auth       sufficient pam_rootok.so\n# auth       required   pam_wheel.so\nsession    required   pam_env.so\n"),
+            ("/etc/group", "root:x:0:\nwheel:x:10:alice\n"),
+            ("/etc/sudoers", "Defaults timestamp_timeout=30\n@includedir /etc/sudoers.d\n"),
+            ("/etc/sudoers.d/90-cloud", "ubuntu ALL=(ALL) NOPASSWD:ALL\n"),
+        ],
+    );
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("groupadd sugroup", 0, "")]);
+    assert_eq!(evaluate(&ctx, &check("files-cron-allow")).status, Status::Fail);
+    let p = plan_fix(&ctx, &[&check("files-cron-allow")]).unwrap();
+    assert!(format!("{p:?}").contains("root\\nalice\\n"), "{p:?}");
+    assert_eq!(evaluate(&ctx, &check("su-restricted")).status, Status::Fail);
+    let p = plan_fix(&ctx, &[&check("su-restricted")]).unwrap();
+    let t = format!("{p:?}");
+    assert!(t.contains("pam_rootok.so\\nauth       required   pam_wheel.so use_uid group=sugroup\\n# auth"), "{t}");
+    let s = evaluate(&ctx, &check("sudo-auth-required"));
+    assert_eq!(s.status, Status::Fail);
+    assert!(s.items[0].starts_with("/etc/sudoers.d/90-cloud:1:"));
+    assert_eq!(evaluate(&ctx, &check("sudo-timeout")).status, Status::Fail);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// USBGuard is N/A without a USB bus; AIDE missing fails.
+#[test]
+fn usbguard_and_aide() {
+    let root = tree("usbg", &[("/etc/hostname", "x\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
+    assert_eq!(evaluate(&ctx, &check("dev-usbguard")).status, Status::Na);
+    assert_eq!(evaluate(&ctx, &check("int-aide")).status, Status::Fail);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// USBGuard's fix keeps the daemon masked until a non-empty policy exists; the faillock fix
+/// checks that the module really reached the stack.
+#[test]
+fn usbguard_and_faillock_fix_order() {
+    let root = tree("usbg2", &[("/sys/bus/usb/devices/usb1", ""), ("/etc/pam.d/common-auth", "auth required pam_unix.so\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update --enable faillock faillock_notify", 0, "")]);
+    let p = plan_fix(&ctx, &[&check("dev-usbguard")]).unwrap();
+    let steps: Vec<String> = p.steps.iter().map(|s| format!("{s:?}")).collect();
+    // the last step that mentions it (the mask step's undo also says unmask)
+    let at = |needle: &str| steps.iter().rposition(|s| s.contains(needle)).unwrap_or_else(|| panic!("{needle} in {steps:?}"));
+    assert!(steps[0].contains("\"mask\"") && 0 < at("install") && at("install") < at("generate-policy") && at("generate-policy") < at("\"-s\"") && at("\"-s\"") < at("\"unmask\"") && at("\"unmask\"") < at("\"enable\""));
+    let f = plan_fix(&ctx, &[&check("acct-faillock")]).unwrap();
+    assert!(format!("{f:?}").contains("[\"grep\", \"-q\", \"pam_faillock.so\", \"/etc/pam.d/common-auth\"]"));
+    let _ = std::fs::remove_dir_all(&root.0);
 }

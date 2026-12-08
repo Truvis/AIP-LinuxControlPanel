@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Clean-up: what each task would free, what it would remove, and running it with the
 //! distribution's own tool after a preview.
 

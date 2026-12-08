@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Network: interfaces (and who configures them, with changes through that tool), listening
 //! sockets with their process, connections, routes and DNS, the host firewall status, and its
 //! rules (ufw or firewalld), which can be added and deleted.
@@ -17,9 +20,13 @@ use crate::ui::*;
 use crate::util::fmt_bytes;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 7] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic"];
+const SUBS: [&str; 9] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes"];
 /// Traffic: which processes use the network and how much, with a drill-down to one's connections.
 const TRAFFIC: usize = 6;
+/// Tools: ping, the route, DNS, a TCP port.
+const TOOLS: usize = 7;
+/// Processes: the tree of processes with sockets (see views::ptree).
+const PROCS: usize = 8;
 
 /// Everything but interface ownership, loaded together in the background.
 struct Data {
@@ -76,6 +83,14 @@ pub struct Network {
     tloader: Loader<(Vec<crate::sys::traffic::Conn>, std::collections::HashMap<u32, usize>)>,
     /// Traffic: the process drilled into (pid and name), or the list of processes.
     drill: Option<(Option<u32>, String)>,
+    /// Tools: what the last tool printed.
+    tool_out: Vec<String>,
+    /// Runs a tool in the background (a route can take half a minute).
+    tool_loader: Loader<Vec<String>>,
+    /// Tools: the last tool and target, to start the form from.
+    tool_last: (String, String),
+    /// Processes: the processes with sockets, as a tree; made when first shown.
+    ptree: Option<crate::views::ptree::ProcTree>,
 }
 
 /// A context for the real system, for the interface plans.
@@ -138,6 +153,10 @@ impl Network {
 
     /// Refill the current sub-view from the loaded data.
     fn rebuild(&mut self) {
+        // Tools shows the last tool's output, set when it finishes; Processes has its own table
+        if self.sub == TOOLS || self.sub == PROCS {
+            return;
+        }
         if self.sub == TRAFFIC {
             let rows = self.traffic_rows();
             self.table.set_rows(rows);
@@ -334,6 +353,15 @@ impl View for Network {
 
     /// Take in finished loads; rules that weren't loaded this time keep their previous value.
     fn poll(&mut self, _sh: &Shared) {
+        if let Some(t) = &mut self.ptree {
+            t.poll();
+        }
+        if let Some(out) = self.tool_loader.poll() {
+            self.tool_out = out;
+            if self.sub == TOOLS {
+                self.text.set(crate::views::plain(&self.tool_out, FG));
+            }
+        }
         if let Some(mut d) = self.loader.poll() {
             if d.rules.as_ref().is_err_and(|e| e.is_empty()) {
                 d.rules = std::mem::replace(&mut self.data.rules, Ok(Default::default()));
@@ -361,6 +389,13 @@ impl View for Network {
         if self.sub == TRAFFIC {
             self.sample();
         }
+        // Processes: a new sample every other second
+        if self.sub == PROCS
+            && self.ticks.is_multiple_of(2)
+            && let Some(t) = &mut self.ptree
+        {
+            t.refresh();
+        }
         if self.ticks.is_multiple_of(5) && self.sub < 3 {
             self.activate(sh);
         }
@@ -373,6 +408,22 @@ impl View for Network {
     /// table or text.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
         let body = area;
+        if self.sub == PROCS {
+            if let Some(t) = &mut self.ptree {
+                t.draw(f, body, "Processes on the network: what each listens on and talks to, under what started it");
+            }
+            return;
+        }
+        if self.sub == TOOLS {
+            let (t, target) = &self.tool_last;
+            let title = if self.tool_loader.busy() { format!("{t} {target} {}", spinner()) } else if t.is_empty() { "Tools: ping, the route, DNS, a TCP port (f: run one)".into() } else { format!("{t} {target} (f: run another)") };
+            if self.tool_out.is_empty() && !self.tool_loader.busy() {
+                placeholder(f, body, "Tools", "f runs ping, the route (tracepath), a DNS lookup or a TCP port check", MUTED);
+            } else {
+                self.text.render(f, body, &title, true);
+            }
+            return;
+        }
         let title = if self.loader.busy() && self.data.ifaces.is_empty() { format!("{} {}", SUBS[self.sub], spinner()) } else { SUBS[self.sub].to_string() };
         match self.sub {
             0 => {
@@ -421,6 +472,24 @@ impl View for Network {
     /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.sub == PROCS {
+            return self.ptree.as_mut().and_then(|t| t.key(k)).unwrap_or(Act::None);
+        }
+        if self.sub == TOOLS {
+            if k.code == KeyCode::Char('f') {
+                let (t, target) = &self.tool_last;
+                return Act::Form {
+                    title: " Network tool ".into(),
+                    tag: "tool",
+                    fields: vec![
+                        Field::choice("Tool", if t.is_empty() { "ping" } else { t }, &crate::sys::diag::TOOLS, "ping: reachable and how fast; route: each hop on the way; DNS: what the name resolves to; TCP port: whether it accepts a connection"),
+                        Field::new("Target", target.clone(), "a host name or address; for TCP port, HOST:PORT"),
+                    ],
+                };
+            }
+            self.text.nav(k.code);
+            return Act::None;
+        }
         if self.sub == TRAFFIC {
             match (k.code, &self.drill) {
                 (KeyCode::Enter, None) => {
@@ -508,6 +577,7 @@ impl View for Network {
         if self.sub == 3 {
             match k.code {
                 KeyCode::Char('e') => return edit_file(&dns_file()),
+                KeyCode::Char('h') => return edit_file("/etc/hosts"),
                 KeyCode::Char('r') => {
                     let Some(dev) = self.data.routes.iter().find(|l| l.starts_with("default")).and_then(|l| l.split(" dev ").nth(1)).and_then(|d| d.split_whitespace().next()).map(str::to_string) else {
                         return Act::info("there is no default route");
@@ -578,6 +648,17 @@ impl View for Network {
 
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "tool" {
+            let (t, target) = (get(0).to_string(), get(1).trim().to_string());
+            let host = if t == "TCP port" { target.rsplit_once(':').map_or(target.as_str(), |x| x.0).trim_matches(['[', ']']) } else { target.as_str() };
+            if !crate::sys::diag::valid_host(host) {
+                return Err("Target: a host name or address (letters, digits, . : -)".into());
+            }
+            self.tool_last = (t.clone(), target.clone());
+            self.tool_out.clear();
+            self.tool_loader.start(move || crate::sys::diag::tool(&t, &target));
+            return Ok(Act::None);
+        }
         if tag == "none" {
             return Err("nothing here can save interface settings: install netplan, NetworkManager, systemd-networkd or ifupdown, or edit the configuration by hand".into());
         }
@@ -641,6 +722,14 @@ impl View for Network {
         }
         self.table = TableView::default();
         self.text = TextPane::default();
+        if i == TOOLS {
+            self.text.set(crate::views::plain(&self.tool_out, FG));
+            return Act::None;
+        }
+        if i == PROCS {
+            self.ptree.get_or_insert_with(|| crate::views::ptree::ProcTree::new(crate::views::ptree::Scope::Network)).refresh();
+            return Act::None;
+        }
         self.rebuild();
         Act::None
     }
@@ -656,7 +745,7 @@ impl View for Network {
                 Chip::button("▲ Up (u)", KeyCode::Char('u')),
                 Chip::button("▼ Down (d)", KeyCode::Char('d')),
             ],
-            3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
+            3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
             5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
             TRAFFIC => vec![Chip::button("⤵ Connections (Enter)", KeyCode::Enter)],
@@ -680,16 +769,21 @@ impl View for Network {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down")],
-            3 => vec![("e", "edit DNS settings"), ("r", "edit the routes' interface file")],
+            3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
             TRAFFIC => vec![("Enter", "its connections")],
+            TOOLS => vec![("f", "run a tool")],
+            PROCS => self.ptree.as_ref().map(|t| t.hints()).unwrap_or_default(),
             _ => vec![],
         }
     }
 
     /// The table, for the / filter, in the table sub-views.
     fn table(&mut self) -> Option<&mut TableView> {
+        if self.sub == PROCS {
+            return self.ptree.as_mut().map(|t| &mut t.table);
+        }
         if self.is_table() { Some(&mut self.table) } else { None }
     }
 }

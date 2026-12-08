@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Replay raw terminal captures (from capture.py) through the pyte terminal emulator and write an
 SVG, a PNG (with rsvg-convert, if installed) and a plain-text copy of each screen.
 

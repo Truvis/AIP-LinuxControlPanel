@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Distro detection from /etc/os-release, and the per-family differences the rest of the
 //! program needs (package manager, service names, firewall tool, MAC system).
 //!

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Signs that a running process is hiding what it is: a user process dressed as a kernel
 //! thread, a program that runs from memory, a temporary directory or a file deleted after it
 //! started, and raw or packet sockets that let a program read traffic without a listening

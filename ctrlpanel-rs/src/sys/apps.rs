@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Installed server software, found from what systemd runs rather than from a fixed list: each
 //! service that is running or enabled is traced to its program, the program to the package that
 //! owns it, and the package to its configuration files. Services from one package are one app.

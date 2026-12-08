@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Security > Access control: SELinux's mode and booleans, or AppArmor's profiles, with the
 //! everyday changes (see sys::mac).
 

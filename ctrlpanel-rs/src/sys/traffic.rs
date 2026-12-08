@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Which processes use the network, and how much: the kernel's own byte counters for each TCP
 //! connection (tcp_info's bytes_acked and bytes_received, Linux 4.1 and later, read through
 //! sock_diag by `ss -tinpe`), sampled and turned into rates per connection and per process.
@@ -12,10 +15,13 @@ use std::collections::{BTreeMap, HashMap};
 pub struct Conn {
     /// ESTAB, CLOSE-WAIT, SYN-SENT...
     pub state: String,
+    /// The local address and port.
     pub local: String,
+    /// The remote address and port.
     pub remote: String,
     /// The process holding it, when it could be seen (root sees all).
     pub pid: Option<u32>,
+    /// The holding process's name; empty when it couldn't be seen.
     pub name: String,
     /// Bytes sent and acknowledged by the other end (bytes_acked; bytes_sent when absent).
     pub tx: u64,
@@ -60,6 +66,7 @@ pub fn parse_ss(out: &str) -> Vec<Conn> {
         let mut c = Conn { state: t[0].to_string(), local: t[3].to_string(), remote: t[4].to_string(), pid: None, name: String::new(), tx: 0, rx: 0, ino: 0 };
         // users:(("name",pid=N,fd=M),...): the first holder
         if let Some(u) = line.find("users:((\"") {
+            // 9 is the length of `users:(("`
             let rest = &line[u + 9..];
             if let Some(q) = rest.find('"') {
                 c.name = rest[..q].to_string();
@@ -97,45 +104,63 @@ pub fn udp_holders() -> HashMap<u32, usize> {
 /// A connection with its rates (bytes a second) since the sample before.
 #[derive(Clone, Debug)]
 pub struct Rated {
+    /// The connection as last sampled.
     pub conn: Conn,
+    /// Bytes received a second.
     pub rx_rate: f64,
+    /// Bytes sent a second.
     pub tx_rate: f64,
 }
 
 /// One process's traffic: the sum of its connections.
 #[derive(Clone, Debug, Default)]
 pub struct ProcTraffic {
+    /// Its process ID; None when the holder couldn't be seen (not root).
     pub pid: Option<u32>,
+    /// Its name, or "? (needs root)" when it couldn't be seen.
     pub name: String,
+    /// How many TCP connections it has open.
     pub conns: usize,
+    /// How many UDP sockets it holds (counted, not measured).
     pub udp: usize,
+    /// Bytes received a second, over all its connections.
     pub rx_rate: f64,
+    /// Bytes sent a second, over all its connections.
     pub tx_rate: f64,
     /// Bytes over its open connections' lifetimes.
     pub rx: u64,
+    /// Bytes sent over its open connections' lifetimes.
     pub tx: u64,
     /// The remote end it exchanged the most with, and how many distinct ones.
     pub top_remote: String,
+    /// How many distinct remote hosts it exchanged bytes with.
     pub remotes: usize,
 }
 
 /// Samples over time: each new sample is rated against the one before.
 #[derive(Default)]
 pub struct Tracker {
+    /// Each connection's received and sent byte totals at the last sample, by (inode, local,
+    /// remote).
     prev: HashMap<(u64, String, String), (u64, u64)>,
+    /// When the last sample was taken; None before the first.
     at: Option<std::time::Instant>,
+    /// The TCP connections of the last sample, with their rates.
     pub conns: Vec<Rated>,
+    /// UDP sockets held, by PID, from the last sample.
     pub udp: HashMap<u32, usize>,
 }
 
 impl Tracker {
     /// Take a new sample taken `secs` after the last (the first sample has no rates yet).
     pub fn update(&mut self, conns: Vec<Conn>, udp: HashMap<u32, usize>, now: std::time::Instant) {
+        // an interval under 50 ms would blow small differences up into huge rates: no rates then
         let secs = self.at.map(|a| now.duration_since(a).as_secs_f64()).filter(|s| *s > 0.05);
         let mut next = HashMap::new();
         self.conns = conns
             .into_iter()
             .map(|c| {
+                // the addresses as well as the inode: ss shows inode 0 for some sockets (SYN-SENT)
                 let key = (c.ino, c.local.clone(), c.remote.clone());
                 let (rx_rate, tx_rate) = match (secs, self.prev.get(&key)) {
                     (Some(s), Some(&(prx, ptx))) => (c.rx.saturating_sub(prx) as f64 / s, c.tx.saturating_sub(ptx) as f64 / s),

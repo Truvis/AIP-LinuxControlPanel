@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # shellcheck disable=SC2154  # pkgname, sha256sums and the functions come from the PKGBUILD
 # makepkg-sim.sh PKGBUILD_DIR TARBALL: run a PKGBUILD's prepare/build/check/package the way makepkg
 # does (srcdir, pkgdir, errexit, each function in a subshell starting in srcdir), on a machine

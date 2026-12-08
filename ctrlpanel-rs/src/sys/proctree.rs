@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! A set of processes (an app's) as a tree with their activity: CPU, memory, threads, disk
 //! reads and writes per second (/proc/PID/io, proc_pid_io(5)), open files and sockets; and the
 //! raw /proc files of one of them for a drill-down. Rates come from two samples.
@@ -11,12 +14,19 @@ use crate::util::sanitize;
 /// One process at one moment.
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
+    /// Its process ID.
     pub pid: i32,
+    /// Its parent's process ID.
     pub ppid: i32,
+    /// The short name from /proc/PID/stat (sanitized).
     pub comm: String,
+    /// The full command line, or "[comm]" for a kernel thread that has none (sanitized).
     pub cmd: String,
+    /// The real user ID it runs as (0 when unreadable).
     pub uid: u32,
+    /// The state letter from /proc/PID/stat (R running, S sleeping, D waiting on I/O...).
     pub state: char,
+    /// How many threads it has.
     pub threads: u64,
     /// Resident memory, bytes.
     pub rss: u64,
@@ -65,7 +75,9 @@ pub fn sample(pids: &BTreeSet<i32>) -> Vec<Sample> {
 /// A process with its rates since the sample before, and its depth in the tree.
 #[derive(Clone, Debug)]
 pub struct Row {
+    /// The process as last sampled.
     pub s: Sample,
+    /// How deep it is in the tree (0: its parent isn't in the set).
     pub depth: usize,
     /// Whether it is its parent's last child (for the tree's branches).
     pub last: bool,
@@ -73,14 +85,18 @@ pub struct Row {
     pub cpu: f64,
     /// Storage bytes per second read and written.
     pub read_rate: f64,
+    /// Storage bytes per second written.
     pub write_rate: f64,
 }
 
 /// Samples over time, for rates.
 #[derive(Default)]
 pub struct Tracker {
+    /// Each process's CPU ticks and I/O bytes at the last sample, by PID.
     prev: HashMap<i32, (u64, Option<(u64, u64)>)>,
+    /// When the last sample was taken; None before the first.
     at: Option<Instant>,
+    /// The processes in tree order, with their rates.
     pub rows: Vec<Row>,
 }
 
@@ -88,6 +104,7 @@ impl Tracker {
     /// Take a sample: rates against the last one, and the tree order (parents before children,
     /// children by PID).
     pub fn update(&mut self, samples: Vec<Sample>, now: Instant) {
+        // an interval under 50 ms would blow small differences up into huge rates: no rates then
         let secs = self.at.map(|a| now.duration_since(a).as_secs_f64()).filter(|s| *s > 0.05);
         let tck = crate::sys::proc::clk_tck().max(1) as f64;
         let by_pid: BTreeMap<i32, Sample> = samples.into_iter().map(|s| (s.pid, s)).collect();
@@ -102,6 +119,8 @@ impl Tracker {
         }
         let mut rows = Vec::new();
         // depth-first, an explicit stack (a deep tree can't overflow it)
+        // pushed in reverse, so the lowest PID is popped first; the first pushed (the highest PID)
+        // is the last at its level
         let mut stack: Vec<(i32, usize, bool)> = roots.iter().rev().enumerate().map(|(i, p)| (*p, 0, i == 0)).collect();
         let mut seen = BTreeSet::new();
         while let Some((pid, depth, last)) = stack.pop() {
@@ -111,6 +130,7 @@ impl Tracker {
             let Some(s) = by_pid.get(&pid).cloned() else { continue };
             let (cpu, read_rate, write_rate) = match (secs, self.prev.get(&pid)) {
                 (Some(t), Some((pticks, pio))) => {
+                    // ticks per second over the interval, as a percent of one CPU
                     let cpu = s.ticks.saturating_sub(*pticks) as f64 / tck / t * 100.0;
                     let (r, w) = match (s.io, pio) {
                         (Some((r1, w1)), Some((r0, w0))) => (r1.saturating_sub(*r0) as f64 / t, w1.saturating_sub(*w0) as f64 / t),
@@ -138,12 +158,52 @@ impl Tracker {
     }
 }
 
-/// The command column with tree branches: "├─ ", "└─ " under the parent's indentation.
-pub fn tree_label(r: &Row) -> String {
-    if r.depth == 0 {
-        return r.s.cmd.clone();
+/// What a process does on the network: the ports it listens on and the remote addresses it is
+/// connected to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetUse {
+    /// Listening sockets as "tcp/22", "udp/53" (sorted, no repeats).
+    pub listen: Vec<String>,
+    /// Remote hosts it has a connection with, as addresses without the port (sorted).
+    pub remote: Vec<String>,
+    /// How many connections it has.
+    pub conns: usize,
+}
+
+/// The PID from a socket's holder as net::sockets gives it ("1234/sshd"), if known.
+fn holder_pid(process: &str) -> Option<i32> {
+    process.split('/').next()?.parse().ok()
+}
+
+/// An address without its port: "10.0.0.5:443" is 10.0.0.5, "[2001:db8::1]:443" 2001:db8::1.
+pub fn host_of(addr: &str) -> String {
+    let h = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    h.trim_start_matches('[').trim_end_matches(']').to_string()
+}
+
+/// Every process's network use, by PID (sockets owned by processes this user can't see are
+/// left out).
+pub fn net_by_pid() -> HashMap<i32, NetUse> {
+    let mut m: HashMap<i32, NetUse> = HashMap::new();
+    for l in crate::sys::net::sockets(true) {
+        if let Some(pid) = holder_pid(&l.process) {
+            m.entry(pid).or_default().listen.push(format!("{}/{}", l.proto.trim_end_matches('6'), l.port));
+        }
     }
-    format!("{}{}{}", "   ".repeat(r.depth - 1), if r.last { "└─ " } else { "├─ " }, r.s.cmd)
+    for c in crate::sys::net::sockets(false) {
+        if let Some(pid) = holder_pid(&c.process) {
+            let e = m.entry(pid).or_default();
+            e.conns += 1;
+            e.remote.push(host_of(&c.remote));
+        }
+    }
+    for n in m.values_mut() {
+        n.listen.sort();
+        n.listen.dedup();
+        n.remote.sort();
+        n.remote.dedup();
+    }
+    m
 }
 
 /// The raw /proc files of `pid` as (heading, lines): status in full, limits, io, sched policy
@@ -169,6 +229,7 @@ pub fn raw(pid: i32) -> Vec<(String, Vec<String>)> {
             let mut regions = 0;
             for l in t.lines() {
                 regions += 1;
+                // maps columns: address perms offset dev inode pathname; the sixth is the file or [area]
                 if let Some(p) = l.split_whitespace().nth(5).filter(|p| p.starts_with('/') || p.starts_with('[')) {
                     *files.entry(sanitize(p)).or_default() += 1;
                 }
@@ -185,6 +246,15 @@ pub fn raw(pid: i32) -> Vec<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Addresses without their ports, IPv4 and IPv6.
+    #[test]
+    fn hosts_and_holders() {
+        assert_eq!(host_of("10.0.0.5:443"), "10.0.0.5");
+        assert_eq!(host_of("[2001:db8::1]:443"), "2001:db8::1");
+        assert_eq!(holder_pid("812/sshd"), Some(812));
+        assert_eq!(holder_pid("? (run as root)"), None);
+    }
     use std::time::Duration;
 
     fn s(pid: i32, ppid: i32, ticks: u64, io: (u64, u64)) -> Sample {
@@ -199,9 +269,8 @@ mod tests {
         t.update(vec![s(12, 10, 0, (0, 0)), s(10, 1, 0, (0, 0)), s(13, 12, 0, (0, 0)), s(11, 10, 0, (0, 0)), s(99, 5, 0, (0, 0))], t0);
         let order: Vec<(i32, usize, bool)> = t.rows.iter().map(|r| (r.s.pid, r.depth, r.last)).collect();
         assert_eq!(order, [(10, 0, false), (11, 1, false), (12, 1, true), (13, 2, true), (99, 0, true)]);
-        assert_eq!(tree_label(&t.rows[3]), "   └─ p13");
         // a second later: 50 ticks of CPU and 4096 bytes written by 11
-        let tck = crate::sys::proc::clk_tck() as u64;
+        let tck = crate::sys::proc::clk_tck();
         t.update(vec![s(10, 1, 0, (0, 0)), s(11, 10, tck / 2, (0, 4096)), s(12, 10, 0, (0, 0))], t0 + Duration::from_secs(1));
         let r = t.rows.iter().find(|r| r.s.pid == 11).unwrap();
         assert!((r.cpu - 50.0).abs() < 1.0, "{}", r.cpu);

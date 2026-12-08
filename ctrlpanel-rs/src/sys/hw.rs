@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Hardware health for the Dashboard: temperatures from the kernel's hwmon sensors (CPU
 //! packages and cores, NVMe drives, SATA drives through the drivetemp driver, chipsets), and
 //! SMART health from smartctl where it is installed.

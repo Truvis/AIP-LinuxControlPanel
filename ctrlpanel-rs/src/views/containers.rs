@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Containers: Docker and Podman containers and libvirt VMs, whether each runs, and starting,
 //! stopping, restarting, logs, settings, restart policy and deleting (see sys::containers).
 

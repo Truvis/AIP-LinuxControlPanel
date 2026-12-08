@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Boot settings: which boot loader runs, the kernel command line (running and configured),
 //! the GRUB menu timeout, and the boot time report. Changes follow each distribution's own
 //! tool (update-grub, grub-mkconfig, grubby, proxmox-boot-tool).

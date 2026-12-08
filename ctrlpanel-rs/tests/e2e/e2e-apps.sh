@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Discovered apps on a real system (run as root in the Ubuntu 24.04 test container, with nginx
 # and haproxy installed): discovery, configuration checks, edits through a scripted "editor",
 # a check that fails, a reload that fails, a new file, rollbacks, and the sshd lockout guard

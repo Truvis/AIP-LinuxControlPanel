@@ -34,7 +34,7 @@ clean-up tasks work without it.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `audit` | Run the 99 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `audit` | Run the 121 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
 | `fix --failed` | The same for every failing check that is safe to fix in bulk | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |
@@ -193,19 +193,21 @@ unknown option or command exits 1 with a pointer to `--help`.
 
 | Key | Section | Tabs (← →, a click, or `v`) | Keys of its own |
 |---|---|---|---|
-| `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
-| `2` | Processes | | `x` TERM, `K` KILL, `H` HUP, Enter internals (with the process's signs first), `f` suspicious only |
-| `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `f` failed only, Enter details |
+| `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off, `l` language and keyboard layout, `s` time synchronization (sources and offset), `b` reboot or power off (now or scheduled), `r` restart what needs it; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
+| `2` | Processes | List, Tree | `x` TERM, `K` KILL, `H` HUP, `z`/`c` freeze and resume, `s` any signal, `p` priority, CPUs and limits, Enter internals (with the process's signs first), `f` suspicious only; Tree: Enter everything about the process (signs, network, the chain of parents, the raw /proc files), `space` fold, `[`/`]` fold or unfold all, `t` kernel threads |
+| `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `u` edit the unit file, `o` an override drop-in, `L` resource limits (memory, CPU quota, tasks, nice, open files, as a drop-in), `f` failed only, Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
-| `5` | Logs | Overview, Files, Rules, Sources | Enter details; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
-| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `r` the file of the default route's interface; Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): Enter (or a double click) opens the settings window for any interface (one nothing configures yet opens filled in from what it has now, saved with the system's tool; with no network tool at all the window says so), `i` the details, `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
-| `7` | Storage | Mounts, Block devices, Disk usage, fstab | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount |
-| `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell |
-| `9` | Packages | Updates, Installed, Search | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
-| `0` | Security | Checks, Change history | `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` the other tab, `u` undo last, `J`/`K` scroll details; Change history: Enter rolls back |
-| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot | Modules: Enter why the verdict, `f` third-party and suspicious only, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
+| `5` | Logs | Overview, Files, Rules, Sources, Journal, Crashes | Enter details; Journal: `f` filters, `e` errors this boot, `p` errors in the previous boot, `K` kernel, `a` everything; Crashes: Enter runs `coredumpctl info`; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
+| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules, Traffic, Tools, Processes | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `h` /etc/hosts, `r` the file of the default route's interface; Traffic: Enter a process's connections; Tools: `f` runs ping, a route lookup, a DNS lookup or a TCP port test; Processes: the process tree of processes with sockets (keys as in Processes › Tree); Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): Enter (or a double click) opens the settings window for any interface (one nothing configures yet opens filled in from what it has now, saved with the system's tool; with no network tool at all the window says so), `i` the details, `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
+| `7` | Storage | Mounts, Block devices, Disk usage, fstab, Volumes and swap, Disks | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount; Volumes and swap: `e` extend a logical volume, `n` a new swap file; Disks: `t` new partition table (GPT or MBR), `n` new partition, `f` format, `m` mount, `u` unmount, `d` delete, `r` read again (destructive steps ask for the device name; the old partition table is saved, so a rollback restores it; formatting is one-way) |
+| `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins, Login environment | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell, `p` password, `e` aging and expiry, `F` reset failed logins; SSH keys: `n` add, `x` remove, `f` fix permissions; Failed logins: `b` fail2ban's bans, `u` unban the selected address; Login environment: Enter show, `e` edit, `n` a new limits.d or profile.d file |
+| `9` | Packages | Updates, Installed, Search, Sources | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
+| `0` | Security | Checks, Change history, Certificates, Access control | Certificates: `n` trust a CA, `x` stop trusting one; Access control: Enter flip a boolean, `m` SELinux mode, `c`/`e` AppArmor complain or enforce; Checks: `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` the other tab, `u` undo last, `J`/`K` scroll details; Change history: Enter rolls back |
+| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict, `f` third-party and suspicious only, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
-| (below) | each discovered app | Overview, Config, Effective, Logs | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; everywhere: `c` check, `r` reload |
+| `+` | Tuning | Settings, Suggestions, Profiles | Settings: Enter or `e` change (a disk setting per disk; Keep after reboot writes sysctl.d, tmpfiles.d or a udev rule), `i` details, `c` changed only; Suggestions: Enter preview, `a` apply all, `i` why; Profiles: Enter apply, `n` save current, `e` edit, `x` delete, `i` values |
+| `*` | Containers | | `s` start, `x` stop, `r` restart, `l` logs, `p` restart policy, `D` delete a stopped one |
+| (below) | each discovered app | Overview, Config, Effective, Logs, Processes | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; everywhere: `c` check, `r` reload |
 
 Startup:
 
@@ -235,8 +237,8 @@ Startup:
 | `R` | refresh |
 | `?` | the keys of this section |
 | `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
-| `T` | next colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
-| `,` (or click Settings in the header) | Settings: colour theme, animations, the section to open at; saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`), as `theme=`, `motion=on\|off`, `start=` lines |
+| `T` | next colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship (and turns Auto off); kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
+| `,` (or click Settings in the header) | Settings: colour theme, animations, the section to open at; saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`), as `theme=` (a theme, or `auto`), `motion=on\|off`, `start=`, `day_theme=`, `night_theme=`, `day_start=HH:MM` and `night_start=HH:MM` lines |
 | a click on a key in the key bar | as the key (every action of the section is there; the toolbar above a table holds only the filter, the toggles and the sort) |
 | `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
 | Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
@@ -257,7 +259,7 @@ Startup:
 | Variable | Effect |
 |---|---|
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
-| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose or Slate (any case); otherwise the one saved in Settings (or with `T`) |
+| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon or Starship (any case); otherwise the one saved in Settings (or with `T`) |
 | `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |

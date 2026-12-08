@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Drive the TUI in a pseudo-terminal inside the container and save the raw output stream
 at each checkpoint (the host replays it through a terminal emulator to render images).
 Run in the Ubuntu 26.10 container after setup-guests.sh, so the VMs & containers view has

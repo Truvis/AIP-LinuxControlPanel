@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! One module per section of the control panel.
 
 // one section per discovered app (nginx, sshd, ...), added after the fixed sections
@@ -18,6 +21,8 @@ mod network;
 mod packages;
 // processes with their namespaces, cgroup, capabilities, seccomp and open files; signals
 pub(crate) mod processes;
+// The process tree shared by Processes, Network and the apps.
+pub(crate) mod ptree;
 // the hardening audit, its fixes, and the change history with rollback
 mod security;
 // Security > Certificates.
@@ -30,6 +35,8 @@ mod services;
 mod startup;
 // mounts, block devices, disk usage and fstab
 mod storage;
+// Storage > Disks.
+mod disks;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
 // Tuning: common kernel settings, suggestions for this machine, profiles

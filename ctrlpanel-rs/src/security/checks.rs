@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Checks that need more than a single setting: services with packages, audit rules,
 //! systemd drop-ins, sudoers, accounts, mounts, the firewall (with an automatic revert),
 //! updates, and a bounded filesystem scan for permission problems.
@@ -166,7 +169,7 @@ struct RuleGroup {
 
 /// The groups ctrlpanel writes: watches on files, plus syscall rules for time-change,
 /// system-locale and kernel_modules (see `audit_rules_content`).
-const RULE_GROUPS: [RuleGroup; 8] = [
+const RULE_GROUPS: [RuleGroup; 16] = [
     RuleGroup { key: "identity", what: "account and group databases", watches: &["/etc/group", "/etc/passwd", "/etc/gshadow", "/etc/shadow", "/etc/security/opasswd"] },
     RuleGroup { key: "scope", what: "sudo rules", watches: &["/etc/sudoers", "/etc/sudoers.d"] },
     RuleGroup { key: "time-change", what: "the system clock", watches: &["/etc/localtime"] },
@@ -175,12 +178,51 @@ const RULE_GROUPS: [RuleGroup; 8] = [
     RuleGroup { key: "logins", what: "login records", watches: &["/var/log/lastlog", "/var/run/faillock"] },
     RuleGroup { key: "session", what: "session records", watches: &["/var/run/utmp", "/var/log/wtmp", "/var/log/btmp"] },
     RuleGroup { key: "MAC-policy", what: "AppArmor/SELinux policy", watches: &["/etc/apparmor", "/etc/apparmor.d", "/etc/selinux", "/usr/share/selinux"] },
+    // The groups below are syscall and execute rules from CIS Ubuntu 24.04 6.2.3.2, .6, .7, .9,
+    // .10, .13 and .15-.18 (keys as CIS writes them).
+    RuleGroup { key: "user_emulation", what: "commands run as another user (sudo, su)", watches: &[] },
+    RuleGroup { key: "privileged", what: "setuid and setgid programs run by people", watches: &[] },
+    RuleGroup { key: "access", what: "file opens refused for lack of permission", watches: &[] },
+    RuleGroup { key: "perm_mod", what: "permission, owner and extended attribute changes", watches: &[] },
+    RuleGroup { key: "mounts", what: "file systems mounted by people", watches: &[] },
+    RuleGroup { key: "delete", what: "files deleted or renamed by people", watches: &[] },
+    RuleGroup { key: "perm_chng", what: "chcon, setfacl and chacl", watches: &[] },
+    RuleGroup { key: "usermod", what: "usermod", watches: &[] },
 ];
+
+/// Programs whose use the perm_chng and usermod groups record, each in the places it may live.
+const EXEC_RULES: [(&str, &[&str]); 4] = [
+    ("perm_chng", &["/usr/bin/chcon", "/bin/chcon"]),
+    ("perm_chng", &["/usr/bin/setfacl", "/bin/setfacl"]),
+    ("perm_chng", &["/usr/bin/chacl", "/bin/chacl"]),
+    ("usermod", &["/usr/sbin/usermod", "/sbin/usermod"]),
+];
+
+/// The first of these paths that exists.
+fn first_existing(ctx: &Ctx, paths: &[&str]) -> Option<String> {
+    paths.iter().find(|p| ctx.exists(p)).map(|p| p.to_string())
+}
+
+/// The setuid and setgid programs to write `privileged` rules for: the shared file system scan's
+/// lists (capped, so the rules file stays reasonable).
+fn privileged_programs(ctx: &Ctx) -> Vec<String> {
+    let s = fs_scan(ctx);
+    let mut v: Vec<String> = s.suid.iter().chain(&s.sgid).cloned().collect();
+    v.sort();
+    v.dedup();
+    v.truncate(300);
+    v
+}
 
 /// A group is written when it has syscall rules, or when one of its watched paths exists here
 /// (a watch on a path that doesn't exist is left out).
 fn group_needed(ctx: &Ctx, g: &RuleGroup) -> bool {
-    matches!(g.key, "time-change" | "system-locale" | "kernel_modules") || g.watches.iter().any(|w| ctx.exists(w))
+    match g.key {
+        "time-change" | "system-locale" | "kernel_modules" | "user_emulation" | "access" | "perm_mod" | "mounts" | "delete" => true,
+        "privileged" => !privileged_programs(ctx).is_empty(),
+        "perm_chng" | "usermod" => EXEC_RULES.iter().any(|(k, p)| *k == g.key && first_existing(ctx, p).is_some()),
+        _ => g.watches.iter().any(|w| ctx.exists(w)),
+    }
 }
 
 /// The syscall ABIs to write rules for: b64, plus b32 on x86_64. The tests always get both.
@@ -215,7 +257,32 @@ pub fn audit_rules_content(ctx: &Ctx) -> String {
                 }
                 "system-locale" => s.push_str(&format!("-a always,exit -F arch={a} -S sethostname,setdomainname -k system-locale\n")),
                 "kernel_modules" => s.push_str(&format!("-a always,exit -F arch={a} -S init_module,finit_module,delete_module -F auid>={min} -F auid!=unset -k kernel_modules\n")),
+                // effective uid differs from the real one: a command run through sudo or su
+                "user_emulation" => s.push_str(&format!("-a always,exit -F arch={a} -C euid!=uid -F auid!=unset -S execve -k user_emulation\n")),
+                "access" => {
+                    for e in ["EACCES", "EPERM"] {
+                        s.push_str(&format!("-a always,exit -F arch={a} -S creat,open,openat,truncate,ftruncate -F exit=-{e} -F auid>={min} -F auid!=unset -k access\n"));
+                    }
+                }
+                "perm_mod" => {
+                    for calls in ["chmod,fchmod,fchmodat", "chown,fchown,lchown,fchownat", "setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr"] {
+                        s.push_str(&format!("-a always,exit -F arch={a} -S {calls} -F auid>={min} -F auid!=unset -k perm_mod\n"));
+                    }
+                }
+                "mounts" => s.push_str(&format!("-a always,exit -F arch={a} -S mount -F auid>={min} -F auid!=unset -k mounts\n")),
+                "delete" => s.push_str(&format!("-a always,exit -F arch={a} -S rename,unlink,unlinkat,renameat -F auid>={min} -F auid!=unset -k delete\n")),
                 _ => {}
+            }
+        }
+        // execute rules: one per program, whatever the architecture
+        if g.key == "privileged" {
+            for p in privileged_programs(ctx) {
+                s.push_str(&format!("-a always,exit -F path={p} -F perm=x -F auid>={min} -F auid!=unset -k privileged\n"));
+            }
+        }
+        for (_, paths) in EXEC_RULES.iter().filter(|(k, _)| *k == g.key) {
+            if let Some(p) = first_existing(ctx, paths) {
+                s.push_str(&format!("-a always,exit -F path={p} -F perm=x -F auid>={min} -F auid!=unset -k {}\n", g.key));
             }
         }
         // An execute rule on kmod itself, which modprobe, insmod and rmmod are links to.
@@ -331,7 +398,7 @@ const SUDOERS_DROPIN: &str = "/etc/sudoers.d/60-ctrlpanel";
 
 /// Whether /etc/sudoers reads /etc/sudoers.d: `@includedir`, or the older `#includedir`, which
 /// is a directive despite the # (sudoers(5)).
-fn sudoers_includes_dir(main: &str) -> bool {
+pub(crate) fn sudoers_includes_dir(main: &str) -> bool {
     main.lines().any(|l| {
         let l = l.trim();
         (l.starts_with("@includedir") || l.starts_with("#includedir")) && l.contains("/etc/sudoers.d")
@@ -340,7 +407,7 @@ fn sudoers_includes_dir(main: &str) -> bool {
 
 /// Options from global `Defaults` lines in /etc/sudoers and the files sudo reads from
 /// /etc/sudoers.d (it skips names containing a dot or ending in ~).
-fn sudo_defaults(ctx: &Ctx) -> Option<Vec<String>> {
+pub(crate) fn sudo_defaults(ctx: &Ctx) -> Option<Vec<String>> {
     let main = ctx.file("/etc/sudoers")?;
     let mut texts = vec![main.clone()];
     if sudoers_includes_dir(&main) {
@@ -405,7 +472,7 @@ pub fn sudo_log_detect(ctx: &Ctx, _: &Check) -> Finding {
 /// Add a Defaults line to ctrlpanel's sudoers drop-in. `visudo -c` checks every sudoers file
 /// before the change stays: one syntax error and sudo refuses to run at all. Mode 0440, as sudo
 /// expects.
-fn sudo_fix(ctx: &Ctx, line: &str) -> Result<Plan, String> {
+pub(crate) fn sudo_fix(ctx: &Ctx, line: &str) -> Result<Plan, String> {
     let main = ctx.file("/etc/sudoers").ok_or("can't read /etc/sudoers")?;
     if !sudoers_includes_dir(&main) {
         return Err("/etc/sudoers doesn't read /etc/sudoers.d; add `@includedir /etc/sudoers.d` with visudo first".into());
@@ -627,7 +694,7 @@ pub fn sys_shells_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String>
 
 /// The file system type and options of what is mounted at `target`. mountinfo lists mounts in
 /// mount order, so the last one at a path is the one on top.
-fn mount_opts(ctx: &Ctx, target: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn mount_opts(ctx: &Ctx, target: &str) -> Option<(String, Vec<String>)> {
     let mounts = parse_mountinfo(&ctx.file("/proc/self/mountinfo").unwrap_or_default(), true);
     mounts.into_iter().rev().find(|m| m.target == target).map(|m| (m.fstype, m.options.split(',').map(str::to_string).collect()))
 }

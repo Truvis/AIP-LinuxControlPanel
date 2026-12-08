@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Collectors for every view, and the plan builders for changing things (startup, interfaces,
 //! accounts, fstab, packages, firewall rules, apps, preload). Nothing in here changes the
 //! system: changes are plans that the engine previews and applies. The exceptions are small
@@ -48,6 +51,16 @@ pub mod containers;
 pub mod mac;
 // LVM volumes (grow) and swap (add a swap file).
 pub mod volumes;
+// Disks and partitions: the map, new tables and partitions, file systems.
+pub mod disks;
+// A service's resource limits as a drop-in.
+pub mod svclimits;
+// The system language, keyboard and time sync status.
+pub mod locale;
+// Network tools, fail2ban, core dumps, hardware.
+pub mod diag;
+// Disk I/O and system activity counters for the Dashboard.
+pub mod diskio;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! LVM volume groups and logical volumes, growing a logical volume with its file system, and
 //! swap: what is in use, and adding or removing a swap file.
 //!
@@ -18,17 +21,24 @@ use serde_json::Value;
 /// A volume group.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Vg {
+    /// The volume group's name.
     pub name: String,
+    /// Its size, bytes.
     pub size: u64,
+    /// Bytes not yet given to a logical volume.
     pub free: u64,
 }
 
 /// A logical volume.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lv {
+    /// The logical volume's name.
     pub name: String,
+    /// The volume group it is in.
     pub vg: String,
+    /// Its size, bytes.
     pub size: u64,
+    /// Its device path (/dev/VG/LV).
     pub path: String,
     /// The volume it is a snapshot of, if any.
     pub origin: String,
@@ -37,11 +47,15 @@ pub struct Lv {
 /// One swap area from /proc/swaps.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Swap {
+    /// The swap file's or partition's path.
     pub path: String,
     /// partition or file.
     pub kind: String,
+    /// Its size, bytes.
     pub size: u64,
+    /// Bytes of it in use.
     pub used: u64,
+    /// Its priority: higher is used first; swap given none by its user gets a negative one.
     pub priority: i64,
 }
 
@@ -77,6 +91,7 @@ pub fn parse_swaps(text: &str) -> Vec<Swap> {
         .skip(1)
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
+            // /proc/swaps writes a space in a path as \040 (octal)
             (w.len() >= 5).then(|| Swap { path: w[0].replace("\\040", " "), kind: w[1].into(), size: w[2].parse::<u64>().unwrap_or(0) * 1024, used: w[3].parse::<u64>().unwrap_or(0) * 1024, priority: w[4].parse().unwrap_or(0) })
         })
         .collect()
@@ -103,7 +118,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
         "T" => 1 << 40,
         _ => return None,
     };
-    (n > 0.0).then(|| (n * m as f64) as u64)
+    (n > 0.0).then_some((n * m as f64) as u64)
 }
 
 /// The plan that grows `lv` by `add` bytes and its file system with it (`lvextend -r`).

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Theme and the small widgets every view shares: a filterable, sortable table that keeps
 //! its selection across refreshes, a scrollable text pane, and drawing helpers.
 //!
@@ -59,7 +62,7 @@ const fn hex(v: u32) -> Color {
 /// RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA), what each colour becomes. Everything is drawn in the
 /// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
 /// view follows without knowing about themes.
-pub const THEMES: [(&str, [Color; 14]); 8] = [
+pub const THEMES: [(&str, [Color; 14]); 10] = [
     ("Night", BASE),
     ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8), hex(0xebebe6)]),
     ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080), hex(0x111111)]),
@@ -71,7 +74,54 @@ pub const THEMES: [(&str, [Color; 14]); 8] = [
     ("Rose", [hex(0xf1dfe3), hex(0x7d6470), hex(0xa98f9b), hex(0xf27ea9), hex(0xc8a2f5), hex(0xf5b48a), hex(0xa8d38b), hex(0xff6b6b), hex(0xf7c873), hex(0x1c1418), hex(0x281c22), hex(0x47283a), hex(0x4a3540), hex(0x22181d)]),
     // quiet neutral greys, one blue accent
     ("Slate", [hex(0xd4d7dd), hex(0x6b7079), hex(0x959aa4), hex(0x6ea8fe), hex(0xa99bd8), hex(0x8fbcd4), hex(0x9cc68a), hex(0xe77b7b), hex(0xd8b56a), hex(0x1b1d21), hex(0x24272c), hex(0x343a46), hex(0x3a3e46), hex(0x202226)]),
+    // cyberpunk: deep violet night, hot pink and cyan neon; the background a violet gradient
+    // with faint scanlines ([`decorate`])
+    ("Neon", [hex(0xf0e6ff), hex(0x6b4f8a), hex(0x9d7cc1), hex(0xff2a6d), hex(0xd300c5), hex(0x05d9e8), hex(0x3dff9a), hex(0xff3864), hex(0xf9f871), hex(0x0d0221), hex(0x1a0b3d), hex(0x3a1065), hex(0x4a1f7a), hex(0x120530)]),
+    // a retro starship console: black, with orange, peach, lavender and periwinkle bands for
+    // the header and a thick bar down the left edge ([`decorate`])
+    ("Starship", [hex(0xffcc99), hex(0x7a6a8a), hex(0xcc99cc), hex(0xff9966), hex(0xcc99ff), hex(0x9999ff), hex(0x99cc66), hex(0xdd5555), hex(0xffcc66), hex(0x000000), hex(0x111111), hex(0x332244), hex(0x664477), hex(0x0a0a0a)]),
 ];
+
+/// The decorated themes' places in [`THEMES`].
+const NEON: usize = 8;
+/// See [`NEON`].
+const STARSHIP: usize = 9;
+
+/// The finishing touches of the decorated themes, over a recoloured frame: Neon's background
+/// gradient and scanlines; Starship's banded header and the bar down the left edge. Only cells
+/// in the theme's own background and bar colours change, so text and everything coloured keep
+/// their colours, and so their contrast.
+pub fn decorate(buf: &mut ratatui::buffer::Buffer) {
+    let t = theme();
+    if t != NEON && t != STARSHIP {
+        return;
+    }
+    let area = buf.area;
+    let (bg, panel) = (THEMES[t].1[9], THEMES[t].1[10]);
+    let h = area.height.max(1) as f64;
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            let cell = &mut buf[(x, y)];
+            if t == NEON {
+                // a violet glow at the top fading to near black, every other row a shade darker
+                if cell.bg == bg {
+                    let g = blend(hex(0x2a0a52), hex(0x05010f), (y - area.y) as f64 / h);
+                    cell.bg = if y % 2 == 1 { blend(g, hex(0x000000), 0.22) } else { g };
+                }
+            } else if y == area.y && cell.bg == panel {
+                // the header: colour bands, dark text on them
+                const BANDS: [u32; 4] = [0xff9966, 0xffcc99, 0xcc99cc, 0x9999ff];
+                let seg = ((x - area.x) / 16) as usize;
+                cell.bg = hex(BANDS[seg % BANDS.len()]);
+                cell.fg = hex(0x000000);
+            } else if x == area.x && y > area.y && cell.symbol() != " " {
+                // the left edge: one thick lavender bar instead of the box lines
+                cell.set_symbol("█");
+                cell.fg = hex(0xcc99cc);
+            }
+        }
+    }
+}
 
 thread_local! {
     /// The theme in use (an index into THEMES).
@@ -323,7 +373,18 @@ pub enum Hit {
     /// A scrollbar's track: a click or a drag puts the thumb there. `pos` of `total` is where it
     /// is now; `table` names the table it scrolls (else the text pane or dialog drawn there);
     /// `across`: a table's horizontal bar, which scrolls its columns.
-    Bar { track: Rect, pos: usize, total: usize, table: Option<usize>, across: bool },
+    Bar {
+        /// The track's area on screen.
+        track: Rect,
+        /// Where it is now: a table's selected row or first column shown, a pane's first line.
+        pos: usize,
+        /// How many positions there are (rows, columns or lines).
+        total: usize,
+        /// The id of the table it scrolls; None for a text pane or dialog.
+        table: Option<usize>,
+        /// A horizontal bar, which scrolls a table's columns.
+        across: bool,
+    },
     /// Open file `.0` of the open popup's list of files it refers to.
     Link(usize),
 }
@@ -353,20 +414,32 @@ pub fn hit_at(x: u16, y: u16) -> Option<Hit> {
 /// Draw spans on one line of `area`, each clickable when it carries a [`Hit`]; what doesn't
 /// fit is cut off, and so is its region.
 pub fn clickable_line(f: &mut Frame, area: Rect, parts: Vec<(Span<'static>, Option<Hit>)>, style: Style) {
+    // Taller than a row: the band fills every row, the text sits on the middle one, and each part
+    // with a background of its own (an input box, a toggle) fills its column too, as padding.
+    let mid = area.y + area.height.saturating_sub(1) / 2;
+    if area.height > 1 {
+        f.render_widget(Paragraph::new("").style(style), area);
+    }
     let mut x = area.x;
     let end = area.x + area.width;
     let mut spans = Vec::with_capacity(parts.len());
     for (span, h) in parts {
         let w = span.width() as u16;
-        if let Some(h) = h
-            && x < end
-        {
-            hit(Rect { x, y: area.y, width: w.min(end - x), height: 1 }, h);
+        if x < end {
+            let col = Rect { x, y: area.y, width: w.min(end - x), height: area.height.max(1) };
+            if area.height > 1
+                && let Some(bg) = span.style.bg
+            {
+                f.render_widget(Paragraph::new("").style(Style::new().bg(bg)), col);
+            }
+            if let Some(h) = h {
+                hit(col, h);
+            }
         }
         x = x.saturating_add(w);
         spans.push(span);
     }
-    f.render_widget(Paragraph::new(Line::from(spans)).style(style), Rect { height: 1, ..area });
+    f.render_widget(Paragraph::new(Line::from(spans)).style(style), Rect { y: mid, height: 1, ..area });
 }
 
 /// A labelled toggle or button for a toolbar: highlighted when on.
@@ -542,6 +615,9 @@ pub struct TableView {
     pub hscroll: usize,
     /// How far `hscroll` can go at the last render (0: everything fits).
     pub hmax: usize,
+    /// The widest text of each column over the visible rows, worked out once per change of the
+    /// rows or the filter (`None` after one) rather than on every frame.
+    widest: Option<Vec<usize>>,
 }
 
 impl TableView {
@@ -563,6 +639,7 @@ impl TableView {
     /// Recompute the visible rows from the filter, in the sort order, keeping the selection in
     /// range.
     pub fn refilter(&mut self) {
+        self.widest = None;
         // Each word of the filter must match some cell (or the hidden search text), at the start
         // of a word there: "active" then leaves out "inactive". A word that starts no word in any
         // row matches anywhere instead, so "ctl" still finds "systemctl".
@@ -814,6 +891,17 @@ impl TableView {
         let all: Vec<(usize, Constraint)> = widths.iter().copied().enumerate().collect();
         // the room inside the borders, less the selection marker
         let room = area.width.saturating_sub(3) as usize;
+        // the widest cell per column, measured again only after the rows or the filter changed
+        if self.widest.as_ref().is_none_or(|w| w.len() != widths.len()) {
+            let mut w = vec![0usize; widths.len()];
+            for &i in self.visible.iter().take(2000) {
+                for (c, cell) in self.rows[i].cells.iter().enumerate().take(widths.len()) {
+                    w[c] = w[c].max(cell.chars().count());
+                }
+            }
+            self.widest = Some(w);
+        }
+        let cached = self.widest.clone().unwrap_or_default();
         let natural: Vec<usize> = widths
             .iter()
             .enumerate()
@@ -824,7 +912,7 @@ impl TableView {
                         Constraint::Min(n) | Constraint::Max(n) => *n as usize,
                         _ => 8,
                     };
-                    let widest = self.visible.iter().take(2000).map(|&i| self.rows[i].cells.get(c).map_or(0, |t| t.chars().count())).max().unwrap_or(0);
+                    let widest = cached[c];
                     widest.max(header.get(c).map_or(0, |h| h.chars().count() + 2)).max(min).min(120)
                 }
             })
@@ -835,6 +923,8 @@ impl TableView {
         if let (Some(n), Some(Constraint::Min(m) | Constraint::Fill(m))) = (natural.last_mut(), widths.last()) {
             *n = (*m as usize).max(8);
         }
+        // the width the first column (always shown) and the columns from `from` on need, each with
+        // a one-column gap
         let need = |from: usize| natural[0] + natural[from..].iter().map(|w| w + 1).sum::<usize>();
         if widths.len() < 2 || need(1) <= room {
             self.hmax = 0;
@@ -1047,8 +1137,7 @@ mod tests {
     /// row.
     #[test]
     fn sort_by_column_toggles_and_keeps_the_selection() {
-        let mut t = TableView::default();
-        t.headers = vec!["NAME".into(), "SIZE".into()];
+        let mut t = TableView { headers: vec!["NAME".into(), "SIZE".into()], ..Default::default() };
         t.set_rows(vec![
             TRow::new("a", vec!["beta".into(), "2 MiB".into()]),
             TRow::new("b", vec!["alpha".into(), "-".into()]),

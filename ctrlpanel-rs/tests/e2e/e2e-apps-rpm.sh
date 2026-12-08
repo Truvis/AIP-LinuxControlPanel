@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # App discovery against the RPM database (run as root in a booted AlmaLinux or Fedora container).
 # The test images carry no server software and the package mirrors aren't reachable, so a unit
 # that runs an installed program whose package has a configuration file stands in for one: vi,

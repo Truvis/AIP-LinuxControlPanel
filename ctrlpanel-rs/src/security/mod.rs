@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Hardening audit and fixes.
 //!
 //! Every check is audit-first: it reports what it found, why it matters, what a fix could
@@ -14,6 +17,9 @@
 pub mod catalog;
 // The detectors and fixes of the Custom checks.
 pub mod checks;
+/// The checks added from the professional-practice research: PAM lockout and password
+/// quality, file integrity, auditd settings, more mounts, cron access, sudo and su, USBGuard.
+pub mod pro;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -32,8 +38,11 @@ use crate::util::{bin_path, run, sanitize, which, Output};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
+    /// Minor; weight 1 in the score.
     Low,
+    /// Moderate; weight 2 in the score.
     Medium,
+    /// Serious; weight 3 in the score.
     High,
 }
 
@@ -106,17 +115,31 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Category {
+    /// Kernel self-protection: sysctls such as pointer hiding, ptrace and ASLR, core dumps, the
+    /// MAC framework.
     Kernel,
+    /// The network stack's sysctls (forwarding, redirects, reverse-path filtering).
     Network,
+    /// The SSH server's configuration.
     Ssh,
+    /// Owners and modes of sensitive files (/etc/shadow, crontabs, host keys).
     Files,
+    /// Kernel modules: those that shouldn't load (rare file systems and protocols, USB storage),
+    /// and signs of tampering with module loading.
     Modules,
+    /// Services that should be off, and the firewall that should be on.
     Services,
+    /// auditd, its rules, the journal and sudo's log.
     Logging,
+    /// Accounts and login: passwords and their aging, umask, shell timeout, sudo.
     Accounts,
+    /// Mount options of /tmp and /dev/shm.
     Mounts,
+    /// The boot loader: its password and its configuration's permissions.
     Boot,
+    /// Security updates and the crypto policy.
     Updates,
+    /// Preload libraries, the library search path, and processes a preloaded library hides.
     Integrity,
 }
 
@@ -153,7 +176,7 @@ impl Category {
             Category::Mounts => "Mounts",
             Category::Boot => "Boot",
             Category::Updates => "Updates",
-            Category::Integrity => "Loader and rootkit indicators",
+            Category::Integrity => "File integrity, loader and rootkit indicators",
         }
     }
 }
@@ -231,6 +254,7 @@ impl Want {
                     // One number is a hard limit with no random early drop (sshd_config(5)): fine
                     // when it is no larger than both start and full.
                     [a] => *a <= s.min(f),
+                    // start and full no higher, and rate (the percent of new connections dropped) no lower
                     [a, b, c] => *a <= s && *b >= r && *c <= f,
                     _ => false,
                 }
@@ -296,25 +320,76 @@ pub type GuardFn = fn(&Ctx) -> Option<String>;
 pub enum Kind {
     /// Kernel parameters: each key must satisfy `want` both now (/proc/sys) and at boot
     /// (sysctl.d); the fix sets `set`.
-    Sysctl { keys: &'static [&'static str], want: Want, set: &'static str },
+    Sysctl {
+        /// The keys, dotted as /proc/sys names them (kernel.kptr_restrict).
+        keys: &'static [&'static str],
+        /// What each key's value must satisfy.
+        want: Want,
+        /// The value the fix sets.
+        set: &'static str,
+    },
     /// One sshd keyword's effective value; the fix sets `set`.
-    Sshd { key: &'static str, want: Want, set: &'static str },
+    Sshd {
+        /// The sshd_config keyword (PermitRootLogin, X11Forwarding...).
+        key: &'static str,
+        /// What its effective value must satisfy.
+        want: Want,
+        /// The value the fix sets.
+        set: &'static str,
+    },
     /// An sshd algorithm list (Ciphers, MACs, KexAlgorithms...) with none of `weak` enabled; the
     /// fix removes them from the effective list.
-    SshdAlgos { key: &'static str, weak: &'static [&'static str] },
+    SshdAlgos {
+        /// The keyword: Ciphers, MACs or KexAlgorithms.
+        key: &'static str,
+        /// The algorithms that must not be enabled.
+        weak: &'static [&'static str],
+    },
     /// Files (wildcards allowed in the last component): owned by root, no mode bits beyond `max`,
     /// group one of `groups` (any group when it is empty).
-    Files { paths: &'static [&'static str], max: u32, groups: &'static [&'static str] },
+    Files {
+        /// The files; the last component may hold wildcards (/etc/ssh/ssh_host_*_key).
+        paths: &'static [&'static str],
+        /// The most permissive mode allowed, in octal (0o600: no bits beyond rw-------).
+        max: u32,
+        /// The groups that may own them; empty: any group.
+        groups: &'static [&'static str],
+    },
     /// Kernel modules that must not be loadable.
-    Modules { names: &'static [&'static str] },
+    Modules {
+        /// The module names (cramfs, usb-storage...).
+        names: &'static [&'static str],
+    },
     /// Units that must be disabled and stopped, if they are installed.
-    ServiceOff { units: &'static [&'static str] },
+    ServiceOff {
+        /// The unit names with their suffix (cups.socket, cups.service...).
+        units: &'static [&'static str],
+    },
     /// Packages that must not be installed, named per family.
-    PkgAbsent { debian: &'static [&'static str], rhel: &'static [&'static str], arch: &'static [&'static str] },
+    PkgAbsent {
+        /// The package names on the Debian family.
+        debian: &'static [&'static str],
+        /// The package names on the RHEL family (Fedora too).
+        rhel: &'static [&'static str],
+        /// The package names on the Arch family.
+        arch: &'static [&'static str],
+    },
     /// A setting in /etc/login.defs; the fix sets `set`.
-    LoginDefs { key: &'static str, want: Want, set: &'static str },
+    LoginDefs {
+        /// The login.defs key (PASS_MAX_DAYS...).
+        key: &'static str,
+        /// What its value must satisfy.
+        want: Want,
+        /// The value the fix sets.
+        set: &'static str,
+    },
     /// Anything else: its own detector, and a fix if it has one.
-    Custom { detect: DetectFn, fix: Option<FixFn> },
+    Custom {
+        /// Its detector.
+        detect: DetectFn,
+        /// Its fix; None when there is no automatic one.
+        fix: Option<FixFn>,
+    },
 }
 
 /// One hardening check, as listed in the catalog.
@@ -404,21 +479,27 @@ impl Finding {
     pub fn new(status: Status, detail: impl Into<String>) -> Finding {
         Finding { status, detail: sanitize(&detail.into()), items: Vec::new() }
     }
+    /// A Pass finding.
     pub fn pass(d: impl Into<String>) -> Finding {
         Finding::new(Status::Pass, d)
     }
+    /// A Fail finding.
     pub fn fail(d: impl Into<String>) -> Finding {
         Finding::new(Status::Fail, d)
     }
+    /// A Warn finding.
     pub fn warn(d: impl Into<String>) -> Finding {
         Finding::new(Status::Warn, d)
     }
+    /// An N/A finding: the check doesn't apply here.
     pub fn na(d: impl Into<String>) -> Finding {
         Finding::new(Status::Na, d)
     }
+    /// An Info finding: reported, not judged.
     pub fn info(d: impl Into<String>) -> Finding {
         Finding::new(Status::Info, d)
     }
+    /// An Error finding: it couldn't be checked.
     pub fn error(d: impl Into<String>) -> Finding {
         Finding::new(Status::Error, d)
     }
@@ -900,12 +981,16 @@ pub fn sysctl_persisted(ctx: &Ctx, key: &str) -> Option<(String, String)> {
 /// the distribution's packages ship (/usr/lib/sysctl.d, /lib/sysctl.d): its defaults.
 #[derive(Default)]
 pub struct SysctlBoot {
+    /// Explicit assignments: key to (value, file); a later file's replaces an earlier one's.
     explicit: HashMap<String, (String, String)>,
+    /// Glob assignments (pattern, value, file), in the order read; the last match wins.
     globs: Vec<(String, String, String)>,
+    /// Keys a `-key` line keeps out of the globs.
     excluded: HashSet<String>,
 }
 
 impl SysctlBoot {
+    /// Read the sysctl.d files (only the distribution's with `vendor_only`).
     pub fn read(ctx: &Ctx, vendor_only: bool) -> SysctlBoot {
         let mut b = SysctlBoot::default();
         // The distribution's files on their own: a same-named file in /etc (how an admin overrides
@@ -1156,7 +1241,7 @@ pub struct Sshd {
 
 /// OpenSSH's own defaults (sshd_config(5)) for the keywords the checks read. Used only when
 /// `sshd -T` can't run and the files don't set the keyword.
-const SSHD_DEFAULTS: [(&str, &str); 16] = [
+const SSHD_DEFAULTS: [(&str, &str); 19] = [
     ("permitrootlogin", "prohibit-password"),
     ("permitemptypasswords", "no"),
     ("x11forwarding", "no"),
@@ -1173,6 +1258,9 @@ const SSHD_DEFAULTS: [(&str, &str); 16] = [
     ("permituserenvironment", "no"),
     ("passwordauthentication", "yes"),
     ("port", "22"),
+    ("disableforwarding", "no"),
+    ("usepam", "no"),
+    ("banner", "none"),
 ];
 
 /// The OpenSSH server is installed: its configuration or its binary is there.
@@ -1314,6 +1402,7 @@ pub const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.con
 /// The markers of the managed block at the top of sshd_config, for a main file that doesn't
 /// include sshd_config.d.
 const BLOCK_BEGIN: &str = "# BEGIN ctrlpanel-hardening";
+/// The end marker of that block.
 const BLOCK_END: &str = "# END ctrlpanel-hardening";
 
 /// Does sshd_config include sshd_config.d before any Match block?
@@ -1504,7 +1593,7 @@ fn fix_algos(ctx: &Ctx, key: &str, weak: &[&str]) -> Result<Plan, String> {
 // ------------------------------------------------------------------------------- files
 
 /// A group's name from /etc/group (or the number, when no entry has it).
-fn group_name(ctx: &Ctx, gid: u32) -> String {
+pub(crate) fn group_name(ctx: &Ctx, gid: u32) -> String {
     name_of(&ctx.root, "/etc/group", gid)
 }
 

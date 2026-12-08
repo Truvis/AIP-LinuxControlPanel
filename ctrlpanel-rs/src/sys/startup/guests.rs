@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Virtual machines and containers that start when the host boots, and the switch for each:
 //!
 //! | Manager | Read from | Start at boot | Order | Source |

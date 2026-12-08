@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Runs scripts dropped into /work/queue and leaves output in /work/done (test harness only).
 mkdir -p /work/queue /work/done
 # Poll the queue. A script is renamed before it runs, so it runs once even if the queue is

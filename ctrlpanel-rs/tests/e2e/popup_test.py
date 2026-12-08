@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Popups, the key bar and the inline editor, driven by mouse and keyboard in a
 pseudo-terminal with --dry-run (nothing is changed). Checks:
 

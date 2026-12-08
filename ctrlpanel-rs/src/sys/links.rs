@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The files a piece of text refers to: the scripts a unit runs, the files a configuration
 //! includes, the environment files and configs on a command line. A popup lists them so each
 //! can be opened in turn, and the file opened lists its own (a script that sources another).

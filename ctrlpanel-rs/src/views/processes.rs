@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Processes, with per-process internals: namespaces, cgroup, capabilities, seccomp,
 //! open files and sockets. Signals go through the change engine (preview, audit log).
 
@@ -16,9 +19,15 @@ use crate::sys::proc::{self, Proc};
 use crate::ui::*;
 use crate::util::fmt_bytes;
 
+/// The tabs: the flat list, and the tree for triage.
+const SUBS: [&str; 2] = ["List", "Tree"];
+
 /// The Processes section: every process, refreshed each second, with its internals on Enter.
-#[derive(Default)]
 pub struct Processes {
+    /// The tab shown: 0 the list, 1 the tree.
+    sub: usize,
+    /// The tree (see views::ptree).
+    tree: crate::views::ptree::ProcTree,
     /// The process table.
     table: TableView,
     /// Reads /proc on a background thread; the time is when the snapshot was taken.
@@ -36,6 +45,13 @@ pub struct Processes {
     /// The process the control form (p) or the signal prompt is for: its PID, command, start
     /// time and its settings when the form opened.
     ctl: Option<(i32, String, u64, crate::sys::sched::Sched)>,
+}
+
+impl Default for Processes {
+    /// The list, nothing read yet.
+    fn default() -> Processes {
+        Processes { sub: 0, tree: crate::views::ptree::ProcTree::new(crate::views::ptree::Scope::All), table: TableView::default(), loader: Loader::default(), prev: HashMap::new(), prev_t: None, procs: Vec::new(), mem_total: 0, flagged_only: false, ctl: None }
+    }
 }
 
 impl Processes {
@@ -98,6 +114,11 @@ impl Processes {
 
     /// The selected process: PID, command and start time.
     fn picked(&self) -> Option<(i32, String, u64)> {
+        if self.sub == 1 {
+            let pid = self.tree.selected_pid()?;
+            let p = self.procs.iter().find(|p| p.pid == pid);
+            return Some((pid, p.map(|p| p.cmd.clone()).unwrap_or_default(), p.map_or(0, |p| p.start_ticks)));
+        }
         let row = self.table.selected()?;
         let pid: i32 = row.key.parse().ok()?;
         let comm = row.cells.get(8).cloned().unwrap_or_default();
@@ -155,6 +176,11 @@ impl View for Processes {
 
     /// Take a new snapshot in the background, unless one is being taken.
     fn activate(&mut self, _sh: &Shared) {
+        // the tree samples on its own; the list's sample isn't needed while it is shown
+        if self.sub == 1 {
+            self.tree.refresh();
+            return;
+        }
         if !self.loader.busy() {
             self.loader.start(|| {
                 let names = proc::user_names();
@@ -166,6 +192,7 @@ impl View for Processes {
     /// Take in a snapshot: work out each process's CPU% since the previous one and rebuild the
     /// table.
     fn poll(&mut self, _sh: &Shared) {
+        self.tree.poll();
         let Some((t, mut procs)) = self.loader.poll() else { return };
         let hz = proc::clk_tck() as f64;
         let dt = self.prev_t.map(|p| t.duration_since(p).as_secs_f64()).unwrap_or(0.0);
@@ -196,6 +223,10 @@ impl View for Processes {
 
     /// The process table.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+        if self.sub == 1 {
+            self.tree.draw(f, area, "Process tree");
+            return;
+        }
         self.table.render(
             f,
             area,
@@ -208,7 +239,12 @@ impl View for Processes {
 
     /// Table navigation; Enter shows the internals; x, K and H send TERM, KILL and HUP.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
-        if self.table.nav(k.code) {
+        // the tree has its own keys (folds, Enter); the process actions below work on its row too
+        if self.sub == 1 {
+            if let Some(a) = self.tree.key(k) {
+                return a;
+            }
+        } else if self.table.nav(k.code) {
             return Act::None;
         }
         match k.code {
@@ -276,15 +312,45 @@ impl View for Processes {
     /// The keys of this section.
     /// Only processes with a sign (f).
     fn chips(&self) -> Vec<Chip> {
+        if self.sub == 1 {
+            return self.tree.chips();
+        }
         vec![Chip::new("Suspicious only", KeyCode::Char('f'), self.flagged_only)]
     }
 
+    /// The tabs: the list, and the tree.
+    fn tabs(&self) -> &'static [&'static str] {
+        &SUBS
+    }
+
+    /// The tab shown.
+    fn tab(&self) -> usize {
+        self.sub
+    }
+
+    /// Show the list (0) or the tree (1), which samples at once.
+    fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
+        self.sub = i;
+        if i == 1 {
+            self.tree.refresh();
+        }
+        Act::None
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.sub == 1 {
+            let mut h = self.tree.hints();
+            h.extend([("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("z/c", "freeze/resume"), ("s", "any signal")]);
+            return h;
+        }
         vec![("Enter", "internals"), ("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP"), ("z/c", "freeze/resume"), ("s", "any signal")]
     }
 
     /// The process table, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
+        if self.sub == 1 {
+            return Some(&mut self.tree.table);
+        }
         Some(&mut self.table)
     }
 

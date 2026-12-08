@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Install, upgrade or remove ctrlpanel from a release: the binary, its man page and the bash,
 # zsh and fish completions. POSIX sh; run it from the unpacked release.
 #

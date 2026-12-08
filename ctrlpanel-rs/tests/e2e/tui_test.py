@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """End-to-end tests of the full-screen panel: drives ctrlpanel in a pseudo-terminal, reads the
 screen through the pyte terminal emulator, presses keys the way a person would, and checks both
 what the screen says and what changed on the system (systemctl, docker inspect, grubenv).

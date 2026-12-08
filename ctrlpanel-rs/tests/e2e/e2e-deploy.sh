@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Deployment tests, as root in a test container: install.sh (install, reinstall, upgrade, a bad
 # checksum, non-root, --user, --prefix, DESTDIR, --dry-run, --uninstall, --purge), then the .deb or
 # the .rpm (install, files, a change recorded, remove keeps the history, purge or erase) and the

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Logs > Journal: the journal itself, queried: by unit, program, priority, boot, time and
 //! text, newest first, with every field of an entry on Enter. Presets answer the common
 //! questions in one key: errors this boot, errors in the previous boot, the kernel's messages.
@@ -134,7 +137,7 @@ impl Journal {
         vec![
             Chip::new("Errors, this boot", KeyCode::Char('e'), plain && q.boot && q.boot_back.is_none() && q.priority == Some(3) && !q.kernel),
             Chip::new("Errors, previous boot", KeyCode::Char('p'), plain && q.boot_back == Some(1) && q.priority == Some(3)),
-            Chip::new("Kernel", KeyCode::Char('k'), q.kernel),
+            Chip::new("Kernel", KeyCode::Char('K'), q.kernel),
             Chip::new("Everything", KeyCode::Char('a'), plain && q.boot && q.boot_back.is_none() && q.priority.is_none() && !q.kernel),
         ]
     }
@@ -143,15 +146,24 @@ impl Journal {
     fn set(&mut self, q: JournalQuery) -> Act {
         self.q = q;
         self.load();
-        Act::None
+        // the table may look the same (nothing matches either way): say what is being read
+        Act::info(format!("journal: reading {}", self.describe()))
     }
 
-    /// Enter: every field of the entry; f: the filters; e, p, k, a: the presets; r: again.
+    /// Enter: every field of the entry; f: the filters; e, p, K, a: the presets; r: again.
     pub fn key(&mut self, k: KeyEvent) -> Act {
+        let base = JournalQuery { lines: self.q.lines, ..Default::default() };
+        // the presets before the table's keys (k would move up a row)
+        match k.code {
+            KeyCode::Char('e') => return self.set(JournalQuery { boot: true, priority: Some(3), ..base }),
+            KeyCode::Char('p') => return self.set(JournalQuery { boot_back: Some(1), priority: Some(3), ..base }),
+            KeyCode::Char('K') => return self.set(JournalQuery { boot: true, kernel: true, ..base }),
+            KeyCode::Char('a') => return self.set(JournalQuery { boot: true, ..base }),
+            _ => {}
+        }
         if self.table.nav(k.code) {
             return Act::None;
         }
-        let base = JournalQuery { lines: self.q.lines, ..Default::default() };
         match k.code {
             KeyCode::Enter => {
                 let Some(e) = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| self.entries.get(i)) else { return Act::None };
@@ -167,13 +179,9 @@ impl Journal {
                     Err(err) => Act::warn(err),
                 }
             }
-            KeyCode::Char('e') => self.set(JournalQuery { boot: true, priority: Some(3), ..base }),
-            KeyCode::Char('p') => self.set(JournalQuery { boot_back: Some(1), priority: Some(3), ..base }),
-            KeyCode::Char('k') => self.set(JournalQuery { boot: true, kernel: true, ..base }),
-            KeyCode::Char('a') => self.set(JournalQuery { boot: true, ..base }),
             KeyCode::Char('r') => {
                 self.load();
-                Act::None
+                Act::info(format!("journal: reading {} again", self.describe()))
             }
             KeyCode::Char('f') => {
                 let q = &self.q;
@@ -235,7 +243,7 @@ impl Journal {
 
     /// The keys.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "every field"), ("f", "filters"), ("e", "errors this boot"), ("p", "errors previous boot"), ("k", "kernel"), ("a", "everything"), ("r", "again")]
+        vec![("Enter", "every field"), ("f", "filters"), ("e", "errors this boot"), ("p", "errors previous boot"), ("K", "kernel"), ("a", "everything"), ("r", "again")]
     }
 }
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! A new scheduled job: a systemd timer with its service, or a cron.d entry.
 //!
 //! | Kind | Files | Schedule | Reference |
@@ -15,8 +18,11 @@ pub const PRESETS: [&str; 5] = ["hourly", "daily", "weekly", "monthly", "custom"
 /// A job as the form gives it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Job {
+    /// The unit name and the cron.d file name (see `valid_name`).
     pub name: String,
+    /// The command line, run through `/bin/sh -c`.
     pub command: String,
+    /// The account it runs as.
     pub user: String,
     /// One of PRESETS.
     pub preset: String,

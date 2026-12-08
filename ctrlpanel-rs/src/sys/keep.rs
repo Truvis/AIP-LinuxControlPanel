@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The keep timer for changes that can cut off the session making them (network interfaces,
 //! firewall rules, remote-access settings): a transient systemd timer, started before the
 //! change, that undoes it by itself after [`SECS`] seconds unless the change is kept (k in the

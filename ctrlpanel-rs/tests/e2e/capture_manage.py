@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Screens for accounts, fstab, packages and firewall rules: drive the panel in a
 pseudo-terminal inside the Ubuntu 24.04 test container (bc's .deb in apt's cache, ufw
 installed), save the raw output of each screen for render.py on the host, and run the matching

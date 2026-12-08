@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Users and authentication: accounts, privileged groups, sudo rules, SSH keys, logins and
 //! failed SSH logins. Accounts can be added, deleted, locked and unlocked, their groups and
 //! shell changed; groups added and deleted.
@@ -15,7 +18,29 @@ use crate::sys::users::{self, Account, Failed, Group};
 use crate::ui::*;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 6] = ["Accounts", "Groups", "sudo rules", "SSH keys", "Recent logins", "Failed logins"];
+const SUBS: [&str; 7] = ["Accounts", "Groups", "sudo rules", "SSH keys", "Recent logins", "Failed logins", "Login environment"];
+/// The files every login reads.
+const LOGIN: usize = 6;
+
+/// What a login reads, and what each file is for.
+fn login_files() -> Vec<(String, &'static str)> {
+    let mut v: Vec<(String, &'static str)> = vec![
+        ("/etc/environment".into(), "variables for every login (KEY=value, no shell syntax)"),
+        ("/etc/security/limits.conf".into(), "per-user limits: open files, processes, core size (pam_limits)"),
+        ("/etc/login.defs".into(), "defaults for new accounts: password aging, UID range, umask"),
+        ("/etc/shells".into(), "the login shells accounts may have"),
+        ("/etc/issue".into(), "shown before a console login"),
+        ("/etc/issue.net".into(), "shown before an SSH login, when sshd's Banner names it"),
+        ("/etc/motd".into(), "shown after a login"),
+        ("/etc/default/locale".into(), "the system language and formats (localectl set-locale writes it)"),
+    ];
+    for (dir, ext, what) in [("/etc/security/limits.d", ".conf", "more per-user limits"), ("/etc/profile.d", ".sh", "run by login shells (sh, bash)")] {
+        let mut f: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path().to_string_lossy().into_owned()).filter(|p| p.ends_with(ext)).collect();
+        f.sort();
+        v.extend(f.into_iter().map(|p| (p, what)));
+    }
+    v
+}
 
 /// Everything the section shows, loaded together in the background.
 struct Data {
@@ -62,7 +87,7 @@ pub struct Users {
 impl Users {
     /// Whether the current sub-view is a table (else a text pane).
     fn is_table(&self) -> bool {
-        matches!(self.sub, 0 | 1 | 3 | 5)
+        matches!(self.sub, 0 | 1 | 3 | 5 | LOGIN)
     }
 
     /// Refill the current sub-view from the loaded data.
@@ -98,6 +123,16 @@ impl Users {
                 Ok(v) => self.table.set_rows(v.iter().map(|f| TRow::new(f.source.clone(), vec![f.source.clone(), f.count.to_string(), f.users.join(", "), f.last.clone()]).color(1, if f.count > 20 { RED } else { YELLOW })).collect()),
                 Err(e) => self.table.set_rows(vec![TRow::new("err", vec![e.clone()]).color(0, RED)]),
             },
+            LOGIN => self.table.set_rows(
+                login_files()
+                    .into_iter()
+                    .map(|(p, what)| {
+                        let m = std::fs::metadata(&p).ok();
+                        let size = m.as_ref().map_or("missing".into(), |m| crate::util::fmt_bytes(m.len()));
+                        TRow::new(p.clone(), vec![p, size, what.to_string()]).color(1, if m.is_some() { FG } else { DIM })
+                    })
+                    .collect(),
+            ),
             2 => self.text.set(crate::views::plain(&d.sudo, FG)),
             3 => {
                 // a row per key; the key is the file and the fingerprint, so x knows which to remove
@@ -200,6 +235,7 @@ impl View for Users {
                 &[Constraint::Length(14), Constraint::Length(20), Constraint::Length(52), Constraint::Length(24), Constraint::Length(24), Constraint::Min(20)],
                 true,
             ),
+            LOGIN => self.table.render(f, body, "What every login reads (Enter: show · e: edit · n: new limits or profile.d file)", &["FILE", "SIZE", "WHAT IT IS FOR"], &[Constraint::Length(40), Constraint::Length(10), Constraint::Min(30)], true),
             5 => self.table.render(f, body, &format!("{title} (SSH, last 24 hours)"), &["SOURCE", "ATTEMPTS", "USERS TRIED", "LAST"], &[Constraint::Length(40), Constraint::Length(9), Constraint::Min(20), Constraint::Length(26)], true),
             _ => self.text.render(f, body, &title, true),
         }
@@ -241,6 +277,26 @@ impl View for Users {
                 let me = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
                 aging::plan(&user, &cur_cmp, &new, force, today, &me)
             }
+            "loginfile" => {
+                let name = get(1).trim().to_string();
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                    return Err("Name: letters, digits, - and _".into());
+                }
+                let (path, tmpl) = if get(0) == "limits" {
+                    (format!("/etc/security/limits.d/{name}.conf"), "# limits.conf(5): DOMAIN TYPE ITEM VALUE (applies at the next login)
+# @developers  soft  nofile  65536
+# *            hard  core    0
+")
+                } else {
+                    (format!("/etc/profile.d/{name}.sh"), "# Run by login shells (sh, bash) for every user
+# export EDITOR=vim
+")
+                };
+                if std::path::Path::new(&path).exists() {
+                    return Err(format!("{path} already exists: e edits it"));
+                }
+                return Ok(Act::Edit { path, initial: Some(tmpl.into()) });
+            }
             "sshkey" => {
                 use crate::sys::sshkeys;
                 let user = get(0).trim().to_string();
@@ -281,6 +337,57 @@ impl View for Users {
                 };
                 Act::plan(crate::sys::sshkeys::remove_plan(&user, path, &text, fp, crate::sys::sshkeys::session_key().as_deref()))
             }
+            KeyCode::Char('b') if self.sub == 5 => {
+                if !crate::util::which("fail2ban-client") {
+                    return Act::info("fail2ban isn't installed: nothing bans addresses after failed logins here");
+                }
+                let mut lines = Vec::new();
+                for (jail, ips) in crate::sys::diag::bans() {
+                    lines.push(heading(&format!("{jail}: {} banned", ips.len())));
+                    lines.extend(ips.iter().map(|ip| ratatui::text::Line::from(format!("  {ip}"))));
+                }
+                if lines.is_empty() {
+                    lines.push(ratatui::text::Line::from("fail2ban answers no jails (is it running? systemctl status fail2ban)"));
+                }
+                Act::Detail("fail2ban bans".into(), lines)
+            }
+            KeyCode::Char('u') if self.sub == 5 => {
+                let Some(ip) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
+                let jails: Vec<String> = crate::sys::diag::bans().into_iter().filter(|(_, b)| b.contains(&ip)).map(|(j, _)| j).collect();
+                if jails.is_empty() {
+                    return Act::info(format!("{ip} isn't banned by fail2ban"));
+                }
+                let mut plan: Option<crate::engine::Plan> = None;
+                for j in &jails {
+                    match crate::sys::diag::unban_plan(j, &ip) {
+                        Ok(p) => match &mut plan {
+                            Some(all) => all.steps.extend(p.steps),
+                            None => plan = Some(p),
+                        },
+                        Err(e) => return Act::warn(e),
+                    }
+                }
+                let mut p = plan.unwrap_or_default();
+                p.title = format!("Unban {ip} ({})", jails.join(", "));
+                Act::Confirm(p)
+            }
+            KeyCode::Enter if self.sub == LOGIN => {
+                let Some(p) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
+                match std::fs::read_to_string(&p) {
+                    Ok(t) => Act::Detail(p, crate::views::plain(&t.lines().map(crate::util::sanitize).collect::<Vec<_>>(), FG)),
+                    Err(e) => Act::info(format!("{p}: {e} (e creates it)")),
+                }
+            }
+            KeyCode::Char('e') if self.sub == LOGIN => {
+                let Some(p) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
+                let exists = std::path::Path::new(&p).exists();
+                Act::Edit { path: p, initial: if exists { None } else { Some(String::new()) } }
+            }
+            KeyCode::Char('n') if self.sub == LOGIN => Act::Form {
+                title: " New login file ".into(),
+                tag: "loginfile",
+                fields: vec![Field::choice("Kind", "limits", &["limits", "profile.d"], "limits: /etc/security/limits.d/NAME.conf; profile.d: /etc/profile.d/NAME.sh"), Field::new("Name", "", "letters, digits, - and _")],
+            },
             KeyCode::Char('f') if self.sub == 3 => {
                 let Some(user) = self.table.selected().map(|r| r.cells[0].clone()) else { return Act::None };
                 match crate::sys::sshkeys::owner(&user) {
@@ -418,6 +525,8 @@ impl View for Users {
             1 => vec![("n", "new group"), ("x", "delete"), ("a", "all")],
             2 => vec![("e", "edit /etc/sudoers")],
             3 => vec![("n", "add a key"), ("x", "remove"), ("f", "fix permissions")],
+            LOGIN => vec![("Enter", "show"), ("e", "edit"), ("n", "new limits or profile.d file")],
+            5 => vec![("b", "fail2ban bans"), ("u", "unban this address")],
             _ => vec![],
         }
     }

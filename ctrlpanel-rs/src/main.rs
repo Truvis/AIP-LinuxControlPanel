@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! ctrlpanel: a Linux control panel for the terminal. Manage services, what starts at boot,
 //! logs, network, storage, users, packages and the kernel; audit and harden the system; clean
 //! up disk space. Every change is previewed, backed up, logged and reversible where possible.

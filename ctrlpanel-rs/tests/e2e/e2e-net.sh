@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Interface configuration through each tool, as root in a booted test container with its own
 # network namespace (systemd-nspawn --private-network): veth pairs stand in for network cards.
 #   netplan in front of systemd-networkd (tnp0), systemd-networkd on its own (tnd0),

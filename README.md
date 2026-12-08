@@ -4,13 +4,13 @@
 place and runs every change through a single engine that previews it, validates it, records it
 and can roll it back.
 
-![The Security section: 99 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
+![The Security section: 121 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
 
 | At a glance | |
 |---|---|
 | **Version** | 0.6.0 |
 | **Language** | Rust 2024 edition, Rust 1.88 or newer, [ratatui](https://ratatui.rs) on a patched crossterm |
-| **Runs on** | Linux with systemd (Debian/Ubuntu tested, RHEL family partly tested, Arch untested) |
+| **Runs on** | Linux with systemd (Debian/Ubuntu tested, RHEL family partly tested, Arch command line tested); the command line also in containers without systemd (Debian 11 and 12, Ubuntu 22.04, Rocky 8, Alma 9, CentOS Stream 9, Fedora 41, Amazon Linux 2023, Arch) |
 | **Footprint** | one binary of about 3 MB; no daemon, no agent, no listening port |
 | **Privilege model** | read-only without root; changes need `sudo` |
 | **License** | MIT |
@@ -175,21 +175,25 @@ toggles, the hint bar's keys and every dialog button.
 
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
-| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, who is logged in now (terminal, address, idle time, what runs in the foreground), recent logins, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors | set host name, time zone, NTP; reboot or power off now or at a time (a scheduled one is cancelled by rolling it back); see whether a reboot is required and restart the services still running replaced libraries; click a line to open its section |
-| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors) | TERM, KILL, HUP, freeze and resume, any signal; set priority (nice), scheduling policy, I/O class, CPU affinity, OOM adjustment and the open-files limit, each undone by the old value; open the scripts and files it refers to; "Suspicious only" |
-| 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it |
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, who is logged in now (terminal, address, idle time, what runs in the foreground), recent logins, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors, disk I/O per disk with sparklines, activity (context switches, new processes, running and blocked tasks), language and time sync | set host name, time zone, NTP, language and keyboard layout; reboot or power off now or at a time (a scheduled one is cancelled by rolling it back); see whether a reboot is required and restart the services still running replaced libraries; click a line to open its section |
+| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors). Tree: every process under its parent for triage, with user, age, CPU, memory, listening ports, remote hosts, signs, threads, disk rates, open files and sockets; Enter for everything, including the chain of parents and the raw /proc files | TERM, KILL, HUP, freeze and resume, any signal; set priority (nice), scheduling policy, I/O class, CPU affinity, OOM adjustment and the open-files limit, each undone by the old value; open the scripts and files it refers to; "Suspicious only" |
+| 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it; set resource limits (memory, CPU, tasks, nice, open files) |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters; create a scheduled job as a systemd timer or a cron.d entry |
-| 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one |
-| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept) |
-| 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file |
-| 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions |
+| 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one; Crashes: core dumps with `coredumpctl info` |
+| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections; Tools (ping, route, DNS, TCP port); the process tree limited to processes with sockets | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept); edit /etc/hosts |
+| 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it) |
+| 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; unban an address; edit or add a limits or profile.d file |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key | refresh, upgrade, security-only upgrade, install, remove, hold a package at its version, turn a repository on or off |
-| 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
-| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
+| 0 | Security | 121 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
+| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices) | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
-| + | Tuning | common kernel settings with the value now, the default and what each does; suggestions for this machine, each citing the software's own advice; profiles (tuned's, kernel defaults, your own) | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
+| + | Tuning | 84 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
+
+The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying uses the terminal's
+clipboard, also over SSH). Ten colour themes, two of them with drawn neon and starship-console
+backgrounds, and an Auto setting that switches between a day and a night theme by the clock.
 
 Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
@@ -376,25 +380,29 @@ The changes that can cut off your own session get extra guards:
 
 ### The hardening audit
 
-The audit comes first; fixing is a separate, explicit step. Each of the 99 checks reports PASS,
+The audit comes first; fixing is a separate, explicit step. Each of the 121 checks reports PASS,
 FAIL, WARN (correct now but not pinned for the next boot, or the reverse), INFO, N/A (with the
 reason) or ERROR (couldn't tell, usually needs root). The score weights high, medium and low
 severity 3:2:1, and a warning counts half.
 
 | Area | Checks | Examples |
 |---|---:|---|
-| SSH server | 20 | root login, empty passwords, X11 forwarding, ciphers/MACs/KEX against CIS lists (post-quantum `mlkem768x25519` kept), host key permissions |
-| Kernel | 16 | `kptr_restrict`, Yama ptrace scope, unprivileged eBPF, kexec, TIOCSTI, AppArmor or SELinux |
-| Network stack | 11 | forwarding, ICMP redirects, source routing, reverse-path filtering, SYN cookies, IPv6 router advertisements |
-| Kernel modules | 9 | rare filesystems and protocols, USB storage, autoload helper, modprobe.d hooks, hidden modules |
-| File permissions | 9 | `/etc/passwd`, `/etc/shadow`, cron directories, world-writable files, setuid inventory |
-| Accounts and login | 9 | empty passwords, extra UID 0, password aging, umask, `TMOUT`, system account shells |
+| SSH server | 24 | root login, empty passwords, X11 and all forwarding, PAM, an access list, a banner, ciphers/MACs/KEX against CIS lists (post-quantum `mlkem768x25519` kept), host key permissions |
+| Kernel | 18 | `kptr_restrict`, Yama ptrace scope, unprivileged eBPF, kexec, TIOCSTI, SysRq, `mmap_min_addr`, AppArmor or SELinux |
+| Network stack | 15 | forwarding, ICMP redirects, source routing, reverse-path filtering, SYN cookies, IPv6 router advertisements, ARP filtering, `route_localnet`, RFC 1337 |
+| Accounts and login | 14 | account lockout (pam_faillock), password quality and history, no `nullok`, sudo without a password, sudo timeout, su limited to an empty group, password aging, umask, `TMOUT` |
+| Kernel modules and devices | 10 | rare filesystems and protocols, USB storage, USBGuard, autoload helper, modprobe.d hooks, hidden modules |
+| File permissions | 10 | `/etc/passwd`, `/etc/shadow`, cron directories, cron and at allow lists, world-writable files, setuid inventory |
 | Services | 7 | host firewall active, Avahi, CUPS, rpcbind, SNMP, legacy clear-text servers, time sync |
-| Loader and rootkit indicators | 6 | `/etc/ld.so.preload`, `LD_PRELOAD` in settings and sudo, library search path, hidden processes |
-| Logging and audit | 5 | auditd running, audit rules, persistent journal, sudo log |
+| Integrity, loader and rootkit indicators | 7 | AIDE, `/etc/ld.so.preload`, `LD_PRELOAD` in settings and sudo, library search path, hidden processes |
+| Logging and audit | 6 | auditd running, auditd's disk-full actions and boot auditing, the CIS 6.2.3 audit rule groups, persistent journal, sudo log |
+| Mounts | 5 | `/tmp`, `/dev/shm`, `/var/tmp`, `/home`, `/var` and `/var/log` options |
 | Updates | 3 | automatic security updates, pending security updates, crypto policy not LEGACY |
-| Mounts | 2 | `/dev/shm` options, `/tmp` |
 | Boot | 2 | GRUB password, `grub.cfg` permissions |
+
+The newest checks come from a survey of professional practice: CIS Benchmarks, the DISA STIGs,
+ANSSI-BP-028, Lynis and the vendors' own production notes. Tuning grew the same way (per-disk
+I/O schedulers, connection tracking, MongoDB, Elasticsearch, zswap and zram).
 
 Things that make it accurate rather than noisy:
 
@@ -491,7 +499,7 @@ systemd-nspawn, with demo entries created for the capture). The full sets are in
 
 ### Colour themes
 
-The eight themes (Settings, `,`, or `T` to cycle), each with a process's details open. Captured
+The first eight themes (Settings, `,`, or `T` to cycle; Neon and Starship came later), each with a process's details open. Captured
 with `--dry-run` in a pseudo-terminal rather than the test containers.
 
 ![The eight colour themes](ctrlpanel-rs/screenshots/themes.png)
@@ -529,7 +537,7 @@ account.
 
 <table>
 <tr>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/11-tuning-settings.png" alt="Tuning settings"><br><b>Tuning, settings.</b> 66 kernel and sysfs settings with their defaults and what each does.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/11-tuning-settings.png" alt="Tuning settings"><br><b>Tuning, settings</b> (an earlier build; now 84 kernel, sysfs and per-disk settings) with their defaults and what each does.</td>
 <td width="33%"><img src="ctrlpanel-rs/screenshots/v07/12-tuning-suggestions.png" alt="Tuning suggestions"><br><b>Tuning, suggestions,</b> from what runs here and the hardware.</td>
 <td width="33%"><img src="ctrlpanel-rs/screenshots/v07/13-tuning-profiles.png" alt="Tuning profiles"><br><b>Tuning, profiles.</b> 15 built in, yours saved beside them.</td>
 </tr>
@@ -741,11 +749,11 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Processes: `p`, `z`/`c`, `s` | priority, CPUs and limits; freeze and resume; send any signal |
 | Services: `u`, `o` | edit the unit file, or its override drop-in |
 | Users: `p`, `e`, `F`; SSH keys: `n`, `x`, `f` | password, aging and expiry, reset failed logins; add, remove a key, fix permissions |
-| Logs > Journal: `f`, `e`, `p`, `k`, `a` | filters; errors this boot, errors in the previous boot, kernel, everything |
+| Logs > Journal: `f`, `e`, `p`, `K`, `a` | filters; errors this boot, errors in the previous boot, kernel, everything |
 | Startup > Scheduled: `n` | a new job (systemd timer or cron) |
 | Packages: `h` (Installed), `t`, `e` (Sources) | hold or release; a repository on or off, edit its file |
 | Security > Certificates: `n`, `x`; Access control: Enter, `m`, `c`, `e` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce |
-| Storage > Volumes and swap: `g`, `n` | grow a logical volume, add a swap file |
+| Storage > Volumes and swap: `e`, `n` | extend a logical volume, add a swap file |
 | `*` (Containers): `s`/`x`/`r`, `l`, `p`, `D` | start, stop, restart; logs; restart policy; delete a stopped one |
 
 ## Platform support
@@ -754,19 +762,21 @@ checks, or `preload`/`modules` found an alert. Every option is in
 |---|---|
 | Debian, Ubuntu, Proxmox VE | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261) |
 | RHEL, Rocky, Alma, Fedora, Amazon Linux | **Partly tested** on AlmaLinux 9.9 and 10.3; dnf, firewalld, crypto policies, auditd and grubby are implemented from upstream docs and unit-tested only |
-| Arch, CachyOS | **Untested**, implemented from upstream docs |
+| Arch, CachyOS | **Command line tested** in an Arch container; the full panel on real Arch is untested |
 | Other Linux | views work; package and some hardening features report "unsupported" |
 
 Linux only (it reads `/proc`, `/sys` and systemd); building for another OS is a compile error.
-Only x86-64 has been built and run. The header shows "untested" or "partly tested" on those
+Only x86-64 has been built and run. `tests/e2e/compat.sh` runs the command-line matrix (as
+root and unprivileged) and the panel fuzzer in Debian 11 and 12, Ubuntu 22.04, Rocky 8,
+AlmaLinux 9, CentOS Stream 9, Fedora 41, Amazon Linux 2023 and Arch containers; all pass. The header shows "untested" or "partly tested" on those
 families. With systemd older than about version 240, some views have less detail.
 
 ### Tests
 
-- `cargo test`: 125 unit tests (124 run by default; `sys::modules::real_tree` needs
+- `cargo test`: 210 unit tests (209 run by default; `sys::modules::real_tree` needs
   `CTRLPANEL_KROOT` pointing at a real module tree). Whole plans run inside a temporary root
   directory with scripted command output, so apply and rollback are tested without touching the
-  build machine. Verified on this commit with Rust 1.97: 124 passed, 0 failed, 1 ignored.
+  build machine. Verified on this commit with Rust 1.97: 209 passed, 0 failed, 1 ignored.
 - `src/fuzz_tests.rs`: randomized parser, reader and plan tests.
 - `src/doc_tests.rs`: the man page, completions, `OPTIONS.md` and package versions checked
   against `--help` and `Cargo.toml`.
@@ -780,7 +790,9 @@ families. With systemd older than about version 240, some views have less detail
 The short version; the full list is in
 [`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md#blind-spots-and-limits).
 
-- **PAM is not audited or changed** (faillock, password quality, pam_wheel).
+- **PAM** is audited (lockout, password quality, su) and changed only through pam-auth-update,
+  authselect and the modules' settings files; password history and `nullok` are reported, not
+  changed.
 - **sshd `Match` blocks** are not evaluated (`sshd -T` without `-C` shows global settings).
 - **Syscall-hooking kernel rootkits** can hide from every check here; the loader and module views,
   the process signs and the Startup marks raise the cost of hiding, they don't prove absence. A
@@ -813,7 +825,7 @@ The short version; the full list is in
     │   ├── app.rs, ui.rs      TUI shell, dialogs, keep-or-revert, theme, tables
     │   ├── views/             one file per section
     │   ├── engine.rs          plans, preview and diff, apply with backups, rollback, audit log, lock
-    │   ├── security/          the 99 checks, their fixes, and tests
+    │   ├── security/          the 121 checks, their fixes, and tests
     │   ├── sys/               read-only collectors and plan builders (startup/, apps, preload, modules ...)
     │   ├── cleanup.rs, editor.rs, distro.rs, fsys.rs, util.rs
     │   └── doc_tests.rs, fuzz_tests.rs

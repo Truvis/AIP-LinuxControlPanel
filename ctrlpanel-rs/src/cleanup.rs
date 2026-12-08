@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Clean-ups that reclaim disk space with the distribution's own tools: the package cache,
 //! unused packages, old kernels, the journal, aged temporary files, container leftovers and
 //! old snap revisions. Every task first estimates what it would free and lists the
@@ -301,6 +304,8 @@ fn est_journal_size() -> Estimate {
         return Estimate::unavailable("no systemd journal");
     }
     let usage = run(&["journalctl", "--disk-usage"]);
+    // the line reads "Archived and active journals take up 1.2G in the file system.": the size
+    // sits between "take up " and " in "
     let total_s = usage.out.split("take up ").nth(1).and_then(|s| s.split(" in ").next()).unwrap_or("").to_string();
     match parse_size(&total_s) {
         Some(total) if total > JOURNAL_CAP => Estimate::some(Some(total - JOURNAL_CAP), format!("journal uses {total_s}; vacuum to 500 MB"), vec![]),
@@ -329,6 +334,7 @@ pub fn dpkg_rc() -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// Settings files that removed Debian packages left behind (dpkg state rc), and their size.
 fn est_dpkg_configs(f: Family) -> Estimate {
     if f != Family::Debian || !which("dpkg-query") {
         return Estimate::unavailable("Debian and Ubuntu only (dpkg)");
@@ -342,6 +348,8 @@ fn est_dpkg_configs(f: Family) -> Estimate {
     Estimate::some(Some(bytes), format!("{} removed package(s) with settings left", v.len()), items)
 }
 
+/// Runtimes and extensions no installed Flatpak app uses; no size, as flatpak has no dry run
+/// for --unused.
 fn est_flatpak() -> Estimate {
     if !which("flatpak") {
         return Estimate::unavailable("flatpak not installed");
@@ -395,6 +403,7 @@ fn user_targets(id: &str) -> Vec<(String, String, u64)> {
     v
 }
 
+/// What per-user task `id` would empty, summed over every user's home.
 fn est_user_dirs(id: &str) -> Estimate {
     let v = user_targets(id);
     if v.is_empty() {
@@ -525,6 +534,8 @@ fn snap_disabled() -> Vec<(String, String)> {
         .out
         .lines()
         .skip(1)
+        // columns: Name Version Rev Tracking Publisher Notes; Notes is a comma list ("disabled",
+        // "base,disabled")
         .filter(|l| l.split_whitespace().last().is_some_and(|n| n.split(',').any(|x| x == "disabled")))
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
