@@ -40,6 +40,8 @@ pub mod aging;
 pub mod certs;
 // A new scheduled job: a systemd timer or a cron.d entry.
 pub mod schedule;
+// Repositories (on, off) and package holds.
+pub mod repos;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

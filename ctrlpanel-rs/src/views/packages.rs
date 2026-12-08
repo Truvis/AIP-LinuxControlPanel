@@ -15,7 +15,9 @@ use crate::sys::packages::{self, Update};
 use crate::ui::*;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 3] = ["Updates", "Installed", "Search"];
+const SUBS: [&str; 4] = ["Updates", "Installed", "Search", "Sources"];
+/// The repositories tab.
+const SOURCES: usize = 3;
 
 /// The Packages section.
 pub struct Packages {
@@ -39,6 +41,10 @@ pub struct Packages {
     data_found: Result<Vec<(String, String)>, String>,
     /// The last search term.
     term: String,
+    /// The repositories, read when Sources is shown.
+    repos: Vec<crate::sys::repos::Repo>,
+    /// Packages held at their version, read with the installed list.
+    holds: Vec<String>,
 }
 
 impl Packages {
@@ -59,9 +65,25 @@ impl Packages {
             }
         } else if self.sub == 1 {
             match &self.data_installed {
-                Ok(v) => v.iter().map(|(n, ver)| TRow::new(n.clone(), vec![n.clone(), ver.clone()])).collect(),
+                Ok(v) => v
+                    .iter()
+                    .map(|(n, ver)| {
+                        let held = self.holds.iter().any(|h| h == n || h.starts_with(&format!("{n}-")) || h.starts_with(&format!("{n}:")));
+                        TRow::new(n.clone(), vec![n.clone(), ver.clone(), if held { "held".into() } else { String::new() }]).color(2, YELLOW)
+                    })
+                    .collect(),
                 Err(e) => err(e),
             }
+        } else if self.sub == SOURCES {
+            self.repos
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    TRow::new(i.to_string(), vec![if r.enabled { "on".into() } else { "off".into() }, r.uri.clone(), r.suites.clone(), r.components.clone(), r.kind.clone(), r.key.lines().next().unwrap_or("").to_string(), r.file.clone()])
+                        .color(0, if r.enabled { GREEN } else { DIM })
+                        .color(5, if r.key.starts_with("any trusted") || r.key.starts_with("none") { YELLOW } else { FG })
+                })
+                .collect()
         } else {
             let have: std::collections::HashSet<&str> = self.data_installed.as_ref().map(|v| v.iter().map(|(n, _)| n.as_str()).collect()).unwrap_or_default();
             match &self.data_found {
@@ -128,7 +150,7 @@ impl View for Packages {
         }
         if let Some(r) = self.installed.poll() {
             self.data_installed = r;
-            if self.sub >= 1 {
+            if self.sub == 1 || self.sub == 2 {
                 self.rebuild();
             }
         }
@@ -143,9 +165,18 @@ impl View for Packages {
         } else if self.sub == 0 {
             let title = if self.updates.busy() { format!("Pending updates {} (from cached metadata; r refreshes)", spinner()) } else { "Pending updates (from cached metadata; r refreshes)".into() };
             self.table.render(f, body, &title, &["PACKAGE", "INSTALLED", "AVAILABLE", ""], &[Constraint::Min(24), Constraint::Length(28), Constraint::Length(28), Constraint::Length(9)], true);
+        } else if self.sub == SOURCES {
+            self.table.render(
+                f,
+                body,
+                "Sources: every repository the package manager reads (t: on/off · e: edit its file)",
+                &["", "URI", "SUITES / NAME", "COMPONENTS", "TYPE", "SIGNED BY", "FILE"],
+                &[Constraint::Length(4), Constraint::Length(40), Constraint::Length(28), Constraint::Length(26), Constraint::Length(8), Constraint::Length(36), Constraint::Min(20)],
+                true,
+            );
         } else {
-            let title = if self.installed.busy() { format!("Installed {}", spinner()) } else { "Installed".into() };
-            self.table.render(f, body, &title, &["PACKAGE", "VERSION"], &[Constraint::Percentage(50), Constraint::Percentage(50)], true);
+            let title = if self.installed.busy() { format!("Installed {}", spinner()) } else { "Installed (h: hold or release)".into() };
+            self.table.render(f, body, &title, &["PACKAGE", "VERSION", ""], &[Constraint::Percentage(45), Constraint::Percentage(45), Constraint::Length(6)], true);
         }
     }
 
@@ -173,7 +204,22 @@ impl View for Packages {
                 }
                 None => Act::None,
             },
-            KeyCode::Char('x') if self.sub >= 1 => match self.table.selected() {
+            KeyCode::Char('h') if self.sub == 1 => match self.table.selected() {
+                Some(r) => {
+                    let held = r.cells.get(2).is_some_and(|c| c == "held");
+                    Act::plan(crate::sys::repos::hold_plan(sh.distro.family, &r.key, !held))
+                }
+                None => Act::None,
+            },
+            KeyCode::Char('t') if self.sub == SOURCES => match self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| self.repos.get(i)) {
+                Some(r) => Act::plan(crate::sys::repos::toggle_plan(r, !r.enabled)),
+                None => Act::None,
+            },
+            KeyCode::Char('e') if self.sub == SOURCES => match self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| self.repos.get(i)) {
+                Some(r) => Act::Edit { path: r.file.clone(), initial: None },
+                None => Act::None,
+            },
+            KeyCode::Char('x') if self.sub == 1 || self.sub == 2 => match self.table.selected() {
                 Some(r) => {
                     let (family, pkg) = (sh.distro.family, r.key.clone());
                     Act::Prepare { title: format!("Remove {pkg}"), job: Box::new(move || manage::remove(&Ctx::system(family), &pkg)) }
@@ -202,11 +248,23 @@ impl View for Packages {
 
     /// After a change: list updates and installed packages again.
     fn applied(&mut self, sh: &Shared) {
+        self.repos = crate::sys::repos::all(sh.distro.family);
+        self.holds = crate::sys::repos::holds(sh.distro.family);
+        if self.sub == SOURCES {
+            self.rebuild();
+        }
         self.activate(sh);
         let f = sh.distro.family;
         if !self.installed.busy() {
             self.installed.start(move || packages::installed(f));
         }
+    }
+
+    /// A repository file edited: written, and read at the next refresh.
+    fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
+        let mut p = crate::sys::confedit::plan(path, &content, existed);
+        p.notes.push("the package lists change at the next refresh (r in Packages)".into());
+        Act::Confirm(p)
     }
 
     /// The tabs.
@@ -223,6 +281,12 @@ impl View for Packages {
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.sub = i;
         self.table = TableView::default();
+        if i == SOURCES {
+            self.repos = crate::sys::repos::all(sh.distro.family);
+        }
+        if i == 1 {
+            self.holds = crate::sys::repos::holds(sh.distro.family);
+        }
         if self.sub == 1 && self.data_installed.as_ref().map_or(true, |v| v.is_empty()) {
             let f = sh.distro.family;
             self.installed.start(move || packages::installed(f));
@@ -240,7 +304,8 @@ impl View for Packages {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find")],
-            1 => vec![("x", "remove"), ("f", "find")],
+            1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find")],
+            SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
             _ => vec![("f", "find"), ("i", "install"), ("x", "remove")],
         }
     }
@@ -263,6 +328,6 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new() }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), holds: Vec::new() }
     }
 }
