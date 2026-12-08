@@ -49,6 +49,15 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `rollback ID` | Undo one change | `--yes`, `--dry-run` | yes |
 | `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
 
+### System profiles
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `profile list` | The profiles saved in `/etc/ctrlpanel/system-profiles` | | no |
+| `profile show FILE` | What a profile holds (its JSON) | | no |
+| `profile export NAME [AREA...]` | Save areas of this machine's configuration (tuning, checks, modules, holds, limits, firewall; all by default) as `/etc/ctrlpanel/system-profiles/NAME.json`; also Settings > System profile | `--yes`, `--dry-run` | yes |
+| `profile load FILE [firewall]` | Bring this machine to the profile as one change (tuning set, failing checks fixed, modules blocked, holds, limits); `firewall` loads its firewall rules as a change that waits to be kept | `--yes`, `--dry-run` | yes |
+
 ### Reports
 
 | Command | What it does | Options | Root |

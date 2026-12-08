@@ -61,6 +61,27 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 Undo a recorded change.
 .B latest
 is the newest change that can still be undone.
+.SS System profiles
+.TP
+.B profile list
+The profiles saved in
+.IR /etc/ctrlpanel/system\-profiles .
+.TP
+.BI "profile show" " FILE"
+What a profile holds.
+.TP
+.BI "profile export" " NAME" "\fR [\fIAREA\fP...]"
+Save areas of this machine's configuration as a profile (JSON, mode 0640): tuning (values that
+differ from the defaults), checks (the hardening checks that pass here), modules (blocked by
+ctrlpanel), holds, limits (service resource limits), firewall; all of them by default.
+Also in Settings, System profile.
+.TP
+.BI "profile load" " FILE" "\fR [" firewall "\fR]"
+Bring this machine to a profile as one previewed change that rolls back as one: tuning values set,
+failing checks fixed, modules blocked, holds added, limits written; what already matches is
+left out and what this machine lacks is noted.
+.B firewall
+loads its firewall rules instead, as a change that waits to be kept.
 .SS Reports
 .TP
 .BR report " [" full | summary | security | firewall | network | users | services | packages | storage | certificates | modules | tuning ]

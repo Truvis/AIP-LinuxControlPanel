@@ -21,6 +21,8 @@ mod app;
 mod cleanup;
 // Markdown reports: the full snapshot and each section on its own.
 mod report;
+// System profiles: areas of the configuration exported to a file, and loaded as one change.
+mod sysprofile;
 // Editing a file in the user's editor, the way sudoedit does it.
 mod editor;
 // The inline editor's text buffer (cursor, keys, scrolling).
@@ -76,6 +78,13 @@ USAGE
   ctrlpanel report [full|summary|security|firewall|network|users|services|packages|storage|certificates|modules|tuning]
                                               a Markdown report of the machine, or one section of it,
                                               on standard output (diagrams in Mermaid)
+  ctrlpanel profile list                      saved system profiles (/etc/ctrlpanel/system-profiles)
+  ctrlpanel profile show FILE                 what a profile holds
+  ctrlpanel profile export NAME [AREA...]     save areas of this machine's configuration as a profile:
+                                              tuning, checks, modules, holds, limits, firewall (all by
+                                              default)
+  ctrlpanel profile load FILE [firewall]      bring this machine to a profile as one change; firewall:
+                                              its firewall rules, as a change that waits to be kept
   ctrlpanel tune [--json]                     kernel settings: the value now, the default, what boot sets
   ctrlpanel tune suggest [--json]             suggestions for this machine, with the evidence and the advice
   ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change
@@ -330,6 +339,7 @@ fn main() -> ExitCode {
             }
         },
         Some("tune") => tune_cmd(&d, rest, &o),
+        Some("profile") => profile_cmd(&d, rest, &o),
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
         Some("modules") => modules_cmd(&d, rest, &o),
@@ -729,6 +739,66 @@ fn clean(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             eprintln!("unknown cleanup command {x}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// System profiles: list, show, export areas to a file, load one as a change.
+fn profile_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    let fail = |m: String| {
+        eprintln!("{m}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
+    let changes = matches!(rest.first().map(String::as_str), Some("export" | "load"));
+    if changes && !util::is_root() && !o.dry {
+        return fail("exporting and loading profiles need root (or --dry-run to preview)".into());
+    }
+    match rest.first().map(String::as_str) {
+        Some("list") => {
+            let l = sysprofile::list(sysprofile::DIR);
+            if l.is_empty() {
+                println!("no profiles in {}; save one with: ctrlpanel profile export NAME", sysprofile::DIR);
+            }
+            for (path, p) in l {
+                println!("{:<24} from {:<20} {}  {}", p.name, p.host, p.created, path);
+            }
+            ExitCode::SUCCESS
+        }
+        Some("show") => match sysprofile::read(&arg(1)) {
+            Ok(p) => {
+                println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        Some("export") => {
+            let name = arg(1);
+            let areas: Vec<&str> = if rest.len() > 2 { rest[2..].iter().map(String::as_str).collect() } else { sysprofile::AREAS.iter().map(|a| a.0).collect() };
+            if let Some(bad) = areas.iter().find(|a| !sysprofile::AREAS.iter().any(|x| x.0 == **a)) {
+                return fail(format!("unknown area {}: {}", util::sanitize(bad), sysprofile::AREAS.iter().map(|a| a.0).collect::<Vec<_>>().join(", ")));
+            }
+            match sysprofile::export(&ctx, d.family, &name, &areas).and_then(|p| sysprofile::export_plan(&p, &format!("{}/{name}.json", sysprofile::DIR))) {
+                Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+                Err(e) => fail(e),
+            }
+        }
+        Some("load") => {
+            let p = match sysprofile::read(&arg(1)) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
+            let plan = match rest.get(2).map(String::as_str) {
+                Some("firewall") => sysprofile::firewall_plan(&ctx, &p),
+                Some(x) => return fail(format!("unexpected argument {}: the only option is firewall", util::sanitize(x))),
+                None => sysprofile::load_plan(&ctx, d.family, &p),
+            };
+            match plan {
+                Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+                Err(e) => fail(e),
+            }
+        }
+        _ => fail("usage: ctrlpanel profile list | show FILE | export NAME [AREA...] | load FILE [firewall]".into()),
     }
 }
 

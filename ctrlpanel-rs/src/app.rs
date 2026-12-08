@@ -409,6 +409,11 @@ const REPORT_LABEL: &str = " ▤ Report ";
 /// The tag of the Report form, which the App answers itself.
 const REPORT_TAG: &str = "report";
 
+/// The tag of the Export profile form, which the App answers itself.
+const PROFILE_EXPORT_TAG: &str = "profile-export";
+/// The tag of the Load profile form, which the App answers itself.
+const PROFILE_LOAD_TAG: &str = "profile-load";
+
 /// What background work brings back: a plan to preview, or a message.
 enum Ready {
     /// A plan, previewed next.
@@ -1714,6 +1719,36 @@ impl App {
                     // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
                         let values: Vec<String> = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
+                        if tag == PROFILE_EXPORT_TAG {
+                            let name = values.first().cloned().unwrap_or_default();
+                            let areas: Vec<&'static str> = crate::sysprofile::AREAS.iter().enumerate().filter(|(i, _)| values.get(i + 1).is_some_and(|v| v == "yes")).map(|(_, a)| a.0).collect();
+                            let fam = self.sh.distro.family;
+                            let a = Act::Prepare {
+                                title: format!("Exporting system profile {name}"),
+                                job: Box::new(move || {
+                                    let ctx = crate::security::Ctx::system(fam);
+                                    let p = crate::sysprofile::export(&ctx, fam, &name, &areas)?;
+                                    crate::sysprofile::export_plan(&p, &format!("{}/{name}.json", crate::sysprofile::DIR))
+                                }),
+                            };
+                            self.handle(a);
+                            return;
+                        }
+                        if tag == PROFILE_LOAD_TAG {
+                            let path = values.first().cloned().unwrap_or_default();
+                            let firewall = values.get(1).is_some_and(|v| v.starts_with("firewall"));
+                            let fam = self.sh.distro.family;
+                            let a = Act::Prepare {
+                                title: format!("Loading {path}"),
+                                job: Box::new(move || {
+                                    let ctx = crate::security::Ctx::system(fam);
+                                    let p = crate::sysprofile::read(&path)?;
+                                    if firewall { crate::sysprofile::firewall_plan(&ctx, &p) } else { crate::sysprofile::load_plan(&ctx, fam, &p) }
+                                }),
+                            };
+                            self.handle(a);
+                            return;
+                        }
                         if tag == REPORT_TAG {
                             let section = values.first().map(|v| v.split(':').next().unwrap_or("full").trim().to_string()).unwrap_or_else(|| "full".into());
                             let dir = values.get(1).cloned().filter(|d| d.starts_with('/')).unwrap_or_else(crate::report::default_dir);
@@ -1730,8 +1765,19 @@ impl App {
                         }
                         if tag == SETTINGS_TAG {
                             self.apply_settings(&values);
+                            match values.get(7).map(String::as_str) {
+                                Some("export…") => {
+                                    self.open_profile_export();
+                                    return;
+                                }
+                                Some("load…") => {
+                                    self.open_profile_load();
+                                    return;
+                                }
+                                _ => {}
+                            }
                             // the tools ticked for install: a plan like any other
-                            if values.get(7).is_some_and(|v| v == "yes") {
+                            if values.get(8).is_some_and(|v| v == "yes") {
                                 let a = Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &crate::sys::recommend::missing(self.sh.distro.family)));
                                 self.handle(a);
                             }
@@ -2065,12 +2111,44 @@ impl App {
         // the recommended tools that are missing, offered for install on saving
         let missing = crate::sys::recommend::missing(self.sh.distro.family);
         let mut fields = fields;
+        // system profiles: export areas to a file, or load one (each opens its own form)
+        fields.push(Field::choice("System profile", "keep as is", &["keep as is", "export…", "load…"], "export chosen areas of this machine's configuration to a file, or load one here: previewed, one change"));
         if !missing.is_empty() {
             fields.push(Field::check("Install recommended tools", false, &format!("{} missing ({}): each lets the panel show more; previewed before anything installs", missing.len(), missing.join(", "))));
         }
         self.origin = self.cur;
         self.dropdown = None;
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
+    }
+
+    /// Export a system profile: its name and the areas to put in it.
+    fn open_profile_export(&mut self) {
+        let host: String = crate::util::read("/proc/sys/kernel/hostname").trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let mut fields = vec![Field::new("Name", host, &format!("letters, digits, - and _; saved as {}/NAME.json", crate::sysprofile::DIR))];
+        for (id, what) in crate::sysprofile::AREAS {
+            fields.push(Field::check(&format!("Include {id}"), true, what));
+        }
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(Dialog::Form { title: "Export a system profile".into(), fields, focus: 0, tag: PROFILE_EXPORT_TAG, error: String::new(), edit: false });
+    }
+
+    /// Load a system profile: which file, and what of it.
+    fn open_profile_load(&mut self) {
+        let saved: Vec<String> = crate::sysprofile::list(crate::sysprofile::DIR).into_iter().map(|(p, _)| p).collect();
+        let file = if saved.is_empty() {
+            Field::new("Profile file", "", &format!("the path of a profile (.json); none saved in {} yet", crate::sysprofile::DIR))
+        } else {
+            let refs: Vec<&str> = saved.iter().map(String::as_str).collect();
+            Field::choice("Profile file", refs[0], &refs, &format!("saved in {}; another file: ctrlpanel profile load FILE", crate::sysprofile::DIR))
+        };
+        let fields = vec![
+            file,
+            Field::choice("Load", "settings, checks, modules, holds, limits", &["settings, checks, modules, holds, limits", "firewall rules"], "firewall rules load as their own change, which waits to be kept"),
+        ];
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(Dialog::Form { title: "Load a system profile".into(), fields, focus: 0, tag: PROFILE_LOAD_TAG, error: String::new(), edit: false });
     }
 
     /// The Report form: which section (or the full report) and where to save it.

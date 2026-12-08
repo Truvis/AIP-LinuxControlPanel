@@ -175,6 +175,8 @@ ctrlpanel history [--json]                  list recorded changes
 ctrlpanel cleanup [--json]                  what each clean-up task would free
 ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
 ctrlpanel checks [--markdown]               the check catalog with references
+ctrlpanel profile export NAME [AREA...]     save areas of this machine's configuration as a profile
+ctrlpanel profile load FILE [firewall]      bring a machine to a profile as one reversible change
 ctrlpanel report [SECTION]                  a Markdown report: the full snapshot, or summary, security,
                                             firewall, network, users, services, packages, storage,
                                             certificates, modules or tuning (Mermaid diagrams, usage bars)

@@ -88,7 +88,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report tune service sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -110,6 +110,17 @@ _ctrlpanel() {
                     cand=(run)
                 elif ((n == 2)) && [[ $sub == run ]]; then
                     cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)
+                fi
+                ;;
+            profile)
+                if ((n == 1)); then
+                    cand=(list show export load)
+                elif ((n == 2)) && [[ $sub == show || $sub == load ]]; then
+                    mapfile -t cand < <(compgen -f -X '!*.json' -- "${cur:-/etc/ctrlpanel/system-profiles/}")
+                elif ((n >= 2)) && [[ $sub == export ]] && ((n >= 3)); then
+                    cand=(tuning checks modules holds limits firewall)
+                elif ((n == 3)) && [[ $sub == load ]]; then
+                    cand=(firewall)
                 fi
                 ;;
             report)

@@ -146,6 +146,7 @@ _ctrlpanel() {
         'cleanup:what each clean-up task would free'
         'checks:list every hardening check'
         'report:a Markdown report of the machine or one section'
+        'profile:system profiles: list, show, export, load'
         'tune:kernel settings, suggestions and profiles'
         'service:resource limits of a service'
         'sshkey:authorized SSH keys: list, add, remove, fix'
@@ -182,6 +183,7 @@ _ctrlpanel() {
           _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
+        profile) _arguments $common '1:subcommand:(list show export load)' '2:file or name:_files -g "*.json"' '*:area:(tuning checks modules holds limits firewall)' && ret=0 ;;
         report) _arguments '1:section:(full summary security firewall network users services packages storage certificates modules tuning)' && ret=0 ;;
         sshkey) _arguments $common '--json[JSON output]' '1:user or subcommand:(add remove fix)' '*::argument:' && ret=0 ;;
         ca) _arguments $common '1:subcommand:(trust untrust)' '2:certificate:_files' && ret=0 ;;

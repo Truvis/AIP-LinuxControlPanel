@@ -202,6 +202,12 @@ a Mermaid diagram with each listening port's verdict (reaches it, blocked by a r
 the default policy), accounts and sudo, services, updates, storage bars, certificates, modules
 and tuning. Each section can be written on its own (`ctrlpanel report firewall`).
 
+**System profiles.** Settings > System profile (or `ctrlpanel profile export NAME`) saves chosen
+areas of a machine's configuration to a JSON file: tuning values that differ from the defaults,
+the hardening checks that pass, blocked modules, package holds, service limits and firewall rules.
+Loading one on another machine (`ctrlpanel profile load FILE`) brings it there as one previewed
+change that rolls back as one; the firewall rules load as their own change, which waits to be kept.
+
 Everything in the panel is also scriptable: `ctrlpanel audit`, `report`, `fix`, `rollback`, `history`, `tune`, `service`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
 `--json` and `--dry-run`. See [Quick start](#quick-start).
