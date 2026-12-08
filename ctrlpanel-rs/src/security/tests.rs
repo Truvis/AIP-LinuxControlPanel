@@ -680,3 +680,46 @@ fn bluetooth_where_nothing_uses_it() {
         let _ = std::fs::remove_dir_all(&r.0);
     }
 }
+
+/// KSPP boot options: on from the command line, from /sys, or from the kernel's build config;
+/// an explicit opposite value counts as off.
+#[test]
+fn kspp_boot_options() {
+    let root = tree(
+        "kspp",
+        &[
+            ("/proc/cmdline", "BOOT_IMAGE=/vmlinuz root=/dev/sda1 ro init_on_alloc=0 slab_nomerge\n"),
+            ("/proc/sys/kernel/osrelease", "6.8.0-1\n"),
+            ("/boot/config-6.8.0-1", "CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y\nCONFIG_IOMMU_DEFAULT_DMA_STRICT=y\n# CONFIG_LEGACY_VSYSCALL_NONE is not set\n"),
+            ("/sys/module/page_alloc/parameters/shuffle", "Y\n"),
+        ],
+    );
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let missing: Vec<String> = pro::kspp_missing(&ctx).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(missing, vec!["init_on_alloc=1".to_string(), "vsyscall=none".into()]);
+    let f = evaluate(&ctx, &check("kernel-cmdline-kspp"));
+    assert_eq!(f.status, Status::Warn);
+    assert!(f.items[0].contains("the kernel got init_on_alloc=0"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Logs off the host: an rsyslog forwarding rule passes; nothing fails. NTS: chrony with an nts
+/// source passes, without one warns.
+#[test]
+fn remote_logs_and_nts() {
+    let show = "Id=chronyd.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\n";
+    let units = "systemctl show --property=Id,LoadState,UnitFileState,ActiveState chronyd.service chrony.service";
+    let root = tree("remote", &[("/etc/rsyslog.conf", "*.* @@logs.example.com:514\n"), ("/etc/chrony.conf", "pool 2.pool.ntp.org iburst\nserver time.cloudflare.com iburst nts\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[(units, 0, show)]);
+    let f = evaluate(&ctx, &check("log-remote"));
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    assert!(f.detail.contains("logs.example.com"), "{}", f.detail);
+    assert_eq!(evaluate(&ctx, &check("svc-time-nts")).status, Status::Pass);
+    let bare = tree("remote2", &[("/etc/rsyslog.conf", "*.* /var/log/messages\n"), ("/etc/chrony.conf", "pool 2.pool.ntp.org iburst\n")]);
+    let ctx2 = Ctx::fake(bare.clone(), Family::Rhel, &[(units, 0, show)]);
+    assert_eq!(evaluate(&ctx2, &check("log-remote")).status, Status::Fail);
+    assert_eq!(evaluate(&ctx2, &check("svc-time-nts")).status, Status::Warn);
+    for r in [root, bare] {
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+}

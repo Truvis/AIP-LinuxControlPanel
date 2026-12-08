@@ -1045,6 +1045,179 @@ pub fn bluetooth_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> 
     Ok(plan)
 }
 
+// ------------------------------------------------------------------------------- kernel command line
+
+/// The Kernel Self Protection Project's command-line options that cost little at run time
+/// (kspp.github.io/Recommended_Settings): the parameter, the value it wants (empty for a flag),
+/// the kernel config line that makes it the default without the parameter, a /sys file that
+/// shows it, whether it exists only on x86-64, and what it does. Left out on purpose: nosmt and
+/// slub_debug (slow), init_on_free (costly on allocation-heavy loads) and options too new for
+/// most kernels.
+pub const KSPP_PARAMS: [(&str, &str, &str, &str, bool, &str); 6] = [
+    ("init_on_alloc", "1", "CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y", "", false, "zeroes memory when it is handed out, so old data can't leak through it"),
+    ("slab_nomerge", "", "# CONFIG_SLAB_MERGE_DEFAULT is not set", "", false, "keeps slab caches apart, so a heap overflow can't reach objects of other types"),
+    ("page_alloc.shuffle", "1", "", "/sys/module/page_alloc/parameters/shuffle", false, "randomizes the page allocator's free lists"),
+    ("randomize_kstack_offset", "on", "CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y", "", false, "moves the kernel stack by a random offset on every system call"),
+    ("iommu.strict", "1", "CONFIG_IOMMU_DEFAULT_DMA_STRICT=y", "", false, "takes memory away from devices as soon as it is unmapped"),
+    ("vsyscall", "none", "CONFIG_LEGACY_VSYSCALL_NONE=y", "", true, "removes the fixed-address vsyscall page, a classic exploit gadget"),
+];
+
+/// Each KSPP option that is off: (the parameter to add, why). On when the running kernel got the
+/// parameter, when its /sys file says so, or when the kernel's build makes it the default
+/// (/boot/config-RELEASE). With no build config to read, an option without the parameter counts
+/// as off.
+pub fn kspp_missing(ctx: &Ctx) -> Vec<(String, String)> {
+    let cmdline = ctx.file("/proc/cmdline").unwrap_or_default();
+    let words: Vec<&str> = cmdline.split_whitespace().collect();
+    let release = ctx.file("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
+    let config = ctx.file(&format!("/boot/config-{release}")).unwrap_or_default();
+    let x86 = ctx.is_fake() || std::env::consts::ARCH == "x86_64";
+    let mut out = Vec::new();
+    for (key, want, cfg, sys, x86_only, what) in KSPP_PARAMS {
+        if x86_only && !x86 {
+            continue;
+        }
+        let param = if want.is_empty() { key.to_string() } else { format!("{key}={want}") };
+        let given = words.iter().find(|w| w.split('=').next() == Some(key));
+        let on = match given {
+            Some(w) => want.is_empty() || w.split_once('=').is_some_and(|(_, v)| v == want),
+            None => (!sys.is_empty() && ctx.file(sys).is_some_and(|v| matches!(v.trim(), "Y" | "1"))) || (!cfg.is_empty() && config.lines().any(|l| l.trim() == cfg)),
+        };
+        if !on {
+            let now = given.map(|w| format!(" (the kernel got {w})")).unwrap_or_default();
+            out.push((param, format!("{what}{now}")));
+        }
+    }
+    out
+}
+
+/// KSPP's low-cost boot options. A warning, not a failure: these are a hardening project's
+/// recommendations, not a benchmark's requirements.
+pub fn kspp_cmdline_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("the kernel and its command line belong to the container host");
+    }
+    let missing = kspp_missing(ctx);
+    if missing.is_empty() {
+        return Finding::pass("the kernel runs with KSPP's low-cost hardening options");
+    }
+    Finding::warn(format!("{} of KSPP's low-cost boot options are off", missing.len())).items(missing.into_iter().map(|(p, w)| format!("{p}: {w}")).collect())
+}
+
+/// Add the missing options to the kernel command line with the boot loader's own tool, as
+/// Startup > Boot does. They take effect at the next boot.
+pub fn kspp_cmdline_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let b = crate::sys::startup::boot_info(&ctx.root, ctx.family);
+    let configured = b.cmdline.clone().unwrap_or_default();
+    let params: Vec<String> = kspp_missing(ctx).into_iter().map(|(p, _)| p).filter(|p| !configured.split_whitespace().any(|w| w == p)).collect();
+    if params.is_empty() {
+        return Err("the boot loader already has them: they take effect at the next boot".into());
+    }
+    let refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    let mut plan = crate::sys::startup::params_plan(&ctx.root, ctx.family, &b, &refs, true)?;
+    plan.notes.push("vsyscall=none stops very old programs (static binaries from before glibc 2.14) that call the vsyscall page".into());
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------------------- logs off the host
+
+/// Services that ship logs off the host: the journal's own uploader and common agents.
+const LOG_SHIPPERS: [&str; 18] = [
+    "systemd-journal-upload.service",
+    "vector.service",
+    "fluent-bit.service",
+    "td-agent-bit.service",
+    "fluentd.service",
+    "td-agent.service",
+    "filebeat.service",
+    "elastic-agent.service",
+    "SplunkForwarder.service",
+    "otelcol.service",
+    "otelcol-contrib.service",
+    "wazuh-agent.service",
+    "nxlog.service",
+    "google-cloud-ops-agent.service",
+    "amazon-cloudwatch-agent.service",
+    "datadog-agent.service",
+    "promtail.service",
+    "alloy.service",
+];
+
+/// Logs leave the host: an rsyslog or syslog-ng rule with a network destination, auditd's
+/// remote plugin, or a running log shipper. Logs kept only on the machine are the first thing an
+/// intruder with root clears (ATT&CK T1070.002).
+pub fn log_remote_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("a container's output is collected by its runtime on the host");
+    }
+    use crate::sys::logging::{self, Kind};
+    let mut found: Vec<String> = Vec::new();
+    found.extend(logging::rsyslog(ctx).rules.iter().filter(|r| r.dest.kind == Kind::Remote).map(|r| format!("rsyslog: {} ({})", r.dest.label(), r.place)));
+    found.extend(logging::syslog_ng(ctx).0.iter().filter(|r| r.dest.kind == Kind::Remote).map(|r| format!("syslog-ng: {} ({})", r.dest.label(), r.place)));
+    let au = conf_values(&ctx.file("/etc/audit/plugins.d/au-remote.conf").or_else(|| ctx.file("/etc/audisp/plugins.d/au-remote.conf")).unwrap_or_default());
+    if get(&au, "active").is_some_and(|v| v == "yes") {
+        found.push("auditd: the au-remote plugin is active".into());
+    }
+    for u in unit_states(ctx, &LOG_SHIPPERS) {
+        if u.active == "active" {
+            found.push(format!("{} is running", u.name));
+        }
+    }
+    if found.is_empty() {
+        Finding::fail("logs stay on this machine: whoever gets root here can erase the evidence").items(vec![
+            "rsyslog: add `*.* @@LOGHOST:514` (TCP) to a file in /etc/rsyslog.d/ and restart rsyslog; Logs > Overview (s) edits the configuration.".into(),
+            "journald: install systemd-journal-remote on a collector and systemd-journal-upload here (URL= in /etc/systemd/journal-upload.conf).".into(),
+            "Or run your SIEM's agent (Elastic Agent, Splunk Universal Forwarder, Wazuh, Fluent Bit, Vector, OpenTelemetry Collector).".into(),
+        ])
+    } else {
+        Finding::pass(found[0].clone()).items(found)
+    }
+}
+
+// ------------------------------------------------------------------------------- NTS
+
+/// The files chrony reads sources from: its main file and the conf.d and sources.d directories
+/// the distributions use.
+fn chrony_source_files(ctx: &Ctx) -> Vec<String> {
+    let mut v: Vec<String> = ["/etc/chrony.conf", "/etc/chrony/chrony.conf"].iter().filter(|p| ctx.exists(p)).map(|p| p.to_string()).collect();
+    for d in ["/etc/chrony/conf.d", "/etc/chrony/sources.d", "/etc/chrony.d", "/run/chrony-dhcp"] {
+        v.extend(ctx.list(d).into_iter().filter(|n| n.ends_with(".conf") || n.ends_with(".sources")).map(|n| format!("{d}/{n}")));
+    }
+    v
+}
+
+/// chrony's time sources are authenticated with NTS (RFC 8915; chrony.conf(5), the nts option).
+/// Without it, anyone on the path can shift the clock, which breaks certificate and Kerberos
+/// checks and muddles log timelines. A warning: NTS needs servers that offer it.
+pub fn nts_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("the clock belongs to the container host");
+    }
+    let chrony = unit_states(ctx, &["chronyd.service", "chrony.service"]).iter().any(|u| u.active == "active");
+    if !chrony {
+        return Finding::na("chrony isn't the running time service; this check reads chrony's sources");
+    }
+    let mut all = Vec::new();
+    for f in chrony_source_files(ctx) {
+        for l in ctx.file(&f).unwrap_or_default().lines() {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if matches!(w.first(), Some(&("server" | "pool" | "peer"))) {
+                all.push((w.contains(&"nts"), format!("{} {} ({f})", w[0], w.get(1).unwrap_or(&"?"))));
+            }
+        }
+    }
+    if all.is_empty() {
+        return Finding::warn("chrony runs but no server or pool lines were found (it may get them from DHCP)");
+    }
+    let nts = all.iter().filter(|(n, _)| *n).count();
+    if nts > 0 {
+        return Finding::pass(format!("{nts} of {} time sources use NTS", all.len()));
+    }
+    let mut items: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
+    items.push("Add `server time.cloudflare.com iburst nts` (or another NTS server) to a file in /etc/chrony/sources.d/, then `chronyc reload sources`.".into());
+    Finding::warn("no time source uses NTS: the clock can be shifted by anyone on the network path").items(items)
+}
+
 // ------------------------------------------------------------------------------- guards
 
 /// route_localnet is how kube-proxy reaches NodePorts on 127.0.0.1: N/A on Kubernetes nodes.
