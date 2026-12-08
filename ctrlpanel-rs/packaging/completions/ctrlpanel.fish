@@ -112,6 +112,8 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a rollback -d 'Undo a recorded chan
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a history -d 'List recorded changes'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a cleanup -d 'What each clean-up task would free'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a checks -d 'List every hardening check'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a report -d 'A Markdown report of the machine or one section'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 report' -a 'full summary security firewall network users services packages storage certificates modules tuning'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a tune -d 'Kernel settings, suggestions and profiles'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 tune' -a 'suggest apply set profiles profile buffers'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a startup -d 'What starts at boot, at login and on a schedule'

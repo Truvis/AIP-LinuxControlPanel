@@ -383,6 +383,8 @@ pub enum Hit {
     About,
     /// The header's Settings label.
     Settings,
+    /// The header's Report button: save a Markdown report.
+    Report,
     /// Put the cursor in this field of the open form.
     Field(usize),
     /// Choose option `.1` of field `.0` of the open form.

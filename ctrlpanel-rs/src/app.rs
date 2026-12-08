@@ -114,6 +114,14 @@ pub enum Act {
     Detail(String, Vec<Line<'static>>),
     /// Open another section (by its place in the section list) at one of its tabs.
     Open(usize, usize),
+    /// Work that only reads or writes the panel's own output (a report): run on a background
+    /// thread with a progress dialog; what it returns goes to the status line.
+    Background {
+        /// What is running, shown while it does.
+        title: String,
+        /// The work: a message for the status line, or why it failed.
+        job: Box<dyn FnOnce() -> Result<String, String> + Send>,
+    },
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
     Input {
         /// The question, shown before the answer.
@@ -396,6 +404,18 @@ const ABOUT_LABEL: &str = " About ";
 const SETTINGS_LABEL: &str = " ⚙ Settings ";
 /// The tag of the Settings form, which the App answers itself.
 const SETTINGS_TAG: &str = "settings";
+/// The header's Report label, left of Settings.
+const REPORT_LABEL: &str = " ▤ Report ";
+/// The tag of the Report form, which the App answers itself.
+const REPORT_TAG: &str = "report";
+
+/// What background work brings back: a plan to preview, or a message.
+enum Ready {
+    /// A plan, previewed next.
+    Plan(Plan),
+    /// Done; this goes to the status line.
+    Done(String),
+}
 
 /// The About heading and its lines (version, copyright, website, GitHub, issues), shared by the
 /// About dialog and the end of the help.
@@ -478,8 +498,10 @@ enum Dialog {
         title: String,
         /// When it started, for the seconds shown.
         since: Instant,
-        /// Brings the plan, or why there is none.
-        rx: Receiver<Result<Plan, String>>,
+        /// Brings the plan (or, for background work, its message), or why there is none.
+        rx: Receiver<Result<Ready, String>>,
+        /// What the dialog says under the title.
+        note: &'static str,
     },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
@@ -1008,9 +1030,17 @@ impl App {
                 self.origin = self.cur;
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(job());
+                    let _ = tx.send(job().map(Ready::Plan));
                 });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx });
+                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "working out the preview; nothing changes until you confirm it" });
+            }
+            Act::Background { title, job } => {
+                self.origin = self.cur;
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(job().map(Ready::Done));
+                });
+                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "reading the system; nothing changes" });
             }
             Act::Status(s, l) => self.set_status(s, l),
             Act::Open(i, t) if i < self.views.len() => {
@@ -1131,7 +1161,11 @@ impl App {
             };
             if let Some(r) = got {
                 self.dialog = None;
-                self.handle(Act::plan(r));
+                match r {
+                    Ok(Ready::Plan(p)) => self.handle(Act::Confirm(p)),
+                    Ok(Ready::Done(m)) => self.set_status(m, Level::Ok),
+                    Err(e) => self.handle(Act::plan(Err(e))),
+                }
             }
             return;
         }
@@ -1680,6 +1714,20 @@ impl App {
                     // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
                         let values: Vec<String> = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
+                        if tag == REPORT_TAG {
+                            let section = values.first().map(|v| v.split(':').next().unwrap_or("full").trim().to_string()).unwrap_or_else(|| "full".into());
+                            let dir = values.get(1).cloned().filter(|d| d.starts_with('/')).unwrap_or_else(crate::report::default_dir);
+                            let d = self.sh.distro.clone();
+                            let a = Act::Background {
+                                title: format!("Writing the {section} report"),
+                                job: Box::new(move || {
+                                    let md = crate::report::build(&d, &section)?;
+                                    crate::report::save(&dir, &section, &md).map(|p| format!("report saved: {p} (Markdown; diagrams in Mermaid)"))
+                                }),
+                            };
+                            self.handle(a);
+                            return;
+                        }
                         if tag == SETTINGS_TAG {
                             self.apply_settings(&values);
                             // the tools ticked for install: a plan like any other
@@ -1846,6 +1894,7 @@ impl App {
             Hit::Filter if self.dialog.is_none() && self.views[cur].table().is_some() => self.filtering = true,
             Hit::About if self.dialog.is_none() => self.open_about(),
             Hit::Settings if self.dialog.is_none() => self.open_settings(),
+            Hit::Report if self.dialog.is_none() => self.open_report(),
             Hit::Field(i) => {
                 if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
                     && i < fields.len()
@@ -2022,6 +2071,20 @@ impl App {
         self.origin = self.cur;
         self.dropdown = None;
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
+    }
+
+    /// The Report form: which section (or the full report) and where to save it.
+    fn open_report(&mut self) {
+        let mut choices: Vec<String> = vec!["full: every section".into()];
+        choices.extend(crate::report::SECTIONS.iter().map(|(id, t)| format!("{id}: {t}")));
+        let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+        let fields = vec![
+            Field::choice("Report", refs[0], &refs, "a Markdown snapshot: tables, usage bars, and the firewall's traffic path as a Mermaid diagram"),
+            Field::new("Save in", crate::report::default_dir(), "a folder; the file is named after the section, the host and the time, mode 0600"),
+        ];
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(Dialog::Form { title: "Report".into(), fields, focus: 0, tag: REPORT_TAG, error: String::new(), edit: false });
     }
 
     /// Apply and save what the Settings form holds.
@@ -2250,6 +2313,8 @@ impl App {
         }
         spans.push(Span::styled(format!("  {kernel}  up {up}"), fg(MUTED)));
         let right = vec![
+            Span::styled(REPORT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
+            Span::raw(" "),
             Span::styled(SETTINGS_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
             Span::raw(" "),
             Span::styled(ABOUT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
@@ -2260,10 +2325,12 @@ impl App {
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
         let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
-        // The Settings and About labels are the first things on the right.
+        // The Report, Settings and About labels are the first things on the right.
+        let rw0 = REPORT_LABEL.chars().count() as u16;
         let sw = SETTINGS_LABEL.chars().count() as u16;
-        hit(Rect { x: r.x, y: r.y, width: sw.min(r.width), height: 1 }, Hit::Settings);
-        hit(Rect { x: r.x + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(sw + 1)), height: 1 }, Hit::About);
+        hit(Rect { x: r.x, y: r.y, width: rw0.min(r.width), height: 1 }, Hit::Report);
+        hit(Rect { x: r.x + rw0 + 1, y: r.y, width: sw.min(r.width.saturating_sub(rw0 + 1)), height: 1 }, Hit::Settings);
+        hit(Rect { x: r.x + rw0 + 1 + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(rw0 + sw + 2)), height: 1 }, Hit::About);
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
         f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
     }
@@ -2531,13 +2598,13 @@ impl App {
                 ];
                 popup(f, small(76, 3), "Working", ACCENT, text, 0, &[]);
             }
-            Some(Dialog::Preparing { title, since, .. }) => {
+            Some(Dialog::Preparing { title, since, note, .. }) => {
                 let text = vec![
                     Line::from(Span::styled(format!("{} {title}", spinner()), bold(FG))),
                     Line::from(""),
-                    Line::from(Span::styled(format!("working out the preview ({}s); nothing changes until you confirm it", since.elapsed().as_secs()), fg(MUTED))),
+                    Line::from(Span::styled(format!("{note} ({}s)", since.elapsed().as_secs()), fg(MUTED))),
                 ];
-                popup(f, small(76, 3), "Preparing the preview", ACCENT, text, 0, &[("Esc  Cancel", KeyCode::Esc, MUTED)]);
+                popup(f, small(76, 3), "Working", ACCENT, text, 0, &[("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
             Some(Dialog::Keep { rec, deadline, unit }) => {
                 let left = deadline.saturating_duration_since(Instant::now()).as_secs();
@@ -2714,7 +2781,7 @@ impl App {
                 }
                 let r = small(w, text.len() as u16);
                 // Settings saves at once; everything else is previewed before it changes anything.
-                let mut buttons = vec![(if *tag == SETTINGS_TAG { "Enter  Save" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
+                let mut buttons = vec![(if *tag == SETTINGS_TAG { "Enter  Save" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }

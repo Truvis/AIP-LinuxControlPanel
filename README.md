@@ -195,7 +195,14 @@ The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying use
 clipboard, also over SSH). Twenty colour themes, picked from a drop-down list in Settings, two of them with
 drawn neon and starship-console backgrounds and three light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock.
 
-Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`, `tune`, `service`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
+**Reports.** `ctrlpanel report` (or Report in the header) writes a Markdown snapshot of the
+machine for an audit trail, a ticket or a change review: the hardening audit with a bar per
+category and every failing check's evidence and references, the firewall's traffic path drawn as
+a Mermaid diagram with each listening port's verdict (reaches it, blocked by a rule, blocked by
+the default policy), accounts and sudo, services, updates, storage bars, certificates, modules
+and tuning. Each section can be written on its own (`ctrlpanel report firewall`).
+
+Everything in the panel is also scriptable: `ctrlpanel audit`, `report`, `fix`, `rollback`, `history`, `tune`, `service`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
 `--json` and `--dry-run`. See [Quick start](#quick-start).
 

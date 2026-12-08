@@ -19,6 +19,8 @@ compile_error!("ctrlpanel manages Linux systems (systemd, /proc, /sys); build an
 mod app;
 // Clean-ups that reclaim disk space with the distribution's own tools.
 mod cleanup;
+// Markdown reports: the full snapshot and each section on its own.
+mod report;
 // Editing a file in the user's editor, the way sudoedit does it.
 mod editor;
 // The inline editor's text buffer (cursor, keys, scrolling).
@@ -71,6 +73,9 @@ USAGE
   ctrlpanel cleanup [--json]                  show what each clean-up task would free
   ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
   ctrlpanel checks [--markdown]               list every hardening check and its references
+  ctrlpanel report [full|summary|security|firewall|network|users|services|packages|storage|certificates|modules|tuning]
+                                              a Markdown report of the machine, or one section of it,
+                                              on standard output (diagrams in Mermaid)
   ctrlpanel tune [--json]                     kernel settings: the value now, the default, what boot sets
   ctrlpanel tune suggest [--json]             suggestions for this machine, with the evidence and the advice
   ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change
@@ -310,6 +315,20 @@ fn main() -> ExitCode {
         Some("history") => history(&o),
         Some("cleanup") => clean(&d, rest, &o),
         Some("checks") => list_checks(&o),
+        Some("report") => match (rest, report::build(&d, rest.first().map_or("full", String::as_str))) {
+            ([_, extra, ..], _) => {
+                eprintln!("unexpected argument {}; see `ctrlpanel --help`", util::sanitize(extra));
+                ExitCode::from(1)
+            }
+            (_, Ok(md)) => {
+                print!("{md}");
+                ExitCode::SUCCESS
+            }
+            (_, Err(e)) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        },
         Some("tune") => tune_cmd(&d, rest, &o),
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),

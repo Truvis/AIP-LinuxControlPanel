@@ -61,6 +61,17 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 Undo a recorded change.
 .B latest
 is the newest change that can still be undone.
+.SS Reports
+.TP
+.BR report " [" full | summary | security | firewall | network | users | services | packages | storage | certificates | modules | tuning ]
+A Markdown report of the machine on standard output: the full snapshot (the default), or one
+section. The firewall section draws the traffic path as a Mermaid diagram (other hosts, the
+firewall and its incoming policy, each listening port and whether traffic reaches it) and lists
+every listening port with its verdict; the audit section has a bar per category and every
+failing check with its evidence and references. In the panel, Report in the header saves one
+to
+.I /var/lib/ctrlpanel/reports
+(mode 0600). Reports only read.
 .SS Tuning
 .TP
 .BR tune " [" \-\-json ]

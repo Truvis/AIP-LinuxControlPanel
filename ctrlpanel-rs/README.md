@@ -175,6 +175,9 @@ ctrlpanel history [--json]                  list recorded changes
 ctrlpanel cleanup [--json]                  what each clean-up task would free
 ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
 ctrlpanel checks [--markdown]               the check catalog with references
+ctrlpanel report [SECTION]                  a Markdown report: the full snapshot, or summary, security,
+                                            firewall, network, users, services, packages, storage,
+                                            certificates, modules or tuning (Mermaid diagrams, usage bars)
 ctrlpanel tune [--json]                     kernel settings: now, default, at boot (disk settings per disk)
 ctrlpanel tune suggest [--json]             suggestions for this machine, with evidence and source
 ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change

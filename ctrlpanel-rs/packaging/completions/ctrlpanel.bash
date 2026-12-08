@@ -88,7 +88,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks tune service sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report tune service sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -111,6 +111,9 @@ _ctrlpanel() {
                 elif ((n == 2)) && [[ $sub == run ]]; then
                     cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)
                 fi
+                ;;
+            report)
+                ((n == 1)) && cand=(full summary security firewall network users services packages storage certificates modules tuning)
                 ;;
             sshkey)
                 if ((n == 1)); then

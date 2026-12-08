@@ -49,6 +49,12 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `rollback ID` | Undo one change | `--yes`, `--dry-run` | yes |
 | `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
 
+### Reports
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `report [full\|summary\|security\|firewall\|network\|users\|services\|packages\|storage\|certificates\|modules\|tuning]` | A Markdown report on standard output: the full snapshot (default) or one section. Firewall: a Mermaid diagram of the traffic path and each listening port's verdict; audit: a bar per category, failing checks with evidence and references; storage: usage bars. The panel's Report (header) saves one to `/var/lib/ctrlpanel/reports`, mode 0600 | | no (root reads more) |
+
 ### Tuning
 
 | Command | What it does | Options | Root |
