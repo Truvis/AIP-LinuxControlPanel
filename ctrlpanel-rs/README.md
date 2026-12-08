@@ -993,6 +993,12 @@ couldn't be fetched in the build environment.
 - crossterm 0.29.0 is vendored with a small parser fix (`vendor/crossterm-0.29.0`, every change
   marked "ctrlpanel patch"; the diff is `vendor/crossterm-0.29.0.ctrlpanel.patch`). Upstream's
   current code parses mouse reports the same way. Drop the patch when a release fixes it.
+- A dropped SSH session can't turn the terminal's mouse reporting off: the panel is gone
+  before it could. The terminal window then keeps reporting, and the shell of the next session
+  in that window prints sequences like `0;34;12M`. The panel asks only for clicks and the wheel
+  (xterm modes 1000 and 1006, not every motion as crossterm's default does), so that happens on
+  a click or a scroll, not on every mouse movement. `reset`, or
+  `printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l'`, turns it off; so does a new window.
 - Inside containers, kernel, module, audit and clock checks are N/A, so the host must be
   audited separately.
 - Checks read effective configuration where a tool reports it (`sshd -T`, `systemd-sysctl`

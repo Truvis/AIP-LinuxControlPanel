@@ -14,7 +14,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::crossterm::event::{self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -315,6 +315,25 @@ pub trait View {
     }
 }
 
+/// Mouse reporting for what the panel uses, clicks and the wheel: button events (xterm mode
+/// 1000) in the SGR format (1006). crossterm's EnableMouseCapture also turns on drag (1002) and
+/// every-motion (1003) reporting, which the panel ignores; if the session drops before the
+/// panel can turn reporting off (an SSH disconnect), the terminal window keeps reporting, and a
+/// shell started in it then prints a sequence for every mouse movement. With buttons only, it
+/// prints one only for a click or a scroll. DisableMouseCapture still turns every mode off.
+struct MouseClicks;
+
+impl ratatui::crossterm::Command for MouseClicks {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Hand the terminal to another program (the editor) and take it back.
 fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
     use ratatui::crossterm::cursor::Show;
@@ -325,7 +344,7 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
     disable_raw_mode()?;
     let r = f();
     enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, Clear(ClearType::All))?;
+    execute!(stdout(), EnterAlternateScreen, MouseClicks, Clear(ClearType::All))?;
     // Terminal::clear() would ask the terminal where the cursor is, and some terminals (and
     // terminal emulators in tests) never answer: an empty frame instead makes ratatui's idea of
     // the screen blank, so the next frame is drawn in full.
@@ -488,7 +507,7 @@ pub fn run_tui(sh: Shared) -> io::Result<()> {
         prev(info);
     }));
     ratatui::run(|terminal| {
-        execute!(stdout(), EnableMouseCapture)?;
+        execute!(stdout(), MouseClicks)?;
         let mut app = App::new(sh);
         let r = app.main_loop(terminal);
         let _ = execute!(stdout(), DisableMouseCapture);
