@@ -32,6 +32,8 @@ mod storage;
 mod users;
 // Tuning: common kernel settings, suggestions for this machine, profiles
 mod tuning;
+// Docker and Podman containers, libvirt VMs.
+mod containers;
 
 use ratatui::text::{Line, Span};
 
@@ -52,6 +54,8 @@ pub const PACKAGES: usize = 8;
 pub const SECURITY: usize = 9;
 /// Tuning's place in `all`.
 pub const TUNING: usize = 12;
+/// Containers' place in `all`.
+pub const CONTAINERS: usize = 13;
 
 /// The fixed sections, in the order of the section bar; the constants above must stay in step
 /// with it.
@@ -70,6 +74,7 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(kernel::Kernel::default()),
         Box::new(cleanup::Cleanup::default()),
         Box::new(tuning::Tuning::default()),
+        Box::new(containers::Containers::default()),
     ]
 }
 

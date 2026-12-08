@@ -42,6 +42,8 @@ pub mod certs;
 pub mod schedule;
 // Repositories (on, off) and package holds.
 pub mod repos;
+// Docker and Podman containers and libvirt VMs.
+pub mod containers;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
