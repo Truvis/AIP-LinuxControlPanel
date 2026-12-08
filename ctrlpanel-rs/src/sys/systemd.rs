@@ -245,9 +245,12 @@ pub struct Entry {
     pub unit: String,
     /// The message, sanitized.
     pub message: String,
+    /// Where it is in the journal (__CURSOR), to read the whole entry again.
+    pub cursor: String,
 }
 
 /// What to ask the journal for.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct JournalQuery {
     /// How many of the newest entries.
     pub lines: usize,
@@ -261,6 +264,15 @@ pub struct JournalQuery {
     pub since: Option<String>,
     /// Only this boot.
     pub boot: bool,
+    /// Only the boot this many before this one (1: the previous one), instead of `boot`.
+    pub boot_back: Option<u32>,
+    /// Only entries before this time.
+    pub until: Option<String>,
+    /// Only this syslog identifier (the program's name in the log).
+    pub ident: Option<String>,
+    /// Only messages matching this pattern (journalctl's PCRE2 --grep; case-insensitive when
+    /// it is all lower case).
+    pub grep: Option<String>,
 }
 
 /// The journalctl command for a query: JSON with only the fields shown (less to read and
@@ -280,8 +292,19 @@ pub fn journal_argv(q: &JournalQuery, follow: bool) -> Vec<String> {
     if q.kernel {
         a.push("--dmesg".into());
     }
-    if q.boot {
+    if let Some(n) = q.boot_back {
+        a.push(format!("--boot=-{n}"));
+    } else if q.boot {
         a.push("--boot".into());
+    }
+    if let Some(i) = &q.ident {
+        a.push(format!("--identifier={i}"));
+    }
+    if let Some(u) = &q.until {
+        a.push(format!("--until={u}"));
+    }
+    if let Some(g) = &q.grep {
+        a.push(format!("--grep={g}"));
     }
     if let Some(s) = &q.since {
         a.push(format!("--since={s}"));
@@ -313,6 +336,7 @@ pub fn parse_entry(line: &str) -> Option<Entry> {
         pid: s("_PID"),
         unit: s("_SYSTEMD_UNIT"),
         message: msg,
+        cursor: v.get("__CURSOR").and_then(Value::as_str).unwrap_or("").to_string(),
     })
 }
 
@@ -331,11 +355,45 @@ pub fn journal(q: &JournalQuery) -> Result<Vec<Entry>, String> {
     if !o.ok() && o.out.trim().is_empty() {
         return Err(o.reason());
     }
+    // a journalctl built without PCRE2 refuses --grep: ask without it and match here
+    if !o.ok()
+        && let Some(g) = q.grep.as_ref().filter(|_| o.err.to_lowercase().contains("pcre") || o.err.contains("--grep"))
+    {
+        let plain = JournalQuery { grep: None, lines: q.lines * 10, ..q.clone() };
+        let needle = g.to_lowercase();
+        let mut v: Vec<Entry> = journal(&plain)?.into_iter().filter(|e| e.message.to_lowercase().contains(&needle)).collect();
+        let cut = v.len().saturating_sub(q.lines);
+        return Ok(v.split_off(cut));
+    }
     let entries: Vec<Entry> = o.out.lines().filter_map(parse_entry).collect();
     if entries.is_empty() && !o.err.trim().is_empty() {
         return Err(o.reason());
     }
     Ok(entries)
+}
+
+/// Every field of the entry at `cursor`, sorted by name; binary values shown by their size.
+pub fn entry_fields(cursor: &str) -> Result<Vec<(String, String)>, String> {
+    let o = run(&["journalctl", "--no-pager", "-o", "json", "-n", "1", &format!("--cursor={cursor}")]);
+    let line = o.out.lines().next().ok_or_else(|| o.reason())?;
+    let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    let mut out: Vec<(String, String)> = v
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, x)| {
+                    let val = match x {
+                        Value::String(s) => sanitize(s),
+                        Value::Array(b) => format!("({} bytes, not text)", b.len()),
+                        other => sanitize(&other.to_string()),
+                    };
+                    (k.clone(), val)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    Ok(out)
 }
 
 /// `systemd-analyze time`, then the 15 slowest units from blame, as text lines.

@@ -346,7 +346,7 @@ impl View for Dashboard {
             virt: crate::util::virt(),
             time: systemd::time_settings(),
             failed: run(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]).out.lines().filter_map(|l| l.split_whitespace().next()).map(sanitize).collect(),
-            problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true }).unwrap_or_default(),
+            problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true, ..Default::default() }).unwrap_or_default(),
             logins: crate::sys::users::failed_logins().ok().map(|v| v.iter().map(|f| f.count).sum()),
             pkg_changes: packages::recent_changes(fam, 20),
             sessions: crate::sys::users::sessions(),

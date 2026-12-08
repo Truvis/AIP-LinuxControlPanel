@@ -10,6 +10,8 @@ mod dashboard;
 mod kernel;
 // where logs go and what is logged: journal, syslog rules, audit, log files, sources
 mod logs;
+// Logs > Journal.
+mod journal;
 // interfaces, listening sockets, connections, routes and DNS, the firewall and its rules
 mod network;
 // updates (security ones flagged), installed packages, search, install and remove
@@ -84,7 +86,7 @@ pub fn plain(lines: &[String], color: ratatui::style::Color) -> Vec<Line<'static
 /// A unit's newest 200 journal entries, for the l key of Services and Startup.
 pub fn unit_log(unit: &str) -> crate::app::Act {
     use crate::sys::systemd::{self, JournalQuery};
-    let q = JournalQuery { lines: 200, priority: None, unit: Some(unit.to_string()), kernel: false, since: None, boot: false };
+    let q = JournalQuery { lines: 200, priority: None, unit: Some(unit.to_string()), kernel: false, since: None, boot: false, ..Default::default() };
     let lines = match systemd::journal(&q) {
         Ok(v) if v.is_empty() => vec![Line::from(Span::styled("no journal entries for this unit", fg(MUTED)))],
         Ok(v) => v
