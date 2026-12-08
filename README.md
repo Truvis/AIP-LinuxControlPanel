@@ -720,6 +720,9 @@ The short version; the full list is in
 - **Containers**: kernel, module, audit and clock checks are N/A, so audit the host separately.
 - **One-way operations**: package upgrades and clean-ups can't be rolled back; a package rollback
   reinstalls the current repository version, not necessarily the one removed.
+- **A dropped SSH session** leaves the terminal window reporting mouse clicks (the panel can't
+  turn that off once the connection is gone), so the next shell in that window may print
+  sequences like `0;34;12M` on a click or scroll. Run `reset` (or open a new window).
 - **Firewall**: ufw and firewalld are managed; plain nftables is audit-only.
 - **Network form** sets IPv4 only; VLANs, bridges, bonds, Wi-Fi and IPv6 are edited in the file.
 - **Not yet exercised on real hardware**: Proxmox `qm`/`pct`, grubby, update-grub, bootctl and
