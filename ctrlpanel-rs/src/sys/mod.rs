@@ -30,6 +30,8 @@ pub mod proctree;
 pub mod traffic;
 // What each kernel parameter does (own-words descriptions keyed to the kernel docs).
 pub mod sysctl_docs;
+// Reboot and power off, now or scheduled; whether a reboot or a service restart is needed.
+pub mod power;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
