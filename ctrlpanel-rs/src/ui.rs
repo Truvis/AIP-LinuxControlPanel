@@ -62,7 +62,7 @@ const fn hex(v: u32) -> Color {
 /// RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA), what each colour becomes. Everything is drawn in the
 /// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
 /// view follows without knowing about themes.
-pub const THEMES: [(&str, [Color; 14]); 8] = [
+pub const THEMES: [(&str, [Color; 14]); 10] = [
     ("Night", BASE),
     ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8), hex(0xebebe6)]),
     ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080), hex(0x111111)]),
@@ -74,7 +74,54 @@ pub const THEMES: [(&str, [Color; 14]); 8] = [
     ("Rose", [hex(0xf1dfe3), hex(0x7d6470), hex(0xa98f9b), hex(0xf27ea9), hex(0xc8a2f5), hex(0xf5b48a), hex(0xa8d38b), hex(0xff6b6b), hex(0xf7c873), hex(0x1c1418), hex(0x281c22), hex(0x47283a), hex(0x4a3540), hex(0x22181d)]),
     // quiet neutral greys, one blue accent
     ("Slate", [hex(0xd4d7dd), hex(0x6b7079), hex(0x959aa4), hex(0x6ea8fe), hex(0xa99bd8), hex(0x8fbcd4), hex(0x9cc68a), hex(0xe77b7b), hex(0xd8b56a), hex(0x1b1d21), hex(0x24272c), hex(0x343a46), hex(0x3a3e46), hex(0x202226)]),
+    // cyberpunk: deep violet night, hot pink and cyan neon; the background a violet gradient
+    // with faint scanlines ([`decorate`])
+    ("Neon", [hex(0xf0e6ff), hex(0x6b4f8a), hex(0x9d7cc1), hex(0xff2a6d), hex(0xd300c5), hex(0x05d9e8), hex(0x3dff9a), hex(0xff3864), hex(0xf9f871), hex(0x0d0221), hex(0x1a0b3d), hex(0x3a1065), hex(0x4a1f7a), hex(0x120530)]),
+    // a retro starship console: black, with orange, peach, lavender and periwinkle bands for
+    // the header and a thick bar down the left edge ([`decorate`])
+    ("Starship", [hex(0xffcc99), hex(0x7a6a8a), hex(0xcc99cc), hex(0xff9966), hex(0xcc99ff), hex(0x9999ff), hex(0x99cc66), hex(0xdd5555), hex(0xffcc66), hex(0x000000), hex(0x111111), hex(0x332244), hex(0x664477), hex(0x0a0a0a)]),
 ];
+
+/// The decorated themes' places in [`THEMES`].
+const NEON: usize = 8;
+/// See [`NEON`].
+const STARSHIP: usize = 9;
+
+/// The finishing touches of the decorated themes, over a recoloured frame: Neon's background
+/// gradient and scanlines; Starship's banded header and the bar down the left edge. Only cells
+/// in the theme's own background and bar colours change, so text and everything coloured keep
+/// their colours, and so their contrast.
+pub fn decorate(buf: &mut ratatui::buffer::Buffer) {
+    let t = theme();
+    if t != NEON && t != STARSHIP {
+        return;
+    }
+    let area = buf.area;
+    let (bg, panel) = (THEMES[t].1[9], THEMES[t].1[10]);
+    let h = area.height.max(1) as f64;
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            let cell = &mut buf[(x, y)];
+            if t == NEON {
+                // a violet glow at the top fading to near black, every other row a shade darker
+                if cell.bg == bg {
+                    let g = blend(hex(0x2a0a52), hex(0x05010f), (y - area.y) as f64 / h);
+                    cell.bg = if y % 2 == 1 { blend(g, hex(0x000000), 0.22) } else { g };
+                }
+            } else if y == area.y && cell.bg == panel {
+                // the header: colour bands, dark text on them
+                const BANDS: [u32; 4] = [0xff9966, 0xffcc99, 0xcc99cc, 0x9999ff];
+                let seg = ((x - area.x) / 16) as usize;
+                cell.bg = hex(BANDS[seg % BANDS.len()]);
+                cell.fg = hex(0x000000);
+            } else if x == area.x && y > area.y && cell.symbol() != " " {
+                // the left edge: one thick lavender bar instead of the box lines
+                cell.set_symbol("█");
+                cell.fg = hex(0xcc99cc);
+            }
+        }
+    }
+}
 
 thread_local! {
     /// The theme in use (an index into THEMES).

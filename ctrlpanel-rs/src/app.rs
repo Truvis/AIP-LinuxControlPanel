@@ -163,10 +163,10 @@ impl Field {
     }
 
     /// A field that takes one of `choices` (the value starts as given, or the first choice).
-    /// More than ten choices, or none, don't fit as options: that is a text field whose hint
+    /// More than twelve choices, or none, don't fit as options: that is a text field whose hint
     /// lists them.
     pub fn choice(label: &str, value: &str, choices: &[&str], hint: &str) -> Field {
-        if choices.is_empty() || choices.len() > 10 {
+        if choices.is_empty() || choices.len() > 12 {
             return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
         }
         let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
@@ -605,6 +605,8 @@ pub struct App {
     /// What was last copied or cut in the panel (Ctrl-V pastes it; the terminal's clipboard
     /// gets it too, through OSC 52).
     clipboard: String,
+    /// The settings while the theme follows the time of day (Settings: Auto).
+    auto_theme: Option<Config>,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -661,7 +663,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -684,7 +686,11 @@ impl App {
     fn event_loop(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
         // The saved settings; CTRLPANEL_THEME and CTRLPANEL_MOTION win over them.
         let cfg = Config::load();
-        if let Some(i) = std::env::var("CTRLPANEL_THEME").ok().and_then(|n| theme_named(&n)).or_else(|| theme_named(&cfg.theme)) {
+        let env_theme = std::env::var("CTRLPANEL_THEME").ok().and_then(|n| theme_named(&n));
+        // Auto follows the clock (unless CTRLPANEL_THEME names one)
+        self.auto_theme = if env_theme.is_none() && cfg.auto { Some(cfg.clone()) } else { None };
+        let pick = env_theme.or_else(|| theme_named(if cfg.auto { theme_for(&cfg, local_minutes()) } else { &cfg.theme }));
+        if let Some(i) = pick {
             set_theme(i);
         }
         if std::env::var_os("CTRLPANEL_MOTION").is_none() {
@@ -744,6 +750,13 @@ impl App {
             // Once a second: the dashboard always (its graphs keep their history while hidden), and the
             // view on screen.
             if last_tick.elapsed() >= Duration::from_secs(1) {
+                // Auto theme: switch when the time of day crosses day or night start
+                if let Some(c) = &self.auto_theme
+                    && let Some(i) = theme_named(theme_for(c, local_minutes()))
+                    && i != theme()
+                {
+                    set_theme(i);
+                }
                 last_tick = Instant::now();
                 self.views[0].tick(&self.sh);
                 if self.cur != 0 {
@@ -1350,7 +1363,9 @@ impl App {
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
                 let name = THEMES[theme()].0;
-                let cfg = Config { theme: name.into(), ..Config::load() };
+                // a theme picked by hand ends Auto
+                self.auto_theme = None;
+                let cfg = Config { theme: name.into(), auto: false, ..Config::load() };
                 match cfg.save() {
                     Ok(p) => self.set_status(format!("theme: {name} (T for the next; saved in {p})"), Level::Info),
                     Err(e) => self.set_status(format!("theme: {name} (not saved: {e})"), Level::Warn),
@@ -1909,10 +1924,18 @@ impl App {
         let c = Config::load();
         let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
         let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
+        let mut theme_choices = themes.clone();
+        theme_choices.push(AUTO_THEME);
+        let clock = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+        let auto_only = |f: Field| Field { show_if: Some((0, AUTO_THEME.into())), ..f };
         let fields = vec![
-            Field::choice("Colour theme", THEMES[theme()].0, &themes, "the colours of every screen (T also cycles them)"),
+            Field::choice("Colour theme", if c.auto { AUTO_THEME } else { THEMES[theme()].0 }, &theme_choices, "the colours of every screen (T also cycles them); Auto switches by the time of day"),
             Field::check("Animations", motion(), "sliding tab underline, easing gauges, the fade behind windows"),
             Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts"),
+            auto_only(Field::choice("Daytime theme", &c.day_theme, &themes, "used from day start")),
+            auto_only(Field::choice("Night theme", &c.night_theme, &themes, "used from night start")),
+            auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
+            auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
         ];
         self.origin = self.cur;
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
@@ -1921,15 +1944,22 @@ impl App {
     /// Apply and save what the Settings form holds.
     fn apply_settings(&mut self, values: &[String]) {
         let get = |i: usize| values.get(i).cloned().unwrap_or_default();
-        let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}", get(0), get(1), get(2)));
+        let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4), get(5), get(6)));
         if get(1).is_empty() {
             c.motion = motion();
+        }
+        if c.auto {
+            // the theme Auto picks now is the one shown; the clock moves it on
+            c.theme = theme_for(&c, local_minutes()).to_string();
+            self.auto_theme = Some(c.clone());
+        } else {
+            self.auto_theme = None;
         }
         if let Some(i) = theme_named(&c.theme) {
             set_theme(i);
         }
         set_motion(c.motion);
-        let what = format!("theme {}, animations {}, opens at {}", c.theme, if c.motion { "on" } else { "off" }, c.start);
+        let what = format!("theme {}, animations {}, opens at {}", if c.auto { format!("auto ({} by day, {} by night)", c.day_theme, c.night_theme) } else { c.theme.clone() }, if c.motion { "on" } else { "off" }, c.start);
         match c.save() {
             Ok(p) => self.set_status(format!("settings saved: {what} ({p})"), Level::Ok),
             Err(e) => self.set_status(format!("settings applied, not saved: {e}"), Level::Warn),
@@ -2019,8 +2049,10 @@ impl App {
             self.dialog_since.set(None);
         }
         self.draw_hints(f, hints, items);
-        // the colour theme, over everything drawn (the faded backdrop has its colours already)
+        // the colour theme, over everything drawn (the faded backdrop has its colours already),
+        // then the decorated themes' background and bars
         recolor(f.buffer_mut());
+        decorate(f.buffer_mut());
     }
 
     /// The selected row's action bar: just under the row (above it near the bottom), the row's
@@ -2953,12 +2985,46 @@ struct Config {
     motion: bool,
     /// The section opened at start (a name in START_AT).
     start: String,
+    /// The theme follows the time of day: `day_theme` from `day_start`, `night_theme` from
+    /// `night_start` (local time, minutes after midnight).
+    auto: bool,
+    /// The daytime theme's name, for `auto`.
+    day_theme: String,
+    /// The night theme's name, for `auto`.
+    night_theme: String,
+    /// When day starts, in minutes after midnight (07:00 is 420).
+    day_start: u32,
+    /// When night starts, in minutes after midnight (19:00 is 1140).
+    night_start: u32,
 }
+
+/// The theme choice that follows the time of day.
+const AUTO_THEME: &str = "Auto (time of day)";
 
 impl Default for Config {
     fn default() -> Config {
-        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into() }
+        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60 }
     }
+}
+
+/// "HH:MM" as minutes after midnight.
+fn clock_minutes(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// The theme for minute `now` of the day: the day theme between day and night start (a day
+/// that wraps past midnight works too), else the night theme.
+fn theme_for(c: &Config, now: u32) -> &str {
+    let day = if c.day_start <= c.night_start { now >= c.day_start && now < c.night_start } else { now >= c.day_start || now < c.night_start };
+    if day { &c.day_theme } else { &c.night_theme }
+}
+
+/// The local time as minutes after midnight.
+fn local_minutes() -> u32 {
+    let t = crate::util::fmt_local(crate::util::now_epoch() as i64);
+    t.get(11..16).and_then(clock_minutes).unwrap_or(12 * 60)
 }
 
 impl Config {
@@ -2974,8 +3040,22 @@ impl Config {
             let v = v.trim();
             match k.trim() {
                 "theme" => {
-                    if let Some(i) = theme_named(v) {
+                    if v.eq_ignore_ascii_case("auto") || v == AUTO_THEME {
+                        c.auto = true;
+                    } else if let Some(i) = theme_named(v) {
                         c.theme = THEMES[i].0.into();
+                        c.auto = false;
+                    }
+                }
+                "day_theme" | "night_theme" => {
+                    if let Some(i) = theme_named(v) {
+                        let n = THEMES[i].0.to_string();
+                        if k.trim() == "day_theme" { c.day_theme = n } else { c.night_theme = n }
+                    }
+                }
+                "day_start" | "night_start" => {
+                    if let Some(m) = clock_minutes(v) {
+                        if k.trim() == "day_start" { c.day_start = m } else { c.night_start = m }
                     }
                 }
                 "motion" | "animations" => match v.to_ascii_lowercase().as_str() {
@@ -2997,10 +3077,16 @@ impl Config {
     /// The settings as the text of the `config` file.
     fn render(&self) -> String {
         format!(
-            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\n",
-            self.theme,
+            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\n",
+            if self.auto { "auto" } else { &self.theme },
             if self.motion { "on" } else { "off" },
-            self.start
+            self.start,
+            self.day_theme,
+            self.night_theme,
+            self.day_start / 60,
+            self.day_start % 60,
+            self.night_start / 60,
+            self.night_start % 60
         )
     }
 
@@ -3117,10 +3203,28 @@ fn local_time() -> String {
 mod tests {
     use super::*;
 
+    /// Auto theme: the day theme between day and night start, also across midnight; the
+    /// settings round-trip through the config file.
+    #[test]
+    fn auto_theme_follows_the_clock() {
+        let c = Config::parse("theme=auto\nday_theme=Day\nnight_theme=Ocean\nday_start=07:30\nnight_start=19:00\n");
+        assert!(c.auto);
+        assert_eq!((c.day_start, c.night_start), (450, 1140));
+        assert_eq!(theme_for(&c, 8 * 60), "Day");
+        assert_eq!(theme_for(&c, 7 * 60), "Ocean");
+        assert_eq!(theme_for(&c, 23 * 60), "Ocean");
+        // a "day" that runs across midnight (night shift)
+        let n = Config { day_start: 22 * 60, night_start: 6 * 60, ..c.clone() };
+        assert_eq!(theme_for(&n, 23 * 60), "Day");
+        assert_eq!(theme_for(&n, 12 * 60), "Ocean");
+        assert_eq!(Config::parse(&c.render()), c);
+        assert!(clock_minutes("24:00").is_none() && clock_minutes("6:05") == Some(365));
+    }
+
     #[test]
     fn config_parses_and_round_trips() {
         let c = Config::parse("# note\ntheme=amber\nmotion=off\nstart=security\nbogus=1\n");
-        assert_eq!(c, Config { theme: "Amber".into(), motion: false, start: "Security".into() });
+        assert_eq!(c, Config { theme: "Amber".into(), motion: false, start: "Security".into(), ..Config::default() });
         assert_eq!(Config::parse(&c.render()), c);
         assert_eq!(c.start_index(), crate::views::SECURITY);
         // bad values keep the defaults
