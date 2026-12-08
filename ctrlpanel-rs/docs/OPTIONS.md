@@ -49,6 +49,17 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `rollback ID` | Undo one change | `--yes`, `--dry-run` | yes |
 | `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
 
+### Tuning
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `tune` | Kernel settings: the value now, the documented default, what boot sets (a disk's settings per disk) | `--json` | no |
+| `tune suggest` | Suggestions for this machine, with the evidence and whose advice each follows | `--json` | no |
+| `tune apply` | Apply every suggestion, now and at boot, as one change | `--yes`, `--dry-run` | yes |
+| `tune set SETTING VALUE` | Change one setting now and at boot; SETTING is a sysctl key, a /sys setting's name or `io_scheduler:DISK`, `read_ahead_kb:DISK` | `--yes`, `--dry-run` | yes |
+| `tune profiles` | The built-in profiles and those saved in /etc/ctrlpanel/profiles | `--json` | no |
+| `tune profile NAME` | Apply a profile, now and at boot, as one change | `--yes`, `--dry-run` | yes |
+
 ### Clean-up
 
 | Command | What it does | Options | Root |

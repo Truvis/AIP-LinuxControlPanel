@@ -61,6 +61,30 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 Undo a recorded change.
 .B latest
 is the newest change that can still be undone.
+.SS Tuning
+.TP
+.BR tune " [" \-\-json ]
+Kernel settings with the value now, the documented default and what boot sets; a disk's
+settings have a row per disk.
+.TP
+.BR "tune suggest" " [" \-\-json ]
+Suggestions for this machine, each with the evidence it fired on and whose advice it follows.
+.TP
+.BR "tune apply" " [" \-\-yes ]
+Apply every suggestion, now and at boot, as one change.
+.TP
+.BI "tune set" " SETTING VALUE" "\fR [" \-\-yes "\fR]"
+Change one setting now and at boot.
+.I SETTING
+is a sysctl key, the name of a /sys setting (transparent_hugepage, cpu_governor, zswap...), or
+.IR io_scheduler:DISK " or " read_ahead_kb:DISK .
+.TP
+.BR "tune profiles" " [" \-\-json ]
+The built\-in profiles and those saved in
+.IR /etc/ctrlpanel/profiles .
+.TP
+.BI "tune profile" " NAME" "\fR [" \-\-yes "\fR]"
+Apply a profile, now and at boot, as one change.
 .SS Clean\-up
 .TP
 .BR cleanup " [" \-\-json ]

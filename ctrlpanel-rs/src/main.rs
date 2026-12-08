@@ -71,6 +71,13 @@ USAGE
   ctrlpanel cleanup [--json]                  show what each clean-up task would free
   ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
   ctrlpanel checks [--markdown]               list every hardening check and its references
+  ctrlpanel tune [--json]                     kernel settings: the value now, the default, what boot sets
+  ctrlpanel tune suggest [--json]             suggestions for this machine, with the evidence and the advice
+  ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change
+  ctrlpanel tune set SETTING VALUE [--yes]    change one setting now and at boot (SETTING: a sysctl key, a
+                                              /sys setting's name, or io_scheduler:DISK, read_ahead_kb:DISK)
+  ctrlpanel tune profiles [--json]            the built-in and saved tuning profiles
+  ctrlpanel tune profile NAME [--yes]         apply a profile, now and at boot, as one change
   ctrlpanel completions bash|zsh|fish         print the shell completion script
   ctrlpanel manpage                           print the manual page (roff: ctrlpanel manpage | man -l -)
 
@@ -268,6 +275,7 @@ fn main() -> ExitCode {
         Some("history") => history(&o),
         Some("cleanup") => clean(&d, rest, &o),
         Some("checks") => list_checks(&o),
+        Some("tune") => tune_cmd(&d, rest, &o),
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
         Some("modules") => modules_cmd(&d, rest, &o),
@@ -665,6 +673,116 @@ fn clean(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             eprintln!("unknown cleanup command {x}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// Kernel tuning from the command line: list, suggest, set, apply suggestions or a profile.
+/// Everything that changes goes through the engine like the panel's Tuning section, kept at boot.
+fn tune_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::tuning as tn;
+    let ctx = Ctx::system(d.family);
+    let rows = tn::read(&ctx);
+    let fail = |m: String| {
+        eprintln!("{m}");
+        ExitCode::from(1)
+    };
+    // the changing commands need root (a dry run only previews)
+    let changes = matches!(rest.first().map(String::as_str), Some("apply" | "set" | "profile"));
+    if changes && !util::is_root() && !o.dry {
+        return fail("changing kernel settings needs root (or --dry-run to preview)".into());
+    }
+    let engine = || Engine::new(fsys::Root::default(), o.dry);
+    let name = |r: &tn::Row| match &r.dev {
+        Some(dv) => format!("{}:{dv}", r.knob().id()),
+        None => r.knob().id().to_string(),
+    };
+    match (rest.first().map(String::as_str), rest.len()) {
+        (None, _) => {
+            if o.json {
+                let v: Vec<serde_json::Value> = rows
+                    .iter()
+                    .map(|r| {
+                        let k = r.knob();
+                        serde_json::json!({"id": name(r), "name": r.label(), "category": k.category, "value": r.value, "default": k.default, "systemd": k.systemd, "boot": r.boot.as_ref().map(|b| &b.0), "boot_file": r.boot.as_ref().map(|b| &b.1), "changed": r.changed(), "choices": r.choices, "doc": k.doc})
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                for r in &rows {
+                    let now = r.value.clone().unwrap_or_else(|| "-".into());
+                    let boot = r.boot.as_ref().map(|b| b.0.clone()).unwrap_or_default();
+                    let shown = if r.changed() { paint(&now, "33") } else { now.clone() };
+                    println!("  {:<9} {:<44} {}{}  default {}{}", r.knob().category, name(r), shown, " ".repeat(14usize.saturating_sub(now.chars().count())), r.knob().default, if boot.is_empty() { String::new() } else { format!(", at boot {boot}") });
+                }
+                println!("change one with: ctrlpanel tune set SETTING VALUE");
+            }
+            ExitCode::SUCCESS
+        }
+        (Some("suggest"), 1) => {
+            let s = tn::suggest(&rows, &tn::Facts::gather(&fsys::Root::default()));
+            if o.json {
+                let v: Vec<serde_json::Value> = s.iter().map(|x| serde_json::json!({"id": x.dev.as_ref().map_or(tn::KNOBS[x.knob].id().to_string(), |dv| format!("{}:{dv}", tn::KNOBS[x.knob].id())), "want": x.want, "now": rows.iter().find(|r| r.knob == x.knob && r.dev == x.dev).and_then(|r| r.value.clone()), "why": x.why, "source": x.source})).collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else if s.is_empty() {
+                println!("nothing to suggest for what runs here");
+            } else {
+                for x in &s {
+                    let id = x.dev.as_ref().map_or(tn::KNOBS[x.knob].id().to_string(), |dv| format!("{}:{dv}", tn::KNOBS[x.knob].id()));
+                    let now = rows.iter().find(|r| r.knob == x.knob && r.dev == x.dev).and_then(|r| r.value.clone()).unwrap_or_default();
+                    println!("  {id} = {}  (now {now})\n      {}\n      {}", paint(&x.want, "32"), x.why, paint(&x.source, "2"));
+                }
+                println!("apply them all with: ctrlpanel tune apply");
+            }
+            ExitCode::SUCCESS
+        }
+        (Some("apply"), 1) => {
+            let s = tn::suggest(&rows, &tn::Facts::gather(&fsys::Root::default()));
+            if s.is_empty() {
+                println!("nothing to suggest for what runs here");
+                return ExitCode::SUCCESS;
+            }
+            match tn::suggestions_plan(&ctx, &rows, &s, &format!("Apply {} tuning suggestions (now and at boot)", s.len())) {
+                Ok(p) => apply(&engine(), &p, o),
+                Err(e) => fail(e),
+            }
+        }
+        (Some("set"), 3) => {
+            let (want, value) = (rest[1].as_str(), rest[2].as_str());
+            let Some(row) = rows.iter().find(|r| name(r) == want || (r.dev.is_none() && tn::knob_by_id(want) == Some(r.knob))) else {
+                return fail(format!("unknown setting {}: see `ctrlpanel tune` for the names", util::sanitize(want)));
+            };
+            if row.value.is_none() {
+                return fail(format!("{} isn't on this system", row.label()));
+            }
+            match tn::set_plan(&ctx, row, value, true) {
+                Ok(p) => apply(&engine(), &p, o),
+                Err(e) => fail(e),
+            }
+        }
+        (Some("profiles"), 1) => {
+            let ps = tn::profiles(&ctx);
+            if o.json {
+                let v: Vec<serde_json::Value> = ps.iter().map(|p| serde_json::json!({"name": p.name, "about": p.about, "source": p.source, "file": p.path, "values": p.values.iter().map(|(k, v)| (tn::KNOBS[*k].id(), v.clone())).collect::<std::collections::BTreeMap<_, _>>()})).collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                for p in &ps {
+                    println!("  {:<24} {}{}", p.name, p.about, if p.path.is_some() { "  (saved)" } else { "" });
+                }
+                println!("apply one with: ctrlpanel tune profile NAME");
+            }
+            ExitCode::SUCCESS
+        }
+        (Some("profile"), 2) => {
+            let Some(p) = tn::profiles(&ctx).into_iter().find(|p| p.name == rest[1]) else {
+                return fail(format!("no profile {}: see `ctrlpanel tune profiles`", util::sanitize(&rest[1])));
+            };
+            match tn::apply_profile_plan(&ctx, &rows, &p, true) {
+                Ok(plan) => apply(&engine(), &plan, o),
+                Err(e) => fail(e),
+            }
+        }
+        (Some(x @ ("suggest" | "apply" | "set" | "profiles" | "profile")), _) => fail(format!("wrong number of arguments for tune {x}; see `ctrlpanel --help`")),
+        (Some(x), _) => fail(format!("unknown tune command {}; see `ctrlpanel --help`", util::sanitize(x))),
     }
 }
 
