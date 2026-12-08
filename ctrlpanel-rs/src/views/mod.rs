@@ -53,7 +53,9 @@ use crate::app::{Shared, View};
 use crate::ui::*;
 
 
-/// Services' place in `all` (counting from 0), for the Dashboard's links.
+/// Processes' place in `all` (counting from 0), for the Dashboard's links.
+pub const PROCESSES: usize = 1;
+/// Services' place in `all`, for the Dashboard's links.
 pub const SERVICES: usize = 2;
 /// Users' place in `all`.
 pub const USERS: usize = 7;

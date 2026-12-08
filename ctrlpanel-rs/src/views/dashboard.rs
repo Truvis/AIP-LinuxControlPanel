@@ -579,9 +579,11 @@ impl View for Dashboard {
         set_section(YELLOW);
         let rd = self.rd_hist.back().copied().unwrap_or(0);
         let wr = self.wr_hist.back().copied().unwrap_or(0);
-        let b = block(&format!("Disk I/O  read {}/s  write {}/s", fmt_bytes(rd), fmt_bytes(wr)), false);
+        let b = block(&format!("Disk I/O  read {}/s  write {}/s  (click: by process)", fmt_bytes(rd), fmt_bytes(wr)), false);
         let inner = b.inner(dio);
         f.render_widget(b, dio);
+        // a click anywhere on the panel opens Processes at Disk I/O: who is reading and writing
+        hit(dio, Hit::Open(crate::views::PROCESSES, crate::views::processes::DISK_IO));
         let per_disk = (inner.height as usize).saturating_sub(2).min(self.disk_rates.len());
         let [g1, g2, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         let w = g1.width as usize;
@@ -666,6 +668,8 @@ impl View for Dashboard {
                 Act::Confirm(Plan::new(format!("Turn NTP time synchronization {}", if on { "off" } else { "on" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
             }
             KeyCode::Char('b') => self.power_form(),
+            // who is using the disks: Processes at Disk I/O
+            KeyCode::Char('d') => Act::Open(crate::views::PROCESSES, crate::views::processes::DISK_IO),
             KeyCode::Char('l') => {
                 let (lang, keymap) = crate::sys::locale::current();
                 Act::Form {
@@ -751,6 +755,6 @@ impl View for Dashboard {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("s", "time sync"), ("l", "language, keyboard"), ("b", "reboot / power off"), ("r", "restart what needs it")]
+        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("s", "time sync"), ("l", "language, keyboard"), ("d", "disk I/O by process"), ("b", "reboot / power off"), ("r", "restart what needs it")]
     }
 }

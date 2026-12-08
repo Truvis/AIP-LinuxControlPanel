@@ -112,6 +112,8 @@ pub enum Act {
     Rollback(Record),
     /// Show a titled, scrollable text pane.
     Detail(String, Vec<Line<'static>>),
+    /// Open another section (by its place in the section list) at one of its tabs.
+    Open(usize, usize),
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
     Input {
         /// The question, shown before the answer.
@@ -1003,6 +1005,15 @@ impl App {
                 self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx });
             }
             Act::Status(s, l) => self.set_status(s, l),
+            Act::Open(i, t) if i < self.views.len() => {
+                self.side_focus = false;
+                self.switch(i);
+                if t < self.views[i].tabs().len() {
+                    let a = self.views[i].set_tab(t, &self.sh);
+                    self.handle(a);
+                }
+            }
+            Act::Open(..) => {}
             // Root only. The snapshot records the files the plan touches, so apply refuses if one of
             // them changes between this preview and the y. `origin` remembers who asked.
             Act::Confirm(mut plan) => {
