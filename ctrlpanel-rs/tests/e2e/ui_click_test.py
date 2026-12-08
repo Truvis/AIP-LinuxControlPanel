@@ -13,7 +13,7 @@ import fcntl, os, pty, select, struct, sys, termios, time, tempfile
 import pyte
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else "target/release/ctrlpanel"
-SECTIONS = sys.argv[2] if len(sys.argv) > 2 else "1234567890-=+"
+SECTIONS = sys.argv[2] if len(sys.argv) > 2 else "1234567890-=+*"
 COLS, ROWS = 160, 46
 # the palette's colours as pyte reports them (Night theme)
 MUTED, CYAN, ACCENT, SEL = "737aa2", "7dcfff", "7aa2f7", "2e3c64"

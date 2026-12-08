@@ -42,6 +42,14 @@ pub struct Security {
     htable: TableView,
     /// When the last audit finished (UTC).
     audited: Option<String>,
+    /// The Certificates tab, shown instead of the checks while `cert_mode`.
+    certs: crate::views::certs::Certs,
+    /// The Certificates tab is shown.
+    cert_mode: bool,
+    /// The Access control tab (SELinux, AppArmor).
+    mac: crate::views::mac::MacView,
+    /// The Access control tab is shown.
+    mac_mode: bool,
 }
 
 impl Security {
@@ -60,6 +68,10 @@ impl Security {
             history: vec![],
             htable: TableView::default(),
             audited: None,
+            certs: Default::default(),
+            cert_mode: false,
+            mac: Default::default(),
+            mac_mode: false,
         }
     }
 
@@ -231,6 +243,8 @@ impl View for Security {
     /// Take in a finished audit: drop selections that are no longer fixable and share the score
     /// with the dashboard and the sidebar.
     fn poll(&mut self, sh: &Shared) {
+        self.certs.poll();
+        self.mac.poll();
         if let Some(f) = self.loader.poll() {
             self.findings = f;
             self.audited = Some(crate::util::iso_utc(crate::util::now_epoch()).replace('T', " "));
@@ -248,6 +262,14 @@ impl View for Security {
     /// The summary line, then the checks with the detail pane, or the history.
     fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
         let [top, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(5)]).areas(area);
+        if self.cert_mode {
+            self.certs.draw(f, area);
+            return;
+        }
+        if self.mac_mode {
+            self.mac.draw(f, area);
+            return;
+        }
         f.render_widget(Paragraph::new(self.summary_line()), top);
         if self.history_mode {
             self.htable.render(
@@ -277,6 +299,12 @@ impl View for Security {
     /// one, space selects, a selects every low-risk fix, c clears, F fixes the selection, o
     /// filters, J/K scroll the details, z opens the history, u rolls back the last change.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.cert_mode {
+            return self.certs.key(k, sh);
+        }
+        if self.mac_mode {
+            return self.mac.key(k);
+        }
         if self.history_mode {
             if self.htable.nav(k.code) {
                 return Act::None;
@@ -384,12 +412,24 @@ impl View for Security {
 
     /// After a change: clear the selection and audit again.
     fn applied(&mut self, sh: &Shared) {
+        if self.cert_mode {
+            self.certs.activate(sh);
+        }
+        if self.mac_mode {
+            self.mac.activate();
+        }
         self.picked.clear();
         self.activate(sh);
     }
 
     /// The keys of the current mode.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.cert_mode {
+            return self.certs.hints();
+        }
+        if self.mac_mode {
+            return self.mac.hints();
+        }
         if self.history_mode {
             vec![("Enter", "roll back")]
         } else {
@@ -397,19 +437,47 @@ impl View for Security {
         }
     }
 
+    /// Access control: the SELinux mode chosen.
+    fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        self.mac.form(tag, &values)
+    }
+
+    /// Certificates: the CA path typed for n.
+    fn input(&mut self, tag: &str, value: String, sh: &Shared) -> Act {
+        self.certs.input(tag, value, sh)
+    }
+
     /// The checks, and the change history (z also switches).
     fn tabs(&self) -> &'static [&'static str] {
-        &["Checks", "Change history"]
+        &["Checks", "Change history", "Certificates", "Access control"]
     }
 
     /// The tab shown.
     fn tab(&self) -> usize {
-        usize::from(self.history_mode)
+        if self.mac_mode {
+            3
+        } else if self.cert_mode {
+            2
+        } else {
+            usize::from(self.history_mode)
+        }
     }
 
     /// Show the checks (0) or the change history (1), which is read afresh each time and opens
     /// on the newest change.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
+        self.cert_mode = i == 2;
+        self.mac_mode = i == 3;
+        if i == 3 {
+            self.history_mode = false;
+            self.mac.activate();
+            return Act::None;
+        }
+        if i == 2 {
+            self.history_mode = false;
+            self.certs.activate(sh);
+            return Act::None;
+        }
         if i == 0 {
             self.history_mode = false;
             return Act::None;
@@ -428,12 +496,20 @@ impl View for Security {
 
     /// Problems only (o), on the checks.
     fn chips(&self) -> Vec<Chip> {
-        if self.history_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
+        if self.history_mode || self.cert_mode || self.mac_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
     }
 
     /// The table shown, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
-        if self.history_mode { Some(&mut self.htable) } else { Some(&mut self.table) }
+        if self.mac_mode {
+            Some(&mut self.mac.table)
+        } else if self.cert_mode {
+            Some(&mut self.certs.table)
+        } else if self.history_mode {
+            Some(&mut self.htable)
+        } else {
+            Some(&mut self.table)
+        }
     }
 
     /// The hardening score after the sidebar label, colored by how good it is.

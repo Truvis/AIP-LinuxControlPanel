@@ -36,6 +36,18 @@ pub mod power;
 pub mod sshkeys;
 // Password aging, setting a password through passwd, and the failed-login counter.
 pub mod aging;
+// TLS certificates in use here and CAs added to the trust store.
+pub mod certs;
+// A new scheduled job: a systemd timer or a cron.d entry.
+pub mod schedule;
+// Repositories (on, off) and package holds.
+pub mod repos;
+// Docker and Podman containers and libvirt VMs.
+pub mod containers;
+// SELinux and AppArmor.
+pub mod mac;
+// LVM volumes (grow) and swap (add a swap file).
+pub mod volumes;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

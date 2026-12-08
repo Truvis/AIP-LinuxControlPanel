@@ -207,8 +207,8 @@ thread_local! {
 /// entry, its tabs and the titles and headers of its panes, so it is plain where you are.
 pub fn section_color(i: usize) -> Color {
     // Dashboard, Processes, Services, Startup, Logs, Network, Storage, Users, Packages,
-    // Security, Kernel, Clean-up, Tuning; then the apps
-    const C: [Color; 13] = [ACCENT, CYAN, GREEN, YELLOW, PURPLE, CYAN, GREEN, YELLOW, PURPLE, RED, ACCENT, GREEN, YELLOW];
+    // Security, Kernel, Clean-up, Tuning, Containers; then the apps
+    const C: [Color; 14] = [ACCENT, CYAN, GREEN, YELLOW, PURPLE, CYAN, GREEN, YELLOW, PURPLE, RED, ACCENT, GREEN, YELLOW, CYAN];
     C.get(i).copied().unwrap_or(CYAN)
 }
 

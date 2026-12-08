@@ -15,7 +15,7 @@ use crate::ui::*;
 use crate::util::{fmt_bytes, fmt_duration, now_epoch};
 
 /// The tabs.
-const SUBS: [&str; 4] = ["Overview", "Files", "Rules", "Sources"];
+const SUBS: [&str; 5] = ["Overview", "Files", "Rules", "Sources", "Journal"];
 /// The tab indexes.
 const OVERVIEW: usize = 0;
 /// The log files.
@@ -24,6 +24,8 @@ const FILES: usize = 1;
 const RULES: usize = 2;
 /// The programs that log.
 const SOURCES: usize = 3;
+/// The journal, queried.
+const JOURNAL: usize = 4;
 
 /// The Logs section.
 #[derive(Default)]
@@ -42,6 +44,8 @@ pub struct Logs {
     src_loader: Loader<Result<Vec<Source>, String>>,
     /// The latest sources, or why they couldn't be read.
     sources: Option<Result<Vec<Source>, String>>,
+    /// The Journal tab.
+    journal: crate::views::journal::Journal,
 }
 
 /// A syslog priority's name and color.
@@ -321,6 +325,7 @@ impl View for Logs {
 
     /// Take in a finished report (and start counting sources when that tab is shown).
     fn poll(&mut self, sh: &Shared) {
+        self.journal.poll();
         if let Some(r) = self.loader.poll() {
             self.report = Some(r);
             if self.sub == SOURCES {
@@ -338,6 +343,10 @@ impl View for Logs {
 
     /// The current tab.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+        if self.sub == JOURNAL {
+            self.journal.draw(f, area);
+            return;
+        }
         let busy = if self.loader.busy() || self.src_loader.busy() { format!(" {}", spinner()) } else { String::new() };
         if self.report.is_none() {
             placeholder(f, area, "Logs", &format!("{} reading the logging configuration…", spinner()), MUTED);
@@ -379,6 +388,9 @@ impl View for Logs {
 
     /// Enter: details of the selected file, rule or program.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
+        if self.sub == JOURNAL {
+            return self.journal.key(k);
+        }
         if self.sub == OVERVIEW {
             if let KeyCode::Char(c @ ('j' | 's' | 'a' | 'r')) = k.code {
                 return self.overview_file(c).map_or_else(|| Act::info("that program isn't installed here"), |p| edit(&p));
@@ -423,6 +435,7 @@ impl View for Logs {
             }
             RULES => vec![Chip::button("✎ Edit the rule's file (e)", KeyCode::Char('e'))],
             FILES => vec![Chip::button("✎ Edit what writes it (e)", KeyCode::Char('e'))],
+            JOURNAL => self.journal.chips(),
             _ => Vec::new(),
         }
     }
@@ -440,6 +453,10 @@ impl View for Logs {
     /// Show tab `i`; Sources counts the journal the first time.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.sub = i;
+        if i == JOURNAL {
+            self.journal.load();
+            return Act::None;
+        }
         self.table = TableView::default();
         self.text = TextPane::default();
         if i == SOURCES && self.sources.is_none() && !self.src_loader.busy() {
@@ -450,7 +467,10 @@ impl View for Logs {
     }
 
     /// What the tab is about.
-    fn tab_note(&self, _sh: &Shared) -> String {
+    fn tab_note(&self, sh: &Shared) -> String {
+        if self.sub == JOURNAL {
+            return if sh.is_root { String::new() } else { "without root: your own entries and, in groups adm or systemd-journal, the system's".into() };
+        }
         match (self.sub, &self.report) {
             (_, Some(r)) if !r.saw_all_processes => "run as root to see every process's open files".into(),
             _ => String::new(),
@@ -462,12 +482,22 @@ impl View for Logs {
         match self.sub {
             OVERVIEW => vec![("j/s/a/r", "edit journald/syslog/auditd/logrotate"), ("R", "read again")],
             SOURCES => vec![("Enter", "details"), ("R", "read again")],
+            JOURNAL => self.journal.hints(),
             _ => vec![("Enter", "details"), ("e", "edit its file"), ("R", "read again")],
         }
     }
 
     /// The current tab's table.
     fn table(&mut self) -> Option<&mut TableView> {
-        (self.sub != OVERVIEW).then_some(&mut self.table)
+        match self.sub {
+            OVERVIEW => None,
+            JOURNAL => Some(&mut self.journal.table),
+            _ => Some(&mut self.table),
+        }
+    }
+
+    /// The Journal's filters.
+    fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        if tag == "journal" { self.journal.form(&values) } else { Ok(Act::None) }
     }
 }

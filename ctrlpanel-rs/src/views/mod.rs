@@ -10,6 +10,8 @@ mod dashboard;
 mod kernel;
 // where logs go and what is logged: journal, syslog rules, audit, log files, sources
 mod logs;
+// Logs > Journal.
+mod journal;
 // interfaces, listening sockets, connections, routes and DNS, the firewall and its rules
 mod network;
 // updates (security ones flagged), installed packages, search, install and remove
@@ -18,6 +20,10 @@ mod packages;
 pub(crate) mod processes;
 // the hardening audit, its fixes, and the change history with rollback
 mod security;
+// Security > Certificates.
+mod certs;
+// Security > Access control.
+mod mac;
 // systemd services, timers and sockets
 mod services;
 // everything that starts by itself, and boot settings
@@ -28,6 +34,8 @@ mod storage;
 mod users;
 // Tuning: common kernel settings, suggestions for this machine, profiles
 mod tuning;
+// Docker and Podman containers, libvirt VMs.
+mod containers;
 
 use ratatui::text::{Line, Span};
 
@@ -48,6 +56,8 @@ pub const PACKAGES: usize = 8;
 pub const SECURITY: usize = 9;
 /// Tuning's place in `all`.
 pub const TUNING: usize = 12;
+/// Containers' place in `all`.
+pub const CONTAINERS: usize = 13;
 
 /// The fixed sections, in the order of the section bar; the constants above must stay in step
 /// with it.
@@ -66,6 +76,7 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(kernel::Kernel::default()),
         Box::new(cleanup::Cleanup::default()),
         Box::new(tuning::Tuning::default()),
+        Box::new(containers::Containers::default()),
     ]
 }
 
@@ -82,7 +93,7 @@ pub fn plain(lines: &[String], color: ratatui::style::Color) -> Vec<Line<'static
 /// A unit's newest 200 journal entries, for the l key of Services and Startup.
 pub fn unit_log(unit: &str) -> crate::app::Act {
     use crate::sys::systemd::{self, JournalQuery};
-    let q = JournalQuery { lines: 200, priority: None, unit: Some(unit.to_string()), kernel: false, since: None, boot: false };
+    let q = JournalQuery { lines: 200, priority: None, unit: Some(unit.to_string()), kernel: false, since: None, boot: false, ..Default::default() };
     let lines = match systemd::journal(&q) {
         Ok(v) if v.is_empty() => vec![Line::from(Span::styled("no journal entries for this unit", fg(MUTED)))],
         Ok(v) => v
