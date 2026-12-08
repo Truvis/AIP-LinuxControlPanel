@@ -34,6 +34,8 @@ pub mod sysctl_docs;
 pub mod power;
 // The public keys that may log in to each account: list, add, remove, fix permissions.
 pub mod sshkeys;
+// Password aging, setting a password through passwd, and the failed-login counter.
+pub mod aging;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

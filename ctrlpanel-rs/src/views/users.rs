@@ -221,6 +221,26 @@ impl View for Users {
             "group" => manage::add_group(&ctx, &get(0)),
             "groups" => manage::set_groups(&ctx, &self.target, &get(0)),
             "shell" => manage::set_shell(&ctx, &self.target, &get(0)),
+            "aging" => {
+                use crate::sys::aging;
+                let user = self.target.clone();
+                let cur = aging::parse(&crate::util::read("/etc/shadow"), &user).ok_or("/etc/shadow has no line for this account")?;
+                let num = |i: usize, what: &str| -> Result<Option<i64>, String> {
+                    let t = get(i);
+                    if t.trim().is_empty() { Ok(None) } else { t.trim().parse::<i64>().map(Some).map_err(|_| format!("{what}: a number of days, or empty")) }
+                };
+                let expire = match get(4).trim() {
+                    "" => None,
+                    d => Some(aging::date_to_day(d).ok_or("Expires: a date as YYYY-MM-DD, or empty for never")?),
+                };
+                let new = aging::Aging { last: cur.last, min: num(0, "Min days")?, max: num(1, "Max days")?.or(Some(99999)), warn: num(2, "Warn days")?, inactive: num(3, "Inactive days")?, expire };
+                // the form's empty "no limit" is 99999 in the file; compare like with like
+                let cur_cmp = aging::Aging { max: cur.max.or(Some(99999)), ..cur.clone() };
+                let force = get(5) == "yes" && cur.last != Some(0);
+                let today = (crate::util::now_epoch() / 86_400) as i64;
+                let me = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
+                aging::plan(&user, &cur_cmp, &new, force, today, &me)
+            }
             "sshkey" => {
                 use crate::sys::sshkeys;
                 let user = get(0).trim().to_string();
@@ -266,6 +286,39 @@ impl View for Users {
                 match crate::sys::sshkeys::owner(&user) {
                     Some((uid, gid, home)) => Act::Confirm(crate::sys::sshkeys::fix_plan(&user, uid, gid, &home)),
                     None => Act::warn(format!("no account named {user}")),
+                }
+            }
+            KeyCode::Char('p') if self.sub == 0 => match self.table.selected().map(|r| r.key.clone()) {
+                Some(user) => Act::Confirm(crate::sys::aging::password_plan(&user)),
+                None => Act::None,
+            },
+            KeyCode::Char('F') if self.sub == 0 => match self.table.selected().map(|r| r.key.clone()) {
+                Some(user) if crate::util::which("faillock") => Act::Confirm(crate::sys::aging::faillock_plan(&user)),
+                Some(_) => Act::warn("faillock isn't installed (pam_faillock isn't in use here)"),
+                None => Act::None,
+            },
+            KeyCode::Char('e') if self.sub == 0 => {
+                use crate::sys::aging;
+                let Some(user) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
+                let Some(a) = aging::parse(&crate::util::read("/etc/shadow"), &user) else { return Act::warn("/etc/shadow can't be read (root needed) or has no line for this account") };
+                let n = |x: Option<i64>| x.filter(|v| *v >= 0).map(|v| v.to_string()).unwrap_or_default();
+                let last = match a.last {
+                    Some(0) => "must change at the next login".to_string(),
+                    Some(d) => format!("last changed {}", aging::day_to_date(d)),
+                    None => "never changed".to_string(),
+                };
+                self.target = user.clone();
+                Act::Form {
+                    title: format!(" Password aging of {user} "),
+                    tag: "aging",
+                    fields: vec![
+                        Field::new("Min days", n(a.min), &format!("days before it may be changed again ({last})")),
+                        Field::new("Max days", if a.max == Some(99999) { String::new() } else { n(a.max) }, "days a password lasts; empty for no limit"),
+                        Field::new("Warn days", n(a.warn), "days of warning before it expires"),
+                        Field::new("Inactive days", n(a.inactive), "days after it expires before the account locks; empty for never"),
+                        Field::new("Expires", a.expire.filter(|e| *e >= 0).map(aging::day_to_date).unwrap_or_default(), "the date the account stops working, YYYY-MM-DD; empty for never"),
+                        Field::check("Change at login", a.last == Some(0), "make the next login choose a new password"),
+                    ],
                 }
             }
             KeyCode::Char('L') => self.lock(true),
@@ -361,7 +414,7 @@ impl View for Users {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("n", "new"), ("x", "delete"), ("g", "groups"), ("s", "shell"), ("L/U", "lock/unlock"), ("a", "all/people")],
+            0 => vec![("n", "new"), ("x", "delete"), ("p", "password"), ("e", "aging, expiry"), ("g", "groups"), ("s", "shell"), ("L/U", "lock/unlock"), ("F", "reset failed logins"), ("a", "all/people")],
             1 => vec![("n", "new group"), ("x", "delete"), ("a", "all")],
             2 => vec![("e", "edit /etc/sudoers")],
             3 => vec![("n", "add a key"), ("x", "remove"), ("f", "fix permissions")],

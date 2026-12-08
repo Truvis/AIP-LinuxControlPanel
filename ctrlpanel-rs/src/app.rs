@@ -406,7 +406,7 @@ enum Dialog {
     Rollback { rec: Record, lines: Vec<String>, scroll: u16 },
     /// A change being applied or rolled back on a background thread: `rx` brings the result,
     /// `keep` is the plan's lockout guard, `verb` is "Applying" or "Rolling back".
-    Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str, restart: Vec<String> },
+    Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str, restart: Vec<String>, then_run: Vec<String> },
     /// A plan being worked out on a background thread (see [`Act::Prepare`]); Esc gives up on it.
     Preparing { title: String, since: Instant, rx: Receiver<Result<Plan, String>> },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
@@ -484,6 +484,8 @@ pub struct App {
     /// The popups under the one shown, opened one from another (a file from the list of files a
     /// popup refers to): Esc goes back to the last.
     back: Vec<Dialog>,
+    /// A command that needs the terminal (passwd), run between frames: see [`Plan::then_run`].
+    pending_cmd: Option<Vec<String>>,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -540,7 +542,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -656,6 +658,19 @@ impl App {
             }
             // The editor runs here, between frames: it needs the terminal itself, which only this loop
             // holds.
+            // a command that needs the terminal (passwd): the panel steps aside while it runs
+            if let Some(argv) = self.pending_cmd.take() {
+                let r = suspend(t, || {
+                    println!("ctrlpanel: running {} (the panel comes back when it ends)\n", argv.join(" "));
+                    std::process::Command::new(&argv[0]).args(&argv[1..]).status()
+                })?;
+                match r {
+                    Ok(s) if s.success() => self.set_status(format!("{}: done", argv.join(" ")), Level::Ok),
+                    Ok(s) => self.set_status(format!("{} ended with {s}: nothing changed (the saved copy is in the history)", argv.join(" ")), Level::Warn),
+                    Err(e) => self.set_status(format!("{}: {e}", argv[0]), Level::Err),
+                }
+                self.changed();
+            }
             if let Some((v, path, initial, existed)) = self.pending_edit.take() {
                 let r = suspend(t, || crate::editor::edit(&path, &initial))?;
                 match r {
@@ -860,10 +875,11 @@ impl App {
         let title = plan.title.clone();
         let keep = plan.keep.clone();
         let restart = plan.restart.clone();
+        let then_run = plan.then_run.clone();
         thread::spawn(move || {
             let _ = tx.send(engine.apply(&plan));
         });
-        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep, verb: "Applying", restart });
+        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep, verb: "Applying", restart, then_run });
     }
 
     /// Roll a change back on a background thread. `stop_unit` is the lockout guard's timer (when
@@ -880,7 +896,7 @@ impl App {
             }
             let _ = tx.send(r);
         });
-        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep: None, verb: "Rolling back", restart: Vec::new() });
+        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep: None, verb: "Rolling back", restart: Vec::new(), then_run: Vec::new() });
     }
 
     /// Advance the dialogs that change by themselves: a background change reporting back, and a
@@ -904,7 +920,7 @@ impl App {
         // services that read the file just written: offered a restart once the dialog closes
         let mut offer: Vec<String> = Vec::new();
         match &mut self.dialog {
-            Some(Dialog::Busy { rx, keep, verb, title, restart, .. }) => match rx.try_recv() {
+            Some(Dialog::Busy { rx, keep, verb, title, restart, then_run, .. }) => match rx.try_recv() {
                 Ok(Ok(rec)) => {
                     // A guarded change that was really applied goes on to the confirmation countdown;
                     // a dry run or a rollback just reports.
@@ -921,6 +937,10 @@ impl App {
                         self.status = Some((msg, Level::Ok, Instant::now()));
                         if *verb == "Applying" {
                             offer = std::mem::take(restart);
+                            // a command that needs the terminal runs next, between frames
+                            if !then_run.is_empty() && rec.id != "dry-run" {
+                                self.pending_cmd = Some(std::mem::take(then_run));
+                            }
                         }
                         next = Some(None);
                     }

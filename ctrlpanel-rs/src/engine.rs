@@ -199,6 +199,10 @@ pub struct Plan {
     /// offers to restart them (a separate change, so saying no leaves the edit in place).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restart: Vec<String>,
+    /// A command that needs the terminal (`passwd USER`), run once the plan is applied: the
+    /// panel steps aside while it runs, so the panel never sees what is typed into it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub then_run: Vec<String>,
 }
 
 /// A lockout guard, see [`Plan::keep`]. It is stored in the change record too, so the history
