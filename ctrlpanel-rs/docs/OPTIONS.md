@@ -34,7 +34,7 @@ clean-up tasks work without it.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `audit` | Run the 121 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `audit` | Run the 125 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
 | `fix --failed` | The same for every failing check that is safe to fix in bulk | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |
@@ -214,7 +214,7 @@ unknown option or command exits 1 with a pointer to `--help`.
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins, Login environment | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell, `p` password, `e` aging and expiry, `F` reset failed logins; SSH keys: `n` add, `x` remove, `f` fix permissions; Failed logins: `b` fail2ban's bans, `u` unban the selected address; Login environment: Enter show, `e` edit, `n` a new limits.d or profile.d file |
 | `9` | Packages | Updates, Installed, Search, Sources | `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
 | `0` | Security | Checks, Change history, Certificates, Access control | Certificates: `n` trust a CA, `x` stop trusting one; Access control: Enter flip a boolean, `m` SELinux mode, `c`/`e` AppArmor complain or enforce; Checks: `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` the other tab, `u` undo last, `J`/`K` scroll details; Change history: Enter rolls back |
-| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict, `f` third-party and suspicious only, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
+| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict and what uses it, `a` `n` `t` `k` `i` the groups (All, Check, Third-party, With Linux, Idle), `f` the next group, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
 | `+` | Tuning | Settings, Suggestions, Profiles | Settings: Enter or `e` change (a disk setting per disk; Keep after reboot writes sysctl.d, tmpfiles.d or a udev rule), `i` details, `c` changed only; Suggestions: Enter preview, `a` apply all, `i` why; Profiles: Enter apply, `n` save current, `e` edit, `x` delete, `i` values |
 | `*` | Containers | | `s` start, `x` stop, `r` restart, `l` logs, `p` restart policy, `D` delete a stopped one |

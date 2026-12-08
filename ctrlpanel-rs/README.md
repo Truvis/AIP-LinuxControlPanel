@@ -32,8 +32,8 @@ terminal escape sequences before it is drawn.
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
-| 0 | Security | 121 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
-| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each and their kind, grouped as All, Check, Third-party and With Linux (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
+| 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
+| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
@@ -175,6 +175,12 @@ ctrlpanel history [--json]                  list recorded changes
 ctrlpanel cleanup [--json]                  what each clean-up task would free
 ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
 ctrlpanel checks [--markdown]               the check catalog with references
+ctrlpanel tune [--json]                     kernel settings: now, default, at boot (disk settings per disk)
+ctrlpanel tune suggest [--json]             suggestions for this machine, with evidence and source
+ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change
+ctrlpanel tune set SETTING VALUE [--yes]    one setting now and at boot (io_scheduler:DISK for a disk)
+ctrlpanel tune profiles [--json]            built-in and saved profiles
+ctrlpanel tune profile NAME [--yes]         apply a profile as one change
 ctrlpanel apps [--json]                     installed server software and where its configuration lives
 ctrlpanel apps show APP [--json]            units, ports, configuration files (package, changed, local)
 ctrlpanel apps check APP                    the app's own configuration check (nginx -t, sshd -t...)
@@ -293,9 +299,14 @@ why and whose advice. Profiles: Enter applies one, `n` saves the current values 
 (`/etc/ctrlpanel/profiles/NAME.conf`, lines of `setting = value`), `e` edits a saved one, `x`
 deletes it, `i` lists its values against the current ones. In Network › Traffic: Enter drills
 into a process's connections, Esc goes back; rates need two samples (a second).
-In Kernel › Modules: Enter says why a module got its verdict; the group chips (with counts)
-show All, ⚠ Check (hidden, rootkit names, unknown files, odd taint), Third-party or With Linux
-(`a` `n` `t` `k`, or `f` steps through them); the KIND column says what a module is for (network
+In Kernel › Modules: Enter says why a module got its verdict and what uses it; the group chips
+(with counts) show All, ⚠ Check (hidden, rootkit names, unknown files, odd taint), Third-party,
+With Linux or Idle (`a` `n` `t` `k` `i`, or `f` steps through them); the USE column says whether
+something holds the module (a reference, a module that needs it, a mounted file system of its
+type), it drives a device (bound in sysfs), it is a kind the kernel loads on demand (firewall,
+crypto, file systems, protocols), or it is idle: nothing uses it and it drives no device, so it
+can be unloaded (`x`) or blocked (`b`), both undone with a click. Idle is evidence, not proof:
+a device plugged in later may need the module; the KIND column says what a module is for (network
 driver, filesystem, graphics, storage, firewall...); `b`/`u` block or unblock, `x` unloads. A
 module ships with Linux when the kernel did not taint it out-of-tree (`O`: the loader sets it
 on any module without the intree mark that kbuild gives everything built inside the kernel
@@ -620,7 +631,9 @@ Details that matter:
   groups, mount options for /var/tmp, /home, /var and /var/log, cron and at allow lists, SSH
   forwarding, PAM, access list and banner, sudo without a password and its timeout, su limited
   to an empty group, USBGuard, and the ANSSI kernel and network settings (SysRq,
-  mmap_min_addr, ARP, route_localnet, RFC 1337).
+  mmap_min_addr, ARP, route_localnet, RFC 1337), Bluetooth with no controller (CIS 3.1.3,
+  STIG RHEL-09-291035), KSPP's low-cost boot options, logs sent off the host, and NTS for
+  chrony.
 - **IP forwarding** is N/A on hosts that route for containers, VMs or VPNs: Docker, Podman,
   Proxmox, libvirt, LXD, Incus, LXC, Kubernetes, or interfaces such as `vmbr0`, `docker0`,
   `tailscale0`, `wg0`.
@@ -632,6 +645,7 @@ Details that matter:
   `/proc/modules` and `/sys/module` (Diamorphine does) is only visible through the taint flag it
   leaves; one that hooks system calls can hide from all of this, which is why the checks say
   what they compare rather than "clean".
+
 
 
 #### Kernel
@@ -654,6 +668,7 @@ Details that matter:
 | `kernel-userfaultfd` | Disable unprivileged userfaultfd | low | auto |  |  |  |  |  | KSPP |
 | `kernel-sysrq` | Magic SysRq keys off | low | auto, single |  |  |  |  |  | ANSSI-BP-028 R9 |
 | `kernel-mmap-min-addr` | Low memory can't be mapped | medium | auto |  |  |  |  |  | ANSSI-BP-028 R8; KSPP |
+| `kernel-cmdline-kspp` | Kernel boot options for memory hardening (KSPP) | low | auto, single |  |  |  |  |  | KSPP recommended kernel command line options |
 | `kernel-mac` | Mandatory access control (AppArmor or SELinux) | medium | guidance | 1.3.1.1-1.3.1.4 | UBTU-24-100500, UBTU-24-100510 | 1.3.1.1-1.3.1.4 | 1.3.1.2, 1.3.1.3, 1.3.1.5 | RHEL-09-431010, RHEL-09-431015 |  |
 | `kernel-coredumps` | Disable core dumps | medium | auto | 1.5.3 |  | 1.5.3 | 1.5.3, 1.5.4 | RHEL-09-213085, RHEL-09-213090, RHEL-09-213095 |  |
 
@@ -728,6 +743,7 @@ Details that matter:
 | `mod-legacy-fs` | Block unneeded filesystem modules | low | auto | 1.1.1.1-1.1.1.5 |  | 1.1.1.1-1.1.1.5 | 1.1.1.1-1.1.1.5 | RHEL-09-231195 |  |
 | `mod-udf` | Block the udf filesystem module | low | auto | 1.1.1.8 |  | 1.1.1.8 | 1.1.1.7 |  |  |
 | `mod-usb-storage` | Block USB storage | medium | auto, single | 1.1.1.9 | UBTU-24-300039 | 1.1.1.9 | 1.1.1.8 | RHEL-09-291010 |  |
+| `dev-bluetooth` | Bluetooth off where there is no controller | medium | auto, single | 3.1.3 |  |  |  | RHEL-09-291035 |  |
 | `dev-usbguard` | USB devices allow-listed (USBGuard) | medium | auto, single |  |  |  |  | RHEL-09-291015, RHEL-09-291020, RHEL-09-291025, RHEL-09-291030 |  |
 | `mod-net-protocols` | Block rare network protocols (DCCP, SCTP, RDS, TIPC) | medium | auto | 3.2.1-3.2.4 |  | 3.2.1-3.2.4 | 3.2.1-3.2.4 | RHEL-09-213060, RHEL-09-213065 |  |
 | `mod-autoload-helper` | Module autoloading runs the real modprobe | high | guidance |  |  |  |  |  | Documentation/admin-guide/sysctl/kernel.rst (modprobe); ATT&CK T1547.006 |
@@ -747,6 +763,7 @@ Details that matter:
 | `svc-snmpd` | SNMP daemon off | low | auto | 2.1.15 |  | 2.1.15 |  |  |  |
 | `svc-legacy-servers` | Legacy clear-text servers removed (telnet, rsh, NIS, xinetd) | high | auto | 2.1.19, 2.2.1 | UBTU-24-100030, UBTU-24-100040 | 2.1.19, 2.2.1 | 2.1.15 | RHEL-09-215040 |  |
 | `svc-time-sync` | One time synchronization service running | medium | auto | 2.3.1.1 |  | 2.3.1.1 | 2.3.1 |  | the DISA STIGs require chrony specifically (UBTU-24-100700, RHEL-09-252010, RHEL-09-252015) |
+| `svc-time-nts` | Time sources authenticated with NTS | low | guidance |  |  |  |  |  | RFC 8915; chrony.conf(5) nts option |
 
 #### Logging and audit
 
@@ -755,6 +772,7 @@ Details that matter:
 | `log-auditd` | auditd installed and running | medium | auto | 6.2.1.1, 6.2.1.2 | UBTU-24-100400, UBTU-24-100410 | 6.2.1.1, 6.2.1.2 | 6.3.1.1, 6.3.1.4 | RHEL-09-653010, RHEL-09-653015 |  |
 | `log-audit-rules` | Audit rules for the CIS 6.2.3 groups | medium | auto | 6.2.3.1-6.2.3.13, 6.2.3.15-6.2.3.19 | UBTU-24-200280-200320, UBTU-24-900250, UBTU-24-900260, UBTU-24-900340, UBTU-24-900350, UBTU-24-500010 | 6.2.3.1, 6.2.3.3-6.2.3.5, 6.2.3.8, 6.2.3.11, 6.2.3.12, 6.2.3.19 | 6.3.3.1, 6.3.3.3-6.3.3.5, 6.3.3.8, 6.3.3.12, 6.3.3.14, 6.3.3.19 | RHEL-09-654225-654245, RHEL-09-654255, RHEL-09-654075, RHEL-09-654080 |  |
 | `log-auditd-config` | auditd keeps logs and acts on a full disk; auditing from boot | high | auto, single | 6.2.1.3, 6.2.1.4, 6.2.2.1-6.2.2.4 |  |  |  | RHEL-09-212055, RHEL-09-653020-RHEL-09-653070, RHEL-09-653120 |  |
+| `log-remote` | Logs are sent off the host | medium | guidance |  |  |  |  |  | CIS: remote logging with rsyslog or systemd-journal-upload; NIST SP 800-92; ATT&CK T1070.002 |
 | `log-journald-persistent` | Journal kept across reboots | medium | auto | 6.1.2.4 |  | 6.1.2.4 | 6.2.2.4 |  |  |
 | `log-journald-compress` | Journal compression on | low | auto | 6.1.2.3 |  | 6.1.2.3 | 6.2.2.3 |  |  |
 | `log-sudo-logfile` | sudo keeps its own log file | low | auto | 5.2.3 |  | 5.2.3 | 5.2.3 |  |  |
@@ -815,7 +833,7 @@ Details that matter:
 | `ld-search-path` | Only root can add libraries to the search path | medium | guidance |  |  |  |  |  | ldconfig(8); ATT&CK T1574.006; Elastic rule Dynamic Linker Modification (ld.so.conf) |
 | `hidden-processes` | No processes hidden from /proc listings | high | guidance |  |  |  |  |  | ATT&CK T1014, T1574.006 (libprocesshider used by TeamTNT) |
 
-121 checks.
+125 checks.
 
 ## Clean-up tasks
 

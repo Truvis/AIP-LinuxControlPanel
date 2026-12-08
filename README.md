@@ -4,7 +4,7 @@
 place and runs every change through a single engine that previews it, validates it, records it
 and can roll it back.
 
-![The Security section: 121 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
+![The Security section: 125 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
 
 | At a glance | |
 |---|---|
@@ -184,8 +184,8 @@ toggles, the hint bar's keys and every dialog button.
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it) |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; unban an address; edit or add a limits or profile.d file |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key | refresh, upgrade, security-only upgrade, install, remove, hold a package at its version, turn a repository on or off |
-| 0 | Security | 121 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
-| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices) | block or unblock a module, turn `/etc/ld.so.preload` off |
+| 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
+| - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices); for each module, what uses it (a reference, a module that needs it, a device it drives, a mounted file system) and an Idle group of modules nothing uses | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
 | + | Tuning | 84 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
@@ -195,7 +195,7 @@ The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying use
 clipboard, also over SSH). Ten colour themes, two of them with drawn neon and starship-console
 backgrounds, and an Auto setting that switches between a day and a night theme by the clock.
 
-Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`,
+Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`, `tune`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
 `--json` and `--dry-run`. See [Quick start](#quick-start).
 
@@ -380,7 +380,7 @@ The changes that can cut off your own session get extra guards:
 
 ### The hardening audit
 
-The audit comes first; fixing is a separate, explicit step. Each of the 121 checks reports PASS,
+The audit comes first; fixing is a separate, explicit step. Each of the 125 checks reports PASS,
 FAIL, WARN (correct now but not pinned for the next boot, or the reverse), INFO, N/A (with the
 reason) or ERROR (couldn't tell, usually needs root). The score weights high, medium and low
 severity 3:2:1, and a warning counts half.
@@ -388,14 +388,14 @@ severity 3:2:1, and a warning counts half.
 | Area | Checks | Examples |
 |---|---:|---|
 | SSH server | 24 | root login, empty passwords, X11 and all forwarding, PAM, an access list, a banner, ciphers/MACs/KEX against CIS lists (post-quantum `mlkem768x25519` kept), host key permissions |
-| Kernel | 18 | `kptr_restrict`, Yama ptrace scope, unprivileged eBPF, kexec, TIOCSTI, SysRq, `mmap_min_addr`, AppArmor or SELinux |
+| Kernel | 19 | `kptr_restrict`, Yama ptrace scope, unprivileged eBPF, kexec, TIOCSTI, SysRq, `mmap_min_addr`, KSPP boot options, AppArmor or SELinux |
 | Network stack | 15 | forwarding, ICMP redirects, source routing, reverse-path filtering, SYN cookies, IPv6 router advertisements, ARP filtering, `route_localnet`, RFC 1337 |
 | Accounts and login | 14 | account lockout (pam_faillock), password quality and history, no `nullok`, sudo without a password, sudo timeout, su limited to an empty group, password aging, umask, `TMOUT` |
-| Kernel modules and devices | 10 | rare filesystems and protocols, USB storage, USBGuard, autoload helper, modprobe.d hooks, hidden modules |
+| Kernel modules and devices | 11 | rare filesystems and protocols, USB storage, USBGuard, Bluetooth with no controller, autoload helper, modprobe.d hooks, hidden modules |
 | File permissions | 10 | `/etc/passwd`, `/etc/shadow`, cron directories, cron and at allow lists, world-writable files, setuid inventory |
-| Services | 7 | host firewall active, Avahi, CUPS, rpcbind, SNMP, legacy clear-text servers, time sync |
+| Services | 8 | host firewall active, Avahi, CUPS, rpcbind, SNMP, legacy clear-text servers, time sync, NTS |
 | Integrity, loader and rootkit indicators | 7 | AIDE, `/etc/ld.so.preload`, `LD_PRELOAD` in settings and sudo, library search path, hidden processes |
-| Logging and audit | 6 | auditd running, auditd's disk-full actions and boot auditing, the CIS 6.2.3 audit rule groups, persistent journal, sudo log |
+| Logging and audit | 7 | logs sent off the host, auditd running, auditd's disk-full actions and boot auditing, the CIS 6.2.3 audit rule groups, persistent journal, sudo log |
 | Mounts | 5 | `/tmp`, `/dev/shm`, `/var/tmp`, `/home`, `/var` and `/var/log` options |
 | Updates | 3 | automatic security updates, pending security updates, crypto policy not LEGACY |
 | Boot | 2 | GRUB password, `grub.cfg` permissions |
@@ -716,6 +716,8 @@ sudo ctrlpanel fix --failed                      # every failing check that is s
 sudo ctrlpanel history                           # every recorded change
 sudo ctrlpanel rollback latest                   # undo the last one
 sudo ctrlpanel startup                           # everything that starts at boot, login or on a schedule
+sudo ctrlpanel tune suggest                      # tuning suggestions for what runs here
+sudo ctrlpanel tune set io_scheduler:sda mq-deadline   # one setting, now and at boot
 sudo ctrlpanel preload --json                    # loader hijack indicators (exit 2 on an alert)
 sudo ctrlpanel modules --json                    # module indicators (exit 2 on an alert)
 sudo ctrlpanel apps edit nginx /etc/nginx/nginx.conf   # edit, nginx -t, reload, undo on failure
@@ -825,7 +827,7 @@ The short version; the full list is in
     │   ├── app.rs, ui.rs      TUI shell, dialogs, keep-or-revert, theme, tables
     │   ├── views/             one file per section
     │   ├── engine.rs          plans, preview and diff, apply with backups, rollback, audit log, lock
-    │   ├── security/          the 121 checks, their fixes, and tests
+    │   ├── security/          the 125 checks, their fixes, and tests
     │   ├── sys/               read-only collectors and plan builders (startup/, apps, preload, modules ...)
     │   ├── cleanup.rs, editor.rs, distro.rs, fsys.rs, util.rs
     │   └── doc_tests.rs, fuzz_tests.rs
