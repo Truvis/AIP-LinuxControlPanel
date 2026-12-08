@@ -568,6 +568,9 @@ pub struct TableView {
     pub hscroll: usize,
     /// How far `hscroll` can go at the last render (0: everything fits).
     pub hmax: usize,
+    /// The widest text of each column over the visible rows, worked out once per change of the
+    /// rows or the filter (`None` after one) rather than on every frame.
+    widest: Option<Vec<usize>>,
 }
 
 impl TableView {
@@ -589,6 +592,7 @@ impl TableView {
     /// Recompute the visible rows from the filter, in the sort order, keeping the selection in
     /// range.
     pub fn refilter(&mut self) {
+        self.widest = None;
         // Each word of the filter must match some cell (or the hidden search text), at the start
         // of a word there: "active" then leaves out "inactive". A word that starts no word in any
         // row matches anywhere instead, so "ctl" still finds "systemctl".
@@ -840,6 +844,17 @@ impl TableView {
         let all: Vec<(usize, Constraint)> = widths.iter().copied().enumerate().collect();
         // the room inside the borders, less the selection marker
         let room = area.width.saturating_sub(3) as usize;
+        // the widest cell per column, measured again only after the rows or the filter changed
+        if self.widest.as_ref().is_none_or(|w| w.len() != widths.len()) {
+            let mut w = vec![0usize; widths.len()];
+            for &i in self.visible.iter().take(2000) {
+                for (c, cell) in self.rows[i].cells.iter().enumerate().take(widths.len()) {
+                    w[c] = w[c].max(cell.chars().count());
+                }
+            }
+            self.widest = Some(w);
+        }
+        let cached = self.widest.clone().unwrap_or_default();
         let natural: Vec<usize> = widths
             .iter()
             .enumerate()
@@ -850,7 +865,7 @@ impl TableView {
                         Constraint::Min(n) | Constraint::Max(n) => *n as usize,
                         _ => 8,
                     };
-                    let widest = self.visible.iter().take(2000).map(|&i| self.rows[i].cells.get(c).map_or(0, |t| t.chars().count())).max().unwrap_or(0);
+                    let widest = cached[c];
                     widest.max(header.get(c).map_or(0, |h| h.chars().count() + 2)).max(min).min(120)
                 }
             })

@@ -712,6 +712,11 @@ impl App {
         }
         // In the past, so the first pass ticks at once.
         let mut last_tick = Instant::now() - Duration::from_secs(5);
+        // Drawing every pass costs CPU for nothing when nothing changed: a frame is drawn at once
+        // after input, a tick or while something moves, and otherwise four times a second (enough
+        // for spinners, countdowns and results that arrive in the background).
+        let mut last_draw = Instant::now() - Duration::from_secs(1);
+        let mut dirty = true;
         while !self.quit {
             // SIGTERM: leave as q does; `main_loop` then lets a change in flight finish.
             if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -744,11 +749,17 @@ impl App {
                 if self.cur != 0 {
                     self.views[self.cur].tick(&self.sh);
                 }
+                dirty = true;
             }
-            t.draw(|f| self.draw(f))?;
+            if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
+                t.draw(|f| self.draw(f))?;
+                last_draw = Instant::now();
+                dirty = false;
+            }
             // Wait at most 80 ms for input, so spinners and countdowns keep moving; 16 ms while
             // something slides or fades, so it moves smoothly and arrives quickly.
             if event::poll(Duration::from_millis(if moving() { 16 } else { 80 }))? {
+                dirty = true;
                 match event::read()? {
                     // Presses only: a terminal with keyboard enhancement turned on also reports releases and
                     // repeats.
