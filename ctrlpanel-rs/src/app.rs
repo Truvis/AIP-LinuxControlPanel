@@ -1612,8 +1612,10 @@ impl App {
         }
         self.toolbar_note = note;
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
-            let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
-            self.draw_toolbar(f, t, chips);
+            // a blank row above and below the filter bar when there is room
+            let h = if main.height >= 20 { 3 } else { 1 };
+            let [t, rest] = Layout::vertical([Constraint::Length(h), Constraint::Min(3)]).areas(main);
+            self.draw_toolbar(f, Rect { y: t.y + h / 2, height: 1, ..t }, chips);
             main = rest;
         }
         self.views[self.cur].draw(f, main, &self.sh);
@@ -2226,7 +2228,9 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     f.render_widget(b, r);
     hit(r, Hit::Inert);
     let roomy = inner.height >= 12;
-    let band_h = if roomy { 3 } else { 1 };
+    // the title band: the same in every popup, two rows tall to the eye (a half-block row, the
+    // title's row, a half-block row), the title centred in it
+    let band_h = 3;
     // the buttons in rows that fit the width, a blank row between rows
     let label = |l: &str| format!("   {l}   ");
     let mut rows: Vec<Vec<usize>> = Vec::new();
@@ -2251,9 +2255,21 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     for i in 0..band.width {
         let t = i as f64 / w;
         let c = if t < 0.55 { blend(c0, c1, t / 0.55 * 0.7) } else { blend(blend(c0, c1, 0.7), c2, (t - 0.55) / 0.45 * 0.85) };
-        for y in band.y..band.y + band.height {
+        let rows = [(band.y, Some("▄")), (band.y + 1, None), (band.y + 2, Some("▀"))];
+        for (y, half) in rows {
+            if y >= band.y + band.height {
+                continue;
+            }
             if let Some(cell) = f.buffer_mut().cell_mut((band.x + i, y)) {
-                cell.set_bg(c);
+                match half {
+                    Some(h) => {
+                        cell.set_symbol(h);
+                        cell.set_fg(c);
+                    }
+                    None => {
+                        cell.set_bg(c);
+                    }
+                }
             }
         }
     }
