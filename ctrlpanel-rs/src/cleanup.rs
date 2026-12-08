@@ -70,7 +70,7 @@ impl Estimate {
 }
 
 /// Every task, in the order the section lists them.
-pub const TASKS: [Task; 9] = [
+pub const TASKS: [Task; 15] = [
     Task { id: "pkg-cache", title: "Package cache", why: "Downloaded package files kept after installation. The package manager downloads them again if it ever needs them.", risk: "" },
     Task { id: "orphans", title: "Unused packages", why: "Dependencies nothing needs any more (apt autoremove, dnf autoremove, pacman orphans). On Debian/Ubuntu this includes old kernels; apt keeps the running and the previous one.", risk: "review the list: a package you use directly but installed as a dependency would be removed" },
     Task { id: "old-kernels", title: "Old kernels", why: "Kernel versions beyond the newest and the running one.", risk: "keep at least one known-good kernel to fall back to" },
@@ -80,6 +80,12 @@ pub const TASKS: [Task; 9] = [
     Task { id: "rotated-logs", title: "Rotated logs older than 30 days", why: "Old compressed or numbered log files left by logrotate under /var/log.", risk: "logs are evidence: keep them if you are investigating an incident or must retain them" },
     Task { id: "containers", title: "Container leftovers", why: "Stopped containers, unused networks, dangling images and build cache (docker/podman system prune). Volumes and tagged images are kept.", risk: "stopped containers are deleted, including any data written inside them" },
     Task { id: "snap-revisions", title: "Old snap revisions", why: "Snap keeps disabled older revisions of each snap for rollback.", risk: "you can't roll those snaps back to the removed revisions" },
+    Task { id: "journal-size", title: "Journal over 500 MB", why: "Archived journal files beyond the newest 500 MB (journalctl --vacuum-size); the active files are kept.", risk: "logs are evidence: export them first if you are investigating an incident" },
+    Task { id: "dpkg-configs", title: "Settings of removed packages", why: "Packages removed without --purge leave their configuration files behind (dpkg state rc); purging removes those files and the package record. The files are saved first, so a rollback puts them back.", risk: "reinstalling such a package starts from its default settings" },
+    Task { id: "flatpak-unused", title: "Unused Flatpak runtimes", why: "Runtimes and extensions no installed Flatpak app uses any more (flatpak uninstall --unused); Flatpak installs them again when an app needs them.", risk: "" },
+    Task { id: "thumbnails", title: "Thumbnail caches", why: "Image previews file managers keep in each user's ~/.cache/thumbnails (freedesktop thumbnail spec); they are made again when needed. Removed as each user, so only their own files go.", risk: "" },
+    Task { id: "dev-caches", title: "Developer caches", why: "Downloaded packages pip, npm and cargo keep in each user's home (~/.cache/pip, ~/.npm/_cacache, ~/.cargo/registry/cache); downloaded again when needed. Removed as each user.", risk: "the next install or build downloads again (slower, needs the network)" },
+    Task { id: "trash", title: "Trash bins", why: "Files users moved to the trash in a file manager (~/.local/share/Trash, freedesktop trash spec). Emptied as each user.", risk: "this is user data: deleted for good, with no rollback; ask the users first" },
 ];
 
 /// A task by id.
@@ -164,6 +170,10 @@ pub fn estimate(t: &Task, f: Family) -> Estimate {
         "rotated-logs" => list_estimate(rotated_logs(), "rotated log file"),
         "containers" => est_containers(),
         "snap-revisions" => est_snaps(),
+        "journal-size" => est_journal_size(),
+        "dpkg-configs" => est_dpkg_configs(f),
+        "flatpak-unused" => est_flatpak(),
+        "thumbnails" | "dev-caches" | "trash" => est_user_dirs(t.id),
         _ => Estimate::unavailable("unknown task"),
     }
 }
@@ -283,6 +293,115 @@ fn est_journal() -> Estimate {
     } else {
         Estimate::some(Some(bytes), format!("{} archived file(s) older than 4 weeks (journal total {total})", old.len()), vec![])
     }
+}
+
+/// The journal beyond 500 MB: what `journalctl --disk-usage` reports, less 500 MB.
+fn est_journal_size() -> Estimate {
+    if !which("journalctl") {
+        return Estimate::unavailable("no systemd journal");
+    }
+    let usage = run(&["journalctl", "--disk-usage"]);
+    let total_s = usage.out.split("take up ").nth(1).and_then(|s| s.split(" in ").next()).unwrap_or("").to_string();
+    match parse_size(&total_s) {
+        Some(total) if total > JOURNAL_CAP => Estimate::some(Some(total - JOURNAL_CAP), format!("journal uses {total_s}; vacuum to 500 MB"), vec![]),
+        Some(_) => Estimate::nothing(format!("journal uses {total_s}, under 500 MB")),
+        None => Estimate::unavailable("journalctl --disk-usage gave no size"),
+    }
+}
+
+/// 500 MB: the cap journal-size vacuums to.
+const JOURNAL_CAP: u64 = 500 * 1024 * 1024;
+
+/// Packages in dpkg state rc (removed, configuration files left), and those files.
+pub fn dpkg_rc() -> Vec<(String, Vec<String>)> {
+    let o = run(&["dpkg-query", "-W", "-f", "${db:Status-Abbrev} ${Package}\n"]);
+    o.out
+        .lines()
+        .filter_map(|l| l.strip_prefix("rc ").map(|p| p.trim().to_string()))
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "+-.:".contains(c)))
+        .map(|p| {
+            // /var/lib/dpkg/info/PKG.conffiles: one path a line, after any flags (remove-on-upgrade)
+            let base = p.split(':').next().unwrap_or(&p).to_string();
+            let text = std::fs::read_to_string(format!("/var/lib/dpkg/info/{p}.conffiles")).or_else(|_| std::fs::read_to_string(format!("/var/lib/dpkg/info/{base}.conffiles"))).unwrap_or_default();
+            let files = text.lines().filter_map(|l| l.split_whitespace().find(|w| w.starts_with('/')).map(str::to_string)).filter(|f| Path::new(f).is_file()).collect();
+            (p, files)
+        })
+        .collect()
+}
+
+fn est_dpkg_configs(f: Family) -> Estimate {
+    if f != Family::Debian || !which("dpkg-query") {
+        return Estimate::unavailable("Debian and Ubuntu only (dpkg)");
+    }
+    let v = dpkg_rc();
+    if v.is_empty() {
+        return Estimate::nothing("no removed package left settings behind");
+    }
+    let bytes: u64 = v.iter().flat_map(|(_, fs)| fs.iter()).map(|f| size_on_disk(Path::new(f))).sum();
+    let items = v.iter().map(|(p, fs)| format!("{p} ({} file(s))", fs.len())).collect();
+    Estimate::some(Some(bytes), format!("{} removed package(s) with settings left", v.len()), items)
+}
+
+fn est_flatpak() -> Estimate {
+    if !which("flatpak") {
+        return Estimate::unavailable("flatpak not installed");
+    }
+    // flatpak has no dry run for --unused: its own prompt lists what goes
+    Estimate::some(None, "flatpak uninstall --unused removes runtimes no app uses (it lists them first)", vec![])
+}
+
+/// The users' homes to look in: root's, and each account with a uid of 1000 or more whose home
+/// exists (from /etc/passwd).
+pub fn homes() -> Vec<(String, String)> {
+    let mut v = vec![("root".to_string(), "/root".to_string())];
+    for l in std::fs::read_to_string("/etc/passwd").unwrap_or_default().lines() {
+        let f: Vec<&str> = l.split(':').collect();
+        if f.len() >= 7
+            && f[2].parse::<u32>().is_ok_and(|u| (1000..65534).contains(&u))
+            && f[5].starts_with('/')
+            && Path::new(f[5]).is_dir()
+        {
+            v.push((f[0].to_string(), f[5].to_string()));
+        }
+    }
+    v
+}
+
+/// The directories a per-user task empties, under a home.
+fn user_dirs(id: &str) -> &'static [&'static str] {
+    match id {
+        "thumbnails" => &[".cache/thumbnails"],
+        "dev-caches" => &[".cache/pip", ".npm/_cacache", ".cargo/registry/cache", ".cargo/registry/src"],
+        "trash" => &[".local/share/Trash/files", ".local/share/Trash/info"],
+        _ => &[],
+    }
+}
+
+/// Each user's directories for a per-user task that exist and hold something: (user, path, bytes).
+fn user_targets(id: &str) -> Vec<(String, String, u64)> {
+    let mut v = Vec::new();
+    for (user, home) in homes() {
+        for d in user_dirs(id) {
+            let p = format!("{home}/{d}");
+            // a link in its place is never followed: the user could point it anywhere
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                let b = dir_size(&p);
+                if b > 0 {
+                    v.push((user.clone(), p, b));
+                }
+            }
+        }
+    }
+    v
+}
+
+fn est_user_dirs(id: &str) -> Estimate {
+    let v = user_targets(id);
+    if v.is_empty() {
+        return Estimate::nothing("nothing in the users' homes");
+    }
+    let bytes = v.iter().map(|(_, _, b)| b).sum();
+    Estimate::some(Some(bytes), format!("{} folder(s) in {} home(s)", v.len(), v.iter().map(|(u, _, _)| u).collect::<std::collections::BTreeSet<_>>().len()), v.iter().map(|(_, p, b)| format!("{p} ({})", fmt_bytes(*b))).collect())
 }
 
 /// Ages set in tmpfiles.d for /tmp and /var/tmp, from `systemd-tmpfiles --cat-config`.
@@ -484,6 +603,40 @@ pub fn plan(t: &Task, f: Family) -> Result<Plan, String> {
                 p.steps.push(Step::run(&["snap", "remove", &n, &format!("--revision={r}")]));
             }
         }
+        "journal-size" => p.steps.push(Step::run(&["journalctl", "--vacuum-size=500M"])),
+        "dpkg-configs" => {
+            let v = dpkg_rc();
+            if v.is_empty() {
+                return Err("no removed package left settings behind".into());
+            }
+            // the configuration files are saved first: a rollback puts them back (dpkg won't list
+            // the packages again, but the settings are there for a reinstall to keep)
+            for (_, files) in &v {
+                p.steps.extend(files.iter().map(|f| Step::Snapshot { path: f.clone() }));
+            }
+            let mut a = owned(&["dpkg", "--purge"]);
+            a.extend(v.iter().map(|(n, _)| n.clone()));
+            p.steps.push(Step::Run { argv: a, undo: None });
+            p.notes.push(format!("purges: {}", v.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        "flatpak-unused" => {
+            if !which("flatpak") {
+                return Err("flatpak not installed".into());
+            }
+            p.steps.push(Step::run(&["flatpak", "uninstall", "--unused", "-y"]));
+        }
+        "thumbnails" | "dev-caches" | "trash" => {
+            let v = user_targets(t.id);
+            if v.is_empty() {
+                return Err("nothing in the users' homes".into());
+            }
+            // Removed as the user who owns the home (runuser), so a link a user put in place can't
+            // make root delete anything else; --one-file-system stops at mount points.
+            for (user, path, _) in v {
+                let argv: Vec<String> = if user == "root" { owned(&["rm", "-rf", "--one-file-system", "--", &path]) } else { owned(&["runuser", "-u", &user, "--", "rm", "-rf", "--one-file-system", "--", &path]) };
+                p.steps.push(Step::Run { argv, undo: None });
+            }
+        }
         _ => return Err("this clean-up doesn't apply here".into()),
     }
     if !t.risk.is_empty() {
@@ -517,6 +670,18 @@ mod tests {
         for n in ["syslog", "auth.log", "boot.log", "lastlog", "Xorg.0.log", "cloud-init.log", "php8.3-fpm.log"] {
             assert!(!is_rotated(n), "{n}");
         }
+    }
+
+    /// The new tasks are listed, and each per-user task names its folders.
+    #[test]
+    fn new_tasks() {
+        for id in ["journal-size", "dpkg-configs", "flatpak-unused", "thumbnails", "dev-caches", "trash"] {
+            assert!(task(id).is_some(), "{id}");
+        }
+        assert!(user_dirs("trash").iter().all(|d| d.starts_with(".local/share/Trash/")));
+        assert!(user_dirs("dev-caches").contains(&".cache/pip"));
+        assert!(task("trash").unwrap().risk.contains("user data"));
+        assert!(homes().iter().any(|(u, h)| u == "root" && h == "/root"));
     }
 
     /// Ages from tmpfiles.d lines; the last rule for a path wins, and - means no age.
