@@ -508,6 +508,7 @@ impl View for Network {
         if self.sub == 3 {
             match k.code {
                 KeyCode::Char('e') => return edit_file(&dns_file()),
+                KeyCode::Char('h') => return edit_file("/etc/hosts"),
                 KeyCode::Char('r') => {
                     let Some(dev) = self.data.routes.iter().find(|l| l.starts_with("default")).and_then(|l| l.split(" dev ").nth(1)).and_then(|d| d.split_whitespace().next()).map(str::to_string) else {
                         return Act::info("there is no default route");
@@ -656,7 +657,7 @@ impl View for Network {
                 Chip::button("▲ Up (u)", KeyCode::Char('u')),
                 Chip::button("▼ Down (d)", KeyCode::Char('d')),
             ],
-            3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
+            3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
             5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
             TRAFFIC => vec![Chip::button("⤵ Connections (Enter)", KeyCode::Enter)],
@@ -680,7 +681,7 @@ impl View for Network {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down")],
-            3 => vec![("e", "edit DNS settings"), ("r", "edit the routes' interface file")],
+            3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
             TRAFFIC => vec![("Enter", "its connections")],

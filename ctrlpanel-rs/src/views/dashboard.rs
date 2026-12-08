@@ -586,6 +586,15 @@ impl View for Dashboard {
                 Act::Confirm(Plan::new(format!("Turn NTP time synchronization {}", if on { "off" } else { "on" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
             }
             KeyCode::Char('b') => self.power_form(),
+            KeyCode::Char('l') => {
+                let (lang, keymap) = crate::sys::locale::current();
+                Act::Form {
+                    title: " Language and keyboard ".into(),
+                    tag: "locale",
+                    fields: vec![Field::new("Locale", lang, "such as en_US.UTF-8, de_DE.UTF-8 (localectl list-locales)"), Field::new("Keymap", keymap, "the console keyboard: us, de, fr, uk... (localectl list-keymaps)")],
+                }
+            }
+            KeyCode::Char('s') => Act::Detail("Time synchronization".into(), crate::views::plain(&crate::sys::locale::timesync(), FG)),
             KeyCode::Char('r') => {
                 let Some(n) = &self.needs else { return Act::Status("still checking what needs a restart".into(), Level::Info) };
                 if !n.services.is_empty() {
@@ -607,6 +616,10 @@ impl View for Dashboard {
     /// The power form's values.
     fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
         use crate::sys::power::{self, When};
+        if tag == "locale" {
+            let get = |i: usize| v.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+            return crate::sys::locale::plan(&crate::sys::locale::current(), &get(0), &get(1)).map(Act::Confirm);
+        }
         if tag != "power" {
             return Ok(Act::None);
         }
@@ -658,6 +671,6 @@ impl View for Dashboard {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("b", "reboot / power off"), ("r", "restart what needs it")]
+        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("s", "time sync"), ("l", "language, keyboard"), ("b", "reboot / power off"), ("r", "restart what needs it")]
     }
 }

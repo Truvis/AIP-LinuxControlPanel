@@ -48,6 +48,10 @@ pub mod containers;
 pub mod mac;
 // LVM volumes (grow) and swap (add a swap file).
 pub mod volumes;
+// A service's resource limits as a drop-in.
+pub mod svclimits;
+// The system language, keyboard and time sync status.
+pub mod locale;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
