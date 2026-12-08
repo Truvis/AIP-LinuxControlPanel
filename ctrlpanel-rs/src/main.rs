@@ -19,6 +19,8 @@ compile_error!("ctrlpanel manages Linux systems (systemd, /proc, /sys); build an
 mod app;
 // Clean-ups that reclaim disk space with the distribution's own tools.
 mod cleanup;
+// The ctrlpanel mark, drawn with half-block characters (assets/logo.svg in vectors).
+mod logo;
 // Markdown reports: the full snapshot and each section on its own.
 mod report;
 // System profiles: areas of the configuration exported to a file, and loaded as one change.

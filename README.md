@@ -1,3 +1,5 @@
+<p align="center"><img src="ctrlpanel-rs/assets/wordmark.svg" alt="ctrlpanel: AIP Linux Control Panel" width="560"></p>
+
 # AIP Linux Control Panel
 
 **ctrlpanel**: a Linux control panel for the terminal. It shows the system's internals in one
@@ -853,7 +855,8 @@ The short version; the full list is in
     │   ├── cleanup.rs, editor.rs, distro.rs, fsys.rs, util.rs
     │   └── doc_tests.rs, fuzz_tests.rs
     ├── tests/e2e/             systemd-nspawn end-to-end harness and screenshot capture
-    ├── docs/                  DEPLOY.md, OPTIONS.md, deployment.svg and its generator
+    ├── assets/                the logo: logo.svg, wordmark.svg, logo-64 to -512.png
+    ├── docs/                  DEPLOY.md, OPTIONS.md, deployment.svg and the logo, with their generators
     ├── packaging/             install.sh, release.sh, man page, completions, deb/, rpm/, arch/,
     │                          ansible/, examples/ (auditd, sudoers, Vector, cloud-init), SBOM
     ├── screenshots/           every section, plus apps/, hardening/, manage/, net/

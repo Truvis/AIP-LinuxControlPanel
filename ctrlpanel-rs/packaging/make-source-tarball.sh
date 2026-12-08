@@ -17,8 +17,8 @@ out=${1:-$top/packaging/arch}
 version=$(awk -F'"' '/^version = / { print $2; exit }' "$top/Cargo.toml")
 name=ctrlpanel-rs
 # What goes into the tarball: Cargo.toml and Cargo.lock, .cargo/config.toml (the build-id link
-# flag), the vendored crossterm and the source, plus the docs, packaging and tests.
-items=".cargo Cargo.toml Cargo.lock LICENSE README.md docs packaging src tests vendor"
+# flag), the vendored crossterm and the source, plus the logo, the docs, packaging and tests.
+items=".cargo Cargo.toml Cargo.lock LICENSE README.md assets docs packaging src tests vendor"
 
 # Build the tree in a private temporary directory, removed however the script ends.
 work=$(mktemp -d "${TMPDIR:-/tmp}/ctrlpanel-src.XXXXXX")
