@@ -1697,13 +1697,13 @@ impl App {
                             Err(e) => error = e,
                         }
                     }
-                    KeyCode::Tab | KeyCode::Down => focus = step(&fields, focus, true),
-                    KeyCode::BackTab | KeyCode::Up => focus = step(&fields, focus, false),
                     // a drop-down: space or Alt+Down opens its list at the current value
                     KeyCode::Char(' ') | KeyCode::Down if choice && fields[focus].is_dropdown() && (k.code == KeyCode::Char(' ') || k.modifiers.contains(KeyModifiers::ALT)) => {
                         let f = &fields[focus];
                         self.dropdown = Some((focus, f.choices.iter().position(|c| *c == f.value).unwrap_or(0)));
                     }
+                    KeyCode::Tab | KeyCode::Down => focus = step(&fields, focus, true),
+                    KeyCode::BackTab | KeyCode::Up => focus = step(&fields, focus, false),
                     // options: ← → step through them, space too (a checkbox flips)
                     KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if choice => {
                         let f = &mut fields[focus];
