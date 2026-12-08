@@ -85,6 +85,13 @@ The built\-in profiles and those saved in
 .TP
 .BI "tune profile" " NAME" "\fR [" \-\-yes "\fR]"
 Apply a profile, now and at boot, as one change.
+.TP
+.BI "tune buffers" " MBIT RTT_MS" "\fR [" \-\-yes "\fR]"
+TCP buffer limits for a link of
+.I MBIT
+Mbit/s and
+.I RTT_MS
+milliseconds round trip, from ESnet's host tuning cases; limits are only raised.
 .SS Clean\-up
 .TP
 .BR cleanup " [" \-\-json ]
@@ -394,6 +401,12 @@ modules that aren't from the kernel package, or every module with
 .BR \-\-all ,
 each loaded, blocked, blacklisted, built in or free to load.
 Exits 2 when anything is an alert.
+.TP
+.BR "modules idle" " [" \-\-all "] [" \-\-json ]
+What uses each loaded module: its references, the modules that need it, the devices it
+drives, the mounts of its file system type and the file that loads it at boot. By default only
+the idle ones: nothing references them and they drive no device, so they can be unloaded or
+blocked (a device plugged in later may need one).
 .TP
 .BR "modules block" | unblock " \fIMODULE\fP"
 Stop a module from loading

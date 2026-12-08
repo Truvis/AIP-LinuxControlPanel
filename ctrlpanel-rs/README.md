@@ -181,6 +181,8 @@ ctrlpanel tune apply [--yes]                apply every suggestion, now and at b
 ctrlpanel tune set SETTING VALUE [--yes]    one setting now and at boot (io_scheduler:DISK for a disk)
 ctrlpanel tune profiles [--json]            built-in and saved profiles
 ctrlpanel tune profile NAME [--yes]         apply a profile as one change
+ctrlpanel tune buffers MBIT RTT_MS [--yes]  TCP buffer limits for a link (ESnet's cases)
+ctrlpanel modules idle [--all] [--json]     what uses each loaded module; the idle ones by default
 ctrlpanel apps [--json]                     installed server software and where its configuration lives
 ctrlpanel apps show APP [--json]            units, ports, configuration files (package, changed, local)
 ctrlpanel apps check APP                    the app's own configuration check (nginx -t, sshd -t...)
@@ -295,7 +297,8 @@ settings `/etc/tmpfiles.d/ctrlpanel-tuning.conf`, and for a disk's I/O scheduler
 udev rule in `/etc/udev/rules.d/60-ctrlpanel-block.rules`, which also applies when the disk is
 plugged in again), `i` shows its details and documentation, `c`
 shows only changed ones. Suggestions: Enter previews one, `a` applies all in one plan, `i` says
-why and whose advice. Profiles: Enter applies one, `n` saves the current values as a profile
+why and whose advice. `b` (any tab) sizes TCP buffers for a link from its speed and round-trip
+time, using ESnet's cases. Profiles: Enter applies one, `n` saves the current values as a profile
 (`/etc/ctrlpanel/profiles/NAME.conf`, lines of `setting = value`), `e` edits a saved one, `x`
 deletes it, `i` lists its values against the current ones. In Network › Traffic: Enter drills
 into a process's connections, Esc goes back; rates need two samples (a second).

@@ -78,6 +78,8 @@ USAGE
                                               /sys setting's name, or io_scheduler:DISK, read_ahead_kb:DISK)
   ctrlpanel tune profiles [--json]            the built-in and saved tuning profiles
   ctrlpanel tune profile NAME [--yes]         apply a profile, now and at boot, as one change
+  ctrlpanel tune buffers MBIT RTT_MS [--yes]  TCP buffer limits for a link of MBIT Mbit/s and RTT_MS ms
+                                              round trip (ESnet's cases; limits are only raised)
   ctrlpanel completions bash|zsh|fish         print the shell completion script
   ctrlpanel manpage                           print the manual page (roff: ctrlpanel manpage | man -l -)
 
@@ -87,6 +89,8 @@ USAGE
   ctrlpanel modules [--all] [--json]          module settings, problems, modprobe.d commands, modules that
                                               aren't from the kernel package (--all: every module; exit 2
                                               on an alert)
+  ctrlpanel modules idle [--all] [--json]     what uses each loaded module (references, modules that need
+                                              it, devices it drives, mounts); the idle ones by default
   ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that (ctrlpanel's own
                                               modprobe.d file only)
 
@@ -687,7 +691,7 @@ fn tune_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         ExitCode::from(1)
     };
     // the changing commands need root (a dry run only previews)
-    let changes = matches!(rest.first().map(String::as_str), Some("apply" | "set" | "profile"));
+    let changes = matches!(rest.first().map(String::as_str), Some("apply" | "set" | "profile" | "buffers"));
     if changes && !util::is_root() && !o.dry {
         return fail("changing kernel settings needs root (or --dry-run to preview)".into());
     }
@@ -781,7 +785,28 @@ fn tune_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
-        (Some(x @ ("suggest" | "apply" | "set" | "profiles" | "profile")), _) => fail(format!("wrong number of arguments for tune {x}; see `ctrlpanel --help`")),
+        (Some("buffers"), 3) => {
+            let (Ok(mbit), Ok(rtt)) = (rest[1].parse::<u64>(), rest[2].parse::<u64>()) else {
+                return fail("usage: ctrlpanel tune buffers MBIT RTT_MS  (e.g. 10000 50)".into());
+            };
+            let (bdp, ch) = match tn::bdp_changes(mbit, rtt) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            if ch.is_empty() {
+                println!("{mbit} Mbit/s at {rtt} ms needs {:.1} MiB of buffer: the kernel's defaults already cover it", bdp as f64 / 1_048_576.0);
+                return ExitCode::SUCCESS;
+            }
+            let pairs: Vec<(usize, String)> = ch.iter().filter_map(|(k, v)| tn::knob_by_id(k).map(|i| (i, v.clone()))).collect();
+            match tn::set_many_plan(&ctx, &rows, &pairs, true, &format!("TCP buffers for {mbit} Mbit/s at {rtt} ms (bandwidth-delay product {:.0} MiB)", bdp as f64 / 1_048_576.0)) {
+                Ok(mut p) => {
+                    p.notes.push(format!("values from ESnet's host tuning cases ({})", tn::ESNET));
+                    apply(&engine(), &p, o)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        (Some(x @ ("suggest" | "apply" | "set" | "profiles" | "profile" | "buffers")), _) => fail(format!("wrong number of arguments for tune {x}; see `ctrlpanel --help`")),
         (Some(x), _) => fail(format!("unknown tune command {}; see `ctrlpanel --help`", util::sanitize(x))),
     }
 }
@@ -1407,6 +1432,45 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 println!("{:<24} {:<16} {:<14} {}{pkg}", p.name, paint(p.trust.label(), colour), p.kind, p.why);
             }
             code(alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>()))
+        }
+        Some("idle") => {
+            // what uses each loaded module; the idle ones are candidates to unload or block
+            let inv = sys::modules::with_provenance(&root, d.family, sys::modules::inventory(&root));
+            let shown: Vec<&sys::modules::Prov> = inv.loaded.iter().filter(|p| o.all || p.usage.state == sys::modules::UseState::Idle).collect();
+            if o.json {
+                let v: Vec<serde_json::Value> = shown.iter().map(|p| serde_json::json!({"name": p.name, "use": p.usage.state.label(), "kind": p.kind, "verdict": p.trust.label(), "usage": p.usage})).collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            for p in &shown {
+                let u = &p.usage;
+                let mut ev = Vec::new();
+                if let Some(r) = u.refcnt.filter(|r| *r > 0) {
+                    ev.push(format!("{r} references"));
+                }
+                if !u.holders.is_empty() {
+                    ev.push(format!("needed by {}", u.holders.join(",")));
+                }
+                if !u.devices.is_empty() {
+                    ev.push(format!("drives {}", u.devices.join(", ")));
+                }
+                if !u.mounts.is_empty() {
+                    ev.push(format!("mounted at {}", u.mounts.join(",")));
+                }
+                if !u.at_boot.is_empty() {
+                    ev.push(format!("loaded at boot by {}", u.at_boot));
+                }
+                let st = if u.state == sys::modules::UseState::Idle { paint(u.state.label(), "33") } else { u.state.label().to_string() };
+                println!("{:<24} {:<16} {:<14} {}", p.name, st, p.kind, ev.join("; "));
+            }
+            if !o.all {
+                println!(
+                    "{} idle of {} loaded (nothing references them and they drive no device; a device plugged in later may need one). --all shows every module's use; unload one with modprobe -r, block it with: ctrlpanel modules block MODULE",
+                    shown.len(),
+                    inv.loaded.len()
+                );
+            }
+            ExitCode::SUCCESS
         }
         Some(verb @ ("block" | "unblock")) => {
             let Some(name) = rest.get(1) else {
