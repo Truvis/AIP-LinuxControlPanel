@@ -324,6 +324,13 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Whether a keep timer can run here: systemd-run is installed and systemd is the running init
+/// (/run/systemd/system exists only then, as sd_booted(3) checks). In a container or on a system
+/// booted without systemd the tool may be there but can't start a timer.
+pub fn systemd_timer() -> bool {
+    which("systemd-run") && std::path::Path::new("/run/systemd/system").is_dir()
+}
+
 /// The effective user ID this process runs as.
 pub fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.

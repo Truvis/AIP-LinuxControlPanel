@@ -438,10 +438,36 @@ Upgrade every package, or install the security updates only (unattended\-upgrade
 Debian and Ubuntu, dnf on the RHEL family; Arch upgrades only in full). Upgrades are not rolled
 back.
 .TP
+.BR "fw status" " [" \-\-json ]
+Whether there is a firewall, judged from the loaded rules rather than from what is installed:
+incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed
+(nft and iptables installed, or an nftables service with an accepting ruleset, are not a
+firewall). It names who is in charge (ufw, firewalld, a hand\-written nftables ruleset, iptables,
+or nothing), the chains that drop, the tools and services, the rules of Docker, libvirt,
+Kubernetes and fail2ban (left alone), and what needs attention: two managers at once, legacy and
+nftables rules both loaded, an nftables configuration that flushes ufw's rules, ports Docker
+publishes past ufw, rules that won't survive a reboot.
+.TP
+.B fw setup
+Where no firewall is in charge: turn ufw or firewalld on with SSH allowed first, behind the
+keep timer, or install the family's usual one (ufw on Debian, Ubuntu and Arch, firewalld on the
+RHEL family) to turn on next. A hand\-written ruleset is left to its owner.
+.TP
 .BR fw " [" \-\-json ]
-The rules added to ufw
-.RB ( "ufw show added" )
-or firewalld's default zone (ports, services, rich rules), numbered.
+The rules added to the firewall in charge, numbered: ufw's
+.RB ( "ufw show added" ),
+firewalld's default zone (ports, services, rich rules), or, for a hand\-written nftables ruleset
+or plain iptables, the rules ctrlpanel added (each carries a comment starting
+.BR "ctrlpanel: " ).
+With nftables, ctrlpanel inserts its rules into your own input chain (an accept in a table of its
+own could not open a port your chain drops) and keeps them in
+.IR /etc/nftables.d/ctrlpanel.nft ,
+which one include line at the end of the main configuration loads; the configuration is checked
+with
+.B nft \-c \-f
+before the change counts. With iptables the rules are saved
+.RB ( "netfilter\-persistent save" ,
+or the iptables service's file) unless other software's chains would be saved with them.
 .TP
 \fBfw add\fP \fIACTION PORT\fP [\fBtcp\fP|\fBudp\fP|\fBany\fP] [\fBfrom\fP \fIADDRESS\fP]
 Add a rule: allow, deny, reject (or limit, with ufw) a port, a range like 6000:6007 or a

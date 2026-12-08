@@ -188,6 +188,7 @@ ctrlpanel proc PID | proc signal PID SIGNAL | proc set PID KEY VALUE...  a proce
 ctrlpanel service start|stop|restart UNIT   a unit now (start and stop roll back)
 ctrlpanel pkg refresh | pkg upgrade [security]   package metadata and upgrades
 ctrlpanel modules load|unload MODULE        a module now (modprobe)
+ctrlpanel fw status [--json] | fw setup    is there a firewall (from the loaded rules), who runs it; turn one on
 ctrlpanel tune [--json]                     kernel settings: now, default, at boot (disk settings per disk)
 ctrlpanel tune suggest [--json]             suggestions for this machine, with evidence and source
 ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change

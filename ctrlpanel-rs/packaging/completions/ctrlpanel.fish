@@ -142,7 +142,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab add' -l now -d 'Mount it too'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold recommended refresh upgrade'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg upgrade' -a security
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg recommended' -a install
-complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'list add delete bans unban'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'status setup list add delete bans unban'
 complete -c ctrlpanel -n '__ctrlpanel_cmd fw bans' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a service -d 'Start, stop or restart a unit; resource limits'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a system -d 'Host name, time zone, NTP, locale, keymap, restarts'

@@ -14,6 +14,9 @@ pub mod ifaces;
 // The timer that undoes a change by itself unless it is kept in time.
 pub mod keep;
 // Accounts, /etc/fstab, packages and firewall rules, through the system's own tools.
+// The host firewall as it is (which manager, does anything drop) and rules for raw nftables and
+// iptables.
+pub mod firewall;
 pub mod manage;
 // Kernel internals: version, command line, taint, security modules, lockdown.
 pub mod kernel;

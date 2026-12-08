@@ -161,7 +161,16 @@ USAGE
   ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
   ctrlpanel pkg recommended install           install the missing ones (one change; rollback removes them)
-  ctrlpanel fw [--json]                       the firewall rules added to ufw or firewalld
+  ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
+                                              dropped by default, judged from the loaded rules, who is
+                                              in charge (ufw, firewalld, nftables, iptables, nothing),
+                                              what else has rules (Docker, fail2ban) and what needs
+                                              attention
+  ctrlpanel fw setup                          turn a firewall on where none is in charge (SSH stays
+                                              reachable; undone unless kept), or install ufw or
+                                              firewalld first
+  ctrlpanel fw [--json]                       the rules added to the firewall in charge (ufw, firewalld;
+                                              for nftables and iptables, the ones ctrlpanel added)
   ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
                                               add a rule (ACTION: allow, deny, reject, limit);
                                               keep it within 180 seconds or it is undone
@@ -1355,7 +1364,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none());
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none());
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -1468,6 +1477,35 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             Some("security") => sys::packages::upgrade_plan(d.family, true, None),
             Some(x) => Err(format!("unexpected argument {}: ctrlpanel pkg upgrade [security]", util::sanitize(x))),
         },
+        ("fw", Some("status")) => {
+            let st = sys::firewall::state(&ctx);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("{}", st.summary());
+            let part = |title: &str, v: &[String]| {
+                if !v.is_empty() {
+                    println!("{title}:");
+                    for x in v {
+                        println!("  {x}");
+                    }
+                }
+            };
+            part("needs attention", &st.warnings);
+            part("what drops incoming traffic", &st.why);
+            part("installed", &st.tools);
+            part("services", &st.services);
+            part("other software's rules (left alone)", &st.others);
+            if let Some(e) = &st.read_error {
+                println!("couldn't read the rules: {e}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("fw", Some("setup")) => {
+            let st = sys::firewall::state(&ctx);
+            sys::firewall::setup_plan(&ctx, &st)
+        }
         ("fw", None | Some("list")) => {
             return match m::fw_rules(&ctx) {
                 Ok((tool, v)) if o.json => {
@@ -1485,6 +1523,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             };
         }
         ("fw", Some("add")) => m::fw_rules(&ctx).and_then(|(tool, have)| {
+            let st = sys::firewall::state(&ctx);
             let mut words = rest.get(2..).unwrap_or(&[]).iter();
             let port = words.next().cloned().unwrap_or_default();
             let (mut proto, mut from) = (String::new(), String::new());
@@ -1495,14 +1534,14 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     other => return Err(format!("unknown argument {}: give tcp, udp, any or from ADDRESS", util::sanitize(other))),
                 }
             }
-            let r = m::fw_rule(&tool, &arg(1), &port, &proto, &from)?;
+            let r = sys::firewall::rule(&ctx, &st, &arg(1), &port, &proto, &from)?;
             // A rule the firewall already has is refused: adding it again would change nothing, and
             // undoing that add would delete the existing rule.
             if have.iter().any(|x| x.text == r.text) {
                 return Err(format!("{tool} already has {}", r.text));
             }
             // With systemd-run, the plan carries the timer that undoes it if the session drops.
-            Ok(m::fw_plan(&r, true, util::which("systemd-run")))
+            sys::firewall::rule_plan(&ctx, &st, &r, true, util::systemd_timer())
         }),
         ("fw", Some("bans")) => {
             let b = sys::diag::bans();
@@ -1522,7 +1561,8 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("fw", Some("delete")) => m::fw_rules(&ctx).and_then(|(_, have)| {
             // N is the rule's position in `ctrlpanel fw`, read again just now.
             let n: usize = arg(1).parse().map_err(|_| "give the rule's number from `ctrlpanel fw`".to_string())?;
-            have.get(n).map(|r| m::fw_plan(r, false, util::which("systemd-run"))).ok_or_else(|| format!("there is no rule {n}"))
+            let r = have.get(n).ok_or_else(|| format!("there is no rule {n}"))?;
+            sys::firewall::rule_plan(&ctx, &sys::firewall::state(&ctx), r, false, util::systemd_timer())
         }),
         _ => Err(format!("unknown command: ctrlpanel {cmd} {}; see `ctrlpanel --help`", util::sanitize(sub.unwrap_or("")))),
     };

@@ -68,6 +68,9 @@ CASES = [
     (BAD, ["proc", "set", "1", "nice", "abc", "--yes"]), (BAD, ["proc", "set", "1", "frob", "1", "--yes"]),
     (BAD, ["service", "start", "a;reboot", "--yes"]), (BAD, ["service", "frob", "x"]), (BAD, ["pkg", "upgrade", "everything", "--yes"]),
     (BAD, ["modules", "unload", "a;b", "--yes"]), (BAD, ["modules", "load"]),
+    # the firewall as it is, and setting one up where none is in charge (fw setup may have nothing
+    # to do: a firewall is already in charge)
+    (RO, ["fw", "status"]), (RO, ["fw", "status", "--json"]), (MAYBE, ["fw", "setup", "--dry-run"]),
     (RO, ["completions", "bash"]), (RO, ["completions", "zsh"]), (RO, ["completions", "fish"]), (RO, ["manpage"]),
     # missing, unknown and extra arguments, and an escape sequence in an argument (ESC [2J would
     # clear the screen)

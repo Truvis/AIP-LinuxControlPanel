@@ -200,8 +200,10 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `pkg refresh` | Refresh the package metadata (`apt-get update`, `dnf makecache`) | `--yes`, `--dry-run` | yes |
 | `pkg upgrade [security]` | Upgrade every package, or install the security updates only (unattended-upgrade, dnf; Arch upgrades only in full); not rolled back | `--yes`, `--dry-run` | yes |
 | `pkg install PACKAGE`, `pkg remove PACKAGE` | Install or remove a package; the preview lists what the dry run pulls in or takes away | `--yes`, `--dry-run` | yes |
-| `fw` | The rules added to ufw (`ufw show added`) or firewalld's default zone, numbered | `--json` | yes |
-| `fw add ACTION PORT [tcp\|udp\|any] [from ADDRESS]` | Add a rule (allow, deny, reject, or limit with ufw; a port, a range like 6000:6007 or a service name); keep it within 180 s or it is undone | `--yes`, `--dry-run` | yes |
+| `fw status` | Whether there is a firewall, from the loaded rules: incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed (nft or iptables installed is not a firewall); who is in charge (ufw, firewalld, nftables, iptables, nothing), the chains that drop, tools and services, other software's rules (Docker, libvirt, Kubernetes, fail2ban: left alone), and what needs attention | `--json` | for the rules |
+| `fw setup` | Where no firewall is in charge: turn ufw or firewalld on (SSH allowed first, undone unless kept), or install the family's usual one first | `--yes`, `--dry-run` | yes |
+| `fw` | The rules added to the firewall in charge, numbered: ufw's, firewalld's default zone, or the ones ctrlpanel added to a hand-written nftables ruleset (inserted into its input chain with a `ctrlpanel:` comment, kept in `/etc/nftables.d/ctrlpanel.nft` loaded last by the main configuration, checked with `nft -c -f`) or to iptables (saved unless other software's chains would be saved too) | `--json` | yes |
+| `fw add ACTION PORT [tcp\|udp\|any] [from ADDRESS]` | Add a rule to the firewall in charge (allow, deny, reject, or limit with ufw; a port, a range like 6000:6007 or a service name); keep it within 180 s or it is undone | `--yes`, `--dry-run` | yes |
 | `fw delete N` | Delete rule N of `fw`, with the same keep | `--yes`, `--dry-run` | yes |
 | `fw bans` | The addresses fail2ban has banned, by jail | `--json` | yes |
 | `fw unban JAIL ADDRESS` | Lift a fail2ban ban (a rollback bans it again) | `--yes`, `--dry-run` | yes |

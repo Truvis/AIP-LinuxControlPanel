@@ -839,48 +839,35 @@ fn fw_tool(ctx: &Ctx) -> Option<&'static str> {
     order.iter().copied().find(|t| ctx.have(t))
 }
 
-/// A firewall must be on and refuse incoming traffic by default: ufw active with a deny or
-/// reject incoming policy, firewalld running (its zones decide the rest), or for plain nftables
-/// an input chain whose policy drops.
+/// A firewall must refuse incoming traffic nothing allowed, judged from the loaded rules
+/// (sys::firewall::state): an input chain that drops by default, whoever wrote it (ufw,
+/// firewalld, a hand-written nftables ruleset, iptables). Having nft or iptables installed
+/// isn't a firewall, and neither is an active service with nothing that drops. IPv6 counts too,
+/// unless it is turned off.
 pub fn firewall_detect(ctx: &Ctx, _: &Check) -> Finding {
-    match fw_tool(ctx) {
-        Some("ufw") => {
-            let o = ctx.cmd(&["ufw", "status", "verbose"]);
-            if !o.ok() {
-                return Finding::error(format!("ufw status: {}", o.reason()));
-            }
-            if !o.out.contains("Status: active") {
-                return Finding::fail("ufw is installed but inactive: every listening port is reachable");
-            }
-            let deny = o.out.lines().any(|l| l.starts_with("Default:") && (l.contains("deny (incoming)") || l.contains("reject (incoming)")));
-            if deny { Finding::pass("ufw is active and denies incoming traffic by default") } else { Finding::warn("ufw is active but allows incoming traffic by default") }
-        }
-        Some("firewall-cmd") => {
-            let s = ctx.cmd(&["firewall-cmd", "--state"]);
-            if s.out.trim() == "running" {
-                let zone = ctx.cmd(&["firewall-cmd", "--get-default-zone"]).out.trim().to_string();
-                Finding::pass(format!("firewalld is running (default zone {zone})"))
-            } else {
-                Finding::fail("firewalld is installed but not running")
-            }
-        }
-        Some(_) => {
-            let o = ctx.cmd(&["nft", "list", "ruleset"]);
-            if !o.ok() {
-                return Finding::error(format!("nft list ruleset: {}", o.reason()));
-            }
-            if o.out.contains("hook input") && (o.out.contains("policy drop") || o.out.contains("policy reject")) {
-                Finding::pass("nftables has an input chain that drops by default")
-            } else {
-                Finding::warn("nftables is installed but no input chain drops by default (ctrlpanel only audits raw nftables)")
-            }
-        }
-        None => Finding::fail("no host firewall installed (ufw, firewalld or nftables)").items(vec![match ctx.family {
-            Family::Rhel => "dnf install firewalld, then fix this check again.".into(),
-            Family::Arch => "pacman -S ufw, then fix this check again.".into(),
-            _ => "apt install ufw, then fix this check again.".into(),
-        }]),
+    let st = crate::sys::firewall::state(ctx);
+    let v6_off = ctx.file("/proc/sys/net/ipv6/conf/all/disable_ipv6").is_some_and(|v| v.trim() == "1");
+    let mut items: Vec<String> = st.why.clone();
+    items.extend(st.warnings.iter().cloned());
+    if st.v4 && (st.v6 || v6_off) {
+        return Finding::pass(st.summary()).items(items);
     }
+    if let Some(e) = &st.read_error
+        && !st.v4
+        && !st.v6
+    {
+        return Finding::error(e.clone());
+    }
+    if st.v4 || st.v6 {
+        return Finding::warn(st.summary()).items(items);
+    }
+    if !ctx.have("ufw") && !ctx.have("firewall-cmd") && st.manager == crate::sys::firewall::Manager::None {
+        items.push(match ctx.family {
+            Family::Rhel => "install firewalld (Network > Firewall: s, or dnf install firewalld), then fix this check".into(),
+            _ => "install ufw (Network > Firewall: s, or apt install ufw / pacman -S ufw), then fix this check".into(),
+        });
+    }
+    Finding::fail(st.summary()).items(items)
 }
 
 /// The ports sshd listens on (22 when it isn't set); none when there is no SSH server.
@@ -922,6 +909,12 @@ fn ufw_policy(ctx: &Ctx, var: &str) -> String {
 /// switch; the person then has 180 seconds to confirm, and if this session is lost the timer
 /// undoes it.
 pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    // a hand-written nftables or iptables ruleset is the administrator's: turning on ufw or
+    // firewalld beside it would put two managers on one ruleset
+    let st = crate::sys::firewall::state(ctx);
+    if matches!(st.manager, crate::sys::firewall::Manager::Nftables | crate::sys::firewall::Manager::Iptables) {
+        return Err(format!("{}: make its input chain drop by default in your own configuration ({} for nftables); ctrlpanel doesn't rewrite a hand-written ruleset", st.summary(), crate::sys::firewall::nft_main_conf(ctx.family)));
+    }
     let unit = format!("ctrlpanel-fw-revert-{}", now_epoch());
     let ports = ssh_ports(ctx);
     let mut plan = match fw_tool(ctx) {

@@ -211,6 +211,23 @@ deleted after it started is hashed as it runs) and owning package, open files, t
 the environment it started with (values only for variables such as `LD_PRELOAD` that change what
 it loads) and its raw /proc files.
 
+**Firewall, whatever runs it.** Having `nft` or `iptables` installed isn't a firewall: Debian and
+Ubuntu install nftables with its service off (Debian's default `/etc/nftables.conf` accepts
+everything), Fedora and RHEL run firewalld, Arch enables nothing. So Network › Firewall (and
+`ctrlpanel fw status`) judges from the loaded rules: incoming IPv4 and IPv6 are filtered when an
+input chain drops or rejects what nothing allowed. It names who is in charge (ufw, firewalld, a
+hand-written nftables ruleset, iptables, or nothing), which chains drop, the rules of Docker,
+libvirt, Kubernetes and fail2ban (left alone), and what needs attention: two managers at once,
+legacy and nftables rules both loaded, an nftables configuration that would flush ufw's rules,
+ports Docker publishes past ufw, rules that won't come back after a reboot. Rules are added,
+changed and removed whichever is in charge: through ufw or firewalld; into a hand-written
+nftables input chain (tagged with a `ctrlpanel:` comment, kept in `/etc/nftables.d/ctrlpanel.nft`
+which the main configuration loads last, checked with `nft -c -f`); or with iptables (saved
+unless other software's chains would be saved too). Each change waits to be kept. Where nothing
+is in charge, `s` (or `ctrlpanel fw setup`) turns ufw or firewalld on with SSH allowed first, or
+installs one; `e` edits a hand-written ruleset's file, checked but not applied on save.
+`tests/e2e/firewall_matrix.py` runs each case on real rulesets in containers.
+
 **System profiles.** Settings > System profile (or `ctrlpanel profile export NAME`) saves chosen
 areas of a machine's configuration to a JSON file: tuning values that differ from the defaults,
 the hardening checks that pass, blocked modules, package holds, service limits and firewall rules.

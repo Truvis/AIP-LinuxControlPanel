@@ -75,7 +75,7 @@ _ctrlpanel() {
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
-            fw) [[ -z $sub || $sub == list || $sub == bans ]] && cand+=(--json) ;;
+            fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             system) [[ -z $sub ]] && cand+=(--json) ;;
             proc) [[ $sub != signal && $sub != set ]] && cand+=(--json) ;;
@@ -287,7 +287,7 @@ _ctrlpanel() {
                 ;;
             fw)
                 if ((n == 1)); then
-                    cand=(list add delete bans unban)
+                    cand=(status setup list add delete bans unban)
                 elif ((n == 2)) && [[ $sub == add ]]; then
                     # the action of a new rule; after the port, a protocol or the from keyword
                     cand=(allow deny reject limit)
