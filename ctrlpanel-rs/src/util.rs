@@ -324,6 +324,12 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// The effective user ID this process runs as.
+pub fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
 /// The human behind sudo, for audit records.
 pub fn actor() -> String {
     // sudo sets SUDO_USER to the invoking user. It is only a hint (a root shell can set it to

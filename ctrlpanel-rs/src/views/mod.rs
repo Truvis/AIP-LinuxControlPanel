@@ -23,6 +23,8 @@ mod packages;
 pub(crate) mod processes;
 // The process tree shared by Processes, Network and the apps.
 pub(crate) mod ptree;
+// The process popup: one window and one set of actions for a process, from any section.
+pub(crate) mod procpop;
 // the hardening audit, its fixes, and the change history with rollback
 mod security;
 // Security > Certificates.

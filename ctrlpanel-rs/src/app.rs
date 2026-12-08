@@ -114,6 +114,12 @@ pub enum Act {
     Detail(String, Vec<Line<'static>>),
     /// Open another section (by its place in the section list) at one of its tabs.
     Open(usize, usize),
+    /// Open the process popup for a PID (views::procpop): the same window, and the same
+    /// buttons, from every section that lists processes.
+    Process(i32),
+    /// One of the process popup's actions on a process (export, priority, a signal), from the
+    /// popup or from a process row's key; the panel does it, whatever section asked.
+    ProcAction(crate::views::procpop::ProcRef, KeyCode),
     /// Work that only reads or writes the panel's own output (a report): run on a background
     /// thread with a progress dialog; what it returns goes to the status line.
     Background {
@@ -542,6 +548,8 @@ enum Dialog {
         sel: Option<usize>,
         /// The file it shows, when it shows one.
         file: Option<String>,
+        /// The process it shows, when it is the process popup: its buttons are the panel's.
+        proc: Option<crate::views::procpop::ProcRef>,
     },
     /// A file being edited in the panel: Ctrl-S hands the text to the view that asked (which
     /// previews the change), F2 opens it in the external editor, Esc closes (twice when changed).
@@ -618,10 +626,14 @@ pub struct App {
     /// The terminal is below the size the panel needs: only its "enlarge" message is shown, so
     /// keys and clicks must not act on what can't be seen (q still quits).
     too_small: std::cell::Cell<bool>,
-    /// The sidebar has the keyboard (↑ ↓ walk the tree); otherwise the section does.
+    /// The sidebar has the keyboard (↑ ↓ change the section); otherwise the section does. It has it
+    /// when the panel starts, so the arrows move through the sections at once.
     side_focus: bool,
     /// The open drop-down list of a form field: the field and the highlighted choice.
     dropdown: Option<(usize, usize)>,
+    /// The process the process popup's "any signal" question or priority form is about, with its
+    /// settings when the form opened (the form's values are compared with them).
+    proc_target: Option<(crate::views::procpop::ProcRef, Option<crate::sys::sched::Sched>)>,
     /// The terminal panel's shell, kept running while the panel is hidden.
     term: Option<crate::term::Term>,
     /// The terminal panel is shown.
@@ -716,7 +728,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, dropdown: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -907,34 +919,45 @@ impl App {
         Ok(())
     }
 
-    /// One step through the sidebar tree, opening what it lands on: the next (or previous)
-    /// section, or sub-section of the current one.
-    fn side_step(&mut self, down: bool) {
-        let rows: Vec<Side> = self.side_rows().into_iter().filter(|r| *r != Side::Apps).collect();
-        let tab = self.views[self.cur].tab();
-        let pos = rows.iter().position(|r| *r == Side::Sub(self.cur, tab)).or_else(|| rows.iter().position(|r| *r == Side::Section(self.cur))).unwrap_or(0);
-        let next = if down { (pos + 1).min(rows.len().saturating_sub(1)) } else { pos.saturating_sub(1) };
-        match rows.get(next) {
-            Some(Side::Section(i)) => {
-                let i = *i;
-                self.switch(i);
-                // landing on a section from below opens its last sub-section, so ↑ reads the tree
-                // upward
-                let n = self.views[i].tabs().len();
-                if !down && next < pos && n > 1 && i < self.fixed && i != rows.get(pos).map_or(usize::MAX, |r| if let Side::Sub(j, _) = r { *j } else { usize::MAX }) {
-                    let a = self.views[i].set_tab(n - 1, &self.sh);
+    /// One of the process popup's actions on `r`: export it, its priority form, the "any signal"
+    /// question, or a signal; the same from the popup and from a process row in any section.
+    fn proc_action(&mut self, r: crate::views::procpop::ProcRef, code: KeyCode) {
+        use crate::views::procpop;
+        let KeyCode::Char(c) = code else { return };
+        match c {
+            'E' => self.handle(crate::views::ptree::export(r.pid, Some(r.start))),
+            's' => {
+                self.origin = self.cur;
+                let prompt = format!("Signal to send to process {} (a name such as USR1 or TERM, or a number)", r.pid);
+                self.proc_target = Some((r, None));
+                self.dialog = Some(Dialog::Input { prompt, value: String::new(), tag: procpop::SIGNAL_TAG });
+            }
+            'p' => match crate::sys::sched::read(r.pid) {
+                Ok(s) => {
+                    let a = procpop::control_form(&r, &s);
+                    self.proc_target = Some((r, Some(s)));
                     self.handle(a);
                 }
-            }
-            Some(Side::Sub(i, t)) => {
-                let (i, t) = (*i, *t);
-                if i != self.cur {
-                    self.switch(i);
+                Err(e) => self.set_status(e, Level::Warn),
+            },
+            c => {
+                if let Some((sig, name)) = procpop::signal_of(c) {
+                    self.handle(Act::plan(crate::sys::proc::signal_plan(r.pid, &r.comm, r.start, sig, name)));
                 }
-                let a = self.views[i].set_tab(t, &self.sh);
-                self.handle(a);
             }
-            _ => {}
+        }
+    }
+
+    /// One step through the sidebar's sections, opening the one it lands on: ↑ and ↓ change the
+    /// section, so a section with many sub-sections (Network has nine) is one step like any
+    /// other. Its sub-sections stay a click away in the tree, and `v` (or ← → on an app's tabs)
+    /// steps through them inside the section.
+    fn side_step(&mut self, down: bool) {
+        let secs: Vec<usize> = self.side_rows().into_iter().filter_map(|r| if let Side::Section(i) = r { Some(i) } else { None }).collect();
+        let Some(pos) = secs.iter().position(|&i| i == self.cur) else { return };
+        let next = if down { (pos + 1).min(secs.len().saturating_sub(1)) } else { pos.saturating_sub(1) };
+        if next != pos {
+            self.switch(secs[next]);
         }
     }
 
@@ -1094,6 +1117,19 @@ impl App {
                 }
             }
             Act::Open(..) => {}
+            Act::Process(pid) => match crate::views::procpop::build(pid) {
+                Ok((title, lines, r)) => {
+                    self.back.clear();
+                    self.origin = self.cur;
+                    let mut d = detail(title, lines, crate::views::procpop::buttons(), None);
+                    if let Dialog::Detail { proc, .. } = &mut d {
+                        *proc = Some(r);
+                    }
+                    self.dialog = Some(d);
+                }
+                Err(e) => self.set_status(e, Level::Warn),
+            },
+            Act::ProcAction(r, code) => self.proc_action(r, code),
             // Root only. The snapshot records the files the plan touches, so apply refuses if one of
             // them changes between this preview and the y. `origin` remembers who asked.
             Act::Confirm(mut plan) => {
@@ -1429,14 +1465,17 @@ impl App {
             KeyCode::Char('*') => Some(crate::views::CONTAINERS),
             _ => None,
         };
+        // a section's key takes the keyboard into it, so ↑ ↓ then move in its list (a click in
+        // the sidebar keeps the keyboard there)
         if let Some(i) = idx
             && i < self.views.len()
         {
             self.switch(i);
+            self.side_focus = false;
             return;
         }
-        // The sidebar has the keys while it has the focus: ↑ ↓ walk the tree (opening each
-        // section and sub-section), → or Enter go into the content.
+        // The sidebar has the keys while it has the focus (as it does when the panel starts): ↑ ↓
+        // change the section, → or Enter go into the content.
         let tabs = self.views[self.cur].tabs().len();
         if self.side_focus {
             match k.code {
@@ -1604,7 +1643,7 @@ impl App {
                 KeyCode::Char('r') | KeyCode::Char('n') | KeyCode::Esc => self.start_rollback(rec, Some(unit)),
                 _ => self.dialog = Some(Dialog::Keep { rec, unit, deadline }),
             },
-            Dialog::Detail { title, mut pane, actions, links, mut sel, file } => match k.code {
+            Dialog::Detail { title, mut pane, actions, links, mut sel, file, proc } => match k.code {
                 // Tab and Shift-Tab pick a file it refers to; Enter opens it on top of this one
                 KeyCode::Tab | KeyCode::BackTab if !links.is_empty() => {
                     let n = links.len();
@@ -1614,25 +1653,25 @@ impl App {
                         (Some(i), true) => (i + 1) % n,
                         (Some(i), false) => (i + n - 1) % n,
                     });
-                    self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file });
+                    self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                 }
                 KeyCode::Enter if sel.is_some_and(|i| i < links.len()) => {
                     let path = links[sel.unwrap_or(0)].path.clone();
                     match file_detail(&path) {
                         Ok(d) => {
-                            self.back.push(Dialog::Detail { title, pane, actions, links, sel, file });
+                            self.back.push(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                             self.dialog = Some(d);
                         }
                         Err(e) => {
                             self.set_status(e, Level::Warn);
-                            self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file });
+                            self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                         }
                     }
                 }
                 // a file it shows: edit it, coming back here if the editor closes unsaved
                 KeyCode::Char('e') if file.is_some() => {
                     let path = file.clone().unwrap_or_default();
-                    self.back.push(Dialog::Detail { title, pane, actions, links, sel, file });
+                    self.back.push(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                     let back = std::mem::take(&mut self.back);
                     self.handle(Act::Edit { path, initial: None });
                     if matches!(self.dialog, Some(Dialog::Editor { .. })) {
@@ -1646,6 +1685,13 @@ impl App {
                 // back to the popup this one was opened from
                 KeyCode::Esc | KeyCode::Backspace if !self.back.is_empty() => self.dialog = self.back.pop(),
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.back.clear(),
+                // the process popup's buttons are the panel's own: the same from any section
+                code if proc.is_some() && crate::views::procpop::is_action(code) => {
+                    self.back.clear();
+                    if let Some(r) = proc {
+                        self.proc_action(r, code);
+                    }
+                }
                 // one of the row's actions: the popup closes and the view does it, on the same row
                 code if actions.iter().any(|(_, c)| *c == code) => {
                     let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
@@ -1653,7 +1699,7 @@ impl App {
                 }
                 code => {
                     pane.nav(code);
-                    self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file });
+                    self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                 }
             },
             Dialog::Editor { path, mut text, existed, warned } => {
@@ -1725,6 +1771,15 @@ impl App {
             },
             Dialog::Input { prompt, mut value, tag } => match k.code {
                 KeyCode::Esc => {}
+                KeyCode::Enter if tag == crate::views::procpop::SIGNAL_TAG => {
+                    if let Some((r, _)) = self.proc_target.take() {
+                        let a = match crate::sys::sched::parse_signal(&value) {
+                            Some((name, n)) => Act::plan(crate::sys::proc::signal_plan(r.pid, &r.comm, r.start, n, &name)),
+                            None => Act::warn(format!("\"{}\" isn't a signal: a name such as TERM, USR1, STOP, or a number from 1 to 64", value.trim())),
+                        };
+                        self.handle(a);
+                    }
+                }
                 KeyCode::Enter => {
                     let a = self.views[self.origin].input(tag, value.trim().to_string(), &self.sh);
                     self.handle(a);
@@ -1798,7 +1853,20 @@ impl App {
                     // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
                         let values: Vec<String> = (0..fields.len()).map(|i| if shown(&fields, i) { fields[i].value.trim().to_string() } else { String::new() }).collect();
-                        if tag == PROFILE_EXPORT_TAG {
+                        if tag == crate::views::procpop::CONTROL_TAG {
+                            let r = match &self.proc_target {
+                                Some((r, Some(cur))) => crate::views::procpop::control_plan(r, cur, &values),
+                                _ => Err("the process is no longer known: open it again".into()),
+                            };
+                            match r {
+                                Ok(plan) => {
+                                    self.proc_target = None;
+                                    self.handle(Act::Confirm(plan));
+                                    return;
+                                }
+                                Err(e) => error = e,
+                            }
+                        } else if tag == PROFILE_EXPORT_TAG {
                             let name = values.first().cloned().unwrap_or_default();
                             let areas: Vec<&'static str> = crate::sysprofile::AREAS.iter().enumerate().filter(|(i, _)| values.get(i + 1).is_some_and(|v| v == "yes")).map(|(_, a)| a.0).collect();
                             let fam = self.sh.distro.family;
@@ -1862,12 +1930,15 @@ impl App {
                             }
                             return;
                         }
-                        match self.views[self.origin].form(tag, values, &self.sh) {
-                            Ok(a) => {
-                                self.handle(a);
-                                return;
+                        // the process form's own error stays; any other form goes to its view
+                        if tag != crate::views::procpop::CONTROL_TAG {
+                            match self.views[self.origin].form(tag, values, &self.sh) {
+                                Ok(a) => {
+                                    self.handle(a);
+                                    return;
+                                }
+                                Err(e) => error = e,
                             }
-                            Err(e) => error = e,
                         }
                     }
                     // a drop-down: space or Alt+Down opens its list at the current value
@@ -2163,7 +2234,7 @@ impl App {
         pane.set(lines);
         let actions = self.row_actions();
         self.back.clear();
-        self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions, links: Vec::new(), sel: None, file: None });
+        self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions, links: Vec::new(), sel: None, file: None, proc: None });
     }
 
     /// Open the About box.
@@ -2858,7 +2929,7 @@ impl App {
                 ];
                 popup(f, small(84, 5), &format!("Confirm within {left}s"), YELLOW, text, 0, &[("k  Keep it", KeyCode::Char('k'), GREEN), ("r  Roll back now", KeyCode::Char('r'), RED)]);
             }
-            Some(Dialog::Detail { title, pane, actions, links, sel, file }) => {
+            Some(Dialog::Detail { title, pane, actions, links, sel, file, proc: _ }) => {
                 // the row's actions first (Edit among them), then Back and Close
                 let mut buttons: Vec<(&str, KeyCode, Color)> = actions.iter().map(|(l, c)| (l.as_str(), *c, CYAN)).collect();
                 if file.is_some() && self.sh.is_root {
@@ -3255,7 +3326,7 @@ fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCod
     let links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
     let mut pane = TextPane::default();
     pane.set(lines);
-    Dialog::Detail { title, pane, actions, links, sel: None, file }
+    Dialog::Detail { title, pane, actions, links, sel: None, file, proc: None }
 }
 
 /// A popup showing a file: its size, mode, owner and age, then its text with line numbers,
@@ -3287,7 +3358,7 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
     let links = crate::sys::links::find(&text, base.as_deref(), Some(path));
     let mut pane = TextPane::default();
     pane.set(lines);
-    Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()) })
+    Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()), proc: None })
 }
 
 /// A popup area within `r` for `lines`: tall enough for them wrapped (8 columns go to the

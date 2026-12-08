@@ -98,6 +98,15 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `container rm NAME` | Delete a stopped container | `--yes`, `--dry-run` | yes |
 | `power reboot\|poweroff [now\|+MINUTES\|HH:MM] [MESSAGE...]` | Reboot or power off, now or later; a scheduled one is cancelled by rollback | `--yes`, `--dry-run` | yes |
 | `power cancel` | Cancel a scheduled reboot or power off | `--yes`, `--dry-run` | yes |
+| `system [--json]` | The host name, time zone, NTP and whether the clock is synchronized, locale, keymap, and whether a reboot or a service restart is needed | `--json` | no |
+| `system hostname NAME` | Set the host name (`hostnamectl`); the rollback sets the old one | `--yes`, `--dry-run` | yes |
+| `system timezone ZONE` | Set the time zone, one `timedatectl list-timezones` lists | `--yes`, `--dry-run` | yes |
+| `system ntp on\|off` | Network time synchronization on or off | `--yes`, `--dry-run` | yes |
+| `system locale LANG`, `system keymap MAP` | The system language (if generated here) and the console keyboard layout (`localectl`) | `--yes`, `--dry-run` | yes |
+| `system restart-services` | Restart the services that still run files a package update replaced (`systemctl try-restart`) | `--yes`, `--dry-run` | yes |
+| `proc PID [--json]` | A process's nice value, policy and realtime priority, I/O class and level, CPUs, OOM adjustment and open-files limit | `--json` | no |
+| `proc signal PID SIGNAL` | Send a signal (TERM, KILL, HUP, STOP, CONT, a name or a number); the PID is checked to still name the same process; not PID 1 or ctrlpanel | `--yes`, `--dry-run` | for another user's process |
+| `proc set PID KEY VALUE...` | Change `nice`, `policy`, `rt`, `io`, `io-level`, `cpus`, `oom`, `nofile` for as long as it runs; the rollback sets the old values | `--yes`, `--dry-run` | yes |
 
 ### Clean-up
 
@@ -188,6 +197,8 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `pkg recommended` | The tools that let the panel show more (disk health, hardware, sockets, certificates, route tracing, crashes, audit rules, the family's package helpers), whether each is installed, and what it adds | `--json` | no |
 | `pkg recommended install` | Install the missing ones as one change (rollback removes them); also in Settings and Packages > Recommended | `--yes`, `--dry-run` | yes |
 | `pkg hold PACKAGE`, `pkg unhold PACKAGE` | Keep a package at its version, or let it update again | `--yes`, `--dry-run` | yes |
+| `pkg refresh` | Refresh the package metadata (`apt-get update`, `dnf makecache`) | `--yes`, `--dry-run` | yes |
+| `pkg upgrade [security]` | Upgrade every package, or install the security updates only (unattended-upgrade, dnf; Arch upgrades only in full); not rolled back | `--yes`, `--dry-run` | yes |
 | `pkg install PACKAGE`, `pkg remove PACKAGE` | Install or remove a package; the preview lists what the dry run pulls in or takes away | `--yes`, `--dry-run` | yes |
 | `fw` | The rules added to ufw (`ufw show added`) or firewalld's default zone, numbered | `--json` | yes |
 | `fw add ACTION PORT [tcp\|udp\|any] [from ADDRESS]` | Add a rule (allow, deny, reject, or limit with ufw; a port, a range like 6000:6007 or a service name); keep it within 180 s or it is undone | `--yes`, `--dry-run` | yes |
@@ -195,6 +206,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `fw bans` | The addresses fail2ban has banned, by jail | `--json` | yes |
 | `fw unban JAIL ADDRESS` | Lift a fail2ban ban (a rollback bans it again) | `--yes`, `--dry-run` | yes |
 | `service limits UNIT [memory SIZE] [cpu PERCENT] [tasks N] [nice N] [nofile N]` | Resource limits as ctrlpanel's drop-in, starting from the ones already set; `none` removes one; they apply at the next start | `--yes`, `--dry-run` | yes |
+| `service start\|stop\|restart UNIT` | Start, stop or restart a unit now; start and stop roll back as the opposite; a warning when it is the SSH server or a core service | `--yes`, `--dry-run` | yes |
 
 ### Loader and kernel modules
 
@@ -205,6 +217,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules idle` | What uses each loaded module (references, modules that need it, devices it drives, mounts, the boot file that loads it); the idle ones by default, every loaded module with `--all` | `--all`, `--json` | no |
 | `modules block MODULE` / `unblock MODULE` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`; blocks in other files are named, not changed | `--yes`, `--dry-run` | yes |
+| `modules load MODULE` / `unload MODULE` | Load or unload a module now with `modprobe` (the rollback does the opposite); not kept across a reboot; a module in use isn't unloaded | `--yes`, `--dry-run` | yes |
 
 ### Shell integration
 
@@ -253,11 +266,11 @@ unknown option or command exits 1 with a pointer to `--help`.
 | Key | Section | Tabs (← →, a click, or `v`) | Keys of its own |
 |---|---|---|---|
 | `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off, `l` language and keyboard layout, `d` (or a click on the Disk I/O panel) which processes use the disks, `s` time synchronization (sources and offset), `b` reboot or power off (now or scheduled), `r` restart what needs it; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
-| `2` | Processes | List, Tree, Disk I/O | `x` TERM, `K` KILL, `H` HUP, `z`/`c` freeze and resume, `s` any signal, `p` priority, CPUs and limits, Enter internals (with the process's signs first), `f` suspicious only; Tree: Enter everything about the process (signs, network, the chain of parents, the raw /proc files), `E` (in every tab, and as a button in the popup) export everything about it to a Markdown file in the reports folder (see `report process`), `space` fold, `[`/`]` fold or unfold all, `t` kernel threads; Disk I/O: processes reading or writing storage now with their rates (from /proc/PID/io), `a` totals since each started, Enter internals |
+| `2` | Processes | List, Tree, Disk I/O | Enter (or a double click) the process popup, the same window wherever a process is opened (here, Network › Traffic and Processes, an app's Processes): its signs with their techniques, network use, the chain of parents, storage I/O, internals, scheduling and limits, the raw /proc files; its buttons, also keys on any process row: `E` export everything to a Markdown file in the reports folder (see `report process`), `p` priority, CPUs and limits, `x` TERM, `K` KILL, `H` HUP, `z`/`c` freeze and resume, `s` any signal; `f` suspicious only; Tree: `space` fold, `[`/`]` fold or unfold all, `t` kernel threads; Disk I/O: processes reading or writing storage now with their rates (from /proc/PID/io), `a` totals since each started |
 | `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `u` edit the unit file, `o` an override drop-in, `L` resource limits (memory, CPU quota, tasks, nice, open files, as a drop-in), `f` failed only, Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
 | `5` | Logs | Overview, Files, Rules, Sources, Journal, Crashes | Enter details; Journal: `f` filters, `e` errors this boot, `p` errors in the previous boot, `K` kernel, `a` everything; Crashes: Enter runs `coredumpctl info`; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
-| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules, Traffic, Tools, Processes | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `h` /etc/hosts, `r` the file of the default route's interface; Traffic: Enter a process's connections; Tools: `f` runs ping, a route lookup, a DNS lookup or a TCP port test; Processes: the process tree of processes with sockets (keys as in Processes › Tree); Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): Enter (or a double click) opens the settings window for any interface (one nothing configures yet opens filled in from what it has now, saved with the system's tool; with no network tool at all the window says so), `i` the details, `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
+| `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules, Traffic, Tools, Processes | Routes & DNS: `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `h` /etc/hosts, `r` the file of the default route's interface; Traffic: Enter (or a double click) the process popup (as in Processes), `o` its connections (Esc back); Tools: `f` runs ping, a route lookup, a DNS lookup or a TCP port test; Processes: the process tree of processes with sockets (keys and popup as in Processes); Rules (also as buttons): `n` new firewall rule, `e` edit the selected one (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete one; Interfaces (also as buttons): Enter (or a double click) opens the settings window for any interface (one nothing configures yet opens filled in from what it has now, saved with the system's tool; with no network tool at all the window says so), `i` the details, `s` set the IPv4 settings (a form), `e` edit the file behind it, `a` configure an unconfigured interface, `x` remove its configuration, `u`/`d` up/down, Enter details |
 | `7` | Storage | Mounts, Block devices, Disk usage, fstab, Volumes and swap, Disks | Enter opens a directory, Backspace goes up; fstab: `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount; Volumes and swap: `e` extend a logical volume, `n` a new swap file; Disks: `t` new partition table (GPT or MBR), `n` new partition, `f` format, `m` mount, `u` unmount, `d` delete, `r` read again (destructive steps ask for the device name; the old partition table is saved, so a rollback restores it; formatting is one-way) |
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins, Login environment | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell, `p` password, `e` aging and expiry, `F` reset failed logins; SSH keys: `n` add, `x` remove, `f` fix permissions; Failed logins: `b` fail2ban's bans, `u` unban the selected address; Login environment: Enter show, `e` edit, `n` a new limits.d or profile.d file |
 | `9` | Packages | Updates, Installed, Search, Sources, Recommended | Recommended: Enter installs the selected tool, `a` every missing one; `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove |
@@ -266,7 +279,7 @@ unknown option or command exits 1 with a pointer to `--help`.
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
 | `+` | Tuning | Settings, Suggestions, Profiles | Settings: Enter or `e` change (a disk setting per disk; Keep after reboot writes sysctl.d, tmpfiles.d or a udev rule), `i` details, `c` changed only; Suggestions: Enter preview, `a` apply all, `i` why; Profiles: Enter apply, `n` save current, `e` edit, `x` delete, `i` values |
 | `*` | Containers | | `s` start, `x` stop, `r` restart, `l` logs, `p` restart policy, `D` delete a stopped one |
-| (below) | each discovered app | Overview, Config, Effective, Logs, Processes | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; everywhere: `c` check, `r` reload |
+| (below) | each discovered app | Overview, Config, Effective, Logs, Processes | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; Processes: the app's process tree, Enter the process popup (as in Processes; `c` stays check here, so resume is the popup's button); everywhere: `c` check, `r` reload |
 
 Startup:
 
@@ -285,7 +298,7 @@ Startup:
 | `1`-`9`, `0`, `-`, `=`, `+`, or a click on the tab | jump to a section (`+` is Tuning) |
 | `Tab`, `Shift-Tab` | next, previous section |
 | arrows, `j`/`k`, PgUp, PgDn, Home, End, mouse wheel | move |
-| `←` | the keyboard to the sidebar tree: `↑` `↓` walk the sections and the current one's sub-sections, opening each; `→` or Enter go back into the section (in an app's section, `←` `→` step through its tabs on top first) |
+| `←` | the keyboard to the sidebar, where it starts: `↑` `↓` change the section, opening each (the current one's sub-sections show under it: click one, or `v` in the section); `→` or Enter go into the section, and any other key acts in the section (in an app's section, `←` `→` step through its tabs on top first) |
 | a click on a sub-section in the sidebar, or `v` | open it / the next one |
 | a click or drag on a scrollbar | move there |
 | `/`, or a click on the filter box | type in the filter box; Enter keeps the filter, Esc clears it. Each word must start a word in some column (`active` shows active units, not inactive ones), every word must match, and a word that starts no word anywhere matches inside words |

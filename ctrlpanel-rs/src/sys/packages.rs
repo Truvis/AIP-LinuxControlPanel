@@ -174,6 +174,25 @@ pub fn upgrade_argv(f: Family, security_only: bool) -> Option<Vec<&'static str>>
     }
 }
 
+/// The plan for a full or security-only upgrade; `n` is how many updates are pending, if known.
+pub fn upgrade_plan(f: Family, security: bool, n: Option<usize>) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{owned, Plan, Step};
+    let Some(argv) = upgrade_argv(f, security) else {
+        return Err(if security { "security-only upgrades need unattended-upgrades (Debian/Ubuntu) or dnf (RHEL); Arch supports full upgrades only".into() } else { "no supported package manager".into() });
+    };
+    let count = n.map(|n| format!(" ({n})")).unwrap_or_default();
+    Ok(Plan::new(if security { format!("Install security updates{count}") } else { format!("Upgrade all packages{count}") }, "packages")
+        .step(Step::Run { argv: owned(&argv), undo: None })
+        .note("package upgrades aren't rolled back automatically; services may restart, and a new kernel needs a reboot"))
+}
+
+/// The plan that refreshes the package metadata, or None where listing updates refreshes it
+/// (Arch's checkupdates syncs its own copy of the databases).
+pub fn refresh_plan(f: Family) -> Option<crate::engine::Plan> {
+    use crate::engine::{owned, Plan, Step};
+    refresh_argv(f).map(|a| Plan::new("Refresh package metadata", "packages").step(Step::Run { argv: owned(&a), undo: None }))
+}
+
 /// Install packages without prompting; pacman's --needed skips those already up to date.
 pub fn install_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
     let mut a: Vec<String> = match f {

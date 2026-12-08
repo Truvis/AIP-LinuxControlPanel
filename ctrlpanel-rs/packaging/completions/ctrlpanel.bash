@@ -77,6 +77,8 @@ _ctrlpanel() {
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
+            system) [[ -z $sub ]] && cand+=(--json) ;;
+            proc) [[ $sub != signal && $sub != set ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
             startup)
                 case $sub in
@@ -88,7 +90,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -176,11 +178,36 @@ _ctrlpanel() {
                 ;;
             service)
                 if ((n == 1)); then
-                    cand=(limits)
+                    cand=(start stop restart limits)
                 elif ((n == 2)); then
                     mapfile -t cand < <(systemctl list-units --type=service --no-legend --plain 2>/dev/null | awk '{ print $1 }')
-                elif ((n >= 3)) && ((n % 2 == 1)); then
+                elif ((n >= 3)) && ((n % 2 == 1)) && [[ $sub == limits ]]; then
                     cand=(memory cpu tasks nice nofile)
+                fi
+                ;;
+            system)
+                if ((n == 1)); then
+                    cand=(hostname timezone ntp locale keymap restart-services)
+                elif ((n == 2)) && [[ $sub == timezone ]]; then
+                    mapfile -t cand < <(timedatectl list-timezones 2>/dev/null)
+                elif ((n == 2)) && [[ $sub == ntp ]]; then
+                    cand=(on off)
+                elif ((n == 2)) && [[ $sub == locale ]]; then
+                    mapfile -t cand < <(localectl list-locales 2>/dev/null)
+                elif ((n == 2)) && [[ $sub == keymap ]]; then
+                    mapfile -t cand < <(localectl list-keymaps 2>/dev/null)
+                fi
+                ;;
+            proc)
+                if ((n == 1)); then
+                    cand=(signal set)
+                    mapfile -t -O "${#cand[@]}" cand < <(ls /proc | grep -E '^[0-9]+$')
+                elif ((n == 2)) && [[ $sub == signal || $sub == set ]]; then
+                    mapfile -t cand < <(ls /proc | grep -E '^[0-9]+$')
+                elif ((n == 3)) && [[ $sub == signal ]]; then
+                    cand=(TERM KILL HUP INT QUIT USR1 USR2 STOP CONT)
+                elif ((n >= 3)) && ((n % 2 == 1)) && [[ $sub == set ]]; then
+                    cand=(nice policy rt io io-level cpus oom nofile)
                 fi
                 ;;
             tune)
@@ -252,7 +279,11 @@ _ctrlpanel() {
                 fi
                 ;;
             pkg)
-                ((n == 1)) && cand=(search install remove hold unhold recommended)
+                if ((n == 1)); then
+                    cand=(search install remove hold unhold recommended refresh upgrade)
+                elif ((n == 2)) && [[ $sub == upgrade ]]; then
+                    cand=(security)
+                fi
                 ;;
             fw)
                 if ((n == 1)); then
@@ -280,7 +311,7 @@ _ctrlpanel() {
                 ;;
             modules)
                 if ((n == 1)); then
-                    cand=(idle block unblock)
+                    cand=(idle block unblock load unload)
                 elif ((n == 2)) && [[ $sub == block ]]; then
                     # modules from the full list whose state column says loaded, can (load) or blacklisted
                     mapfile -t cand < <(_ctrlpanel_run modules --all | awk 'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }')

@@ -492,7 +492,16 @@ impl View for Network {
         }
         if self.sub == TRAFFIC {
             match (k.code, &self.drill) {
+                // a process row: the process popup, the same as everywhere (views::procpop)
                 (KeyCode::Enter, None) => {
+                    let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("no process is using TCP right now") };
+                    return match key.split_once(':').and_then(|(p, _)| p.parse::<i32>().ok()) {
+                        Some(pid) => Act::Process(pid),
+                        None => Act::info("this process's PID isn't known (it belongs to another user: run with sudo)"),
+                    };
+                }
+                // o: its connections, one row each
+                (KeyCode::Char('o'), None) => {
                     let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("no process is using TCP right now") };
                     let (pid, name) = key.split_once(':').unwrap_or(("", &key));
                     self.drill = Some((pid.parse().ok(), name.to_string()));
@@ -508,6 +517,11 @@ impl View for Network {
                         self.table.select_key(&k);
                     }
                     return Act::None;
+                }
+                // the process popup's actions on a process row
+                (code, None) if crate::views::procpop::is_action(code) => {
+                    let pid = self.table.selected().and_then(|r| r.key.split_once(':').and_then(|(p, _)| p.parse::<i32>().ok()));
+                    return crate::views::procpop::key(code, pid.and_then(crate::views::procpop::ProcRef::now)).unwrap_or(Act::None);
                 }
                 (KeyCode::Enter, Some(_)) => {
                     let Some(row) = self.table.selected() else { return Act::None };
@@ -748,7 +762,7 @@ impl View for Network {
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
             5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
-            TRAFFIC => vec![Chip::button("⤵ Connections (Enter)", KeyCode::Enter)],
+            TRAFFIC => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
             _ => Vec::new(),
         }
     }
@@ -772,7 +786,11 @@ impl View for Network {
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
-            TRAFFIC => vec![("Enter", "its connections")],
+            TRAFFIC => {
+                let mut h = vec![("Enter", "everything about it"), ("o", "its connections")];
+                h.extend(crate::views::procpop::hints());
+                h
+            }
             TOOLS => vec![("f", "run a tool")],
             PROCS => self.ptree.as_ref().map(|t| t.hints()).unwrap_or_default(),
             _ => vec![],

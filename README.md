@@ -217,7 +217,7 @@ the hardening checks that pass, blocked modules, package holds, service limits a
 Loading one on another machine (`ctrlpanel profile load FILE`) brings it there as one previewed
 change that rolls back as one; the firewall rules load as their own change, which waits to be kept.
 
-Everything in the panel is also scriptable: `ctrlpanel audit`, `report`, `fix`, `rollback`, `history`, `tune`, `service`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
+Everything in the panel is also scriptable: `ctrlpanel audit`, `report`, `fix`, `rollback`, `history`, `tune`, `service`, `system`, `proc`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
 `--json` and `--dry-run`. See [Quick start](#quick-start).
 
@@ -756,7 +756,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 |---|---|
 | `1`..`9`, `0`, `-`, `=`, `+`, `*` | jump to a section (or click it; `+` is Tuning, `*` Containers) |
 | `Tab` | next section |
-| `←`, then `↑` `↓` | the sidebar tree: sections and their sub-sections (`→` or Enter back into the section; a click works too) |
+| `↑` `↓` in the sidebar (where the keyboard starts; `←` returns to it) | change the section (`→` or Enter go into it; its sub-sections show under it: click one, or `v` inside it) |
 | `/` (or click the filter box) | filter the current list; Esc clears |
 | `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
 | `Enter` (or double-click a row) | details, with a button for each of the row's actions |

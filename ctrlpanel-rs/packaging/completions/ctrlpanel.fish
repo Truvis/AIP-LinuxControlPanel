@@ -139,11 +139,22 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab' -a 'list add remove edit mount
 # fstab entries by mount point, or by device for swap, which has none; comment lines skipped
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab remove; or __ctrlpanel_at 2 fstab mount; or __ctrlpanel_at 2 fstab umount' -a '(awk \'$1 !~ /^#/ && NF >= 3 { print ($3 == "swap" ? $1 : $2) }\' /etc/fstab)'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab add' -l now -d 'Mount it too'
-complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold recommended'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold recommended refresh upgrade'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg upgrade' -a security
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg recommended' -a install
 complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'list add delete bans unban'
 complete -c ctrlpanel -n '__ctrlpanel_cmd fw bans' -l json -d 'JSON output'
-complete -c ctrlpanel -n '__ctrlpanel_at 0' -a service -d 'Resource limits of a service'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a service -d 'Start, stop or restart a unit; resource limits'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a system -d 'Host name, time zone, NTP, locale, keymap, restarts'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 system' -a 'hostname timezone ntp locale keymap restart-services'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 system' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 system ntp' -a 'on off'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 system timezone' -a '(timedatectl list-timezones 2>/dev/null)'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a proc -d 'A process: settings, a signal, new settings'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 proc' -a 'signal set (__fish_complete_pids)'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 proc signal; or __ctrlpanel_at 2 proc set' -a '(__fish_complete_pids)'
+complete -c ctrlpanel -n '__ctrlpanel_at 3 proc signal' -a 'TERM KILL HUP INT QUIT USR1 USR2 STOP CONT'
+complete -c ctrlpanel -n '__ctrlpanel_cmd proc set' -a 'nice policy rt io io-level cpus oom nofile'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a sshkey -d 'Authorized SSH keys: list, add, remove, fix'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 sshkey' -a 'add remove fix'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a ca -d 'Trust or untrust a CA certificate'
@@ -163,6 +174,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 container' -a 'start stop restart pol
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a power -d 'Reboot or power off, now or later'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 power' -a 'reboot poweroff cancel'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 service' -a limits -d 'Set memory, CPU, tasks, nice, open files'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 service' -a 'start stop restart' -d 'Now; start and stop roll back'
 complete -c ctrlpanel -n '__ctrlpanel_cmd service limits' -a 'memory cpu tasks nice nofile'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fw add' -a 'allow deny reject limit'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab; or __ctrlpanel_at 1 fw; or __ctrlpanel_at 2 pkg search' -l json -d 'JSON output'
@@ -201,6 +213,7 @@ complete -c ctrlpanel -n '__ctrlpanel_cmd modules idle' -l all -d 'Every loaded 
 complete -c ctrlpanel -n '__ctrlpanel_cmd modules idle' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a block -d 'Stop a module from loading'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a unblock -d 'Let a blocked module load again'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a 'load unload' -d 'Load or unload a module now'
 # modules from the full list whose state column says loaded, can (load) or blacklisted
 complete -c ctrlpanel -n '__ctrlpanel_at 2 modules block' -a '(command ctrlpanel modules --all 2>/dev/null | awk \'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }\')'
 # what ctrlpanel's own modprobe.d file blacklists: the only blocks it lifts
