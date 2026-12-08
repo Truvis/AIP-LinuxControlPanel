@@ -3228,7 +3228,7 @@ mod tests {
         assert_eq!(Config::parse(&c.render()), c);
         assert_eq!(c.start_index(), crate::views::SECURITY);
         // bad values keep the defaults
-        assert_eq!(Config::parse("theme=Neon\nmotion=maybe\nstart=Nowhere"), Config::default());
+        assert_eq!(Config::parse("theme=Plaid\nmotion=maybe\nstart=Nowhere"), Config::default());
         assert_eq!(Config::default().start_index(), 0);
     }
 
