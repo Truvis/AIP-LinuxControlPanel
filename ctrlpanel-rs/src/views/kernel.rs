@@ -41,6 +41,8 @@ struct Data {
     modules: Vec<Module>,
     /// Every sysctl and its value.
     sysctls: Vec<(String, String)>,
+    /// Per sysctl: its default where one is known, and the value set at boot with its file.
+    sysctl_info: std::collections::HashMap<String, SysctlInfo>,
     /// The cgroup v2 tree three levels deep, or why it can't be read.
     cgroups: Result<Vec<Cgroup>, String>,
     /// Boot time lines from systemd-analyze.
@@ -50,8 +52,44 @@ struct Data {
 impl Default for Data {
     /// Nothing loaded yet (cgroups start as an empty Ok).
     fn default() -> Self {
-        Data { summary: vec![], vulns: vec![], modules: vec![], sysctls: vec![], cgroups: Ok(vec![]), boot: vec![] }
+        Data { summary: vec![], vulns: vec![], modules: vec![], sysctls: vec![], sysctl_info: Default::default(), cgroups: Ok(vec![]), boot: vec![] }
     }
+}
+
+/// What is known about a sysctl besides its value now.
+#[derive(Clone, Debug, Default)]
+struct SysctlInfo {
+    /// The default, for the table: the documented kernel default (and systemd's value) for the
+    /// settings Tuning knows, else the distribution's own sysctl.d value; empty when unknown.
+    default: String,
+    /// The values that count as default (to tell a changed value).
+    defaults: Vec<String>,
+    /// The value set at boot and the file that sets it.
+    boot: Option<(String, String)>,
+}
+
+/// Defaults and boot values for every key: the kernel documentation (through Tuning's list),
+/// the distribution's sysctl.d files, then what all sysctl.d files set at boot.
+fn sysctl_info(family: crate::distro::Family, keys: &[(String, String)]) -> std::collections::HashMap<String, SysctlInfo> {
+    use crate::sys::tuning::{KNOBS, Source};
+    let ctx = Ctx::system(family);
+    let all = security::SysctlBoot::read(&ctx, false);
+    let vendor = security::SysctlBoot::read(&ctx, true);
+    let first = |d: &str| d.split(" (").next().unwrap_or(d).trim().to_string();
+    keys.iter()
+        .map(|(k, _)| {
+            let knob = KNOBS.iter().find(|n| matches!(n.source, Source::Sysctl(s) if s == k.as_str()));
+            let mut info = SysctlInfo { boot: all.get(k), ..Default::default() };
+            if let Some(n) = knob {
+                info.default = if n.systemd.is_empty() { n.default.to_string() } else { format!("{} · systemd {}", n.default, n.systemd) };
+                info.defaults = [first(n.default), n.systemd.to_string()].into_iter().filter(|v| !v.is_empty()).collect();
+            } else if let Some((v, _)) = vendor.get(k) {
+                info.default = format!("{v} (distro)");
+                info.defaults = vec![v];
+            }
+            (k.clone(), info)
+        })
+        .collect()
 }
 
 /// The slower scans: every module file, every process's environment and memory map.
@@ -263,7 +301,23 @@ impl Kernel {
                         .collect(),
                 ),
             },
-            SYSCTL => self.table.set_rows(d.sysctls.iter().map(|(k, v)| TRow::new(k.clone(), vec![k.clone(), v.clone()]).color(0, MUTED)).collect()),
+            SYSCTL => self.table.set_rows(
+                d.sysctls
+                    .iter()
+                    .map(|(k, v)| {
+                        let info = d.sysctl_info.get(k).cloned().unwrap_or_default();
+                        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        // a known default that the value now differs from is marked
+                        let changed = !info.defaults.is_empty() && !info.defaults.iter().any(|x| norm(x) == norm(v));
+                        let (boot, file) = info.boot.clone().unwrap_or_default();
+                        TRow::new(k.clone(), vec![k.clone(), v.clone(), info.default.clone(), boot, file])
+                            .color(0, MUTED)
+                            .color(1, if changed { YELLOW } else if info.defaults.is_empty() { FG } else { GREEN })
+                            .color(2, DIM)
+                            .color(4, DIM)
+                    })
+                    .collect(),
+            ),
             CGROUPS => match &d.cgroups {
                 Ok(v) => self.table.set_rows(
                     v.iter()
@@ -417,13 +471,10 @@ impl View for Kernel {
     /// LD_PRELOAD set there).
     fn activate(&mut self, sh: &Shared) {
         let family = sh.distro.family;
-        self.loader.start(|| Data {
-            summary: kernel::summary(),
-            vulns: kernel::vulnerabilities(),
-            modules: kernel::modules(),
-            sysctls: kernel::sysctls(),
-            cgroups: kernel::cgroups(3),
-            boot: systemd::boot_times(),
+        self.loader.start(move || {
+            let sysctls = kernel::sysctls();
+            let sysctl_info = sysctl_info(family, &sysctls);
+            Data { summary: kernel::summary(), vulns: kernel::vulnerabilities(), modules: kernel::modules(), sysctls, sysctl_info, cgroups: kernel::cgroups(3), boot: systemd::boot_times() }
         });
         self.iloader.start(move || {
             let root = Root::default();
@@ -478,7 +529,14 @@ impl View for Kernel {
                 };
                 self.table.render(f, body, &t, &["", "KIND", "WHERE", "WHAT"], &integ_cols, true)
             }
-            SYSCTL => self.table.render(f, body, "Kernel parameters (/proc/sys; / to search)", &["KEY", "VALUE"], &[Constraint::Percentage(55), Constraint::Percentage(45)], true),
+            SYSCTL => self.table.render(
+                f,
+                body,
+                "Kernel parameters: now, the default (kernel docs, or the distribution's sysctl.d), and what boot sets (Enter: change)",
+                &["KEY", "NOW", "DEFAULT", "AT BOOT", "SET BY"],
+                &[Constraint::Percentage(36), Constraint::Length(18), Constraint::Length(20), Constraint::Length(12), Constraint::Min(16)],
+                true,
+            ),
             CGROUPS => self.table.render(f, body, "cgroup v2 (3 levels)", &["CGROUP", "MEMORY", "TASKS", "CPU TIME"], &[Constraint::Min(30), Constraint::Length(10), Constraint::Length(7), Constraint::Length(12)], true),
             _ => self.text.render(f, body, &title, true),
         }
@@ -522,12 +580,17 @@ impl View for Kernel {
             KeyCode::Enter | KeyCode::Char('e') if self.sub == SYSCTL => {
                 let Some(row) = self.table.selected() else { return Act::info("select a parameter to change it") };
                 let (key, cur) = (row.key.clone(), row.cells.get(1).cloned().unwrap_or_default());
+                let default = row.cells.get(2).cloned().filter(|d| !d.is_empty()).unwrap_or_else(|| "not known".into());
+                let boot = match (row.cells.get(3), row.cells.get(4)) {
+                    (Some(v), Some(f)) if !v.is_empty() => format!(" · at boot {v} ({f})"),
+                    _ => String::new(),
+                };
                 self.sysctl_key = key.clone();
                 Act::Form {
                     title: format!(" {key} "),
                     tag: "sysctl",
                     fields: vec![
-                        Field::new("New value", cur.clone(), &format!("now: {cur}")),
+                        Field::new("New value", cur.clone(), &format!("now {cur} · default {default}{boot}")),
                         Field::check("Keep after reboot", true, "also set at boot (/etc/sysctl.d)"),
                     ],
                 }

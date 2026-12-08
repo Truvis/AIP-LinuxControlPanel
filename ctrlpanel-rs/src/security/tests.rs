@@ -71,6 +71,16 @@ fn sysctl_boot_value_follows_systemd_rules() {
     // glob applies to keys nobody sets explicitly
     assert_eq!(sysctl_persisted(&ctx, "net.ipv4.conf.eth0.rp_filter"), Some(("2".into(), "/usr/lib/sysctl.d/60-glob.conf".into())));
     assert_eq!(sysctl_persisted(&ctx, "net.ipv4.conf.lo.rp_filter").unwrap().0, "0");
+    // read once for many keys, the same answers
+    let all = SysctlBoot::read(&ctx, false);
+    for k in ["kernel.kptr_restrict", "net.ipv4.conf.eth9.rp_filter", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.eth1.rp_filter", "net.ipv4.conf.eth0.rp_filter", "net.ipv4.conf.lo.rp_filter", "vm.swappiness"] {
+        assert_eq!(all.get(k), sysctl_persisted(&ctx, k), "{k}");
+    }
+    // the distribution's defaults alone: its own 50-default.conf, though /etc overrides it
+    let vendor = SysctlBoot::read(&ctx, true);
+    assert_eq!(vendor.get("kernel.kptr_restrict"), Some(("1".into(), "/usr/lib/sysctl.d/50-default.conf".into())));
+    assert_eq!(vendor.get("net.ipv4.conf.eth1.rp_filter").unwrap().0, "2", "the glob; /etc's explicit value isn't a default");
+    assert_eq!(vendor.get("net.ipv4.conf.all.rp_filter"), None, "-key keeps the glob off");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 

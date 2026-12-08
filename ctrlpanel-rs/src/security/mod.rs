@@ -895,6 +895,77 @@ pub fn sysctl_persisted(ctx: &Ctx, key: &str) -> Option<(String, String)> {
     explicit.or(if excluded { None } else { globbed })
 }
 
+/// Every sysctl.d assignment, read once (for looking up many keys): explicit ones by key, glob
+/// patterns in order, keys a `-key` line excludes from globs. `vendor_only` keeps just the files
+/// the distribution's packages ship (/usr/lib/sysctl.d, /lib/sysctl.d): its defaults.
+#[derive(Default)]
+pub struct SysctlBoot {
+    explicit: HashMap<String, (String, String)>,
+    globs: Vec<(String, String, String)>,
+    excluded: HashSet<String>,
+}
+
+impl SysctlBoot {
+    pub fn read(ctx: &Ctx, vendor_only: bool) -> SysctlBoot {
+        let mut b = SysctlBoot::default();
+        // The distribution's files on their own: a same-named file in /etc (how an admin overrides
+        // one) doesn't hide the default it overrides.
+        let files = if vendor_only {
+            let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+            for dir in ["/usr/lib/sysctl.d", "/lib/sysctl.d"] {
+                for n in ctx.list(dir).into_iter().filter(|n| n.ends_with(".conf")) {
+                    by_name.entry(n.clone()).or_insert_with(|| format!("{dir}/{n}"));
+                }
+            }
+            by_name.into_values().collect()
+        } else {
+            sysctl_files(ctx)
+        };
+        for f in files {
+            let Some(text) = ctx.file(&f) else { continue };
+            for raw in text.lines() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                    continue;
+                }
+                let (neg, line) = match line.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, line),
+                };
+                match line.split_once('=') {
+                    None if neg => {
+                        b.excluded.insert(sysctl_norm(line));
+                    }
+                    None => {}
+                    Some((k, v)) => {
+                        let k = sysctl_norm(k);
+                        let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if k.contains(['*', '?']) {
+                            b.globs.push((k, v, f.clone()));
+                        } else {
+                            b.explicit.insert(k, (v, f.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    /// The value set for `key` (dotted, as /proc/sys names it) and the file; as
+    /// [`sysctl_persisted`] decides it.
+    pub fn get(&self, key: &str) -> Option<(String, String)> {
+        let k = sysctl_norm(key);
+        if let Some(e) = self.explicit.get(&k) {
+            return Some(e.clone());
+        }
+        if self.excluded.contains(&k) {
+            return None;
+        }
+        self.globs.iter().rev().find(|(p, _, _)| glob_match(p, &k)).map(|(_, v, f)| (v.clone(), f.clone()))
+    }
+}
+
 /// Whether /proc/sys is writable here. Containers usually mount it read-only, and then only
 /// the host can change kernel parameters.
 fn proc_sys_writable(ctx: &Ctx, key: &str) -> bool {

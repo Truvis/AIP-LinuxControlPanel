@@ -1461,7 +1461,10 @@ impl App {
         // The body is a 22-column sidebar, a one-column gutter and the view.
         // The status line is a bordered box when the terminal has the rows for it.
         let sh_rows = if area.height >= 24 { 3 } else { 1 };
-        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(3)]).areas(area);
+        // The key bar: one row of keys, padded; two when they don't fit on one.
+        let items = self.bar_items();
+        let bar_lines = bar_rows(&items, area.width.saturating_sub(4 + area.width / 3) as usize).len().clamp(1, 2) as u16;
+        let [header, body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(bar_lines + 2)]).areas(area);
         let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
         self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
@@ -1472,27 +1475,14 @@ impl App {
             self.draw_tabs(f, t);
             main = rest;
         }
-        let chips = self.views[self.cur].chips();
+        // The toolbar holds the filter, the on/off toggles and the sort; actions are in the key bar.
+        let chips: Vec<Chip> = self.views[self.cur].chips().into_iter().filter(|c| !c.button).collect();
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
             let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
             self.draw_toolbar(f, t, chips);
             main = rest;
         }
-        // A table with actions for its rows keeps a selection bar along the bottom: the selected
-        // row's name and a button for each action (three rows when there is room).
-        let has_actions = self.views[self.cur].table().is_some() && !hint_actions(&self.views[self.cur].hints()).is_empty();
-        let bar = if has_actions && main.height >= 10 {
-            let h = if main.height >= 18 { 3 } else { 1 };
-            let [m, b] = Layout::vertical([Constraint::Min(3), Constraint::Length(h)]).areas(main);
-            main = m;
-            Some(b)
-        } else {
-            None
-        };
         self.views[self.cur].draw(f, main, &self.sh);
-        if let Some(b) = bar {
-            self.draw_selection_bar(f, b);
-        }
         self.draw_status(f, status);
         // A dialog takes every click: one that only shows something closes on a click beside it,
         // one that waits for an answer ignores it.
@@ -1515,35 +1505,12 @@ impl App {
         if self.dialog.is_none() {
             self.dialog_since.set(None);
         }
-        self.draw_hints(f, hints);
+        self.draw_hints(f, hints, items);
         // the colour theme, over everything drawn (the faded backdrop has its colours already)
         recolor(f.buffer_mut());
     }
 
     /// The selected row's action bar: just under the row (above it near the bottom), the row's
-    /// The selection bar under a table: "Selected: NAME" and a padded button for each of the
-    /// view's actions on it, on a band of its own; with no row selected, a hint to select one.
-    fn draw_selection_bar(&mut self, f: &mut Frame, area: Rect) {
-        let actions = hint_actions(&self.views[self.cur].hints());
-        let Some(t) = self.views[self.cur].table() else { return };
-        let name = t.selected().map(|r| r.cells.first().filter(|c| !c.trim().is_empty()).cloned().unwrap_or_else(|| r.key.clone()));
-        f.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
-        let row = Rect { x: area.x + 1, y: area.y + area.height / 2, width: area.width.saturating_sub(2), height: 1 };
-        let Some(name) = name else {
-            f.render_widget(Paragraph::new(Span::styled("  select a row to see what can be done with it", fg(DIM))).style(Style::new().bg(PANEL)), row);
-            return;
-        };
-        let name = crate::util::ellipsize(name.trim_start_matches("unit:"), 30);
-        let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::styled(" Selected ", fg(MUTED)), None), (Span::styled(format!(" {name} "), Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD)), None), (Span::raw("    "), None)];
-        for (i, (label, code)) in actions.into_iter().enumerate() {
-            if i > 0 {
-                parts.push((Span::raw("  "), None));
-            }
-            parts.push((Span::styled(format!("  {label}  "), Style::new().fg(BG).bg(CYAN).add_modifier(Modifier::BOLD)), Some(Hit::Key(code))));
-        }
-        clickable_line(f, row, parts, Style::new().bg(PANEL));
-    }
-
     /// The section's tabs, three rows: filled tab boxes two rows tall (the current one bright
     /// and bold, marked ▸; a click anywhere on a box opens it), then a rule with a heavy
     /// underline below the current tab. ← → step through them.
@@ -1775,8 +1742,10 @@ impl App {
     }
 
     /// The bottom bar: the keys that work right now (the dialog's, or the view's and the global
-    /// ones).
-    fn draw_hints(&self, f: &mut Frame, area: Rect) {
+    /// What the key bar shows: with a dialog open, its keys; otherwise the selected row's name
+    /// (when the section has a table) and every action of the section: its keys, and any toolbar
+    /// button whose key the keys don't list, then help and quit.
+    fn bar_items(&mut self) -> Vec<BarItem> {
         let hints: Vec<(&str, &str)> = match &self.dialog {
             Some(Dialog::Confirm { .. }) => vec![("y", "apply"), ("n/Esc", "cancel"), ("↑↓ PgUp PgDn", "scroll")],
             Some(Dialog::Rollback { .. }) => vec![("y", "roll back"), ("n/Esc", "cancel")],
@@ -1795,33 +1764,60 @@ impl App {
             }
             Some(Dialog::About) => vec![("Enter/Esc", "ok")],
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
-            None => {
-                let mut h = self.views[self.cur].hints();
-                h.extend([("?", "help"), ("q", "quit")]);
-                h
-            }
+            None => self.views[self.cur].hints(),
         };
-        // A padded bar: the keys on its middle row as filled key caps, the section's own bright,
-        // help and quit quieter. Each key is clickable. A hint for several keys ("s/x/r",
-        // "start/stop/restart") is shown as one hint per key when its words split the same way.
-        f.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
-        let area = Rect { x: area.x + 1, y: area.y + area.height / 2, width: area.width.saturating_sub(2), height: 1 };
-        let mut parts = vec![(Span::raw(" "), None)];
+        let mut items = Vec::new();
+        if self.dialog.is_none()
+            && let Some(name) = self.views[self.cur].table().and_then(|t| t.selected()).map(|r| r.cells.first().filter(|c| !c.trim().is_empty()).cloned().unwrap_or_else(|| r.key.clone()))
+        {
+            items.push(BarItem::Selected(crate::util::ellipsize(name.trim_start_matches("unit:"), 28)));
+        }
+        let mut keys: Vec<KeyCode> = Vec::new();
         for (k, d) in hints {
             let ks: Vec<&str> = k.split('/').collect();
             let ds: Vec<&str> = d.split('/').collect();
             let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
             for (k, d) in pairs {
-                let h = hint_key(k).map(Hit::Key);
-                let quiet = matches!(k, "?" | "q") && self.dialog.is_none();
-                if !k.is_empty() {
-                    let cap = if quiet { Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD) } else { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) };
-                    parts.push((Span::styled(format!(" {k} "), cap), h.clone()));
+                let code = hint_key(k);
+                if let Some(c) = code {
+                    keys.push(c);
                 }
-                parts.push((Span::styled(format!(" {d}   "), if quiet { fg(MUTED) } else { fg(FG) }), h));
+                items.push(BarItem::Key { cap: k.to_string(), text: d.to_string(), code, quiet: false });
             }
         }
-        clickable_line(f, area, parts, Style::new().bg(PANEL));
+        if self.dialog.is_none() {
+            // the section's buttons that its keys don't already list
+            for c in self.views[self.cur].chips().into_iter().filter(|c| c.button && !keys.contains(&c.key)) {
+                let text = c.label.rsplit_once(" (").map_or(c.label.as_str(), |(l, _)| l).trim_start_matches(|ch: char| !ch.is_alphanumeric()).trim().to_lowercase();
+                items.push(BarItem::Key { cap: key_name(c.key), text, code: Some(c.key), quiet: false });
+            }
+            items.push(BarItem::Key { cap: "?".into(), text: "help".into(), code: Some(KeyCode::Char('?')), quiet: true });
+            items.push(BarItem::Key { cap: "q".into(), text: "quit".into(), code: Some(KeyCode::Char('q')), quiet: true });
+        }
+        items
+    }
+
+    /// The key bar: the selected row's name, then each key as a filled key cap and what it does
+    /// (help and quit quieter), on one row or two, padded. Each key is clickable.
+    fn draw_hints(&self, f: &mut Frame, area: Rect, items: Vec<BarItem>) {
+        f.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
+        let inner = Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) };
+        // The selected row's name sits at the right end, so the keys keep their places whether or
+        // not a row is selected (a click aimed at a key can't land on another one, quit included).
+        let (named, items): (Vec<BarItem>, Vec<BarItem>) = items.into_iter().partition(|i| matches!(i, BarItem::Selected(_)));
+        if let Some(BarItem::Selected(n)) = named.first() {
+            let t = format!("▸ {n} ");
+            let w = (t.chars().count() as u16).min(inner.width / 3);
+            f.render_widget(Paragraph::new(Span::styled(t, Style::new().fg(section()).bg(PANEL).add_modifier(Modifier::BOLD))), Rect { x: inner.x + inner.width - w, y: inner.y, width: w, height: 1 });
+        }
+        let width = inner.width.saturating_sub(2 + inner.width / 3) as usize;
+        for (i, row) in bar_rows(&items, width).into_iter().enumerate().take(inner.height as usize) {
+            let mut parts = vec![(Span::raw(" "), None)];
+            for it in row {
+                parts.extend(it.spans());
+            }
+            clickable_line(f, Rect { y: inner.y + i as u16, height: 1, ..inner }, parts, Style::new().bg(PANEL));
+        }
     }
 
     /// Draw the open dialog, centred over a cleared area; the large ones shrink to their content.
@@ -2070,11 +2066,22 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     let foot_h = if buttons.is_empty() { u16::from(roomy) } else if roomy { 2 * n + 1 } else { 2 * n - 1 };
     let [band, gap, body, foot] = Layout::vertical([Constraint::Length(band_h), Constraint::Length(u16::from(roomy)), Constraint::Min(1), Constraint::Length(foot_h)]).areas(inner);
     let _ = gap;
-    // the title band
-    f.render_widget(Block::new().style(Style::new().bg(color)), band);
+    // the title band: a gradient from the popup's colour through purple into the panel, worked
+    // out in the theme's own colours
+    let (c0, c1, c2) = (themed(color), themed(PURPLE), themed(PANEL));
+    let w = band.width.max(1) as f64;
+    for i in 0..band.width {
+        let t = i as f64 / w;
+        let c = if t < 0.55 { blend(c0, c1, t / 0.55 * 0.7) } else { blend(blend(c0, c1, 0.7), c2, (t - 0.55) / 0.45 * 0.85) };
+        for y in band.y..band.y + band.height {
+            if let Some(cell) = f.buffer_mut().cell_mut((band.x + i, y)) {
+                cell.set_bg(c);
+            }
+        }
+    }
     let ty = band.y + band.height / 2;
     let t = crate::util::ellipsize(title.trim(), band.width.saturating_sub(8) as usize);
-    f.render_widget(Paragraph::new(Line::from(Span::styled(format!("   ◆  {t}"), Style::new().fg(BG).bg(color).add_modifier(Modifier::BOLD)))), Rect { y: ty, height: 1, ..band });
+    f.render_widget(Paragraph::new(Line::from(Span::styled(format!("   ◆  {t}"), Style::new().fg(BG).add_modifier(Modifier::BOLD)))), Rect { y: ty, height: 1, ..band });
     // the text, inset
     let body = Rect { x: body.x + 3, width: body.width.saturating_sub(6), ..body };
     if !text.is_empty() {
@@ -2112,6 +2119,66 @@ fn fit(r: Rect, lines: &[Line]) -> Rect {
     let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
     let h = (rows as u16 + POPUP_CHROME).clamp(12.min(r.height), r.height);
     Rect { y: r.y + (r.height - h) / 2, height: h, ..r }
+}
+
+/// One thing in the key bar.
+enum BarItem {
+    /// The selected row's name.
+    Selected(String),
+    /// A key cap and what it does; `quiet` for help and quit.
+    Key { cap: String, text: String, code: Option<KeyCode>, quiet: bool },
+}
+
+impl BarItem {
+    fn spans(&self) -> Vec<(Span<'static>, Option<Hit>)> {
+        match self {
+            BarItem::Selected(n) => vec![(Span::styled(format!("▸ {n}"), Style::new().fg(section()).bg(PANEL).add_modifier(Modifier::BOLD)), None), (Span::raw("     "), None)],
+            BarItem::Key { cap, text, code, quiet } => {
+                let h = code.map(Hit::Key);
+                let cap_style = if *quiet { Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD) } else { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) };
+                let mut v = Vec::new();
+                if !cap.is_empty() {
+                    v.push((Span::styled(format!(" {cap} "), cap_style), h.clone()));
+                }
+                v.push((Span::styled(format!(" {text}   "), if *quiet { fg(MUTED) } else { fg(FG) }), h));
+                v
+            }
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.spans().iter().map(|(s, _)| s.width()).sum()
+    }
+}
+
+/// The key bar's items in rows that fit `width`.
+fn bar_rows(items: &[BarItem], width: usize) -> Vec<Vec<&BarItem>> {
+    let mut rows: Vec<Vec<&BarItem>> = vec![Vec::new()];
+    let mut used = 1;
+    for it in items {
+        let w = it.width();
+        if used + w > width && !rows.last().is_some_and(|r| r.is_empty()) {
+            rows.push(Vec::new());
+            used = 1;
+        }
+        rows.last_mut().unwrap().push(it);
+        used += w;
+    }
+    rows
+}
+
+/// A key's name as the key bar shows it.
+fn key_name(k: KeyCode) -> String {
+    match k {
+        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "Enter".into(),
+        KeyCode::Esc => "Esc".into(),
+        KeyCode::Backspace => "Backspace".into(),
+        KeyCode::Tab => "Tab".into(),
+        KeyCode::F(n) => format!("F{n}"),
+        other => format!("{other:?}"),
+    }
 }
 
 /// A view's hints as buttons: "e" "edit file" becomes ("edit file", e); "s/x/r" "start/stop/

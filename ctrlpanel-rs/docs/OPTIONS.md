@@ -224,7 +224,7 @@ Startup:
 | `←`, `→`, or a click on a tab | previous, next tab of the section (`v` too) |
 | `/`, or a click on the filter box | type in the filter box; Enter keeps the filter, Esc clears it. Each word must start a word in some column (`active` shows active units, not inactive ones), every word must match, and a word that starts no word anywhere matches inside words |
 | `<`, `>`, or a click on a column header | sort by the previous, next column (again on the same header: the other way round) |
-| Enter, or a double click on a row | open it: its details in a popup with a button for each of its actions (Edit among them); a single click selects it, and the selection bar along the bottom shows its name and a button per action |
+| Enter, or a double click on a row | open it: its details in a popup with a button for each of its actions (Edit among them); a single click selects it, and the key bar along the bottom names it (▸ NAME) and lists its name and a button per action |
 | in the file editor | arrows, Home/End, PgUp/PgDn, Ctrl-Home/End, typing, Enter (keeps the indentation), Backspace, Delete, Tab, a click to place the cursor; Ctrl-S or F3 saves to a checked, reversible preview; F2 opens `$EDITOR`; Esc closes (twice with unsaved changes) |
 | a click on a toolbar toggle or a hint-bar key | as its key |
 | `R` | refresh |
@@ -232,7 +232,7 @@ Startup:
 | `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
 | `T` | next colour theme: Night, Day, High contrast, Amber, Forest; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
 | `,` (or click Settings in the header) | Settings: colour theme, animations, the section to open at; saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`), as `theme=`, `motion=on\|off`, `start=` lines |
-| a click on a toolbar button (✎, ⚙, ▶...) | as its key |
+| a click on a key in the key bar | as the key (every action of the section is there; the toolbar above a table holds only the filter, the toggles and the sort) |
 | `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
 | Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
 

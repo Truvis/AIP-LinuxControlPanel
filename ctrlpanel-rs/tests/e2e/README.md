@@ -8,11 +8,11 @@ disposable host or VM: the containers are isolated (private network namespace), 
 booting full operating systems as root.
 
 `ui_click_test.py` needs no container: it drives the panel with `--dry-run` in a pseudo-terminal
-on any machine, clicks every toolbar button and hint-bar key of every tab and presses the same
+on any machine, clicks every toolbar toggle and key-bar key of every tab and presses the same
 keys, and reports each action that shows no reaction. Run it with a section list to split it
 across several terminals: `python3 tests/e2e/ui_click_test.py target/release/ctrlpanel 123`.
-`popup_test.py` (no container either) checks the popups: the same frame for each, the selection
-bar, a double click on a row in every section, a popup's action button, and the inline editor
+`popup_test.py` (no container either) checks the popups: the same frame for each, the key bar
+naming the selected row, a double click on a row in every section, a popup's action button, and the inline editor
 (typing, Esc twice, Ctrl-S, F3, the Save button, a click placing the cursor).
 
 | Container | Suites | Checks |
