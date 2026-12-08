@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Interface discovery and plans for each tool, against temporary trees and scripted command
 //! output. netplan staging needs the real netplan, so the netplan plans run in the e2e suite.
 use super::*;

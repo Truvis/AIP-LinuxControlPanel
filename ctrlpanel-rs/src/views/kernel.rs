@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Kernel internals: version and command line, taint, security modules, lockdown, Secure
 //! Boot, CPU vulnerability mitigations, loaded modules, what else could load and what decides
 //! it, preload libraries and other loader hijacks, every sysctl, cgroups and boot time.

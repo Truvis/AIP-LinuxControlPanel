@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Collectors for every view, and the plan builders for changing things (startup, interfaces,
 //! accounts, fstab, packages, firewall rules, apps, preload). Nothing in here changes the
 //! system: changes are plans that the engine previews and applies. The exceptions are small

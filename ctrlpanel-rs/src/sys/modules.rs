@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Kernel modules: what is loaded, what could load, and what decides it (ATT&CK T1547.006
 //! Kernel Modules and Extensions, T1014 Rootkit).
 //!

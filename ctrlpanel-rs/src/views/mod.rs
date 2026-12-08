@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! One module per section of the control panel.
 
 // one section per discovered app (nginx, sshd, ...), added after the fixed sections

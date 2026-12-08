@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Package manager adapters for the three supported families. Only Debian/Ubuntu (apt)
 //! is exercised against a real system in the test suite; dnf and pacman follow their docs.
 

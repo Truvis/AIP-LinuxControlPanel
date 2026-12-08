@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Changes to accounts, /etc/fstab, packages and firewall rules, each through the system's own
 //! tool (useradd, gpasswd, mount, apt-get/dnf/pacman, ufw/firewall-cmd), as plans with undo.
 //! Tools that rewrite /etc/passwd and friends themselves get a snapshot of those files first,

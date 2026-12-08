@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! systemd services, timers and sockets: state, enablement, sandboxing exposure score,
 //! start/stop/restart/enable/disable through the change engine, and a jump to the logs.
 

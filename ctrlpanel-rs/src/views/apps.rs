@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! One section per discovered app (see [`crate::sys::apps`]): what runs, where its
 //! configuration lives and whether it differs from the package, the configuration as the
 //! program sees it, and its log. Configuration files are edited in the user's editor and go
@@ -66,6 +69,7 @@ pub struct AppView {
     data: Option<Data>,
     /// Processes: samples over time, and the sampler running in the background.
     procs: crate::sys::proctree::Tracker,
+    /// Takes the samples for `procs` in the background.
     ploader: Loader<Vec<crate::sys::proctree::Sample>>,
     /// User names by uid, for the Processes table.
     users: std::collections::HashMap<u32, String>,

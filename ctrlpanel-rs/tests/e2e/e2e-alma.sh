@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # End-to-end tests on AlmaLinux 9 (RHEL family, systemd 252) in nspawn: the Startup section's
 # RHEL paths and a set of hardening fixes, each checked with the system's own tools (a login
 # through PAM, a login shell, systemd-analyze, /proc/sys, findmnt), rolled back, and checked again.

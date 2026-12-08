@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Mandatory access control: SELinux (RHEL family, Fedora) and AppArmor (Debian, Ubuntu,
 //! SUSE). The mode, SELinux's booleans, AppArmor's profiles, and the changes an administrator
 //! makes most: a boolean on or off, a profile in complain or enforce mode, the SELinux mode.
@@ -31,6 +34,7 @@ pub struct Mac {
 /// A boolean or a profile.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rule {
+    /// The SELinux boolean's or the AppArmor profile's name.
     pub name: String,
     /// SELinux: on/off. AppArmor: enforce, complain, kill, unconfined.
     pub state: String,

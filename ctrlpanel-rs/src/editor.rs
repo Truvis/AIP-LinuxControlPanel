@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Editing a file in the user's own editor, the way sudoedit(8) does it: the editor works on a
 //! copy in a private directory, and when ctrlpanel was started with sudo it runs as the user who
 //! ran sudo, so neither the editor nor its plugins run as root or touch the real file. The copy

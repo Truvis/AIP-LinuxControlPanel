@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Build ctrlpanel_VERSION-1_amd64.deb from the release binary, with dpkg-deb only.
 #
 #   sh packaging/deb/build-deb.sh [BINARY] [OUTDIR]

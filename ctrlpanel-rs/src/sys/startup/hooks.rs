@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The other places where something starts by itself, found by walking ATT&CK's Linux
 //! persistence techniques and each mechanism's manual:
 //!

@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # End-to-end tests for the Startup section against a real systemd (Ubuntu 24.04 with systemd 255,
 # and Ubuntu 26.10 with systemd 261, in nspawn).
 # Each test changes something through the CLI, checks the effect with the system's own tools,

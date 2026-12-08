@@ -1,3 +1,5 @@
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # python3 docs/make_deployment_svg.py writes docs/deployment.svg, the diagram in DEPLOY.md: one
 # SVG for light and dark pages (prefers-color-scheme), with a width check that fails when a line
 # of text would run past its box (estimated from the font sizes, on the safe side).

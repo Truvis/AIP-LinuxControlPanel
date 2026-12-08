@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Fixtures for e2e-guests.sh and tui_test.py in the Ubuntu 26.10 container: a tiny local image
 # for Docker and Podman (built from the container's own /usr/bin/sleep, so nothing is pulled),
 # four LXC container configs with different groups and orders, a libvirt LXC-driver domain,

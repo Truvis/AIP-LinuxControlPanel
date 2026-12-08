@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Startup: what starts at boot, at login and on a schedule, and the boot settings. Every
 //! change goes through the engine (preview, backup, rollback).
 

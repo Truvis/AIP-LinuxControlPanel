@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Storage: mounts with usage and options, block devices, and a "what uses the space"
 //! browser that stays on one filesystem.
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Everything that starts by itself besides system units: desktop autostart entries,
 //! /etc/rc.local, kernel modules loaded at boot, lingering users, user units, cron entries and
 //! the cron.* folders, and the other locations below.

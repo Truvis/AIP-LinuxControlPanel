@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! systemd units that start at boot: list (with this boot's start times), start at boot or
 //! not, start/stop now, mask, the default target.
 

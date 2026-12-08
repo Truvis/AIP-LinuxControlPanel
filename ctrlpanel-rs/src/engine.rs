@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The change engine. Every write the program makes, from restarting a service to a
 //! hardening fix, is a [`Plan`] of [`Step`]s:
 //!
@@ -34,42 +37,109 @@ use crate::util::{actor, compact_utc, iso_utc, now_epoch, run_owned, which};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Step {
     /// Atomically write a text file; the old content is backed up. `mode` applies to new files.
-    Write { path: String, content: String, mode: u32 },
+    Write {
+        /// The file's absolute path.
+        path: String,
+        /// The whole new content.
+        content: String,
+        /// The permission bits for a new file (an existing one keeps its own).
+        mode: u32,
+    },
     /// Remove a file, keeping a backup.
-    Remove { path: String },
+    Remove {
+        /// The file's absolute path.
+        path: String,
+    },
     /// Save a file that a later step's tool rewrites itself (useradd, userdel and friends edit
     /// /etc/passwd and /etc/shadow): rollback puts the saved copy back, or removes the file if
     /// there was none. Nothing is written.
-    Snapshot { path: String },
+    Snapshot {
+        /// The file's absolute path.
+        path: String,
+    },
     /// Delete a file for good (clean-up). Not reversible.
-    Delete { path: String },
+    Delete {
+        /// The file's absolute path.
+        path: String,
+    },
     /// Change a file's permission bits; the old mode is recorded.
-    Chmod { path: String, mode: u32 },
+    Chmod {
+        /// The file's absolute path.
+        path: String,
+        /// The new permission bits (0o644...).
+        mode: u32,
+    },
     /// Change a file's owner and group (numeric ids); the old ones are recorded.
-    Chown { path: String, uid: u32, gid: u32 },
+    Chown {
+        /// The file's absolute path.
+        path: String,
+        /// The new owner's user ID.
+        uid: u32,
+        /// The new group ID.
+        gid: u32,
+    },
     /// Set a kernel parameter at runtime via /proc/sys; the old value is recorded.
-    Sysctl { key: String, value: String },
+    Sysctl {
+        /// The parameter, dotted (kernel.kptr_restrict).
+        key: String,
+        /// The value to write.
+        value: String,
+    },
     /// Run a command. `undo`, if given, reverses it during rollback.
-    Run { argv: Vec<String>, undo: Option<Vec<String>> },
+    Run {
+        /// The command and its arguments (no shell).
+        argv: Vec<String>,
+        /// The command that reverses it; None: the step is recorded as one-way.
+        undo: Option<Vec<String>>,
+    },
     /// Validation: a non-zero exit aborts the plan and rolls back what was done.
-    Check { argv: Vec<String> },
+    Check {
+        /// The command and its arguments (no shell).
+        argv: Vec<String>,
+    },
     /// Verification: the command must print a line equal to `expect` (case-insensitive),
     /// e.g. `sshd -T` reporting the effective value after a config change.
-    Verify { argv: Vec<String>, expect: String },
+    Verify {
+        /// The command and its arguments (no shell).
+        argv: Vec<String>,
+        /// The line it must print (compared trimmed, ignoring case).
+        expect: String,
+    },
     /// Create a directory if it is missing; rollback removes it again only if it is empty.
-    Mkdir { path: String, mode: u32 },
+    Mkdir {
+        /// The directory's absolute path (missing parents are created too).
+        path: String,
+        /// The permission bits it is created with.
+        mode: u32,
+    },
     /// Create a symbolic link (e.g. `/etc/modules-load.d/x.conf -> /dev/null` to disable a
     /// vendor file). Refuses if something already exists at `path`.
-    Symlink { path: String, target: String },
+    Symlink {
+        /// Where the link goes (absolute).
+        path: String,
+        /// What it points to.
+        target: String,
+    },
     /// Remove a symbolic link, remembering its target so rollback can recreate it.
-    Unlink { path: String },
+    Unlink {
+        /// The link's absolute path.
+        path: String,
+    },
     /// Rename a file within the same file system (e.g. `foo.sh` to `foo.sh.ctrlpanel-off`, which
     /// /etc/profile no longer sources). Refuses if `to` exists; rollback renames it back. The
     /// inode moves, so owner, mode and content are kept, binary files included.
-    Rename { from: String, to: String },
+    Rename {
+        /// The file's path now.
+        from: String,
+        /// Its new path, which must not exist.
+        to: String,
+    },
     /// A safety net started before a risky change (e.g. a timer that undoes a firewall change
     /// on its own); nothing to undo, and a failure aborts the plan.
-    Guard { argv: Vec<String> },
+    Guard {
+        /// The command and its arguments (no shell).
+        argv: Vec<String>,
+    },
     /// `start` is the process start time (clock ticks after boot) seen when the plan was
     /// made; if the PID now belongs to a different process the signal isn't sent.
     Signal {
@@ -290,26 +360,82 @@ fn pl(kind: Pk, text: impl Into<String>) -> PreviewLine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Undo {
     /// Put a file back as it was, or remove it if the change created it (see above).
-    File { path: String, existed: bool, backup: Option<String>, mode: u32, uid: u32, gid: u32, sha256_after: String },
+    File {
+        /// The file's absolute path.
+        path: String,
+        /// Whether it was there before the step.
+        existed: bool,
+        /// The saved copy in the change directory (`<step number>.orig`); None when there was nothing to save.
+        backup: Option<String>,
+        /// Its permission bits before the step (0 when it didn't exist).
+        mode: u32,
+        /// Its owner's user ID before the step.
+        uid: u32,
+        /// Its group ID before the step.
+        gid: u32,
+        /// The hash of what the step wrote, hex; empty for removals and snapshots.
+        sha256_after: String,
+    },
     /// Restore a file's permission bits.
-    Mode { path: String, mode: u32 },
+    Mode {
+        /// The file's absolute path.
+        path: String,
+        /// The permission bits to put back.
+        mode: u32,
+    },
     /// Restore a file's owner and group.
-    Owner { path: String, uid: u32, gid: u32 },
+    Owner {
+        /// The file's absolute path.
+        path: String,
+        /// The owner's user ID to put back.
+        uid: u32,
+        /// The group ID to put back.
+        gid: u32,
+    },
     /// Write a kernel parameter's old value back.
-    Sysctl { key: String, value: String },
+    Sysctl {
+        /// The parameter, dotted.
+        key: String,
+        /// Its old value (tabs between numbers made spaces).
+        value: String,
+    },
     /// Run a step's inverse command.
-    Run { argv: Vec<String> },
+    Run {
+        /// The inverse command and its arguments.
+        argv: Vec<String>,
+    },
     /// Remove a directory this change created, if it is still empty.
-    Rmdir { path: String },
+    Rmdir {
+        /// The directory's absolute path.
+        path: String,
+    },
     /// Remove a link this change created, if it still points where we left it.
-    Unsymlink { path: String, target: String },
+    Unsymlink {
+        /// The link's absolute path.
+        path: String,
+        /// Where the change made it point.
+        target: String,
+    },
     /// Recreate a link this change removed.
-    Resymlink { path: String, target: String },
+    Resymlink {
+        /// The link's absolute path.
+        path: String,
+        /// Where it pointed.
+        target: String,
+    },
     /// Move a renamed file back (`from` is where it is now).
-    Rename { from: String, to: String },
+    Rename {
+        /// Where the file is now (the step's `to`).
+        from: String,
+        /// Where it goes back to (the step's `from`).
+        to: String,
+    },
     /// A step that can't be undone (a deletion, a signal, a command without an inverse). It is
     /// kept so the history can say what was one-way.
-    Irreversible { what: String },
+    Irreversible {
+        /// What was done, in words ("deleted /path", the command line).
+        what: String,
+    },
 }
 
 /// One applied change, as saved in `/var/lib/ctrlpanel/changes/<id>/manifest.json` next to its

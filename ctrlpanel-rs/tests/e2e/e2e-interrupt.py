@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Interruption tests: a change cut off part-way by kill -9, stopped with Ctrl-C, or still being
 applied when the terminal hangs up; two changes at once; output into a pipe that closes early.
 Runs as root inside a systemd test container. It only touches two throwaway units of its own

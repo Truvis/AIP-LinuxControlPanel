@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! systemd: units, unit files, timers, unit details, service exposure scores, journal,
 //! boot timing, and the time/hostname settings. JSON output is used where systemd has it
 //! (systemd 245+) with a plain-text fallback for older versions such as RHEL 8's 239.

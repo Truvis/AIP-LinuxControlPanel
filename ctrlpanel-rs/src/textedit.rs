@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The inline editor's text buffer: lines, a cursor, and the view's scroll position, with the
 //! keys of a plain editor (arrows, Home/End, PgUp/PgDn, Ctrl-Home/End, typing, Enter with the
 //! line's indentation, Backspace, Delete, Tab), a selection (Shift with the movement keys, a
@@ -17,12 +20,15 @@ pub struct TextEdit {
     pub lines: Vec<String>,
     /// The cursor: line, and character within it.
     pub row: usize,
+    /// The cursor's character within its line (a character index, not a visual column).
     pub col: usize,
     /// The first line and the first (visual) column shown.
     pub top: usize,
+    /// The first visual column shown (tabs expanded).
     pub left: usize,
     /// The text area's size at the last draw.
     pub height: usize,
+    /// The text area's width at the last draw, in columns.
     pub width: usize,
     /// The visual column Up and Down try to keep.
     want: usize,
@@ -86,6 +92,8 @@ fn byte_at(s: &str, col: usize) -> usize {
 }
 
 impl TextEdit {
+    /// An editor on `text`, the cursor at its start (a carriage return before a newline is
+    /// dropped).
     pub fn new(text: &str) -> TextEdit {
         let trailing_nl = text.ends_with('\n');
         let body = text.strip_suffix('\n').unwrap_or(text);
@@ -110,6 +118,7 @@ impl TextEdit {
         self.text() != self.original
     }
 
+    /// The length of line `row`, in characters.
     fn len(&self, row: usize) -> usize {
         self.lines[row].chars().count()
     }
@@ -124,6 +133,7 @@ impl TextEdit {
         }
         let vx = visual(&self.lines[self.row], self.col);
         let w = self.width.max(2);
+        // one column is kept free right of the cursor, so it shows when it is at the end of a line
         if vx < self.left {
             self.left = vx;
         } else if vx >= self.left + w - 1 {
@@ -131,6 +141,8 @@ impl TextEdit {
         }
     }
 
+    /// Move the cursor `by` lines (stopping at the first and last), to the visual column in
+    /// `want`.
     fn up_down(&mut self, by: isize) {
         let r = (self.row as isize + by).clamp(0, self.lines.len() as isize - 1) as usize;
         self.row = r;
@@ -411,6 +423,7 @@ impl TextEdit {
         true
     }
 
+    /// Insert `c` at the cursor and move past it (the key handler records the undo step).
     fn insert(&mut self, c: char) {
         let line = &mut self.lines[self.row];
         let at = byte_at(line, self.col);

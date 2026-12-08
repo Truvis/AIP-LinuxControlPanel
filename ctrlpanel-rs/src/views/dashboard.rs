@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Overview: host facts, CPU, memory, network throughput, pressure, disk usage, temperatures
 //! and drive health, pending updates, failed logins, recent changes and recent errors, with
 //! quick settings for host name, time zone and NTP. The summary lines and the change list are

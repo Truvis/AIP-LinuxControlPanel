@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Security > Certificates: the TLS certificates this machine serves or keeps, soonest expiry
 //! first, and the certificate authorities added to its trust store (see sys::certs).
 

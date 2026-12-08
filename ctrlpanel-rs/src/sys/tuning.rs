@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Common settings: a curated list of the kernel settings people change most (memory, files and
 //! limits, network, security, crashes, CPU), each with its value now, the kernel's documented
 //! default, what it does and where it is documented. Most are sysctls; a few live in /sys
@@ -17,7 +20,16 @@ pub enum Source {
     /// A /sys file whose content is the value, or its choices with the current one in [brackets].
     /// `cpus` set: the same file in every CPU's directory (the path is cpu0's).
     /// `id` names it in profiles.
-    Sysfs { id: &'static str, path: &'static str, choices: Option<&'static str>, cpus: bool },
+    Sysfs {
+        /// Its name in profiles and rules (transparent_hugepage, cpu_governor...).
+        id: &'static str,
+        /// The file (cpu0's when `cpus`).
+        path: &'static str,
+        /// A separate file listing the values it takes, when the kernel has one.
+        choices: Option<&'static str>,
+        /// The same file is in every CPU's directory, and all of them are set.
+        cpus: bool,
+    },
 }
 
 /// One setting of the list.
@@ -27,6 +39,7 @@ pub struct Knob {
     pub category: &'static str,
     /// Its name in words.
     pub name: &'static str,
+    /// Where it lives: a sysctl key or a /sys file.
     pub source: Source,
     /// The kernel's own default as documented or in its source (distributions often change it).
     pub default: &'static str,
@@ -43,17 +56,29 @@ pub struct Knob {
     pub doc: &'static str,
 }
 
+/// Kernel docs for the vm.* sysctls.
 const VM: &str = "https://docs.kernel.org/admin-guide/sysctl/vm.html";
+/// Kernel docs for the kernel.* sysctls.
 const KERNEL: &str = "https://docs.kernel.org/admin-guide/sysctl/kernel.html";
+/// Kernel docs for the fs.* sysctls.
 const FS: &str = "https://docs.kernel.org/admin-guide/sysctl/fs.html";
+/// Kernel docs for the net.core.* sysctls.
 const NET: &str = "https://docs.kernel.org/admin-guide/sysctl/net.html";
+/// Kernel docs for the net.ipv4.* and net.ipv6.* sysctls.
 const IP: &str = "https://docs.kernel.org/networking/ip-sysctl.html";
+/// Kernel docs for transparent hugepages (/sys/kernel/mm/transparent_hugepage).
 const THP: &str = "https://docs.kernel.org/admin-guide/mm/transhuge.html";
+/// Kernel docs for CPU frequency scaling: the governor and the energy preference.
 const CPUFREQ: &str = "https://docs.kernel.org/admin-guide/pm/cpufreq.html";
+/// The inotify(7) man page, which documents the fs.inotify.* limits.
 const INOTIFY: &str = "https://man7.org/linux/man-pages/man7/inotify.7.html";
+/// Kernel docs for Yama (kernel.yama.ptrace_scope).
 const YAMA: &str = "https://docs.kernel.org/admin-guide/LSM/Yama.html";
+/// Kernel docs for the user.* sysctls (limits on namespaces).
 const USER: &str = "https://docs.kernel.org/admin-guide/sysctl/user.html";
+/// Kernel docs for the ACPI platform profile.
 const PLATFORM: &str = "https://docs.kernel.org/userspace-api/sysfs-platform_profile.html";
+/// Kernel command-line parameters, where pcie_aspm's policies are documented.
 const ASPM: &str = "https://docs.kernel.org/admin-guide/kernel-parameters.html";
 
 /// The settings, in the order shown (by group).
@@ -1043,6 +1068,7 @@ pub struct Row {
 }
 
 impl Row {
+    /// The setting this row is about.
     pub fn knob(&self) -> &'static Knob {
         &KNOBS[self.knob]
     }
@@ -1067,6 +1093,8 @@ impl Row {
     }
 }
 
+/// `s` with each run of whitespace made one space, so values compare as words
+/// ("32768\t60999" is "32768 60999").
 fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1088,6 +1116,7 @@ pub const TMPFILES: &str = "/etc/tmpfiles.d/ctrlpanel-tuning.conf";
 fn tmpfiles_lines(text: &str) -> std::collections::BTreeMap<String, String> {
     text.lines()
         .filter_map(|l| {
+            // tmpfiles.d(5): TYPE PATH MODE USER GROUP AGE ARGUMENT, the value being the argument
             let f: Vec<&str> = l.split_whitespace().collect();
             (f.len() >= 7 && (f[0] == "w" || f[0] == "w+")).then(|| (f[1].to_string(), f[6..].join(" ")))
         })
@@ -1157,6 +1186,8 @@ pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, S
             let old = row.value.clone().unwrap_or_default();
             let mut plan = Plan::new(format!("Set {} = {value}{}", k.name, if keep { " (now and at boot)" } else { " (until reboot)" }), "kernel");
             if old != value {
+                // the value and the files are the script's arguments ($1, then "$@"), never part of its
+                // text, so nothing in them is read by the shell
                 let script = "v=$1; shift; for f in \"$@\"; do printf '%s\\n' \"$v\" > \"$f\" || exit 1; done";
                 let argv = |v: &str| [vec!["sh".to_string(), "-c".into(), script.into(), "sh".into(), v.to_string()], files.clone()].concat();
                 plan.steps.push(Step::Run { argv: argv(&value), undo: (!old.is_empty()).then(|| argv(&old)) });
@@ -1230,6 +1261,7 @@ pub const PROFILE_DIR: &str = "/etc/ctrlpanel/profiles";
 /// A set of values for some of the settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
+    /// Its name; a saved one is in PROFILE_DIR/NAME.conf.
     pub name: String,
     /// What it is for.
     pub about: String,
@@ -1407,9 +1439,13 @@ impl Facts {
 /// A suggested value for a setting, with why and the source of the advice.
 #[derive(Clone, Debug)]
 pub struct Suggestion {
+    /// The setting, as its index in KNOBS.
     pub knob: usize,
+    /// The value suggested.
     pub want: String,
+    /// Why, in words: the evidence the rule fired on.
     pub why: String,
+    /// Where the advice comes from (a URL).
     pub source: String,
 }
 
@@ -1422,6 +1458,7 @@ pub fn suggest(rows: &[Row], f: &Facts) -> Vec<Suggestion> {
         let Some(row) = rows.iter().find(|r| r.knob == i) else { return };
         let Some(now) = &row.value else { return };
         let num = |s: &str| s.trim().parse::<i64>().ok();
+        // a value that isn't a number (or a want that isn't) can't be compared: counted as met
         let met = match cmp {
             Cmp::Eq => norm(now) == norm(want),
             Cmp::AtLeast => num(now).zip(num(want)).is_none_or(|(a, b)| a >= b),
@@ -1444,19 +1481,28 @@ pub fn suggest(rows: &[Row], f: &Facts) -> Vec<Suggestion> {
 /// ever raised, never lowered); or anything but one value (which is when it fires).
 #[derive(Clone, Copy, Debug)]
 pub enum Cmp {
+    /// Met when the value is exactly this one.
     Eq,
+    /// Met when the number is this or more (a higher limit is left alone).
     AtLeast,
+    /// Met when the number is this or less.
     AtMost,
+    /// Met unless the value is the one given here (the value the rule fires on).
     Unless(&'static str),
 }
 
 /// A suggestion rule: when it applies (and why, in words), the setting and value, and the
 /// advice it follows.
 pub struct Rule {
+    /// The setting, by sysctl key or /sys id (see `knob_by_id`).
     pub id: &'static str,
+    /// The value suggested.
     pub want: &'static str,
+    /// How the value now is compared with `want`.
     pub cmp: Cmp,
+    /// Whether it applies here: why, in words, when the evidence is found; else None.
     pub when: fn(&Facts) -> Option<String>,
+    /// Where the advice comes from (a URL).
     pub source: &'static str,
 }
 

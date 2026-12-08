@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The public keys that may log in to each account (~/.ssh/authorized_keys): listing them with
 //! their fingerprints, adding one, removing one, and fixing the permissions sshd insists on.
 //!

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Where logs go and what is logged: the journal and the syslog daemon, every log file with
 //! what writes it, the routing and audit rules in words, and which programs log. It shows no
 //! log lines (Services and Startup show a unit's recent entries with l).

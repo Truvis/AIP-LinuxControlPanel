@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! File operations relative to a root directory ("/" in production, a temp dir in tests),
 //! with atomic writes: temp file in the same directory, fsync, rename, fsync the directory.
 //!

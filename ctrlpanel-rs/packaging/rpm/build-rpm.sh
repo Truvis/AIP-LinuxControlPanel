@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Build ctrlpanel-VERSION-1.x86_64.rpm from the release binary with rpmbuild.
 #
 #   sh packaging/rpm/build-rpm.sh [BINARY] [OUTDIR]

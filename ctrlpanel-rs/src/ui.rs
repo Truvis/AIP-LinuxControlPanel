@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Theme and the small widgets every view shares: a filterable, sortable table that keeps
 //! its selection across refreshes, a scrollable text pane, and drawing helpers.
 //!
@@ -323,7 +326,18 @@ pub enum Hit {
     /// A scrollbar's track: a click or a drag puts the thumb there. `pos` of `total` is where it
     /// is now; `table` names the table it scrolls (else the text pane or dialog drawn there);
     /// `across`: a table's horizontal bar, which scrolls its columns.
-    Bar { track: Rect, pos: usize, total: usize, table: Option<usize>, across: bool },
+    Bar {
+        /// The track's area on screen.
+        track: Rect,
+        /// Where it is now: a table's selected row or first column shown, a pane's first line.
+        pos: usize,
+        /// How many positions there are (rows, columns or lines).
+        total: usize,
+        /// The id of the table it scrolls; None for a text pane or dialog.
+        table: Option<usize>,
+        /// A horizontal bar, which scrolls a table's columns.
+        across: bool,
+    },
     /// Open file `.0` of the open popup's list of files it refers to.
     Link(usize),
 }
@@ -847,6 +861,8 @@ impl TableView {
         if let (Some(n), Some(Constraint::Min(m) | Constraint::Fill(m))) = (natural.last_mut(), widths.last()) {
             *n = (*m as usize).max(8);
         }
+        // the width the first column (always shown) and the columns from `from` on need, each with
+        // a one-column gap
         let need = |from: usize| natural[0] + natural[from..].iter().map(|w| w + 1).sum::<usize>();
         if widths.len() < 2 || need(1) <= room {
             self.hmax = 0;

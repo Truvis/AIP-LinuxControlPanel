@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! A line on what each kernel parameter does, and where it is documented: 636 keys from the
 //! kernel's sysctl documentation (admin-guide/sysctl, networking/ip-sysctl, nf_conntrack,
 //! Yama), written for ctrlpanel in its own words (the kernel's text is GPL-2.0). Per-interface

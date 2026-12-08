@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Network: interfaces (and who configures them, with changes through that tool), listening
 //! sockets with their process, connections, routes and DNS, the host firewall status, and its
 //! rules (ufw or firewalld), which can be added and deleted.

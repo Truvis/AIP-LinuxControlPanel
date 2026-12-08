@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Tuning: the kernel settings people change most, in one list with the value now, the
 //! default, what each does and where it is documented; suggestions for this machine, each
 //! with the advice it follows; and profiles (built-in and saved) that set many at once. Every
@@ -18,25 +21,36 @@ use crate::ui::*;
 
 /// The tabs.
 const SUBS: [&str; 3] = ["Settings", "Suggestions", "Profiles"];
+/// The Settings tab's index in SUBS.
 const SETTINGS: usize = 0;
+/// The Suggestions tab's index in SUBS.
 const SUGGEST: usize = 1;
+/// The Profiles tab's index in SUBS.
 const PROFILES: usize = 2;
 
 /// What the section shows, read together in the background.
 #[derive(Default)]
 struct Data {
+    /// Every setting with its value now.
     rows: Vec<Row>,
+    /// What was found about this machine (programs, hardware), which the suggestions rest on.
     facts: Facts,
+    /// The suggestions for this machine.
     suggestions: Vec<Suggestion>,
+    /// The built-in and saved profiles.
     profiles: Vec<Profile>,
 }
 
 /// The Tuning section.
 #[derive(Default)]
 pub struct Tuning {
+    /// Which tab is shown (SETTINGS, SUGGEST or PROFILES).
     sub: usize,
+    /// The table of the tab shown.
     table: TableView,
+    /// Reads `Data` in the background.
     loader: Loader<Data>,
+    /// What was read last; None until the first read finishes.
     data: Option<Data>,
     /// Settings: only those changed from the default.
     changed_only: bool,
@@ -44,6 +58,7 @@ pub struct Tuning {
     editing: Option<usize>,
     /// The profile the open form applies.
     applying: Option<usize>,
+    /// The distribution family, for the context plans are built in (known once activated).
     family: Option<crate::distro::Family>,
 }
 
@@ -60,10 +75,12 @@ fn group_color(g: &str) -> Color {
 }
 
 impl Tuning {
+    /// The context plans are built in: the running system, as this distribution family.
     fn ctx(&self) -> Ctx {
         Ctx::system(self.family.unwrap_or(crate::distro::Family::Other))
     }
 
+    /// The settings as last read (none before the first read).
     fn rows(&self) -> &[Row] {
         self.data.as_ref().map_or(&[], |d| d.rows.as_slice())
     }
@@ -124,6 +141,7 @@ impl Tuning {
         self.table.set_rows(rows);
     }
 
+    /// The selected row's key: a KNOBS index, or a suggestion's or a profile's index, by tab.
     fn selected_index(&self) -> Option<usize> {
         self.table.selected().and_then(|r| r.key.parse().ok())
     }
@@ -164,6 +182,7 @@ impl Tuning {
         Act::Detail(k.name.to_string(), lines)
     }
 
+    /// Profile `i` of the last read.
     fn profile(&self, i: usize) -> Option<&Profile> {
         self.data.as_ref().and_then(|d| d.profiles.get(i))
     }

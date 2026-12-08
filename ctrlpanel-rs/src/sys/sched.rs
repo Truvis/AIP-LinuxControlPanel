@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! How a process is scheduled and limited, and the plan that changes it: CPU priority (nice),
 //! scheduling policy, I/O class, CPU affinity, OOM score adjustment and the open-files limit.
 //! Each change is a command with its inverse (the value read before), so a rollback puts the

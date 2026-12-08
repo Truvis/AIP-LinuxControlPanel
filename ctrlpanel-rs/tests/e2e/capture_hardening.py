@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Screens for the network, firewall, hardening and audit pages: drive the panel in a
 pseudo-terminal inside the Ubuntu 24.04 container, then run the audit commands the same way, and
 save the raw output of each for render.py on the host.

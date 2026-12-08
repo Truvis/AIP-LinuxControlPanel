@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! /proc readers: CPU, memory, load, network counters, pressure, processes and their
 //! internals (namespaces, cgroup, capabilities, seccomp, open files, sockets).
 

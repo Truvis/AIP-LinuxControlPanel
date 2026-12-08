@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Network: interfaces and addresses, routes, DNS, listening sockets with their owning
 //! process, and the host firewall. Uses `ip -j` (iproute2 4.14+, routes 4.17+) and falls
 //! back to `ip -o` text, which older iproute2 and BusyBox both have.
@@ -228,6 +231,7 @@ pub fn firewall(family: Family) -> (String, Vec<String>) {
 
 /// `s.if_empty(other)`: the string, or `other` when it is empty.
 trait IfEmpty {
+    /// The string, or `other` when it is empty.
     fn if_empty(self, other: &str) -> String;
 }
 

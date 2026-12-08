@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Storage: block devices (lsblk), mounts with their options and usage, and a bounded
 //! "what's using the space" directory scan.
 

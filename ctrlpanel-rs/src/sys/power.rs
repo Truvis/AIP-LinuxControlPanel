@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Rebooting and powering off, now or later, and whether the machine needs it: a reboot for an
 //! updated kernel or library the distribution flagged, and the services still running code
 //! that an update replaced.
@@ -50,6 +53,7 @@ pub fn deleted_maps(maps: &str) -> Vec<String> {
     let mut v: Vec<String> = maps
         .lines()
         .filter_map(|l| l.strip_suffix(" (deleted)"))
+        // maps columns: address perms offset dev inode pathname
         .filter_map(|l| l.split_whitespace().nth(5).map(|p| p.to_string()))
         .filter(|p| ["/usr/", "/lib", "/bin/", "/sbin/", "/opt/"].iter().any(|d| p.starts_with(d)))
         .collect();
@@ -115,8 +119,11 @@ pub fn needs(fam: crate::distro::Family) -> Needs {
 /// When a power change happens: now, in some minutes, or at a clock time.
 #[derive(Clone, Debug, PartialEq)]
 pub enum When {
+    /// Right away.
     Now,
+    /// After this many minutes.
     In(u32),
+    /// At this clock time (hour, minute), today or else tomorrow.
     At(u32, u32),
 }
 

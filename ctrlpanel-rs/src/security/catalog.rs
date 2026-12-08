@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The hardening checks. Benchmark references were taken from the ComplianceAsCode
 //! control files (github.com/ComplianceAsCode/content, commit fa922b1, 2026-11-20):
 //! controls/cis_ubuntu2404.yml, controls/stig_ubuntu2404.yml, controls/cis_debian12.yml,

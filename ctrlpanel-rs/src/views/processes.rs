@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Processes, with per-process internals: namespaces, cgroup, capabilities, seccomp,
 //! open files and sockets. Signals go through the change engine (preview, audit log).
 

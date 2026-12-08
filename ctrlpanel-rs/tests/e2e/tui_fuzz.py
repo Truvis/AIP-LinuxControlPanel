@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 """Random-input test of the full-screen panel: every view gets random keys, mouse events,
 broken escape sequences, invalid UTF-8, pastes and resize storms (down to 1x1), under several
 TERM and LANG values. The panel must never panic, exit or spin, and must still quit on q.

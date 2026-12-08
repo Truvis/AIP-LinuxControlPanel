@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Looking into problems: network tools (ping, the route, DNS, a TCP port), fail2ban's bans,
 //! the programs that crashed (core dumps), and what hardware the machine has.
 //!
@@ -107,13 +110,19 @@ pub fn unban_plan(jail: &str, ip: &str) -> Result<Plan, String> {
 /// One crash from `coredumpctl list`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Crash {
+    /// When it crashed, as coredumpctl prints it ("Mon 2026-12-07 10:02:03 UTC").
     pub time: String,
+    /// The process ID of the program that crashed.
     pub pid: String,
+    /// The user ID it ran as.
     pub uid: String,
+    /// The signal that ended it, by name (SIGSEGV, SIGABRT...).
     pub signal: String,
     /// present, missing, truncated...
     pub corefile: String,
+    /// The program's path (sanitized).
     pub exe: String,
+    /// The core file's size as coredumpctl prints it (1.2M), or "-" when it gives none.
     pub size: String,
 }
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Editing a configuration file the panel shows (a logging rule file, the resolver settings,
 //! a sudoers file...): the plan that writes it, checks it with the program's own checker, and
 //! makes the program read it again. The engine backs the old file up first, undoes the write

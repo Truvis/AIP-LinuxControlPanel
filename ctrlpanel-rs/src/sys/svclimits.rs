@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! A service's resource limits, set in a drop-in so the unit file itself stays as packaged:
 //! memory, CPU, tasks, priority and open files.
 //!
@@ -15,10 +18,15 @@
 /// The settings, as typed (empty: not set, so the unit's own value or the default applies).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Limits {
+    /// MemoryMax=: bytes, K/M/G/T, a percentage of RAM, or infinity.
     pub memory_max: String,
+    /// CPUQuota=: a percentage of one CPU (200% is two).
     pub cpu_quota: String,
+    /// TasksMax=: a number, a percentage, or infinity.
     pub tasks_max: String,
+    /// Nice=: -20 (first) to 19 (last).
     pub nice: String,
+    /// LimitNOFILE=: one limit, or SOFT:HARD.
     pub nofile: String,
 }
 

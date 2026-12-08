@@ -741,11 +741,11 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Processes: `p`, `z`/`c`, `s` | priority, CPUs and limits; freeze and resume; send any signal |
 | Services: `u`, `o` | edit the unit file, or its override drop-in |
 | Users: `p`, `e`, `F`; SSH keys: `n`, `x`, `f` | password, aging and expiry, reset failed logins; add, remove a key, fix permissions |
-| Logs > Journal: `f`, `e`, `p`, `k`, `a` | filters; errors this boot, errors in the previous boot, kernel, everything |
+| Logs > Journal: `f`, `e`, `p`, `K`, `a` | filters; errors this boot, errors in the previous boot, kernel, everything |
 | Startup > Scheduled: `n` | a new job (systemd timer or cron) |
 | Packages: `h` (Installed), `t`, `e` (Sources) | hold or release; a repository on or off, edit its file |
 | Security > Certificates: `n`, `x`; Access control: Enter, `m`, `c`, `e` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce |
-| Storage > Volumes and swap: `g`, `n` | grow a logical volume, add a swap file |
+| Storage > Volumes and swap: `e`, `n` | extend a logical volume, add a swap file |
 | `*` (Containers): `s`/`x`/`r`, `l`, `p`, `D` | start, stop, restart; logs; restart policy; delete a stopped one |
 
 ## Platform support

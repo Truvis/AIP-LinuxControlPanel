@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Shared helpers: sanitizing untrusted text, running commands, formatting, time.
 //!
 //! Every command runs from an argument list (never a shell), with stdin closed, a

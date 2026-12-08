@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Checks that need more than a single setting: services with packages, audit rules,
 //! systemd drop-ins, sudoers, accounts, mounts, the firewall (with an automatic revert),
 //! updates, and a bounded filesystem scan for permission problems.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The TUI shell: header, section sidebar, status line and key hints; dialogs for previews,
 //! input, details and help; and changes applied in a background thread so the screen stays
 //! live during long package operations.
@@ -99,18 +102,42 @@ pub enum Act {
     Confirm(Plan),
     /// Work out a plan on a background thread (it reads many files or runs commands), showing
     /// that it is being prepared; then preview it as [`Act::Confirm`] does, or show the error.
-    Prepare { title: String, job: Box<dyn FnOnce() -> Result<Plan, String> + Send> },
+    Prepare {
+        /// What is being prepared, shown while it runs.
+        title: String,
+        /// Builds the plan, on the background thread.
+        job: Box<dyn FnOnce() -> Result<Plan, String> + Send>,
+    },
     /// Show what rolling a change back does, and do it if the person confirms.
     Rollback(Record),
     /// Show a titled, scrollable text pane.
     Detail(String, Vec<Line<'static>>),
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
-    Input { prompt: String, initial: String, tag: &'static str },
+    Input {
+        /// The question, shown before the answer.
+        prompt: String,
+        /// The answer to start from.
+        initial: String,
+        /// Tells the view which question the answer is for.
+        tag: &'static str,
+    },
     /// A form of labelled fields; the values go to [`View::form`] in order.
-    Form { title: String, fields: Vec<Field>, tag: &'static str },
+    Form {
+        /// The form's title.
+        title: String,
+        /// Its fields, in order.
+        fields: Vec<Field>,
+        /// Tells the view which form the values come from.
+        tag: &'static str,
+    },
     /// Open a file in the user's editor; `initial` is the content for a new file (None: the
     /// file as it is). The result goes to [`View::edited`].
-    Edit { path: String, initial: Option<String> },
+    Edit {
+        /// The file's absolute path.
+        path: String,
+        /// The content for a new file; None opens the file as it is.
+        initial: Option<String>,
+    },
 }
 
 /// One line of a form: a label, the value being edited, and a hint shown for it.
@@ -402,31 +429,119 @@ fn draw_about(f: &mut Frame, area: Rect) {
 /// The dialog on top of the screen, if any. It takes every key while it is open.
 enum Dialog {
     /// A plan's preview, worked out once when the dialog opens; y applies it.
-    Confirm { plan: Plan, lines: Vec<PreviewLine>, scroll: u16 },
+    Confirm {
+        /// The plan to apply.
+        plan: Plan,
+        /// Its preview, worked out when the dialog opened.
+        lines: Vec<PreviewLine>,
+        /// Lines scrolled down.
+        scroll: u16,
+    },
     /// What rolling a change back does (see `undo_lines`); y does it.
-    Rollback { rec: Record, lines: Vec<String>, scroll: u16 },
+    Rollback {
+        /// The change to roll back.
+        rec: Record,
+        /// What the rollback does, one action a line (see `undo_lines`).
+        lines: Vec<String>,
+        /// Lines scrolled down.
+        scroll: u16,
+    },
     /// A change being applied or rolled back on a background thread: `rx` brings the result,
     /// `keep` is the plan's lockout guard, `verb` is "Applying" or "Rolling back".
-    Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str, restart: Vec<String>, then_run: Vec<String> },
+    Busy {
+        /// The change's title.
+        title: String,
+        /// When it started, for the seconds shown.
+        since: Instant,
+        /// Brings the change record once it is done, or the error.
+        rx: Receiver<Result<Record, String>>,
+        /// The plan's lockout guard: once applied, the countdown starts.
+        keep: Option<Keep>,
+        /// "Applying" or "Rolling back".
+        verb: &'static str,
+        /// Services to offer a restart for once it is applied (the plan's `restart`).
+        restart: Vec<String>,
+        /// The command that needs the terminal, run once it is applied (the plan's `then_run`).
+        then_run: Vec<String>,
+    },
     /// A plan being worked out on a background thread (see [`Act::Prepare`]); Esc gives up on it.
-    Preparing { title: String, since: Instant, rx: Receiver<Result<Plan, String>> },
+    Preparing {
+        /// What is being prepared.
+        title: String,
+        /// When it started, for the seconds shown.
+        since: Instant,
+        /// Brings the plan, or why there is none.
+        rx: Receiver<Result<Plan, String>>,
+    },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
-    Keep { rec: Record, unit: String, deadline: Instant },
+    Keep {
+        /// The change just applied.
+        rec: Record,
+        /// The timer that undoes it if this session drops; empty without systemd.
+        unit: String,
+        /// When it is rolled back unless kept.
+        deadline: Instant,
+    },
     /// A titled, scrollable text pane.
     /// `links` are the files its text refers to, listed under it (`sel` picked with Tab, Enter
     /// opens it on top, Esc comes back); `file` is the file it shows, when it shows one (e edits it).
-    Detail { title: String, pane: TextPane, actions: Vec<(String, KeyCode)>, links: Vec<crate::sys::links::Link>, sel: Option<usize>, file: Option<String> },
+    Detail {
+        /// The title (the path, when it shows a file).
+        title: String,
+        /// The text, scrollable.
+        pane: TextPane,
+        /// The selected row's actions as buttons: a label, and the key the view takes for it.
+        actions: Vec<(String, KeyCode)>,
+        /// The files its text refers to.
+        links: Vec<crate::sys::links::Link>,
+        /// The link picked with Tab, if any.
+        sel: Option<usize>,
+        /// The file it shows, when it shows one.
+        file: Option<String>,
+    },
     /// A file being edited in the panel: Ctrl-S hands the text to the view that asked (which
     /// previews the change), F2 opens it in the external editor, Esc closes (twice when changed).
-    Editor { path: String, text: crate::textedit::TextEdit, existed: bool, warned: bool },
+    Editor {
+        /// The file being edited.
+        path: String,
+        /// The text and the cursor.
+        text: crate::textedit::TextEdit,
+        /// Whether the file was there (false: saving creates it).
+        existed: bool,
+        /// Esc was pressed once with unsaved changes: another Esc closes without saving.
+        warned: bool,
+    },
     /// A one-line prompt; Enter hands the value to the view that asked, with `tag`.
-    Input { prompt: String, value: String, tag: &'static str },
+    Input {
+        /// The question.
+        prompt: String,
+        /// The answer so far.
+        value: String,
+        /// Tells the view which question the answer is for.
+        tag: &'static str,
+    },
     /// Labelled fields: `focus` is the field being edited, `error` the view's last objection.
     /// `edit`: the view has a file behind the form, which F2 (or the Edit file button) opens.
-    Form { title: String, fields: Vec<Field>, focus: usize, tag: &'static str, error: String, edit: bool },
+    Form {
+        /// The form's title.
+        title: String,
+        /// The fields, with their values so far.
+        fields: Vec<Field>,
+        /// The index of the field being edited.
+        focus: usize,
+        /// Tells the view which form the values come from.
+        tag: &'static str,
+        /// The view's last objection to the values (empty: none).
+        error: String,
+        /// The view has a file behind the form, which F2 opens.
+        edit: bool,
+    },
     /// The key help.
-    Help { pane: TextPane },
+    Help {
+        /// The key help, scrollable.
+        pane: TextPane,
+    },
     /// The About box: product, version, copyright, website, contact and GitHub; any of
     /// Enter, Esc, q or A closes it.
     About,
@@ -1682,6 +1797,7 @@ impl App {
         }
         // a horizontal bar: the place across it, the columns of its table
         if across {
+            // the place on the track as a position from 0 to total - 1, rounded to the nearest
             let rel = x.clamp(track.x, track.x + track.width - 1) - track.x;
             let target = if track.width <= 1 { 0 } else { (rel as usize * (total - 1) + (track.width as usize - 1) / 2) / (track.width as usize - 1) };
             if let Some(t) = self.views[self.cur].table()
@@ -1691,6 +1807,7 @@ impl App {
             }
             return;
         }
+        // the same down the track
         let rel = y.clamp(track.y, track.y + track.height - 1) - track.y;
         let target = if track.height <= 1 { 0 } else { (rel as usize * (total - 1) + (track.height as usize - 1) / 2) / (track.height as usize - 1) };
         match table {
@@ -2694,6 +2811,8 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
     Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()) })
 }
 
+/// A popup area within `r` for `lines`: tall enough for them wrapped (8 columns go to the
+/// border and padding), at least 12 rows when `r` allows, centred vertically.
 fn fit(r: Rect, lines: &[Line]) -> Rect {
     let w = r.width.saturating_sub(8).max(1) as usize;
     let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
@@ -2717,10 +2836,20 @@ enum BarItem {
     /// The selected row's name.
     Selected(String),
     /// A key cap and what it does; `quiet` for help and quit.
-    Key { cap: String, text: String, code: Option<KeyCode>, quiet: bool },
+    Key {
+        /// The key cap ("Enter", "F5"); empty for none.
+        cap: String,
+        /// What the key does.
+        text: String,
+        /// The key a click on it sends; None when it can't be clicked.
+        code: Option<KeyCode>,
+        /// Drawn muted (help and quit).
+        quiet: bool,
+    },
 }
 
 impl BarItem {
+    /// The item's spans, each with the click it answers to, if any.
     fn spans(&self) -> Vec<(Span<'static>, Option<Hit>)> {
         match self {
             BarItem::Selected(n) => vec![(Span::styled(format!("▸ {n}"), Style::new().fg(section()).bg(PANEL).add_modifier(Modifier::BOLD)), None), (Span::raw("     "), None)],
@@ -2737,6 +2866,7 @@ impl BarItem {
         }
     }
 
+    /// Its width in columns.
     fn width(&self) -> usize {
         self.spans().iter().map(|(s, _)| s.width()).sum()
     }
@@ -2806,8 +2936,11 @@ const START_AT: [(&str, usize); 5] = [("Dashboard", 0), ("Processes", 1), ("Serv
 /// versions kept only the theme, in `theme`: that is still read when there is no `config`.
 #[derive(Clone, Debug, PartialEq)]
 struct Config {
+    /// The colour theme's name (one of THEMES).
     theme: String,
+    /// Whether animations play.
     motion: bool,
+    /// The section opened at start (a name in START_AT).
     start: String,
 }
 
@@ -2850,6 +2983,7 @@ impl Config {
         c
     }
 
+    /// The settings as the text of the `config` file.
     fn render(&self) -> String {
         format!(
             "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\n",

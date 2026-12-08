@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Hardening: the audit (pass/fail with evidence, rationale, risk and references), fixes one
 //! at a time or for a reviewed selection, and the change history with rollback.
 

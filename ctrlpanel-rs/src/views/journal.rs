@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Logs > Journal: the journal itself, queried: by unit, program, priority, boot, time and
 //! text, newest first, with every field of an entry on Enter. Presets answer the common
 //! questions in one key: errors this boot, errors in the previous boot, the kernel's messages.

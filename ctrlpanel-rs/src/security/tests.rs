@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Checks run against a temporary root directory with scripted command output.
 
 use super::*;

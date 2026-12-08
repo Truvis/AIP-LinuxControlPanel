@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Users and authentication: accounts, privileged groups, sudo rules, SSH keys, logins and
 //! failed SSH logins. Accounts can be added, deleted, locked and unlocked, their groups and
 //! shell changed; groups added and deleted.

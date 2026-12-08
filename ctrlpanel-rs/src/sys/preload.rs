@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! What the dynamic linker is told to load besides a program's own libraries, and what it
 //! actually loaded (ATT&CK T1574.006, Dynamic Linker Hijacking).
 //!
@@ -86,6 +89,7 @@ impl Hit {
 /// Everything, worst first.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Scan {
+    /// The findings, worst first.
     pub hits: Vec<Hit>,
     /// Processes looked at, and how many of them couldn't be read (not root).
     pub processes: usize,

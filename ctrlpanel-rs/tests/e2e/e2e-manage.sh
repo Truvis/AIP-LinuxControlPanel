@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Accounts, /etc/fstab, packages and firewall rules through `ctrlpanel user|group|fstab|pkg|fw`,
 # as root in the Ubuntu 24.04 test container: each change checked on the system, rolled back,
 # and checked again. The package test installs bc from apt's cache (the container has no

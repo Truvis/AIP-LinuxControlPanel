@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
 # Build a complete release into dist/: the binary (for glibc 2.17, with cargo-zigbuild), the .deb
 # and .rpm (when dpkg-deb and rpmbuild are there), the source tarball for the PKGBUILD,
 # THIRD-PARTY-LICENSES.txt, the SBOM (with cargo-cyclonedx) and SHA256SUMS over all of them. Runs

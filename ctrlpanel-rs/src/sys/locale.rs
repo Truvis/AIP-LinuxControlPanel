@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! The system language and keyboard (localectl), and how the clock is kept in time (chrony or
 //! systemd-timesyncd).
 //!

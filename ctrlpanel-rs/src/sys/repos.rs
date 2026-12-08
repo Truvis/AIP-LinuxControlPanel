@@ -1,3 +1,6 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
 //! Where packages come from: every repository in the package manager's configuration, turning
 //! one on or off with the smallest edit to its file, and holding a package at its version.
 //!
