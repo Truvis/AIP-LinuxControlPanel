@@ -192,8 +192,8 @@ toggles, the hint bar's keys and every dialog button.
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
 The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying uses the terminal's
-clipboard, also over SSH). Ten colour themes, two of them with drawn neon and starship-console
-backgrounds, and an Auto setting that switches between a day and a night theme by the clock.
+clipboard, also over SSH). Twenty colour themes, picked from a drop-down list in Settings, two of them with
+drawn neon and starship-console backgrounds and three light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock.
 
 Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`, `tune`, `service`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with

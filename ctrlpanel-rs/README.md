@@ -274,8 +274,11 @@ in a popup with a button for each of its actions, Edit among them (a row with no
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
-quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, and
-the two with drawn backgrounds, Neon and Starship; remembered). In Settings the theme can be
+quits. `T` switches the colour theme, one of twenty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
+Slate, Neon and Starship with drawn backgrounds, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor,
+Graphite, and the light Solar, Paper and Sakura; remembered; every one is held to WCAG contrast
+by a test). In Settings the theme is a drop-down list (a click, space or Alt+Down opens it; ↑ ↓,
+a letter, Enter, Esc), as is every choice with more than six options. In Settings the theme can be
 "Auto (time of day)": a day theme and a night theme with the times each starts (`T` turns Auto off).
 `,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
 off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else

@@ -62,7 +62,7 @@ const fn hex(v: u32) -> Color {
 /// RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA), what each colour becomes. Everything is drawn in the
 /// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
 /// view follows without knowing about themes.
-pub const THEMES: [(&str, [Color; 14]); 10] = [
+pub const THEMES: [(&str, [Color; 14]); 20] = [
     ("Night", BASE),
     ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8), hex(0xebebe6)]),
     ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080), hex(0x111111)]),
@@ -80,6 +80,29 @@ pub const THEMES: [(&str, [Color; 14]); 10] = [
     // a retro starship console: black, with orange, peach, lavender and periwinkle bands for
     // the header and a thick bar down the left edge ([`decorate`])
     ("Starship", [hex(0xffcc99), hex(0x7a6a8a), hex(0xcc99cc), hex(0xff9966), hex(0xcc99ff), hex(0x9999ff), hex(0x99cc66), hex(0xdd5555), hex(0xffcc66), hex(0x000000), hex(0x111111), hex(0x332244), hex(0x664477), hex(0x0a0a0a)]),
+    // Slots, as above: text, dim, muted, accent, purple, cyan, green, red, yellow, background,
+    // panel, selection, border, zebra rows. Original names; the palettes follow common terminal
+    // schemes' character without copying any one of them.
+    // violet dusk: lavender and pink accents on a deep purple-grey
+    ("Dusk", [hex(0xf2f0fa), hex(0x6a6f9a), hex(0x9a9cc4), hex(0xbd93f9), hex(0xff79c6), hex(0x8be9fd), hex(0x50fa7b), hex(0xff5c5c), hex(0xf1fa8c), hex(0x1e1f29), hex(0x282a36), hex(0x44475a), hex(0x4a4d63), hex(0x23242f)]),
+    // a cold northern fjord: frost blues and muted aurora colours
+    ("Fjord", [hex(0xe5e9f0), hex(0x667288), hex(0x8f9bb0), hex(0x88c0d0), hex(0xb48ead), hex(0x8fbcbb), hex(0xa3be8c), hex(0xd8737d), hex(0xebcb8b), hex(0x2a303c), hex(0x343b49), hex(0x46516a), hex(0x4c566a), hex(0x2f3542)]),
+    // warm retro embers: cream text, earthy orange, olive and aqua
+    ("Ember", [hex(0xebdbb2), hex(0x7c6f64), hex(0xa89984), hex(0xfe8019), hex(0xd3869b), hex(0x8ec07c), hex(0xb8bb26), hex(0xfb4934), hex(0xfabd2f), hex(0x1d2021), hex(0x282828), hex(0x504945), hex(0x504945), hex(0x232323)]),
+    // soft pastels on dark espresso
+    ("Mocha", [hex(0xcdd6f4), hex(0x6c7086), hex(0x9399b2), hex(0x89b4fa), hex(0xcba6f7), hex(0x94e2d5), hex(0xa6e3a1), hex(0xf38ba8), hex(0xf9e2af), hex(0x1e1e2e), hex(0x181825), hex(0x313244), hex(0x45475a), hex(0x232334)]),
+    // a deep teal lagoon with the classic sixteen-colour accents
+    ("Lagoon", [hex(0xb8c6c8), hex(0x5c7178), hex(0x839496), hex(0x268bd2), hex(0x8f8fdc), hex(0x2aa198), hex(0x9ab32a), hex(0xec5b58), hex(0xcfa21a), hex(0x002b36), hex(0x073642), hex(0x0d4a5a), hex(0x2a4f58), hex(0x01303c)]),
+    // green phosphor on a black CRT
+    ("Phosphor", [hex(0x39ff6a), hex(0x1d7a36), hex(0x29b350), hex(0x7dffa3), hex(0xa8ffd1), hex(0x00e5a0), hex(0x39ff6a), hex(0xff5a5a), hex(0xd0ff6a), hex(0x020a04), hex(0x061409), hex(0x0d3318), hex(0x145225), hex(0x041007)]),
+    // graphite: neutral dark greys, one warm orange accent
+    ("Graphite", [hex(0xe6e6e6), hex(0x6e6e6e), hex(0x9e9e9e), hex(0xff8c42), hex(0xb39ddb), hex(0x4dd0e1), hex(0x81c784), hex(0xef5350), hex(0xffd54f), hex(0x161616), hex(0x1f1f1f), hex(0x3d2f22), hex(0x3a3a3a), hex(0x1b1b1b)]),
+    // light: warm parchment with the classic sixteen-colour accents
+    ("Solar", [hex(0x2f3d42), hex(0x93a1a1), hex(0x5b6e75), hex(0x1f74b8), hex(0x5f63b8), hex(0x1d8a82), hex(0x6b7c00), hex(0xc72a28), hex(0x9a7400), hex(0xfdf6e3), hex(0xeee8d5), hex(0xd6e4ef), hex(0xc9c3b0), hex(0xf6efdb)]),
+    // light: ink on paper, for bright rooms and printing screenshots
+    ("Paper", [hex(0x2d2a26), hex(0x9a9183), hex(0x6e675c), hex(0x1f5fae), hex(0x7b3fa0), hex(0x0f7c80), hex(0x3d7a1f), hex(0xb3261e), hex(0x8a6100), hex(0xfaf6ee), hex(0xf0eadc), hex(0xdbe5f3), hex(0xcfc6b4), hex(0xf5f0e5)]),
+    // light: cherry-blossom pinks
+    ("Sakura", [hex(0x3a2e33), hex(0xa8949c), hex(0x7a6670), hex(0xc2185b), hex(0x8e44ad), hex(0x00838f), hex(0x2e7d32), hex(0xc62828), hex(0x9a6200), hex(0xfff5f7), hex(0xfbe9ee), hex(0xf6cfdc), hex(0xe8c3cf), hex(0xfdeff3)]),
 ];
 
 /// The decorated themes' places in [`THEMES`].
@@ -364,6 +387,8 @@ pub enum Hit {
     Field(usize),
     /// Choose option `.1` of field `.0` of the open form.
     Choice(usize, usize),
+    /// Open the list of a drop-down field (`.0`) of the open form.
+    Dropdown(usize),
     /// Close the dialog: a click beside one that only shows something.
     Close,
     /// Nothing: a click inside a dialog, or beside one that waits for an answer.
@@ -1109,6 +1134,39 @@ pub fn status_style(s: crate::security::Status) -> (String, Color) {
 /// Sorting, and the click regions a table registers.
 #[cfg(test)]
 mod tests {
+
+    /// WCAG 2 contrast ratio of two colours (1 to 21).
+    fn contrast(a: Color, b: Color) -> f64 {
+        let lum = |c: Color| {
+            let Color::Rgb(r, g, b) = c else { panic!("themes use RGB colours") };
+            let ch = |v: u8| {
+                let x = v as f64 / 255.0;
+                if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// Every theme stays readable: body text 7:1 on the background (WCAG AAA), 4.5:1 on the
+    /// selection (AA), the accent colours 3:1 (AA for large and bold text, which they mostly
+    /// are), dim text 2:1. Names are unique.
+    #[test]
+    fn every_theme_is_readable() {
+        let mut names = std::collections::BTreeSet::new();
+        for (name, c) in THEMES {
+            assert!(names.insert(name), "{name} twice");
+            let (fg, dim, bg, sel) = (c[0], c[1], c[9], c[11]);
+            assert!(contrast(fg, bg) >= 7.0, "{name}: text {:.1}", contrast(fg, bg));
+            assert!(contrast(fg, sel) >= 4.5, "{name}: text on selection {:.1}", contrast(fg, sel));
+            assert!(contrast(dim, bg) >= 2.0, "{name}: dim {:.1}", contrast(dim, bg));
+            for (k, slot) in [("accent", 3), ("purple", 4), ("cyan", 5), ("green", 6), ("red", 7), ("yellow", 8)] {
+                assert!(contrast(c[slot], bg) >= 3.0, "{name}: {k} {:.1}", contrast(c[slot], bg));
+            }
+        }
+    }
+
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

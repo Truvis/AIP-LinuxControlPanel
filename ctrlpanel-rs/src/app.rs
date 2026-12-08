@@ -165,10 +165,10 @@ impl Field {
     }
 
     /// A field that takes one of `choices` (the value starts as given, or the first choice).
-    /// More than twelve choices, or none, don't fit as options: that is a text field whose hint
-    /// lists them.
+    /// Up to six draw as options to click; more draw as a drop-down list (see `is_dropdown`).
+    /// None, or more than 64, make a text field whose hint lists them.
     pub fn choice(label: &str, value: &str, choices: &[&str], hint: &str) -> Field {
-        if choices.is_empty() || choices.len() > 12 {
+        if choices.is_empty() || choices.len() > 64 {
             return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
         }
         let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
@@ -189,6 +189,12 @@ impl Field {
     /// A checkbox rather than a list of options.
     fn is_check(&self) -> bool {
         self.choices == ["yes", "no"]
+    }
+
+    /// Too many choices for a row of options: drawn as a box that opens a list (a click, space
+    /// or Alt+Down), whose arrows, Enter and Esc work as in any drop-down.
+    pub fn is_dropdown(&self) -> bool {
+        self.choices.len() > 6
     }
 }
 
@@ -579,6 +585,8 @@ pub struct App {
     too_small: std::cell::Cell<bool>,
     /// The sidebar has the keyboard (↑ ↓ walk the tree); otherwise the section does.
     side_focus: bool,
+    /// The open drop-down list of a form field: the field and the highlighted choice.
+    dropdown: Option<(usize, usize)>,
     /// The current section's note, for the toolbar (the tabs used to carry it).
     toolbar_note: String,
     /// The scrollbar being dragged (its track), from a press on it until the button is let go.
@@ -665,7 +673,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, dropdown: None, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1049,6 +1057,7 @@ impl App {
             Act::Form { title, fields, tag } => {
                 self.origin = self.cur;
                 let edit = self.views[self.cur].form_file(tag);
+                self.dropdown = None;
                 self.dialog = Some(Dialog::Form { title, fields, focus: 0, tag, error: String::new(), edit });
             }
             // The file is read here, as root, before the terminal is handed over; the editor only ever
@@ -1614,6 +1623,39 @@ impl App {
                 _ => self.dialog = Some(Dialog::Input { prompt, value, tag }),
             },
             Dialog::Form { title, mut fields, mut focus, tag, mut error, edit } => {
+                // an open drop-down list has the keys: move, choose, close
+                if let Some((fi, mut hl)) = self.dropdown {
+                    let m = fields.get(fi).map_or(0, |f| f.choices.len());
+                    if m == 0 {
+                        self.dropdown = None;
+                    } else {
+                        let mut open = true;
+                        match k.code {
+                            KeyCode::Up => hl = (hl + m - 1) % m,
+                            KeyCode::Down => hl = (hl + 1) % m,
+                            KeyCode::PageUp => hl = hl.saturating_sub(8),
+                            KeyCode::PageDown => hl = (hl + 8).min(m - 1),
+                            KeyCode::Home => hl = 0,
+                            KeyCode::End => hl = m - 1,
+                            KeyCode::Enter | KeyCode::Char(' ') => {
+                                fields[fi].value = fields[fi].choices[hl].clone();
+                                open = false;
+                            }
+                            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => open = false,
+                            // a letter jumps to the next choice starting with it
+                            KeyCode::Char(c) => {
+                                let c = c.to_ascii_lowercase();
+                                if let Some(j) = (1..=m).map(|d| (hl + d) % m).find(|&j| fields[fi].choices[j].to_ascii_lowercase().starts_with(c)) {
+                                    hl = j;
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.dropdown = open.then_some((fi, hl));
+                        self.dialog = Some(Dialog::Form { title, fields, focus, tag, error, edit });
+                        return;
+                    }
+                }
                 let n = fields.len().max(1);
                 // the next shown field after (or before) the focus
                 let step = |fields: &[Field], from: usize, fwd: bool| {
@@ -1657,6 +1699,11 @@ impl App {
                     }
                     KeyCode::Tab | KeyCode::Down => focus = step(&fields, focus, true),
                     KeyCode::BackTab | KeyCode::Up => focus = step(&fields, focus, false),
+                    // a drop-down: space or Alt+Down opens its list at the current value
+                    KeyCode::Char(' ') | KeyCode::Down if choice && fields[focus].is_dropdown() && (k.code == KeyCode::Char(' ') || k.modifiers.contains(KeyModifiers::ALT)) => {
+                        let f = &fields[focus];
+                        self.dropdown = Some((focus, f.choices.iter().position(|c| *c == f.value).unwrap_or(0)));
+                    }
                     // options: ← → step through them, space too (a checkbox flips)
                     KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if choice => {
                         let f = &mut fields[focus];
@@ -1804,6 +1851,16 @@ impl App {
                     && i < fields.len()
                 {
                     *focus = i;
+                    self.dropdown = None;
+                }
+            }
+            Hit::Dropdown(i) => {
+                if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
+                    && let Some(f) = fields.get(i)
+                {
+                    *focus = i;
+                    // a second click on the box closes the list
+                    self.dropdown = if self.dropdown.is_some_and(|(fi, _)| fi == i) { None } else { Some((i, f.choices.iter().position(|c| *c == f.value).unwrap_or(0))) };
                 }
             }
             Hit::Choice(i, c) => {
@@ -1812,6 +1869,7 @@ impl App {
                     && let Some(v) = f.choices.get(c)
                 {
                     *focus = i;
+                    self.dropdown = None;
                     // a checkbox flips wherever it is clicked
                     f.value = if f.is_check() { if f.value == "yes" { "no".into() } else { "yes".into() } } else { v.clone() };
                 }
@@ -1962,6 +2020,7 @@ impl App {
             fields.push(Field::check("Install recommended tools", false, &format!("{} missing ({}): each lets the panel show more; previewed before anything installs", missing.len(), missing.join(", "))));
         }
         self.origin = self.cur;
+        self.dropdown = None;
         self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
     }
 
@@ -2603,6 +2662,13 @@ impl App {
                         let t = format!("  [{}] {}  ", if yes { "x" } else { " " }, if yes { "yes" } else { "no" });
                         cols.push((1u16, 0u16, t.chars().count() as u16));
                         text.push(Line::from(Span::styled(t, if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) })));
+                    } else if f.is_dropdown() {
+                        // a drop-down: the value in a box with ▾; the list opens under it
+                        let v = crate::util::ellipsize(&f.value, box_w.saturating_sub(5));
+                        let pad = box_w.saturating_sub(v.chars().count() + 4);
+                        cols.push((1u16, 0u16, box_w as u16));
+                        let st = if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) };
+                        text.push(Line::from(vec![Span::styled(format!(" {v}{}", " ".repeat(pad)), st), Span::styled(" ▾ ", Style::new().fg(if on { ACCENT } else { MUTED }).bg(if on { SEL } else { BG }))]));
                     } else if !f.choices.is_empty() {
                         // the options as pills, wrapping onto more rows when they don't fit
                         let mut spans = Vec::new();
@@ -2655,16 +2721,53 @@ impl App {
                 buttons.push(("Esc  Cancel", KeyCode::Esc, MUTED));
                 let body = popup(f, r, title.trim(), ACCENT, text, 0, &buttons);
                 // a click on a field's label or box focuses it; on an option, chooses it
+                let mut anchor: Option<(usize, u16)> = None;
                 for (i, label_y, cols) in layout {
                     let y = body.y + label_y;
                     if y + 1 >= body.y + body.height {
                         break;
                     }
                     hit(Rect { x: body.x, y, width: body.width, height: 2 }, Hit::Field(i));
+                    let dd = fields[i].is_dropdown();
                     for (c, (dy, x, n)) in cols.iter().enumerate() {
                         if y + dy < body.y + body.height {
-                            hit(Rect { x: body.x + x, y: y + dy, width: *n, height: 1 }, Hit::Choice(i, c));
+                            hit(Rect { x: body.x + x, y: y + dy, width: *n, height: 1 }, if dd { Hit::Dropdown(i) } else { Hit::Choice(i, c) });
                         }
+                    }
+                    // the open list is drawn after every field, so its rows take the clicks
+                    if self.dropdown.is_some_and(|(fi, _)| fi == i) {
+                        anchor = Some((i, y));
+                    }
+                }
+                // the open list, under its box (above it when there is no room below)
+                if let (Some((i, y)), Some((_, hl))) = (anchor, self.dropdown) {
+                    let f2 = &fields[i];
+                    let m = f2.choices.len();
+                    let rows_n = m.min(12) as u16;
+                    let bx = Rect { x: body.x, y: y + 1, width: (box_w as u16).min(body.width), height: 1 };
+                    let below = area.y + area.height - (bx.y + 1);
+                    let h = rows_n + 2;
+                    let ly = if below >= h { bx.y + 1 } else { bx.y.saturating_sub(h) };
+                    let lr = Rect { x: bx.x, y: ly, width: bx.width, height: h.min(area.height) };
+                    let top = hl.saturating_sub(rows_n as usize - 1).min(m.saturating_sub(rows_n as usize));
+                    f.render_widget(Clear, lr);
+                    let b = Block::bordered().border_type(BorderType::Rounded).border_style(fg(ACCENT)).style(Style::new().bg(PANEL).fg(FG));
+                    let inner = b.inner(lr);
+                    f.render_widget(b, lr);
+                    let lines: Vec<Line> = (top..(top + rows_n as usize).min(m))
+                        .map(|j| {
+                            let c = &f2.choices[j];
+                            let mark = if *c == f2.value { "✓ " } else { "  " };
+                            let st = if j == hl { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(PANEL) };
+                            Line::from(Span::styled(format!("{mark}{c:<w$}", w = inner.width.saturating_sub(2) as usize), st))
+                        })
+                        .collect();
+                    for (row, j) in (top..(top + rows_n as usize).min(m)).enumerate() {
+                        hit(Rect { x: inner.x, y: inner.y + row as u16, width: inner.width, height: 1 }, Hit::Choice(i, j));
+                    }
+                    f.render_widget(Paragraph::new(lines), inner);
+                    if m > rows_n as usize {
+                        f.render_widget(Paragraph::new(Span::styled(format!(" {}/{m} ", hl + 1), fg(MUTED))), Rect { x: lr.x + lr.width.saturating_sub(10), y: lr.y + lr.height - 1, width: 9.min(lr.width), height: 1 });
                     }
                 }
             }
