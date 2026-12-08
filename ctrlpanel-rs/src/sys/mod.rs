@@ -51,6 +51,8 @@ pub mod containers;
 pub mod mac;
 // LVM volumes (grow) and swap (add a swap file).
 pub mod volumes;
+// Disks and partitions: the map, new tables and partitions, file systems.
+pub mod disks;
 // A service's resource limits as a drop-in.
 pub mod svclimits;
 // The system language, keyboard and time sync status.

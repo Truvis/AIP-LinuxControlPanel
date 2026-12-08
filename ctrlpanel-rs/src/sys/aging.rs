@@ -94,7 +94,7 @@ fn chage_args(a: &Aging, user: &str, force: bool) -> Vec<String> {
 /// panel (root, or who ran sudo), which may not be expired into a lockout.
 pub fn plan(user: &str, cur: &Aging, new: &Aging, force: bool, today: i64, me: &str) -> Result<Plan, String> {
     for (what, v) in [("minimum", new.min), ("maximum", new.max), ("warning", new.warn), ("inactive", new.inactive)] {
-        if v.is_some_and(|x| x < -1 || x > 99_999) {
+        if v.is_some_and(|x| !(-1..=99_999).contains(&x)) {
             return Err(format!("{what} days: a number from 0 to 99999 (empty for no limit)"));
         }
     }

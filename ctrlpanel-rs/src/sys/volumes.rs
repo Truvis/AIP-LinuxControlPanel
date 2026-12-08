@@ -118,7 +118,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
         "T" => 1 << 40,
         _ => return None,
     };
-    (n > 0.0).then(|| (n * m as f64) as u64)
+    (n > 0.0).then_some((n * m as f64) as u64)
 }
 
 /// The plan that grows `lv` by `add` bytes and its file system with it (`lvextend -r`).

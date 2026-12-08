@@ -33,6 +33,8 @@ mod services;
 mod startup;
 // mounts, block devices, disk usage and fstab
 mod storage;
+// Storage > Disks.
+mod disks;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
 // Tuning: common kernel settings, suggestions for this machine, profiles
