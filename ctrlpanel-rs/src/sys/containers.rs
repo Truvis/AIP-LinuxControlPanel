@@ -174,7 +174,7 @@ pub fn action_plan(i: &Item, verb: &str) -> Result<Plan, String> {
     if vm && verb == "stop" {
         p.notes.push("asks the guest to shut down (ACPI): a guest that ignores it keeps running".into());
     }
-    if verb != "start" && !vm && (i.ports.contains(":22->") || i.ports.contains(":22/")) {
+    if verb != "start" && !vm && (i.ports.contains(":22->") || i.ports.contains("->22/")) {
         p.notes.push("it publishes port 22: if you are connected through it, the session drops".into());
     }
     if verb == "stop" && !vm && matches!(i.restart.as_str(), "always") {
