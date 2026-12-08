@@ -1757,10 +1757,13 @@ impl App {
         }
         self.toolbar_note = note;
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
-            // a blank row above and below the filter bar when there is room
-            let h = if main.height >= 20 { 3 } else { 1 };
-            let [t, rest] = Layout::vertical([Constraint::Length(h), Constraint::Min(3)]).areas(main);
-            self.draw_toolbar(f, Rect { y: t.y + h / 2, height: 1, ..t }, chips);
+            // the filter bar three rows tall when there is room: its text in the middle, with
+            // padding above and below inside the band (and inside the filter box and toggles), and
+            // a blank row between it and the list
+            let h = if main.height >= 22 { 3 } else { 1 };
+            let gap = u16::from(h > 1);
+            let [t, _, rest] = Layout::vertical([Constraint::Length(h), Constraint::Length(gap), Constraint::Min(3)]).areas(main);
+            self.draw_toolbar(f, t, chips);
             main = rest;
         }
         self.views[self.cur].draw(f, main, &self.sh);

@@ -353,20 +353,32 @@ pub fn hit_at(x: u16, y: u16) -> Option<Hit> {
 /// Draw spans on one line of `area`, each clickable when it carries a [`Hit`]; what doesn't
 /// fit is cut off, and so is its region.
 pub fn clickable_line(f: &mut Frame, area: Rect, parts: Vec<(Span<'static>, Option<Hit>)>, style: Style) {
+    // Taller than a row: the band fills every row, the text sits on the middle one, and each part
+    // with a background of its own (an input box, a toggle) fills its column too, as padding.
+    let mid = area.y + area.height.saturating_sub(1) / 2;
+    if area.height > 1 {
+        f.render_widget(Paragraph::new("").style(style), area);
+    }
     let mut x = area.x;
     let end = area.x + area.width;
     let mut spans = Vec::with_capacity(parts.len());
     for (span, h) in parts {
         let w = span.width() as u16;
-        if let Some(h) = h
-            && x < end
-        {
-            hit(Rect { x, y: area.y, width: w.min(end - x), height: 1 }, h);
+        if x < end {
+            let col = Rect { x, y: area.y, width: w.min(end - x), height: area.height.max(1) };
+            if area.height > 1
+                && let Some(bg) = span.style.bg
+            {
+                f.render_widget(Paragraph::new("").style(Style::new().bg(bg)), col);
+            }
+            if let Some(h) = h {
+                hit(col, h);
+            }
         }
         x = x.saturating_add(w);
         spans.push(span);
     }
-    f.render_widget(Paragraph::new(Line::from(spans)).style(style), Rect { height: 1, ..area });
+    f.render_widget(Paragraph::new(Line::from(spans)).style(style), Rect { y: mid, height: 1, ..area });
 }
 
 /// A labelled toggle or button for a toolbar: highlighted when on.

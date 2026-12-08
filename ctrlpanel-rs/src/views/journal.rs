@@ -143,7 +143,8 @@ impl Journal {
     fn set(&mut self, q: JournalQuery) -> Act {
         self.q = q;
         self.load();
-        Act::None
+        // the table may look the same (nothing matches either way): say what is being read
+        Act::info(format!("journal: reading {}", self.describe()))
     }
 
     /// Enter: every field of the entry; f: the filters; e, p, k, a: the presets; r: again.
@@ -173,7 +174,7 @@ impl Journal {
             KeyCode::Char('a') => self.set(JournalQuery { boot: true, ..base }),
             KeyCode::Char('r') => {
                 self.load();
-                Act::None
+                Act::info(format!("journal: reading {} again", self.describe()))
             }
             KeyCode::Char('f') => {
                 let q = &self.q;
