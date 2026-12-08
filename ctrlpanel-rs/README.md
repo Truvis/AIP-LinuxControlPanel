@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/wordmark.svg" alt="ctrlpanel: AIP Linux Control Panel" width="560"></p>
+
 # ctrlpanel
 
 A Linux control panel for the terminal, in Rust and ratatui. It shows the system's internals
@@ -279,7 +281,8 @@ lists every action for it) and a double click (or Enter) opens it: its details
 in a popup with a button for each of its actions, Edit among them (a row with nothing of its own
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
-refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
+refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box (with the
+mark drawn in half-block characters in the theme's colours, when the window is tall enough), `q`
 quits. `T` switches the colour theme, one of twenty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
 Slate, Neon and Starship with drawn backgrounds, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor,
 Graphite, and the light Solar, Paper and Sakura; remembered; every one is held to WCAG contrast
@@ -1214,7 +1217,10 @@ src/doc_tests.rs       the man page, completions and OPTIONS.md against --help
 tests/e2e/             systemd-nspawn harness: agent, e2e scripts, fixtures, the TUI test, the CLI
                        matrix, the interruption tests, the panel fuzzer, the deployment tests,
                        screen capture
-docs/                  DEPLOY.md (with deployment.svg and its generator), OPTIONS.md
+assets/                the logo: logo.svg (the mark), wordmark.svg (mark and name; light and dark
+                       pages), logo-64.png to logo-512.png; docs/make_logo.py writes them, and
+                       src/logo.rs draws the same mark in the About box with half-block characters
+docs/                  DEPLOY.md (with deployment.svg and its generator), OPTIONS.md, make_logo.py
 packaging/             install.sh, release.sh, the man page, completions, deb/, rpm/, arch/,
                        ansible/, examples/ (sudoers, auditd, Vector, cloud-init), the SBOM and
                        license scripts, the source tarball script

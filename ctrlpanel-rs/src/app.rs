@@ -453,6 +453,14 @@ fn draw_about(f: &mut Frame, area: Rect) {
         text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(CYAN))]));
     }
     text.extend([Line::from(""), Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered()]);
+    // the mark on top, when the window has room for it as well
+    let mark = crate::logo::lines();
+    if area.height as usize >= text.len() + mark.len() + 1 + POPUP_CHROME as usize {
+        let mut with = mark.into_iter().map(Line::centered).collect::<Vec<_>>();
+        with.push(Line::from(""));
+        with.append(&mut text);
+        text = with;
+    }
     let r = area.centered(Constraint::Length(w), Constraint::Length((text.len() as u16 + POPUP_CHROME).min(area.height)));
     popup(f, r, "About", ACCENT, text, 0, &[("OK", KeyCode::Enter, ACCENT)]);
 }

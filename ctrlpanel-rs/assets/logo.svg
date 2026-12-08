@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 504 504" width="504" height="504" role="img" aria-label="ctrlpanel">
+<title>ctrlpanel</title>
+<defs><linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a1b26"/><stop offset="1" stop-color="#16161e"/></linearGradient></defs>
+<g transform="translate(0.00 0.00)">
+<rect x="6.00" y="6.00" width="492.00" height="492.00" rx="62.40" fill="url(#tile)" stroke="#3b4261" stroke-width="12.00"/>
+<line x1="84.00" y1="132.00" x2="420.00" y2="132.00" stroke="#3b4261" stroke-width="21.60" stroke-linecap="round"/>
+<line x1="84.00" y1="132.00" x2="300.00" y2="132.00" stroke="#7dcfff" stroke-width="21.60" stroke-linecap="round"/>
+<polygon points="300.00,72.00 360.00,132.00 300.00,192.00 240.00,132.00" fill="#c0caf5" stroke="#1a1b26" stroke-width="13.20" stroke-linejoin="round"/>
+<line x1="84.00" y1="252.00" x2="420.00" y2="252.00" stroke="#3b4261" stroke-width="21.60" stroke-linecap="round"/>
+<line x1="84.00" y1="252.00" x2="204.00" y2="252.00" stroke="#9ece6a" stroke-width="21.60" stroke-linecap="round"/>
+<polygon points="204.00,192.00 264.00,252.00 204.00,312.00 144.00,252.00" fill="#c0caf5" stroke="#1a1b26" stroke-width="13.20" stroke-linejoin="round"/>
+<line x1="84.00" y1="372.00" x2="420.00" y2="372.00" stroke="#3b4261" stroke-width="21.60" stroke-linecap="round"/>
+<line x1="84.00" y1="372.00" x2="348.00" y2="372.00" stroke="#bb9af7" stroke-width="21.60" stroke-linecap="round"/>
+<polygon points="348.00,312.00 408.00,372.00 348.00,432.00 288.00,372.00" fill="#c0caf5" stroke="#1a1b26" stroke-width="13.20" stroke-linejoin="round"/>
+</g>
+</svg>
