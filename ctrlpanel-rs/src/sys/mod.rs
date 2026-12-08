@@ -22,12 +22,22 @@ pub mod hw;
 pub mod suspect;
 // Where logs go and what goes into them: journald, rsyslog or syslog-ng, auditd, logrotate.
 pub mod logging;
+// The files a text refers to (scripts, includes), for the popups to open in turn.
+pub mod links;
 // A set of processes as a tree with their activity, and the raw /proc files of one.
 pub mod proctree;
 // Which processes use the network, and how much (TCP byte counters via sock_diag).
 pub mod traffic;
 // What each kernel parameter does (own-words descriptions keyed to the kernel docs).
 pub mod sysctl_docs;
+// Reboot and power off, now or scheduled; whether a reboot or a service restart is needed.
+pub mod power;
+// The public keys that may log in to each account: list, add, remove, fix permissions.
+pub mod sshkeys;
+// Password aging, setting a password through passwd, and the failed-login counter.
+pub mod aging;
+// How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
+pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
 pub mod tuning;
 // Kernel modules: loaded, loadable, and the configuration that decides it.

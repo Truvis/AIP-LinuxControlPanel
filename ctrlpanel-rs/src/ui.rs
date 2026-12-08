@@ -321,8 +321,11 @@ pub enum Hit {
     /// The text of the inline editor (the click's position picks the cursor's place).
     EditorText,
     /// A scrollbar's track: a click or a drag puts the thumb there. `pos` of `total` is where it
-    /// is now; `table` names the table it scrolls (else the text pane or dialog drawn there).
-    Bar { track: Rect, pos: usize, total: usize, table: Option<usize> },
+    /// is now; `table` names the table it scrolls (else the text pane or dialog drawn there);
+    /// `across`: a table's horizontal bar, which scrolls its columns.
+    Bar { track: Rect, pos: usize, total: usize, table: Option<usize>, across: bool },
+    /// Open file `.0` of the open popup's list of files it refers to.
+    Link(usize),
 }
 
 thread_local! {
@@ -534,6 +537,11 @@ pub struct TableView {
     pub headers: Vec<String>,
     /// Where the table was last drawn, to find the selected row on screen.
     last_area: Rect,
+    /// Columns scrolled past, after the first (which stays): when the columns are wider than
+    /// the table, → and ← (or a horizontal wheel, or the bar on the bottom border) move along.
+    pub hscroll: usize,
+    /// How far `hscroll` can go at the last render (0: everything fits).
+    pub hmax: usize,
 }
 
 impl TableView {
@@ -734,14 +742,16 @@ impl TableView {
         // no empty rows at the bottom when the list got shorter
         off = off.min(len.saturating_sub(h));
         *self.state.offset_mut() = off;
+        // Too wide for the table: the first column stays and the rest scroll sideways.
+        let cols = self.columns(area, header, widths);
         let rows: Vec<Row> = self.visible[off..(off + h).min(len)]
             .iter()
             .enumerate()
             .map(|(j, &i)| {
                 let n = off + j;
                 let r = &self.rows[i];
-                Row::new(r.cells.iter().enumerate().map(|(c, text)| {
-                    let cell = Cell::from(text.as_str());
+                Row::new(cols.iter().map(|&(c, _)| {
+                    let cell = Cell::from(r.cells.get(c).map_or("", String::as_str));
                     match r.colors.get(c).copied().flatten() {
                         Some(col) => cell.style(fg(col)),
                         None => cell,
@@ -751,9 +761,16 @@ impl TableView {
                 .style(if n % 2 == 1 && r.style.bg.is_none() { r.style.bg(ZEBRA) } else { r.style })
             })
             .collect();
-        let table = Table::new(rows, widths.to_vec())
+        let shown_widths: Vec<Constraint> = cols.iter().map(|&(_, w)| w).collect();
+        let shown_header: Vec<(usize, &str)> = cols.iter().map(|&(c, _)| (c, header.get(c).copied().unwrap_or(""))).collect();
+        let t = if self.hmax > 0 {
+            format!("{t} · {}{}-{}/{}{}", if self.hscroll > 0 { "◂ " } else { "" }, cols.get(1).map_or(1, |c| c.0 + 1), cols.last().map_or(1, |c| c.0 + 1), widths.len(), if self.hscroll < self.hmax { " ▸" } else { "" })
+        } else {
+            t
+        };
+        let table = Table::new(rows, shown_widths.clone())
             // the header: a band in the section's colour, the sorted column filled
-            .header(Row::new(header.iter().enumerate().map(|(i, h)| match self.sort {
+            .header(Row::new(shown_header.into_iter().map(|(i, h)| match self.sort {
                 Some((c, d)) if c == i => Cell::from(format!("{h} {}", if d { "▼" } else { "▲" })).style(Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD)),
                 _ => Cell::from(h.to_string()),
             }))
@@ -765,7 +782,17 @@ impl TableView {
         let mut window = TableState::default().with_selected(sel.map(|s| s - off));
         f.render_stateful_widget(table, area, &mut window);
         self.last_area = area;
-        self.register_clicks(area, widths);
+        let ids: Vec<usize> = cols.iter().map(|c| c.0).collect();
+        self.register_clicks(area, &shown_widths, &ids);
+        // the horizontal bar on the bottom border
+        if self.hmax > 0 && area.width > 4 {
+            let track = Rect { x: area.x + 1, y: area.y + area.height - 1, width: area.width - 2, height: 1 };
+            // the thumb as wide as the share of the columns on screen
+            let shown = cols.len().saturating_sub(1).max(1);
+            let mut sb = ScrollbarState::new(self.hmax + 1).viewport_content_length(shown).position(self.hscroll);
+            f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::HorizontalBottom).thumb_style(fg(ACCENT)).track_style(fg(BORDER)).begin_symbol(Some("◂")).end_symbol(Some("▸")), track, &mut sb);
+            hit(track, Hit::Bar { track, pos: self.hscroll, total: self.hmax + 1, table: Some(self.id()), across: true });
+        }
         // The scrollbar goes on the right border, between the top and bottom corners; a click or
         // a drag on it moves there.
         if self.visible.len() > self.height && area.height > 3 {
@@ -774,16 +801,84 @@ impl TableView {
             let track = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 0 });
             f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
             let track = Rect { x: track.x + track.width - 1, width: 1, ..track };
-            hit(track, Hit::Bar { track, pos, total: self.visible.len(), table: Some(self.id()) });
+            hit(track, Hit::Bar { track, pos, total: self.visible.len(), table: Some(self.id()), across: false });
         }
     }
 }
 
 impl TableView {
+    /// The columns to draw and their widths. All of them as given when they fit; otherwise the
+    /// first, then the rest from `hscroll` on, each as wide as its widest text (fixed widths
+    /// stay fixed), so nothing is squeezed to a sliver. Sets `hmax`, and keeps `hscroll` in range.
+    fn columns(&mut self, area: Rect, header: &[&str], widths: &[Constraint]) -> Vec<(usize, Constraint)> {
+        let all: Vec<(usize, Constraint)> = widths.iter().copied().enumerate().collect();
+        // the room inside the borders, less the selection marker
+        let room = area.width.saturating_sub(3) as usize;
+        let natural: Vec<usize> = widths
+            .iter()
+            .enumerate()
+            .map(|(c, w)| match w {
+                Constraint::Length(n) => *n as usize,
+                other => {
+                    let min = match other {
+                        Constraint::Min(n) | Constraint::Max(n) => *n as usize,
+                        _ => 8,
+                    };
+                    let widest = self.visible.iter().take(2000).map(|&i| self.rows[i].cells.get(c).map_or(0, |t| t.chars().count())).max().unwrap_or(0);
+                    widest.max(header.get(c).map_or(0, |h| h.chars().count() + 2)).max(min).min(120)
+                }
+            })
+            .collect();
+        // a flexible last column (a command line, a description) may be cut short, as before:
+        // it asks only for its minimum
+        let mut natural = natural;
+        if let (Some(n), Some(Constraint::Min(m) | Constraint::Fill(m))) = (natural.last_mut(), widths.last()) {
+            *n = (*m as usize).max(8);
+        }
+        let need = |from: usize| natural[0] + natural[from..].iter().map(|w| w + 1).sum::<usize>();
+        if widths.len() < 2 || need(1) <= room {
+            self.hmax = 0;
+            self.hscroll = 0;
+            return all;
+        }
+        // as far as it can go: until the columns left fit, or only the last one is left
+        self.hmax = (1..widths.len()).find(|&k| need(k) <= room).map_or(widths.len() - 2, |k| k - 1);
+        self.hscroll = self.hscroll.min(self.hmax);
+        // whole columns only, as many as fit (always one): → brings in the next
+        let mut v = vec![(0, Constraint::Length(natural[0] as u16))];
+        let mut used = natural[0];
+        for (c, &w) in natural.iter().enumerate().skip(1 + self.hscroll) {
+            if v.len() > 1 && used + 1 + w > room {
+                break;
+            }
+            used += 1 + w;
+            v.push((c, Constraint::Length(w as u16)));
+        }
+        // the last one shown takes what is left
+        if let Some(last) = v.last_mut() {
+            last.1 = Constraint::Fill(1);
+        }
+        v
+    }
+
+    /// Scroll the columns one step right (or left); false when there is nowhere to go.
+    pub fn hstep(&mut self, right: bool) -> bool {
+        if right && self.hscroll < self.hmax {
+            self.hscroll += 1;
+            true
+        } else if !right && self.hscroll > 0 {
+            self.hscroll -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Register the headers (sort) and the rows on screen (select) as clickable, with the
     /// column positions ratatui's Table uses: after a selection column as wide as the highlight
-    /// symbol while a row is selected, `Flex::Start`, one space between columns.
-    fn register_clicks(&self, area: Rect, widths: &[Constraint]) {
+    /// symbol while a row is selected, `Flex::Start`, one space between columns. `ids` are the
+    /// columns drawn, by their place among all the table's columns.
+    fn register_clicks(&self, area: Rect, widths: &[Constraint], ids: &[usize]) {
         let inner = area.inner(Margin { vertical: 1, horizontal: 1 });
         if inner.height == 0 || inner.width == 0 {
             return;
@@ -792,6 +887,7 @@ impl TableView {
         let [_, cols] = Layout::horizontal([Constraint::Length(sel), Constraint::Fill(0)]).areas(Rect { height: 1, ..inner });
         let id = self.id();
         for (i, c) in Layout::horizontal(widths.to_vec()).flex(Flex::Start).spacing(1).split(cols).iter().enumerate() {
+            let i = ids.get(i).copied().unwrap_or(i);
             if self.headers.get(i).is_some_and(|h| !h.trim().is_empty()) {
                 hit(*c, Hit::Header(id, i));
             }
@@ -884,7 +980,7 @@ impl TextPane {
         let total = self.lines.len();
         let mut sb = ScrollbarState::new(total).position(self.scroll as usize);
         f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
-        hit(track, Hit::Bar { track, pos: self.scroll as usize, total, table: None });
+        hit(track, Hit::Bar { track, pos: self.scroll as usize, total, table: None, across: false });
     }
 
     /// Scroll so line `line` is at the top (a scrollbar click or drag).

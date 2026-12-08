@@ -23,7 +23,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::distro::Distro;
-use crate::engine::{Engine, Keep, Pk, Plan, PreviewLine, Record, Undo};
+use crate::engine::{Engine, Keep, Pk, Plan, PreviewLine, Record, Step, Undo};
 use crate::fsys::Root;
 use crate::ui::*;
 use crate::util::{fmt_duration, run, sanitize};
@@ -406,14 +406,16 @@ enum Dialog {
     Rollback { rec: Record, lines: Vec<String>, scroll: u16 },
     /// A change being applied or rolled back on a background thread: `rx` brings the result,
     /// `keep` is the plan's lockout guard, `verb` is "Applying" or "Rolling back".
-    Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str },
+    Busy { title: String, since: Instant, rx: Receiver<Result<Record, String>>, keep: Option<Keep>, verb: &'static str, restart: Vec<String>, then_run: Vec<String> },
     /// A plan being worked out on a background thread (see [`Act::Prepare`]); Esc gives up on it.
     Preparing { title: String, since: Instant, rx: Receiver<Result<Plan, String>> },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
     Keep { rec: Record, unit: String, deadline: Instant },
     /// A titled, scrollable text pane.
-    Detail { title: String, pane: TextPane, actions: Vec<(String, KeyCode)> },
+    /// `links` are the files its text refers to, listed under it (`sel` picked with Tab, Enter
+    /// opens it on top, Esc comes back); `file` is the file it shows, when it shows one (e edits it).
+    Detail { title: String, pane: TextPane, actions: Vec<(String, KeyCode)>, links: Vec<crate::sys::links::Link>, sel: Option<usize>, file: Option<String> },
     /// A file being edited in the panel: Ctrl-S hands the text to the view that asked (which
     /// previews the change), F2 opens it in the external editor, Esc closes (twice when changed).
     Editor { path: String, text: crate::textedit::TextEdit, existed: bool, warned: bool },
@@ -479,6 +481,11 @@ pub struct App {
     apps: Loader<Vec<crate::sys::apps::App>>,
     /// (view, path, content, existed): an edit to run once the terminal can be handed over.
     pending_edit: Option<(usize, String, String, bool)>,
+    /// The popups under the one shown, opened one from another (a file from the list of files a
+    /// popup refers to): Esc goes back to the last.
+    back: Vec<Dialog>,
+    /// A command that needs the terminal (passwd), run between frames: see [`Plan::then_run`].
+    pending_cmd: Option<Vec<String>>,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -535,7 +542,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -628,6 +635,11 @@ impl App {
                     // repeats.
                     Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
                     Event::Mouse(m) => match m.kind {
+                        // Shift turns the wheel sideways, as in most terminals and browsers
+                        MouseEventKind::ScrollDown if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(true),
+                        MouseEventKind::ScrollUp if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(false),
+                        MouseEventKind::ScrollRight => self.hscroll(true),
+                        MouseEventKind::ScrollLeft => self.hscroll(false),
                         MouseEventKind::ScrollDown => self.scroll(true),
                         MouseEventKind::ScrollUp => self.scroll(false),
                         // Whatever was drawn under the pointer says what a click does (ui::hit).
@@ -635,7 +647,7 @@ impl App {
                         // dragging a scrollbar's thumb; letting go ends it
                         MouseEventKind::Drag(MouseButton::Left) => {
                             if let Some(track) = self.dragging {
-                                self.bar_to(track, m.row);
+                                self.bar_to(track, m.column, m.row);
                             }
                         }
                         MouseEventKind::Up(MouseButton::Left) => self.dragging = None,
@@ -646,6 +658,19 @@ impl App {
             }
             // The editor runs here, between frames: it needs the terminal itself, which only this loop
             // holds.
+            // a command that needs the terminal (passwd): the panel steps aside while it runs
+            if let Some(argv) = self.pending_cmd.take() {
+                let r = suspend(t, || {
+                    println!("ctrlpanel: running {} (the panel comes back when it ends)\n", argv.join(" "));
+                    std::process::Command::new(&argv[0]).args(&argv[1..]).status()
+                })?;
+                match r {
+                    Ok(s) if s.success() => self.set_status(format!("{}: done", argv.join(" ")), Level::Ok),
+                    Ok(s) => self.set_status(format!("{} ended with {s}: nothing changed (the saved copy is in the history)", argv.join(" ")), Level::Warn),
+                    Err(e) => self.set_status(format!("{}: {e}", argv[0]), Level::Err),
+                }
+                self.changed();
+            }
             if let Some((v, path, initial, existed)) = self.pending_edit.take() {
                 let r = suspend(t, || crate::editor::edit(&path, &initial))?;
                 match r {
@@ -756,6 +781,15 @@ impl App {
         }
     }
 
+    /// A sideways wheel turn: the view's table scrolls its columns.
+    fn hscroll(&mut self, right: bool) {
+        if self.dialog.is_none()
+            && let Some(t) = self.views[self.cur].table()
+        {
+            t.hstep(right);
+        }
+    }
+
     /// Carry out what a view asked for.
     fn handle(&mut self, a: Act) {
         match a {
@@ -780,6 +814,7 @@ impl App {
                 engine.snapshot(&mut plan);
                 let lines = engine.preview(&plan);
                 self.origin = self.cur;
+                self.back.clear();
                 self.dialog = Some(Dialog::Confirm { plan, lines, scroll: 0 });
             }
             Act::Rollback(rec) => {
@@ -792,10 +827,9 @@ impl App {
                 self.dialog = Some(Dialog::Rollback { rec, lines, scroll: 0 });
             }
             Act::Detail(title, lines) => {
-                let mut pane = TextPane::default();
-                pane.set(lines);
+                self.back.clear();
                 let actions = self.row_actions();
-                self.dialog = Some(Dialog::Detail { title, pane, actions });
+                self.dialog = Some(detail(title, lines, actions, None));
             }
             Act::Input { prompt, initial, tag } => {
                 self.origin = self.cur;
@@ -840,10 +874,12 @@ impl App {
         let engine = self.sh.engine();
         let title = plan.title.clone();
         let keep = plan.keep.clone();
+        let restart = plan.restart.clone();
+        let then_run = plan.then_run.clone();
         thread::spawn(move || {
             let _ = tx.send(engine.apply(&plan));
         });
-        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep, verb: "Applying" });
+        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep, verb: "Applying", restart, then_run });
     }
 
     /// Roll a change back on a background thread. `stop_unit` is the lockout guard's timer (when
@@ -860,7 +896,7 @@ impl App {
             }
             let _ = tx.send(r);
         });
-        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep: None, verb: "Rolling back" });
+        self.dialog = Some(Dialog::Busy { title, since: Instant::now(), rx, keep: None, verb: "Rolling back", restart: Vec::new(), then_run: Vec::new() });
     }
 
     /// Advance the dialogs that change by themselves: a background change reporting back, and a
@@ -881,8 +917,10 @@ impl App {
         }
         // Some(new dialog) when it changes; Some(None) closes it, which means a change finished.
         let mut next: Option<Option<Dialog>> = None;
+        // services that read the file just written: offered a restart once the dialog closes
+        let mut offer: Vec<String> = Vec::new();
         match &mut self.dialog {
-            Some(Dialog::Busy { rx, keep, verb, title, .. }) => match rx.try_recv() {
+            Some(Dialog::Busy { rx, keep, verb, title, restart, then_run, .. }) => match rx.try_recv() {
                 Ok(Ok(rec)) => {
                     // A guarded change that was really applied goes on to the confirmation countdown;
                     // a dry run or a rollback just reports.
@@ -897,6 +935,13 @@ impl App {
                             format!("done: {title}  (change {}; undo it from Security > history)", rec.id)
                         };
                         self.status = Some((msg, Level::Ok, Instant::now()));
+                        if *verb == "Applying" {
+                            offer = std::mem::take(restart);
+                            // a command that needs the terminal runs next, between frames
+                            if !then_run.is_empty() && rec.id != "dry-run" {
+                                self.pending_cmd = Some(std::mem::take(then_run));
+                            }
+                        }
                         next = Some(None);
                     }
                 }
@@ -927,6 +972,26 @@ impl App {
                 self.changed();
             }
         }
+        if !offer.is_empty() {
+            self.offer_restart(offer);
+        }
+    }
+
+    /// After a file a running service reads was saved: preview restarting it. Its own change, so
+    /// n keeps the edit and leaves the service as it is (it reads the file at its next start).
+    fn offer_restart(&mut self, units: Vec<String>) {
+        let names = units.join(", ");
+        let mut plan = Plan::new(format!("Restart {names}"), "restart");
+        for u in &units {
+            plan.steps.push(Step::run(&["systemctl", "restart", u]));
+        }
+        plan.notes.push(format!("the file you saved is read by {names}, which {} running with the old settings: restart now so the change takes effect (n keeps the edit; it applies at the next restart)", if units.len() == 1 { "is" } else { "are" }));
+        if units.iter().any(|u| u.starts_with("ssh")) {
+            plan.notes.push("this is the SSH server: open sessions usually survive a restart, but check a new login works".into());
+        }
+        let origin = self.origin;
+        self.handle(Act::Confirm(plan));
+        self.origin = origin;
     }
 
     /// A change finished (applied, kept, failed or rolled back). The view it started from reloads
@@ -1039,6 +1104,13 @@ impl App {
         // ← and → step through them first (← on the first tab goes to the sidebar). v still steps
         // through any section's tabs; < and > through the sort columns of its table.
         let top_tabs = tabs > 1 && self.cur >= self.fixed;
+        // a table wider than its pane: ← and → scroll its columns first
+        if matches!(k.code, KeyCode::Left | KeyCode::Right)
+            && let Some(t) = self.views[self.cur].table()
+            && t.hstep(k.code == KeyCode::Right)
+        {
+            return;
+        }
         if k.code == KeyCode::Left && !(top_tabs && self.views[self.cur].tab() > 0) {
             self.side_focus = true;
             return;
@@ -1176,8 +1248,48 @@ impl App {
                 KeyCode::Char('r') | KeyCode::Char('n') | KeyCode::Esc => self.start_rollback(rec, Some(unit)),
                 _ => self.dialog = Some(Dialog::Keep { rec, unit, deadline }),
             },
-            Dialog::Detail { title, mut pane, actions } => match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+            Dialog::Detail { title, mut pane, actions, links, mut sel, file } => match k.code {
+                // Tab and Shift-Tab pick a file it refers to; Enter opens it on top of this one
+                KeyCode::Tab | KeyCode::BackTab if !links.is_empty() => {
+                    let n = links.len();
+                    sel = Some(match (sel, k.code == KeyCode::Tab) {
+                        (None, true) => 0,
+                        (None, false) => n - 1,
+                        (Some(i), true) => (i + 1) % n,
+                        (Some(i), false) => (i + n - 1) % n,
+                    });
+                    self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file });
+                }
+                KeyCode::Enter if sel.is_some_and(|i| i < links.len()) => {
+                    let path = links[sel.unwrap_or(0)].path.clone();
+                    match file_detail(&path) {
+                        Ok(d) => {
+                            self.back.push(Dialog::Detail { title, pane, actions, links, sel, file });
+                            self.dialog = Some(d);
+                        }
+                        Err(e) => {
+                            self.set_status(e, Level::Warn);
+                            self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file });
+                        }
+                    }
+                }
+                // a file it shows: edit it, coming back here if the editor closes unsaved
+                KeyCode::Char('e') if file.is_some() => {
+                    let path = file.clone().unwrap_or_default();
+                    self.back.push(Dialog::Detail { title, pane, actions, links, sel, file });
+                    let back = std::mem::take(&mut self.back);
+                    self.handle(Act::Edit { path, initial: None });
+                    if matches!(self.dialog, Some(Dialog::Editor { .. })) {
+                        self.back = back;
+                    } else if self.dialog.is_none() {
+                        // the editor didn't open (read-only, not text): stay where we were
+                        self.back = back;
+                        self.dialog = self.back.pop();
+                    }
+                }
+                // back to the popup this one was opened from
+                KeyCode::Esc | KeyCode::Backspace if !self.back.is_empty() => self.dialog = self.back.pop(),
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.back.clear(),
                 // one of the row's actions: the popup closes and the view does it, on the same row
                 code if actions.iter().any(|(_, c)| *c == code) => {
                     let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
@@ -1185,7 +1297,7 @@ impl App {
                 }
                 code => {
                     pane.nav(code);
-                    self.dialog = Some(Dialog::Detail { title, pane, actions });
+                    self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file });
                 }
             },
             Dialog::Editor { path, mut text, existed, warned } => {
@@ -1207,7 +1319,11 @@ impl App {
                         self.set_status("unsaved changes: Esc again closes without saving, Ctrl-S saves", Level::Warn);
                         self.dialog = Some(Dialog::Editor { path, text, existed, warned: true });
                     }
-                    KeyCode::Esc => self.set_status(format!("{path}: closed, nothing changed"), Level::Info),
+                    KeyCode::Esc => {
+                        self.set_status(format!("{path}: closed, nothing changed"), Level::Info);
+                        // opened from a file's popup: back to it
+                        self.dialog = self.back.pop();
+                    }
                     code => {
                         let changed = text.key(code, k.modifiers);
                         let warned = warned && !changed;
@@ -1362,7 +1478,7 @@ impl App {
         match h {
             Hit::Bar { track, .. } => {
                 self.dragging = Some(track);
-                self.bar_to(track, y);
+                self.bar_to(track, x, y);
             }
             Hit::EditorText => {
                 let a = self.editor_area.get();
@@ -1439,17 +1555,38 @@ impl App {
                     f.value = if f.is_check() { if f.value == "yes" { "no".into() } else { "yes".into() } } else { v.clone() };
                 }
             }
-            Hit::Close => self.dialog = None,
+            Hit::Close => {
+                self.back.clear();
+                self.dialog = None;
+            }
+            // a file in a popup's list: open it, as Tab to it and Enter would
+            Hit::Link(i) => {
+                if let Some(Dialog::Detail { sel, .. }) = &mut self.dialog {
+                    *sel = Some(i);
+                }
+                self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             _ => {}
         }
     }
 
     /// Move what the scrollbar in `track` scrolls to the place at row `y` on it: a table selects
     /// that row; a text pane or dialog scrolls by as many lines (as the arrow keys would).
-    fn bar_to(&mut self, track: Rect, y: u16) {
+    fn bar_to(&mut self, track: Rect, x: u16, y: u16) {
         // the scrollbar as drawn last: where it is now and how long its content is
-        let Some(Hit::Bar { pos, total, table, .. }) = hit_at(track.x, track.y) else { return };
+        let Some(Hit::Bar { pos, total, table, across, .. }) = hit_at(track.x, track.y) else { return };
         if total == 0 || track.height == 0 {
+            return;
+        }
+        // a horizontal bar: the place across it, the columns of its table
+        if across {
+            let rel = x.clamp(track.x, track.x + track.width - 1) - track.x;
+            let target = if track.width <= 1 { 0 } else { (rel as usize * (total - 1) + (track.width as usize - 1) / 2) / (track.width as usize - 1) };
+            if let Some(t) = self.views[self.cur].table()
+                && Some(t.id()) == table
+            {
+                t.hscroll = target.min(t.hmax);
+            }
             return;
         }
         let rel = y.clamp(track.y, track.y + track.height - 1) - track.y;
@@ -1487,7 +1624,13 @@ impl App {
             self.dialog = Some(Dialog::Editor { path, text, existed, warned });
             return;
         }
-        let a = self.views[self.origin].edited(&path, text.text(), existed, &self.sh);
+        let content = text.text();
+        let a = match self.views[self.origin].edited(&path, content.clone(), existed, &self.sh) {
+            // a file opened from a popup's list that the view has no plan for: the general one
+            // (written, checked where a checker is known, reloaded, a restart offered)
+            Act::None => Act::Confirm(crate::sys::confedit::plan(&path, &content, existed)),
+            a => a,
+        };
         self.handle(a);
     }
 
@@ -1521,7 +1664,8 @@ impl App {
         let mut pane = TextPane::default();
         pane.set(lines);
         let actions = self.row_actions();
-        self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions });
+        self.back.clear();
+        self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions, links: Vec::new(), sel: None, file: None });
     }
 
     /// Open the About box.
@@ -1612,8 +1756,10 @@ impl App {
         }
         self.toolbar_note = note;
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
-            let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
-            self.draw_toolbar(f, t, chips);
+            // a blank row above and below the filter bar when there is room
+            let h = if main.height >= 20 { 3 } else { 1 };
+            let [t, rest] = Layout::vertical([Constraint::Length(h), Constraint::Min(3)]).areas(main);
+            self.draw_toolbar(f, Rect { y: t.y + h / 2, height: 1, ..t }, chips);
             main = rest;
         }
         self.views[self.cur].draw(f, main, &self.sh);
@@ -1921,6 +2067,18 @@ impl App {
                 h
             }
             Some(Dialog::About) => vec![("Enter/Esc", "ok")],
+            Some(Dialog::Detail { links, file, .. }) => {
+                let mut h = vec![("↑↓", "scroll")];
+                if !links.is_empty() {
+                    h.push(("Tab", "pick a file"));
+                    h.push(("Enter", "open it"));
+                }
+                if file.is_some() {
+                    h.push(("e", "edit"));
+                }
+                h.push(("Esc", if self.back.is_empty() { "close" } else { "back" }));
+                h
+            }
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
             // the sidebar's keys, then the section's actions (their keys work either way; Enter goes
             // into the section)
@@ -2043,13 +2201,31 @@ impl App {
                 ];
                 popup(f, small(84, 5), &format!("Confirm within {left}s"), YELLOW, text, 0, &[("k  Keep it", KeyCode::Char('k'), GREEN), ("r  Roll back now", KeyCode::Char('r'), RED)]);
             }
-            Some(Dialog::Detail { title, pane, actions }) => {
-                // the row's actions first (Edit among them), then Close
+            Some(Dialog::Detail { title, pane, actions, links, sel, file }) => {
+                // the row's actions first (Edit among them), then Back and Close
                 let mut buttons: Vec<(&str, KeyCode, Color)> = actions.iter().map(|(l, c)| (l.as_str(), *c, CYAN)).collect();
-                buttons.push(("Esc  Close", KeyCode::Esc, MUTED));
-                let r = fit(big, &pane.lines);
-                let body = popup(f, r, title, ACCENT, Vec::new(), 0, &buttons);
-                pane.render_bare(f, body);
+                if file.is_some() && self.sh.is_root {
+                    buttons.push(("e  Edit", KeyCode::Char('e'), CYAN));
+                }
+                if self.back.is_empty() {
+                    buttons.push(("Esc  Close", KeyCode::Esc, MUTED));
+                } else {
+                    buttons.push(("Esc  Back", KeyCode::Esc, CYAN));
+                    buttons.push(("q  Close all", KeyCode::Char('q'), MUTED));
+                }
+                // the list of files under the text: a heading and up to six rows
+                let list_h = if links.is_empty() { 0 } else { links.len().min(6) as u16 + 2 };
+                let r = fit_rows(big, &pane.lines, list_h);
+                // nested: where it was opened from, as a trail in the title
+                let trail = if self.back.is_empty() { title.clone() } else { format!("{}  ‹ {} back", title, self.back.len()) };
+                let body = popup(f, r, &trail, ACCENT, Vec::new(), 0, &buttons);
+                if list_h > 0 && body.height > list_h + 2 {
+                    let [text, list] = Layout::vertical([Constraint::Min(1), Constraint::Length(list_h)]).areas(body);
+                    pane.render_bare(f, text);
+                    draw_links(f, list, links, *sel);
+                } else {
+                    pane.render_bare(f, body);
+                }
             }
             Some(Dialog::Help { pane }) => {
                 let body = popup(f, big, "Help", ACCENT, Vec::new(), 0, &[("Esc  Close", KeyCode::Esc, MUTED)]);
@@ -2226,7 +2402,9 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     f.render_widget(b, r);
     hit(r, Hit::Inert);
     let roomy = inner.height >= 12;
-    let band_h = if roomy { 3 } else { 1 };
+    // the title band: the same in every popup, two rows tall to the eye (a half-block row, the
+    // title's row, a half-block row), the title centred in it
+    let band_h = 3;
     // the buttons in rows that fit the width, a blank row between rows
     let label = |l: &str| format!("   {l}   ");
     let mut rows: Vec<Vec<usize>> = Vec::new();
@@ -2251,9 +2429,21 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     for i in 0..band.width {
         let t = i as f64 / w;
         let c = if t < 0.55 { blend(c0, c1, t / 0.55 * 0.7) } else { blend(blend(c0, c1, 0.7), c2, (t - 0.55) / 0.45 * 0.85) };
-        for y in band.y..band.y + band.height {
+        let rows = [(band.y, Some("▄")), (band.y + 1, None), (band.y + 2, Some("▀"))];
+        for (y, half) in rows {
+            if y >= band.y + band.height {
+                continue;
+            }
             if let Some(cell) = f.buffer_mut().cell_mut((band.x + i, y)) {
-                cell.set_bg(c);
+                match half {
+                    Some(h) => {
+                        cell.set_symbol(h);
+                        cell.set_fg(c);
+                    }
+                    None => {
+                        cell.set_bg(c);
+                    }
+                }
             }
         }
     }
@@ -2292,6 +2482,80 @@ const POPUP_CHROME: u16 = 9;
 
 /// A popup's area within `r` sized to its text (wrapped to the inset width): centred, at least
 /// 12 rows, at most `r`.
+/// [`fit`] with `extra` more rows under the text (a popup's list of files).
+fn fit_rows(r: Rect, lines: &[Line], extra: u16) -> Rect {
+    let w = r.width.saturating_sub(8).max(1) as usize;
+    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();
+    let h = (rows as u16 + extra + POPUP_CHROME).clamp(12.min(r.height), r.height);
+    Rect { y: r.y + (r.height - h) / 2, height: h, ..r }
+}
+
+/// The files a popup's text refers to, under it: a heading, then a row per file (the picked
+/// one highlighted, the rows scrolled to keep it in view), each clickable.
+fn draw_links(f: &mut Frame, area: Rect, links: &[crate::sys::links::Link], sel: Option<usize>) {
+    let rows = area.height.saturating_sub(2) as usize;
+    let first = sel.map_or(0, |s| s.saturating_sub(rows.saturating_sub(1)));
+    let head = Line::from(vec![
+        Span::styled(format!("Files it refers to ({})", links.len()), bold(ACCENT)),
+        Span::styled("   Tab picks one, Enter or a click opens it, Esc comes back", fg(MUTED)),
+    ]);
+    f.render_widget(Paragraph::new(head), Rect { y: area.y + 1, height: 1, ..area });
+    for (n, (i, l)) in links.iter().enumerate().skip(first).take(rows).enumerate() {
+        let row = Rect { y: area.y + 2 + n as u16, height: 1, ..area };
+        let picked = sel == Some(i);
+        let style = if picked { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { fg(CYAN) };
+        let path_w = (area.width as usize).saturating_sub(l.note.chars().count() + 6).max(10);
+        let line = Line::from(vec![Span::styled(if picked { " ▸ " } else { "   " }, style), Span::styled(crate::util::ellipsize(&l.path, path_w), style), Span::styled(format!("  {}", l.note), fg(DIM))]);
+        f.render_widget(Paragraph::new(line), row);
+        hit(row, Hit::Link(i));
+    }
+}
+
+/// A Detail popup for `lines`, with the files they refer to listed under them. `file` is the
+/// file it shows, if any: relative includes start from its directory.
+fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCode)>, file: Option<String>) -> Dialog {
+    let text: String = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect();
+    // a title that is a path is the file shown: its directory is where relative includes start
+    let own = file.clone().or_else(|| title.starts_with('/').then(|| title.clone()));
+    let base = own.as_deref().and_then(|p| p.rsplit_once('/')).map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
+    let links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
+    let mut pane = TextPane::default();
+    pane.set(lines);
+    Dialog::Detail { title, pane, actions, links, sel: None, file }
+}
+
+/// A popup showing a file: its size, mode, owner and age, then its text with line numbers,
+/// and the files it refers to in turn.
+fn file_detail(path: &str) -> Result<Dialog, String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(2 << 20)]).into_owned();
+    let owner = crate::sys::proc::user_names().get(&m.uid()).cloned().unwrap_or_else(|| m.uid().to_string());
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{}  ", crate::util::fmt_bytes(m.len())), fg(FG)),
+        Span::styled(format!("mode {:04o}  owner {owner}  modified {}", m.mode() & 0o7777, crate::util::fmt_local(m.mtime())), fg(MUTED)),
+    ])];
+    if bytes.len() > 2 << 20 {
+        lines.push(Line::from(Span::styled("only the first 2 MiB is shown", fg(YELLOW))));
+    }
+    lines.push(Line::from(""));
+    let all: Vec<&str> = text.lines().collect();
+    let w = all.len().to_string().len();
+    for (i, l) in all.iter().take(20_000).enumerate() {
+        lines.push(Line::from(vec![Span::styled(format!("{:>w$} │ ", i + 1), fg(DIM)), Span::styled(crate::util::sanitize(l), fg(FG))]));
+    }
+    if all.len() > 20_000 {
+        lines.push(Line::from(Span::styled(format!("… {} more lines", all.len() - 20_000), fg(MUTED))));
+    }
+    // the links come from the file's own text (the numbered lines would read as paths too)
+    let base = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
+    let links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+    let mut pane = TextPane::default();
+    pane.set(lines);
+    Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()) })
+}
+
 fn fit(r: Rect, lines: &[Line]) -> Rect {
     let w = r.width.saturating_sub(8).max(1) as usize;
     let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(w)).sum();

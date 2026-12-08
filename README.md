@@ -168,25 +168,25 @@ The design principles that follow from that:
 ## What you get
 
 Twelve fixed sections plus one section per piece of server software found on the host. Jump
-with the number keys or a click, cycle with `Tab`, step through a section's tabs with ← and →,
+with the number keys or a click, cycle with `Tab`, move between the sidebar and the content with ← and →,
 filter any list in its toolbar (or with `/`), sort by clicking a column header, `?` for help.
 Everything on screen is clickable: tabs, rows (a double click opens one), column headers,
 toggles, the hint bar's keys and every dialog button.
 
 | Key | Section | What you see | What you can do |
 |---|---|---|---|
-| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, who is logged in now (terminal, address, idle time, what runs in the foreground), recent logins, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors | set host name, time zone, NTP; click a line to open its section |
-| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors) | TERM, KILL, HUP; "Suspicious only" |
-| 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, a unit's newest journal entries |
+| 1 | Dashboard | host, OS, uptime, load, CPU per core, memory, pressure stall (PSI), throughput, disks, temperatures (CPU, NVMe, SATA) and SMART health, pending updates, who is logged in now (terminal, address, idle time, what runs in the foreground), recent logins, failed SSH logins, failed units, hardening score, recent changes (ctrlpanel's and the package manager's), recent journal errors | set host name, time zone, NTP; reboot or power off now or at a time (a scheduled one is cancelled by rolling it back); see whether a reboot is required and restart the services still running replaced libraries; click a line to open its section |
+| 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors) | TERM, KILL, HUP, freeze and resume, any signal; set priority (nice), scheduling policy, I/O class, CPU affinity, OOM adjustment and the open-files limit, each undone by the old value; open the scripts and files it refers to; "Suspicious only" |
+| 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters |
 | 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much | Enter for a file's rules and rotation |
 | 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept) |
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab` | add or remove fstab entries (checked with `findmnt --verify`), mount, swap |
-| 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins | add, delete, lock, unlock, set groups and shell |
+| 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions |
 | 9 | Packages | pending updates (security flagged), installed packages, search | refresh, upgrade, security-only upgrade, install, remove |
 | 0 | Security | 99 hardening checks with evidence, rationale, risk and references; the change history as a second tab | fix one, fix a reviewed selection, roll back any change |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree | block or unblock a module, turn `/etc/ld.so.preload` off |
-| = | Clean-up | what each task would free, with candidates | run a task with the distribution's own tool |
+| = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
 | + | Tuning | common kernel settings with the value now, the default and what each does; suggestions for this machine, each citing the software's own advice; profiles (tuned's, kernel defaults, your own) | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
@@ -495,6 +495,55 @@ with `--dry-run` in a pseudo-terminal rather than the test containers.
 
 ![The eight colour themes](ctrlpanel-rs/screenshots/themes.png)
 
+### Going deep into a running process
+
+Enter on a process opens everything the kernel says about it, in one scrolling popup: identity
+and memory, the cgroup and every namespace compared with PID 1, seccomp and NoNewPrivs,
+capabilities, its sockets, open files and the names of its environment variables, then how it
+is scheduled and limited. Under the text, **Files it refers to** lists the scripts and
+configuration files it names. Tab and Enter (or a click) open one on top, that file lists the
+files *it* refers to (here the script's `. /etc/default/backup`), and Esc walks back one level
+at a time. `p` changes the process's priority, policy, I/O class, CPUs, OOM adjustment and
+open-files limit; each change is previewed and records the old value as its undo. These
+captures come from `--dry-run` in a pseudo-terminal, with a demo script running as a test
+account.
+
+<table>
+<tr>
+<td width="34%" rowspan="3"><img src="ctrlpanel-rs/screenshots/v07/19-process-details-full.png" alt="Every detail of one process"><br><b>All of it.</b> One process's details on a 160-row terminal, top to bottom.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/03-processes.png" alt="Processes"><br><b>Processes,</b> filtered to one account.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/05-linked-files.png" alt="Files it refers to"><br><b>Files it refers to,</b> with the process's actions as buttons.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/v07/06-linked-file-open.png" alt="A file opened from the list"><br><b>One level down.</b> The script, numbered, with what it sources; <code>e</code> edits it.</td>
+<td><img src="ctrlpanel-rs/screenshots/v07/07-process-control.png" alt="Process control"><br><b>Process control</b> (<code>p</code>): nice, policy, I/O class, CPUs, OOM adjust, open files.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/v07/04-process-details.png" alt="Process details"><br><b>The popup</b> as it opens on an ordinary terminal.</td>
+<td><img src="ctrlpanel-rs/screenshots/v07/20-horizontal-scroll.png" alt="Horizontal scroll"><br><b>Wide tables scroll sideways</b> by whole columns (→, Shift-wheel, the bottom bar).</td>
+</tr>
+</table>
+
+### Tuning, clean-up and accounts
+
+<table>
+<tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/11-tuning-settings.png" alt="Tuning settings"><br><b>Tuning, settings.</b> 66 kernel and sysfs settings with their defaults and what each does.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/12-tuning-suggestions.png" alt="Tuning suggestions"><br><b>Tuning, suggestions,</b> from what runs here and the hardware.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/13-tuning-profiles.png" alt="Tuning profiles"><br><b>Tuning, profiles.</b> 15 built in, yours saved beside them.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/v07/10-kernel-sysctl.png" alt="sysctl"><br><b>Kernel, sysctl.</b> Now, the default, at boot, who set it, and what it does.</td>
+<td><img src="ctrlpanel-rs/screenshots/v07/14-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> 15 tasks, each measured before anything runs.</td>
+<td><img src="ctrlpanel-rs/screenshots/v07/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/v07/16-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
+<td><img src="ctrlpanel-rs/screenshots/v07/17-password-aging.png" alt="Password aging"><br><b>Users, password aging</b> (<code>e</code>), prefilled from <code>/etc/shadow</code>.</td>
+<td></td>
+</tr>
+</table>
+
 ### Seeing the system
 
 <table>
@@ -685,6 +734,12 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
 | Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |
 | Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |
+| `→` `←` in a wide table (or Shift-wheel, or drag the bar on its bottom edge) | scroll its columns; `←` at the first column goes to the sidebar |
+| In a popup: `Tab`, `Enter`, `Esc` | pick a file it refers to, open it on top, go back one level (`q` closes them all) |
+| Dashboard: `b`, `r` | reboot or power off (now or scheduled), restart what needs it |
+| Processes: `p`, `z`/`c`, `s` | priority, CPUs and limits; freeze and resume; send any signal |
+| Services: `u`, `o` | edit the unit file, or its override drop-in |
+| Users: `p`, `e`, `F`; SSH keys: `n`, `x`, `f` | password, aging and expiry, reset failed logins; add, remove a key, fix permissions |
 
 ## Platform support
 

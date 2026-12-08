@@ -148,6 +148,52 @@ impl Services {
     }
 }
 
+impl Services {
+    /// Edit the selected unit, as `systemctl edit` does. `drop_in`: its override file,
+    /// /etc/systemd/system/UNIT.d/override.conf (new: commented with the unit file, for
+    /// reference). Otherwise the unit file itself: one in /etc in place; a vendor one as a full
+    /// copy in /etc/systemd/system, which then takes its place (`systemctl edit --full`;
+    /// systemd.unit(5), unit load path). Saving reloads systemd and offers a restart.
+    fn edit_unit(&self, drop_in: bool) -> Act {
+        let Some(u) = self.selected_unit() else { return Act::None };
+        if !systemd::valid_unit(&u) || u.contains("@.") {
+            return Act::warn("a template unit is edited through one of its instances");
+        }
+        let frag = crate::util::run(&["systemctl", "show", "-p", "FragmentPath", "--value", "--", &u]).out.trim().to_string();
+        let root = crate::fsys::Root::default();
+        let vendor = if frag.is_empty() { String::new() } else { root.read(&frag).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default() };
+        if drop_in {
+            let path = format!("/etc/systemd/system/{u}.d/override.conf");
+            if root.exists(&path) {
+                return Act::Edit { path, initial: None };
+            }
+            let section = match u.rsplit('.').next() {
+                Some("socket") => "Socket",
+                Some("timer") => "Timer",
+                Some("mount") => "Mount",
+                Some("path") => "Path",
+                _ => "Service",
+            };
+            let mut t = format!("# Override for {u}: settings here win over the unit file (systemd.unit(5), drop-ins).\n# A list setting such as ExecStart= adds to the original: clear it first with an empty ExecStart=\n\n[{section}]\n\n");
+            if !vendor.is_empty() {
+                t.push_str(&format!("# {frag}, for reference:\n"));
+                for l in vendor.lines() {
+                    t.push_str(&format!("#   {l}\n"));
+                }
+            }
+            return Act::Edit { path, initial: Some(t) };
+        }
+        if frag.is_empty() {
+            return Act::warn(format!("{u} has no unit file (it is generated or transient): use o for an override"));
+        }
+        if frag.starts_with("/etc/") {
+            return Act::Edit { path: frag, initial: None };
+        }
+        // a copy in /etc takes the vendor file's place; a package update no longer changes it
+        Act::Edit { path: format!("/etc/systemd/system/{u}"), initial: Some(vendor) }
+    }
+}
+
 /// The word with its first letter in upper case.
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
@@ -237,6 +283,8 @@ impl View for Services {
             KeyCode::Char('x') if self.sub != 1 => self.action("stop"),
             KeyCode::Char('r') if self.sub != 1 => self.action("restart"),
             KeyCode::Char('e') => self.action("enable"),
+            KeyCode::Char('u') => self.edit_unit(false),
+            KeyCode::Char('o') => self.edit_unit(true),
             KeyCode::Char('d') => self.action("disable"),
             KeyCode::Char('l') => {
                 // for a timer, the logs of the unit it activates
@@ -284,9 +332,18 @@ impl View for Services {
         vec![Chip::new("Failed only", KeyCode::Char('f'), self.failed_only)]
     }
 
+    /// A unit file or override written: systemd reloads, then a restart is offered.
+    fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
+        let mut p = crate::sys::confedit::plan(path, &content, existed);
+        if !existed && !path.ends_with("override.conf") {
+            p.notes.push("a full copy in /etc/systemd/system replaces the packaged unit: package updates to it no longer apply until you remove the copy".into());
+        }
+        Act::Confirm(p)
+    }
+
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("l", "logs"), ("f", "failed")]
+        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("u", "edit unit"), ("o", "override"), ("l", "logs"), ("f", "failed")]
     }
 
     /// The current table, for the / filter.

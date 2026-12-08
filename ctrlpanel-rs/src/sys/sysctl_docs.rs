@@ -9,8 +9,12 @@ use std::sync::OnceLock;
 /// `KEY<TAB>DESCRIPTION<TAB>URL` lines, sorted by key.
 const DATA: &str = include_str!("../data/sysctl-descriptions.tsv");
 
-fn table() -> &'static (HashMap<&'static str, (&'static str, &'static str)>, Vec<(&'static str, &'static str, &'static str)>) {
-    static T: OnceLock<(HashMap<&'static str, (&'static str, &'static str)>, Vec<(&'static str, &'static str, &'static str)>)> = OnceLock::new();
+/// The descriptions by exact key, and the wildcard entries (prefix, suffix, text) in order.
+type Table = (HashMap<&'static str, (&'static str, &'static str)>, Vec<(&'static str, &'static str, &'static str)>);
+
+/// The parsed table, built on first use.
+fn table() -> &'static Table {
+    static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| {
         let mut exact = HashMap::new();
         let mut wild = Vec::new();

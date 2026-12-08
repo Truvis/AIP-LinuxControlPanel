@@ -13,7 +13,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Gauge, Paragraph, Sparkline};
 
-use crate::app::{Act, Level, Loader, Shared, View};
+use crate::app::{Act, Field, Level, Loader, Shared, View};
 use crate::engine::{Plan, Record, Step};
 use crate::sys::hw::{self, Smart, Temp};
 use crate::sys::packages::{self, Change};
@@ -48,6 +48,8 @@ struct Info {
     sessions: Vec<crate::sys::users::Session>,
     /// The newest logins (last), newest first.
     recent_logins: Vec<String>,
+    /// A reboot or power off that is scheduled: what, and when (epoch seconds).
+    scheduled: Option<(String, u64)>,
 }
 
 /// The slowest facts, loaded on the first visit and every 30 minutes: SMART (smartctl opens
@@ -103,6 +105,10 @@ pub struct Dashboard {
     changes: Vec<Record>,
     /// The memory gauge as drawn, easing toward the real figure.
     mem_shown: f64,
+    /// What needs a reboot or a service restart, read every 5 minutes and after a change.
+    needs: Option<crate::sys::power::Needs>,
+    /// Reads `needs` on a background thread (it reads every process's maps).
+    needs_loader: Loader<crate::sys::power::Needs>,
 }
 
 /// The newest `w` samples, padded on the left so the graph grows from the right edge.
@@ -299,6 +305,29 @@ impl Dashboard {
     }
 }
 
+impl Dashboard {
+    /// The power form: reboot or power off, now, in some minutes or at a time, with a message;
+    /// or cancel what is scheduled.
+    fn power_form(&self) -> Act {
+        let why = self.needs.as_ref().and_then(|n| n.reboot.clone()).map(|w| format!("needed: {w}")).unwrap_or_else(|| "no reboot is needed now".into());
+        let scheduled = self.info.as_ref().and_then(|i| i.scheduled.clone());
+        let mut actions = vec!["reboot", "power off"];
+        if scheduled.is_some() {
+            actions.push("cancel scheduled");
+        }
+        let fields = vec![
+            Field::choice("Action", "reboot", &actions, &match &scheduled {
+                Some((k, at)) => format!("{k} scheduled for {}; {why}", crate::util::fmt_local(*at as i64)),
+                None => why,
+            }),
+            Field::choice("When", "in 5 minutes", &["now", "in 5 minutes", "in 15 minutes", "in 1 hour", "at a time"], "scheduled: logged-in users are warned, and it can be cancelled until then"),
+            Field { show_if: Some((1, "at a time".into())), ..Field::new("Time", "02:00", "HH:MM, 24-hour, local time: the next time it comes round") },
+            Field::new("Message", "", "shown to logged-in users (optional)"),
+        ];
+        Act::Form { title: "Reboot or power off".into(), fields, tag: "power" }
+    }
+}
+
 impl View for Dashboard {
     /// The section's name.
     fn name(&self) -> &'static str {
@@ -323,7 +352,11 @@ impl View for Dashboard {
             sessions: crate::sys::users::sessions(),
             // last's own lines, without the reboot pseudo-user and the closing "wtmp begins" line
             recent_logins: crate::sys::users::last_logins().into_iter().filter(|l| !l.starts_with("reboot") && !l.contains("wtmp begins") && !l.trim().is_empty()).take(20).collect(),
+            scheduled: crate::sys::power::scheduled(),
         });
+        if (self.needs.is_none() || self.ticks.is_multiple_of(300)) && !self.needs_loader.busy() {
+            self.needs_loader.start(move || crate::sys::power::needs(fam));
+        }
     }
 
     /// Pick up the slower facts, and share the failed-unit count with the sidebar.
@@ -341,6 +374,15 @@ impl View for Dashboard {
         if let Some(s) = self.slow_loader.poll() {
             self.slow = Some(s);
         }
+        if let Some(n) = self.needs_loader.poll() {
+            self.needs = Some(n);
+        }
+    }
+
+    /// A change finished (a restart, an update): look again at what needs a restart.
+    fn applied(&mut self, sh: &Shared) {
+        self.needs = None;
+        self.activate(sh);
     }
 
     /// Sample every second; reload the slower facts every 30 seconds.
@@ -368,7 +410,19 @@ impl View for Dashboard {
         let i = self.info.as_ref();
         lines.push(kv("Host", i.map(|i| i.hostname.clone()).unwrap_or_default(), FG));
         lines.push(kv("OS", format!("{} ({})", sh.distro.name, sh.distro.family.label()), FG));
-        lines.push(kv("Kernel", read_trim("/proc/sys/kernel/osrelease"), FG));
+        // the kernel, and whether a reboot or a restart is due (a click, or r, deals with it)
+        let mut kl = vec![Span::styled(format!("{:<14}", "Kernel"), fg(MUTED)), Span::styled(read_trim("/proc/sys/kernel/osrelease"), fg(FG))];
+        if let Some((kind, at)) = i.and_then(|i| i.scheduled.clone()) {
+            kl.push(Span::styled(format!("  {kind} at {}", crate::util::fmt_local(at as i64).get(11..).unwrap_or("")), fg(PURPLE)));
+        } else if let Some(n) = &self.needs {
+            if n.reboot.is_some() {
+                kl.push(Span::styled("  reboot required", fg(YELLOW)));
+            } else if !n.services.is_empty() {
+                kl.push(Span::styled(format!("  {} service{} need a restart", n.services.len(), if n.services.len() == 1 { "" } else { "s" }), fg(YELLOW)));
+            }
+        }
+        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Key(KeyCode::Char('r')));
+        lines.push(Line::from(kl));
         lines.push(kv("Uptime", format!("{}   load {:.2} {:.2} {:.2}", fmt_duration(proc::uptime_secs()), self.load.0, self.load.1, self.load.2), FG));
         if let Some(i) = i {
             lines.push(kv("Platform", match i.virt.as_str() { "none" => "bare metal".into(), "" => "unknown (systemd-detect-virt isn't available)".into(), v => v.to_string() }, FG));
@@ -531,8 +585,50 @@ impl View for Dashboard {
                 let (to, back) = if on { ("false", "true") } else { ("true", "false") };
                 Act::Confirm(Plan::new(format!("Turn NTP time synchronization {}", if on { "off" } else { "on" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
             }
+            KeyCode::Char('b') => self.power_form(),
+            KeyCode::Char('r') => {
+                let Some(n) = &self.needs else { return Act::Status("still checking what needs a restart".into(), Level::Info) };
+                if !n.services.is_empty() {
+                    return Act::Confirm(crate::sys::power::restart_plan(&n.services));
+                }
+                if let Some(why) = &n.reboot {
+                    return Act::Status(format!("a reboot is needed ({why}): b schedules one"), Level::Warn);
+                }
+                if let Some((kind, at)) = self.info.as_ref().and_then(|i| i.scheduled.clone()) {
+                    return Act::Status(format!("{kind} scheduled for {}: b cancels it", crate::util::fmt_local(at as i64)), Level::Info);
+                }
+                let s = if n.sessions > 0 { format!("no service needs a restart ({} process{} in login sessions run replaced files: log in again)", n.sessions, if n.sessions == 1 { "" } else { "es" }) } else { "nothing needs a reboot or a restart".into() };
+                Act::Status(s, Level::Ok)
+            }
             _ => Act::None,
         }
+    }
+
+    /// The power form's values.
+    fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        use crate::sys::power::{self, When};
+        if tag != "power" {
+            return Ok(Act::None);
+        }
+        let get = |i: usize| v.get(i).cloned().unwrap_or_default();
+        if get(0) == "cancel scheduled" {
+            return Ok(Act::Confirm(Plan::new("Cancel the scheduled shutdown", "power").step(Step::run(&["shutdown", "-c"]))));
+        }
+        let when = match get(1).as_str() {
+            "now" => When::Now,
+            "in 5 minutes" => When::In(5),
+            "in 15 minutes" => When::In(15),
+            "in 1 hour" => When::In(60),
+            _ => {
+                let (h, m) = power::parse_clock(&get(2)).ok_or("the time is HH:MM, such as 02:30")?;
+                When::At(h, m)
+            }
+        };
+        let now = crate::util::fmt_local(crate::util::now_epoch() as i64);
+        let local = power::parse_clock(now.get(11..16).unwrap_or("00:00")).unwrap_or((0, 0));
+        let sessions = self.info.as_ref().map_or(0, |i| i.sessions.len());
+        let remote = std::env::var_os("SSH_CONNECTION").is_some();
+        Ok(Act::Confirm(power::plan(get(0) == "reboot", &when, &get(3), local, sessions, remote)))
     }
 
     /// Check the host name or time zone typed, and offer the change (the undo sets the old one).
@@ -562,6 +658,6 @@ impl View for Dashboard {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off")]
+        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("b", "reboot / power off"), ("r", "restart what needs it")]
     }
 }

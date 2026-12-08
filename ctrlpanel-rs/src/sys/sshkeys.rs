@@ -1,0 +1,277 @@
+//! The public keys that may log in to each account (~/.ssh/authorized_keys): listing them with
+//! their fingerprints, adding one, removing one, and fixing the permissions sshd insists on.
+//!
+//! | What | How | Reference |
+//! |---|---|---|
+//! | a key line | `[options] type base64 [comment]` | sshd(8), AUTHORIZED_KEYS FILE FORMAT |
+//! | its fingerprint | SHA256 of the decoded key, base64 without padding, as `ssh-keygen -l` prints it | ssh-keygen(1) -E sha256 (the default) |
+//! | permissions | sshd refuses keys in a file or ~/.ssh writable by others (StrictModes yes) | sshd_config(5), StrictModes |
+//! | the key this session used | sshd logs `Accepted publickey for USER from ADDR port PORT ssh2: TYPE SHA256:...`; $SSH_CONNECTION names ADDR and PORT | sshd(8), ssh(1) ENVIRONMENT |
+
+use crate::engine::{Plan, Step};
+
+/// The key types sshd accepts in authorized_keys (sshd(8), AUTHORIZED_KEYS FILE FORMAT).
+const TYPES: [&str; 12] = [
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-dss",
+    "ssh-ed25519-cert-v01@openssh.com",
+    "ssh-rsa-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "sk-ssh-ed25519-cert-v01@openssh.com",
+];
+
+/// One key of an authorized_keys file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key {
+    /// The options before the key (from="...", command="..."), empty for none.
+    pub options: String,
+    /// ssh-ed25519, ssh-rsa...
+    pub kind: String,
+    /// "SHA256:..." as ssh-keygen -l prints it.
+    pub fingerprint: String,
+    /// The comment after the key (often user@host).
+    pub comment: String,
+    /// The line as it is in the file.
+    pub line: String,
+}
+
+/// Standard base64 (RFC 4648 section 4), padding optional.
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for chunk in s.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let mut n = 0u32;
+        for (i, c) in chunk.iter().enumerate() {
+            n |= val(*c)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Standard base64 without padding (how OpenSSH prints SHA256 fingerprints).
+pub fn b64_encode(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..chunk.len() + 1 {
+            s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    s
+}
+
+/// A line of authorized_keys as a key, or why it isn't one. The key type is found as the
+/// first word that is one (options may come before it), its data must decode, and the type
+/// written inside the data must match.
+pub fn parse_line(line: &str) -> Result<Key, String> {
+    let line = line.trim();
+    if line.contains("PRIVATE KEY") {
+        return Err("that is a private key: paste the public key (the .pub file) instead, and keep the private one secret".into());
+    }
+    // options may hold quoted spaces: find the type among the space-separated words
+    let words: Vec<&str> = line.split(' ').collect();
+    let at = words.iter().position(|w| TYPES.contains(w)).ok_or("not a public key line: it starts with a type such as ssh-ed25519 or ssh-rsa, then the key")?;
+    let kind = words[at];
+    let data = words.get(at + 1).copied().unwrap_or("");
+    let blob = b64_decode(data).filter(|b| b.len() > 4).ok_or("the key data after the type isn't valid base64")?;
+    let n = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    if blob.get(4..4 + n) != Some(kind.as_bytes()) {
+        return Err(format!("the key data isn't a {kind} key (it was cut short or mixed up)"));
+    }
+    let digest = sha2_digest(&blob);
+    Ok(Key { options: words[..at].join(" "), kind: kind.into(), fingerprint: format!("SHA256:{}", b64_encode(&digest)), comment: words.get(at + 2..).map(|w| w.join(" ")).unwrap_or_default(), line: line.to_string() })
+}
+
+/// SHA-256 of `data`, as bytes.
+fn sha2_digest(data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).to_vec()
+}
+
+/// The keys of a file's text: every line that parses (comments and blanks skipped).
+pub fn keys(text: &str) -> Vec<Key> {
+    text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).filter_map(|l| parse_line(l).ok()).collect()
+}
+
+/// The fingerprint the SSH session this panel runs in logged in with, if it used a key: the
+/// sshd log line for the address and port in $SSH_CONNECTION.
+pub fn session_key() -> Option<String> {
+    let conn = std::env::var("SSH_CONNECTION").ok()?;
+    let mut w = conn.split_whitespace();
+    let (addr, port) = (w.next()?.to_string(), w.next()?.to_string());
+    let o = crate::util::run(&["journalctl", "-q", "--no-pager", "-o", "cat", "-t", "sshd", "-t", "sshd-session", "-n", "20000"]);
+    session_key_in(&o.out, &addr, &port)
+}
+
+/// [`session_key`] on log text.
+pub fn session_key_in(log: &str, addr: &str, port: &str) -> Option<String> {
+    let needle = format!(" from {addr} port {port} ");
+    log.lines().rev().filter(|l| l.starts_with("Accepted publickey") && l.contains(&needle)).find_map(|l| l.split_whitespace().find(|w| w.starts_with("SHA256:")).map(str::to_string))
+}
+
+/// An account's uid, primary gid and home, from the password database.
+pub fn owner(user: &str) -> Option<(u32, u32, String)> {
+    let c = std::ffi::CString::new(user).ok()?;
+    // SAFETY: getpwnam returns a pointer into static storage or null; it is read at once.
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    if pw.is_null() {
+        return None;
+    }
+    // SAFETY: pw is non-null and points to a valid passwd record.
+    let (uid, gid, dir) = unsafe { ((*pw).pw_uid, (*pw).pw_gid, std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()) };
+    Some((uid, gid, dir))
+}
+
+/// Where `user`'s keys go: ~/.ssh/authorized_keys.
+pub fn path_for(home: &str) -> String {
+    format!("{}/.ssh/authorized_keys", home.trim_end_matches('/'))
+}
+
+/// The plan that adds `line` to `user`'s authorized_keys (`existing` is the file's text, None
+/// when it doesn't exist): ~/.ssh made 0700 if missing, the file written 0600, both owned by
+/// the account.
+pub fn add_plan(user: &str, uid: u32, gid: u32, home: &str, existing: Option<&str>, line: &str) -> Result<Plan, String> {
+    let k = parse_line(line)?;
+    let text = existing.unwrap_or("");
+    if keys(text).iter().any(|x| x.fingerprint == k.fingerprint) {
+        return Err(format!("{user} already has this key ({})", k.fingerprint));
+    }
+    let dir = format!("{}/.ssh", home.trim_end_matches('/'));
+    let path = path_for(home);
+    let mut p = Plan::new(format!("Let a {} key log in as {user}", k.kind), "users");
+    if !std::path::Path::new(&dir).exists() {
+        p.steps.push(Step::Mkdir { path: dir.clone(), mode: 0o700 });
+        p.steps.push(Step::Chown { path: dir.clone(), uid, gid });
+    }
+    let mut new = text.to_string();
+    if !new.is_empty() && !new.ends_with('\n') {
+        new.push('\n');
+    }
+    new.push_str(&k.line);
+    new.push('\n');
+    p.steps.push(Step::Write { path: path.clone(), content: new, mode: 0o600 });
+    if existing.is_none() {
+        p.steps.push(Step::Chown { path: path.clone(), uid, gid });
+    }
+    p.notes.push(format!("fingerprint {}{}", k.fingerprint, if k.comment.is_empty() { String::new() } else { format!(" ({})", k.comment) }));
+    if !k.options.is_empty() {
+        p.notes.push(format!("with options: {}", k.options));
+    }
+    p.notes.push("sshd reads the file at each login: nothing restarts".into());
+    Ok(p)
+}
+
+/// The plan that removes the key with `fingerprint` from `path`. Refused for the key this
+/// session logged in with (`session`).
+pub fn remove_plan(user: &str, path: &str, text: &str, fingerprint: &str, session: Option<&str>) -> Result<Plan, String> {
+    if session == Some(fingerprint) {
+        return Err("this is the key your SSH session logged in with: removing it could lock you out (log in with another key first)".into());
+    }
+    let mut removed = 0;
+    let kept: String = text
+        .lines()
+        .filter(|l| {
+            let gone = parse_line(l).is_ok_and(|k| k.fingerprint == fingerprint);
+            removed += usize::from(gone);
+            !gone
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if removed == 0 {
+        return Err("that key is no longer in the file".into());
+    }
+    let left = keys(&kept).len();
+    let mut p = Plan::new(format!("Stop key {} logging in as {user}", crate::util::ellipsize(fingerprint, 24)), "users").step(Step::Write { path: path.to_string(), content: kept, mode: 0o600 });
+    if left == 0 {
+        p.notes.push(format!("{user} has no other key here: logins by key stop until one is added"));
+    }
+    Ok(p)
+}
+
+/// The plan that gives ~/.ssh and authorized_keys the owner and modes sshd's StrictModes wants.
+pub fn fix_plan(user: &str, uid: u32, gid: u32, home: &str) -> Plan {
+    let dir = format!("{}/.ssh", home.trim_end_matches('/'));
+    let path = path_for(home);
+    Plan::new(format!("Fix the SSH key permissions of {user}"), "users")
+        .step(Step::Chown { path: dir.clone(), uid, gid })
+        .step(Step::Chmod { path: dir, mode: 0o700 })
+        .step(Step::Chown { path: path.clone(), uid, gid })
+        .step(Step::Chmod { path, mode: 0o600 })
+        .note("sshd ignores keys in a file or ~/.ssh that others can write (StrictModes)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a real ed25519 public key, generated for this test (its private half was thrown away);
+    // the fingerprint was computed apart, with Python's hashlib, the way ssh-keygen -l does
+    const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEmhJIweP+oCIdLjx5WLQ0Ye+9HbSP/gRjIDk3UWUQH9 admin@laptop";
+    const ED_FP: &str = "SHA256:0CplZWvh7mY5pho5XIPHnxfjxJ2vmwxQAdz5yP/YfjM";
+
+    /// Parsing, fingerprints and refusals.
+    #[test]
+    fn parses_keys() {
+        let k = parse_line(ED).unwrap();
+        assert_eq!((k.kind.as_str(), k.comment.as_str(), k.options.as_str()), ("ssh-ed25519", "admin@laptop", ""));
+        assert_eq!(k.fingerprint, ED_FP);
+        let o = parse_line(&format!("from=\"10.0.0.0/8\",no-pty {ED}")).unwrap();
+        assert_eq!((o.options.as_str(), o.fingerprint.as_str()), ("from=\"10.0.0.0/8\",no-pty", k.fingerprint.as_str()));
+        assert!(parse_line("-----BEGIN OPENSSH PRIVATE KEY-----").unwrap_err().contains("private"));
+        // an ed25519 key labelled ssh-rsa
+        assert!(parse_line("ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIEmhJIweP+oCIdLjx5WLQ0Ye+9HbSP/gRjIDk3UWUQH9").is_err());
+        assert!(parse_line("hello world").is_err());
+        assert_eq!(b64_encode(b"hello"), "aGVsbG8");
+        assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
+    }
+
+    /// The session's key from the sshd log.
+    #[test]
+    fn finds_the_session_key() {
+        let log = "Accepted publickey for root from 10.0.0.5 port 50000 ssh2: ED25519 SHA256:old\nAccepted publickey for root from 10.0.0.5 port 50022 ssh2: ED25519 SHA256:abc\n";
+        assert_eq!(session_key_in(log, "10.0.0.5", "50022"), Some("SHA256:abc".into()));
+        assert_eq!(session_key_in(log, "10.0.0.6", "50022"), None);
+    }
+
+    /// Adding, a duplicate, removing, and the lockout refusal.
+    #[test]
+    fn plans() {
+        let p = add_plan("ann", 1000, 1000, "/nonexistent/ann", None, ED).unwrap();
+        assert!(matches!(&p.steps[0], Step::Mkdir { path, mode: 0o700 } if path == "/nonexistent/ann/.ssh"));
+        assert!(p.steps.iter().any(|s| matches!(s, Step::Write { path, mode: 0o600, .. } if path == "/nonexistent/ann/.ssh/authorized_keys")));
+        let text = format!("# keys\n{ED}\n");
+        assert!(add_plan("ann", 1000, 1000, "/home/ann", Some(&text), ED).unwrap_err().contains("already"));
+        let fp = parse_line(ED).unwrap().fingerprint;
+        let p = remove_plan("ann", "/home/ann/.ssh/authorized_keys", &text, &fp, None).unwrap();
+        assert!(matches!(&p.steps[0], Step::Write { content, .. } if content == "# keys\n"));
+        assert!(p.notes.iter().any(|n| n.contains("no other key")));
+        assert!(remove_plan("ann", "/x", &text, &fp, Some(&fp)).unwrap_err().contains("lock you out"));
+    }
+}

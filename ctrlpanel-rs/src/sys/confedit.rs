@@ -106,7 +106,83 @@ pub fn plan(path: &str, content: &str, existed: bool) -> Plan {
     if !h.note.is_empty() {
         p.notes.push(h.note);
     }
+    // the services that read this file and run now: offered a restart once the edit is in
+    let users = units_reading(path, &UNIT_DIRS, |d| std::fs::read_dir(d).ok().map(|it| it.flatten().map(|e| e.path().to_string_lossy().into_owned()).collect()).unwrap_or_default(), |f| std::fs::read_to_string(f).ok());
+    p.restart = running(&users);
+    if !p.restart.is_empty() {
+        p.notes.push(format!("{} use{} this file and {} running: once it is saved you are asked whether to restart {}", p.restart.join(", "), if p.restart.len() == 1 { "s" } else { "" }, if p.restart.len() == 1 { "is" } else { "are" }, if p.restart.len() == 1 { "it" } else { "them" }));
+    } else if !users.is_empty() {
+        p.notes.push(format!("{} use{} this file but {} not running: the change applies when {} start{}", users.join(", "), if users.len() == 1 { "s" } else { "" }, if users.len() == 1 { "is" } else { "are" }, if users.len() == 1 { "it" } else { "they" }, if users.len() == 1 { "s" } else { "" }));
+    }
     p
+}
+
+/// Where unit files live, the administrator's first (systemd.unit(5), "Unit File Load Path").
+pub const UNIT_DIRS: [&str; 5] = ["/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"];
+
+/// The kinds of unit a restart means something for.
+const RESTARTABLE: [&str; 3] = ["service", "socket", "timer"];
+
+/// The units that read `path`: the unit itself when `path` is a unit file or one of its drop-ins
+/// (NAME.service, NAME.service.d/x.conf), otherwise every unit whose file or drop-ins name the
+/// path as a whole word (ExecStart=, EnvironmentFile=, ConfigurationDirectory... a script or a
+/// config file it passes on the command line). `list` lists a directory's entries as full paths,
+/// `read` reads a file; both are parameters so tests need no real systemd.
+pub fn units_reading(path: &str, dirs: &[&str], list: impl Fn(&str) -> Vec<String>, read: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let unit_of = |name: &str| -> Option<String> {
+        let (_, kind) = name.rsplit_once('.')?;
+        RESTARTABLE.contains(&kind).then(|| name.to_string())
+    };
+    for d in dirs {
+        if let Some(rest) = path.strip_prefix(&format!("{d}/")) {
+            // NAME.service, or NAME.service.d/override.conf
+            let first = rest.split('/').next().unwrap_or("");
+            let name = first.strip_suffix(".d").unwrap_or(first);
+            if rest.contains('/') == first.ends_with(".d") {
+                // a template's instances (foo@.service) can't be restarted by that name
+                return unit_of(name).filter(|n| !n.contains("@.")).into_iter().collect();
+            }
+        }
+    }
+    let mentions = |text: &str| {
+        text.match_indices(path).any(|(i, _)| {
+            let before = text[..i].chars().next_back();
+            let after = text[i + path.len()..].chars().next();
+            // "-" may come before: EnvironmentFile=-/etc/default/x (a missing file is no error)
+            !before.is_some_and(|c| c.is_alphanumeric() || "/._".contains(c)) && !after.is_some_and(|c| c.is_alphanumeric() || "/._-".contains(c))
+        })
+    };
+    let mut out: Vec<String> = Vec::new();
+    for d in dirs {
+        for f in list(d) {
+            let name = f.rsplit('/').next().unwrap_or("").to_string();
+            // drop-in directories: NAME.service.d/*.conf
+            let (unit, files) = if let Some(n) = name.strip_suffix(".d") {
+                (n.to_string(), list(&f).into_iter().filter(|x| x.ends_with(".conf")).collect())
+            } else {
+                (name.clone(), vec![f.clone()])
+            };
+            let Some(unit) = unit_of(&unit).filter(|n| !n.contains("@.")) else { continue };
+            if out.contains(&unit) {
+                continue;
+            }
+            if files.iter().any(|x| read(x).is_some_and(|t| mentions(&t))) {
+                out.push(unit);
+            }
+        }
+    }
+    out
+}
+
+/// Which of `units` run now (`systemctl is-active` prints one state per unit, in order).
+pub fn running(units: &[String]) -> Vec<String> {
+    if units.is_empty() || !crate::util::which("systemctl") {
+        return Vec::new();
+    }
+    let mut argv = vec!["systemctl", "is-active", "--"];
+    argv.extend(units.iter().map(String::as_str));
+    let out = crate::util::run(&argv);
+    units.iter().zip(out.out.lines()).filter(|(_, s)| matches!(s.trim(), "active" | "reloading" | "activating")).map(|(u, _)| u.clone()).collect()
 }
 
 #[cfg(test)]
@@ -133,5 +209,36 @@ mod tests {
         let p = plan("/etc/systemd/journald.conf", "[Journal]\n", true);
         assert!(matches!(&p.steps[0], Step::Write { path, .. } if path == "/etc/systemd/journald.conf"));
         assert_eq!(p.after, [v(&["systemctl", "restart", "systemd-journald.service"])]);
+    }
+
+    /// A unit file or drop-in names its own unit; any other file, the units that mention it.
+    #[test]
+    fn units_that_read_a_file() {
+        let dirs = ["/etc/systemd/system", "/usr/lib/systemd/system"];
+        let list = |d: &str| -> Vec<String> {
+            match d {
+                "/etc/systemd/system" => vec!["/etc/systemd/system/app.service".into(), "/etc/systemd/system/web.service.d".into(), "/etc/systemd/system/multi-user.target.wants".into()],
+                "/etc/systemd/system/web.service.d" => vec!["/etc/systemd/system/web.service.d/override.conf".into()],
+                "/usr/lib/systemd/system" => vec!["/usr/lib/systemd/system/other.service".into(), "/usr/lib/systemd/system/tmpl@.service".into()],
+                _ => vec![],
+            }
+        };
+        let read = |f: &str| -> Option<String> {
+            Some(match f {
+                "/etc/systemd/system/app.service" => "[Service]\nExecStart=/usr/local/bin/app.sh --config /etc/app/app.conf\n",
+                "/etc/systemd/system/web.service.d/override.conf" => "[Service]\nEnvironmentFile=-/etc/default/web\n",
+                "/usr/lib/systemd/system/other.service" => "ExecStart=/usr/local/bin/app.sh.bak\n",
+                "/usr/lib/systemd/system/tmpl@.service" => "ExecStart=/usr/local/bin/app.sh %i\n",
+                _ => return None,
+            }.to_string())
+        };
+        assert_eq!(units_reading("/etc/systemd/system/app.service", &dirs, list, read), ["app.service"]);
+        assert_eq!(units_reading("/etc/systemd/system/web.service.d/override.conf", &dirs, list, read), ["web.service"]);
+        assert!(units_reading("/etc/systemd/system/multi-user.target", &dirs, list, read).is_empty());
+        // a whole word only: app.sh.bak isn't app.sh; a template can't be restarted by name
+        assert_eq!(units_reading("/usr/local/bin/app.sh", &dirs, list, read), ["app.service"]);
+        assert_eq!(units_reading("/etc/app/app.conf", &dirs, list, read), ["app.service"]);
+        assert_eq!(units_reading("/etc/default/web", &dirs, list, read), ["web.service"]);
+        assert!(units_reading("/etc/app", &dirs, list, read).is_empty());
     }
 }
