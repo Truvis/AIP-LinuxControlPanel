@@ -46,6 +46,10 @@ pub struct Security {
     certs: crate::views::certs::Certs,
     /// The Certificates tab is shown.
     cert_mode: bool,
+    /// The Access control tab (SELinux, AppArmor).
+    mac: crate::views::mac::MacView,
+    /// The Access control tab is shown.
+    mac_mode: bool,
 }
 
 impl Security {
@@ -66,6 +70,8 @@ impl Security {
             audited: None,
             certs: Default::default(),
             cert_mode: false,
+            mac: Default::default(),
+            mac_mode: false,
         }
     }
 
@@ -238,6 +244,7 @@ impl View for Security {
     /// with the dashboard and the sidebar.
     fn poll(&mut self, sh: &Shared) {
         self.certs.poll();
+        self.mac.poll();
         if let Some(f) = self.loader.poll() {
             self.findings = f;
             self.audited = Some(crate::util::iso_utc(crate::util::now_epoch()).replace('T', " "));
@@ -257,6 +264,10 @@ impl View for Security {
         let [top, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(5)]).areas(area);
         if self.cert_mode {
             self.certs.draw(f, area);
+            return;
+        }
+        if self.mac_mode {
+            self.mac.draw(f, area);
             return;
         }
         f.render_widget(Paragraph::new(self.summary_line()), top);
@@ -290,6 +301,9 @@ impl View for Security {
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         if self.cert_mode {
             return self.certs.key(k, sh);
+        }
+        if self.mac_mode {
+            return self.mac.key(k);
         }
         if self.history_mode {
             if self.htable.nav(k.code) {
@@ -401,6 +415,9 @@ impl View for Security {
         if self.cert_mode {
             self.certs.activate(sh);
         }
+        if self.mac_mode {
+            self.mac.activate();
+        }
         self.picked.clear();
         self.activate(sh);
     }
@@ -410,11 +427,19 @@ impl View for Security {
         if self.cert_mode {
             return self.certs.hints();
         }
+        if self.mac_mode {
+            return self.mac.hints();
+        }
         if self.history_mode {
             vec![("Enter", "roll back")]
         } else {
             vec![("f", "fix"), ("space", "select"), ("a", "select low-risk"), ("F", "fix selected"), ("u", "undo last")]
         }
+    }
+
+    /// Access control: the SELinux mode chosen.
+    fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        self.mac.form(tag, &values)
     }
 
     /// Certificates: the CA path typed for n.
@@ -424,18 +449,30 @@ impl View for Security {
 
     /// The checks, and the change history (z also switches).
     fn tabs(&self) -> &'static [&'static str] {
-        &["Checks", "Change history", "Certificates"]
+        &["Checks", "Change history", "Certificates", "Access control"]
     }
 
     /// The tab shown.
     fn tab(&self) -> usize {
-        if self.cert_mode { 2 } else { usize::from(self.history_mode) }
+        if self.mac_mode {
+            3
+        } else if self.cert_mode {
+            2
+        } else {
+            usize::from(self.history_mode)
+        }
     }
 
     /// Show the checks (0) or the change history (1), which is read afresh each time and opens
     /// on the newest change.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.cert_mode = i == 2;
+        self.mac_mode = i == 3;
+        if i == 3 {
+            self.history_mode = false;
+            self.mac.activate();
+            return Act::None;
+        }
         if i == 2 {
             self.history_mode = false;
             self.certs.activate(sh);
@@ -459,12 +496,14 @@ impl View for Security {
 
     /// Problems only (o), on the checks.
     fn chips(&self) -> Vec<Chip> {
-        if self.history_mode || self.cert_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
+        if self.history_mode || self.cert_mode || self.mac_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
     }
 
     /// The table shown, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
-        if self.cert_mode {
+        if self.mac_mode {
+            Some(&mut self.mac.table)
+        } else if self.cert_mode {
             Some(&mut self.certs.table)
         } else if self.history_mode {
             Some(&mut self.htable)

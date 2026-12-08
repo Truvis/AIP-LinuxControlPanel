@@ -44,6 +44,8 @@ pub mod schedule;
 pub mod repos;
 // Docker and Podman containers and libvirt VMs.
 pub mod containers;
+// SELinux and AppArmor.
+pub mod mac;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

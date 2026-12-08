@@ -22,6 +22,8 @@ pub(crate) mod processes;
 mod security;
 // Security > Certificates.
 mod certs;
+// Security > Access control.
+mod mac;
 // systemd services, timers and sockets
 mod services;
 // everything that starts by itself, and boot settings
