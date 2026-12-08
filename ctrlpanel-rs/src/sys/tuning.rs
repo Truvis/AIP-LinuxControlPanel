@@ -1035,6 +1035,9 @@ pub fn knob_by_id(id: &str) -> Option<usize> {
     KNOBS.iter().position(|k| n(k.id()) == n(id))
 }
 
+/// Settings (by sysctl key or /sys id) and the values to give them.
+pub type Changes = Vec<(&'static str, String)>;
+
 /// ESnet's Linux host tuning page, where the TCP buffer cases come from.
 pub const ESNET: &str = "https://fasterdata.es.net/host-tuning/linux/";
 
@@ -1043,7 +1046,7 @@ pub const ESNET: &str = "https://fasterdata.es.net/host-tuning/linux/";
 /// ESnet's three published cases (up to 64 MB for 10 Gbit/s at 100 ms, 128 MB for 10 Gbit/s at
 /// 200 ms or 40 Gbit/s at 50 ms, 2 GB for 100 Gbit/s), chosen by the product; below 4 MB the
 /// kernel's defaults already suffice. Limits are raised, never lowered (">N").
-pub fn bdp_changes(mbit: u64, rtt_ms: u64) -> Result<(u64, Vec<(&'static str, String)>), String> {
+pub fn bdp_changes(mbit: u64, rtt_ms: u64) -> Result<(u64, Changes), String> {
     if mbit == 0 || rtt_ms == 0 || mbit > 1_000_000 || rtt_ms > 2_000 {
         return Err("give the link speed in Mbit/s (1 to 1000000) and the round-trip time in ms (1 to 2000)".into());
     }
