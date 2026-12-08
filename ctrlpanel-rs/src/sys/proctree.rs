@@ -270,7 +270,7 @@ mod tests {
         let order: Vec<(i32, usize, bool)> = t.rows.iter().map(|r| (r.s.pid, r.depth, r.last)).collect();
         assert_eq!(order, [(10, 0, false), (11, 1, false), (12, 1, true), (13, 2, true), (99, 0, true)]);
         // a second later: 50 ticks of CPU and 4096 bytes written by 11
-        let tck = crate::sys::proc::clk_tck() as u64;
+        let tck = crate::sys::proc::clk_tck();
         t.update(vec![s(10, 1, 0, (0, 0)), s(11, 10, tck / 2, (0, 4096)), s(12, 10, 0, (0, 0))], t0 + Duration::from_secs(1));
         let r = t.rows.iter().find(|r| r.s.pid == 11).unwrap();
         assert!((r.cpu - 50.0).abs() < 1.0, "{}", r.cpu);

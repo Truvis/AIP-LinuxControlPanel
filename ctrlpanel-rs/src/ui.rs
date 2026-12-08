@@ -1137,8 +1137,7 @@ mod tests {
     /// row.
     #[test]
     fn sort_by_column_toggles_and_keeps_the_selection() {
-        let mut t = TableView::default();
-        t.headers = vec!["NAME".into(), "SIZE".into()];
+        let mut t = TableView { headers: vec!["NAME".into(), "SIZE".into()], ..Default::default() };
         t.set_rows(vec![
             TRow::new("a", vec!["beta".into(), "2 MiB".into()]),
             TRow::new("b", vec!["alpha".into(), "-".into()]),

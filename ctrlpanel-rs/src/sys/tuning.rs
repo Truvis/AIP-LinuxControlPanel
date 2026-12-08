@@ -30,6 +30,14 @@ pub enum Source {
         /// The same file is in every CPU's directory, and all of them are set.
         cpus: bool,
     },
+    /// A file in each whole disk's /sys/block/DEV directory (queue/scheduler, queue/read_ahead_kb):
+    /// one row per disk, kept at boot by a udev rule, which also covers disks plugged in later.
+    Block {
+        /// Its name in profiles and rules (io_scheduler, read_ahead_kb).
+        id: &'static str,
+        /// The file, relative to /sys/block/DEV.
+        file: &'static str,
+    },
 }
 
 /// One setting of the list.
@@ -56,6 +64,14 @@ pub struct Knob {
     pub doc: &'static str,
 }
 
+/// Kernel docs for the files in /sys/block/DEV/queue (scheduler, read_ahead_kb).
+const QUEUE: &str = "https://docs.kernel.org/block/queue-sysfs.html";
+/// Kernel docs for the connection tracking sysctls.
+const CONNTRACK: &str = "https://docs.kernel.org/networking/nf_conntrack-sysctl.html";
+/// Kernel docs for zswap.
+const ZSWAP: &str = "https://docs.kernel.org/admin-guide/mm/zswap.html";
+/// Kernel docs for huge pages reserved with nr_hugepages.
+const HUGETLB: &str = "https://docs.kernel.org/admin-guide/mm/hugetlbpage.html";
 /// Kernel docs for the vm.* sysctls.
 const VM: &str = "https://docs.kernel.org/admin-guide/sysctl/vm.html";
 /// Kernel docs for the kernel.* sysctls.
@@ -815,6 +831,171 @@ pub const KNOBS: &[Knob] = &[
         values: "0 can restore some games' speed, but lets one program stall the others",
         doc: KERNEL,
     },
+    Knob {
+        category: "Disks",
+        name: "I/O scheduler",
+        source: Source::Block { id: "io_scheduler", file: "queue/scheduler" },
+        default: "kernel's choice",
+        systemd: "",
+        choices: &[],
+        about: "how the disk's request queue orders reads and writes (one row per disk)",
+        values: "none for NVMe and fast SSDs; mq-deadline for most SATA SSDs and hard disks; bfq for desktops on slow disks; kept at boot by a udev rule",
+        doc: QUEUE,
+    },
+    Knob {
+        category: "Disks",
+        name: "Read-ahead (KiB)",
+        source: Source::Block { id: "read_ahead_kb", file: "queue/read_ahead_kb" },
+        default: "128",
+        systemd: "",
+        choices: &[],
+        about: "how much the kernel reads ahead of a sequential reader (one row per disk)",
+        values: "larger for streaming and backups on hard disks; databases with random reads often want less (MongoDB suggests 8 to 32)",
+        doc: QUEUE,
+    },
+    Knob {
+        category: "Network",
+        name: "Connection tracking table",
+        source: Source::Sysctl("net.netfilter.nf_conntrack_max"),
+        default: "buckets",
+        systemd: "",
+        choices: &[],
+        about: "how many connections the firewall can track; a full table drops new connections",
+        values: "raise on busy NAT gateways, load balancers and Kubernetes nodes (kernel log: \"nf_conntrack: table full\"); kept in sysctl.d, which applies once nf_conntrack is loaded",
+        doc: CONNTRACK,
+    },
+    Knob {
+        category: "Network",
+        name: "Connection tracking buckets",
+        source: Source::Sysctl("net.netfilter.nf_conntrack_buckets"),
+        default: "RAM/16384, 1024 to 262144",
+        systemd: "",
+        choices: &[],
+        about: "size of the connection tracking hash table",
+        values: "raise with the table size so lookups stay short (the kernel's own default makes them equal)",
+        doc: CONNTRACK,
+    },
+    Knob {
+        category: "Network",
+        name: "Tracked idle TCP lifetime",
+        source: Source::Sysctl("net.netfilter.nf_conntrack_tcp_timeout_established"),
+        default: "432000",
+        systemd: "",
+        choices: &[],
+        about: "seconds an idle established TCP connection stays in the tracking table (5 days)",
+        values: "lower (3600 to 86400) on gateways whose table fills with abandoned connections",
+        doc: CONNTRACK,
+    },
+    Knob {
+        category: "Network",
+        name: "TCP keepalive time",
+        source: Source::Sysctl("net.ipv4.tcp_keepalive_time"),
+        default: "7200",
+        systemd: "",
+        choices: &[],
+        about: "seconds of silence before TCP sends the first keepalive probe on sockets that ask for them",
+        values: "120 for MongoDB and clients behind cloud load balancers that drop idle connections",
+        doc: IP,
+    },
+    Knob {
+        category: "Network",
+        name: "TCP retries before giving up",
+        source: Source::Sysctl("net.ipv4.tcp_retries2"),
+        default: "15",
+        systemd: "",
+        choices: &[],
+        about: "retransmissions before an established connection is dropped (15 is about 15 minutes)",
+        values: "5 (about 6 seconds) for clustered services that must notice a dead node fast (Elasticsearch)",
+        doc: IP,
+    },
+    Knob {
+        category: "Memory",
+        name: "Zone reclaim",
+        source: Source::Sysctl("vm.zone_reclaim_mode"),
+        default: "0",
+        systemd: "",
+        choices: &[],
+        about: "on NUMA machines, reclaim memory on the local node before using another node's (bitmask 1, 2, 4)",
+        values: "0 for file servers and databases (MongoDB requires it); non-zero only for workloads partitioned per node",
+        doc: VM,
+    },
+    Knob {
+        category: "Memory",
+        name: "Reserved huge pages",
+        source: Source::Sysctl("vm.nr_hugepages"),
+        default: "0",
+        systemd: "",
+        choices: &[],
+        about: "huge pages set aside for programs that ask for them (PostgreSQL huge_pages, Oracle, DPDK)",
+        values: "PostgreSQL prints the count it needs: postgres -D DATADIR -C shared_memory_size_in_huge_pages",
+        doc: HUGETLB,
+    },
+    Knob {
+        category: "Memory",
+        name: "zswap",
+        source: Source::Sysfs { id: "zswap", path: "/sys/module/zswap/parameters/enabled", choices: None, cpus: false },
+        default: "build option",
+        systemd: "",
+        choices: &["Y", "N"],
+        about: "a compressed cache in RAM in front of the swap device",
+        values: "Y on machines with a swap disk; N when swap is on zram (compressing twice wastes CPU); zswap.enabled= at boot",
+        doc: ZSWAP,
+    },
+    Knob {
+        category: "Memory",
+        name: "zswap pool limit (%)",
+        source: Source::Sysfs { id: "zswap_max_pool_percent", path: "/sys/module/zswap/parameters/max_pool_percent", choices: None, cpus: false },
+        default: "20",
+        systemd: "",
+        choices: &[],
+        about: "the most RAM zswap's compressed pool may use, in percent",
+        values: "raise for more swap held compressed in RAM, lower to keep RAM for programs",
+        doc: ZSWAP,
+    },
+    Knob {
+        category: "Security",
+        name: "Lowest mappable address",
+        source: Source::Sysctl("vm.mmap_min_addr"),
+        default: "65536 (build option)",
+        systemd: "",
+        choices: &[],
+        about: "memory below this can't be mapped, so kernel NULL-pointer bugs crash instead of being exploited",
+        values: "65536 (ANSSI); only old 16-bit emulators need less",
+        doc: VM,
+    },
+    Knob {
+        category: "Security",
+        name: "Oops limit",
+        source: Source::Sysctl("kernel.oops_limit"),
+        default: "10000",
+        systemd: "",
+        choices: &[],
+        about: "after this many kernel oopses the kernel panics, ending repeated exploit attempts (6.2+)",
+        values: "1 with kernel.panic set to reboot is the strict KSPP choice; it reboots on any oops",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Security",
+        name: "Warning limit",
+        source: Source::Sysctl("kernel.warn_limit"),
+        default: "0",
+        systemd: "",
+        choices: &[],
+        about: "after this many kernel warnings the kernel panics; 0 never (6.2+)",
+        values: "1 is KSPP's strict choice for machines where a reboot is better than a damaged kernel",
+        doc: KERNEL,
+    },
+    Knob {
+        category: "Security",
+        name: "io_uring",
+        source: Source::Sysctl("kernel.io_uring_disabled"),
+        default: "0",
+        systemd: "",
+        choices: &["0", "1", "2"],
+        about: "who may create io_uring instances, a frequent source of kernel bugs (6.6+)",
+        values: "0 everyone; 1 only root and the io_uring_group; 2 nobody (Google turns it off on ChromeOS and production servers)",
+        doc: KERNEL,
+    },
 ];
 
 impl Knob {
@@ -822,7 +1003,7 @@ impl Knob {
     pub fn id(&self) -> &'static str {
         match self.source {
             Source::Sysctl(k) => k,
-            Source::Sysfs { id, .. } => id,
+            Source::Sysfs { id, .. } | Source::Block { id, .. } => id,
         }
     }
 
@@ -831,6 +1012,7 @@ impl Knob {
         match self.source {
             Source::Sysctl(k) => k.to_string(),
             Source::Sysfs { path, cpus, .. } => if cpus { path.replace("/cpu0/", "/cpu*/") } else { path.to_string() },
+            Source::Block { file, .. } => format!("/sys/block/*/{file}"),
         }
     }
 }
@@ -856,7 +1038,8 @@ pub const BUILTIN: &[Builtin] = &[
         "throughput-performance",
         "servers: throughput over power saving (tuned)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/throughput-performance/tuned.conf",
-        &[("cpu_governor", "performance"), ("vm.swappiness", "10"), ("vm.dirty_ratio", "40"), ("vm.dirty_background_ratio", "10")],
+        // ">2048" is tuned's "at least 2048": a higher value is left alone
+        &[("cpu_governor", "performance"), ("vm.swappiness", "10"), ("vm.dirty_ratio", "40"), ("vm.dirty_background_ratio", "10"), ("net.core.somaxconn", ">2048")],
     ),
     (
         "latency-performance",
@@ -876,6 +1059,9 @@ pub const BUILTIN: &[Builtin] = &[
             ("transparent_hugepage", "never"),
             ("net.ipv4.tcp_fastopen", "3"),
             ("kernel.nmi_watchdog", "0"),
+            ("net.core.busy_read", "50"),
+            ("net.core.busy_poll", "50"),
+            ("kernel.numa_balancing", "0"),
         ],
     ),
     (
@@ -993,9 +1179,9 @@ pub const BUILTIN: &[Builtin] = &[
     ),
     (
         "postgresql",
-        "PostgreSQL servers: little swapping, no task autogroups (tuned's postgresql profile, sysctls only)",
+        "PostgreSQL servers: little swapping, no task autogroups, no transparent huge pages (tuned's postgresql profile)",
         "https://github.com/redhat-performance/tuned/blob/master/profiles/postgresql/tuned.conf",
-        &[("vm.swappiness", "3"), ("kernel.sched_autogroup_enabled", "0")],
+        &[("vm.swappiness", "3"), ("kernel.sched_autogroup_enabled", "0"), ("transparent_hugepage", "never")],
     ),
     (
         "mssql",
@@ -1011,6 +1197,7 @@ pub const BUILTIN: &[Builtin] = &[
             ("net.core.rmem_max", "4194304"),
             ("net.core.wmem_max", "1048576"),
             ("kernel.numa_balancing", "0"),
+            ("transparent_hugepage", "always"),
         ],
     ),
     (
@@ -1065,12 +1252,22 @@ pub struct Row {
     pub choices: Vec<String>,
     /// The value set at boot and the file that sets it, when one does.
     pub boot: Option<(String, String)>,
+    /// The disk, for a setting kept per disk (Source::Block).
+    pub dev: Option<String>,
 }
 
 impl Row {
     /// The setting this row is about.
     pub fn knob(&self) -> &'static Knob {
         &KNOBS[self.knob]
+    }
+
+    /// Its name for the table: the setting's, with the disk for a per-disk one.
+    pub fn label(&self) -> String {
+        match &self.dev {
+            Some(d) => format!("{} ({d})", self.knob().name),
+            None => self.knob().name.to_string(),
+        }
     }
 
     /// Whether the value now differs from both the kernel's documented default and what
@@ -1123,21 +1320,51 @@ fn tmpfiles_lines(text: &str) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-/// Every setting with its value now (in KNOBS order).
+/// ctrlpanel's udev rules for the per-disk settings: applied whenever a disk appears, so they
+/// hold after a reboot and for disks plugged in later.
+pub const UDEV_RULES: &str = "/etc/udev/rules.d/60-ctrlpanel-block.rules";
+
+/// The (disk, file) to value pairs of ctrlpanel's udev rules file. A line looks like
+/// `ACTION=="add|change", KERNEL=="sda", ATTR{queue/scheduler}="mq-deadline"`.
+pub fn udev_lines(text: &str) -> std::collections::BTreeMap<(String, String), String> {
+    let mut m = std::collections::BTreeMap::new();
+    for l in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        let dev = l.split("KERNEL==\"").nth(1).and_then(|r| r.split('"').next());
+        let attr = l.split("ATTR{").nth(1).and_then(|r| r.split_once("}=\"")).and_then(|(f, r)| Some((f, r.split('"').next()?)));
+        if let (Some(d), Some((f, v))) = (dev, attr) {
+            m.insert((d.to_string(), f.to_string()), v.to_string());
+        }
+    }
+    m
+}
+
+/// The whole disks whose queue settings can be changed: /sys/block entries other than loop,
+/// RAM, zram, device-mapper and md devices (which pass requests to the disks under them),
+/// network block devices, optical and floppy drives.
+pub fn block_devices(root: &Root) -> Vec<String> {
+    const SKIP: [&str; 8] = ["loop", "ram", "zram", "dm-", "md", "nbd", "sr", "fd"];
+    let mut v: Vec<String> = root.list("/sys/block").into_iter().filter(|d| !SKIP.iter().any(|p| d.starts_with(p))).filter(|d| root.read_string(&format!("/sys/block/{d}/queue/scheduler")).is_some()).collect();
+    v.sort();
+    v
+}
+
+/// Every setting with its value now (in KNOBS order; a per-disk setting has one row per disk).
 pub fn read(ctx: &Ctx) -> Vec<Row> {
     let root: &Root = &ctx.root;
     let kept = tmpfiles_lines(&ctx.file(TMPFILES).unwrap_or_default());
+    let udev = udev_lines(&ctx.file(UDEV_RULES).unwrap_or_default());
+    let disks = block_devices(root);
     KNOBS
         .iter()
         .enumerate()
-        .map(|(i, k)| match k.source {
+        .flat_map(|(i, k)| match k.source {
             Source::Sysctl(key) => {
                 let value = security::sysctl_runtime(ctx, key);
                 let mut choices: Vec<String> = k.choices.iter().map(|c| c.to_string()).collect();
                 if key == "net.ipv4.tcp_congestion_control" {
                     choices = security::sysctl_runtime(ctx, "net.ipv4.tcp_available_congestion_control").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
                 }
-                Row { knob: i, value, choices, boot: security::sysctl_persisted(ctx, key) }
+                vec![Row { knob: i, value, choices, boot: security::sysctl_persisted(ctx, key), dev: None }]
             }
             Source::Sysfs { path, choices, .. } => {
                 let raw = root.read_string(path);
@@ -1145,11 +1372,75 @@ pub fn read(ctx: &Ctx) -> Vec<Row> {
                 if let Some(cp) = choices {
                     ch = root.read_string(cp).map(|s| s.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
                 }
+                // a plain value (zswap's Y or N) takes the choices the list gives
+                if ch.is_empty() {
+                    ch = k.choices.iter().map(|c| c.to_string()).collect();
+                }
                 let boot = kept.iter().find(|(p, _)| p.as_str() == path || (path.contains("/cpu0/") && p.as_str() == path.replace("/cpu0/", "/cpu*/"))).map(|(_, v)| (v.clone(), TMPFILES.to_string()));
-                Row { knob: i, value, choices: ch, boot }
+                vec![Row { knob: i, value, choices: ch, boot, dev: None }]
+            }
+            Source::Block { file, .. } => {
+                if disks.is_empty() {
+                    return vec![Row { knob: i, value: None, choices: Vec::new(), boot: None, dev: None }];
+                }
+                disks
+                    .iter()
+                    .map(|d| {
+                        let (value, choices) = root.read_string(&format!("/sys/block/{d}/{file}")).as_deref().map(parse_bracketed).map_or((None, Vec::new()), |(v, c)| (Some(v), c));
+                        let boot = udev.get(&(d.clone(), file.to_string())).map(|v| (v.clone(), UDEV_RULES.to_string()));
+                        Row { knob: i, value, choices, boot, dev: Some(d.clone()) }
+                    })
+                    .collect()
             }
         })
         .collect()
+}
+
+/// The plan that sets a per-disk setting: the /sys file now, and (kept) a udev rule.
+fn set_block_plan(ctx: &Ctx, row: &Row, file: &str, value: &str, keep: bool) -> Result<Plan, String> {
+    let k = row.knob();
+    let dev = row.dev.clone().ok_or_else(|| format!("{}: no disk here", k.name))?;
+    // the disk's name and the value go into a udev rule: plain names and words only
+    if dev.is_empty() || !dev.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("unexpected disk name {dev}"));
+    }
+    if row.choices.is_empty() && !value.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("{} takes a number", k.name));
+    }
+    if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(format!("{} takes a single word", k.name));
+    }
+    let path = format!("/sys/block/{dev}/{file}");
+    let old = row.value.clone().unwrap_or_default();
+    let mut plan = Plan::new(format!("Set {} = {value}{}", row.label(), if keep { " (now and at boot)" } else { " (until reboot)" }), "kernel");
+    if old != value {
+        let script = "printf '%s\\n' \"$1\" > \"$2\"";
+        let argv = |v: &str| vec!["sh".to_string(), "-c".into(), script.into(), "sh".into(), v.to_string(), path.clone()];
+        plan.steps.push(Step::Run { argv: argv(value), undo: (!old.is_empty()).then(|| argv(&old)) });
+    }
+    let mut rules = udev_lines(&ctx.file(UDEV_RULES).unwrap_or_default());
+    let before = rules.clone();
+    let key = (dev.clone(), file.to_string());
+    if keep {
+        rules.insert(key, value.to_string());
+    } else {
+        rules.remove(&key);
+    }
+    if rules != before {
+        let mut content = String::from(
+            "# Managed by ctrlpanel: per-disk settings from Kernel > Tuning, applied by udev whenever the\n\
+             # disk appears (at boot and when plugged in). Disk names can change between boots.\n",
+        );
+        for ((d, f), v) in &rules {
+            content.push_str(&format!("ACTION==\"add|change\", KERNEL==\"{d}\", ATTR{{{f}}}=\"{v}\"\n"));
+        }
+        plan.steps.insert(0, Step::Write { path: UDEV_RULES.into(), content, mode: 0o644 });
+        plan.after.push(vec!["udevadm".into(), "control".into(), "--reload".into()]);
+    }
+    if plan.steps.is_empty() {
+        return Err(format!("{} is {value} already", row.label()));
+    }
+    Ok(plan)
 }
 
 /// The plan that sets one setting: now, and at boot when `keep`.
@@ -1161,6 +1452,7 @@ pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, S
     }
     match k.source {
         Source::Sysctl(key) => security::set_sysctl_plan(ctx, key, &value, keep),
+        Source::Block { file, .. } => set_block_plan(ctx, row, file, &value, keep),
         Source::Sysfs { path, cpus, .. } => {
             // A /sys value is one word the kernel lists; anything else is refused before it
             // reaches a shell.
@@ -1218,34 +1510,64 @@ pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, S
     }
 }
 
+/// Whether a value meets a profile's: the same words, or for tuned's `>N` ("at least N") a
+/// number of N or more.
+pub fn meets(now: &str, want: &str) -> bool {
+    match want.trim().strip_prefix('>') {
+        Some(n) => now.trim().parse::<i64>().ok().zip(n.trim().parse::<i64>().ok()).is_some_and(|(a, b)| a >= b),
+        None => norm(now) == norm(want),
+    }
+}
+
 /// Several settings in one plan (one preview, one rollback): each is built on the writes of the
-/// ones before it, and writes to one file become one write. Settings already at their value are
-/// skipped; it fails only when nothing would change, or a value is refused.
+/// ones before it, and writes to one file become one write. A per-disk setting is set on every
+/// disk. Settings already at their value are skipped; it fails only when nothing would change,
+/// or a value is refused.
 pub fn set_many_plan(ctx: &Ctx, rows: &[Row], changes: &[(usize, String)], keep: bool, title: &str) -> Result<Plan, String> {
+    let items: Vec<(&Row, String)> = changes.iter().flat_map(|(knob, value)| rows.iter().filter(move |r| r.knob == *knob).map(move |r| (r, value.clone()))).collect();
+    set_rows_plan(ctx, &items, keep, title)
+}
+
+/// The suggestions in one plan, each on its own row (a per-disk suggestion on its disk).
+pub fn suggestions_plan(ctx: &Ctx, rows: &[Row], picked: &[Suggestion], title: &str) -> Result<Plan, String> {
+    let items: Vec<(&Row, String)> = picked.iter().filter_map(|s| rows.iter().find(|r| r.knob == s.knob && r.dev == s.dev).map(|r| (r, s.want.clone()))).collect();
+    set_rows_plan(ctx, &items, true, title)
+}
+
+/// The plan for (row, value) pairs; see `set_many_plan`.
+fn set_rows_plan(ctx: &Ctx, items: &[(&Row, String)], keep: bool, title: &str) -> Result<Plan, String> {
     let mut plan = Plan::new(title.to_string(), "tuning");
     let mut same = Vec::new();
-    for (knob, value) in changes {
-        let Some(row) = rows.iter().find(|r| r.knob == *knob) else { continue };
-        let value = &first_available(value, &row.choices);
-        let k = row.knob();
-        if row.value.is_none() {
-            plan.notes.push(format!("{}: not on this system, skipped", k.name));
+    for (row, value) in items {
+        let Some(now) = &row.value else {
+            plan.notes.push(format!("{}: not on this system, skipped", row.label()));
+            continue;
+        };
+        // tuned's ">N": raise to N, never lower
+        let value = match value.trim().strip_prefix('>') {
+            Some(_) if meets(now, value) => {
+                same.push(row.label());
+                continue;
+            }
+            Some(n) => n.trim().to_string(),
+            None => first_available(value, &row.choices),
+        };
+        if norm(now) == norm(&value) && (!keep || row.boot.as_ref().is_some_and(|(v, _)| norm(v) == norm(&value))) {
+            same.push(row.label());
             continue;
         }
-        if row.value.as_deref().map(norm) == Some(norm(value)) && (!keep || row.boot.as_ref().is_some_and(|(v, _)| norm(v) == norm(value))) {
-            same.push(k.name);
-            continue;
-        }
-        match set_plan(ctx, row, value, keep) {
+        match set_plan(ctx, row, &value, keep) {
             Ok(p) => {
                 ctx.absorb(&p);
                 plan.steps.extend(p.steps);
+                plan.after.extend(p.after);
                 plan.notes.extend(p.notes);
             }
-            Err(e) if e.ends_with("already") => same.push(k.name),
+            Err(e) if e.ends_with("already") => same.push(row.label()),
             Err(e) => return Err(e),
         }
     }
+    plan.after.dedup();
     if !same.is_empty() {
         plan.notes.push(format!("already set: {}", same.join(", ")));
     }
@@ -1354,7 +1676,8 @@ pub fn save_profile_plan(rows: &[Row], name: &str, about: &str) -> Result<Plan, 
         about: if about.is_empty() { "saved from this system's values".into() } else { about.to_string() },
         source: String::new(),
         path: None,
-        values: rows.iter().filter_map(|r| r.value.clone().map(|v| (r.knob, v))).collect(),
+        // per-disk settings are kept per disk (udev), not in profiles
+        values: rows.iter().filter(|r| r.dev.is_none()).filter_map(|r| r.value.clone().map(|v| (r.knob, v))).collect(),
         unknown: Vec::new(),
     };
     let path = format!("{PROFILE_DIR}/{name}.conf");
@@ -1389,6 +1712,20 @@ pub struct Facts {
     pub graphical: bool,
     /// TCP uses BBR.
     pub bbr: bool,
+    /// More than one NUMA node.
+    pub numa: bool,
+    /// The running MongoDB's major version (from `mongod --version`), when it runs.
+    pub mongo_major: Option<u32>,
+    /// Connection tracking entries in use and the table size, when nf_conntrack is loaded.
+    pub conntrack: Option<(u64, u64)>,
+    /// Swap is on a zram device.
+    pub zram: bool,
+    /// zswap is on.
+    pub zswap: bool,
+    /// vm.swappiness now.
+    pub swappiness: Option<i64>,
+    /// Each whole disk and whether it spins (queue/rotational).
+    pub rotational: std::collections::BTreeMap<String, bool>,
 }
 
 impl Facts {
@@ -1416,6 +1753,19 @@ impl Facts {
             f.graphical = crate::util::run(&["systemctl", "get-default"]).out.trim() == "graphical.target";
         }
         f.bbr = root.read_string("/proc/sys/net/ipv4/tcp_congestion_control").is_some_and(|v| v.trim() == "bbr");
+        f.numa = root.stat("/sys/devices/system/node/node1").is_some();
+        let n = |p: &str| root.read_string(p).and_then(|v| v.trim().parse::<u64>().ok());
+        f.conntrack = n("/proc/sys/net/netfilter/nf_conntrack_count").zip(n("/proc/sys/net/netfilter/nf_conntrack_max"));
+        f.zram = root.read_string("/proc/swaps").is_some_and(|t| t.lines().any(|l| l.starts_with("/dev/zram")));
+        f.zswap = root.read_string("/sys/module/zswap/parameters/enabled").is_some_and(|v| v.trim() == "Y");
+        f.swappiness = root.read_string("/proc/sys/vm/swappiness").and_then(|v| v.trim().parse().ok());
+        for d in block_devices(root) {
+            let rot = root.read_string(&format!("/sys/block/{d}/queue/rotational")).is_some_and(|v| v.trim() == "1");
+            f.rotational.insert(d, rot);
+        }
+        if root.is_real() && f.procs.contains("mongod") && crate::util::which("mongod") {
+            f.mongo_major = parse_mongo_major(&crate::util::run(&["mongod", "--version"]).out);
+        }
         // the search engines run as java: their install folders tell they are here
         for (name, dir) in [("elasticsearch", "/usr/share/elasticsearch"), ("opensearch", "/usr/share/opensearch")] {
             if root.stat(dir).is_some_and(|m| m.is_dir) {
@@ -1436,6 +1786,11 @@ impl Facts {
     }
 }
 
+/// The major version in `mongod --version` output ("db version v8.0.4" is 8).
+pub fn parse_mongo_major(out: &str) -> Option<u32> {
+    out.lines().find_map(|l| l.trim().strip_prefix("db version v"))?.split('.').next()?.parse().ok()
+}
+
 /// A suggested value for a setting, with why and the source of the advice.
 #[derive(Clone, Debug)]
 pub struct Suggestion {
@@ -1447,15 +1802,17 @@ pub struct Suggestion {
     pub why: String,
     /// Where the advice comes from (a URL).
     pub source: String,
+    /// The disk, for a per-disk setting.
+    pub dev: Option<String>,
 }
 
 /// The suggestions for this system: each fires on evidence (a program that runs, a battery...)
 /// and cites the advice it follows. Settings already at the suggested value are left out.
 pub fn suggest(rows: &[Row], f: &Facts) -> Vec<Suggestion> {
     let mut out: Vec<Suggestion> = Vec::new();
-    let mut add = |id: &str, want: &str, why: String, source: &str, cmp: Cmp| {
+    let mut add = |id: &str, dev: Option<&str>, want: &str, why: String, source: &str, cmp: Cmp| {
         let Some(i) = knob_by_id(id) else { return };
-        let Some(row) = rows.iter().find(|r| r.knob == i) else { return };
+        let Some(row) = rows.iter().find(|r| r.knob == i && r.dev.as_deref() == dev) else { return };
         let Some(now) = &row.value else { return };
         let num = |s: &str| s.trim().parse::<i64>().ok();
         // a value that isn't a number (or a want that isn't) can't be compared: counted as met
@@ -1465,13 +1822,34 @@ pub fn suggest(rows: &[Row], f: &Facts) -> Vec<Suggestion> {
             Cmp::AtMost => num(now).zip(num(want)).is_none_or(|(a, b)| a <= b),
             Cmp::Unless(bad) => norm(now) != bad,
         };
-        if !met && !out.iter().any(|s| s.knob == i) {
-            out.push(Suggestion { knob: i, want: want.to_string(), why, source: source.to_string() });
+        if !met && !out.iter().any(|s| s.knob == i && s.dev == row.dev) {
+            out.push(Suggestion { knob: i, want: want.to_string(), why, source: source.to_string(), dev: row.dev.clone() });
         }
     };
     for r in RULES {
         if let Some(why) = (r.when)(f) {
-            add(r.id, r.want, why, r.source, r.cmp);
+            add(r.id, None, r.want, why, r.source, r.cmp);
+        }
+    }
+    // a connection table more than 80% full drops new connections when it fills: double it
+    if let Some((count, max)) = f.conntrack
+        && max > 0
+        && count * 10 >= max * 8
+    {
+        let want = (max * 2).to_string();
+        add("net.netfilter.nf_conntrack_max", None, &want, format!("{count} of {max} connection tracking entries in use: new connections are dropped once it is full"), CONNTRACK, Cmp::AtLeast);
+        add("net.netfilter.nf_conntrack_buckets", None, &want, "the hash table grows with the table so lookups stay short (the kernel's default keeps them equal)".into(), CONNTRACK, Cmp::AtLeast);
+    }
+    // the scheduler that suits the disk: a spinning disk without one, an NVMe disk with bfq
+    let io = "https://documentation.suse.com/sles/15-SP6/html/SLES-all/cha-tuning-io.html";
+    for r in rows.iter().filter(|r| r.knob().id() == "io_scheduler") {
+        let (Some(dev), Some(now)) = (&r.dev, &r.value) else { continue };
+        let rot = f.rotational.get(dev).copied().unwrap_or(false);
+        let has = |c: &str| r.choices.iter().any(|x| x == c);
+        if rot && now == "none" && has("mq-deadline") {
+            add("io_scheduler", Some(dev), "mq-deadline", format!("{dev} is a spinning disk with no scheduler: mq-deadline orders requests to cut seeks"), io, Cmp::Eq);
+        } else if !rot && dev.starts_with("nvme") && now == "bfq" && has("none") {
+            add("io_scheduler", Some(dev), "none", format!("{dev} is an NVMe disk: bfq costs CPU on every request, and the drive orders them itself"), io, Cmp::Eq);
         }
     }
     out
@@ -1624,6 +2002,59 @@ pub const RULES: &[Rule] = &[
         when: |f| (f.bbr && !f.graphical).then(|| "TCP uses bbr: Google's BBR notes say fq performs better on loaded servers".into()),
         source: "https://github.com/google/bbr/blob/master/Documentation/bbr-quick-start.md",
     },
+    // clustered search engines must notice a dead node in seconds, not 15 minutes
+    Rule {
+        id: "net.ipv4.tcp_retries2",
+        want: "5",
+        cmp: Cmp::AtMost,
+        when: |f| f.any(&["elasticsearch", "opensearch"], true).map(|p| format!("{p} is here: with 15 retries a dead cluster node takes about 15 minutes to notice (Elastic recommends 5)")),
+        source: "https://www.elastic.co/docs/deploy-manage/deploy/self-managed/system-config-tcpretries",
+    },
+    Rule {
+        id: "net.ipv4.tcp_keepalive_time",
+        want: "120",
+        cmp: Cmp::AtMost,
+        when: |f| f.any(&["mongod", "mongos"], false).map(|p| format!("{p} runs: MongoDB recommends 120 seconds so idle connections aren't dropped silently by load balancers and firewalls")),
+        source: "https://www.mongodb.com/docs/v8.0/administration/production-notes/",
+    },
+    Rule {
+        id: "vm.zone_reclaim_mode",
+        want: "0",
+        cmp: Cmp::Eq,
+        when: |f| (f.numa && f.any(&["mongod"], false).is_some()).then(|| "MongoDB runs on a NUMA machine: its production notes require zone reclaim off (and mongod started under numactl --interleave=all)".into()),
+        source: "https://www.mongodb.com/docs/v8.0/administration/production-notes/",
+    },
+    // MongoDB 8.0's new TCMalloc wants huge pages on; 7.0 and older want them off
+    Rule {
+        id: "transparent_hugepage",
+        want: "always",
+        cmp: Cmp::Eq,
+        when: |f| f.mongo_major.filter(|m| *m >= 8).map(|m| format!("MongoDB {m} runs: from 8.0 MongoDB asks for transparent huge pages on (its TCMalloc uses them)")),
+        source: "https://www.mongodb.com/docs/v8.0/administration/production-notes/",
+    },
+    Rule {
+        id: "transparent_hugepage",
+        want: "never",
+        cmp: Cmp::Eq,
+        when: |f| f.mongo_major.filter(|m| *m < 8).map(|m| format!("MongoDB {m} runs: 7.0 and older ask for transparent huge pages off")),
+        source: "https://www.mongodb.com/docs/v7.0/administration/production-notes/",
+    },
+    // zswap in front of zram compresses everything twice
+    Rule {
+        id: "zswap",
+        want: "N",
+        cmp: Cmp::Eq,
+        when: |f| (f.zram && f.zswap).then(|| "swap is on zram and zswap is on: pages are compressed twice (zswap only helps in front of a swap disk)".into()),
+        source: "https://wiki.archlinux.org/title/Zram",
+    },
+    // swappiness above 100 assumes swap that is as fast as RAM (zram or zswap)
+    Rule {
+        id: "vm.swappiness",
+        want: "60",
+        cmp: Cmp::AtMost,
+        when: |f| (f.swappiness.is_some_and(|v| v > 100) && !f.zram && !f.zswap).then(|| "swappiness is above 100 but swap is a disk (no zram or zswap): the kernel docs reserve values over 100 for in-memory swap".into()),
+        source: "https://docs.kernel.org/admin-guide/sysctl/vm.html",
+    },
 ];
 
 #[cfg(test)]
@@ -1668,7 +2099,7 @@ mod tests {
                 let ch = KNOBS[i].choices;
                 for alt in v.split('|') {
                     assert!(ch.is_empty() || ch.contains(&alt), "{name}: {k} = {alt} isn't one of {ch:?}");
-                    assert!(!alt.is_empty() && alt.chars().all(|c| c.is_ascii_alphanumeric() || " _-+.".contains(c)), "{name}: {k} = {alt}");
+                    assert!(!alt.is_empty() && alt.chars().all(|c| c.is_ascii_alphanumeric() || " _-+.>".contains(c)), "{name}: {k} = {alt}");
                 }
             }
         }
@@ -1679,7 +2110,7 @@ mod tests {
     }
 
     fn row(id: &str, v: &str) -> Row {
-        Row { knob: knob_by_id(id).unwrap(), value: Some(v.into()), choices: vec![], boot: None }
+        Row { knob: knob_by_id(id).unwrap(), value: Some(v.into()), choices: vec![], boot: None, dev: None }
     }
 
     #[test]
@@ -1717,6 +2148,75 @@ mod tests {
         for r in RULES {
             assert!(knob_by_id(r.id).is_some() && r.source.starts_with("https://"), "{}", r.id);
         }
+    }
+
+    /// A per-disk setting has a row per whole disk (loop and dm devices left out), its udev
+    /// rule round-trips, and a set writes /sys now plus the rule; a spinning disk without a
+    /// scheduler gets mq-deadline suggested.
+    #[test]
+    fn per_disk_settings() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-tn-blk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Root(dir.clone());
+        for (d, sched, rot) in [("sda", "[none] mq-deadline bfq", "1"), ("nvme0n1", "[none] mq-deadline", "0"), ("loop0", "[none]", "0"), ("dm-0", "none", "0")] {
+            root.write_atomic(&format!("/sys/block/{d}/queue/scheduler"), sched.as_bytes(), 0o644, None).unwrap();
+            root.write_atomic(&format!("/sys/block/{d}/queue/rotational"), rot.as_bytes(), 0o644, None).unwrap();
+            root.write_atomic(&format!("/sys/block/{d}/queue/read_ahead_kb"), b"128\n", 0o644, None).unwrap();
+        }
+        assert_eq!(block_devices(&root), vec!["nvme0n1".to_string(), "sda".into()]);
+        let ctx = Ctx::fake(root.clone(), crate::distro::Family::Debian, &[]);
+        let rows = read(&ctx);
+        let io: Vec<&Row> = rows.iter().filter(|r| r.knob().id() == "io_scheduler").collect();
+        assert_eq!(io.len(), 2);
+        assert_eq!(io[1].label(), "I/O scheduler (sda)");
+        assert_eq!(io[1].choices, vec!["none".to_string(), "mq-deadline".into(), "bfq".into()]);
+        let plan = set_plan(&ctx, io[1], "mq-deadline", true).unwrap();
+        let t = format!("{plan:?}");
+        assert!(t.contains("KERNEL==\\\"sda\\\", ATTR{queue/scheduler}=\\\"mq-deadline\\\"") && t.contains("/sys/block/sda/queue/scheduler") && t.contains("udevadm"), "{t}");
+        assert!(set_plan(&ctx, io[1], "kyber", true).is_err(), "not offered by this disk");
+        let m = udev_lines("ACTION==\"add|change\", KERNEL==\"sda\", ATTR{queue/scheduler}=\"mq-deadline\"\n");
+        assert_eq!(m.get(&("sda".to_string(), "queue/scheduler".to_string())).map(String::as_str), Some("mq-deadline"));
+        // suggestions: sda spins and has none
+        let mut f = Facts { graphical: true, ..Facts::default() };
+        f.rotational.insert("sda".into(), true);
+        f.rotational.insert("nvme0n1".into(), false);
+        let sug = suggest(&rows, &f);
+        assert_eq!(sug.len(), 1, "{sug:?}");
+        assert_eq!((sug[0].dev.as_deref(), sug[0].want.as_str()), (Some("sda"), "mq-deadline"));
+        let p = suggestions_plan(&ctx, &rows, &sug, "x").unwrap();
+        assert!(format!("{p:?}").contains("/sys/block/sda/queue/scheduler") && !format!("{p:?}").contains("nvme0n1"));
+        // profiles don't carry per-disk values
+        let saved = save_profile_plan(&rows, "t", "").unwrap();
+        assert!(!format!("{saved:?}").contains("io_scheduler"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// tuned's ">N" raises a lower value and leaves a higher one; the workload rules fire on
+    /// their evidence (MongoDB by version, a nearly full conntrack table, swappiness over 100 on
+    /// disk swap).
+    #[test]
+    fn at_least_values_and_workload_rules() {
+        assert!(meets("4096", ">2048") && !meets("1024", ">2048") && meets("a  b", "a b"));
+        assert_eq!(parse_mongo_major("db version v8.0.4\nBuild Info: {}\n"), Some(8));
+        let rows = vec![row("transparent_hugepage", "madvise"), row("net.ipv4.tcp_keepalive_time", "7200"), row("vm.zone_reclaim_mode", "1"), row("net.netfilter.nf_conntrack_max", "65536"), row("net.netfilter.nf_conntrack_buckets", "65536"), row("vm.swappiness", "180"), row("net.ipv4.tcp_retries2", "15")];
+        let mut f = Facts { graphical: true, ..Facts::default() };
+        f.procs.insert("mongod".into());
+        f.mongo_major = Some(8);
+        f.numa = true;
+        let got: Vec<(&str, String)> = suggest(&rows, &f).iter().map(|s| (KNOBS[s.knob].id(), s.want.clone())).collect();
+        for want in [("transparent_hugepage", "always"), ("net.ipv4.tcp_keepalive_time", "120"), ("vm.zone_reclaim_mode", "0")] {
+            assert!(got.iter().any(|(k, v)| *k == want.0 && v == want.1), "{want:?} in {got:?}");
+        }
+        f.mongo_major = Some(7);
+        assert!(suggest(&rows, &f).iter().any(|s| KNOBS[s.knob].id() == "transparent_hugepage" && s.want == "never"));
+        let g = Facts { conntrack: Some((60000, 65536)), swappiness: Some(180), graphical: true, ..Facts::default() };
+        let got: Vec<(&str, String)> = suggest(&rows, &g).iter().map(|s| (KNOBS[s.knob].id(), s.want.clone())).collect();
+        assert!(got.contains(&("net.netfilter.nf_conntrack_max", "131072".to_string())) && got.contains(&("vm.swappiness", "60".to_string())), "{got:?}");
+        // with zram the high swappiness is what it is for
+        let z = Facts { swappiness: Some(180), zram: true, graphical: true, ..Facts::default() };
+        assert!(suggest(&rows, &z).is_empty());
+        let e = Facts { installed: ["elasticsearch".to_string()].into(), graphical: true, ..Facts::default() };
+        assert!(suggest(&rows, &e).iter().any(|s| KNOBS[s.knob].id() == "net.ipv4.tcp_retries2" && s.want == "5"));
     }
 
     #[test]

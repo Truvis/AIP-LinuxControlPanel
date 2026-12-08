@@ -161,7 +161,8 @@ fn verdict(problems: Vec<String>, ok: &str, failed: &str) -> Finding {
     }
     let status = if problems.iter().all(|p| p.starts_with("(warn) ")) { Status::Warn } else { Status::Fail };
     let items: Vec<String> = problems.iter().map(|p| p.trim_start_matches("(warn) ").to_string()).collect();
-    Finding::new(status, format!("{} {failed}", items.len())).items(items)
+    let detail = if items.len() == 1 { items[0].clone() } else { format!("{} {failed}", items.len()) };
+    Finding::new(status, detail).items(items)
 }
 
 // ------------------------------------------------------------------------------- faillock
@@ -359,7 +360,6 @@ pub fn pwquality_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> 
     let text = ctx.file(PWQUALITY_CONF).unwrap_or_default();
     let sets = [("minlen", "14"), ("difok", "2"), ("maxrepeat", "3"), ("dictcheck", "1"), ("enforce_for_root", "")];
     plan.steps.push(Step::Write { path: PWQUALITY_CONF.into(), content: set_conf_keys(&text, &sets, " = "), mode: 0o644 });
-    plan.notes.push("applies to the next password change only; existing passwords stay as they are".into());
     plan.notes.push("drop-ins in /etc/security/pwquality.conf.d are read after this file and can still override it".into());
     plan.notes.push("remembering 24 passwords (pam_pwhistory) and removing nullok are left to you: they edit the distribution's generated PAM files".into());
     Ok(plan)

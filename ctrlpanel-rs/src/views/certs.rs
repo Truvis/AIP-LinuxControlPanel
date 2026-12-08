@@ -64,7 +64,7 @@ impl Certs {
                 };
                 let wher: Vec<String> = c.found.iter().map(|(p, w)| if p.starts_with("port ") { p.clone() } else { w.clone() }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
                 let key = c.fingerprint.clone();
-                TRow::new(key, vec![crate::util::sanitize(&c.name), left, { let w: Vec<&str> = c.not_after.split_whitespace().collect(); if w.len() >= 4 { format!("{} {} {}", w[0], w[1], w[3]) } else { c.not_after.clone() } }, crate::util::sanitize(&c.issuer.split(',').find_map(|p| p.strip_prefix("CN=").or_else(|| p.strip_prefix("O="))).unwrap_or(&c.issuer)), c.key.clone(), chain, wher.join(", ")])
+                TRow::new(key, vec![crate::util::sanitize(&c.name), left, { let w: Vec<&str> = c.not_after.split_whitespace().collect(); if w.len() >= 4 { format!("{} {} {}", w[0], w[1], w[3]) } else { c.not_after.clone() } }, crate::util::sanitize(c.issuer.split(',').find_map(|p| p.strip_prefix("CN=").or_else(|| p.strip_prefix("O="))).unwrap_or(&c.issuer)), c.key.clone(), chain, wher.join(", ")])
                     .color(1, dc)
                     .color(5, if c.chain.is_ok() { GREEN } else { YELLOW })
                     .search(c.sans.join(" "))

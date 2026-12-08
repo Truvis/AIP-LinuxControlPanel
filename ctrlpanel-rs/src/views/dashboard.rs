@@ -585,8 +585,8 @@ impl View for Dashboard {
         let per_disk = (inner.height as usize).saturating_sub(2).min(self.disk_rates.len());
         let [g1, g2, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         let w = g1.width as usize;
-        f.render_widget(Sparkline::default().data(&tail(&self.rd_hist, w)).style(fg(CYAN)), g1);
-        f.render_widget(Sparkline::default().data(&tail(&self.wr_hist, w)).style(fg(YELLOW)), g2);
+        f.render_widget(Sparkline::default().data(tail(&self.rd_hist, w)).style(fg(CYAN)), g1);
+        f.render_widget(Sparkline::default().data(tail(&self.wr_hist, w)).style(fg(YELLOW)), g2);
         let lines: Vec<Line> = self
             .disk_rates
             .iter()
