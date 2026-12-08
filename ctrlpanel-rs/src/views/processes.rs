@@ -422,6 +422,10 @@ impl View for Processes {
                 self.rebuild();
                 Act::None
             }
+            KeyCode::Char('E') => match self.picked() {
+                Some((pid, _, start)) => crate::views::ptree::export(pid, (start > 0).then_some(start)),
+                None => Act::None,
+            },
             KeyCode::Char('x') => self.signal(libc::SIGTERM, "SIGTERM (ask to exit)"),
             KeyCode::Char('K') => self.signal(libc::SIGKILL, "SIGKILL (force)"),
             KeyCode::Char('H') => self.signal(libc::SIGHUP, "SIGHUP (reload)"),
@@ -473,14 +477,14 @@ impl View for Processes {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.sub == DISK_IO {
-            return vec![("Enter", "internals"), ("a", "totals since start"), ("p", "priority, I/O class"), ("x", "TERM"), ("K", "KILL"), ("z/c", "freeze/resume")];
+            return vec![("Enter", "internals"), ("a", "totals since start"), ("E", "export it all"), ("p", "priority, I/O class"), ("x", "TERM"), ("K", "KILL"), ("z/c", "freeze/resume")];
         }
         if self.sub == 1 {
             let mut h = self.tree.hints();
             h.extend([("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("z/c", "freeze/resume"), ("s", "any signal")]);
             return h;
         }
-        vec![("Enter", "internals"), ("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP"), ("z/c", "freeze/resume"), ("s", "any signal")]
+        vec![("Enter", "internals"), ("E", "export it all"), ("p", "priority, CPUs, limits"), ("x", "TERM"), ("K", "KILL"), ("H", "HUP"), ("z/c", "freeze/resume"), ("s", "any signal")]
     }
 
     /// The process table, for the / filter.

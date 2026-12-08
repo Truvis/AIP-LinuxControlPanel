@@ -11,6 +11,8 @@
 
 use std::fmt::Write as _;
 
+pub mod process;
+
 use crate::distro::{Distro, Family};
 use crate::security::{self, catalog, Ctx, Status};
 use crate::sys;
@@ -31,10 +33,10 @@ pub const SECTIONS: [(&str, &str); 11] = [
     ("tuning", "Kernel tuning"),
 ];
 
-/// A Markdown table cell: one line, no pipe characters, and nothing a terminal or a renderer
-/// would act on.
+/// A Markdown table cell: one line, its pipes escaped (GitHub-flavoured Markdown shows `\|` in a
+/// cell as `|`, so a command line reads as it ran), and nothing a terminal would act on.
 fn cell(s: &str) -> String {
-    sanitize(&s.replace(['\n', '\r', '\t'], " ")).replace('|', "/").trim().to_string()
+    sanitize(&s.replace(['\n', '\r', '\t'], " ")).replace('|', "\\|").trim().to_string()
 }
 
 /// A Mermaid node label: the characters Mermaid gives meaning to taken out.
@@ -680,12 +682,12 @@ mod tests {
         assert!(d.starts_with("```mermaid\nflowchart LR\n") && d.ends_with("```\n"));
     }
 
-    /// Cells lose pipes and line breaks; bars are their width.
+    /// Cells escape pipes (so a command reads as it ran) and lose line breaks; bars are their width.
     #[test]
     fn cells_and_bars() {
-        assert_eq!(cell("a|b\nc"), "a/b c");
+        assert_eq!(cell("a|b\nc"), "a\\|b c");
         assert_eq!(bar(0.5, 10).chars().count(), 10);
         assert_eq!(bar(2.0, 4), "████");
-        assert!(table(&["A"], &[vec!["x|y".into()]]).contains("| x/y |"));
+        assert!(table(&["A"], &[vec!["x || true".into()]]).contains("| x \\|\\| true |"));
     }
 }

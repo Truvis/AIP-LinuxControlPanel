@@ -93,6 +93,27 @@ failing check with its evidence and references. In the panel, Report in the head
 to
 .I /var/lib/ctrlpanel/reports
 (mode 0600). Reports only read.
+.TP
+.BI "report process " PID
+Everything about one process, for an incident ticket or a case folder, as Markdown on standard
+output: its signs with their ATT&CK techniques, its arguments one per line, the login user
+(\fI/proc/PID/loginuid\fP), the chain of parents and every process started from it with full
+command lines, its network use, its capabilities, seccomp, LSM label and namespaces, the
+executable's SHA-256 (read through \fI/proc/PID/exe\fP, so a deleted program is hashed as it
+runs) and the package that owns it, open files, the memory map (with anonymous executable and
+writable-and-executable regions counted), the environment it started with, and its raw
+\fI/proc\fP files.
+Environment values are kept only for variables that say how it was started or change what it
+loads (such as
+.BR LD_PRELOAD ,
+.BR PATH ,
+.BR SSH_CONNECTION );
+every other variable is listed by name, and credentials are taken out of proxy URLs.
+Command lines are kept as they ran.
+In the panel,
+.B E
+in Processes (each tab), Network \(fc Processes and an app's Processes tab, or the button in a
+process's popup, saves the same file to the reports folder (mode 0600).
 .SS Tuning
 .TP
 .BR tune " [" \-\-json ]

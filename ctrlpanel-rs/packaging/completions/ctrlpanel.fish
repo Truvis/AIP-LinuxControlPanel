@@ -117,7 +117,8 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a profile -d 'System profiles: list
 complete -c ctrlpanel -n '__ctrlpanel_at 1 profile' -a 'list show export load'
 complete -c ctrlpanel -n '__ctrlpanel_cmd profile export' -a 'tuning checks modules holds limits firewall'
 complete -c ctrlpanel -n '__ctrlpanel_at 3 profile load' -a firewall
-complete -c ctrlpanel -n '__ctrlpanel_at 1 report' -a 'full summary security firewall network users services packages storage certificates modules tuning'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 report' -a 'full summary security firewall network users services packages storage certificates modules tuning process'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 report process' -a '(__fish_complete_pids)' -d 'process ID'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a tune -d 'Kernel settings, suggestions and profiles'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 tune' -a 'suggest apply set profiles profile buffers'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a startup -d 'What starts at boot, at login and on a schedule'

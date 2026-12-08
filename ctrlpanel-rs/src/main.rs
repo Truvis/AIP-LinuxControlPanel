@@ -80,6 +80,10 @@ USAGE
   ctrlpanel report [full|summary|security|firewall|network|users|services|packages|storage|certificates|modules|tuning]
                                               a Markdown report of the machine, or one section of it,
                                               on standard output (diagrams in Mermaid)
+  ctrlpanel report process PID                everything about one process, for an incident: signs,
+                                              parents and children, network, executable SHA-256 and
+                                              package, open files, memory map, environment (values
+                                              only for variables that change what it loads), raw /proc
   ctrlpanel profile list                      saved system profiles (/etc/ctrlpanel/system-profiles)
   ctrlpanel profile show FILE                 what a profile holds
   ctrlpanel profile export NAME [AREA...]     save areas of this machine's configuration as a profile:
@@ -326,6 +330,22 @@ fn main() -> ExitCode {
         Some("history") => history(&o),
         Some("cleanup") => clean(&d, rest, &o),
         Some("checks") => list_checks(&o),
+        Some("report") if rest.first().is_some_and(|r| r == "process") => match rest {
+            [_, pid] => match pid.parse::<i32>().map_err(|_| format!("not a process ID: {}", util::sanitize(pid))).and_then(|p| report::process::build(&d, p, None)) {
+                Ok(md) => {
+                    print!("{md}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            },
+            _ => {
+                eprintln!("usage: ctrlpanel report process PID");
+                ExitCode::from(1)
+            }
+        },
         Some("report") => match (rest, report::build(&d, rest.first().map_or("full", String::as_str))) {
             ([_, extra, ..], _) => {
                 eprintln!("unexpected argument {}; see `ctrlpanel --help`", util::sanitize(extra));

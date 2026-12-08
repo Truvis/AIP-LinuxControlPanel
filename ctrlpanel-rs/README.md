@@ -180,6 +180,7 @@ ctrlpanel profile load FILE [firewall]      bring a machine to a profile as one 
 ctrlpanel report [SECTION]                  a Markdown report: the full snapshot, or summary, security,
                                             firewall, network, users, services, packages, storage,
                                             certificates, modules or tuning (Mermaid diagrams, usage bars)
+ctrlpanel report process PID                everything about one process for an incident (E in the panel)
 ctrlpanel tune [--json]                     kernel settings: now, default, at boot (disk settings per disk)
 ctrlpanel tune suggest [--json]             suggestions for this machine, with evidence and source
 ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change

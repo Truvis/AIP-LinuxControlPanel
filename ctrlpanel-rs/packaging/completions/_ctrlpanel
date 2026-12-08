@@ -184,7 +184,7 @@ _ctrlpanel() {
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
         profile) _arguments $common '1:subcommand:(list show export load)' '2:file or name:_files -g "*.json"' '*:area:(tuning checks modules holds limits firewall)' && ret=0 ;;
-        report) _arguments '1:section:(full summary security firewall network users services packages storage certificates modules tuning)' && ret=0 ;;
+        report) _arguments '1:section:(full summary security firewall network users services packages storage certificates modules tuning process)' '2:process ID:_pids' && ret=0 ;;
         sshkey) _arguments $common '--json[JSON output]' '1:user or subcommand:(add remove fix)' '*::argument:' && ret=0 ;;
         ca) _arguments $common '1:subcommand:(trust untrust)' '2:certificate:_files' && ret=0 ;;
         mac) _arguments $common '--json[JSON output]' '1:subcommand:(bool mode profile)' '*::argument:(on off enforcing permissive complain enforce)' && ret=0 ;;

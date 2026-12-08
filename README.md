@@ -201,6 +201,13 @@ category and every failing check's evidence and references, the firewall's traff
 a Mermaid diagram with each listening port's verdict (reaches it, blocked by a rule, blocked by
 the default policy), accounts and sudo, services, updates, storage bars, certificates, modules
 and tuning. Each section can be written on its own (`ctrlpanel report firewall`).
+For an incident, `E` on any process (Processes, Network › Processes, an app's processes, or the
+button in its popup) or `ctrlpanel report process PID` writes everything about one process: its
+signs with ATT&CK techniques, the chain of parents and every process it started, its network use,
+privileges and namespaces, the executable's SHA-256 (read through /proc/PID/exe, so a program
+deleted after it started is hashed as it runs) and owning package, open files, the memory map,
+the environment it started with (values only for variables such as `LD_PRELOAD` that change what
+it loads) and its raw /proc files.
 
 **System profiles.** Settings > System profile (or `ctrlpanel profile export NAME`) saves chosen
 areas of a machine's configuration to a JSON file: tuning values that differ from the defaults,

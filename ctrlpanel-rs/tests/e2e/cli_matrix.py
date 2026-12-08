@@ -51,6 +51,11 @@ CASES = [
     (RO, ["audit"]), (RO, ["audit", "--json"]), (RO, ["audit", "--fail-only"]), (RO, ["audit", "--json", "--fail-only"]),
     (RO, ["history"]), (RO, ["history", "--json"]), (RO, ["cleanup"]), (RO, ["cleanup", "--json"]),
     (RO, ["checks"]), (RO, ["checks", "--markdown"]),
+    # Markdown reports: a section, and one process (PID 1 exists everywhere; as a normal user its
+    # executable, environment and files say they can't be read)
+    (RO, ["report", "firewall"]), (RO, ["report", "process", "1"]),
+    (BAD, ["report", "process"]), (BAD, ["report", "process", "x;reboot"]), (BAD, ["report", "process", "2147483647"]), (BAD, ["report", "process", "1", "extra"]),
+    (BAD, ["report", "no-such-section"]),
     (RO, ["completions", "bash"]), (RO, ["completions", "zsh"]), (RO, ["completions", "fish"]), (RO, ["manpage"]),
     # missing, unknown and extra arguments, and an escape sequence in an argument (ESC [2J would
     # clear the screen)

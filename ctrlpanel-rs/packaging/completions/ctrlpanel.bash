@@ -124,7 +124,11 @@ _ctrlpanel() {
                 fi
                 ;;
             report)
-                ((n == 1)) && cand=(full summary security firewall network users services packages storage certificates modules tuning)
+                if ((n == 1)); then
+                    cand=(full summary security firewall network users services packages storage certificates modules tuning process)
+                elif ((n == 2)) && [[ $sub == process ]]; then
+                    mapfile -t cand < <(ls /proc | grep -E '^[0-9]+$')
+                fi
                 ;;
             sshkey)
                 if ((n == 1)); then
