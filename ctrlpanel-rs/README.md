@@ -183,6 +183,12 @@ ctrlpanel tune profiles [--json]            built-in and saved profiles
 ctrlpanel tune profile NAME [--yes]         apply a profile as one change
 ctrlpanel tune buffers MBIT RTT_MS [--yes]  TCP buffer limits for a link (ESnet's cases)
 ctrlpanel modules idle [--all] [--json]     what uses each loaded module; the idle ones by default
+ctrlpanel service limits UNIT [memory SIZE] [cpu PERCENT] [tasks N] [nice N] [nofile N]
+                                            resource limits as a drop-in (none removes one)
+ctrlpanel user lock|unlock NAME             lock or unlock an account's password
+ctrlpanel user reset NAME                   reset its failed logins
+ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or release it
+ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
 ctrlpanel apps [--json]                     installed server software and where its configuration lives
 ctrlpanel apps show APP [--json]            units, ports, configuration files (package, changed, local)
 ctrlpanel apps check APP                    the app's own configuration check (nginx -t, sshd -t...)
@@ -1031,7 +1037,7 @@ interfaces come from sysfs and getifaddrs.
   applies a change lets the change finish and be recorded, then the panel exits instead of
   spinning. A second change waits 15 seconds for the first, then refuses. SIGTERM restores the
   terminal. Output into a closed pipe ends with SIGPIPE, not a panic.
-- `tests/e2e/cli_matrix.py`: 177 cases, every command-line form with valid, invalid, missing,
+- `tests/e2e/cli_matrix.py`: 204 cases, every command-line form with valid, invalid, missing,
   oversized and hostile arguments (escape sequences, `-` prefixes, 5,000-character ids), run as
   root and as an unprivileged user in seven systems: Ubuntu 24.04 and 26.10, AlmaLinux 9 and 10,
   and Debian 12, Debian 13 and Fedora 45 without systemd. No panics, no hangs, the documented exit

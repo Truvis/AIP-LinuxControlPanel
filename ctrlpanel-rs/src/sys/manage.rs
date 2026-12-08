@@ -126,6 +126,24 @@ pub fn add_user(ctx: &Ctx, name: &str, full: &str, shell: &str, groups: &str, ad
     Ok(plan)
 }
 
+/// Lock or unlock an account's password (`usermod -L` puts a ! in front of the hash, -U takes it
+/// off; usermod(8)), undone by the opposite. Locking root is refused: the Security section's fix
+/// first checks that another admin can log in.
+pub fn lock_plan(ctx: &Ctx, name: &str, lock: bool) -> Result<Plan, String> {
+    if !valid_name(name) || !ctx.file("/etc/passwd").unwrap_or_default().lines().any(|l| l.split(':').next() == Some(name)) {
+        return Err(format!("no account named {name}"));
+    }
+    if name == "root" && lock {
+        return Err("lock root from the Security section instead (it checks that another admin can log in)".into());
+    }
+    let (a, b) = if lock { ("-L", "-U") } else { ("-U", "-L") };
+    let mut plan = Plan::new(format!("{} the password of {name}", if lock { "Lock" } else { "Unlock" }), "users").step(Step::run_undo(&["usermod", a, "--", name], &["usermod", b, "--", name]));
+    if lock {
+        plan.notes.push("locking blocks password logins only; SSH keys keep working (expire the account with chage -E0 to block those)".into());
+    }
+    Ok(plan)
+}
+
 /// Plan userdel for a regular account; root, system accounts and the user running this through
 /// sudo are refused. The home directory stays, so a rollback (the snapshot) brings the account
 /// back whole.

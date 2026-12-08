@@ -345,6 +345,15 @@ in the editor, checked the same way.
 .BR "fstab mount" | "umount " "\fIMOUNTPOINT\fP|\fIDEVICE\fP"
 Mount or unmount an entry, or turn swap on or off.
 .TP
+.BR "user lock" | unlock " \fINAME\fP"
+Lock or unlock an account's password
+.RB ( "usermod \-L" / \-U );
+root is locked from the Security section, which first checks another admin can log in.
+.TP
+.BI "user reset " NAME
+Reset its failed logins
+.RB ( "faillock \-\-reset" ).
+.TP
 .BI "pkg search " TERM
 Search package names
 .RB ( "apt\-cache search \-\-names\-only" ,
@@ -354,6 +363,10 @@ Search package names
 \fBpkg install\fP|\fBremove\fP \fIPACKAGE\fP
 Install or remove a package; the preview lists what the package manager's dry run would
 install or remove with it.
+.TP
+.BR "pkg hold" | unhold " \fIPACKAGE\fP"
+Keep a package at its version (apt\-mark hold, dnf versionlock, pacman IgnorePkg), or let it
+update again.
 .TP
 .BR fw " [" \-\-json ]
 The rules added to ufw
@@ -371,6 +384,19 @@ Delete rule
 of
 .BR "ctrlpanel fw" ,
 with the same keep timer.
+.TP
+.BR "fw bans" " [" \-\-json ]
+The addresses fail2ban has banned, by jail.
+.TP
+.BI "fw unban" " JAIL ADDRESS"
+Lift a fail2ban ban; a rollback bans the address again.
+.TP
+\fBservice limits\fP \fIUNIT\fP [\fBmemory\fP \fISIZE\fP] [\fBcpu\fP \fIPERCENT\fP] [\fBtasks\fP \fIN\fP] [\fBnice\fP \fIN\fP] [\fBnofile\fP \fIN\fP]
+Resource limits of a service as ctrlpanel's drop-in
+.RI ( /etc/systemd/system/UNIT.d/50\-ctrlpanel\-limits.conf ),
+starting from the ones already there;
+.B none
+removes one. They apply when the service next starts.
 .SS Loader and kernel modules
 .TP
 .BR preload " [" \-\-json ]

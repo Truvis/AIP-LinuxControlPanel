@@ -140,6 +140,18 @@ CASES = [
     (BAD, ["user"]), (BAD, ["user", "add", "Bad Name", "--yes"]), (BAD, ["user", "del", "root", "--yes"]), (BAD, ["user", "add", "cpx", "bogus", "1", "--yes"]),
     (BAD, ["group", "del", "root", "--yes"]), (BAD, ["fstab", "remove", "/no/such/mount", "--yes"]), (BAD, ["fstab", "add", "x", "relative", "ext4", "--yes"]),
     (BAD, ["pkg"]), (BAD, ["pkg", "install", "-rf", "--yes"]), (BAD, ["pkg", "search"]), (BAD, ["fw", "add", "allow", "22;reboot", "--yes"]), (BAD, ["fw", "delete", "x", "--yes"]),
+    # tuning, module use, and the panel's actions from the command line (0.7)
+    (RO, ["tune"]), (RO, ["tune", "--json"]), (RO, ["tune", "suggest"]), (RO, ["tune", "suggest", "--json"]), (RO, ["tune", "profiles"]), (RO, ["tune", "profiles", "--json"]),
+    (RO, ["modules", "idle"]), (RO, ["modules", "idle", "--all", "--json"]), (RO, ["fw", "bans"]), (RO, ["fw", "bans", "--json"]),
+    (MAYBE, ["tune", "buffers", "10000", "50", "--dry-run"]), (MAYBE, ["tune", "profile", "throughput-performance", "--dry-run"]),
+    (DRY, ["user", "lock", "nobody", "--dry-run"]), (DRY, ["user", "unlock", "nobody", "--dry-run"]), (DRY, ["fw", "unban", "sshd", "203.0.113.9", "--dry-run"]),
+    (DRY, ["service", "limits", "cpmatrix", "memory", "512M", "cpu", "50%", "--dry-run"]),
+    # a setting that doesn't exist, a subcommand that doesn't, a zero-speed link, a size that isn't
+    # one, an odd number of limit words, root's password, an account that doesn't exist, an option
+    # as a package, shell syntax in a jail
+    (BAD, ["tune", "set", "no.such.setting", "1", "--yes"]), (BAD, ["tune", "frob"]), (BAD, ["tune", "buffers", "0", "10", "--yes"]), (BAD, ["tune", "profile", "no-such-profile", "--yes"]),
+    (BAD, ["service", "limits", "cpmatrix", "memory", "lots", "--yes"]), (BAD, ["service", "limits", "cpmatrix", "memory", "--yes"]), (BAD, ["service", "frob"]),
+    (BAD, ["user", "lock", "root", "--yes"]), (BAD, ["user", "lock", "no-such-user", "--yes"]), (BAD, ["pkg", "hold", "-rf", "--yes"]), (BAD, ["fw", "unban", "x;reboot", "1.2.3.4", "--yes"]),
 ]
 
 

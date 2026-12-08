@@ -13,7 +13,6 @@ use ratatui::style::Color;
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::security::Ctx;
 use crate::sys::manage;
-use crate::engine::{Plan, Step};
 use crate::sys::users::{self, Account, Failed, Group};
 use crate::ui::*;
 
@@ -161,7 +160,7 @@ impl Users {
     /// Offer to lock or unlock the selected account's password (`usermod -L` puts a ! in front
     /// of the hash, -U takes it off; usermod(8)). Locking root is refused here: the Security
     /// section's fix first checks another admin can log in.
-    fn lock(&self, lock: bool) -> Act {
+    fn lock(&self, lock: bool, sh: &Shared) -> Act {
         if self.sub != 0 {
             return Act::None;
         }
@@ -170,12 +169,7 @@ impl Users {
         if user == "root" && lock {
             return Act::warn("lock root from the Security section instead (it checks that another admin can log in)");
         }
-        let (a, b) = if lock { ("-L", "-U") } else { ("-U", "-L") };
-        let mut plan = Plan::new(format!("{} the password of {user}", if lock { "Lock" } else { "Unlock" }), "users").step(Step::run_undo(&["usermod", a, "--", &user], &["usermod", b, "--", &user]));
-        if lock {
-            plan.notes.push("locking blocks password logins only; SSH keys keep working (expire the account with chage -E0 to block those)".into());
-        }
-        Act::Confirm(plan)
+        Act::plan(manage::lock_plan(&Ctx::system(sh.distro.family), &user, lock))
     }
 }
 
@@ -428,8 +422,8 @@ impl View for Users {
                     ],
                 }
             }
-            KeyCode::Char('L') => self.lock(true),
-            KeyCode::Char('U') => self.lock(false),
+            KeyCode::Char('L') => self.lock(true, sh),
+            KeyCode::Char('U') => self.lock(false, sh),
             KeyCode::Char('n') if self.sub == 0 => {
                 let ctx = Ctx::system(sh.distro.family);
                 Act::Form {

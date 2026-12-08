@@ -121,6 +121,8 @@ USAGE
   ctrlpanel user del NAME                     delete an account (its home directory stays)
   ctrlpanel user groups NAME G,...|none       set its supplementary groups
   ctrlpanel user shell NAME PATH              set its login shell
+  ctrlpanel user lock|unlock NAME             lock or unlock an account's password (not root)
+  ctrlpanel user reset NAME                   reset its failed logins (faillock)
   ctrlpanel group add|del NAME                add or delete a group
   ctrlpanel fstab [--json]                    /etc/fstab entries and whether they are mounted
   ctrlpanel fstab add DEVICE MOUNTPOINT TYPE [OPTIONS] [--now]
@@ -131,11 +133,18 @@ USAGE
   ctrlpanel fstab mount|umount MOUNTPOINT|DEVICE   mount or unmount an entry (swap: on or off)
   ctrlpanel pkg search TERM                   search package names (apt-cache, dnf, pacman)
   ctrlpanel pkg install|remove PACKAGE        install or remove a package, previewed with a dry run
+  ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or let it update again
   ctrlpanel fw [--json]                       the firewall rules added to ufw or firewalld
   ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
                                               add a rule (ACTION: allow, deny, reject, limit);
                                               keep it within 180 seconds or it is undone
   ctrlpanel fw delete N                       delete rule N of `ctrlpanel fw`, with the same keep
+  ctrlpanel fw bans [--json]                  addresses fail2ban has banned, by jail
+  ctrlpanel fw unban JAIL ADDRESS             lift a fail2ban ban (rollback bans it again)
+  ctrlpanel service limits UNIT [memory SIZE|none] [cpu PERCENT|none] [tasks N|none] [nice N|none]
+                                              [nofile N|none]
+                                              resource limits as a drop-in (what isn't given stays;
+                                              restart the service to apply them)
 
   ctrlpanel startup [--all] [--json]          what starts at boot, at login and on a schedule
   ctrlpanel startup boot [--json]             boot time, slowest units, boot loader, kernel command line
@@ -286,6 +295,7 @@ fn main() -> ExitCode {
         Some("apps") => apps_cmd(&d, rest, &o),
         Some("net") => net_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
+        Some("service") => service_cmd(rest, &o),
         Some("completions") => completions(rest),
         Some("manpage") => manpage(rest),
         Some(other) => {
@@ -1189,7 +1199,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list")) | ("pkg", Some("search")));
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans")) | ("pkg", Some("search")));
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -1207,6 +1217,16 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         // "none" empties the supplementary groups.
         ("user", Some("groups")) => m::set_groups(&ctx, &arg(1), if arg(2) == "none" { "" } else { rest.get(2).map(String::as_str).unwrap_or("") }),
         ("user", Some("shell")) => m::set_shell(&ctx, &arg(1), &arg(2)),
+        ("user", Some(v @ ("lock" | "unlock"))) => m::lock_plan(&ctx, &arg(1), v == "lock"),
+        ("user", Some("reset")) => {
+            if !m::valid_name(&arg(1)) {
+                Err("usage: ctrlpanel user reset NAME".into())
+            } else if !util::which("faillock") {
+                Err("faillock isn't installed: failed logins aren't counted here".into())
+            } else {
+                Ok(sys::aging::faillock_plan(&arg(1)))
+            }
+        }
         ("group", Some("add")) => m::add_group(&ctx, &arg(1)),
         ("group", Some("del")) => m::delete_group(&ctx, &arg(1)),
         ("fstab", None | Some("list")) => {
@@ -1260,6 +1280,9 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             };
         }
         ("pkg", Some("install")) => m::install(&ctx, &arg(1)),
+        ("pkg", Some(v @ ("hold" | "unhold"))) => {
+            if m::valid_package(&arg(1)) { sys::repos::hold_plan(d.family, &arg(1), v == "hold") } else { Err("usage: ctrlpanel pkg hold|unhold PACKAGE".into()) }
+        }
         ("pkg", Some("remove")) => m::remove(&ctx, &arg(1)),
         ("fw", None | Some("list")) => {
             return match m::fw_rules(&ctx) {
@@ -1297,6 +1320,21 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             // With systemd-run, the plan carries the timer that undoes it if the session drops.
             Ok(m::fw_plan(&r, true, util::which("systemd-run")))
         }),
+        ("fw", Some("bans")) => {
+            let b = sys::diag::bans();
+            if o.json {
+                let v: std::collections::BTreeMap<String, Vec<String>> = b.into_iter().collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else if !util::which("fail2ban-client") {
+                println!("fail2ban isn't installed");
+            } else {
+                for (jail, ips) in &b {
+                    println!("{jail:<20} {}", if ips.is_empty() { "none banned".to_string() } else { ips.join(" ") });
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("fw", Some("unban")) => sys::diag::unban_plan(&arg(1), &arg(2)),
         ("fw", Some("delete")) => m::fw_rules(&ctx).and_then(|(_, have)| {
             // N is the rule's position in `ctrlpanel fw`, read again just now.
             let n: usize = arg(1).parse().map_err(|_| "give the rule's number from `ctrlpanel fw`".to_string())?;
@@ -1489,6 +1527,51 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// `service limits UNIT ...`: resource limits as ctrlpanel's drop-in, starting from the ones it
+/// already set (the Services section's form, from the command line).
+fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    use sys::svclimits::{self, Limits};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let (Some("limits"), Some(unit)) = (rest.first().map(String::as_str), rest.get(1)) else {
+        return fail("usage: ctrlpanel service limits UNIT [memory SIZE|none] [cpu PERCENT|none] [tasks N|none] [nice N|none] [nofile N|none]".into());
+    };
+    let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
+    if !unit.ends_with(".service") || unit.contains("@.") || !unit.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@:".contains(c)) {
+        return fail(format!("{} isn't a service unit", util::sanitize(&unit)));
+    }
+    if !util::is_root() && !o.dry {
+        return fail("writing a drop-in needs root (try --dry-run to preview)".into());
+    }
+    let path = svclimits::path(&unit);
+    let mut l: Limits = svclimits::parse(&std::fs::read_to_string(&path).unwrap_or_default());
+    let args = rest.get(2..).unwrap_or(&[]);
+    if args.is_empty() || args.len() % 2 != 0 {
+        return fail("give one or more of: memory SIZE, cpu PERCENT, tasks N, nice N, nofile N (none removes one)".into());
+    }
+    for pair in args.chunks(2) {
+        let v = if pair[1] == "none" { String::new() } else { pair[1].clone() };
+        match pair[0].as_str() {
+            "memory" => l.memory_max = v,
+            "cpu" => l.cpu_quota = v,
+            "tasks" => l.tasks_max = v,
+            "nice" => l.nice = v,
+            "nofile" => l.nofile = v,
+            k => return fail(format!("unknown limit {}: memory, cpu, tasks, nice or nofile", util::sanitize(k))),
+        }
+    }
+    let text = match svclimits::dropin(&unit, &l) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    let existed = std::path::Path::new(&path).exists();
+    let mut p = sys::confedit::plan(&path, &text, existed);
+    p.title = format!("Resource limits of {unit}");
+    apply(&Engine::new(fsys::Root::default(), o.dry), &p, o)
 }
 
 /// The startup subcommands; the listing is `startup_list`.
