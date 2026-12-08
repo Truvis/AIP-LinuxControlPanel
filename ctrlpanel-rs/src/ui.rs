@@ -717,14 +717,31 @@ impl TableView {
         self.headers = header.iter().map(|h| h.to_string()).collect();
         // The area minus its two borders and the header row.
         self.height = area.height.saturating_sub(3) as usize;
-        let rows: Vec<Row> = self
-            .visible
+        // Only the rows on screen are built (a frame is drawn many times a second, and a list can
+        // hold thousands): the scroll offset is kept here, as ratatui would keep it, so the
+        // selected row stays in view.
+        let h = self.height.max(1);
+        let len = self.visible.len();
+        let sel = self.state.selected().filter(|s| *s < len);
+        let mut off = self.state.offset().min(len.saturating_sub(1));
+        if let Some(s) = sel {
+            if s < off {
+                off = s;
+            } else if s >= off + h {
+                off = s + 1 - h;
+            }
+        }
+        // no empty rows at the bottom when the list got shorter
+        off = off.min(len.saturating_sub(h));
+        *self.state.offset_mut() = off;
+        let rows: Vec<Row> = self.visible[off..(off + h).min(len)]
             .iter()
             .enumerate()
-            .map(|(n, &i)| {
+            .map(|(j, &i)| {
+                let n = off + j;
                 let r = &self.rows[i];
                 Row::new(r.cells.iter().enumerate().map(|(c, text)| {
-                    let cell = Cell::from(text.clone());
+                    let cell = Cell::from(text.as_str());
                     match r.colors.get(c).copied().flatten() {
                         Some(col) => cell.style(fg(col)),
                         None => cell,
@@ -745,7 +762,8 @@ impl TableView {
             .column_spacing(1)
             .row_highlight_style(Style::new().bg(SEL).add_modifier(Modifier::BOLD))
             .highlight_symbol("▌");
-        f.render_stateful_widget(table, area, &mut self.state);
+        let mut window = TableState::default().with_selected(sel.map(|s| s - off));
+        f.render_stateful_widget(table, area, &mut window);
         self.last_area = area;
         self.register_clicks(area, widths);
         // The scrollbar goes on the right border, between the top and bottom corners; a click or
@@ -847,11 +865,18 @@ impl TextPane {
         self.height = area.height;
         let long = self.lines.len() > area.height as usize && area.width > 2;
         let text_area = if long { Rect { width: area.width - 1, ..area } } else { area };
-        f.render_widget(Paragraph::new(Text::from(self.lines.clone())).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), text_area);
+        f.render_widget(Paragraph::new(Text::from(self.window())).wrap(Wrap { trim: false }), text_area);
         if long {
             let track = Rect { x: area.x + area.width - 1, width: 1, ..area };
             self.bar(f, track);
         }
+    }
+
+    /// The lines from the scroll position, as many as could show (each takes a row at least):
+    /// copying only those keeps a long pane cheap to draw.
+    fn window(&self) -> Vec<Line<'static>> {
+        let from = (self.scroll as usize).min(self.lines.len());
+        self.lines[from..(from + self.height as usize + 1).min(self.lines.len())].to_vec()
     }
 
     /// The pane's scrollbar in `track`, clickable and draggable.
@@ -871,7 +896,7 @@ impl TextPane {
     /// Draw the pane at its scroll position.
     pub fn render(&mut self, f: &mut Frame, area: Rect, title: &str, focused: bool) {
         self.height = area.height.saturating_sub(2);
-        let p = Paragraph::new(Text::from(self.lines.clone())).block(block(title, focused)).wrap(Wrap { trim: false }).scroll((self.scroll, 0));
+        let p = Paragraph::new(Text::from(self.window())).block(block(title, focused)).wrap(Wrap { trim: false });
         f.render_widget(p, area);
         // on the right border, as a table's, when the text is longer than the pane
         if self.lines.len() > self.height as usize && area.height > 3 {
