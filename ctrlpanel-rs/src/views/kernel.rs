@@ -15,7 +15,7 @@ use crate::app::{Act, Field, Loader, Shared, View};
 use crate::fsys::Root;
 use crate::security::{self, Ctx};
 use crate::sys::kernel::{self, Cgroup, Module};
-use crate::sys::modules::{self as kmods, Inventory, Prov, Trust, Verdict};
+use crate::sys::modules::{self as kmods, Inventory, Prov, Trust, UseState, Verdict};
 use crate::sys::preload::{self, Hit, Level, Scan};
 use crate::sys::systemd;
 use crate::ui::*;
@@ -140,20 +140,30 @@ impl Kernel {
 
 /// The Modules groups: chip label, title text, key. "Needs a look" is every verdict worse than
 /// third-party (hidden, a rootkit's name, no known file, odd taint).
-const GROUPS: [(&str, &str, char); 4] = [
+const GROUPS: [(&str, &str, char); 5] = [
     ("All", "every one, worst first", 'a'),
     ("⚠ Check", "need a look: hidden, rootkit names, unknown files, odd taint", 'n'),
     ("Third-party", "third-party, built outside the kernel tree", 't'),
     ("With Linux", "ship with Linux, built with the kernel", 'k'),
+    ("Idle", "nothing uses them and they drive no device: candidates to unload (x) or block (b)", 'i'),
 ];
 
-/// Whether a verdict is in group `g` (see GROUPS).
-fn in_group(g: usize, t: Trust) -> bool {
+/// Whether a module is in group `g` (see GROUPS).
+fn in_group(g: usize, p: &Prov) -> bool {
     match g {
-        1 => t < Trust::ThirdParty,
-        2 => t == Trust::ThirdParty,
-        3 => t == Trust::Kernel,
+        1 => p.trust < Trust::ThirdParty,
+        2 => p.trust == Trust::ThirdParty,
+        3 => p.trust == Trust::Kernel,
+        4 => p.usage.state == UseState::Idle,
         _ => true,
+    }
+}
+
+/// The USE column: the verdict, with the reference count when it holds one.
+fn use_cell(p: &Prov, m: Option<&Module>) -> String {
+    match (p.usage.state, m) {
+        (UseState::InUse, Some(m)) if m.used > 0 => format!("in use ({})", m.used),
+        (st, _) => st.label().to_string(),
     }
 }
 
@@ -229,6 +239,29 @@ impl Kernel {
         ];
         // a packaged file that changed well after its package was installed: a reinstall, a
         // chmod or chown, or a replacement
+        let u = &p.usage;
+        lines.push(kv("Use", format!("{}{}", u.state.label(), match u.state {
+            UseState::InUse => ": something holds it",
+            UseState::Device => ": bound to a device, so its hardware needs it",
+            UseState::OnDemand => ": nothing uses it now, but the kernel loads this kind itself when a rule, cipher, file system or socket asks for it",
+            UseState::Idle => ": nothing references it and it drives no device; unloading (x) is undone by modprobe, blocking (b) by unblocking. A device plugged in later may need it",
+            UseState::Fixed => ": no refcnt file, so the kernel won't unload it",
+        }), match u.state { UseState::Idle => YELLOW, _ => FG }));
+        if let Some(r) = u.refcnt {
+            lines.push(kv("References", r.to_string(), FG));
+        }
+        if !u.holders.is_empty() {
+            lines.push(kv("Needed by", u.holders.join(", "), FG));
+        }
+        if !u.devices.is_empty() {
+            lines.push(kv("Drives", u.devices.join(", "), FG));
+        }
+        if !u.mounts.is_empty() {
+            lines.push(kv("Mounted at", u.mounts.join(", "), FG));
+        }
+        if !u.at_boot.is_empty() {
+            lines.push(kv("Loaded at boot by", u.at_boot.clone(), FG));
+        }
         if p.pkg_installed > 0 && p.on_disk > p.pkg_installed + 86_400 {
             lines.push(kv("Note", "the file changed after its package was installed: a reinstall, a permission change, or a replaced file (compare with the package: dpkg -V / rpm -V)", YELLOW));
         }
@@ -280,7 +313,7 @@ impl Kernel {
                     let rows = g
                         .prov
                         .iter()
-                        .filter(|p| in_group(self.group, p.trust))
+                        .filter(|p| in_group(self.group, p))
                         .map(|p| {
                             let m: Option<&Module> = d.modules.iter().find(|m| m.name == p.name);
                             let c = match p.trust.level() {
@@ -301,7 +334,7 @@ impl Kernel {
                                     crate::util::fmt_local(p.on_disk).get(..10).unwrap_or("").to_string(),
                                     p.taint.clone(),
                                     m.map(|m| fmt_bytes(m.size)).unwrap_or_default(),
-                                    m.map(|m| m.used.to_string()).unwrap_or_default(),
+                                    use_cell(p, m),
                                     m.map(|m| m.by.clone()).unwrap_or_default(),
                                 ],
                             )
@@ -310,7 +343,8 @@ impl Kernel {
                             .color(3, MUTED)
                             .color(6, if p.pkg_installed > 0 && p.on_disk > p.pkg_installed + 86_400 { YELLOW } else { MUTED })
                             .color(7, if p.taint.is_empty() { FG } else { YELLOW })
-                            .search(p.why.clone())
+                            .color(9, match p.usage.state { UseState::InUse | UseState::Device => GREEN, UseState::Idle => YELLOW, _ => MUTED })
+                            .search(format!("{} {}", p.why, p.usage.state.label()))
                         })
                         .collect();
                     self.table.set_rows(rows);
@@ -571,7 +605,7 @@ impl View for Kernel {
         match k.code {
             KeyCode::Enter if self.sub == LOADED => self.module_detail(),
             // f steps through the groups; each group's chip has its own key too
-            KeyCode::Char(c @ ('f' | 'a' | 'n' | 't' | 'k')) if self.sub == LOADED => {
+            KeyCode::Char(c @ ('f' | 'a' | 'n' | 't' | 'k' | 'i')) if self.sub == LOADED => {
                 self.group = match c {
                     'f' => (self.group + 1) % GROUPS.len(),
                     _ => GROUPS.iter().position(|g| g.2 == c).unwrap_or(0),
@@ -581,10 +615,11 @@ impl View for Kernel {
             }
             KeyCode::Enter if matches!(self.sub, COULD | PRELOAD) => self.detail(),
             KeyCode::Char('b') if self.sub == COULD => match self.selected_module() {
-                // a built-in module never goes through the module loader, so modprobe.d can't block it.
-                // Note: module_blacklist= works in that loader too; for built-in code the kernel documents
-                // initcall_blacklist= (kernel-parameters), so this message names the wrong parameter.
-                Some(m) if m.state == "built in" => Act::warn(format!("{} is built into the kernel: only module_blacklist= on the kernel command line can stop it", m.name)),
+                // a built-in module never goes through the module loader, so modprobe.d (and the
+                // module_blacklist= parameter, which works in that loader) can't block it; the
+                // kernel's documented switch for built-in code is initcall_blacklist=, which takes
+                // init function names (kernel-parameters.txt)
+                Some(m) if m.state == "built in" => Act::warn(format!("{} is built into the kernel: modprobe.d can't block it; initcall_blacklist= on the kernel command line can skip its init function (by function name, not module name)", m.name)),
                 Some(m) => {
                     let name = m.name.clone();
                     Act::plan(security::block_modules_plan(&Ctx::system(sh.distro.family), &[name.as_str()]))
@@ -705,7 +740,7 @@ impl View for Kernel {
                     .iter()
                     .enumerate()
                     .map(|(i, (label, _, key))| {
-                        let n = self.integ.as_ref().map(|g| g.prov.iter().filter(|p| in_group(i, p.trust)).count());
+                        let n = self.integ.as_ref().map(|g| g.prov.iter().filter(|p| in_group(i, p)).count());
                         Chip::new(&match n { Some(n) => format!("{label} {n}"), None => label.to_string() }, KeyCode::Char(*key), self.group == i)
                     })
                     .collect();

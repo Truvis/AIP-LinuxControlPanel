@@ -692,6 +692,102 @@ pub struct Prov {
     pub modified: i64,
     /// When its package was installed (dpkg, rpm or pacman); 0 when unknown or not packaged.
     pub pkg_installed: i64,
+    /// What uses it: references, dependent modules, devices it drives, mounts.
+    pub usage: Usage,
+}
+
+/// Whether anything uses a loaded module, as far as the kernel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum UseState {
+    /// Something holds it: a reference, a module that depends on it, or a mounted file system.
+    InUse,
+    /// It drives a device now (a bound device in sysfs), even with no open references.
+    Device,
+    /// Nothing uses it now, but it is the kind the kernel loads on demand (firewall, crypto,
+    /// file systems, network protocols), so it will likely be loaded again when needed.
+    OnDemand,
+    /// Nothing uses it and it drives no device: a candidate to unload or block.
+    Idle,
+    /// It can't be unloaded (no refcnt file: built in, or unloading is off), so it isn't judged.
+    #[default]
+    Fixed,
+}
+
+impl UseState {
+    /// The USE column's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            UseState::InUse => "in use",
+            UseState::Device => "drives a device",
+            UseState::OnDemand => "on demand",
+            UseState::Idle => "idle",
+            UseState::Fixed => "can't unload",
+        }
+    }
+}
+
+/// The evidence behind a module's UseState.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Usage {
+    /// /sys/module/NAME/refcnt (stable ABI: present only when the module can be unloaded).
+    pub refcnt: Option<u32>,
+    /// Modules that depend on it (/sys/module/NAME/holders).
+    pub holders: Vec<String>,
+    /// Devices bound to its drivers (/sys/module/NAME/drivers/BUS:DRIVER, then that driver's
+    /// device links in /sys/bus/BUS/drivers/DRIVER).
+    pub devices: Vec<String>,
+    /// Mount points of a file system of its type.
+    pub mounts: Vec<String>,
+    /// The file that loads it at boot (modules-load.d), if one does.
+    pub at_boot: String,
+    /// The verdict.
+    pub state: UseState,
+}
+
+/// The entries in a driver's sysfs directory that aren't devices.
+const DRIVER_CONTROL: [&str; 7] = ["bind", "unbind", "new_id", "remove_id", "uevent", "module", "subsystem"];
+
+/// The kinds the kernel loads by itself when something asks (request_module): a firewall rule,
+/// a cipher, a file system type, a socket family. Idle ones are expected, not leftovers.
+const ON_DEMAND: [&str; 4] = ["firewall", "crypto", "filesystem", "networking"];
+
+/// What uses module `name`. `kind` is its kind (see [`kind_of`]); `mounts_text` is
+/// /proc/self/mounts; `at_boot` the modules-load.d file that names it.
+pub fn usage(root: &Root, name: &str, kind: &str, mounts_text: &str, at_boot: &str) -> Usage {
+    let base = format!("/sys/module/{name}");
+    let refcnt = root.read_string(&format!("{base}/refcnt")).and_then(|v| v.trim().parse().ok());
+    let holders = root.list(&format!("{base}/holders"));
+    let mut devices = Vec::new();
+    for entry in root.list(&format!("{base}/drivers")) {
+        // named BUS:DRIVER (pci:e1000e, usb:btusb)
+        let Some((bus, drv)) = entry.split_once(':') else { continue };
+        for d in root.list(&format!("/sys/bus/{bus}/drivers/{drv}")) {
+            if !DRIVER_CONTROL.contains(&d.as_str()) {
+                devices.push(format!("{bus} {d}"));
+            }
+        }
+    }
+    // a file system module serves the mounts of its type (nfs also serves nfs4)
+    let mounts: Vec<String> = mounts_text
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let t = f.get(2)?;
+            (norm(t) == name || (name == "nfs" && t.starts_with("nfs"))).then(|| f[1].to_string())
+        })
+        .collect();
+    let state = if refcnt.is_none() {
+        UseState::Fixed
+    } else if refcnt.unwrap_or(0) > 0 || !holders.is_empty() || !mounts.is_empty() {
+        UseState::InUse
+    } else if !devices.is_empty() {
+        UseState::Device
+    } else if ON_DEMAND.contains(&kind) || ["nf_", "nft_", "xt_", "ipt_", "ip6t_", "ebt_", "iptable_", "ip6table_"].iter().any(|p| name.starts_with(p)) {
+        UseState::OnDemand
+    } else {
+        UseState::Idle
+    };
+    Usage { refcnt, holders, devices, mounts, at_boot: at_boot.to_string(), state }
 }
 
 /// When packages were installed: seconds since 1970 by package name. dpkg: its file list's
@@ -930,6 +1026,7 @@ pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String
     let mut names: BTreeSet<String> = proc_modules(root);
     names.extend(hidden.iter().cloned());
     let dir = inv.dir.clone().unwrap_or_default();
+    let mounts = root.read_string("/proc/self/mounts").unwrap_or_default();
     let mut out = Vec::new();
     for n in names {
         let file = inv.modules.iter().find(|m| m.name == n && m.state != "built in");
@@ -960,7 +1057,9 @@ pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String
             (Trust::Kernel, format!("built with the kernel (no out-of-tree taint), though its file is in {origin}/; {from}"))
         };
         let kind = if path.is_empty() { "unknown" } else { kind_of(&path) };
-        out.push(Prov { name: n, trust, origin, package, taint, path, kind, why, on_disk: 0, modified: 0, pkg_installed: 0 });
+        let at_boot = inv.modules.iter().find(|m| m.name == n).map(|m| m.at_boot.clone()).unwrap_or_default();
+        let usage = usage(root, &n, kind, &mounts, &at_boot);
+        out.push(Prov { name: n, trust, origin, package, taint, path, kind, why, on_disk: 0, modified: 0, pkg_installed: 0, usage });
     }
     out.sort_by(|a, b| a.trust.cmp(&b.trust).then(a.name.cmp(&b.name)));
     out
@@ -981,6 +1080,42 @@ mod tests {
             root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
         }
         root
+    }
+
+    /// What uses a module: a reference or a dependent module (in use), a bound device, a mounted
+    /// file system of its type, the on-demand kinds, idle, and no refcnt file (can't unload).
+    #[test]
+    fn module_usage() {
+        let root = tree(
+            "usage",
+            &[
+                ("/sys/module/btusb/refcnt", "0\n"),
+                ("/sys/module/btusb/drivers/usb:btusb/.keep", ""),
+                ("/sys/bus/usb/drivers/btusb/1-1:1.0/uevent", ""),
+                ("/sys/bus/usb/drivers/btusb/bind", ""),
+                ("/sys/bus/usb/drivers/btusb/uevent", ""),
+                ("/sys/module/bluetooth/refcnt", "2\n"),
+                ("/sys/module/bluetooth/holders/btusb/.keep", ""),
+                ("/sys/module/dummy/refcnt", "0\n"),
+                ("/sys/module/ext4/refcnt", "0\n"),
+                ("/sys/module/nf_tables/refcnt", "0\n"),
+                ("/sys/module/crc32c_generic/refcnt", "0\n"),
+            ],
+        );
+        let mounts = "/dev/sda1 / ext4 rw 0 0\nproc /proc proc rw 0 0\n";
+        let u = |n: &str, kind: &str| usage(&root, n, kind, mounts, "");
+        let bt = u("btusb", "bluetooth");
+        assert_eq!(bt.state, UseState::Device);
+        assert_eq!(bt.devices, vec!["usb 1-1:1.0".to_string()], "bind and uevent aren't devices");
+        let core = u("bluetooth", "bluetooth");
+        assert_eq!((core.state, core.holders.clone()), (UseState::InUse, vec!["btusb".to_string()]));
+        assert_eq!(u("dummy", "network driver").state, UseState::Idle);
+        let e = u("ext4", "filesystem");
+        assert_eq!((e.state, e.mounts.clone()), (UseState::InUse, vec!["/".to_string()]));
+        assert_eq!(u("nf_tables", "other").state, UseState::OnDemand);
+        assert_eq!(u("crc32c_generic", "crypto").state, UseState::OnDemand);
+        assert_eq!(u("e1000e", "network driver").state, UseState::Fixed, "no refcnt file");
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// Blocks, chains and runs, the tricks included: a config path after -C, a second command after

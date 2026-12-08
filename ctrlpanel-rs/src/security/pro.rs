@@ -984,6 +984,67 @@ pub fn usbguard_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     Ok(plan)
 }
 
+// ------------------------------------------------------------------------------- Bluetooth
+
+/// Whether this machine boots to a desktop or runs on battery (a laptop): then Bluetooth may be
+/// wanted for a headset or a keyboard, and its absence today is weaker evidence.
+fn has_desktop_or_battery(ctx: &Ctx) -> bool {
+    let battery = ctx.list("/sys/class/power_supply").iter().any(|b| ctx.file(&format!("/sys/class/power_supply/{b}/type")).is_some_and(|t| t.trim() == "Battery"));
+    battery || ctx.cmd(&["systemctl", "get-default"]).out.trim() == "graphical.target"
+}
+
+/// Bluetooth off where nothing can use it (CIS 3.1.3, DISA STIG RHEL-09-291035): with no
+/// controller (no hci device in /sys/class/bluetooth) the stack only adds attack surface. A
+/// machine with a controller is N/A; a desktop or laptop without one only warns, since an
+/// adapter may be plugged in later.
+pub fn bluetooth_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("devices belong to the container host");
+    }
+    let hci: Vec<String> = ctx.list("/sys/class/bluetooth").into_iter().filter(|n| n.starts_with("hci")).collect();
+    if !hci.is_empty() {
+        return Finding::na(format!("a Bluetooth controller is present ({}): whether it is wanted is the owner's call", hci.join(", ")));
+    }
+    let mut problems = Vec::new();
+    let (st, msg) = super::module_state(ctx, "bluetooth");
+    if matches!(st, Status::Fail | Status::Warn) && !msg.contains("built into") {
+        problems.push(format!("the bluetooth module can load: {msg}"));
+    }
+    if let Some(u) = unit_states(ctx, &["bluetooth.service"]).first()
+        && (u.active == "active" || is_enabled(&u.enabled))
+    {
+        problems.push(format!("bluetooth.service is {} and {}", u.enabled, u.active));
+    }
+    if problems.is_empty() {
+        return Finding::pass("no Bluetooth controller, and the stack can't start");
+    }
+    let f = verdict(problems, "", "parts of the Bluetooth stack can still start");
+    if has_desktop_or_battery(ctx) {
+        // a desktop or laptop: no adapter now, but one may be plugged in
+        let mut f = f;
+        f.status = Status::Warn;
+        f.detail = format!("no Bluetooth controller found, but this is a desktop or laptop: {}", f.detail);
+        return f;
+    }
+    f
+}
+
+/// Block the bluetooth module (ctrlpanel's modprobe.d file) and stop and mask bluetooth.service.
+pub fn bluetooth_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    let mut plan = super::block_modules_plan(ctx, &["bluetooth"]).unwrap_or_default();
+    if let Some(u) = unit_states(ctx, &["bluetooth.service"]).first()
+        && u.enabled != "masked"
+    {
+        plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", "bluetooth.service"], &["systemctl", "enable", "--now", "bluetooth.service"]));
+        plan.steps.push(Step::run_undo(&["systemctl", "mask", "bluetooth.service"], &["systemctl", "unmask", "bluetooth.service"]));
+    }
+    if plan.steps.is_empty() {
+        return Err("nothing to change".into());
+    }
+    plan.notes.push("a module already loaded stays until the next boot or `modprobe -r btusb bluetooth`".into());
+    Ok(plan)
+}
+
 // ------------------------------------------------------------------------------- guards
 
 /// route_localnet is how kube-proxy reaches NodePorts on 127.0.0.1: N/A on Kubernetes nodes.

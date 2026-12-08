@@ -399,6 +399,12 @@ pub fn all() -> Vec<Check> {
             .risk("USB drives, card readers and phones in storage mode stop working")
             .single()
             .refs(r("kernel_module_usb-storage_disabled", "1.1.1.9", "UBTU-24-300039", "1.1.1.9", "1.1.1.8", "RHEL-09-291010")),
+        Check::new("dev-bluetooth", "Bluetooth off where there is no controller", C::Modules, Medium,
+            Custom { detect: crate::security::pro::bluetooth_detect, fix: Some(crate::security::pro::bluetooth_fix) },
+            "The Bluetooth stack parses radio traffic from anyone in range (BlueBorne, BleedingTooth); a machine with no controller gains nothing from it being able to start.")
+            .risk("a Bluetooth adapter plugged in later won't work until the module is unblocked and bluetooth.service unmasked")
+            .single()
+            .refs(r("kernel_module_bluetooth_disabled, service_bluetooth_disabled", "3.1.3", "", "", "", "RHEL-09-291035")),
         Check::new("dev-usbguard", "USB devices allow-listed (USBGuard)", C::Modules, Medium,
             Custom { detect: crate::security::pro::usbguard_detect, fix: Some(crate::security::pro::usbguard_fix) },
             "A USB device can pose as a keyboard and type commands, or as a network card and take over traffic; USBGuard admits only known devices.")

@@ -651,3 +651,32 @@ fn usbguard_and_faillock_fix_order() {
     assert!(format!("{f:?}").contains("[\"grep\", \"-q\", \"pam_faillock.so\", \"/etc/pam.d/common-auth\"]"));
     let _ = std::fs::remove_dir_all(&root.0);
 }
+
+/// Bluetooth: a headless server with the module loaded fails and the fix blocks it and masks
+/// the service; a laptop only warns; a controller makes it N/A.
+#[test]
+fn bluetooth_where_nothing_uses_it() {
+    let show = "Id=bluetooth.service\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\n";
+    let cmds = [
+        ("modinfo -n bluetooth", 0, "/lib/modules/6.8/kernel/net/bluetooth/bluetooth.ko.zst\n"),
+        ("modprobe --showconfig", 0, ""),
+        ("systemctl show --property=Id,LoadState,UnitFileState,ActiveState bluetooth.service", 0, show),
+        ("systemctl get-default", 0, "multi-user.target\n"),
+    ];
+    let root = tree("bt", &[("/proc/modules", "bluetooth 1003520 2 btusb, Live 0x0\n"), ("/bin/false", "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &cmds);
+    let f = evaluate(&ctx, &check("dev-bluetooth"));
+    assert_eq!(f.status, Status::Fail, "{f:?}");
+    let p = plan_fix(&ctx, &[&check("dev-bluetooth")]).unwrap();
+    let t = format!("{p:?}");
+    assert!(t.contains("install bluetooth /bin/false") && t.contains("blacklist bluetooth") && t.contains("\"mask\", \"bluetooth.service\""), "{t}");
+    // a laptop: a warning
+    let lap = tree("bt-lap", &[("/proc/modules", "bluetooth 1003520 2 btusb, Live 0x0\n"), ("/sys/class/power_supply/BAT0/type", "Battery\n")]);
+    assert_eq!(evaluate(&Ctx::fake(lap.clone(), Family::Debian, &cmds), &check("dev-bluetooth")).status, Status::Warn);
+    // a controller: not this check's call
+    let hci = tree("bt-hci", &[("/sys/class/bluetooth/hci0/uevent", "")]);
+    assert_eq!(evaluate(&Ctx::fake(hci.clone(), Family::Debian, &cmds), &check("dev-bluetooth")).status, Status::Na);
+    for r in [root, lap, hci] {
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+}
