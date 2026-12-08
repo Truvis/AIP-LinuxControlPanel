@@ -1306,12 +1306,14 @@ impl App {
                     self.side_step(matches!(k.code, KeyCode::Down | KeyCode::Char('j')));
                     return;
                 }
-                KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => {
+                KeyCode::Right | KeyCode::Enter => {
                     self.side_focus = false;
                     return;
                 }
-                KeyCode::Left | KeyCode::Char('h') => return,
-                _ => {}
+                KeyCode::Left => return,
+                // any other key is the section's: the focus goes back to it and the key acts
+                // there (h edits /etc/hosts in Network, l sets the language on the Dashboard)
+                _ => self.side_focus = false,
             }
         }
         // In the content, ← goes back to the sidebar; in an app's section, whose tabs are on top,

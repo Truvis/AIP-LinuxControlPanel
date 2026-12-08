@@ -1674,7 +1674,7 @@ fn mod_norm(n: &str) -> String {
 /// as modprobe can't stop it. Otherwise its modprobe configuration decides: it passes with both
 /// `install NAME /bin/false` (stops explicit loads) and `blacklist NAME` (stops loads through
 /// its aliases, the automatic way); see modprobe.d(5).
-fn module_state(ctx: &Ctx, name: &str) -> (Status, String) {
+pub(crate) fn module_state(ctx: &Ctx, name: &str) -> (Status, String) {
     let n = mod_norm(name);
     let loaded = ctx.file("/proc/modules").unwrap_or_default().lines().any(|l| l.split_whitespace().next() == Some(n.as_str()));
     let cfg = ctx.cmd(&["modprobe", "--showconfig"]).out;

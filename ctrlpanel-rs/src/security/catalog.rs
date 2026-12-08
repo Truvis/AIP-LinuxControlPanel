@@ -144,6 +144,12 @@ pub fn all() -> Vec<Check> {
             "Keeping the first 64 KiB unmapped turns kernel NULL-pointer bugs into crashes instead of privilege escalations.")
             .risk("very old 16-bit emulators (dosemu) need a lower value")
             .refs(r("", "", "", "", "", "").also("ANSSI-BP-028 R8; KSPP")),
+        Check::new("kernel-cmdline-kspp", "Kernel boot options for memory hardening (KSPP)", C::Kernel, Low,
+            Custom { detect: crate::security::pro::kspp_cmdline_detect, fix: Some(crate::security::pro::kspp_cmdline_fix) },
+            "Zeroing memory on allocation, unmerged slab caches, a shuffled page allocator, a random kernel stack offset, strict IOMMU and no vsyscall page each take a class of kernel exploits off the table for little run-time cost.")
+            .risk("takes effect at the next boot; strict IOMMU costs some throughput on very fast network cards, and vsyscall=none stops programs built before glibc 2.14")
+            .single()
+            .refs(r("", "", "", "", "", "").also("KSPP recommended kernel command line options")),
         Check::new("kernel-mac", "Mandatory access control (AppArmor or SELinux)", C::Kernel, Medium,
             Custom { detect: mac_detect, fix: None },
             "Confines services to the files and capabilities their policy allows, so a compromised daemon can't read the rest of the system.")
@@ -399,6 +405,12 @@ pub fn all() -> Vec<Check> {
             .risk("USB drives, card readers and phones in storage mode stop working")
             .single()
             .refs(r("kernel_module_usb-storage_disabled", "1.1.1.9", "UBTU-24-300039", "1.1.1.9", "1.1.1.8", "RHEL-09-291010")),
+        Check::new("dev-bluetooth", "Bluetooth off where there is no controller", C::Modules, Medium,
+            Custom { detect: crate::security::pro::bluetooth_detect, fix: Some(crate::security::pro::bluetooth_fix) },
+            "The Bluetooth stack parses radio traffic from anyone in range (BlueBorne, BleedingTooth); a machine with no controller gains nothing from it being able to start.")
+            .risk("a Bluetooth adapter plugged in later won't work until the module is unblocked and bluetooth.service unmasked")
+            .single()
+            .refs(r("kernel_module_bluetooth_disabled, service_bluetooth_disabled", "3.1.3", "", "", "", "RHEL-09-291035")),
         Check::new("dev-usbguard", "USB devices allow-listed (USBGuard)", C::Modules, Medium,
             Custom { detect: crate::security::pro::usbguard_detect, fix: Some(crate::security::pro::usbguard_fix) },
             "A USB device can pose as a keyboard and type commands, or as a network card and take over traffic; USBGuard admits only known devices.")
@@ -466,6 +478,10 @@ pub fn all() -> Vec<Check> {
             Custom { detect: timesync_detect, fix: Some(timesync_fix) },
             "Correct time keeps log timelines, certificate checks and Kerberos working; two services at once fight over the clock.")
             .refs(r("service_chronyd_enabled, service_systemd-timesyncd_enabled", "2.3.1.1", "", "2.3.1.1", "2.3.1", "").also("the DISA STIGs require chrony specifically (UBTU-24-100700, RHEL-09-252010, RHEL-09-252015)")),
+        Check::new("svc-time-nts", "Time sources authenticated with NTS", C::Services, Low,
+            Custom { detect: crate::security::pro::nts_detect, fix: None },
+            "Unauthenticated NTP lets anyone on the path shift the clock, which breaks certificate expiry checks and Kerberos and scrambles log timelines; NTS (RFC 8915) signs the time.")
+            .refs(r("", "", "", "", "", "").also("RFC 8915; chrony.conf(5) nts option")),
         // ------------------------------------------------------------------ logging
         Check::new("log-auditd", "auditd installed and running", C::Logging, Medium,
             Custom { detect: auditd_detect, fix: Some(auditd_fix) },
@@ -482,6 +498,10 @@ pub fn all() -> Vec<Check> {
             .risk("keep_logs never deletes audit logs; when the disk is nearly full the machine drops to single-user mode")
             .single()
             .refs(r("auditd_data_retention_max_log_file_action, auditd_data_retention_space_left_action, auditd_data_retention_admin_space_left_action, auditd_data_disk_full_action, auditd_data_disk_error_action, grub2_audit_argument, grub2_audit_backlog_limit_argument", "6.2.1.3, 6.2.1.4, 6.2.2.1-6.2.2.4", "", "", "", "RHEL-09-212055, RHEL-09-653020-RHEL-09-653070, RHEL-09-653120")),
+        Check::new("log-remote", "Logs are sent off the host", C::Logging, Medium,
+            Custom { detect: crate::security::pro::log_remote_detect, fix: None },
+            "An intruder with root clears local logs first (ATT&CK T1070.002); a copy on another machine keeps the evidence and lets a SIEM see this host.")
+            .refs(r("", "", "", "", "", "").also("CIS: remote logging with rsyslog or systemd-journal-upload; NIST SP 800-92; ATT&CK T1070.002")),
         Check::new("log-journald-persistent", "Journal kept across reboots", C::Logging, Medium,
             Custom { detect: journald_storage_detect, fix: Some(journald_storage_fix) },
             "With volatile storage, the logs that explain a crash or an intrusion are gone after the next reboot.")

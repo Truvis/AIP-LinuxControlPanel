@@ -67,6 +67,7 @@ _ctrlpanel() {
             audit) cand+=(--json --fail-only) ;;
             fix) cand+=(--failed) ;;
             history | cleanup) cand+=(--json) ;;
+            tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             modules) [[ -z $sub ]] && cand+=(--all --json) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
@@ -85,7 +86,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks tune startup apps net user group fstab pkg fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -107,6 +108,16 @@ _ctrlpanel() {
                     cand=(run)
                 elif ((n == 2)) && [[ $sub == run ]]; then
                     cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)
+                fi
+                ;;
+            tune)
+                if ((n == 1)); then
+                    cand=(suggest apply set profiles profile)
+                elif ((n == 2)) && [[ $sub == set ]]; then
+                    # setting names: the second column of `ctrlpanel tune`
+                    mapfile -t cand < <(_ctrlpanel_run tune | awk 'NF > 2 && $1 != "change" { print $2 }')
+                elif ((n == 2)) && [[ $sub == profile ]]; then
+                    mapfile -t cand < <(_ctrlpanel_run tune profiles | awk 'NF > 1 && $1 != "apply" { print $1 }')
                 fi
                 ;;
             completions)

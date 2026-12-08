@@ -145,6 +145,7 @@ _ctrlpanel() {
         'history:list recorded changes'
         'cleanup:what each clean-up task would free'
         'checks:list every hardening check'
+        'tune:kernel settings, suggestions and profiles'
         'startup:what starts at boot, at login and on a schedule'
         'apps:installed server software and its configuration'
         'net:network interfaces and the tool that configures each one'
@@ -172,6 +173,7 @@ _ctrlpanel() {
           _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
+        tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest apply set profiles profile)' '*::argument:' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
         manpage) ret=0 ;;
         startup) _ctrlpanel_startup && ret=0 ;;

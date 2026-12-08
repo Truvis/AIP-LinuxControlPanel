@@ -364,33 +364,45 @@ pub fn edit_params(current: &str, param: &str, add: bool) -> Result<String, Stri
 /// proxmox-boot-tool on Proxmox's systemd-boot. Parameters that find or unlock the root file
 /// system are refused.
 pub fn param_plan(root: &Root, family: Family, b: &Boot, param: &str, add: bool) -> Result<Plan, String> {
-    if !valid_param(param) {
-        return Err(format!("\"{param}\" isn't a kernel parameter (letters, digits and _ . : , = / + - @ only)"));
+    params_plan(root, family, b, &[param], add)
+}
+
+/// The same for several parameters at once, as one change (one boot loader update, one
+/// rollback). Each is checked as `param_plan` checks one.
+pub fn params_plan(root: &Root, family: Family, b: &Boot, params: &[&str], add: bool) -> Result<Plan, String> {
+    if params.is_empty() {
+        return Err("no kernel parameter given".into());
     }
-    let key = param.split('=').next().unwrap_or(param);
-    if REFUSED.contains(&key) || REFUSED_PREFIX.iter().any(|p| key.starts_with(p)) {
-        return Err(format!("{key} is set by the installer or boot loader to find the root file system; ctrlpanel won't change it"));
+    for param in params {
+        if !valid_param(param) {
+            return Err(format!("\"{param}\" isn't a kernel parameter (letters, digits and _ . : , = / + - @ only)"));
+        }
+        let key = param.split('=').next().unwrap_or(param);
+        if REFUSED.contains(&key) || REFUSED_PREFIX.iter().any(|p| key.starts_with(p)) {
+            return Err(format!("{key} is set by the installer or boot loader to find the root file system; ctrlpanel won't change it"));
+        }
     }
     if !b.params_editable {
         return Err(b.how.clone());
     }
-    let mut plan = Plan::new(format!("{} kernel parameter {param}", if add { "Add" } else { "Remove" }), "startup");
+    // each edit applied to the line the previous one left
+    let fold = |start: &str| params.iter().try_fold(start.to_string(), |cur, p| edit_params(&cur, p, add));
+    let what = params.join(" ");
+    let mut plan = Plan::new(format!("{} kernel parameter{} {what}", if add { "Add" } else { "Remove" }, if params.len() == 1 { "" } else { "s" }), "startup");
     match b.loader {
         LoaderKind::Grub if b.grubby => {
             let cur = b.cmdline.clone().unwrap_or_default();
-            let new = edit_params(&cur, param, add)?;
+            let new = fold(&cur)?;
             // edit_params works out the new line; grubby gets the tokens to take out (an old value of the
-            // same key) and the one to add, each as a step with its undo
+            // same key) and the ones to add, each as a step with its undo
             let gone: Vec<&str> = cur.split_whitespace().filter(|t| !new.split_whitespace().any(|n| n == *t)).collect();
-            let mut steps = Vec::new();
             if !gone.is_empty() {
                 let g = gone.join(" ");
-                steps.push(Step::run_undo(&["grubby", "--update-kernel=ALL", &format!("--remove-args={g}")], &["grubby", "--update-kernel=ALL", &format!("--args={g}")]));
+                plan.steps.push(Step::run_undo(&["grubby", "--update-kernel=ALL", &format!("--remove-args={g}")], &["grubby", "--update-kernel=ALL", &format!("--args={g}")]));
             }
             if add {
-                steps.push(Step::run_undo(&["grubby", "--update-kernel=ALL", &format!("--args={param}")], &["grubby", "--update-kernel=ALL", &format!("--remove-args={param}")]));
+                plan.steps.push(Step::run_undo(&["grubby", "--update-kernel=ALL", &format!("--args={what}")], &["grubby", "--update-kernel=ALL", &format!("--remove-args={what}")]));
             }
-            plan.steps.extend(steps);
             plan.notes.push("grubby changes every boot entry; RHEL 9.1 and later carry the parameters over to newly installed kernels".into());
         }
         LoaderKind::Grub => {
@@ -400,11 +412,11 @@ pub fn param_plan(root: &Root, family: Family, b: &Boot, param: &str, add: bool)
             let linux = lcur.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
             let mut var = "GRUB_CMDLINE_LINUX_DEFAULT";
             let (mut file, mut cur) = grub_source(root, family, var);
-            let mut edited = edit_params(cur.as_ref().map(|(v, _)| v.as_str()).unwrap_or(""), param, add);
-            if !add && edited.is_err() && edit_params(&linux, param, false).is_ok() {
+            let mut edited = fold(cur.as_ref().map(|(v, _)| v.as_str()).unwrap_or(""));
+            if !add && edited.is_err() && fold(&linux).is_ok() {
                 var = "GRUB_CMDLINE_LINUX";
                 (file, cur) = (lfile, lcur);
-                edited = edit_params(&linux, param, false);
+                edited = fold(&linux);
             }
             // a value built with $VAR or backquotes can't be rewritten safely
             if cur.as_ref().is_some_and(|(_, e)| *e) {
@@ -417,13 +429,16 @@ pub fn param_plan(root: &Root, family: Family, b: &Boot, param: &str, add: bool)
             // grub-mkconfig sources the file with sh: check its syntax before the menu is regenerated
             plan.steps.push(Step::Check { argv: vec!["sh".into(), "-n".into(), file] });
             plan.after.push(b.regen.clone().ok_or("the GRUB menu generator isn't installed")?);
-            if add && linux.split_whitespace().any(|t| t.split('=').next() == Some(key)) {
-                plan.notes.push(format!("GRUB_CMDLINE_LINUX also sets {key}; the kernel sees both, and for most parameters the last one (this one) wins"));
+            for param in params {
+                let key = param.split('=').next().unwrap_or(param);
+                if add && linux.split_whitespace().any(|t| t.split('=').next() == Some(key)) {
+                    plan.notes.push(format!("GRUB_CMDLINE_LINUX also sets {key}; the kernel sees both, and for most parameters the last one (this one) wins"));
+                }
             }
         }
         LoaderKind::SystemdBoot => {
             let cur = root.read_string("/etc/kernel/cmdline").unwrap_or_default();
-            let new = edit_params(cur.trim(), param, add)?;
+            let new = fold(cur.trim())?;
             let mode = root.stat("/etc/kernel/cmdline").map_or(0o644, |m| m.mode);
             // one line; proxmox-boot-tool refresh copies it into the boot entries on its ESPs
             plan.steps.push(Step::Write { path: "/etc/kernel/cmdline".into(), content: format!("{new}\n"), mode });
@@ -431,8 +446,10 @@ pub fn param_plan(root: &Root, family: Family, b: &Boot, param: &str, add: bool)
         }
         _ => return Err(b.how.clone()),
     }
-    if add && let Some(w) = param_warning(param) {
-        plan.notes.push(w.into());
+    for param in params {
+        if add && let Some(w) = param_warning(param) {
+            plan.notes.push(w.into());
+        }
     }
     plan.notes.push("takes effect at the next boot. If the machine doesn't come up, choose another entry or edit the line in the boot menu (press e), then roll this change back".into());
     Ok(plan)
