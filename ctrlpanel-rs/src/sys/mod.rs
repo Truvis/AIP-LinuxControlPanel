@@ -59,6 +59,8 @@ pub mod svclimits;
 pub mod locale;
 // Network tools, fail2ban, core dumps, hardware.
 pub mod diag;
+// Disk I/O and system activity counters for the Dashboard.
+pub mod diskio;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

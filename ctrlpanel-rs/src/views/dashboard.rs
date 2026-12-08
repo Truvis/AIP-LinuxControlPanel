@@ -106,6 +106,17 @@ pub struct Dashboard {
     temps: Vec<Temp>,
     /// ctrlpanel's newest recorded changes.
     changes: Vec<Record>,
+    /// Disk counters at the last sample, to turn into rates.
+    disk_prev: Option<(Instant, HashMap<String, crate::sys::diskio::DiskCounters>)>,
+    /// Read and write rates of all disks together (bytes per second), for the graphs.
+    rd_hist: VecDeque<u64>,
+    wr_hist: VecDeque<u64>,
+    /// Each disk's read and write rates (bytes per second) and how busy it was (percent).
+    disk_rates: Vec<(String, u64, u64, f64)>,
+    /// /proc/stat activity at the last sample: context switches and processes created.
+    act_prev: Option<(Instant, u64, u64)>,
+    /// Context switches and new processes per second; running and blocked now.
+    activity: (u64, u64, u64, u64),
     /// The memory gauge as drawn, easing toward the real figure.
     mem_shown: f64,
     /// What needs a reboot or a service restart, read every 5 minutes and after a change.
@@ -166,6 +177,29 @@ impl Dashboard {
             push(&mut self.tx_hist, self.tx);
         }
         self.net_prev = Some((now, counters));
+        // disks: bytes per second and the share of the interval each had I/O in flight
+        let disks = crate::sys::diskio::read();
+        if let Some((t, prev)) = &self.disk_prev {
+            let dt = now.duration_since(*t).as_secs_f64().max(0.001);
+            let mut rates: Vec<(String, u64, u64, f64)> = disks
+                .iter()
+                .filter_map(|(n, c)| {
+                    let p = prev.get(n)?;
+                    Some((n.clone(), (c.read.saturating_sub(p.read) as f64 / dt) as u64, (c.written.saturating_sub(p.written) as f64 / dt) as u64, (c.busy_ms.saturating_sub(p.busy_ms) as f64 / (dt * 1000.0) * 100.0).min(100.0)))
+                })
+                .collect();
+            rates.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then(a.0.cmp(&b.0)));
+            push(&mut self.rd_hist, rates.iter().map(|r| r.1).sum());
+            push(&mut self.wr_hist, rates.iter().map(|r| r.2).sum());
+            self.disk_rates = rates;
+        }
+        self.disk_prev = Some((now, disks));
+        let (ctxt, forks, running, blocked) = crate::sys::diskio::activity();
+        if let Some((t, pc, pf)) = self.act_prev {
+            let dt = now.duration_since(t).as_secs_f64().max(0.001);
+            self.activity = ((ctxt.saturating_sub(pc) as f64 / dt) as u64, (forks.saturating_sub(pf) as f64 / dt) as u64, running, blocked);
+        }
+        self.act_prev = Some((now, ctxt, forks));
         if self.ticks.is_multiple_of(10) {
             self.disks = storage::mounts(false).into_iter().filter(|m| m.size > 0).collect();
         }
@@ -405,7 +439,7 @@ impl View for Dashboard {
     fn draw(&mut self, f: &mut Frame, area: Rect, sh: &Shared) {
         let [top, mid, bottom] = Layout::vertical([Constraint::Length(12), Constraint::Length(8), Constraint::Min(8)]).areas(area);
         let [sys, cpu] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(top);
-        let [mem, net] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(mid);
+        let [mem, net, dio] = Layout::horizontal([Constraint::Percentage(34), Constraint::Percentage(33), Constraint::Percentage(33)]).areas(mid);
 
         // system facts
         let s = sh.summary.borrow();
@@ -473,8 +507,24 @@ impl View for Dashboard {
         let b = block(&format!("CPU {:.0}%  ({} cores)", self.cpu, self.cores.len()), false);
         let inner = b.inner(cpu);
         f.render_widget(b, cpu);
-        let [spark, cores] = Layout::vertical([Constraint::Length(4), Constraint::Min(1)]).areas(inner);
+        let [spark, act, cores] = Layout::vertical([Constraint::Length(4), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
         let data = tail(&self.cpu_hist, spark.width as usize);
+        // activity: context switches and new processes per second, the run queue, and tasks
+        // waiting on I/O (a rising blocked count points at the disks, not the CPU)
+        let (cs, forks, run, blocked) = self.activity;
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("switches/s ", fg(DIM)),
+                Span::styled(format!("{cs}  "), fg(FG)),
+                Span::styled("new procs/s ", fg(DIM)),
+                Span::styled(format!("{forks}  "), fg(FG)),
+                Span::styled("running ", fg(DIM)),
+                Span::styled(format!("{run}  "), fg(FG)),
+                Span::styled("blocked on I/O ", fg(DIM)),
+                Span::styled(blocked.to_string(), fg(if blocked > 0 { YELLOW } else { FG })),
+            ])),
+            act,
+        );
         f.render_widget(Sparkline::default().data(&data).max(100).style(fg(ACCENT)), spark);
         let per: Vec<Span> = self
             .cores
@@ -524,6 +574,33 @@ impl View for Dashboard {
         let tx = tail(&self.tx_hist, w);
         f.render_widget(Sparkline::default().data(&rx).style(fg(GREEN)), r1);
         f.render_widget(Sparkline::default().data(&tx).style(fg(PURPLE)), r2);
+
+        // disk I/O: all disks together as two graphs, then the busiest disks one per line
+        set_section(YELLOW);
+        let rd = self.rd_hist.back().copied().unwrap_or(0);
+        let wr = self.wr_hist.back().copied().unwrap_or(0);
+        let b = block(&format!("Disk I/O  read {}/s  write {}/s", fmt_bytes(rd), fmt_bytes(wr)), false);
+        let inner = b.inner(dio);
+        f.render_widget(b, dio);
+        let per_disk = (inner.height as usize).saturating_sub(2).min(self.disk_rates.len());
+        let [g1, g2, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        let w = g1.width as usize;
+        f.render_widget(Sparkline::default().data(&tail(&self.rd_hist, w)).style(fg(CYAN)), g1);
+        f.render_widget(Sparkline::default().data(&tail(&self.wr_hist, w)).style(fg(YELLOW)), g2);
+        let lines: Vec<Line> = self
+            .disk_rates
+            .iter()
+            .take(per_disk)
+            .map(|(n, r, wr, util)| {
+                Line::from(vec![
+                    Span::styled(format!("{:<9}", crate::util::ellipsize(n, 8)), fg(FG)),
+                    Span::styled(format!("r {:>9}/s ", fmt_bytes(*r)), fg(CYAN)),
+                    Span::styled(format!("w {:>9}/s ", fmt_bytes(*wr)), fg(YELLOW)),
+                    Span::styled(format!("busy {util:>3.0}%"), fg(pct_color(*util))),
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), list);
 
         // Below, two rows of three: disks, temperatures, who is logged in; recent changes, recent
         // logins, recent errors.
