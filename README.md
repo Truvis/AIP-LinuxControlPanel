@@ -195,7 +195,7 @@ The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying use
 clipboard, also over SSH). Ten colour themes, two of them with drawn neon and starship-console
 backgrounds, and an Auto setting that switches between a day and a night theme by the clock.
 
-Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`, `tune`, `service`,
+Everything in the panel is also scriptable: `ctrlpanel audit`, `fix`, `rollback`, `history`, `tune`, `service`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
 `--json` and `--dry-run`. See [Quick start](#quick-start).
 

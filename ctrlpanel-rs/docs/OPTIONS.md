@@ -61,6 +61,28 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `tune profile NAME` | Apply a profile, now and at boot, as one change | `--yes`, `--dry-run` | yes |
 | `tune buffers MBIT RTT_MS` | TCP buffer limits for a link (ESnet's cases by bandwidth-delay product; limits only raised) | `--yes`, `--dry-run` | yes |
 
+### SSH keys, trust, access control, storage, containers and power
+
+| Command | What it does | Options | Root |
+|---|---|---|---|
+| `sshkey USER` | The user's authorized keys: type, fingerprint, comment, options | `--json` | no (reads what it can) |
+| `sshkey add USER KEY...` | Add a public key line, checked, with the right owner and permissions | `--yes`, `--dry-run` | yes |
+| `sshkey remove USER FINGERPRINT` | Remove a key by fingerprint (never the one this session logged in with) | `--yes`, `--dry-run` | yes |
+| `sshkey fix USER` | Fix the owner and permissions of `~/.ssh` and the keys file | `--yes`, `--dry-run` | yes |
+| `ca trust FILE`, `ca untrust FILE` | Add a CA certificate to the system trust store, or remove one added there | `--yes`, `--dry-run` | yes |
+| `mac` | SELinux or AppArmor: mode, booleans or profiles | `--json` | no |
+| `mac bool NAME on\|off` | Set an SELinux boolean, now and at boot | `--yes`, `--dry-run` | yes |
+| `mac mode enforcing\|permissive` | The SELinux mode, now and at boot | `--yes`, `--dry-run` | yes |
+| `mac profile NAME complain\|enforce` | An AppArmor profile's mode | `--yes`, `--dry-run` | yes |
+| `swap add PATH SIZE` | A swap file, on now and in `/etc/fstab` | `--yes`, `--dry-run` | yes |
+| `lv grow VG/LV SIZE` | Grow a logical volume and its file system | `--yes`, `--dry-run` | yes |
+| `container` | Docker and Podman containers and libvirt VMs | `--json` | no |
+| `container start\|stop\|restart NAME` | Start, stop or restart one | `--yes`, `--dry-run` | yes |
+| `container policy NAME POLICY` | A Docker restart policy (no, always, unless-stopped, on-failure) | `--yes`, `--dry-run` | yes |
+| `container rm NAME` | Delete a stopped container | `--yes`, `--dry-run` | yes |
+| `power reboot\|poweroff [now\|+MINUTES\|HH:MM] [MESSAGE...]` | Reboot or power off, now or later; a scheduled one is cancelled by rollback | `--yes`, `--dry-run` | yes |
+| `power cancel` | Cancel a scheduled reboot or power off | `--yes`, `--dry-run` | yes |
+
 ### Clean-up
 
 | Command | What it does | Options | Root |

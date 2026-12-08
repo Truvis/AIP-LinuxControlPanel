@@ -152,6 +152,18 @@ CASES = [
     (BAD, ["tune", "set", "no.such.setting", "1", "--yes"]), (BAD, ["tune", "frob"]), (BAD, ["tune", "buffers", "0", "10", "--yes"]), (BAD, ["tune", "profile", "no-such-profile", "--yes"]),
     (BAD, ["service", "limits", "cpmatrix", "memory", "lots", "--yes"]), (BAD, ["service", "limits", "cpmatrix", "memory", "--yes"]), (BAD, ["service", "frob"]),
     (BAD, ["user", "lock", "root", "--yes"]), (BAD, ["user", "lock", "no-such-user", "--yes"]), (BAD, ["pkg", "hold", "-rf", "--yes"]), (BAD, ["fw", "unban", "x;reboot", "1.2.3.4", "--yes"]),
+    # SSH keys, trust, access control, storage, containers and power
+    (MAYBE, ["sshkey", "root"]), (MAYBE, ["sshkey", "root", "--json"]), (RO, ["mac"]), (RO, ["mac", "--json"]), (RO, ["container"]), (RO, ["container", "--json"]),
+    (DRY, ["sshkey", "add", "root", "ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl", "cpmatrix", "--dry-run"]),
+    (DRY, ["sshkey", "fix", "root", "--dry-run"]), (DRY, ["power", "reboot", "+30", "cpmatrix", "--dry-run"]), (DRY, ["power", "poweroff", "03:00", "--dry-run"]), (DRY, ["power", "cancel", "--dry-run"]),
+    (MAYBE, ["swap", "add", "/cpmatrix-swap", "64M", "--dry-run"]),
+    # a key line that isn't one, a key for no one, a file that isn't a certificate, a trust-store
+    # escape, booleans that aren't on or off, a volume that doesn't exist, a container that doesn't,
+    # a policy that isn't one, a time that isn't one, a sub-command that doesn't exist
+    (BAD, ["sshkey", "add", "root", "not-a-key", "--yes"]), (BAD, ["sshkey", "add", "no-such-user", "ssh-ed25519", "AAAA", "--yes"]), (BAD, ["sshkey", "remove", "root", "SHA256:nope", "--yes"]),
+    (BAD, ["ca", "trust", "/etc/hostname", "--yes"]), (BAD, ["ca", "untrust", "/etc/passwd", "--yes"]), (BAD, ["ca", "untrust", "/usr/local/share/ca-certificates/../../../etc/passwd", "--yes"]),
+    (BAD, ["mac", "bool", "x", "maybe", "--yes"]), (BAD, ["mac", "frob"]), (BAD, ["lv", "grow", "no/such", "1G", "--yes"]), (BAD, ["swap", "add", "/x", "lots", "--yes"]),
+    (BAD, ["container", "stop", "no-such-container", "--yes"]), (BAD, ["container", "frob", "x"]), (BAD, ["power", "reboot", "25:00", "--yes"]), (BAD, ["power", "reboot", "+0", "--yes"]), (BAD, ["power", "frob"]),
 ]
 
 

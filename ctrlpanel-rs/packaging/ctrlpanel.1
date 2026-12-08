@@ -397,6 +397,67 @@ Resource limits of a service as ctrlpanel's drop-in
 starting from the ones already there;
 .B none
 removes one. They apply when the service next starts.
+.SS SSH keys, trust, access control, storage, containers and power
+.TP
+.BR sshkey " \fIUSER\fP [" \-\-json ]
+The user's authorized SSH keys with type, fingerprint, comment and options.
+.TP
+.BI "sshkey add" " USER KEY..."
+Add a public key line, checked first, to the user's
+.I ~/.ssh/authorized_keys
+with the right owner and permissions.
+.TP
+.BI "sshkey remove" " USER FINGERPRINT"
+Remove a key by its fingerprint; the key this session logged in with is refused.
+.TP
+.BI "sshkey fix" " USER"
+Fix the owner and permissions of
+.I ~/.ssh
+and the keys file.
+.TP
+.BR "ca trust" | untrust " \fIFILE\fP"
+Add a CA certificate (PEM) to the system trust store, or remove one that was added (a file in
+the trust store's directory).
+.TP
+.BR mac " [" \-\-json ]
+SELinux or AppArmor: the mode, and the booleans or profiles.
+.TP
+.BR "mac bool" " \fINAME\fP " on | off
+Set an SELinux boolean, now and at boot.
+.TP
+.BR "mac mode" " " enforcing | permissive
+The SELinux mode, now and in
+.IR /etc/selinux/config .
+.TP
+.BR "mac profile" " \fINAME\fP " complain | enforce
+Put an AppArmor profile in complain or enforce mode.
+.TP
+.BI "swap add" " PATH SIZE"
+Create a swap file (SIZE such as 2G), turn it on and add it to
+.IR /etc/fstab .
+.TP
+.BI "lv grow" " VG/LV SIZE"
+Grow a logical volume and its file system by SIZE.
+.TP
+.BR container " [" \-\-json ]
+Docker and Podman containers and libvirt VMs.
+.TP
+.BR "container start" | stop | restart " \fINAME\fP"
+Start, stop or restart one (starting is undone by stopping, and the reverse).
+.TP
+.BI "container policy" " NAME POLICY"
+A Docker restart policy: no, always, unless\-stopped, on\-failure.
+.TP
+.BI "container rm" " NAME"
+Delete a stopped container.
+.TP
+.BR "power reboot" | poweroff " [" now | \fI+MINUTES\fP | \fIHH:MM\fP "] [\fIMESSAGE\fP...]"
+Reboot or power off now or later; logged\-in users are told. A scheduled one is cancelled by
+rolling it back, or with
+.BR "power cancel" .
+.TP
+.B power cancel
+Cancel a scheduled reboot or power off.
 .SS Loader and kernel modules
 .TP
 .BR preload " [" \-\-json ]

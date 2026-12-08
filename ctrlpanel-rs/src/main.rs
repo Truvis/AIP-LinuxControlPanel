@@ -146,6 +146,26 @@ USAGE
                                               resource limits as a drop-in (what isn't given stays;
                                               restart the service to apply them)
 
+  ctrlpanel sshkey USER [--json]              a user's authorized SSH keys with their fingerprints
+  ctrlpanel sshkey add USER KEY...            add a public key line (checked, with the right permissions)
+  ctrlpanel sshkey remove USER FINGERPRINT    remove a key (not the one this session logged in with)
+  ctrlpanel sshkey fix USER                   fix the owner and permissions of ~/.ssh and the keys file
+  ctrlpanel ca trust|untrust FILE             add a CA certificate to the system trust store, or remove one
+  ctrlpanel mac [--json]                      SELinux or AppArmor: mode, booleans or profiles
+  ctrlpanel mac bool NAME on|off              set an SELinux boolean (now and at boot)
+  ctrlpanel mac mode enforcing|permissive     SELinux mode, now and at boot
+  ctrlpanel mac profile NAME complain|enforce put an AppArmor profile in complain or enforce mode
+  ctrlpanel swap add PATH SIZE                a swap file (SIZE such as 2G), on now and at boot
+  ctrlpanel lv grow VG/LV SIZE                grow a logical volume and its file system by SIZE
+  ctrlpanel container [--json]                Docker and Podman containers and libvirt VMs
+  ctrlpanel container start|stop|restart NAME start, stop or restart one
+  ctrlpanel container policy NAME POLICY      a Docker restart policy: no, always, unless-stopped,
+                                              on-failure
+  ctrlpanel container rm NAME                 delete a stopped container
+  ctrlpanel power reboot|poweroff [now|+MINUTES|HH:MM] [MESSAGE...]
+                                              reboot or power off, now or later (logged-in users are told)
+  ctrlpanel power cancel                      cancel a scheduled reboot or power off
+
   ctrlpanel startup [--all] [--json]          what starts at boot, at login and on a schedule
   ctrlpanel startup boot [--json]             boot time, slowest units, boot loader, kernel command line
   ctrlpanel startup enable UNIT [--now]       start a unit at boot (--now: also start it now)
@@ -296,6 +316,7 @@ fn main() -> ExitCode {
         Some("net") => net_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
+        Some(c @ ("sshkey" | "ca" | "mac" | "swap" | "lv" | "container" | "power")) => admin_cmd(&d, c, rest, &o),
         Some("completions") => completions(rest),
         Some("manpage") => manpage(rest),
         Some(other) => {
@@ -1526,6 +1547,180 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             eprintln!("unknown modules command {}; try `ctrlpanel modules`, `modules block MODULE` or `modules unblock MODULE`", util::sanitize(other));
             ExitCode::from(1)
         }
+    }
+}
+
+/// The SSH key, CA trust, SELinux/AppArmor, swap and LVM, container and power commands: the
+/// panel's actions on these, through the same plans.
+fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let sub = rest.first().map(String::as_str);
+    let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
+    // the listings only read; every other form changes something
+    let reads = matches!((cmd, sub), ("mac" | "container", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix")));
+    if !reads && !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
+    }
+    let plan: Result<Plan, String> = match (cmd, sub) {
+        ("sshkey", Some("add")) => {
+            let user = arg(1);
+            let line = rest.get(2..).unwrap_or(&[]).join(" ");
+            sys::sshkeys::owner(&user).ok_or_else(|| format!("no account named {}", util::sanitize(&user))).and_then(|(uid, gid, home)| {
+                let existing = std::fs::read_to_string(sys::sshkeys::path_for(&home)).ok();
+                sys::sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), line.trim())
+            })
+        }
+        ("sshkey", Some("remove")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).and_then(|(_, _, home)| {
+            let path = sys::sshkeys::path_for(&home);
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            sys::sshkeys::remove_plan(&arg(1), &path, &text, &arg(2), sys::sshkeys::session_key().as_deref())
+        }),
+        ("sshkey", Some("fix")) => sys::sshkeys::owner(&arg(1)).map(|(uid, gid, home)| sys::sshkeys::fix_plan(&arg(1), uid, gid, &home)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))),
+        ("sshkey", Some(user)) => {
+            let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
+            let path = sys::sshkeys::path_for(&home);
+            let keys = sys::sshkeys::keys(&std::fs::read_to_string(&path).unwrap_or_default());
+            if o.json {
+                let v: Vec<serde_json::Value> = keys.iter().map(|k| serde_json::json!({"kind": k.kind, "fingerprint": k.fingerprint, "comment": k.comment, "options": k.options})).collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else if keys.is_empty() {
+                println!("no keys in {path}");
+            } else {
+                for k in &keys {
+                    println!("{:<12} {}  {}{}", k.kind, k.fingerprint, k.comment, if k.options.is_empty() { String::new() } else { format!("  [{}]", k.options) });
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("ca", Some("trust")) => sys::certs::inspect(&arg(1)).and_then(|c| sys::certs::trust_plan(d.family, &arg(1), &c)),
+        ("ca", Some("untrust")) => {
+            let (dir, _) = sys::certs::trust_dir(d.family);
+            let path = arg(1);
+            // only a file ctrlpanel's trust directory holds: the distribution's bundle isn't edited
+            if !path.starts_with(&format!("{dir}/")) || path.contains("/../") || !std::path::Path::new(&path).is_file() {
+                Err(format!("give a certificate file in {dir}/ (the ones added to this machine's trust store)"))
+            } else {
+                let name = sys::certs::inspect(&path).map(|c| c.name).unwrap_or_else(|_| path.clone());
+                Ok(sys::certs::untrust_plan(d.family, &path, &name))
+            }
+        }
+        ("mac", None) => {
+            let m = sys::mac::read();
+            if o.json {
+                let rules: Vec<serde_json::Value> = m.rules.iter().map(|r| serde_json::json!({"name": r.name, "state": r.state, "file": r.file})).collect();
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"kind": m.kind, "mode": m.mode, "boot_mode": m.boot_mode, "rules": rules})).unwrap_or_default());
+            } else if m.kind.is_empty() {
+                println!("neither SELinux nor AppArmor is active");
+            } else {
+                println!("{} {}{}", m.kind, m.mode, if m.boot_mode.is_empty() { String::new() } else { format!(" (at boot: {})", m.boot_mode) });
+                for r in &m.rules {
+                    println!("  {:<40} {}", r.name, r.state);
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("mac", Some("bool")) => match arg(2).as_str() {
+            v @ ("on" | "off") => sys::mac::boolean_plan(&arg(1), v == "on"),
+            _ => Err("usage: ctrlpanel mac bool NAME on|off".into()),
+        },
+        ("mac", Some("mode")) => {
+            let m = sys::mac::read();
+            if m.kind != "selinux" {
+                Err("SELinux isn't active here".into())
+            } else {
+                sys::mac::mode_plan(&m.mode, &util::read("/etc/selinux/config"), &arg(1))
+            }
+        }
+        ("mac", Some("profile")) => {
+            let m = sys::mac::read();
+            let want = arg(2);
+            match m.rules.iter().find(|r| r.name == arg(1)) {
+                _ if m.kind != "apparmor" => Err("AppArmor isn't active here".into()),
+                _ if want != "complain" && want != "enforce" => Err("usage: ctrlpanel mac profile NAME complain|enforce".into()),
+                Some(r) => sys::mac::profile_plan(r, want == "enforce"),
+                None => Err(format!("no AppArmor profile named {}", util::sanitize(&arg(1)))),
+            }
+        }
+        ("swap", Some("add")) => match sys::volumes::parse_size(&arg(2)) {
+            Some(size) => {
+                let path = arg(1);
+                let dir = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or("/").to_string();
+                let fstype = util::run(&["findmnt", "-no", "FSTYPE", "-T", &dir]).out.trim().to_string();
+                sys::volumes::swapfile_plan(&Ctx::system(d.family), &path, size, &fstype)
+            }
+            None => Err("usage: ctrlpanel swap add PATH SIZE  (SIZE such as 2G or 512M)".into()),
+        },
+        ("lv", Some("grow")) => {
+            let (vgs, lvs, _) = sys::volumes::read();
+            let want = arg(1);
+            match (lvs.iter().find(|l| format!("{}/{}", l.vg, l.name) == want), sys::volumes::parse_size(&arg(2))) {
+                (Some(lv), Some(add)) => match vgs.iter().find(|g| g.name == lv.vg) {
+                    Some(vg) => sys::volumes::grow_plan(lv, vg, add),
+                    None => Err(format!("volume group {} wasn't found", lv.vg)),
+                },
+                (None, _) => Err(format!("no logical volume {} (give it as VG/LV)", util::sanitize(&want))),
+                (_, None) => Err("usage: ctrlpanel lv grow VG/LV SIZE  (SIZE such as 5G)".into()),
+            }
+        }
+        ("container", None) => {
+            let (items, errs) = sys::containers::all();
+            if o.json {
+                let v: Vec<serde_json::Value> = items.iter().map(|i| serde_json::json!({"engine": i.engine, "name": i.name, "image": i.image, "state": i.state, "status": i.status, "ports": i.ports, "restart": i.restart})).collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                for i in &items {
+                    println!("{:<8} {:<28} {:<10} {:<30} {}", i.engine, i.name, i.state, util::ellipsize(&i.image, 30), i.ports);
+                }
+                for e in &errs {
+                    eprintln!("{e}");
+                }
+                if items.is_empty() && errs.is_empty() {
+                    println!("no Docker, Podman or libvirt guests found");
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("container", Some(verb @ ("start" | "stop" | "restart" | "policy" | "rm"))) => {
+            let (items, _) = sys::containers::all();
+            match items.iter().find(|i| i.name == arg(1)) {
+                None => Err(format!("no container or VM named {}", util::sanitize(&arg(1)))),
+                Some(i) => match verb {
+                    "policy" => sys::containers::restart_policy_plan(i, &arg(2)),
+                    "rm" => sys::containers::remove_plan(i),
+                    v => sys::containers::action_plan(i, v),
+                },
+            }
+        }
+        ("power", Some("cancel")) => Ok(Plan::new("Cancel the scheduled shutdown", "power").step(engine::Step::run(&["shutdown", "-c"]))),
+        ("power", Some(what @ ("reboot" | "poweroff"))) => {
+            use sys::power::{self, When};
+            let w = rest.get(1).map(String::as_str).unwrap_or("now");
+            let when = if w == "now" {
+                Some(When::Now)
+            } else if let Some(m) = w.strip_prefix('+') {
+                m.parse::<u32>().ok().filter(|m| (1..=10_080).contains(m)).map(When::In)
+            } else {
+                power::parse_clock(w).map(|(h, m)| When::At(h, m))
+            };
+            match when {
+                None => Err("when: now, +MINUTES (1 to 10080) or HH:MM".into()),
+                Some(when) => {
+                    let message = rest.get(2..).unwrap_or(&[]).join(" ");
+                    let now = util::fmt_local(util::now_epoch() as i64);
+                    let local = power::parse_clock(now.get(11..16).unwrap_or("00:00")).unwrap_or((0, 0));
+                    let sessions = util::run(&["who"]).out.lines().count();
+                    Ok(power::plan(what == "reboot", &when, &message, local, sessions, std::env::var_os("SSH_CONNECTION").is_some()))
+                }
+            }
+        }
+        _ => Err(format!("unknown command: ctrlpanel {cmd} {}; see `ctrlpanel --help`", util::sanitize(sub.unwrap_or("")))),
+    };
+    match plan {
+        Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+        Err(e) => fail(e),
     }
 }
 

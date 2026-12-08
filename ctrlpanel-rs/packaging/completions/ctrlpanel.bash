@@ -68,6 +68,8 @@ _ctrlpanel() {
             fix) cand+=(--failed) ;;
             history | cleanup) cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
+            mac | container) [[ -z $sub ]] && cand+=(--json) ;;
+            sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
@@ -86,7 +88,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks tune service startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks tune service sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -108,6 +110,50 @@ _ctrlpanel() {
                     cand=(run)
                 elif ((n == 2)) && [[ $sub == run ]]; then
                     cand=(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)
+                fi
+                ;;
+            sshkey)
+                if ((n == 1)); then
+                    cand=(add remove fix)
+                    mapfile -t -O "${#cand[@]}" cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
+                elif ((n == 2)) && [[ $sub == add || $sub == remove || $sub == fix ]]; then
+                    mapfile -t cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
+                fi
+                ;;
+            ca)
+                ((n == 1)) && cand=(trust untrust)
+                ;;
+            mac)
+                if ((n == 1)); then
+                    cand=(bool mode profile)
+                elif ((n == 2)) && [[ $sub == mode ]]; then
+                    cand=(enforcing permissive)
+                elif ((n == 3)) && [[ $sub == bool ]]; then
+                    cand=(on off)
+                elif ((n == 3)) && [[ $sub == profile ]]; then
+                    cand=(complain enforce)
+                fi
+                ;;
+            swap)
+                ((n == 1)) && cand=(add)
+                ;;
+            lv)
+                ((n == 1)) && cand=(grow)
+                ;;
+            container)
+                if ((n == 1)); then
+                    cand=(start stop restart policy rm)
+                elif ((n == 2)); then
+                    mapfile -t cand < <(_ctrlpanel_run container | awk 'NF >= 3 { print $2 }')
+                elif ((n == 3)) && [[ $sub == policy ]]; then
+                    cand=(no always unless-stopped on-failure)
+                fi
+                ;;
+            power)
+                if ((n == 1)); then
+                    cand=(reboot poweroff cancel)
+                elif ((n == 2)) && [[ $sub == reboot || $sub == poweroff ]]; then
+                    cand=(now +5 +15 +60)
                 fi
                 ;;
             service)
