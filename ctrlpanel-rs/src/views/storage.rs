@@ -214,6 +214,10 @@ impl View for Storage {
                 }
             }
             KeyCode::Backspace if self.sub == 2 => {
+                // at the top of the file system already: say so rather than do nothing
+                if storage::parent(&self.dir) == self.dir {
+                    return Act::info(format!("{} is the top: Mounts lists the other file systems", self.dir));
+                }
                 let from = self.dir.rsplit('/').next().unwrap_or("").to_string();
                 self.dir = storage::parent(&self.dir);
                 self.table = TableView::default();

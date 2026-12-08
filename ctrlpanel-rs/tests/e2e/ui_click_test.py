@@ -127,9 +127,12 @@ def try_control(where, label, keyname, x, y, restore):
     reset()
     if snap() != home:
         restore()
+    # a key the bar no longer shows (the click moved the focus, say) isn't one to press here
+    if keyname and not any(label.replace("hint ", "").split("/")[0] in text(y) for y in range(ROWS - 4, ROWS)):
+        keyname = ""
     if keyname:
         before = snap()
-        k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ"}.get(keyname, keyname)
+        k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ", "→": "\x1b[C", "←": "\x1b[D"}.get(keyname, keyname)
         key(k, 1.0)
         ok, what = reaction(before)
         report((where, label, f"key {keyname}", ok, what))
@@ -178,7 +181,7 @@ for sec in SECTIONS:
         bar_y = find_row("Filter ") or find_row("✎") or find_row("○")
         controls = []
         if bar_y is not None:
-            for x, t in runs(bar_y, CYAN):
+            for x, t in [(x, t) for x, t in runs(bar_y, CYAN) if x >= 23]:  # right of the sidebar
                 k = t[t.rfind("(") + 1 : -1] if t.endswith(")") else ""
                 controls.append((t, k, x, bar_y))
             line = text(bar_y)
@@ -194,6 +197,8 @@ for sec in SECTIONS:
         for hint_y in range(box_end + 1, ROWS):
             for x, t in sorted(runs(hint_y, ACCENT) + runs(hint_y, MUTED)):
                 if t and t not in SKIP_HINTS:
+                    if t.startswith("←"):
+                        continue  # ← moves the focus to the sidebar: its own check below
                     controls.append((f"hint {t}", t.split("/")[0] if len(t.split("/")[0]) == 1 or t in ("Enter", "space", "Space", "F2", "Backspace", "Esc") else "", x, hint_y))
         for label, k, x, y in controls:
             try_control(where, label, k, x, y, restore)

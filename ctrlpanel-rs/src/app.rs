@@ -457,6 +457,8 @@ pub struct App {
     /// The terminal is below the size the panel needs: only its "enlarge" message is shown, so
     /// keys and clicks must not act on what can't be seen (q still quits).
     too_small: std::cell::Cell<bool>,
+    /// The sidebar has the keyboard (↑ ↓ walk the tree); otherwise the section does.
+    side_focus: bool,
     /// The current section's note, for the toolbar (the tabs used to carry it).
     toolbar_note: String,
     /// The scrollbar being dragged (its track), from a press on it until the button is let go.
@@ -533,7 +535,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -657,6 +659,37 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// One step through the sidebar tree, opening what it lands on: the next (or previous)
+    /// section, or sub-section of the current one.
+    fn side_step(&mut self, down: bool) {
+        let rows: Vec<Side> = self.side_rows().into_iter().filter(|r| *r != Side::Apps).collect();
+        let tab = self.views[self.cur].tab();
+        let pos = rows.iter().position(|r| *r == Side::Sub(self.cur, tab)).or_else(|| rows.iter().position(|r| *r == Side::Section(self.cur))).unwrap_or(0);
+        let next = if down { (pos + 1).min(rows.len().saturating_sub(1)) } else { pos.saturating_sub(1) };
+        match rows.get(next) {
+            Some(Side::Section(i)) => {
+                let i = *i;
+                self.switch(i);
+                // landing on a section from below opens its last sub-section, so ↑ reads the tree
+                // upward
+                let n = self.views[i].tabs().len();
+                if !down && next < pos && n > 1 && i < self.fixed && i != rows.get(pos).map_or(usize::MAX, |r| if let Side::Sub(j, _) = r { *j } else { usize::MAX }) {
+                    let a = self.views[i].set_tab(n - 1, &self.sh);
+                    self.handle(a);
+                }
+            }
+            Some(Side::Sub(i, t)) => {
+                let (i, t) = (*i, *t);
+                if i != self.cur {
+                    self.switch(i);
+                }
+                let a = self.views[i].set_tab(t, &self.sh);
+                self.handle(a);
+            }
+            _ => {}
+        }
     }
 
     /// Sidebar rows: the sections, the current one's sub-sections under it, and the line that
@@ -985,9 +1018,34 @@ impl App {
             self.switch(i);
             return;
         }
-        // ← and → (and v, as before) step through the section's tabs; < and > through the sort
-        // columns of its table.
+        // The sidebar has the keys while it has the focus: ↑ ↓ walk the tree (opening each
+        // section and sub-section), → or Enter go into the content.
         let tabs = self.views[self.cur].tabs().len();
+        if self.side_focus {
+            match k.code {
+                KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
+                    self.side_step(matches!(k.code, KeyCode::Down | KeyCode::Char('j')));
+                    return;
+                }
+                KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => {
+                    self.side_focus = false;
+                    return;
+                }
+                KeyCode::Left | KeyCode::Char('h') => return,
+                _ => {}
+            }
+        }
+        // In the content, ← goes back to the sidebar; in an app's section, whose tabs are on top,
+        // ← and → step through them first (← on the first tab goes to the sidebar). v still steps
+        // through any section's tabs; < and > through the sort columns of its table.
+        let top_tabs = tabs > 1 && self.cur >= self.fixed;
+        if k.code == KeyCode::Left && !(top_tabs && self.views[self.cur].tab() > 0) {
+            self.side_focus = true;
+            return;
+        }
+        if k.code == KeyCode::Right && !top_tabs {
+            return;
+        }
         match k.code {
             KeyCode::Left | KeyCode::Right | KeyCode::Char('v') if tabs > 1 => {
                 let t = self.views[self.cur].tab();
@@ -1320,8 +1378,12 @@ impl App {
                 }
                 self.on_key(KeyEvent::new(code, KeyModifiers::NONE))
             }
-            Hit::Section(i) if self.dialog.is_none() && i < self.views.len() => self.switch(i),
+            Hit::Section(i) if self.dialog.is_none() && i < self.views.len() => {
+                self.side_focus = true;
+                self.switch(i);
+            }
             Hit::Open(i, t) if self.dialog.is_none() && i < self.views.len() => {
+                self.side_focus = true;
                 self.switch(i);
                 if t < self.views[i].tabs().len() {
                     let a = self.views[i].set_tab(t, &self.sh);
@@ -1335,6 +1397,7 @@ impl App {
             }
             // a row: select it; a second click on it within half a second opens it, as Enter does
             Hit::Row(id, pos) if self.dialog.is_none() => {
+                self.side_focus = false;
                 let again = match self.views[cur].table() {
                     Some(t) if t.id() == id => t.click_row(pos),
                     _ => return,
@@ -1786,7 +1849,7 @@ impl App {
             .collect();
         // When the list scrolls, the title says where the current section is.
         let title = if rows.len() > height { format!("Sections {}/{}", self.cur + 1, self.views.len()) } else { "Sections".to_string() };
-        f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
+        f.render_widget(Paragraph::new(lines).block(block(&title, self.side_focus && self.dialog.is_none())), area);
     }
 
     /// The status line: help while filtering, else the last message, dimmed after 12 seconds.
@@ -1859,7 +1922,18 @@ impl App {
             }
             Some(Dialog::About) => vec![("Enter/Esc", "ok")],
             Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
-            None => self.views[self.cur].hints(),
+            // the sidebar's keys, then the section's actions (their keys work either way; Enter goes
+            // into the section)
+            None if self.side_focus => {
+                let mut h = vec![("↑↓", "sections"), ("→/Enter", "into the section")];
+                h.extend(self.views[self.cur].hints().into_iter().filter(|(k, _)| !k.starts_with("Enter")));
+                h
+            }
+            None => {
+                let mut h = self.views[self.cur].hints();
+                h.insert(0, ("←", "sidebar"));
+                h
+            }
         };
         let mut items = Vec::new();
         if self.dialog.is_none()
@@ -2420,6 +2494,9 @@ fn hint_key(k: &str) -> Option<KeyCode> {
         "space" | "Space" => Some(KeyCode::Char(' ')),
         "Backspace" => Some(KeyCode::Backspace),
         "F2" => Some(KeyCode::F(2)),
+        "←" => Some(KeyCode::Left),
+        "→" => Some(KeyCode::Right),
+        "↑↓" => Some(KeyCode::Down),
         // a click can't send Ctrl: the editor's Ctrl-S hint sends F3, which saves too
         "F3" | "Ctrl-S" => Some(KeyCode::F(3)),
         s if s.chars().count() == 1 => s.chars().next().filter(|c| !c.is_control()).map(KeyCode::Char),
