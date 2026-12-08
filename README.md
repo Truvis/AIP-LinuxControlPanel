@@ -667,7 +667,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 |---|---|
 | `1`..`9`, `0`, `-`, `=`, `+` | jump to a section (or click it; `+` is Tuning) |
 | `Tab` | next section |
-| `←` `→` (or click a tab) | previous, next tab of a section (`v` too) |
+| `←`, then `↑` `↓` | the sidebar tree: sections and their sub-sections (`→` or Enter back into the section; a click works too) |
 | `/` (or click the filter box) | filter the current list; Esc clears |
 | `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
 | `Enter` (or double-click a row) | details, with a button for each of the row's actions |

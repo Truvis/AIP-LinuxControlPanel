@@ -239,9 +239,12 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 ## Keys
 
-Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles, `←` and `→`
-step through a section's tabs (or click one; `v` also steps), `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End
-move (mouse wheel too), a click selects a row (the key bar at the bottom names it, ▸ NAME, and
+Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles. The
+sidebar is a tree: the current section lists its sub-sections under it (click one, or `v` steps).
+`←` moves the keyboard to the sidebar, where `↑`/`↓` walk the sections and sub-sections (each opens
+as you land on it) and `→` or Enter go back into the section (an app's section keeps its tabs on
+top: `←` `→` step through them first). In a section, `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End move
+(mouse wheel too; a click or a drag on a scrollbar moves there), a click selects a row (the key bar at the bottom names it, ▸ NAME, and
 lists every action for it) and a double click (or Enter) opens it: its details
 in a popup with a button for each of its actions, Edit among them (a row with nothing of its own
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
@@ -289,7 +292,13 @@ driver, filesystem, graphics, storage, firewall...); `b`/`u` block or unblock, `
 module ships with Linux when the kernel did not taint it out-of-tree (`O`: the loader sets it
 on any module without the intree mark that kbuild gives everything built inside the kernel
 tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
-`/etc/ld.so.preload` off. In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
+`/etc/ld.so.preload` off. In an app's Processes view: its process tree (every process in its units'
+cgroups) with CPU, memory, threads, storage reads and writes per second, open files and sockets,
+live; Enter shows everything about one (internals and the raw /proc status, limits, io, wchan, stat
+and memory-map summary); `x` `K` `H` signal it. Kernel › Modules also shows when each module's file
+arrived on disk (its change time) and when its package was installed, and flags a packaged file
+that changed afterwards; Kernel › sysctl says what each key does (636 keys, written for ctrlpanel
+from the kernel documentation, with the page). In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
 file, `x` removes a local one, `t` turns a `*-available` file on or off; `c` runs the app's
 check and `r` reloads it from any of its views. In Network › Interfaces: Enter (or a double click, or `s`) opens the
 settings window for any interface, also one nothing configures yet (filled in from what it

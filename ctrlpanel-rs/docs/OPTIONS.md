@@ -221,7 +221,9 @@ Startup:
 | `1`-`9`, `0`, `-`, `=`, `+`, or a click on the tab | jump to a section (`+` is Tuning) |
 | `Tab`, `Shift-Tab` | next, previous section |
 | arrows, `j`/`k`, PgUp, PgDn, Home, End, mouse wheel | move |
-| `←`, `→`, or a click on a tab | previous, next tab of the section (`v` too) |
+| `←` | the keyboard to the sidebar tree: `↑` `↓` walk the sections and the current one's sub-sections, opening each; `→` or Enter go back into the section (in an app's section, `←` `→` step through its tabs on top first) |
+| a click on a sub-section in the sidebar, or `v` | open it / the next one |
+| a click or drag on a scrollbar | move there |
 | `/`, or a click on the filter box | type in the filter box; Enter keeps the filter, Esc clears it. Each word must start a word in some column (`active` shows active units, not inactive ones), every word must match, and a word that starts no word anywhere matches inside words |
 | `<`, `>`, or a click on a column header | sort by the previous, next column (again on the same header: the other way round) |
 | Enter, or a double click on a row | open it: its details in a popup with a button for each of its actions (Edit among them); a single click selects it, and the key bar along the bottom names it (▸ NAME) and lists its name and a button per action |
