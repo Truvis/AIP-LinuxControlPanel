@@ -1041,7 +1041,9 @@ impl App {
                 }
                 // Enter (or a double click) on a row the view has nothing of its own to open for: a
                 // popup with the row's columns and every action for it
-                if k.code == KeyCode::Enter && matches!(a, Act::None) && !empty && !unselected {
+                // (a message alone, "nothing to free" say, is shown as well)
+                if k.code == KeyCode::Enter && matches!(a, Act::None | Act::Status(..)) && !empty && !unselected {
+                    self.handle(a);
                     self.open_row_popup();
                     return;
                 }
@@ -1236,11 +1238,12 @@ impl App {
     fn help_lines(&self) -> Vec<Line<'static>> {
         let mut v = vec![heading("Everywhere")];
         for (k, d) in [
-            ("1-9 0 - =", "jump to a section (or click it)"),
+            ("1-9 0 - = +", "jump to a section (or click it)"),
             ("Tab / Shift-Tab", "next / previous section"),
             ("Left Right", "previous / next tab of the section (or click a tab)"),
             ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
-            ("Enter", "open the selected row (or double-click it)"),
+            ("Enter", "open the selected row (or double-click it): its details and a button for each action"),
+            ("e (where offered)", "edit the file in the panel: Ctrl-S saves to a preview, F2 opens $EDITOR, Esc closes"),
             ("/", "type in the filter box (or click it); Esc clears"),
             ("< >", "sort by the previous / next column (or click a column header)"),
             ("R", "refresh this section"),
@@ -1891,7 +1894,10 @@ impl App {
             Some(Dialog::Editor { path, text, warned, .. }) => {
                 let changed = text.changed();
                 let title = format!("Edit {path}{}", if changed { "  (changed)" } else { "" });
-                let r = area.centered(Constraint::Percentage(90), Constraint::Percentage(88));
+                // as large as the screen allows, stopping above the status box so its messages stay
+                // in view
+                let w = (area.width as u32 * 9 / 10) as u16;
+                let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + 1, width: w, height: area.height.saturating_sub(8).max(12.min(area.height)) };
                 let body = popup(f, r, &title, CYAN, Vec::new(), 0, &[("Ctrl-S / F3  Save and preview", KeyCode::F(3), GREEN), ("F2  External editor", KeyCode::F(2), CYAN), ("Esc  Close", KeyCode::Esc, MUTED)]);
                 // the text with line numbers, then a footer line: where the cursor is, how to save
                 let [txt, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
@@ -2047,7 +2053,21 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     hit(r, Hit::Inert);
     let roomy = inner.height >= 12;
     let band_h = if roomy { 3 } else { 1 };
-    let foot_h = if buttons.is_empty() { u16::from(roomy) } else if roomy { 3 } else { 1 };
+    // the buttons in rows that fit the width, a blank row between rows
+    let label = |l: &str| format!("   {l}   ");
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0usize;
+    for (i, (l, _, _)) in buttons.iter().enumerate() {
+        let w = label(l).chars().count() + 2;
+        if rows.is_empty() || used + w > inner.width.saturating_sub(4) as usize {
+            rows.push(Vec::new());
+            used = 0;
+        }
+        rows.last_mut().unwrap().push(i);
+        used += w;
+    }
+    let n = rows.len() as u16;
+    let foot_h = if buttons.is_empty() { u16::from(roomy) } else if roomy { 2 * n + 1 } else { 2 * n - 1 };
     let [band, gap, body, foot] = Layout::vertical([Constraint::Length(band_h), Constraint::Length(u16::from(roomy)), Constraint::Min(1), Constraint::Length(foot_h)]).areas(inner);
     let _ = gap;
     // the title band
@@ -2060,18 +2080,22 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     if !text.is_empty() {
         f.render_widget(Paragraph::new(Text::from(text)).wrap(Wrap { trim: false }).scroll((scroll, 0)), body);
     }
-    // the buttons, padded and centred on the footer's middle row
-    if !buttons.is_empty() {
-        let row = Rect { y: foot.y + foot.height / 2, height: 1, ..foot };
-        let label = |l: &str| format!("   {l}   ");
-        let total: usize = buttons.iter().map(|(l, _, _)| label(l).chars().count()).sum::<usize>() + 2 * buttons.len().saturating_sub(1);
+    // the buttons, padded, each row centred
+    for (ri, row_idx) in rows.iter().enumerate() {
+        let y = foot.y + u16::from(roomy) + 2 * ri as u16;
+        if y >= foot.y + foot.height {
+            break;
+        }
+        let row = Rect { y, height: 1, ..foot };
+        let total: usize = row_idx.iter().map(|&i| label(buttons[i].0).chars().count()).sum::<usize>() + 2 * row_idx.len().saturating_sub(1);
         let x = row.x + (row.width.saturating_sub(total as u16)) / 2;
         let mut parts = Vec::new();
-        for (i, (l, key, c)) in buttons.iter().enumerate() {
-            if i > 0 {
+        for (j, &i) in row_idx.iter().enumerate() {
+            let (l, key, c) = buttons[i];
+            if j > 0 {
                 parts.push((Span::raw("  "), None));
             }
-            parts.push((Span::styled(label(l), Style::new().fg(BG).bg(*c).add_modifier(Modifier::BOLD)), Some(Hit::Key(*key))));
+            parts.push((Span::styled(label(l), Style::new().fg(BG).bg(c).add_modifier(Modifier::BOLD)), Some(Hit::Key(key))));
         }
         clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
     }

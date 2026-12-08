@@ -224,7 +224,8 @@ Startup:
 | `←`, `→`, or a click on a tab | previous, next tab of the section (`v` too) |
 | `/`, or a click on the filter box | type in the filter box; Enter keeps the filter, Esc clears it. Each word must start a word in some column (`active` shows active units, not inactive ones), every word must match, and a word that starts no word anywhere matches inside words |
 | `<`, `>`, or a click on a column header | sort by the previous, next column (again on the same header: the other way round) |
-| Enter, or a double click on a row | open it; a single click selects it and shows the row's action bar under it (its name and a button per action; Esc hides it) |
+| Enter, or a double click on a row | open it: its details in a popup with a button for each of its actions (Edit among them); a single click selects it, and the selection bar along the bottom shows its name and a button per action |
+| in the file editor | arrows, Home/End, PgUp/PgDn, Ctrl-Home/End, typing, Enter (keeps the indentation), Backspace, Delete, Tab, a click to place the cursor; Ctrl-S or F3 saves to a checked, reversible preview; F2 opens `$EDITOR`; Esc closes (twice with unsaved changes) |
 | a click on a toolbar toggle or a hint-bar key | as its key |
 | `R` | refresh |
 | `?` | the keys of this section |
@@ -255,7 +256,7 @@ Startup:
 | `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
-| `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the editor for app configuration files, the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |
+| `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the external editor (F2 in the panel's editor, and the command line's `edit` commands), the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |
 | `SUDO_UID`, `SUDO_GID` | the editor runs as this user on a private copy, like `sudoedit`; without them (a root login) it runs as root |
 | `TMPDIR` | where the private copy is made (default /tmp), and where netplan changes are staged |
 | `SSH_CONNECTION` | which interface carries the session, so a change to it says so in the preview |

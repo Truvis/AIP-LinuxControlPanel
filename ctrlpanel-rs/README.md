@@ -241,8 +241,11 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles, `←` and `→`
 step through a section's tabs (or click one; `v` also steps), `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End
-move (mouse wheel too), a click selects a row (and shows its action bar right under it: the
-row's name and a button for each action; Esc hides it) and a double click (or Enter) opens it, `R`
+move (mouse wheel too), a click selects a row (the selection bar along the bottom of the section
+shows its name and a button for each action) and a double click (or Enter) opens it: its details
+in a popup with a button for each of its actions, Edit among them (a row with nothing of its own
+to open shows its columns and its actions). Every popup has the same frame: a title band, text
+inset from the edges and a row of padded buttons. `R`
 refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box, `q`
 quits. `T` switches the colour theme (Night, Day, High contrast, Amber, Forest; remembered).
 `,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
@@ -325,9 +328,12 @@ For 27 well-known programs ctrlpanel also knows the command that checks a config
 commands that show the configuration as the program reads it, whether it can reload, and, for
 sshd, that a bad change can lock you out.
 
-An edit opens the file in `$SUDO_EDITOR`, `$VISUAL` or `$EDITOR` (else `editor`, `nano`, `vim`
-or `vi`) the way `sudoedit` does: on a private copy, as the user who ran sudo, read back without
-following links. Then the usual preview: the diff, the check, the reload. Applying writes the
+An edit opens the file in the panel's own editor, a popup with line numbers: arrows, Home/End,
+PgUp/PgDn, Ctrl-Home/End, typing (Enter keeps the line's indentation), Backspace, Delete, Tab, and a
+click to place the cursor. Ctrl-S (or F3, or the Save button) saves; Esc closes, asking once more
+when there are unsaved changes. F2 hands the text to `$SUDO_EDITOR`, `$VISUAL` or `$EDITOR` (else
+`editor`, `nano`, `vim` or `vi`) the way `sudoedit` does: on a private copy, as the user who ran
+sudo, read back without following links. Either way, then the usual preview: the diff, the check, the reload. Applying writes the
 file, runs the check (a failure puts the file back before anything reloads), then reloads or
 restarts the running units and makes sure they stay up (a failure puts the file back and reloads
 again). For an app with no check command, the reload is the test. sshd changes also arm a timer
