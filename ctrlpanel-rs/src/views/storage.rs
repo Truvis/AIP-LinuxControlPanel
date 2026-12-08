@@ -184,7 +184,7 @@ impl View for Storage {
             VOLUMES => self.table.render(
                 f,
                 body,
-                "Volumes and swap (g: grow a logical volume · n: new swap file)",
+                "Volumes and swap (e: extend a logical volume · n: new swap file)",
                 &["KIND", "NAME", "SIZE", "FREE / USED", "DETAIL"],
                 &[Constraint::Length(16), Constraint::Length(30), Constraint::Length(11), Constraint::Length(16), Constraint::Min(20)],
                 true,
@@ -235,7 +235,7 @@ impl View for Storage {
         if self.sub == VOLUMES {
             let key = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
             return match k.code {
-                KeyCode::Char('g') => match key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)) {
+                KeyCode::Char('e') => match key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)) {
                     Some(l) => {
                         let free = self.vols.0.iter().find(|g| g.name == l.vg).map_or(0, |g| g.free);
                         Act::Form { title: format!(" Grow {}/{} ", l.vg, l.name), tag: "grow", fields: vec![Field::new("Add", "", &format!("how much, such as 5G or 500M ({} free in {})", fmt_bytes(free), l.vg))] }
@@ -324,7 +324,7 @@ impl View for Storage {
             0 => vec![("Enter", "what uses the space")],
             2 => vec![("Enter", "open"), ("Backspace", "up")],
             3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
-            VOLUMES => vec![("g", "grow volume"), ("n", "new swap file")],
+            VOLUMES => vec![("e", "extend volume"), ("n", "new swap file")],
             _ => vec![],
         }
     }

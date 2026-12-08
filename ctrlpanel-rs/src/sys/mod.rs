@@ -52,6 +52,8 @@ pub mod volumes;
 pub mod svclimits;
 // The system language, keyboard and time sync status.
 pub mod locale;
+// Network tools, fail2ban, core dumps, hardware.
+pub mod diag;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
 // Common kernel settings, curated: value now, default, what each does; set by plan.

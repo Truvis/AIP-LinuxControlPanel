@@ -19,7 +19,9 @@ use crate::ui::*;
 use crate::util::{ellipsize, fmt_bytes, run, which};
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 7] = ["Overview", "Modules", "Could load", "Preload", "sysctl", "cgroups", "Boot"];
+const SUBS: [&str; 8] = ["Overview", "Modules", "Could load", "Preload", "sysctl", "cgroups", "Boot", "Hardware"];
+/// What the machine is: maker, firmware, CPU, memory, PCI and USB devices.
+const HARDWARE: usize = 7;
 /// Modules: the loaded modules. This and the constants below are SUBS indexes.
 const LOADED: usize = 1;
 /// Could load: every module that is loaded or could load, and what decides it.
@@ -237,6 +239,10 @@ impl Kernel {
 
     /// Refill the current sub-view.
     fn rebuild(&mut self) {
+        // Hardware is read when the tab opens
+        if self.sub == HARDWARE {
+            return;
+        }
         if matches!(self.sub, COULD | PRELOAD) {
             self.rebuild_integ();
             return;
@@ -663,6 +669,10 @@ impl View for Kernel {
         self.sub = i;
         self.table = TableView::default();
         self.text = TextPane::default();
+        if i == HARDWARE {
+            self.text.set(crate::views::plain(&crate::sys::diag::hardware(), FG));
+            return Act::None;
+        }
         self.rebuild();
         Act::None
     }

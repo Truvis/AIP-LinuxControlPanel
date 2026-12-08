@@ -327,7 +327,8 @@ impl ratatui::crossterm::Command for MouseClicks {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
         // 1002 adds motion while a button is held (dragging a scrollbar); plain mouse moves are
         // still not reported
-        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+        // and bracketed paste (2004): a terminal paste arrives as one event, not as keystrokes
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h")
     }
 
     #[cfg(windows)]
@@ -342,7 +343,7 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
     use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
     // Undo what the TUI set up (mouse capture, the alternate screen, the hidden cursor, raw
     // mode), so the editor gets an ordinary terminal; afterwards set it all up again.
-    execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show)?;
+    execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste, LeaveAlternateScreen, Show)?;
     disable_raw_mode()?;
     let r = f();
     enable_raw_mode()?;
@@ -486,6 +487,9 @@ pub struct App {
     back: Vec<Dialog>,
     /// A command that needs the terminal (passwd), run between frames: see [`Plan::then_run`].
     pending_cmd: Option<Vec<String>>,
+    /// What was last copied or cut in the panel (Ctrl-V pastes it; the terminal's clipboard
+    /// gets it too, through OSC 52).
+    clipboard: String,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -518,14 +522,14 @@ pub fn run_tui(sh: Shared) -> io::Result<()> {
     // terminal typing escape sequences for every mouse movement.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), DisableMouseCapture);
+        let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
         prev(info);
     }));
     ratatui::run(|terminal| {
         execute!(stdout(), MouseClicks)?;
         let mut app = App::new(sh);
         let r = app.main_loop(terminal);
-        let _ = execute!(stdout(), DisableMouseCapture);
+        let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
         r
     })
 }
@@ -542,7 +546,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: false, side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -634,6 +638,7 @@ impl App {
                     // Presses only: a terminal with keyboard enhancement turned on also reports releases and
                     // repeats.
                     Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
+                    Event::Paste(text) => self.on_paste(text),
                     Event::Mouse(m) => match m.kind {
                         // Shift turns the wheel sideways, as in most terminals and browsers
                         MouseEventKind::ScrollDown if m.modifiers.contains(KeyModifiers::SHIFT) => self.hscroll(true),
@@ -646,6 +651,15 @@ impl App {
                         MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
                         // dragging a scrollbar's thumb; letting go ends it
                         MouseEventKind::Drag(MouseButton::Left) => {
+                            // a drag in the editor's text selects
+                            let a = self.editor_area.get();
+                            if self.dragging.is_none()
+                                && let Some(Dialog::Editor { text, .. }) = &mut self.dialog
+                                && m.column >= a.x
+                                && m.row >= a.y
+                            {
+                                text.drag(m.column.saturating_sub(a.x) as usize, (m.row.saturating_sub(a.y) as usize).min(a.height.saturating_sub(1) as usize));
+                            }
                             if let Some(track) = self.dragging {
                                 self.bar_to(track, m.column, m.row);
                             }
@@ -787,6 +801,53 @@ impl App {
             && let Some(t) = self.views[self.cur].table()
         {
             t.hstep(right);
+        }
+    }
+
+    /// Copy `text`: to the panel's clipboard, and to the terminal's (and so the desktop's) with
+    /// the OSC 52 sequence, which most terminals take, over SSH too (tmux: set-clipboard on).
+    fn copy(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        use std::io::Write;
+        let _ = write!(stdout(), "\x1b]52;c;{}\x07", base64_padded(text.as_bytes()));
+        let _ = stdout().flush();
+        let n = text.chars().count();
+        self.clipboard = text;
+        self.set_status(format!("copied {n} character{} (Ctrl-V pastes it here; elsewhere it is on the clipboard where the terminal allows it)", if n == 1 { "" } else { "s" }), Level::Info);
+    }
+
+    /// Text pasted into the terminal (bracketed paste): where something is being typed, it goes
+    /// in there, in one piece.
+    fn on_paste(&mut self, text: String) {
+        match &mut self.dialog {
+            Some(Dialog::Editor { text: t, .. }) => t.paste(&text),
+            Some(Dialog::Input { value, .. }) => {
+                // one line, no control characters, at most 200 bytes, as typing allows
+                for c in text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()) {
+                    if value.len() >= 200 {
+                        break;
+                    }
+                    value.push(c);
+                }
+            }
+            Some(Dialog::Form { fields, focus, .. }) => {
+                if let Some(f) = fields.get_mut(*focus)
+                    && f.choices.is_empty()
+                {
+                    f.value.extend(text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()));
+                }
+            }
+            None if self.filtering => {
+                if let Some(t) = self.views[self.cur].table() {
+                    let mut f = t.filter.clone();
+                    f.extend(text.chars().take_while(|c| *c != '\n').filter(|c| !c.is_control()));
+                    t.set_filter(f);
+                }
+                self.views[self.cur].on_filter();
+            }
+            _ => {}
         }
     }
 
@@ -1014,6 +1075,18 @@ impl App {
         // In raw mode Ctrl-C is a key press, not SIGINT. It doesn't quit while a change runs or
         // waits for confirmation: the panel has to see that through.
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            // where text is being typed, Ctrl-C copies (as everywhere else) instead of quitting
+            let typed = match &self.dialog {
+                Some(Dialog::Editor { text, .. }) => Some(text.copy_text()),
+                Some(Dialog::Input { value, .. }) => Some(value.clone()),
+                Some(Dialog::Form { fields, focus, .. }) => Some(fields.get(*focus).map(|f| f.value.clone()).unwrap_or_default()),
+                None if self.filtering => self.views[self.cur].table().map(|t| t.filter.clone()),
+                _ => None,
+            };
+            if let Some(t) = typed {
+                self.copy(t);
+                return;
+            }
             if !matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) {
                 self.quit = true;
             }
@@ -1029,9 +1102,10 @@ impl App {
         }
         // Ctrl and Alt with a character are no key of the panel's: without this, Ctrl-Y would
         // confirm a change and Ctrl-Q (or Ctrl-S, which raw mode passes through) act as q and s.
-        // The one exception: Ctrl-U clears the field being edited in a form, as in a shell.
+        // The exceptions: Ctrl-U clears the field being edited in a form, as in a shell; in the
+        // editor, Ctrl-S saves and Ctrl-X, V, A and Z cut, paste, select all and undo.
         let clear = (k.code == KeyCode::Char('u') && k.modifiers == KeyModifiers::CONTROL && matches!(self.dialog, Some(Dialog::Form { .. })))
-            || (matches!(k.code, KeyCode::Char('s' | 'S')) && k.modifiers.contains(KeyModifiers::CONTROL) && matches!(self.dialog, Some(Dialog::Editor { .. })));
+            || (matches!(k.code, KeyCode::Char('s' | 'S' | 'x' | 'v' | 'a' | 'z')) && k.modifiers.contains(KeyModifiers::CONTROL) && matches!(self.dialog, Some(Dialog::Editor { .. })));
         if matches!(k.code, KeyCode::Char(_)) && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !clear {
             return;
         }
@@ -1303,6 +1377,31 @@ impl App {
             },
             Dialog::Editor { path, mut text, existed, warned } => {
                 let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                // the clipboard keys and undo
+                if ctrl && matches!(k.code, KeyCode::Char('x' | 'v' | 'a' | 'z')) {
+                    match k.code {
+                        KeyCode::Char('x') => {
+                            let t = text.cut();
+                            self.copy(t);
+                        }
+                        KeyCode::Char('v') => {
+                            if self.clipboard.is_empty() {
+                                self.set_status("nothing copied in the panel yet: paste from elsewhere with your terminal's paste (Ctrl-Shift-V, Shift-Insert or right-click)", Level::Info);
+                            } else {
+                                let c = self.clipboard.clone();
+                                text.paste(&c);
+                            }
+                        }
+                        KeyCode::Char('a') => text.select_all(),
+                        _ => {
+                            if !text.undo() {
+                                self.set_status("nothing to undo", Level::Info);
+                            }
+                        }
+                    }
+                    self.dialog = Some(Dialog::Editor { path, text, existed, warned: false });
+                    return;
+                }
                 match k.code {
                     // save: the view previews the change (a check, a reload, a rollback)
                     KeyCode::Char('s' | 'S') if ctrl => self.editor_save(path, text, existed, warned),
@@ -1485,6 +1584,8 @@ impl App {
                 let a = self.editor_area.get();
                 if let Some(Dialog::Editor { text, .. }) = &mut self.dialog {
                     text.click(x.saturating_sub(a.x) as usize, y.saturating_sub(a.y) as usize);
+                    // where a drag would start a selection from
+                    text.anchor = Some((text.row, text.col));
                 }
             }
             // a button or a hint is an action, never text for the filter: typing in the filter ends
@@ -2059,7 +2160,7 @@ impl App {
             Some(Dialog::Rollback { .. }) => vec![("y", "roll back"), ("n/Esc", "cancel")],
             Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
             Some(Dialog::Preparing { .. }) => vec![("Esc", "cancel")],
-            Some(Dialog::Editor { .. }) => vec![("Ctrl-S", "save and preview"), ("F2", "external editor"), ("Esc", "close")],
+            Some(Dialog::Editor { .. }) => vec![("Ctrl-S", "save and preview"), ("Shift+arrows", "select"), ("Ctrl-C/X/V", "copy, cut, paste"), ("Ctrl-Z", "undo"), ("F2", "external editor"), ("Esc", "close")],
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
             Some(Dialog::Form { edit, tag, .. }) => {
@@ -2257,7 +2358,31 @@ impl App {
                     num_lines.push(Line::from(Span::styled(format!("{:>w$} ", i + 1, w = gutter as usize - 1), fg(if i == text.row { ACCENT } else { DIM }))));
                     let shown: String = crate::textedit::expand(&text.lines[i]).chars().skip(text.left).take(view.width as usize).collect();
                     let style = if i == text.row { Style::new().fg(FG).bg(SEL) } else { Style::new().fg(FG) };
-                    text_lines.push(Line::from(Span::styled(format!("{shown:<w$}", w = view.width as usize), style)));
+                    let padded = format!("{shown:<w$}", w = view.width as usize);
+                    // the selected part of this line, in visual columns on screen
+                    let sel = text.selection().and_then(|((r1, c1), (r2, c2))| {
+                        if i < r1 || i > r2 {
+                            return None;
+                        }
+                        let line = &text.lines[i];
+                        let a = if i == r1 { crate::textedit::visual(line, c1) } else { 0 };
+                        // a whole line's selection shows its line end too
+                        let b = if i == r2 { crate::textedit::visual(line, c2) } else { crate::textedit::visual(line, line.chars().count()) + 1 };
+                        Some((a.saturating_sub(text.left), b.saturating_sub(text.left)))
+                    });
+                    match sel {
+                        Some((a, b)) if b > a => {
+                            let chars: Vec<char> = padded.chars().collect();
+                            let a = a.min(chars.len());
+                            let b = b.min(chars.len());
+                            text_lines.push(Line::from(vec![
+                                Span::styled(chars[..a].iter().collect::<String>(), style),
+                                Span::styled(chars[a..b].iter().collect::<String>(), Style::new().fg(BG).bg(ACCENT)),
+                                Span::styled(chars[b..].iter().collect::<String>(), style),
+                            ]));
+                        }
+                        _ => text_lines.push(Line::from(Span::styled(padded, style))),
+                    }
                 }
                 f.render_widget(Paragraph::new(num_lines), nums);
                 f.render_widget(Paragraph::new(text_lines).style(Style::new().bg(BG)), view);
@@ -2270,7 +2395,7 @@ impl App {
                 if vx < view.width && vy < view.height {
                     f.set_cursor_position((view.x + vx, view.y + vy));
                 }
-                let note = if *warned { Span::styled("unsaved changes: Esc again closes without saving", bold(YELLOW)) } else { Span::styled("Ctrl-S saves (checked, previewed, reversible) · F2 opens your $EDITOR · Esc closes", fg(DIM)) };
+                let note = if *warned { Span::styled("unsaved changes: Esc again closes without saving", bold(YELLOW)) } else { Span::styled("Ctrl-S saves (checked, previewed, reversible) · Ctrl-C/X/V copy, cut, paste · Ctrl-Z undoes · F2 opens your $EDITOR", fg(DIM)) };
                 f.render_widget(Paragraph::new(Line::from(vec![Span::styled(format!("{}   ", text.position()), fg(MUTED)), note])), foot);
             }
             Some(Dialog::Form { title, fields, focus, error, edit, tag }) => {
@@ -2486,6 +2611,15 @@ const POPUP_CHROME: u16 = 9;
 
 /// A popup's area within `r` sized to its text (wrapped to the inset width): centred, at least
 /// 12 rows, at most `r`.
+/// Standard base64 with padding (RFC 4648), for OSC 52.
+fn base64_padded(data: &[u8]) -> String {
+    let mut s = crate::sys::sshkeys::b64_encode(data);
+    while !s.len().is_multiple_of(4) {
+        s.push('=');
+    }
+    s
+}
+
 /// [`fit`] with `extra` more rows under the text (a popup's list of files).
 fn fit_rows(r: Rect, lines: &[Line], extra: u16) -> Rect {
     let w = r.width.saturating_sub(8).max(1) as usize;

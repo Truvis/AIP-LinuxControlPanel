@@ -334,6 +334,40 @@ impl View for Users {
                 };
                 Act::plan(crate::sys::sshkeys::remove_plan(&user, path, &text, fp, crate::sys::sshkeys::session_key().as_deref()))
             }
+            KeyCode::Char('b') if self.sub == 5 => {
+                if !crate::util::which("fail2ban-client") {
+                    return Act::info("fail2ban isn't installed: nothing bans addresses after failed logins here");
+                }
+                let mut lines = Vec::new();
+                for (jail, ips) in crate::sys::diag::bans() {
+                    lines.push(heading(&format!("{jail}: {} banned", ips.len())));
+                    lines.extend(ips.iter().map(|ip| ratatui::text::Line::from(format!("  {ip}"))));
+                }
+                if lines.is_empty() {
+                    lines.push(ratatui::text::Line::from("fail2ban answers no jails (is it running? systemctl status fail2ban)"));
+                }
+                Act::Detail("fail2ban bans".into(), lines)
+            }
+            KeyCode::Char('u') if self.sub == 5 => {
+                let Some(ip) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
+                let jails: Vec<String> = crate::sys::diag::bans().into_iter().filter(|(_, b)| b.contains(&ip)).map(|(j, _)| j).collect();
+                if jails.is_empty() {
+                    return Act::info(format!("{ip} isn't banned by fail2ban"));
+                }
+                let mut plan: Option<crate::engine::Plan> = None;
+                for j in &jails {
+                    match crate::sys::diag::unban_plan(j, &ip) {
+                        Ok(p) => match &mut plan {
+                            Some(all) => all.steps.extend(p.steps),
+                            None => plan = Some(p),
+                        },
+                        Err(e) => return Act::warn(e),
+                    }
+                }
+                let mut p = plan.unwrap_or_default();
+                p.title = format!("Unban {ip} ({})", jails.join(", "));
+                Act::Confirm(p)
+            }
             KeyCode::Enter if self.sub == LOGIN => {
                 let Some(p) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
                 match std::fs::read_to_string(&p) {
@@ -489,6 +523,7 @@ impl View for Users {
             2 => vec![("e", "edit /etc/sudoers")],
             3 => vec![("n", "add a key"), ("x", "remove"), ("f", "fix permissions")],
             LOGIN => vec![("Enter", "show"), ("e", "edit"), ("n", "new limits or profile.d file")],
+            5 => vec![("b", "fail2ban bans"), ("u", "unban this address")],
             _ => vec![],
         }
     }
