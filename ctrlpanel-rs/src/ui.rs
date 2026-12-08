@@ -118,13 +118,30 @@ pub fn set_motion(on: bool) {
     MOTION.with(|m| m.set(on));
 }
 
-/// One frame of easing from `from` toward `to`: a third of the distance each frame (about
-/// 0.3 s at the panel's frame rate), snapping when close; at once with motion off.
+thread_local! {
+    /// Something on screen is still moving (an ease that hasn't arrived, a fade), so the next
+    /// frame should come soon: the event loop then redraws every 16 ms instead of every 80 ms.
+    static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Note that the frame just drawn is mid-animation (see [`moving`]).
+pub fn set_moving() {
+    MOVING.with(|m| m.set(true));
+}
+
+/// Whether the last frame was mid-animation; clears the flag for the next frame.
+pub fn moving() -> bool {
+    MOVING.with(|m| m.replace(false))
+}
+
+/// One frame of easing from `from` toward `to`: half the distance each frame, at 16 ms frames
+/// while moving (about 0.1 s in all), snapping when close; at once with motion off.
 pub fn ease(from: f64, to: f64) -> f64 {
     if !motion() || (to - from).abs() < 0.6 {
         return to;
     }
-    from + (to - from) / 3.0
+    set_moving();
+    from + (to - from) / 2.0
 }
 
 /// Fade a drawn frame toward the background: `amount` 0 leaves it, 1 makes it the background.
@@ -276,6 +293,8 @@ pub enum Hit {
     Close,
     /// Nothing: a click inside a dialog, or beside one that waits for an answer.
     Inert,
+    /// The text of the inline editor (the click's position picks the cursor's place).
+    EditorText,
 }
 
 thread_local! {
@@ -484,7 +503,7 @@ pub struct TableView {
     /// view gave them.
     pub sort: Option<(usize, bool)>,
     /// The column names at the last render, for the sort keys and the toolbar.
-    headers: Vec<String>,
+    pub headers: Vec<String>,
     /// Where the table was last drawn, to find the selected row on screen.
     last_area: Rect,
 }
@@ -737,19 +756,6 @@ impl TableView {
         }
     }
 
-    /// Where the selected row is on screen (at the last render), and the bottom of the rows
-    /// area; None when no row is selected or it is scrolled out of view.
-    pub fn selected_rect(&self) -> Option<(Rect, u16)> {
-        let inner = self.last_area.inner(Margin { vertical: 1, horizontal: 1 });
-        let sel = self.state.selected()?;
-        let off = self.state.offset();
-        if sel < off || inner.height < 2 {
-            return None;
-        }
-        let y = inner.y + 1 + (sel - off) as u16;
-        (y < inner.y + inner.height).then_some((Rect { x: inner.x, y, width: inner.width, height: 1 }, inner.y + inner.height))
-    }
-
     /// Select the row at this position among those shown; true if it was selected already.
     pub fn click_row(&mut self, pos: usize) -> bool {
         if pos >= self.visible.len() {
@@ -797,6 +803,13 @@ impl TextPane {
             _ => return false,
         }
         true
+    }
+
+    /// Draw the pane's text alone (no border or title) at its scroll position: the body of a
+    /// popup.
+    pub fn render_bare(&mut self, f: &mut Frame, area: Rect) {
+        self.height = area.height;
+        f.render_widget(Paragraph::new(Text::from(self.lines.clone())).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), area);
     }
 
     /// Draw the pane at its scroll position.
