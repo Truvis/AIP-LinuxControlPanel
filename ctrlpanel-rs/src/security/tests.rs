@@ -635,3 +635,19 @@ fn usbguard_and_aide() {
     assert_eq!(evaluate(&ctx, &check("int-aide")).status, Status::Fail);
     let _ = std::fs::remove_dir_all(&root.0);
 }
+
+/// USBGuard's fix keeps the daemon masked until a non-empty policy exists; the faillock fix
+/// checks that the module really reached the stack.
+#[test]
+fn usbguard_and_faillock_fix_order() {
+    let root = tree("usbg2", &[("/sys/bus/usb/devices/usb1", ""), ("/etc/pam.d/common-auth", "auth required pam_unix.so\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update --enable faillock faillock_notify", 0, "")]);
+    let p = plan_fix(&ctx, &[&check("dev-usbguard")]).unwrap();
+    let steps: Vec<String> = p.steps.iter().map(|s| format!("{s:?}")).collect();
+    // the last step that mentions it (the mask step's undo also says unmask)
+    let at = |needle: &str| steps.iter().rposition(|s| s.contains(needle)).unwrap_or_else(|| panic!("{needle} in {steps:?}"));
+    assert!(steps[0].contains("\"mask\"") && 0 < at("install") && at("install") < at("generate-policy") && at("generate-policy") < at("\"-s\"") && at("\"-s\"") < at("\"unmask\"") && at("\"unmask\"") < at("\"enable\""));
+    let f = plan_fix(&ctx, &[&check("acct-faillock")]).unwrap();
+    assert!(format!("{f:?}").contains("[\"grep\", \"-q\", \"pam_faillock.so\", \"/etc/pam.d/common-auth\"]"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}

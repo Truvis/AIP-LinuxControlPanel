@@ -246,9 +246,13 @@ pub fn faillock_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String> {
                 let mut off = vec!["pam-auth-update", "--disable"];
                 off.extend(&names);
                 plan.steps.push(Step::run_undo(&on, &off));
+                // pam-auth-update leaves a hand-edited common-auth alone (and says so): then
+                // nothing changed, and the plan is rolled back
+                plan.steps.push(Step::check(&["grep", "-q", "pam_faillock.so", "/etc/pam.d/common-auth"]));
             }
             Family::Rhel if ctx.cmd(&["authselect", "current"]).ok() => {
                 plan.steps.push(Step::run_undo(&["authselect", "enable-feature", "with-faillock"], &["authselect", "disable-feature", "with-faillock"]));
+                plan.steps.push(Step::check(&["grep", "-q", "pam_faillock.so", "/etc/pam.d/system-auth"]));
             }
             _ => return Err("PAM here isn't managed by pam-auth-update or authselect: add pam_faillock.so (preauth before pam_unix, authfail after it) by hand".into()),
         }
@@ -951,23 +955,32 @@ pub fn usbguard_detect(ctx: &Ctx, _: &Check) -> Finding {
 /// Install USBGuard, write a policy that allows the devices attached now, and start it.
 pub fn usbguard_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     let mut plan = Plan::default();
-    if !ctx.installed().contains("usbguard") && !ctx.have("usbguard") {
+    let installed = ctx.installed().contains("usbguard") || ctx.have("usbguard");
+    if !installed {
+        // A package that starts its daemon on install with an empty policy can block the keyboard
+        // in use before the policy below exists: the unit stays masked until then.
+        plan.steps.push(Step::run_undo(&["systemctl", "mask", "usbguard.service"], &["systemctl", "unmask", "usbguard.service"]));
         let inst = packages::install_argv(ctx.family, &["usbguard"]).ok_or("no supported package manager")?;
         let rm = packages::remove_argv(ctx.family, &["usbguard"]).ok_or("no supported package manager")?;
         plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
     }
-    if ctx.root.stat(USBG_RULES).is_none_or(|m| m.len == 0) {
+    if !installed || ctx.root.stat(USBG_RULES).is_none_or(|m| m.len == 0) {
         plan.steps.push(Step::Snapshot { path: USBG_RULES.into() });
         plan.steps.push(Step::run(&["sh", "-c", "umask 077; usbguard generate-policy > /etc/usbguard/rules.conf"]));
+        // an empty policy would block everything plugged in now
+        plan.steps.push(Step::check(&["test", "-s", USBG_RULES]));
     }
     if let Some(t) = ctx.file(USBG_CONF)
         && !get(&conf_values(&t), "auditbackend").is_some_and(|v| v.eq_ignore_ascii_case("LinuxAudit"))
     {
         plan.steps.push(Step::Write { path: USBG_CONF.into(), content: set_conf_keys(&t, &[("AuditBackend", "LinuxAudit")], "="), mode: 0o600 });
     }
+    if !installed {
+        plan.steps.push(Step::run(&["systemctl", "unmask", "usbguard.service"]));
+    }
     plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "usbguard.service"], &["systemctl", "disable", "--now", "usbguard.service"]));
     plan.steps.push(Step::run(&["systemctl", "try-restart", "usbguard.service"]));
-    plan.notes.push("the policy allows the devices plugged in now; a keyboard or drive plugged in later is blocked until `usbguard allow-device ID` (list with `usbguard list-devices`)".into());
+    plan.notes.push("the policy allows the devices plugged in now; list others with `usbguard list-devices` and allow one with `usbguard allow-device ID`".into());
     Ok(plan)
 }
 
