@@ -29,6 +29,9 @@
 //! | /etc/environment, /etc/profile.d/ | | read at each login | pam_env.conf(5), bash(1) |
 //! | /etc/hosts | | read at every lookup | hosts(5) |
 //! | /etc/issue, /etc/issue.net, /etc/motd | | shown at the next login | issue(5), motd(5) |
+//! | /etc/apparmor.d/PROFILE | `apparmor_parser -Q -K FILE` (parses, loads nothing) | `apparmor_parser -r FILE` (not for a disabled profile) | apparmor_parser(8) |
+//! | /etc/apparmor.d/local/PROFILE | `apparmor_parser -Q -K` on the profile that includes it | `apparmor_parser -r` on that profile | apparmor.d(5) |
+//! | /etc/apparmor.d/abstractions/, tunables/ ... | | `systemctl reload apparmor.service` (every profile) | apparmor.d(5) |
 
 use crate::engine::{Plan, Step};
 
@@ -55,6 +58,8 @@ pub fn handling(path: &str, have: impl Fn(&str) -> bool) -> Handling {
     let under = |dir: &str| path.starts_with(dir);
     let is = |f: &str| path == f;
     let mut h = Handling { check: None, after: Vec::new(), mode: 0o644, note: String::new() };
+    // AppArmor: aa-disable links a profile's file into disable/
+    let disabled = |base: &str| !base.is_empty() && std::fs::symlink_metadata(format!("/etc/apparmor.d/disable/{base}")).is_ok();
     let check = |h: &mut Handling, prog: &str, argv: Vec<String>, what: &str| {
         if have(prog) {
             h.check = Some(argv);
@@ -131,6 +136,26 @@ pub fn handling(path: &str, have: impl Fn(&str) -> bool) -> Handling {
         check(&mut h, "ip6tables-restore", v(&["ip6tables-restore", "--test", path]), "ip6tables-restore --test");
         h.mode = 0o600;
         h.note.push_str("; not applied now, so a mistake can't lock you out: it loads at boot, or with ip6tables-restore");
+    } else if let Some(rest) = path.strip_prefix("/etc/apparmor.d/") {
+        // a profile (a file right in the directory), a profile's local override, or a part
+        // many profiles include
+        let profile = if rest.contains('/') { rest.strip_prefix("local/").filter(|b| !b.contains('/')).map(|b| format!("/etc/apparmor.d/{b}")) } else { Some(path.to_string()) };
+        match profile {
+            Some(prof) => {
+                check(&mut h, "apparmor_parser", v(&["apparmor_parser", "-Q", "-K", &prof]), "apparmor_parser -Q (parses the profile, loads nothing)");
+                let base = prof.rsplit('/').next().unwrap_or("");
+                if disabled(base) {
+                    h.note.push_str("; the profile is disabled, so nothing is loaded: it applies once it is enabled again");
+                } else if have("apparmor_parser") {
+                    h.after.push(v(&["apparmor_parser", "-r", &prof]));
+                    h.note.push_str("; apparmor_parser -r loads it, and running programs it confines get the new rules at once");
+                }
+            }
+            None => {
+                h.after.push(v(&["systemctl", "try-reload-or-restart", "apparmor.service"]));
+                h.note = "every profile is reloaded to pick it up; nothing checks it first, and a profile that no longer parses keeps its old rules (Security > Access control shows which)".into();
+            }
+        }
     } else if is("/etc/crontab") || under("/etc/cron.d/") {
         h.note = "cron rereads changed files by itself".into();
     } else {
@@ -247,6 +272,15 @@ mod tests {
         assert_eq!(handling("/etc/systemd/resolved.conf", all).after, [v(&["systemctl", "try-restart", "systemd-resolved.service"])]);
         assert_eq!(handling("/etc/audit/rules.d/audit.rules", all).after, [v(&["augenrules", "--load"])]);
         assert!(handling("/etc/resolv.conf", all).check.is_none());
+        // AppArmor: a profile is parsed, then loaded; a local override, through its profile;
+        // an abstraction, by reloading every profile
+        let h = handling("/etc/apparmor.d/usr.bin.tcpdump", all);
+        assert_eq!(h.check, Some(v(&["apparmor_parser", "-Q", "-K", "/etc/apparmor.d/usr.bin.tcpdump"])));
+        assert_eq!(h.after, [v(&["apparmor_parser", "-r", "/etc/apparmor.d/usr.bin.tcpdump"])]);
+        let h = handling("/etc/apparmor.d/local/usr.bin.man", all);
+        assert_eq!((h.check, h.after), (Some(v(&["apparmor_parser", "-Q", "-K", "/etc/apparmor.d/usr.bin.man"])), vec![v(&["apparmor_parser", "-r", "/etc/apparmor.d/usr.bin.man"])]));
+        let h = handling("/etc/apparmor.d/abstractions/base", all);
+        assert_eq!((h.check, h.after), (None, vec![v(&["systemctl", "try-reload-or-restart", "apparmor.service"])]));
         // the checker isn't installed: no check, and the note says so
         let h = handling("/etc/rsyslog.conf", |p| p != "rsyslogd");
         assert!(h.check.is_none() && h.note.contains("isn't installed"), "{}", h.note);

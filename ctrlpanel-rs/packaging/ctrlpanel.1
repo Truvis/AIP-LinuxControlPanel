@@ -639,8 +639,41 @@ Set an SELinux boolean, now and at boot.
 The SELinux mode, now and in
 .IR /etc/selinux/config .
 .TP
-.BR "mac profile" " \fINAME\fP " complain | enforce
-Put an AppArmor profile in complain or enforce mode.
+.BR "mac profile" " \fINAME\fP " complain | enforce | disable | enable | remove | edit | local
+Put an AppArmor profile in complain or enforce mode; disable it (unloaded and kept from loading
+at boot) or enable it again; remove a profile ctrlpanel created; edit the profile, or the
+.I local/
+override file a packaged profile includes, in the editor (checked with
+.B apparmor_parser \-Q
+after the write, then loaded).
+.TP
+.BI "mac new-profile" " NAME PROGRAM"
+Create an AppArmor profile for an executable in complain mode
+.RI ( /etc/apparmor.d/ctrlpanel. NAME ),
+checked with
+.B apparmor_parser \-Q
+and loaded.
+.TP
+.BR "mac port" " [" add | remove " \fITYPE PROTO PORT\fP]"
+List SELinux port labels, label a port, or remove a local label.
+.TP
+.BR "mac fcontext" " [" add " \fIPATH TYPE\fP [\fIFILETYPE\fP] | " set " \fIPATH TYPE\fP | " remove " \fIPATH\fP]"
+List the local SELinux file-context rules, or add, change or remove one; the files the rule
+covers are relabelled with
+.BR restorecon .
+.TP
+.BR "mac permissive" " [" add | remove " \fIDOMAIN\fP]"
+List the SELinux permissive domains, or make one permissive or enforced again.
+.TP
+.BR "mac module" " [" enable | disable | remove " \fINAME\fP | " install " \fIFILE\fP]"
+List the SELinux policy modules, enable or disable one, install a compiled module (.cil or .pp)
+at priority 400, or remove a local one (saved first, so a rollback installs it again).
+.TP
+.BR "mac lsm" " [" set " \fIORDER\fP | " reset ]
+The kernel's security modules: the active list and the built-in order; set the order with the
+.B lsm=
+kernel parameter, or remove it. An order that leaves out the SELinux or AppArmor in use is
+refused.
 .TP
 .BI "swap add" " PATH SIZE"
 Create a swap file (SIZE such as 2G), turn it on and add it to

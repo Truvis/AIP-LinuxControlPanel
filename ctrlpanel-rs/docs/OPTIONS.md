@@ -89,7 +89,18 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `mac` | SELinux or AppArmor: mode, booleans or profiles | `--json` | no |
 | `mac bool NAME on\|off` | Set an SELinux boolean, now and at boot | `--yes`, `--dry-run` | yes |
 | `mac mode enforcing\|permissive` | The SELinux mode, now and at boot | `--yes`, `--dry-run` | yes |
-| `mac profile NAME complain\|enforce` | An AppArmor profile's mode | `--yes`, `--dry-run` | yes |
+| `mac profile NAME complain\|enforce\|disable\|enable\|remove\|edit\|local` | An AppArmor profile's mode; disable or enable it; remove one ctrlpanel created; edit it or its `local/` overrides (checked, then loaded) | `--yes`, `--dry-run` | yes |
+| `mac new-profile NAME PROGRAM` | A new AppArmor profile in complain mode, checked and loaded | `--yes`, `--dry-run` | yes |
+| `mac port` | SELinux port labels | `--json` | no |
+| `mac port add\|remove TYPE PROTO PORT` | Label a port, or remove a local label | `--yes`, `--dry-run` | yes |
+| `mac fcontext` | The local SELinux file-context rules | `--json` | no |
+| `mac fcontext add PATH TYPE [FILETYPE]`, `set PATH TYPE`, `remove PATH` | A file-context rule, and the relabel of its files | `--yes`, `--dry-run` | yes |
+| `mac permissive` | SELinux permissive domains | `--json` | no |
+| `mac permissive add\|remove DOMAIN` | Make a domain permissive, or enforced again | `--yes`, `--dry-run` | yes |
+| `mac module` | SELinux policy modules | `--json` | no |
+| `mac module enable\|disable\|remove NAME`, `install FILE` | Enable, disable, install (priority 400) or remove a local module | `--yes`, `--dry-run` | yes |
+| `mac lsm` | The active LSMs and the built-in order | `--json` | no |
+| `mac lsm set ORDER`, `mac lsm reset` | Set or remove the `lsm=` kernel parameter | `--yes`, `--dry-run` | yes |
 | `swap add PATH SIZE` | A swap file, on now and in `/etc/fstab` | `--yes`, `--dry-run` | yes |
 | `lv grow VG/LV SIZE` | Grow a logical volume and its file system | `--yes`, `--dry-run` | yes |
 | `container` | Docker and Podman containers and libvirt VMs | `--json` | no |

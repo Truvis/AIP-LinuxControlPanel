@@ -68,7 +68,7 @@ _ctrlpanel() {
             fix) cand+=(--failed) ;;
             history | cleanup) cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
-            mac | container) [[ -z $sub ]] && cand+=(--json) ;;
+            mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json) ;;
@@ -147,13 +147,21 @@ _ctrlpanel() {
                 ;;
             mac)
                 if ((n == 1)); then
-                    cand=(bool mode profile)
+                    cand=(bool mode profile new-profile port fcontext permissive module lsm)
                 elif ((n == 2)) && [[ $sub == mode ]]; then
                     cand=(enforcing permissive)
+                elif ((n == 2)) && [[ $sub == port || $sub == permissive ]]; then
+                    cand=(add remove)
+                elif ((n == 2)) && [[ $sub == fcontext ]]; then
+                    cand=(add set remove)
+                elif ((n == 2)) && [[ $sub == module ]]; then
+                    cand=(enable disable remove install)
+                elif ((n == 2)) && [[ $sub == lsm ]]; then
+                    cand=(set reset)
                 elif ((n == 3)) && [[ $sub == bool ]]; then
                     cand=(on off)
                 elif ((n == 3)) && [[ $sub == profile ]]; then
-                    cand=(complain enforce)
+                    cand=(complain enforce disable enable remove edit local)
                 fi
                 ;;
             swap)

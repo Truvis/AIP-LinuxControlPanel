@@ -153,7 +153,7 @@ _ctrlpanel() {
         'proc:a process: its settings, a signal, new settings'
         'sshkey:authorized SSH keys: list, add, remove, fix'
         'ca:trust or untrust a CA certificate'
-        'mac:SELinux or AppArmor: mode, booleans, profiles'
+        'mac:SELinux, AppArmor and LSMs: mode, booleans, ports, file contexts, modules, profiles'
         'swap:add a swap file'
         'lv:grow a logical volume'
         'container:containers and VMs: list, start, stop, restart, policy, rm'
@@ -191,7 +191,7 @@ _ctrlpanel() {
         report) _arguments '1:section:(full summary security firewall network users services packages storage certificates modules tuning process)' '2:process ID:_pids' && ret=0 ;;
         sshkey) _arguments $common '--json[JSON output]' '1:user or subcommand:(add remove fix)' '*::argument:' && ret=0 ;;
         ca) _arguments $common '1:subcommand:(trust untrust)' '2:certificate:_files' && ret=0 ;;
-        mac) _arguments $common '--json[JSON output]' '1:subcommand:(bool mode profile)' '*::argument:(on off enforcing permissive complain enforce)' && ret=0 ;;
+        mac) _arguments $common '--json[JSON output]' '1:subcommand:(bool mode profile new-profile port fcontext permissive module lsm)' '*::argument:(on off enforcing permissive complain enforce disable enable remove edit local add set install reset)' && ret=0 ;;
         swap) _arguments $common '1:subcommand:(add)' '2:path:_files' '3:size: ' && ret=0 ;;
         lv) _arguments $common '1:subcommand:(grow)' '2:volume (VG/LV): ' '3:size: ' && ret=0 ;;
         container) _arguments $common '--json[JSON output]' '1:subcommand:(start stop restart policy rm)' '2:name: ' '3:policy:(no always unless-stopped on-failure)' && ret=0 ;;

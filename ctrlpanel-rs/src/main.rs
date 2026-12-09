@@ -231,7 +231,18 @@ USAGE
   ctrlpanel mac [--json]                      SELinux or AppArmor: mode, booleans or profiles
   ctrlpanel mac bool NAME on|off              set an SELinux boolean (now and at boot)
   ctrlpanel mac mode enforcing|permissive     SELinux mode, now and at boot
-  ctrlpanel mac profile NAME complain|enforce put an AppArmor profile in complain or enforce mode
+  ctrlpanel mac profile NAME complain|enforce|disable|enable|remove|edit|local
+                                              an AppArmor profile's mode; disable (no load at boot); remove one ctrlpanel
+                                              made; edit it or its local/ overrides (checked, then loaded)
+  ctrlpanel mac new-profile NAME PROGRAM      a new AppArmor profile for PROGRAM, in complain mode
+  ctrlpanel mac port [add|remove TYPE PROTO PORT]
+                                              SELinux port labels, or label a port / remove a local label
+  ctrlpanel mac fcontext [add PATH TYPE [FILETYPE] | set PATH TYPE | remove PATH]
+                                              SELinux file-context rules (local), relabelling the files
+  ctrlpanel mac permissive [add|remove DOMAIN] SELinux permissive domains
+  ctrlpanel mac module [enable|disable|remove NAME | install FILE]
+                                              SELinux policy modules
+  ctrlpanel mac lsm [set ORDER | reset]       the kernel's security modules; lsm= at boot
   ctrlpanel swap add PATH SIZE                a swap file (SIZE such as 2G), on now and at boot
   ctrlpanel lv grow VG/LV SIZE                grow a logical volume and its file system by SIZE
   ctrlpanel container [--json]                Docker and Podman containers and libvirt VMs
@@ -2047,7 +2058,8 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // the listings only read; every other form changes something
-    let reads = matches!((cmd, sub), ("mac" | "container", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix")));
+    let reads = matches!((cmd, sub), ("mac" | "container", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix")))
+        || (cmd == "mac" && matches!(sub, Some("port" | "fcontext" | "permissive" | "module" | "lsm")) && arg(1).is_empty());
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -2126,9 +2138,168 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let want = arg(2);
             match m.rules.iter().find(|r| r.name == arg(1)) {
                 _ if m.kind != "apparmor" => Err("AppArmor isn't active here".into()),
-                _ if want != "complain" && want != "enforce" => Err("usage: ctrlpanel mac profile NAME complain|enforce".into()),
+                _ if !matches!(want.as_str(), "complain" | "enforce" | "disable" | "enable" | "remove" | "edit" | "local") => Err("usage: ctrlpanel mac profile NAME complain|enforce|disable|enable|remove|edit|local".into()),
+                Some(r) if want == "edit" || want == "local" => {
+                    // the profile itself, or the local/ override file a packaged profile includes;
+                    // checked with apparmor_parser -Q, then loaded (sys::confedit)
+                    let path = if want == "edit" { Some(r.file.clone()).filter(|f| !f.is_empty()) } else { sys::mac::local_override(&r.file, &util::read(&r.file)) };
+                    let Some(path) = path else { return fail(format!("{}: {}", r.name, if want == "edit" { "no file in /etc/apparmor.d defines it" } else { "it doesn't include a local/ override file (edit the profile itself)" })) };
+                    let root = fsys::Root::default();
+                    let (initial, existed) = match root.read_string(&path) {
+                        Some(t) => (t, true),
+                        None => (format!("# Site-specific rules for {} (package updates keep this file).\n", r.name), false),
+                    };
+                    return match editor::edit(&path, &initial) {
+                        Ok(Some(new)) => apply(&Engine::new(root, o.dry), &sys::confedit::plan(&path, &new, existed), o),
+                        Ok(None) => {
+                            println!("no changes");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => fail(e),
+                    };
+                }
+                Some(r) if want == "disable" || want == "enable" => sys::mac::disable_plan(r, want == "disable"),
+                Some(r) if want == "remove" => sys::mac::remove_profile_plan(r),
                 Some(r) => sys::mac::profile_plan(r, want == "enforce"),
                 None => Err(format!("no AppArmor profile named {}", util::sanitize(&arg(1)))),
+            }
+        }
+        ("mac", Some("new-profile")) => {
+            let (name, program) = (arg(1), arg(2));
+            if sys::mac::read().kind != "apparmor" {
+                Err("AppArmor isn't active here".into())
+            } else if name.is_empty() || program.is_empty() {
+                Err("usage: ctrlpanel mac new-profile NAME /path/to/program".into())
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                let ok = std::fs::metadata(&program).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+                let exists = std::path::Path::new(&sys::mac::own_profile_file(&name)).exists();
+                sys::mac::new_profile_plan(&name, &program, ok, exists, std::path::Path::new("/etc/apparmor.d/abi/3.0").exists())
+            }
+        }
+        ("mac", Some("port")) => match (arg(1).as_str(), sys::mac::ports()) {
+            ("", Ok(v)) => {
+                if o.json {
+                    let rows: Vec<serde_json::Value> = v.iter().map(|l| serde_json::json!({"type": l.ty, "proto": l.proto, "ports": l.ports, "local": l.local})).collect();
+                    println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+                } else {
+                    for l in &v {
+                        println!("{:<36} {:<5} {}{}", l.ty, l.proto, l.ports, if l.local.is_empty() { String::new() } else { format!("  (local: {})", l.local) });
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            (_, Err(e)) => Err(e),
+            (verb @ ("add" | "remove"), Ok(v)) => sys::mac::port_plan(&v, &arg(2), &arg(3), &arg(4), verb == "add"),
+            _ => Err("usage: ctrlpanel mac port [add|remove TYPE tcp|udp PORT]".into()),
+        },
+        ("mac", Some("fcontext")) => match (arg(1).as_str(), sys::mac::fcontexts()) {
+            ("", Ok(v)) => {
+                if o.json {
+                    let rows: Vec<serde_json::Value> = v.iter().map(|c| serde_json::json!({"path": c.spec, "file_type": c.ftype, "context": c.context})).collect();
+                    println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+                } else if v.is_empty() {
+                    println!("no local file-context rules");
+                } else {
+                    for c in &v {
+                        println!("{:<48} {:<16} {}", c.spec, c.ftype, c.context);
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            (_, Err(e)) => Err(e),
+            (verb @ ("add" | "set" | "remove"), Ok(v)) => {
+                let spec = arg(2);
+                let action = match verb {
+                    "add" => sys::mac::FcAction::Add,
+                    "set" => sys::mac::FcAction::Modify,
+                    _ => sys::mac::FcAction::Remove,
+                };
+                // remove and set find the rule's file type; add takes it as the last word
+                let ftype = match verb {
+                    "add" => if arg(4).is_empty() { "all files".to_string() } else { arg(4).replace('-', " ") },
+                    _ => v.iter().find(|c| c.spec == spec).map(|c| c.ftype.clone()).unwrap_or_else(|| "all files".into()),
+                };
+                let exists = sys::mac::relabel_path(&spec).is_some_and(|p| std::path::Path::new(&p).exists());
+                sys::mac::fcontext_plan(&v, &spec, &ftype, &arg(3), action, exists)
+            }
+            _ => Err("usage: ctrlpanel mac fcontext [add PATH TYPE [all-files|directory|regular-file|...] | set PATH TYPE | remove PATH]".into()),
+        },
+        ("mac", Some("permissive")) => match (arg(1).as_str(), sys::mac::permissive()) {
+            ("", Ok((builtin, custom))) => {
+                if o.json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"builtin": builtin, "local": custom})).unwrap_or_default());
+                } else {
+                    for t in &custom {
+                        println!("{t:<40} local");
+                    }
+                    for t in &builtin {
+                        println!("{t:<40} the policy's");
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            (_, Err(e)) => Err(e),
+            (verb @ ("add" | "remove"), Ok((builtin, custom))) => sys::mac::permissive_plan(&custom, &builtin, &arg(2), verb == "add"),
+            _ => Err("usage: ctrlpanel mac permissive [add|remove DOMAIN]".into()),
+        },
+        ("mac", Some("module")) => match (arg(1).as_str(), sys::mac::semodules()) {
+            ("", Ok(v)) => {
+                if o.json {
+                    let rows: Vec<serde_json::Value> = v.iter().map(|m| serde_json::json!({"name": m.name, "priority": m.prio, "kind": m.kind, "disabled": m.disabled})).collect();
+                    println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+                } else {
+                    for m in &v {
+                        println!("{:<40} {:>4} {:<4} {}", m.name, m.prio, m.kind, if m.disabled { "disabled" } else { "enabled" });
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            (_, Err(e)) => Err(e),
+            ("install", Ok(v)) => {
+                let file = arg(2);
+                if std::path::Path::new(&file).is_file() { sys::mac::module_plan(&v, "", &sys::mac::ModAction::Install(file), 0) } else { Err(format!("{} isn't a file here", util::sanitize(&file))) }
+            }
+            (verb @ ("enable" | "disable" | "remove"), Ok(v)) => {
+                let action = match verb {
+                    "enable" => sys::mac::ModAction::Enable,
+                    "disable" => sys::mac::ModAction::Disable,
+                    _ => sys::mac::ModAction::Remove,
+                };
+                sys::mac::module_plan(&v, &arg(2), &action, util::now_epoch())
+            }
+            _ => Err("usage: ctrlpanel mac module [enable|disable|remove NAME | install FILE.cil|FILE.pp]".into()),
+        },
+        ("mac", Some("lsm")) => {
+            let root = fsys::Root::default();
+            let l = sys::mac::read_lsm(&root);
+            match arg(1).as_str() {
+                "" => {
+                    if o.json {
+                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"active": l.active, "built_in": l.default, "lsm_param": l.cmdline})).unwrap_or_default());
+                    } else {
+                        println!("active:   {}", l.active.join(","));
+                        println!("built in: {}", if l.default.is_empty() { "unknown (no /boot/config for this kernel)".to_string() } else { l.default.join(",") });
+                        if !l.cmdline.is_empty() {
+                            println!("lsm=      {}", l.cmdline);
+                        }
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                "set" => sys::mac::check_lsm_order(&l, &arg(2)).and_then(|order| {
+                    let b = sys::startup::boot_info(&root, d.family);
+                    let mut p = sys::startup::params_plan(&root, d.family, &b, &[&format!("lsm={order}")], true)?;
+                    p.notes.push("the order applies from the next boot; /sys/kernel/security/lsm shows it then".into());
+                    Ok(p)
+                }),
+                "reset" => {
+                    let b = sys::startup::boot_info(&root, d.family);
+                    sys::startup::params_plan(&root, d.family, &b, &["lsm"], false).map(|mut p| {
+                        p.notes.push("the kernel's built-in order (CONFIG_LSM) applies from the next boot".into());
+                        p
+                    })
+                }
+                _ => Err("usage: ctrlpanel mac lsm [set ORDER | reset]".into()),
             }
         }
         ("swap", Some("add")) => match sys::volumes::parse_size(&arg(2)) {
