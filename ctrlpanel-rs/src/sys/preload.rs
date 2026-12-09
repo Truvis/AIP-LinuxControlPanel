@@ -691,10 +691,18 @@ pub fn processes(root: &Root) -> Scan {
                 if secure { "ignored: secure-execution mode".to_string() } else { String::new() }
             } else {
                 let libs: Vec<&str> = val.split([':', ' ']).filter(|s| !s.is_empty()).collect();
-                let paths: Vec<&str> = maps.lines().map(|m| map_line(m).1).filter(|p| p.starts_with('/')).collect();
-                let n = libs.iter().filter(|l| mapped(root, l, &paths).is_some()).count();
+                // Loaded means its code is mapped executable. ld.so maps a library's first segment
+                // read-only before the code; where the mount is noexec (Docker's /dev/shm) it then
+                // fails ("cannot be preloaded (failed to map segment from shared object):
+                // ignored") and leaves only that read-only mapping behind.
+                let lines: Vec<(&str, &str)> = maps.lines().map(map_line).filter(|(_, p)| p.starts_with('/')).collect();
+                let code: Vec<&str> = lines.iter().filter(|(perms, _)| perms.contains('x')).map(|(_, p)| *p).collect();
+                let any: Vec<&str> = lines.iter().map(|(_, p)| *p).collect();
+                let n = libs.iter().filter(|l| mapped(root, l, &code).is_some()).count();
+                let refused = libs.iter().filter(|l| mapped(root, l, &code).is_none() && mapped(root, l, &any).is_some()).count();
                 match (n, secure) {
                     (n, _) if n == libs.len() => "loaded".to_string(),
+                    (0, _) if refused > 0 => "not loaded: ld.so mapped the file but couldn't map its code (a noexec mount refuses it)".to_string(),
                     (0, true) => "not loaded: secure-execution mode (setuid or file capabilities) ignores it".to_string(),
                     (0, false) => "not loaded (missing file, or the program isn't dynamically linked)".to_string(),
                     (n, _) => format!("{n} of {} loaded", libs.len()),
@@ -1063,7 +1071,7 @@ mod tests {
         assert!(hits.iter().any(|h| h.what == "/var/tmp/.lib" && h.level == Level::Alert), "{hits:#?}");
     }
 
-    /// Three processes: root's with a preload from /dev/shm and odd mappings, a setuid one in
+    /// Four processes: root's with a preload from /dev/shm and odd mappings, a setuid one in
     /// secure-execution mode with an allocator preloaded, and one with LD_LIBRARY_PATH.
     fn proc_tree(tag: &str) -> Root {
         let env = |pairs: &[&str]| pairs.join("\0") + "\0";
@@ -1089,6 +1097,12 @@ mod tests {
                 ("/proc/300/environ", &env(&["LD_LIBRARY_PATH=/opt/cuda/lib64"])),
                 ("/proc/300/comm", "nvidia-smi\n"),
                 ("/proc/300/status", "Uid:\t1000\t1000\t1000\t1000\n"),
+                // ld.so refused a preload from a noexec /dev/shm: the first segment stays mapped
+                // read-only, the code never is (as seen on Debian 12 in Docker)
+                ("/proc/400/environ", &env(&["LD_PRELOAD=/dev/shm/libz-e2e.so"])),
+                ("/proc/400/comm", "sleep\n"),
+                ("/proc/400/status", "Uid:\t0\t0\t0\t0\n"),
+                ("/proc/400/maps", "55d0c0000000-55d0c0001000 r-xp 00000000 08:01 131 /usr/bin/sleep\n7f341556e000-7f341558d000 r--p 00000000 00:68 3 /dev/shm/libz-e2e.so\n"),
                 ("/usr/lib/libz.so.1", ""),
                 ("/usr/lib/libjemalloc.so.2", ""),
             ],
@@ -1109,11 +1123,15 @@ mod tests {
     fn processes_with_loader_variables_and_odd_mappings() {
         let root = proc_tree("procs");
         let s = processes(&root);
-        assert_eq!((s.processes, s.unreadable), (3, 0));
+        assert_eq!((s.processes, s.unreadable), (4, 0));
         let get = |what: &str| s.hits.iter().find(|h| h.what == what).unwrap_or_else(|| panic!("no {what}: {:#?}", s.hits));
         let hook = get("LD_PRELOAD=/dev/shm/.x/libhook.so");
         assert_eq!(hook.level, Level::Alert);
         assert!(hook.note.contains("loaded") && hook.place.contains("sleep (100, uid 0)"), "{hook:?}");
+        // still an alert (someone tried), but not "loaded", and no mapping that runs code
+        let tried = get("LD_PRELOAD=/dev/shm/libz-e2e.so");
+        assert!(tried.level == Level::Alert && tried.note.contains("not loaded: ld.so mapped the file but couldn't map its code"), "{tried:?}");
+        assert!(!s.hits.iter().any(|h| h.kind == "mapping" && h.what == "/dev/shm/libz-e2e.so"), "a read-only mapping runs nothing");
         let jem = get("LD_PRELOAD=/usr/lib/libjemalloc.so.2");
         assert_eq!(jem.level, if as_root() { Level::Review } else { Level::Alert }, "setuid: runs as root");
         assert!(jem.note.contains("secure-execution"), "{jem:?}");
@@ -1157,7 +1175,7 @@ mod tests {
         let mut names = raw::list_dir(&root.p("/proc")).unwrap();
         names.retain(|n| n != "." && n != "..");
         names.sort();
-        assert_eq!(names, ["100", "200", "300"]);
+        assert_eq!(names, ["100", "200", "300", "400"]);
         assert!(raw::exists(&p) && !raw::exists(&root.p("/proc/999")));
         assert!(self_check(&root).is_empty(), "nothing hidden in a temporary tree");
         // the real /proc, as far as this test process can see it
