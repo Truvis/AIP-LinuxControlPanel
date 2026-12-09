@@ -1,0 +1,106 @@
+# Coverage of common administration tasks
+
+How much of an administrator's everyday work the panel covers, measured against a published
+list: the study points of Red Hat's RHCSA exam, EX200, which Red Hat bases on RHEL 10
+([objectives](https://www.redhat.com/en/services/training/ex200-red-hat-certified-system-administrator-rhcsa-exam?section=objectives)).
+The objectives are paraphrased here; the page has Red Hat's wording. Every change listed is
+previewed and can be rolled back unless it says one-way.
+
+Status: **panel** (a screen and keys), **cli** (`ctrlpanel ...`), **terminal** (the F12
+terminal: a shell inside the panel, for work that is typing by nature), **open** (not yet).
+
+## Essential tools
+
+| Objective | Where | Status |
+|---|---|---|
+| Shell syntax, redirection, grep and regular expressions, shell scripts | the F12 terminal | terminal |
+| Remote access with SSH; logging in, switching users | the F12 terminal; Users shows logins, failed logins, SSH keys | terminal, panel |
+| Archives (tar, gzip, bzip2) | the F12 terminal | terminal |
+| Create, edit, copy, move and delete files and directories; links | the panel's editor (`e` on any configuration file); the rest in the F12 terminal | panel (edit), terminal |
+| Permissions (ugo/rwx) | Storage › Disk usage: mode and owner per entry, `p` permissions, `o` owner, `i` details (ACL, SELinux context, capabilities) | panel |
+| System documentation (man, info, /usr/share/doc) | `?` in each section; references on every hardening check; the F12 terminal | panel, terminal |
+
+## Software
+
+| Objective | Where | Status |
+|---|---|---|
+| Repository access | Packages › Sources: each repository on or off, its file edited | panel |
+| Install and remove packages | Packages: `f` find, `i` install, `x` remove, `l` install a package file, `h` hold | panel, cli |
+| Flatpak remotes and applications | Clean-up removes unused Flatpak runtimes | open |
+| Updates | Packages › Updates: `U` all, `S` security only; the Dashboard shows what is pending | panel, cli |
+
+## Operating a running system
+
+| Objective | Where | Status |
+|---|---|---|
+| Boot, reboot, shut down | Dashboard `b` (now or scheduled; logged-in users told), `ctrlpanel power` | panel, cli |
+| Boot into a target; the default target | Startup › Boot: the default target, entries, kernel parameters, timeout | panel, cli |
+| Interrupting the boot to get in | at the console, before any panel runs | out of scope |
+| Find and stop CPU- or memory-heavy processes | Processes: sort by CPU or memory; the process popup's TERM, KILL | panel, cli |
+| Process scheduling (nice, policy, I/O class, CPUs) | the process popup's priority form (`p`), `ctrlpanel proc set` | panel, cli |
+| Tuning profiles | Tuning › Profiles: built-in tuned profiles and your own | panel, cli |
+| Logs and the journal; keeping the journal across reboots | Logs: files, rules, sources, the journal explorer; the journald Storage check sets it persistent | panel |
+| Start, stop and check network services | Services: start, stop, restart, status, logs; Network › Listening | panel, cli |
+| Copy files between machines securely | the F12 terminal (scp, sftp, rsync over SSH) | terminal |
+
+## Local storage and file systems
+
+| Objective | Where | Status |
+|---|---|---|
+| GPT partitions: list, create, delete | Storage › Disks: `t` table, `n` partition, `d` delete (the old table saved for rollback) | panel |
+| Physical volumes, volume groups, logical volumes: create and delete | Storage › Volumes and swap: `P`, `g`, `a`, `l`, `x` | panel |
+| Extend a logical volume | Volumes and swap `e`, `ctrlpanel lv grow` | panel, cli |
+| Mount at boot by UUID or label | Storage › fstab `n` (UUID=, LABEL=), checked with findmnt --verify | panel, cli |
+| Swap: add without disturbing the system | Volumes and swap `n` (a swap file), `ctrlpanel swap add` | panel, cli |
+| Make VFAT, ext4 and XFS file systems; mount and unmount | Storage › Disks `f`, `m`, `u`; fstab `m` | panel, cli |
+| Mount NFS | fstab `n` with host:/export and type nfs | panel, cli |
+| autofs | | open |
+| Diagnose and correct permission problems | Storage › Disk usage `i`, `p`, `o` | panel |
+
+## Deploying and maintaining
+
+| Objective | Where | Status |
+|---|---|---|
+| Scheduled tasks: at, cron, systemd timers | Startup › Scheduled `n`: a timer or a cron entry, hourly to monthly, custom, or once at a date and time | panel |
+| Services at boot | Startup › At boot, Services `e`/`d`, `ctrlpanel startup enable` | panel, cli |
+| Default boot target | Startup › Boot `t`, `ctrlpanel startup target` | panel, cli |
+| Time service client | Dashboard: NTP on or off, time zone, time sync status; the NTS hardening check | panel, cli |
+| Packages from a repository or a local file | Packages `i`, `l` | panel, cli |
+| The boot loader | Startup › Boot: kernel parameters, default entry, timeout (GRUB, grubby, systemd-boot) | panel, cli |
+
+## Networking
+
+| Objective | Where | Status |
+|---|---|---|
+| IPv4 addresses | Network › Interfaces: the settings form, for NetworkManager, netplan, systemd-networkd, ifupdown and ifupdown2, behind the keep timer | panel, cli |
+| IPv6 addresses | the form keeps IPv6 as it is; its own settings are not edited yet | open |
+| Host name and name resolution | Dashboard `h`; Network › Routes & DNS: the resolver settings, /etc/hosts | panel, cli |
+| Network services at boot | Startup › At boot | panel, cli |
+| Restrict access with the firewall | Network › Firewall and Rules, for firewalld, ufw, nftables or iptables; `ctrlpanel fw` | panel, cli |
+
+## Users and groups
+
+| Objective | Where | Status |
+|---|---|---|
+| Create, delete and change accounts | Users: `n`, `x`, `g` groups, `s` shell, `L`/`U` lock | panel, cli |
+| Passwords and password aging | Users: `p` password, `e` aging and expiry | panel |
+| Groups and membership | Users › Groups | panel, cli |
+| Privileged access | Users › sudo rules: `e` edits sudoers, checked with visudo | panel |
+
+## Security
+
+| Objective | Where | Status |
+|---|---|---|
+| Firewall with firewalld | Network › Firewall and Rules | panel, cli |
+| Default permissions (umask) | the acct-umask hardening check and its fix | panel, cli |
+| Key-based SSH | Users › SSH keys: add, remove, fix permissions; `ctrlpanel sshkey` | panel, cli |
+| SELinux enforcing or permissive | Security › Access control `m`, `ctrlpanel mac mode` | panel, cli |
+| SELinux file and process contexts | Disk usage `i` (a file's), the process popup (a process's) | panel |
+| Restore default file contexts | Disk usage `r` | panel |
+| SELinux port labels | Security › Access control `P` | panel |
+| SELinux booleans | Security › Access control, `ctrlpanel mac bool` | panel, cli |
+
+## Still open
+
+IPv6 settings in the interface form, Flatpak remotes and applications, and autofs maps. Each is
+planned; until then they are done in the F12 terminal.

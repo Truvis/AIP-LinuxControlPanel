@@ -505,7 +505,7 @@ impl View for Security {
     /// The table shown, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
         if self.mac_mode {
-            Some(&mut self.mac.table)
+            Some(self.mac.table_mut())
         } else if self.cert_mode {
             Some(&mut self.certs.table)
         } else if self.history_mode {

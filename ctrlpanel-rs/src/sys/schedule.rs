@@ -12,8 +12,17 @@
 
 use crate::engine::{Plan, Step};
 
-/// How often.
-pub const PRESETS: [&str; 5] = ["hourly", "daily", "weekly", "monthly", "custom"];
+/// How often: once (at a date and time, as at(1) does), or again and again.
+pub const PRESETS: [&str; 6] = ["once", "hourly", "daily", "weekly", "monthly", "custom"];
+
+/// A date and time as the form takes it, YYYY-MM-DD HH:MM: (date, time), or None.
+pub fn parse_when(s: &str) -> Option<(String, String)> {
+    let (d, t) = s.trim().split_once(' ')?;
+    let dn: Vec<&str> = d.split('-').collect();
+    let tn: Vec<&str> = t.trim().split(':').collect();
+    let num = |x: &str, len: usize| x.len() == len && x.chars().all(|c| c.is_ascii_digit());
+    (dn.len() == 3 && num(dn[0], 4) && num(dn[1], 2) && num(dn[2], 2) && tn.len() == 2 && num(tn[0], 2) && num(tn[1], 2)).then(|| (d.to_string(), t.trim().to_string()))
+}
 
 /// A job as the form gives it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -93,6 +102,23 @@ pub fn plan(j: &Job, exists: impl Fn(&str) -> bool, next: impl Fn(&str) -> Resul
         return Err(format!("Run as: {:?} isn't an account name", j.user));
     }
     let signs = crate::sys::suspect::startup_signs(&j.command);
+    // once, with cron chosen: cron has no one-time schedule, at(1) has (where it is installed)
+    if j.cron && j.preset == "once" {
+        let (d, t) = parse_when(&j.custom).ok_or("When: a date and time, YYYY-MM-DD HH:MM (such as 2026-12-24 03:00)")?;
+        if !crate::util::which("at") {
+            return Err("cron can't run a job once: choose systemd timer, or install at (atd)".into());
+        }
+        // the command and the time reach at as positional arguments, never as shell text
+        let mut p = Plan::new(format!("Run {} once at {d} {t} (at)", j.name), "startup").step(Step::Run {
+            argv: vec!["sh".into(), "-c".into(), "printf '%s\\n' \"$1\" | at \"$2\" \"$3\"".into(), "sh".into(), j.command.trim().to_string(), t, d],
+            undo: None,
+        });
+        p.notes.push("at queues it for atd (atq lists it, atrm removes it); it runs as root with the panel's environment, output goes to root's mail".into());
+        for s in signs {
+            p.notes.push(format!("⚠ the command {s}"));
+        }
+        return Ok(p);
+    }
     let mut p = if j.cron {
         let when = match j.preset.as_str() {
             "custom" => j.custom.trim().to_string(),
@@ -114,9 +140,17 @@ pub fn plan(j: &Job, exists: impl Fn(&str) -> bool, next: impl Fn(&str) -> Resul
     } else {
         let cal = match j.preset.as_str() {
             "custom" => j.custom.trim().to_string(),
+            // a single date and time: the timer fires once (and, kept, never again)
+            "once" => {
+                let (d, t) = parse_when(&j.custom).ok_or("When: a date and time, YYYY-MM-DD HH:MM (such as 2026-12-24 03:00)")?;
+                format!("{d} {t}:00")
+            }
             w => w.to_string(),
         };
         let when = next(&cal)?;
+        if j.preset == "once" && (when.is_empty() || when.contains("never")) && crate::util::which("systemd-analyze") {
+            return Err(format!("When: {} is in the past", j.custom.trim()));
+        }
         let svc = format!("/etc/systemd/system/{}.service", j.name);
         let tmr = format!("/etc/systemd/system/{}.timer", j.name);
         for f in [&svc, &tmr] {
@@ -159,6 +193,18 @@ mod tests {
 
     fn job() -> Job {
         Job { name: "backup".into(), command: "tar czf /srv/b-$(date +%F).tgz /etc && echo \"done\"".into(), user: "root".into(), preset: "daily".into(), catch_up: true, delay_min: 10, ..Default::default() }
+    }
+
+    /// Once: a timer at that date and time; a malformed time is refused.
+    #[test]
+    fn once() {
+        let j = Job { preset: "once".into(), custom: "2026-12-24 03:00".into(), ..job() };
+        let p = plan(&j, |_| false, |c| if c == "2026-12-24 03:00:00" { Ok("Thu 2026-12-24 03:00:00 UTC".into()) } else { Err(format!("bad {c}")) }).unwrap();
+        let Step::Write { content, .. } = &p.steps[1] else { panic!() };
+        assert!(content.contains("OnCalendar=2026-12-24 03:00:00\n"), "{content}");
+        assert!(plan(&Job { custom: "tomorrow".into(), ..j.clone() }, |_| false, |_| Ok(String::new())).unwrap_err().contains("YYYY-MM-DD"));
+        assert_eq!(parse_when("2026-12-24 03:00"), Some(("2026-12-24".into(), "03:00".into())));
+        assert_eq!(parse_when("2026-12-24 3:00"), None);
     }
 
     /// A timer: the service, the timer, enabled; the command escaped for systemd.

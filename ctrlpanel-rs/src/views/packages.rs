@@ -208,6 +208,8 @@ impl View for Packages {
                 }
             },
             KeyCode::Char('f') => Act::Input { prompt: "Search packages (names; apt-cache search, dnf search, pacman -Ss)".into(), initial: self.term.clone(), tag: "search" },
+            // a package file on this machine (a download, a vendor's package)
+            KeyCode::Char('l') => Act::Input { prompt: "Install a package file: its full path (.deb on Debian and Ubuntu, .rpm on RHEL and Fedora, .pkg.tar.zst on Arch)".into(), initial: String::new(), tag: "file" },
             KeyCode::Char('i') if self.sub == 2 => match self.table.selected() {
                 // the package manager's dry run takes seconds: worked out in the background
                 Some(r) => {
@@ -251,7 +253,11 @@ impl View for Packages {
     }
 
     /// Search for the term typed and show the results (with installed ones marked).
-    fn input(&mut self, _tag: &str, value: String, sh: &Shared) -> Act {
+    fn input(&mut self, tag: &str, value: String, sh: &Shared) -> Act {
+        if tag == "file" {
+            let family = sh.distro.family;
+            return Act::Prepare { title: format!("Install {}", value.trim()), job: Box::new(move || manage::install_file(&Ctx::system(family), &value)) };
+        }
         self.term = value.clone();
         self.sub = 2;
         self.table = TableView::default();
@@ -328,11 +334,11 @@ impl View for Packages {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find")],
-            1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find")],
+            0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find"), ("l", "install a file")],
+            1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
-            _ => vec![("f", "find"), ("i", "install"), ("x", "remove")],
+            _ => vec![("f", "find"), ("i", "install"), ("x", "remove"), ("l", "install a file")],
         }
     }
 

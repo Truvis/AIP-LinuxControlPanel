@@ -156,12 +156,12 @@ impl Root {
 
     /// Set a path's permission bits.
     pub fn chmod(&self, abs: &str, mode: u32) -> io::Result<()> {
-        fs::set_permissions(self.p(abs), fs::Permissions::from_mode(mode))
+        open_nofollow(&self.p(abs))?.set_permissions(fs::Permissions::from_mode(mode))
     }
 
-    /// Set a path's owner and group (follows a symlink to its target).
+    /// Set a path's owner and group. Like [`Root::chmod`], never through a symbolic link.
     pub fn chown(&self, abs: &str, uid: u32, gid: u32) -> io::Result<()> {
-        chown_path(&self.p(abs), uid, gid)
+        std::os::unix::fs::fchown(open_nofollow(&self.p(abs))?, Some(uid), Some(gid))
     }
 }
 
@@ -194,6 +194,15 @@ fn chown_path(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
     std::os::unix::fs::chown(p, Some(uid), Some(gid))
 }
 
+/// Open a path to change its mode or owner through the open file (fchmod, fchown), refusing a
+/// symbolic link (O_NOFOLLOW: ELOOP). chmod(2) and chown(2) follow links, so a link swapped in
+/// where a user can write (their home directory, /tmp) between the check and the change would
+/// make root change the link's target instead: /etc/shadow, say (CWE-59). O_NONBLOCK keeps a
+/// FIFO from blocking the open; O_NOCTTY keeps a terminal from becoming the controlling one.
+fn open_nofollow(p: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC).open(p)
+}
+
 /// Look up a user or group id by name in the managed system's passwd/group files.
 ///
 /// `file` is /etc/passwd or /etc/group: `name:x:id:...`, so the ID is the third field. Read
@@ -223,6 +232,27 @@ pub fn name_of(root: &Root, file: &str, id: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chmod and chown change a file and a directory, and refuse a symbolic link rather than
+    /// change what it points to.
+    #[test]
+    fn chmod_and_chown_never_follow_a_link() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-fsys-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::write(dir.join("secret"), "x").unwrap();
+        fs::set_permissions(dir.join("secret"), fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("link")).unwrap();
+        let root = Root(dir.clone());
+        root.chmod("/d", 0o750).unwrap();
+        assert_eq!(fs::metadata(dir.join("d")).unwrap().permissions().mode() & 0o7777, 0o750);
+        assert!(root.chmod("/link", 0o666).is_err(), "a link is refused");
+        assert_eq!(fs::metadata(dir.join("secret")).unwrap().permissions().mode() & 0o7777, 0o600, "its target is untouched");
+        let (uid, gid) = (fs::metadata(dir.join("secret")).unwrap().uid(), fs::metadata(dir.join("secret")).unwrap().gid());
+        assert!(root.chown("/link", uid, gid).is_err());
+        root.chown("/secret", uid, gid).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
 
     /// Write a new file (parents created), check content and mode, replace it, list, remove.
     #[test]

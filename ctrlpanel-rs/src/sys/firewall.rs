@@ -303,8 +303,12 @@ pub fn nft_main_conf(family: Family) -> &'static str {
     if family == Family::Rhel { "/etc/sysconfig/nftables.conf" } else { "/etc/nftables.conf" }
 }
 
-/// `systemctl is-enabled` and `is-active` of a unit, or None when it doesn't exist.
+/// `systemctl is-enabled` and `is-active` of a unit, or None when it doesn't exist. A unit with
+/// no unit file in the usual directories isn't asked about (systemctl is slow next to a stat).
 fn unit_state(ctx: &Ctx, unit: &str) -> Option<(String, String)> {
+    if !ctx.is_fake() && !crate::sys::confedit::UNIT_DIRS.iter().any(|d| std::path::Path::new(&format!("{d}/{unit}")).exists()) {
+        return None;
+    }
     let e = ctx.cmd(&["systemctl", "is-enabled", unit]);
     let en = e.out.trim().to_string();
     if en.is_empty() || en.contains("not-found") || e.err.contains("not found") || e.err.contains("No such file") {

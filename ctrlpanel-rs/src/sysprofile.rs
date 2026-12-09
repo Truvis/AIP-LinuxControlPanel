@@ -178,7 +178,38 @@ pub fn export_plan(p: &SysProfile, path: &str) -> Result<Plan, String> {
 }
 
 /// Read a profile file.
+/// A profile is applied as root, so as root only one that root alone could have written is read:
+/// the file (after any link) and its directory owned by root and writable by neither group nor
+/// others. Otherwise a user who can write the file, or replace it in its directory, chooses
+/// what root changes.
+pub fn trusted(path: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let real = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    let dir = real.parent().unwrap_or(std::path::Path::new("/"));
+    for (what, p) in [("the profile", real.as_path()), ("its directory", dir)] {
+        let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if m.uid() != 0 || m.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{} isn't loaded: {what} ({}) is {}: a profile is applied as root, so only one root alone can change is read (install -m 600 FILE {DIR}/ as root)",
+                path,
+                p.display(),
+                if m.uid() != 0 { format!("owned by uid {}", m.uid()) } else { "writable by group or others".to_string() }
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A profile to load: as root, only one [`trusted`] allows.
 pub fn read(path: &str) -> Result<SysProfile, String> {
+    if crate::util::is_root() {
+        trusted(path)?;
+    }
+    read_any(path)
+}
+
+/// A profile to look at (nothing is applied, so any readable file will do).
+pub fn read_any(path: &str) -> Result<SysProfile, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let p: SysProfile = serde_json::from_str(&text).map_err(|e| format!("{path}: not a ctrlpanel profile ({e})"))?;
     if p.ctrlpanel_profile != 1 {
@@ -315,6 +346,33 @@ pub fn firewall_plan(ctx: &Ctx, p: &SysProfile) -> Result<Plan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As root, only a profile root alone can change is trusted: a group- or world-writable file
+    /// or directory, or one another user owns, is refused.
+    #[test]
+    fn only_root_owned_profiles_are_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::util::is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let f = dir.join("p.json");
+        std::fs::write(&f, "{}").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(trusted(f.to_str().unwrap()).is_ok());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(trusted(f.to_str().unwrap()).unwrap_err().contains("writable by group or others"));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted(f.to_str().unwrap()).unwrap_err().contains("its directory"));
+        std::os::unix::fs::chown(&dir, Some(65534), None).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(trusted(f.to_str().unwrap()).unwrap_err().contains("owned by uid 65534"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// A profile round-trips through JSON; empty areas are left out of the file; names are checked.
     #[test]

@@ -16,6 +16,8 @@ pub mod keep;
 // Accounts, /etc/fstab, packages and firewall rules, through the system's own tools.
 // The host firewall as it is (which manager, does anything drop) and rules for raw nftables and
 // iptables.
+// A file's permissions, owner, ACL and SELinux context, and the changes that correct them.
+pub mod fileperm;
 pub mod firewall;
 pub mod manage;
 // Kernel internals: version, command line, taint, security modules, lockdown.

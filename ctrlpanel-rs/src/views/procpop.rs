@@ -140,6 +140,11 @@ pub fn build(pid: i32) -> Result<(String, Vec<Line<'static>>, ProcRef), String> 
     }
 
     lines.extend(crate::views::processes::detail_lines(pid));
+    // its SELinux or AppArmor label (the LSM's view of it; a confined service has its own type)
+    let label = crate::util::read(&format!("/proc/{pid}/attr/current")).trim_end_matches('\0').trim().to_string();
+    if !label.is_empty() {
+        lines.push(kv("Security label", crate::util::sanitize(&label), CYAN));
+    }
 
     // how it is scheduled and limited (p changes these)
     if let Ok(sc) = sched::read(pid) {

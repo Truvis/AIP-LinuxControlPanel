@@ -17,7 +17,8 @@
 //! Limits: a kernel rootkit answers every one of these reads and can hide from all of them;
 //! these catch what userland implants and careless kernel ones leave in plain view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 
 use serde::Serialize;
 
@@ -73,6 +74,29 @@ pub fn raw_sockets(root: &Root) -> BTreeMap<u64, &'static str> {
         }
     }
     m
+}
+
+/// Signs kept between samples, by (PID, start time): a process's signs rarely change, and
+/// working them out reads every open file it has (for raw sockets), so a sample works them out
+/// only for processes it hasn't seen, and every [`REDO_EVERY`]th sample for all of them again (a
+/// raw socket opened later still shows within half a minute at the panel's 2 s sample rate).
+static CACHE: Mutex<Option<(u32, HashMap<(i32, u64), Vec<Sign>>)>> = Mutex::new(None);
+
+/// How many samples a cached sign lasts.
+const REDO_EVERY: u32 = 15;
+
+/// The signs for a whole sample of processes (pid, start time), from the cache where it has
+/// them: one call per sample, so the cache can count samples and drop processes that are gone.
+pub fn signs_for(root: &Root, procs: &[(i32, u64)], raw: &BTreeMap<u64, &'static str>) -> HashMap<i32, Vec<Sign>> {
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (count, map) = guard.get_or_insert_with(|| (0, HashMap::new()));
+    *count += 1;
+    if *count % REDO_EVERY == 0 {
+        map.clear();
+    }
+    let live: HashSet<(i32, u64)> = procs.iter().copied().collect();
+    map.retain(|k, _| live.contains(k));
+    procs.iter().map(|&(pid, start)| (pid, map.entry((pid, start)).or_insert_with(|| signs(root, pid, raw)).clone())).collect()
 }
 
 /// The signs on process `pid`. `raw` comes from [`raw_sockets`]; the process's own files are

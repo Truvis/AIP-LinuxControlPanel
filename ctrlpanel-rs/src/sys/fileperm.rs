@@ -1,0 +1,261 @@
+// Copyright (c) 2026 TRUValue Information Security
+// SPDX-License-Identifier: MIT
+
+//! A file's permissions, owner, ACL, SELinux context and capabilities, and the changes that put
+//! them right: the "diagnose and correct file permission problems" and "restore default file
+//! contexts" work of an administrator, from Storage > Disk usage.
+//!
+//! | Change | Through | Undo |
+//! |---|---|---|
+//! | mode | the engine's Chmod (fchmod on a file opened with O_NOFOLLOW) | the old mode |
+//! | owner, group | the engine's Chown (fchown, likewise) | the old owner and group |
+//! | SELinux context | `restorecon -v PATH` (restorecon(8)) | `chcon OLD PATH` (chcon(1)) |
+//!
+//! Only regular files and directories are changed: a symbolic link's own mode means nothing and
+//! chmod(2) would follow it; a device or a socket is left to what created it.
+
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+use crate::engine::{Plan, Step};
+use crate::util::sanitize;
+
+/// What a path is and who may do what with it.
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub path: String,
+    /// file, directory, symbolic link -> target, fifo, socket, block device, char device
+    pub kind: String,
+    /// The permission bits with setuid, setgid and sticky (the low 12 bits of st_mode).
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub owner: String,
+    pub group: String,
+    pub size: u64,
+    /// Extended ACL entries (getfacl --skip-base), if any.
+    pub acl: Vec<String>,
+    /// The SELinux context, when SELinux is on.
+    pub context: Option<String>,
+    /// File capabilities (getcap), if any.
+    pub caps: Option<String>,
+}
+
+/// rwxr-x--- style, with s, S, t and T in place of x where setuid, setgid and sticky are set
+/// (as ls -l shows them, ls(1)).
+pub fn mode_string(mode: u32) -> String {
+    let bit = |b: u32, c: char| if mode & b != 0 { c } else { '-' };
+    let x = |exec: u32, special: u32, on: char, off: char| match (mode & exec != 0, mode & special != 0) {
+        (true, true) => on,
+        (false, true) => off,
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    [bit(0o400, 'r'), bit(0o200, 'w'), x(0o100, 0o4000, 's', 'S'), bit(0o040, 'r'), bit(0o020, 'w'), x(0o010, 0o2000, 's', 'S'), bit(0o004, 'r'), bit(0o002, 'w'), x(0o001, 0o1000, 't', 'T')].iter().collect()
+}
+
+/// Names for user and group ids, from /etc/passwd and /etc/group.
+fn name_of(file: &str, id: u32) -> String {
+    crate::util::read(file).lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 2 && f[2].parse() == Ok(id)).then(|| f[0].to_string())
+    }).unwrap_or_else(|| id.to_string())
+}
+
+/// Whether SELinux is on (its file system is mounted and says enforcing or permissive).
+pub fn selinux_on() -> bool {
+    std::path::Path::new("/sys/fs/selinux/enforce").exists()
+}
+
+/// Everything about `path` (not following a link at the end).
+pub fn info(path: &str) -> Result<Info, String> {
+    let m = std::fs::symlink_metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    let t = m.file_type();
+    let kind = if t.is_symlink() {
+        format!("symbolic link -> {}", std::fs::read_link(path).map(|p| sanitize(&p.to_string_lossy())).unwrap_or_default())
+    } else if t.is_dir() {
+        "directory".into()
+    } else if t.is_file() {
+        "file".into()
+    } else if t.is_fifo() {
+        "fifo".into()
+    } else if t.is_socket() {
+        "socket".into()
+    } else if t.is_block_device() {
+        "block device".into()
+    } else {
+        "character device".into()
+    };
+    let mut i = Info { path: path.to_string(), kind, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid(), owner: name_of("/etc/passwd", m.uid()), group: name_of("/etc/group", m.gid()), size: m.len(), ..Info::default() };
+    if crate::util::which("getfacl") {
+        let o = crate::util::run(&["getfacl", "--absolute-names", "--skip-base", "--omit-header", "--", path]);
+        i.acl = o.out.lines().map(str::trim).filter(|l| !l.is_empty()).map(sanitize).collect();
+    }
+    if selinux_on() {
+        let o = crate::util::run(&["stat", "-c", "%C", "--", path]);
+        i.context = o.ok().then(|| sanitize(o.out.trim())).filter(|c| !c.is_empty());
+    }
+    if !t.is_symlink() && crate::util::which("getcap") {
+        let o = crate::util::run(&["getcap", "--", path]);
+        i.caps = o.out.split_once(' ').map(|(_, c)| sanitize(c.trim())).filter(|c| !c.is_empty());
+    }
+    Ok(i)
+}
+
+/// What to say about a mode: world-writable, setuid and setgid, the usual traps.
+pub fn mode_notes(i: &Info, mode: u32) -> Vec<String> {
+    let mut v = Vec::new();
+    if mode & 0o002 != 0 && !(i.kind == "directory" && mode & 0o1000 != 0) {
+        v.push("anyone can write to it (o+w): any user can change it, or (a directory) replace what is in it".into());
+    }
+    if i.kind == "file" && mode & 0o4000 != 0 {
+        v.push(format!("setuid: whoever runs it runs it as {} (a classic privilege escalation path, ATT&CK T1548.001)", i.owner));
+    }
+    if i.kind == "file" && mode & 0o2000 != 0 {
+        v.push(format!("setgid: it runs with group {}", i.group));
+    }
+    if i.kind == "directory" && mode & 0o100 == 0 && mode & 0o400 != 0 {
+        v.push("a directory its owner can read but not enter (no x): its files can be listed but not opened".into());
+    }
+    v
+}
+
+/// Only regular files and directories are changed.
+fn changeable(i: &Info) -> Result<(), String> {
+    if i.kind == "file" || i.kind == "directory" {
+        Ok(())
+    } else if i.kind.starts_with("symbolic link") {
+        Err(format!("{} is a symbolic link: its own permissions mean nothing; change its target ({})", i.path, i.kind.trim_start_matches("symbolic link -> ")))
+    } else {
+        Err(format!("{} is a {}: leave it to what made it", i.path, i.kind))
+    }
+}
+
+/// The plan that sets the mode: octal (750, 0640, 2775) as chmod(1) takes it.
+pub fn chmod_plan(i: &Info, mode: &str) -> Result<Plan, String> {
+    changeable(i)?;
+    let m = mode.trim();
+    let new = (m.len() >= 3 && m.len() <= 4 && m.chars().all(|c| ('0'..='7').contains(&c))).then(|| u32::from_str_radix(m, 8).ok()).flatten().ok_or("Mode: octal digits, such as 644, 750 or 2775")?;
+    if new == i.mode {
+        return Err(format!("{} is {:04o} already", i.path, new));
+    }
+    let mut p = Plan::new(format!("Permissions of {}: {} ({:04o}) -> {} ({:04o})", i.path, mode_string(i.mode), i.mode, mode_string(new), new), "storage").step(Step::Chmod { path: i.path.clone(), mode: new });
+    p.notes.extend(mode_notes(i, new).into_iter().map(|n| format!("⚠ {n}")));
+    if !i.acl.is_empty() {
+        p.notes.push(format!("it has ACL entries too ({}), which can grant more than the mode shows", i.acl.join(", ")));
+    }
+    Ok(p)
+}
+
+/// A user or group id from a name or a number, in /etc/passwd or /etc/group.
+fn id_of(file: &str, s: &str) -> Option<u32> {
+    if let Ok(n) = s.parse() {
+        return Some(n);
+    }
+    crate::fsys::lookup_id(&crate::fsys::Root::default(), file, s)
+}
+
+/// The plan that sets the owner and group (names or numbers; an empty one stays as it is).
+pub fn chown_plan(i: &Info, owner: &str, group: &str) -> Result<Plan, String> {
+    changeable(i)?;
+    let (owner, group) = (owner.trim(), group.trim());
+    let uid = if owner.is_empty() { i.uid } else { id_of("/etc/passwd", owner).ok_or_else(|| format!("Owner: no account named {}", sanitize(owner)))? };
+    let gid = if group.is_empty() { i.gid } else { id_of("/etc/group", group).ok_or_else(|| format!("Group: no group named {}", sanitize(group)))? };
+    if (uid, gid) == (i.uid, i.gid) {
+        return Err(format!("{} belongs to {}:{} already", i.path, i.owner, i.group));
+    }
+    let mut p = Plan::new(format!("Owner of {}: {}:{} -> {}:{}", i.path, i.owner, i.group, name_of("/etc/passwd", uid), name_of("/etc/group", gid)), "storage").step(Step::Chown { path: i.path.clone(), uid, gid });
+    if i.mode & 0o6000 != 0 && i.kind == "file" {
+        p.notes.push("the kernel clears setuid and setgid when the owner changes: set the mode again if they must stay".into());
+    }
+    if i.kind == "directory" {
+        p.notes.push("only the directory itself changes, not what is in it".into());
+    }
+    Ok(p)
+}
+
+/// The plan that puts back the SELinux context the policy gives this path (restorecon), undone
+/// by the context it has now (chcon). The preview says what restorecon would change.
+pub fn restorecon_plan(i: &Info) -> Result<Plan, String> {
+    changeable(i)?;
+    if !selinux_on() {
+        return Err("SELinux isn't on here".into());
+    }
+    if !crate::util::which("restorecon") {
+        return Err("restorecon isn't installed (policycoreutils)".into());
+    }
+    let old = i.context.clone().ok_or("its current context can't be read")?;
+    let dry = crate::util::run(&["restorecon", "-n", "-v", "--", &i.path]);
+    let would = dry.out.lines().chain(dry.err.lines()).find(|l| l.contains("Would relabel") || l.contains("relabel")).map(sanitize);
+    let Some(would) = would else { return Err(format!("{} has its default context already ({old})", i.path)) };
+    let mut p = Plan::new(format!("Restore the SELinux context of {}", i.path), "storage").step(Step::run_undo(&["restorecon", "-v", "--", &i.path], &["chcon", "--", &old, &i.path]));
+    p.notes.push(would);
+    p.notes.push("only this path: restorecon -R on a directory relabels what is in it too (run it in the terminal, F12, if that is meant)".into());
+    Ok(p)
+}
+
+/// The popup's lines for `i`: kind, mode with its octal, owner, size, ACL, context, capabilities,
+/// and what to watch out for.
+pub fn describe(i: &Info) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("Path".into(), i.path.clone()),
+        ("Kind".into(), i.kind.clone()),
+        ("Permissions".into(), format!("{}  ({:04o})", mode_string(i.mode), i.mode)),
+        ("Owner".into(), format!("{} ({})", i.owner, i.uid)),
+        ("Group".into(), format!("{} ({})", i.group, i.gid)),
+        ("Size".into(), crate::util::fmt_bytes(i.size)),
+    ];
+    if !i.acl.is_empty() {
+        v.push(("ACL".into(), i.acl.join(", ")));
+    }
+    if let Some(c) = &i.context {
+        v.push(("SELinux".into(), c.clone()));
+    }
+    if let Some(c) = &i.caps {
+        v.push(("Capabilities".into(), c.clone()));
+    }
+    for n in mode_notes(i, i.mode) {
+        v.push(("Watch".into(), n));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ls -l's letters, the special bits included.
+    #[test]
+    fn modes() {
+        assert_eq!(mode_string(0o755), "rwxr-xr-x");
+        assert_eq!(mode_string(0o4755), "rwsr-xr-x");
+        assert_eq!(mode_string(0o2640), "rw-r-S---");
+        assert_eq!(mode_string(0o1777), "rwxrwxrwt");
+        assert_eq!(mode_string(0o1776), "rwxrwxrwT");
+    }
+
+    /// Plans for a file of this test's own: a mode change with its warnings, no change refused,
+    /// a bad mode refused, an owner change to the same owner refused; a link refused.
+    #[test]
+    fn plans() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("f");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let i = info(f.to_str().unwrap()).unwrap();
+        assert_eq!((i.kind.as_str(), i.mode), ("file", 0o644));
+        let p = chmod_plan(&i, "4777").unwrap();
+        assert!(matches!(&p.steps[0], Step::Chmod { mode, .. } if *mode == 0o4777));
+        assert!(p.notes.iter().any(|n| n.contains("anyone can write")) && p.notes.iter().any(|n| n.contains("setuid")));
+        assert!(chmod_plan(&i, "644").is_err());
+        assert!(chmod_plan(&i, "8x").is_err());
+        assert!(chown_plan(&i, &i.uid.to_string(), "").is_err());
+        let l = dir.join("l");
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        let li = info(l.to_str().unwrap()).unwrap();
+        assert!(li.kind.starts_with("symbolic link"));
+        assert!(chmod_plan(&li, "600").unwrap_err().contains("symbolic link"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

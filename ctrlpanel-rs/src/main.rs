@@ -156,6 +156,8 @@ USAGE
   ctrlpanel fstab mount|umount MOUNTPOINT|DEVICE   mount or unmount an entry (swap: on or off)
   ctrlpanel pkg search TERM                   search package names (apt-cache, dnf, pacman)
   ctrlpanel pkg install|remove PACKAGE        install or remove a package, previewed with a dry run
+  ctrlpanel pkg install /path/FILE            install a package file on this machine (.deb, .rpm,
+                                              .pkg.tar.zst); the rollback removes it
   ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or let it update again
   ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
   ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
@@ -303,6 +305,12 @@ fn main() -> ExitCode {
     // as with other command-line tools, instead of a panic in println!.
     // SAFETY: setting a signal disposition before any thread starts.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    // As root, a known PATH and none of the variables that make programs load code from
+    // elsewhere, before any program is started (see util::harden_root_env).
+    // SAFETY: no other thread exists yet.
+    if util::is_root() {
+        let _ = unsafe { util::harden_root_env() };
+    }
     let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false };
     let mut pos: Vec<String> = Vec::new();
     // env::args() panics on an argument that isn't valid Unicode: such an argument ends the
@@ -818,7 +826,7 @@ fn profile_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some("show") => match sysprofile::read(&arg(1)) {
+        Some("show") => match sysprofile::read_any(&arg(1)) {
             Ok(p) => {
                 println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
                 ExitCode::SUCCESS
@@ -1444,6 +1452,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 Err(e) => fail(e),
             };
         }
+        ("pkg", Some("install")) if arg(1).starts_with('/') => m::install_file(&ctx, &arg(1)),
         ("pkg", Some("install")) => m::install(&ctx, &arg(1)),
         ("pkg", Some("recommended")) => {
             if arg(1) == "install" {
@@ -1868,7 +1877,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             None => Err("usage: ctrlpanel swap add PATH SIZE  (SIZE such as 2G or 512M)".into()),
         },
         ("lv", Some("grow")) => {
-            let (vgs, lvs, _) = sys::volumes::read();
+            let (vgs, lvs, _, _) = sys::volumes::read();
             let want = arg(1);
             match (lvs.iter().find(|l| format!("{}/{}", l.vg, l.name) == want), sys::volumes::parse_size(&arg(2))) {
                 (Some(lv), Some(add)) => match vgs.iter().find(|g| g.name == lv.vg) {

@@ -11,8 +11,14 @@
 //! | swap in use | /proc/swaps | | proc(5) |
 //! | a swap file | | `fallocate`, `chmod 600`, `mkswap`, `swapon`, an /etc/fstab line (on btrfs: `btrfs filesystem mkswapfile`) | mkswap(8), swapon(8), btrfs-filesystem(8) |
 //!
-//! Shrinking, removing volumes, partitioning and RAID are left out: they destroy data and
-//! can't be undone.
+//! | physical volumes | `pvs --reportformat json` | `pvcreate DEV` (`pvremove`), `pvremove DEV` (`pvcreate`) | pvcreate(8), pvremove(8) |
+//! | volume groups (new, more, gone) | | `vgcreate VG PV...` (`vgremove`), `vgextend VG PV` (`vgreduce`), `vgremove VG` of an empty group (`vgcreate`) | vgcreate(8), vgextend(8), vgremove(8) |
+//! | logical volumes (new, gone) | | `lvcreate -y -n LV -L SIZE VG` (`lvremove`), `lvremove -y VG/LV` (one-way: its data is gone) | lvcreate(8), lvremove(8) |
+//!
+//! A device becomes a physical volume only when it holds nothing (no file system or other
+//! signature, not mounted); a logical volume is removed only when nothing has it open, and only
+//! after its name is typed; a volume group only when it is empty; a physical volume only when no
+//! group uses it. Shrinking and RAID are left out.
 
 use crate::engine::{Plan, Step};
 use crate::security::Ctx;
@@ -27,6 +33,19 @@ pub struct Vg {
     pub size: u64,
     /// Bytes not yet given to a logical volume.
     pub free: u64,
+    /// How many logical volumes it holds.
+    pub lvs: u64,
+}
+
+/// A physical volume.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pv {
+    /// Its device (/dev/sdb, /dev/sdc1).
+    pub name: String,
+    /// The volume group it belongs to, or empty.
+    pub vg: String,
+    /// Its size, bytes.
+    pub size: u64,
 }
 
 /// A logical volume.
@@ -42,6 +61,8 @@ pub struct Lv {
     pub path: String,
     /// The volume it is a snapshot of, if any.
     pub origin: String,
+    /// Something has it open (mounted, swap, a process): lv_attr's sixth letter is o.
+    pub open: bool,
 }
 
 /// One swap area from /proc/swaps.
@@ -77,12 +98,17 @@ fn text(v: &Value, k: &str) -> String {
 
 /// `vgs --reportformat json --units b --nosuffix -o vg_name,vg_size,vg_free`.
 pub fn parse_vgs(out: &str) -> Vec<Vg> {
-    report(out, "vg").iter().map(|v| Vg { name: text(v, "vg_name"), size: num(v, "vg_size"), free: num(v, "vg_free") }).collect()
+    report(out, "vg").iter().map(|v| Vg { name: text(v, "vg_name"), size: num(v, "vg_size"), free: num(v, "vg_free"), lvs: num(v, "lv_count") }).collect()
 }
 
 /// `lvs --reportformat json --units b --nosuffix -o lv_name,vg_name,lv_size,lv_path,origin`.
 pub fn parse_lvs(out: &str) -> Vec<Lv> {
-    report(out, "lv").iter().map(|v| Lv { name: text(v, "lv_name"), vg: text(v, "vg_name"), size: num(v, "lv_size"), path: text(v, "lv_path"), origin: text(v, "origin") }).collect()
+    report(out, "lv").iter().map(|v| Lv { name: text(v, "lv_name"), vg: text(v, "vg_name"), size: num(v, "lv_size"), path: text(v, "lv_path"), origin: text(v, "origin"), open: text(v, "lv_attr").chars().nth(5) == Some('o') }).collect()
+}
+
+/// `pvs --reportformat json --units b --nosuffix -o pv_name,vg_name,pv_size`.
+pub fn parse_pvs(out: &str) -> Vec<Pv> {
+    report(out, "pv").iter().map(|v| Pv { name: text(v, "pv_name"), vg: text(v, "vg_name"), size: num(v, "pv_size") }).collect()
 }
 
 /// /proc/swaps: sizes in KiB.
@@ -98,13 +124,137 @@ pub fn parse_swaps(text: &str) -> Vec<Swap> {
 }
 
 /// Volume groups, logical volumes and swap areas, now.
-pub fn read() -> (Vec<Vg>, Vec<Lv>, Vec<Swap>) {
-    let (mut vgs, mut lvs) = (Vec::new(), Vec::new());
+pub fn read() -> (Vec<Vg>, Vec<Lv>, Vec<Swap>, Vec<Pv>) {
+    let (mut vgs, mut lvs, mut pvs) = (Vec::new(), Vec::new(), Vec::new());
     if crate::util::which("lvs") {
-        vgs = parse_vgs(&crate::util::run(&["vgs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "vg_name,vg_size,vg_free"]).out);
-        lvs = parse_lvs(&crate::util::run(&["lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "lv_name,vg_name,lv_size,lv_path,origin"]).out);
+        vgs = parse_vgs(&crate::util::run(&["vgs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "vg_name,vg_size,vg_free,lv_count"]).out);
+        lvs = parse_lvs(&crate::util::run(&["lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "lv_name,vg_name,lv_size,lv_path,origin,lv_attr"]).out);
+        pvs = parse_pvs(&crate::util::run(&["pvs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "pv_name,vg_name,pv_size"]).out);
     }
-    (vgs, lvs, parse_swaps(&crate::util::read("/proc/swaps")))
+    (vgs, lvs, parse_swaps(&crate::util::read("/proc/swaps")), pvs)
+}
+
+/// A volume group or logical volume name LVM accepts: letters, digits and _ . + -, not
+/// starting with - (lvm(8), VALID NAMES).
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 120 && !s.starts_with('-') && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c))
+}
+
+/// A block device path: /dev/ and a name of letters, digits and / _ - . :.
+fn valid_dev(s: &str) -> bool {
+    s.starts_with("/dev/") && !s.contains("..") && s[5..].chars().all(|c| c.is_ascii_alphanumeric() || "/_-.:".contains(c)) && s.len() > 5
+}
+
+/// What a device holds now: its signature (file system, LVM2_member, a partition table...) and
+/// where it is mounted, from lsblk; empty strings for a blank, unused device.
+pub fn device_use(dev: &str) -> (String, String) {
+    let o = crate::util::run(&["lsblk", "-dnro", "FSTYPE,PTTYPE,MOUNTPOINTS", "--", dev]);
+    let w: Vec<&str> = o.out.split_whitespace().collect();
+    (w.iter().take(2).copied().collect::<Vec<_>>().join(" "), w.get(2).copied().unwrap_or("").to_string())
+}
+
+/// The plan that makes `dev` a physical volume. `used` is what [`device_use`] found on it.
+pub fn pv_create_plan(dev: &str, used: &(String, String), pvs: &[Pv]) -> Result<Plan, String> {
+    if !valid_dev(dev) {
+        return Err("Device: a path such as /dev/sdb or /dev/sdc1".into());
+    }
+    if pvs.iter().any(|p| p.name == dev) {
+        return Err(format!("{dev} is a physical volume already"));
+    }
+    if !used.1.is_empty() {
+        return Err(format!("{dev} is mounted at {}: unmount it first", used.1));
+    }
+    if !used.0.trim().is_empty() {
+        return Err(format!("{dev} holds {}: pvcreate would destroy it (wipe it in Disks first if it is meant to go)", used.0.trim()));
+    }
+    Ok(Plan::new(format!("Make {dev} an LVM physical volume"), "storage").step(Step::run_undo(&["pvcreate", "--", dev], &["pvremove", "--", dev])))
+}
+
+/// The plan that creates volume group `name` from unused physical volumes.
+pub fn vg_create_plan(name: &str, devs: &[String], pvs: &[Pv], vgs: &[Vg]) -> Result<Plan, String> {
+    if !valid_name(name) {
+        return Err("Name: letters, digits and _ . + -".into());
+    }
+    if vgs.iter().any(|g| g.name == name) {
+        return Err(format!("there is a volume group {name} already"));
+    }
+    if devs.is_empty() {
+        return Err("Physical volumes: at least one (P makes one from an empty device)".into());
+    }
+    for d in devs {
+        match pvs.iter().find(|p| &p.name == d) {
+            None => return Err(format!("{d} isn't a physical volume (P makes it one)")),
+            Some(p) if !p.vg.is_empty() => return Err(format!("{d} belongs to {} already", p.vg)),
+            _ => {}
+        }
+    }
+    let mut argv: Vec<&str> = vec!["vgcreate", "--", name];
+    argv.extend(devs.iter().map(String::as_str));
+    Ok(Plan::new(format!("Create volume group {name} on {}", devs.join(", ")), "storage").step(Step::run_undo(&argv, &["vgremove", "--", name])))
+}
+
+/// The plan that adds an unused physical volume to group `vg`.
+pub fn vg_extend_plan(vg: &str, dev: &str, pvs: &[Pv]) -> Result<Plan, String> {
+    match pvs.iter().find(|p| p.name == dev) {
+        None => Err(format!("{dev} isn't a physical volume (P makes it one)")),
+        Some(p) if !p.vg.is_empty() => Err(format!("{dev} belongs to {} already", p.vg)),
+        Some(p) => Ok(Plan::new(format!("Add {dev} ({}) to volume group {vg}", crate::util::fmt_bytes(p.size)), "storage").step(Step::run_undo(&["vgextend", "--", vg, dev], &["vgreduce", "--", vg, dev]))),
+    }
+}
+
+/// The plan that removes an empty volume group, undone by creating it again on the same
+/// physical volumes.
+pub fn vg_remove_plan(vg: &Vg, pvs: &[Pv]) -> Result<Plan, String> {
+    if vg.lvs > 0 {
+        return Err(format!("{} still holds {} logical volume(s): remove them first", vg.name, vg.lvs));
+    }
+    let mine: Vec<&str> = pvs.iter().filter(|p| p.vg == vg.name).map(|p| p.name.as_str()).collect();
+    let mut undo: Vec<&str> = vec!["vgcreate", "--", &vg.name];
+    undo.extend(&mine);
+    Ok(Plan::new(format!("Remove the empty volume group {}", vg.name), "storage").step(Step::run_undo(&["vgremove", "--", &vg.name], &undo)))
+}
+
+/// The plan that turns a physical volume no group uses back into a plain device.
+pub fn pv_remove_plan(pv: &Pv) -> Result<Plan, String> {
+    if !pv.vg.is_empty() {
+        return Err(format!("{} belongs to {}: take it out of the group first (vgreduce, after pvmove if it holds data)", pv.name, pv.vg));
+    }
+    Ok(Plan::new(format!("Stop using {} as a physical volume", pv.name), "storage").step(Step::run_undo(&["pvremove", "--", &pv.name], &["pvcreate", "--", &pv.name])))
+}
+
+/// The plan that creates logical volume `name` of `size` bytes (None: all that is free) in
+/// `vg`, undone by removing it (it is new and empty).
+pub fn lv_create_plan(vg: &Vg, name: &str, size: Option<u64>, lvs: &[Lv]) -> Result<Plan, String> {
+    if !valid_name(name) {
+        return Err("Name: letters, digits and _ . + -".into());
+    }
+    if lvs.iter().any(|l| l.vg == vg.name && l.name == name) {
+        return Err(format!("{}/{name} exists already", vg.name));
+    }
+    let size_arg: Vec<String> = match size {
+        Some(b) if b == 0 || b > vg.free => return Err(format!("Size: {} has {} free", vg.name, crate::util::fmt_bytes(vg.free))),
+        Some(b) => vec!["-L".into(), format!("{}m", b >> 20)],
+        None if vg.free == 0 => return Err(format!("{} has no free space", vg.name)),
+        None => vec!["-l".into(), "100%FREE".into()],
+    };
+    let target = format!("{}/{name}", vg.name);
+    let mut argv = vec!["lvcreate".to_string(), "-y".into(), "-n".into(), name.to_string()];
+    argv.extend(size_arg);
+    argv.push(vg.name.clone());
+    let mut p = Plan::new(format!("Create logical volume {target} ({})", size.map_or("all the free space".into(), crate::util::fmt_bytes)), "storage").step(Step::Run { argv, undo: Some(vec!["lvremove".into(), "-y".into(), target.clone()]) });
+    p.notes.push(format!("then make a file system on /dev/{target} (Disks: f, or mkfs) and mount it at boot (fstab: n)"));
+    Ok(p)
+}
+
+/// The plan that removes a logical volume nothing has open: one-way, its data is gone.
+pub fn lv_remove_plan(lv: &Lv) -> Result<Plan, String> {
+    if lv.open {
+        return Err(format!("{}/{} is in use (mounted, swap, or open): unmount it and take it out of fstab first", lv.vg, lv.name));
+    }
+    let target = format!("{}/{}", lv.vg, lv.name);
+    let mut p = Plan::new(format!("Remove logical volume {target} ({})", crate::util::fmt_bytes(lv.size)), "storage").step(Step::Run { argv: vec!["lvremove".into(), "-y".into(), target], undo: None });
+    p.notes.push("one-way: everything on it is gone, and a rollback can't bring it back".into());
+    Ok(p)
 }
 
 /// A size as typed: a number with G or M (GiB, MiB), as bytes.
@@ -177,11 +327,41 @@ pub fn swapfile_plan(ctx: &Ctx, path: &str, size: u64, fstype: &str) -> Result<P
 mod tests {
     use super::*;
 
+    /// LVM: a PV only from a blank device, a group from unused PVs, an LV within the free space,
+    /// removals only of what nothing uses.
+    #[test]
+    fn lvm_plans() {
+        let pvs = vec![Pv { name: "/dev/sdb".into(), vg: String::new(), size: 10 << 30 }, Pv { name: "/dev/sdc".into(), vg: "data".into(), size: 10 << 30 }];
+        let vgs = vec![Vg { name: "data".into(), size: 10 << 30, free: 4 << 30, lvs: 1 }];
+        let lvs = vec![Lv { name: "web".into(), vg: "data".into(), size: 6 << 30, open: true, ..Lv::default() }];
+        let blank = (String::new(), String::new());
+        assert!(pv_create_plan("/dev/sdd", &blank, &pvs).is_ok());
+        assert!(pv_create_plan("/dev/sdd", &("ext4".into(), String::new()), &pvs).unwrap_err().contains("holds ext4"));
+        assert!(pv_create_plan("/dev/sdd", &(String::new(), "/mnt".into()), &pvs).unwrap_err().contains("mounted"));
+        assert!(pv_create_plan("/dev/sdb", &blank, &pvs).unwrap_err().contains("already"));
+        assert!(pv_create_plan("/dev/../etc", &blank, &pvs).is_err() && pv_create_plan("sdb", &blank, &pvs).is_err());
+        let g = vg_create_plan("new", &["/dev/sdb".into()], &pvs, &vgs).unwrap();
+        assert!(matches!(&g.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "vgcreate -- new /dev/sdb" && u.join(" ") == "vgremove -- new"));
+        assert!(vg_create_plan("new", &["/dev/sdc".into()], &pvs, &vgs).unwrap_err().contains("belongs to data"));
+        assert!(vg_extend_plan("data", "/dev/sdb", &pvs).is_ok() && vg_extend_plan("data", "/dev/sdc", &pvs).is_err());
+        let l = lv_create_plan(&vgs[0], "logs", Some(2 << 30), &lvs).unwrap();
+        assert!(matches!(&l.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "lvcreate -y -n logs -L 2048m data" && u.join(" ") == "lvremove -y data/logs"));
+        assert!(lv_create_plan(&vgs[0], "logs", Some(5 << 30), &lvs).unwrap_err().contains("free"));
+        assert!(lv_create_plan(&vgs[0], "web", None, &lvs).unwrap_err().contains("exists"));
+        assert!(lv_remove_plan(&lvs[0]).unwrap_err().contains("in use"));
+        assert!(lv_remove_plan(&Lv { open: false, ..lvs[0].clone() }).unwrap().notes[0].contains("one-way"));
+        assert!(vg_remove_plan(&vgs[0], &pvs).unwrap_err().contains("still holds"));
+        let empty = Vg { lvs: 0, ..vgs[0].clone() };
+        assert!(matches!(&vg_remove_plan(&empty, &pvs).unwrap().steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "vgcreate -- data /dev/sdc"));
+        assert!(pv_remove_plan(&pvs[1]).is_err() && pv_remove_plan(&pvs[0]).is_ok());
+        assert!(parse_lvs(r#"{"report":[{"lv":[{"lv_name":"web","vg_name":"data","lv_size":"1","lv_path":"/dev/data/web","origin":"","lv_attr":"-wi-ao----"}]}]}"#)[0].open);
+    }
+
     /// LVM's JSON reports and /proc/swaps.
     #[test]
     fn parses() {
         let vgs = parse_vgs(r#"{"report":[{"vg":[{"vg_name":"ubuntu-vg","vg_size":"106296246272","vg_free":"53148123136"}]}]}"#);
-        assert_eq!(vgs[0], Vg { name: "ubuntu-vg".into(), size: 106_296_246_272, free: 53_148_123_136 });
+        assert_eq!(vgs[0], Vg { name: "ubuntu-vg".into(), size: 106_296_246_272, free: 53_148_123_136, lvs: 0 });
         let lvs = parse_lvs(r#"{"report":[{"lv":[{"lv_name":"ubuntu-lv","vg_name":"ubuntu-vg","lv_size":"53148123136","lv_path":"/dev/ubuntu-vg/ubuntu-lv","origin":""}]}]}"#);
         assert_eq!((lvs[0].name.as_str(), lvs[0].path.as_str()), ("ubuntu-lv", "/dev/ubuntu-vg/ubuntu-lv"));
         let s = parse_swaps("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/swap.img                               file\t\t4194300\t\t0\t\t-2\n");
@@ -195,7 +375,7 @@ mod tests {
     /// Growing within the free space only.
     #[test]
     fn grows() {
-        let vg = Vg { name: "vg0".into(), size: 100 << 30, free: 10 << 30 };
+        let vg = Vg { name: "vg0".into(), size: 100 << 30, free: 10 << 30, lvs: 1 };
         let lv = Lv { name: "root".into(), vg: "vg0".into(), ..Default::default() };
         let p = grow_plan(&lv, &vg, 5 << 30).unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: None } if argv.join(" ") == "lvextend -r -L +5120m vg0/root"));
