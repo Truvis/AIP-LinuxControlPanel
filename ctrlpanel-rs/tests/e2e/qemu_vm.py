@@ -4,9 +4,12 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 """Drive a QEMU guest over its serial console (a unix socket), for the tests that need a real
-kernel with modules (e2e-modules.sh, modules_ui.py): a container shares its host's kernel,
-which may have no module support at all. Works without KVM (TCG); Debian 12's nocloud image
-boots in about 40 seconds that way and logs root in without a password on the console.
+kernel (e2e-modules.sh, modules_ui.py: module support; e2e-selinux.sh, e2e-apparmor.sh,
+mac_ui.py: an LSM policy): a container shares its host's kernel, which may have neither. Works
+without KVM (TCG); Debian 12's nocloud image boots in about 40 seconds that way and logs root
+in without a password on the console. Fedora Cloud needs a cloud-init seed that sets a root
+password: give the seed image in $CTRLPANEL_VM_SEED and the password in
+$CTRLPANEL_VM_PASSWORD.
 
   vm.py boot NAME IMAGE [MEM]   start NAME from a fresh overlay of IMAGE, wait for the login prompt, log in as root
   vm.py run NAME 'CMD' [TIMEOUT] run CMD as root in the guest, print its output, exit with its status
@@ -53,6 +56,16 @@ def read_until(s, pattern, timeout):
     raise TimeoutError(f"no match for {pattern!r} in {timeout}s; last output: {buf[-600:].decode('utf-8', 'replace')!r}")
 
 
+def login(s):
+    """Log in as root: no password (Debian's nocloud image) or $CTRLPANEL_VM_PASSWORD (set by
+    a cloud-init seed, for images that need one)."""
+    s.sendall(b"root\n")
+    out = read_until(s, r"(# ?$|Password: ?$)", 120)
+    if out.rstrip().endswith("Password:"):
+        s.sendall((os.environ.get("CTRLPANEL_VM_PASSWORD", "") + "\n").encode())
+        read_until(s, r"# ?$", 120)
+
+
 def boot(name, image, mem="2048"):
     overlay = os.path.join(HERE, f"{name}.qcow2")
     if os.path.exists(overlay):
@@ -65,6 +78,7 @@ def boot(name, image, mem="2048"):
     subprocess.Popen(
         ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "4", "-m", mem,
          "-drive", f"file={overlay},if=virtio",
+         *(["-drive", f"file={os.environ['CTRLPANEL_VM_SEED']},format=raw,if=virtio,readonly=on"] if os.environ.get("CTRLPANEL_VM_SEED") else []),
          "-nic", "user,model=virtio-net-pci",
          "-virtfs", f"local,path={WORK},mount_tag=work,security_model=none",
          "-display", "none", "-monitor", "none",
@@ -77,8 +91,7 @@ def boot(name, image, mem="2048"):
         time.sleep(0.2)
     s = connect(name)
     out = read_until(s, r"login: ?$", 900)
-    s.sendall(b"root\n")
-    read_until(s, r"# ?$", 120)
+    login(s)
     # no line wrapping or colour noise in what `run` reads
     s.sendall(b"stty cols 400 rows 50 -echo; export TERM=dumb PAGER=cat SYSTEMD_PAGER=cat; dmesg -n 1\n")
     time.sleep(1)
@@ -96,7 +109,9 @@ def run(name, cmd, timeout=600):
     m = list(re.finditer(rf"{tag} (\d+)", out))[-1]
     body, code = out[:m.start()], int(m.group(1))
     # drop the echoed command line if the terminal echoed it before -echo took effect
-    lines = [l for l in body.replace("\r", "").splitlines() if tag not in l and not l.startswith(mount[:20])]
+    # terminal escapes (colours, and the OSC 3008 shell-integration marks Fedora's shell sends)
+    body = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]", "", body)
+    lines = [l for l in body.replace("\r", "").splitlines() if tag not in l and not l.startswith(mount[:20]) and not re.match(r"^\[root@\S+ [^]]*\]# ", l)]
     print("\n".join(lines).strip("\n"))
     return code
 
@@ -106,8 +121,7 @@ def reboot(name):
     s = connect(name)
     s.sendall(b"systemctl reboot\n")
     read_until(s, r"login: ?$", 900)
-    s.sendall(b"root\n")
-    read_until(s, r"# ?$", 120)
+    login(s)
     s.sendall(b"stty cols 400 rows 50 -echo; export TERM=dumb PAGER=cat SYSTEMD_PAGER=cat; dmesg -n 1\n")
     time.sleep(1)
     print("rebooted, logged in")
