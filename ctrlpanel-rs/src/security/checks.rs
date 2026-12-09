@@ -923,6 +923,13 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         Some("ufw") => {
             let ufw = ctx.bin("ufw");
             let added = ctx.cmd(&["ufw", "show", "added"]).out;
+            // A rule of the administrator's that denies or rejects an SSH port: `ufw allow` for the
+            // same port would replace it (ufw: "Rules updated"), and rollback's `ufw delete allow`
+            // would then lose it, while a narrower deny (from one network) stays ahead of the
+            // allow, so SSH would not stay reachable as promised. Neither is decided for them.
+            if let Some(rule) = ports.iter().find_map(|p| ufw_denies(&added, p)) {
+                return Err(format!("ufw already has `{rule}`, which blocks SSH: ctrlpanel won't override or drop your rule. Remove or narrow it (ufw delete ...), or allow SSH yourself, then run this fix"));
+            }
             let mut plan = Plan::default().step(Step::Guard { argv: revert_timer(ctx, &unit, &[&ufw, "--force", "disable"]) });
             for p in &ports {
                 // A rule that already allows the port is enough, as is ufw's OpenSSH application profile
@@ -948,12 +955,43 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         Some("firewall-cmd") => {
             let systemctl = ctx.bin("systemctl");
             let mut plan = Plan::default().step(Step::Guard { argv: revert_timer(ctx, &unit, &[&systemctl, "disable", "--now", "firewalld.service"]) });
-            // firewalld's default zone already allows the ssh service (port 22). Other SSH ports go into
-            // the permanent configuration with firewall-offline-cmd, as firewalld isn't running yet.
-            for p in ports.iter().filter(|p| p.as_str() != "22") {
-                plan.steps.push(Step::run_undo(&["firewall-offline-cmd", &format!("--add-port={p}/tcp")], &["firewall-offline-cmd", &format!("--remove-port={p}/tcp")]));
+            // The default zone decides for interfaces no other zone claims. Fedora's and RHEL's
+            // public zone allows the ssh service (port 22), but an administrator may have chosen
+            // drop or block, or removed ssh: each SSH port the zone doesn't allow goes into its
+            // permanent configuration (firewall-offline-cmd, as firewalld isn't running yet).
+            let zone = ctx.cmd(&["firewall-offline-cmd", "--get-default-zone"]).out.trim().to_string();
+            if zone.is_empty() || !zone.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return Err("can't read firewalld's default zone (firewall-offline-cmd --get-default-zone)".into());
             }
+            let zarg = format!("--zone={zone}");
+            let ask = |what: &str| ctx.cmd(&["firewall-offline-cmd", &zarg, what]).out;
+            let (services, open, target) = (ask("--list-services"), ask("--list-ports"), ask("--get-target"));
+            for p in &ports {
+                let allowed = target.trim() == "ACCEPT" || open.split_whitespace().any(|o| o == format!("{p}/tcp")) || (p == "22" && services.split_whitespace().any(|s| s == "ssh"));
+                if allowed {
+                    continue;
+                }
+                // firewall-offline-cmd reads --remove-service as its lokkit-compatible option, which
+                // can't be combined with --zone ("Can't use lokkit options with other options",
+                // exit 2); --remove-service-from-zone is the zone form
+                let (add, remove) = if p == "22" { ("--add-service=ssh".to_string(), "--remove-service-from-zone=ssh".to_string()) } else { (format!("--add-port={p}/tcp"), format!("--remove-port={p}/tcp")) };
+                plan.steps.push(Step::run_undo(&["firewall-offline-cmd", &zarg, &add], &["firewall-offline-cmd", &zarg, &remove]));
+            }
+            if zone != "public" {
+                plan.notes.push(format!("firewalld's default zone is {zone}: SSH is allowed there"));
+            }
+            // Undone after the stop below (undos run in reverse): firewalld stopped while it is still
+            // starting leaves its nftables table loaded with no daemon (firewalld 1.3.4 on
+            // AlmaLinux 9), so the machine would stay firewalled after the rollback. Only the
+            // leftover of a stopped firewalld is removed.
+            plan.steps.push(Step::Run {
+                argv: vec!["true".into()],
+                undo: Some(owned(&["sh", "-c", "systemctl is-active --quiet firewalld.service || nft delete table inet firewalld 2>/dev/null; true"])),
+            });
             plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "firewalld.service"], &["systemctl", "disable", "--now", "firewalld.service"]));
+            // firewall-cmd answers once firewalld has finished starting, so a stop after this
+            // removes its rules; it also proves firewalld came up
+            plan.steps.push(Step::Check { argv: owned(&["firewall-cmd", "--state"]) });
             plan
         }
         _ => return Err("automatic setup covers ufw and firewalld; install one of them first".into()),
@@ -969,6 +1007,21 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         plan.notes.push(format!("these listening ports become unreachable from other machines: {} (allow them before confirming if they must stay open)", blocked.join(", ")));
     }
     Ok(plan)
+}
+
+/// The first rule in `ufw show added` that denies or rejects SSH port `port` (by number, with
+/// /tcp, after `port`, or as ufw's ssh and OpenSSH names for 22), as ufw prints it.
+pub(crate) fn ufw_denies(added: &str, port: &str) -> Option<String> {
+    let tcp = format!("{port}/tcp");
+    added.lines().map(str::trim).find(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let blocks = w.first() == Some(&"ufw") && w.iter().skip(1).take(3).any(|t| matches!(*t, "deny" | "reject"));
+        let names = w.iter().enumerate().any(|(i, t)| {
+            let after_port = i > 0 && w[i - 1] == "port";
+            *t == tcp || (*t == port && (after_port || i <= 3)) || (port == "22" && matches!(*t, "ssh" | "OpenSSH" | "ssh/tcp"))
+        });
+        blocks && names
+    }).map(str::to_string)
 }
 
 /// A transient timer that reverts the change by itself after 180 s unless it is stopped.

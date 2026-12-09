@@ -455,6 +455,62 @@ fn firewall_plan_has_revert_timer_and_ssh_rule() {
     assert_eq!(plan.steps.last(), Some(&Step::run_undo(&["ufw", "--force", "enable"], &["ufw", "--force", "disable"])));
     assert_eq!(plan.keep.as_ref().map(|k| k.secs), Some(180));
     assert!(plan.reversible());
+    // a deny of the administrator's on the SSH port: `ufw allow` would replace it (and rollback
+    // lose it), or a narrower deny would stay ahead of the allow; refused either way
+    for rule in ["ufw deny 2222/tcp", "ufw reject 2222", "ufw deny from 10.0.0.0/8 to any port 2222 proto tcp", "ufw deny in on eth0 to any port 2222"] {
+        let added = format!("Added user rules (see 'ufw status' for running firewall):\n{rule}\n");
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("ufw status verbose", 0, "Status: inactive\n"), ("ufw show added", 0, &added), ("sshd -T", 0, "port 2222\n")]);
+        let err = plan_fix(&ctx, &[&check("svc-firewall")]).unwrap_err();
+        assert!(err.contains(rule) && err.contains("won't override"), "{rule}: {err}");
+    }
+    // denies elsewhere don't count: another port, an allow, a port number that's only a prefix
+    for rule in ["ufw deny 80/tcp", "ufw allow 2222/tcp", "ufw deny 22220/tcp", "ufw deny from 10.2.22.2"] {
+        let added = format!("Added user rules (see 'ufw status' for running firewall):\n{rule}\n");
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("ufw status verbose", 0, "Status: inactive\n"), ("ufw show added", 0, &added), ("sshd -T", 0, "port 2222\n")]);
+        assert!(plan_fix(&ctx, &[&check("svc-firewall")]).is_ok(), "{rule}");
+    }
+    assert_eq!(super::checks::ufw_denies("ufw deny ssh\n", "22").as_deref(), Some("ufw deny ssh"));
+    assert_eq!(super::checks::ufw_denies("ufw limit 22/tcp\nufw deny OpenSSH\n", "22").as_deref(), Some("ufw deny OpenSSH"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// firewalld: SSH ports the default zone doesn't allow are added to it before firewalld starts
+/// (Fedora's public zone allows ssh; drop doesn't), and a zone that accepts everything needs nothing.
+#[test]
+fn firewalld_plan_allows_ssh_in_the_default_zone() {
+    let root = tree("firewalld", &[("/etc/ssh/sshd_config", "")]);
+    let fw = |zone: &str, services: &str, ports: &str, target: &str, sshd: &str| -> Plan {
+        let z = format!("--zone={zone}");
+        let cmds = [
+            ("firewall-cmd --state".to_string(), 252, "not running\n".to_string()),
+            ("firewall-offline-cmd --get-default-zone".to_string(), 0, format!("{zone}\n")),
+            (format!("firewall-offline-cmd {z} --list-services"), 0, format!("{services}\n")),
+            (format!("firewall-offline-cmd {z} --list-ports"), 0, format!("{ports}\n")),
+            (format!("firewall-offline-cmd {z} --get-target"), 0, format!("{target}\n")),
+            ("sshd -T".to_string(), 0, sshd.to_string()),
+        ];
+        let refs: Vec<(&str, i32, &str)> = cmds.iter().map(|(a, b, c)| (a.as_str(), *b, c.as_str())).collect();
+        let ctx = Ctx::fake(root.clone(), Family::Rhel, &refs);
+        plan_fix(&ctx, &[&check("svc-firewall")]).unwrap()
+    };
+    let runs = |p: &Plan| p.steps.iter().filter_map(|s| if let Step::Run { argv, .. } = s { Some(argv.join(" ")) } else { None }).filter(|a| a != "true").collect::<Vec<_>>();
+    // Fedora's public zone: ssh is there, only the extra port is added
+    let p = fw("public", "dhcpv6-client mdns ssh", "", "default", "port 22\nport 2222\n");
+    assert_eq!(runs(&p), ["firewall-offline-cmd --zone=public --add-port=2222/tcp", "systemctl enable --now firewalld.service"]);
+    // the administrator chose drop: ssh is added to it, and the note names the zone
+    let p = fw("drop", "", "", "DROP", "port 22\n");
+    assert_eq!(runs(&p), ["firewall-offline-cmd --zone=drop --add-service=ssh", "systemctl enable --now firewalld.service"]);
+    assert!(p.steps.contains(&Step::run_undo(&["firewall-offline-cmd", "--zone=drop", "--add-service=ssh"], &["firewall-offline-cmd", "--zone=drop", "--remove-service-from-zone=ssh"])));
+    assert!(p.notes.iter().any(|n| n.contains("default zone is drop")));
+    // trusted accepts everything
+    assert_eq!(runs(&fw("trusted", "", "", "ACCEPT", "port 22\n")), ["systemctl enable --now firewalld.service"]);
+    // started, firewalld must answer before anything else happens (a stop during its start leaves
+    // its table loaded), and a rollback clears such a leftover after stopping it
+    let p = fw("public", "ssh", "", "default", "port 22\n");
+    assert_eq!(p.steps.last(), Some(&Step::Check { argv: owned(&["firewall-cmd", "--state"]) }));
+    let cleanup = p.steps.iter().position(|s| matches!(s, Step::Run { undo: Some(u), .. } if u.join(" ").contains("nft delete table inet firewalld"))).unwrap();
+    let enable = p.steps.iter().position(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == "systemctl enable --now firewalld.service")).unwrap();
+    assert!(cleanup < enable, "undone after the stop");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
