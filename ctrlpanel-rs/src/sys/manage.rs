@@ -741,10 +741,24 @@ pub fn fw_rule(tool: &str, action: &str, port: &str, proto: &str, from: &str) ->
                 "deny" | "drop" => "drop",
                 _ => "reject",
             };
-            let fam = if from.contains(':') { "ipv6" } else { "ipv4" };
-            let src = if from.is_empty() { String::new() } else { format!(" source address=\"{from}\"") };
-            let what = if service { format!("service name=\"{port}\"") } else { format!("port port=\"{}\" protocol=\"{}\"", port.replace(':', "-"), if proto == "any" { "tcp" } else { &proto }) };
-            Ok(firewalld_rules("", "", &format!("rule family=\"{fam}\"{src} {what} {verdict}")).remove(0))
+            // firewalld.richlanguage(5): with no family a rule covers IPv4 and IPv6; a source
+            // address needs one
+            let head = if from.is_empty() { "rule".to_string() } else { format!("rule family=\"{}\" source address=\"{from}\"", if from.contains(':') { "ipv6" } else { "ipv4" }) };
+            // a port element needs a protocol: any is a tcp rule and a udp rule, kept together
+            let whats: Vec<String> = if service {
+                vec![format!("service name=\"{port}\"")]
+            } else {
+                (if proto == "any" { vec!["tcp", "udp"] } else { vec![proto.as_str()] }).iter().map(|p| format!("port port=\"{}\" protocol=\"{p}\"", port.replace(':', "-"))).collect()
+            };
+            let rich: Vec<String> = whats.iter().map(|w| format!("{head} {w} {verdict}")).collect();
+            let mut r = firewalld_rules("", "", &rich.join("\n"));
+            let first = r.remove(0);
+            Ok(r.into_iter().fold(first, |mut acc, x| {
+                acc.text = format!("{}, {}", acc.text, x.text);
+                acc.add.extend(x.add);
+                acc.del.extend(x.del);
+                acc
+            }))
         }
         t => Err(format!("{t}: rules are managed with ufw or firewalld")),
     }
@@ -790,7 +804,9 @@ pub fn fw_fields(text: &str) -> Option<(String, String, String, String)> {
             if let Some(svc) = attr("service name") {
                 return Some((action.into(), svc, "any".into(), from));
             }
-            Some((action.into(), attr("port port")?.replace('-', ":"), attr("protocol").unwrap_or_else(|| "tcp".into()), from))
+            // a tcp rule and a udp rule kept together (fw_rule's protocol any)
+            let proto = if text.contains("protocol=\"tcp\"") && text.contains("protocol=\"udp\"") { "any".into() } else { attr("protocol").unwrap_or_else(|| "tcp".into()) };
+            Some((action.into(), attr("port port")?.replace('-', ":"), proto, from))
         }
         // ufw
         [action, rest @ ..] if matches!(*action, "allow" | "deny" | "reject" | "limit") => match rest {
@@ -930,6 +946,12 @@ mod tests {
         assert_eq!(f.add.iter().map(|a| a.join(" ")).collect::<Vec<_>>(), ["firewall-cmd --add-port=8080/tcp", "firewall-cmd --permanent --add-port=8080/tcp", "firewall-cmd --add-port=8080/udp", "firewall-cmd --permanent --add-port=8080/udp"]);
         let rich = fw_rule("firewalld", "allow", "22", "tcp", "192.0.2.7").unwrap();
         assert_eq!(rich.add[1].join(" "), r#"firewall-cmd --permanent --add-rich-rule=rule family="ipv4" source address="192.0.2.7" port port="22" protocol="tcp" accept"#);
+        // no source: no family, so IPv6 is covered too (firewalld.richlanguage(5)); protocol any:
+        // a tcp rule and a udp rule, kept together, read back as any
+        let deny = fw_rule("firewalld", "deny", "7070", "any", "").unwrap();
+        assert_eq!(deny.add.iter().map(|a| a.join(" ")).collect::<Vec<_>>(), [r#"firewall-cmd --add-rich-rule=rule port port="7070" protocol="tcp" drop"#, r#"firewall-cmd --permanent --add-rich-rule=rule port port="7070" protocol="tcp" drop"#, r#"firewall-cmd --add-rich-rule=rule port port="7070" protocol="udp" drop"#, r#"firewall-cmd --permanent --add-rich-rule=rule port port="7070" protocol="udp" drop"#]);
+        assert_eq!(fw_fields(&deny.text), Some(("deny".into(), "7070".into(), "any".into(), "any".into())));
+        assert_eq!(fw_fields(r#"rule port port="53" protocol="udp" reject"#), Some(("reject".into(), "53".into(), "udp".into(), "any".into())));
         let plan = fw_plan(&r[0], false, true);
         assert!(plan.keep.is_some());
         assert!(matches!(plan.steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv.join(" ") == "ufw delete allow 22/tcp" && u.join(" ") == "ufw allow 22/tcp"));

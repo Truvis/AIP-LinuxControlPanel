@@ -16,11 +16,20 @@
 #   - iptables (nf_tables backend), INPUT DROP ON; rules added with a comment, deleted again
 #   - ufw enabled                              ON, managed by ufw
 #   - Docker's tables beside ufw               the warning that published ports bypass ufw
+#   - firewalld running (Fedora)               ON, managed by firewalld; ports, rich rules (IPv4
+#                                              and IPv6 unless a source is given; tcp and udp for
+#                                              protocol any), runtime and permanent, a change not
+#                                              kept, delete and rollback, a reload keeps them
+#
+# firewalld runs without systemd here: dbus-daemon and firewalld are started by hand, and
+# ctrlpanel finds it through `firewall-cmd --state`. EXTRA_CA=/path/to/ca.crt adds a CA to the
+# containers' trust (a TLS-intercepting proxy in front of the package mirrors).
 #
 # usage: tests/e2e/firewall_matrix.py BINARY   (from ctrlpanel-rs/; needs docker; the binary must
 #        run on the images, so use the glibc 2.17 build: cargo zigbuild --release --target
 #        x86_64-unknown-linux-gnu.2.17)
 import json
+import os
 import subprocess
 import sys
 
@@ -28,6 +37,7 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else "target/x86_64-unknown-linux-gnu/rel
 DEB = "public.ecr.aws/docker/library/debian:12"
 UBU = "public.ecr.aws/ubuntu/ubuntu:22.04"
 ARCH = "ghcr.io/archlinux/archlinux:latest"
+FED = "quay.io/fedora/fedora:41"
 APT = "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq {} >/dev/null 2>&1"
 
 # A hand-written ruleset: input drops by default, allows loopback, established and SSH.
@@ -74,7 +84,9 @@ def status(name):
 def scenario(title, image, setup, body):
     name = "cp-fw-" + "".join(c if c.isalnum() else "-" for c in title.lower())[:40]
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-    r = subprocess.run(["docker", "run", "-d", "--name", name, "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW", "-v", f"{BIN}:/usr/local/bin/ctrlpanel:ro", image, "sleep", "infinity"], capture_output=True, text=True)
+    ca = os.environ.get("EXTRA_CA")
+    extra = ["-v", f"{ca}:/etc/pki/ca-trust/source/anchors/extra.crt:ro"] if ca else []
+    r = subprocess.run(["docker", "run", "-d", "--name", name, "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW", "-v", f"{BIN}:/usr/local/bin/ctrlpanel:ro", *extra, image, "sleep", "infinity"], capture_output=True, text=True)
     print(f"== {title} ({image})")
     if r.returncode != 0:
         global skipped
@@ -179,6 +191,40 @@ def main():
         check("Docker's chains: left alone, and that ufw doesn't cover its ports is pointed out", "Docker" in out and "doesn't protect them" in out, out)
 
     scenario("ufw enabled", UBU, APT.format("ufw nftables") + " && ufw --force enable >/dev/null", ufw_on)
+
+    def firewalld_on(n):
+        s = status(n)
+        check("ON for IPv4 and IPv6, managed by firewalld", s.get("v4") and s.get("v6") and s.get("manager") == "Firewalld", json.dumps(s))
+        ports = lambda: sh(n, "echo $(firewall-cmd --list-ports) / $(firewall-cmd --permanent --list-ports)")[1].strip()
+        rich = lambda: sh(n, "firewall-cmd --list-rich-rules; echo /; firewall-cmd --permanent --list-rich-rules")[1]
+        code, out = sh(n, "ctrlpanel fw add allow 8080 tcp --yes", "keep\n")
+        check("allow a port: runtime and permanent", code == 0 and ports() == "8080/tcp / 8080/tcp", out + ports())
+        code, out = sh(n, "ctrlpanel fw add deny 7070 any --yes", "keep\n")
+        r = rich()
+        want = ['rule port port="7070" protocol="tcp" drop', 'rule port port="7070" protocol="udp" drop']
+        check("deny, protocol any: a tcp and a udp rich rule, no family (IPv4 and IPv6), runtime and permanent", code == 0 and all(r.count(w) == 2 for w in want), out + r)
+        code, out = sh(n, "nft list table inet firewalld | grep -c 'dport 7070'")
+        check("firewalld put them in its nftables table", code == 0 and int(out.strip() or 0) >= 2, out)
+        code, out = sh(n, "ctrlpanel fw add allow 9090 tcp from 192.0.2.0/24 --yes", "keep\n")
+        check("from a network: a rich rule with its family", code == 0 and 'rule family="ipv4" source address="192.0.2.0/24" port port="9090" protocol="tcp" accept' in rich(), out)
+        code, out = sh(n, "ctrlpanel fw add reject 6060 udp --yes", "no\n")
+        check("not kept: rolled back, runtime and permanent", code == 1 and "6060" not in rich(), out)
+        code, out = sh(n, "ctrlpanel fw list")
+        idx = next((l.split()[0] for l in out.splitlines() if l.split()[1:3] == ["port", "8080/tcp"]), None)
+        check("listed", idx is not None, out)
+        if idx is not None:
+            code, out = sh(n, f"ctrlpanel fw delete {idx} --yes", "keep\n")
+            check("delete: gone from runtime and permanent", code == 0 and ports() == "/", out + ports())
+            code, out = sh(n, "ctrlpanel rollback latest --yes")
+            check("rollback: back in both", code == 0 and ports() == "8080/tcp / 8080/tcp", out + ports())
+        code, out = sh(n, "firewall-cmd --reload >/dev/null && firewall-cmd --list-ports && firewall-cmd --list-rich-rules")
+        check("firewall-cmd --reload keeps them (they are permanent)", "8080/tcp" in out and "7070" in out and "9090" in out, out)
+        code, out = sh(n, "ctrlpanel fw add limit 22 tcp --yes", "keep\n")
+        check("ufw's limit is refused for firewalld", code != 0 and "allow, deny or reject" in out, out)
+
+    fwd = ("(update-ca-trust 2>/dev/null; dnf -y -q install firewalld dbus-daemon >/dev/null 2>&1) && mkdir -p /run/dbus && dbus-daemon --system --fork && firewalld"
+           " && for i in $(seq 1 30); do [ \"$(firewall-cmd --state 2>/dev/null)\" = running ] && break; sleep 1; done; firewall-cmd --state")
+    scenario("firewalld running", FED, fwd, firewalld_on)
 
     # a run that skipped scenarios didn't test them: that is not a pass
     print(f"\n{fails} failed, {skipped} skipped" if fails or skipped else "\nall passed")
