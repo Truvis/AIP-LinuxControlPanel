@@ -35,11 +35,14 @@ pub struct Env {
 /// This system's release, read through `ctx`.
 pub fn env(ctx: &Ctx) -> Env {
     let text = ctx.file("/etc/os-release").or_else(|| ctx.file("/usr/lib/os-release")).unwrap_or_default();
-    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(|v| v.trim().trim_matches('"').to_string()).unwrap_or_default();
-    let like: Vec<String> = get("ID_LIKE").split_whitespace().map(str::to_string).collect();
+    // these go into repository files written as root: only the characters such names use, so a
+    // value can't carry a second line (a field like `Trusted: yes`) into one
+    let clean = |v: &str| v.chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect::<String>();
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(|v| clean(v.trim().trim_matches('"'))).unwrap_or_default();
+    let like: Vec<String> = text.lines().find_map(|l| l.strip_prefix("ID_LIKE=")).unwrap_or("").trim_matches('"').split_whitespace().map(clean).collect();
     let ubuntu_like = like.iter().any(|l| l == "ubuntu");
     let codename = if ubuntu_like && !get("UBUNTU_CODENAME").is_empty() { get("UBUNTU_CODENAME") } else { get("VERSION_CODENAME") };
-    let arch = if ctx.family == Family::Debian { ctx.cmd(&["dpkg", "--print-architecture"]).out.trim().to_string() } else { ctx.cmd(&["uname", "-m"]).out.trim().to_string() };
+    let arch = clean(if ctx.family == Family::Debian { ctx.cmd(&["dpkg", "--print-architecture"]).out.trim().to_string() } else { ctx.cmd(&["uname", "-m"]).out.trim().to_string() }.as_str());
     Env { id: get("ID"), version: get("VERSION_ID"), major: get("VERSION_ID").split('.').next().unwrap_or("").to_string(), codename, family: ctx.family, like, arch }
 }
 
@@ -1755,5 +1758,15 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         let bp = written(&set_plan(&ctx, "backports", true, &no_fetch).unwrap(), "/etc/apt/sources.list").unwrap().to_string();
         assert!(bp.contains("deb http://deb.debian.org/debian/ bookworm main non-free-firmware\ndeb http://deb.debian.org/debian/ bookworm-backports main non-free-firmware\n"));
         assert!(set_plan(&ctx, "main", false, &no_fetch).unwrap_err().contains("needed by the system"));
+    }
+
+    /// os-release values go into repository files: a codename with a line break in it can't add
+    /// a field to the entry.
+    #[test]
+    fn release_values_are_plain_names() {
+        let ctx = system("osr", Family::Debian, &[("/etc/os-release", "ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=\"bookworm\\nTrusted: yes\"\n")], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        let e = env(&ctx);
+        assert_eq!(e.codename, "bookwormnTrustedyes");
+        assert!(!e.codename.contains(['\n', ' ', ':']));
     }
 }
