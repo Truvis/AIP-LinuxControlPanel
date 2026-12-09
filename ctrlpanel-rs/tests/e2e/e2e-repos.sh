@@ -34,7 +34,16 @@ debian | ubuntu)
     export DEBIAN_FRONTEND=noninteractive
     SRC="/etc/apt/sources.list /etc/apt/sources.list.d"
     snap() { find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum; }
-    update() { apt-get update >/tmp/u.out 2>&1 && ! grep -q 'NO_PUBKEY\|is not signed\|EXPKEYSIG\|BADSIG\|W: GPG error' /tmp/u.out; }
+    # apt-get update's exit code isn't the test: a mirror caught mid-sync serves an index of
+    # another size than its signed InRelease says ("File has unexpected size"), which fails the
+    # whole run with nothing of ctrlpanel's at fault. What is tested: no signature error, and no
+    # repository without a Release file. The reasons are printed when it fails.
+    update() {
+        apt-get update >/tmp/u.out 2>&1
+        if grep -q 'NO_PUBKEY\|is not signed\|EXPKEYSIG\|BADSIG\|GPG error\|does not have a Release file' /tmp/u.out; then grep -E '^(E|W|Err):' /tmp/u.out | head -4 | sed 's/^/        /' >&2; return 1; fi
+        grep -q 'unexpected size\|Hash Sum mismatch' /tmp/u.out && echo "        (the mirror served some indexes mid-sync: $(grep -c 'unexpected size\|Hash Sum mismatch' /tmp/u.out) failed to fetch, not ctrlpanel's doing)" >&2
+        return 0
+    }
     policy() { apt-cache policy 2>/dev/null | grep -q -- "$1"; }
     update
     ORIG=$(snap)
@@ -50,31 +59,33 @@ debian | ubuntu)
         back
         check "rollback: the sources byte for byte as before" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
         on backports
-        check "backports on: apt reads $VERSION_CODENAME-backports" sh -c "apt-get update >/dev/null 2>&1 && apt-cache policy | grep -q '$VERSION_CODENAME-backports'"
+        check "backports on: apt reads $VERSION_CODENAME-backports" sh -c "apt-get update >/dev/null 2>&1; apt-cache policy | grep -q '$VERSION_CODENAME-backports'"
         check "at priority 100 (installed only when asked for)" sh -c "apt-cache policy | grep -B0 '$VERSION_CODENAME-backports/main' | grep -q '^ *100 '"
         back
         off security
-        check "security off: apt no longer reads $VERSION_CODENAME-security" sh -c "apt-get update >/dev/null 2>&1 && ! apt-cache policy | grep -q '$VERSION_CODENAME-security'"
+        check "security off: apt no longer reads $VERSION_CODENAME-security" sh -c "apt-get update >/dev/null 2>&1; ! apt-cache policy | grep -q '$VERSION_CODENAME-security'"
         check "the catalog says off" is security off
         on security
         check "security on again: the stanza is back as it was" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+        rm -f /var/lib/apt/lists/*_source_Sources*   # none left from an earlier run
         on deb-src
-        check "source packages on: apt fetches the Sources indexes" sh -c "apt-get update >/dev/null 2>&1 && ls /var/lib/apt/lists/ | grep -q '_source_Sources'"
+        check "source packages on: apt fetches the Sources indexes" sh -c "apt-get update >/dev/null 2>&1; ls /var/lib/apt/lists/ | grep -q '_source_Sources'"
         back
         check "main can't be turned off" sh -c "! '$CP' pkg repo off main --yes >/tmp/m.out 2>&1 && grep -q 'needed by the system' /tmp/m.out"
     else
         section "Ubuntu's own"
         check "main, restricted, universe, multiverse are on" sh -c "for c in main restricted universe multiverse; do [ \"\$('$CP' pkg repos | awk -v id=\$c '\$2==id{print \$1}')\" = on ] || exit 1; done"
         off multiverse
-        check "multiverse off: apt no longer reads it" sh -c "apt-get update >/dev/null 2>&1 && ! apt-cache policy | grep -q '/multiverse'"
+        check "multiverse off: apt no longer reads it" sh -c "apt-get update >/dev/null 2>&1; ! apt-cache policy | grep -q '/multiverse'"
         check "the catalog says off" is multiverse off
         back
         check "rollback: byte for byte" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
         on proposed
-        check "proposed on: apt reads $VERSION_CODENAME-proposed" sh -c "apt-get update >/dev/null 2>&1 && apt-cache policy | grep -q '$VERSION_CODENAME-proposed'"
+        check "proposed on: apt reads $VERSION_CODENAME-proposed" sh -c "apt-get update >/dev/null 2>&1; apt-cache policy | grep -q '$VERSION_CODENAME-proposed'"
         back
+        rm -f /var/lib/apt/lists/*_source_Sources*   # none left from an earlier run
         on deb-src
-        check "source packages on: apt fetches the Sources indexes" sh -c "apt-get update >/dev/null 2>&1 && ls /var/lib/apt/lists/ | grep -q '_source_Sources'"
+        check "source packages on: apt fetches the Sources indexes" sh -c "apt-get update >/dev/null 2>&1; ls /var/lib/apt/lists/ | grep -q '_source_Sources'"
         back
         check "rollback: byte for byte" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
     fi

@@ -87,9 +87,10 @@ def runs(y, bg):
     return out
 
 
-def find_row(needle):
+def find_row(needle, right_of=0):
+    """The first row with `needle` in it, from column `right_of` on."""
     for y in range(ROWS):
-        if needle in text(y):
+        if needle in text(y)[right_of:]:
             return y
     return None
 
@@ -182,7 +183,8 @@ for sec in SECTIONS:
         restore()
         where = f"{sec} {tname.strip('▸ ').strip()}" if tname else f"{sec}"
         # toolbar buttons (cyan) and toggles (accent when on, panel otherwise, marked ○/●)
-        bar_y = find_row("Filter ") or find_row("✎") or find_row("○")
+        # (right of the sidebar, whose app rows carry a ○/● status mark of their own)
+        bar_y = find_row("Filter ", 23) or find_row("✎", 23) or find_row("○", 23)
         controls = []
         if bar_y is not None:
             for x, t in [(x, t) for x, t in runs(bar_y, CYAN) if x >= 23]:  # right of the sidebar
@@ -190,7 +192,7 @@ for sec in SECTIONS:
                 controls.append((t, k, x, bar_y))
             line = text(bar_y)
             for mark in ("○", "●"):
-                i = line.find(mark)
+                i = line.find(mark, 23)
                 while i >= 0:
                     controls.append((line[i : i + 24].split("  ")[0], "", i, bar_y))
                     i = line.find(mark, i + 1)

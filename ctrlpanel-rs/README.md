@@ -1175,8 +1175,8 @@ interfaces come from sysfs and getifaddrs.
     - `pkg hold` and the Installed tab's `h` didn't hold anything on Arch, though the man page
       said IgnorePkg: they now edit IgnorePkg (repeated IgnorePkg lines add up, as
       `pacman-conf IgnorePkg` shows), and the holds are read back from pacman-conf.
-  - `tests/e2e/e2e-repos.sh`: the repository catalog on Debian 12 (27 checks), Ubuntu 22.04 (25),
-    Arch (11), Fedora 41 (11) and AlmaLinux 9.9 (26), each read back by the package manager
+  - `tests/e2e/e2e-repos.sh`: the repository catalog on Debian 12 (27 checks) and 13 (31), Ubuntu
+    22.04 (25) and 24.04 (25), Arch (11), Fedora 41 (11) and AlmaLinux 9.9 (26), each read back by the package manager
     itself (`apt-get update` and `apt-cache policy`, `dnf makecache` and `repolist`,
     `pacman-conf`): components, pockets and source packages on and off, multiverse on Ubuntu
     22.04's per-component lines, CRB, updates-testing, multilib, the testing pair and kde-unstable
@@ -1187,7 +1187,11 @@ interfaces come from sysfs and getifaddrs.
     package from HashiCorp, ELRepo and RPM Fusion verified against only the key ctrlpanel wrote
     (`rpmkeys -K` with a database of its own: `digests signatures OK`, and `NOT OK` with no key).
     With another vendor's key in place of Microsoft's, apt reported the bad signature (while
-    exiting 0, so the test reads its output).
+    exiting 0, so the test reads its output). The other way round, Ubuntu's mirrors sometimes
+    served an index of another size than their signed InRelease said ("File has unexpected
+    size"), failing `apt-get update` with nothing of ctrlpanel's at fault: the test reads apt's
+    errors for what each step proves (no signature error, the pocket or the Sources indexes there)
+    and prints them when it fails.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
