@@ -542,7 +542,11 @@ after each change (direct maps and the master map need it).
 Network › Rules lists the rules added to ufw (`ufw show added`) or firewalld's default zone
 (ports, services, rich rules); `n` adds one (allow, deny, reject or limit; a port, a range or a
 service; from anywhere or from an address or network) and `x` deletes one. Like every firewall
-change they wait to be kept, with a systemd timer that undoes them after 180 seconds.
+change they wait to be kept, with a systemd timer that undoes them after 180 seconds. With
+firewalld each rule goes into the runtime and the permanent configuration. A plain allow is a
+port or service in the zone; a deny or reject, or a rule from an address, is a rich rule, with
+no family (so IPv4 and IPv6) unless a source address needs one, and protocol any as a tcp rule
+and a udp rule kept together.
 
 ## Loader hijacks and kernel modules
 
@@ -965,7 +969,7 @@ file by file in the preview. All clean-ups are one-way.
 | Family | Detected from | Status |
 |---|---|---|
 | Debian, Ubuntu, Proxmox VE | `ID`/`ID_LIKE` debian or ubuntu | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261, where SysV and rc.local support are gone), below. GRUB's grub-editenv ran for real; update-grub, Proxmox's qm, pct and proxmox-boot-tool, and Incus are unit-tested only |
-| RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. dnf, firewalld, crypto policies, auditd and grubby are implemented from upstream documentation and untested |
+| RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. firewalld's status and rules ran on Fedora 41 (`firewall_matrix.py`), Flatpak and autofs too; dnf, crypto policies, auditd and grubby are implemented from upstream documentation and untested |
 | Arch, CachyOS | `ID`/`ID_LIKE` arch | **Command line tested** in an Arch container (below); the full panel on a real Arch system is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
 | Other | | views work; package and some hardening features report "unsupported" |
 
@@ -1079,6 +1083,14 @@ interfaces come from sysfs and getifaddrs.
     again. A package searched, previewed with apt's dry run, installed from apt's cache (the
     container has no network) and rolled back. ufw rules added and kept, deleted without keeping
     (rolled back), deleted and kept, a rule from a network, a duplicate and a bad port refused.
+  - `tests/e2e/firewall_matrix.py`: 55 checks over seven firewalls, each in a container of its
+    own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
+    ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
+    Fedora 41 without systemd). The firewalld one adds a port, a deny with protocol any, a rule
+    from a network, a change not kept, a delete and its rollback, and checks runtime and
+    permanent each time and that `firewall-cmd --reload` keeps them. It found that rich rules
+    always carried `family="ipv4"` (a deny didn't cover IPv6) and that protocol any wrote a tcp
+    rule only (UDP stayed open); both are fixed.
   - `tests/e2e/e2e-autofs.sh`: 27 checks each on Debian 12 (autofs 5.1.8) and Fedora 41 (5.1.9):
     a new automount directory (its files 0644, the mount point in `automount -m`), a bind share
     and an NFS share verified through `automount -m`, a direct mount, the refusals (the same
@@ -1267,8 +1279,9 @@ interfaces come from sysfs and getifaddrs.
   and doesn't revert it when disabled (the preview says so).
 - The firewall fix covers ufw and firewalld; plain nftables is audit-only, and so are its rules.
 - Accounts, fstab, packages and firewall rules ran for real on Ubuntu 24.04 (useradd and
-  friends, findmnt, apt, ufw). dnf and pacman searches, dry runs and installs, and firewalld's
-  rules, come from their manuals and are unit-tested only. Passwords aren't set from the panel
+  friends, findmnt, apt, ufw). dnf and pacman searches, dry runs and installs come from their
+  manuals and are unit-tested only. firewalld's rules ran for real (firewalld on Fedora 41, in
+  `tests/e2e/firewall_matrix.py`). Passwords aren't set from the panel
   (type them into `passwd`, not into a form). A package rollback reinstalls the current version
   from the repositories, not necessarily the one removed, and leaves what it pulled in until
   autoremove. ufw rules with application profiles, interfaces or routing (`route`, `in on`)

@@ -740,7 +740,9 @@ impl Engine {
             out.push(pl(Pk::Cmd, format!("$ {}   (after applying, and again after a rollback)", shell_quote(a))));
         }
         if let Some(k) = &plan.keep {
-            out.push(pl(Pk::Warn, format!("! you will have {}s to confirm that you can still connect; otherwise it is undone (and {} undoes it even if this session drops)", k.secs, k.unit)));
+            // without systemd there is no timer unit: a note below says the change then stays
+            let timer = if k.unit.is_empty() { String::new() } else { format!(" (and {} undoes it even if this session drops)", k.unit) };
+            out.push(pl(Pk::Warn, format!("! you will have {}s to confirm that you can still connect; otherwise it is undone{timer}", k.secs)));
         }
         if !plan.reversible() {
             out.push(pl(Pk::Warn, "! some steps can't be undone automatically"));
