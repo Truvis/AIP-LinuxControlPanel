@@ -77,6 +77,7 @@ _ctrlpanel() {
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
+            flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
             system) [[ -z $sub ]] && cand+=(--json) ;;
             proc) [[ $sub != signal && $sub != set ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
@@ -90,7 +91,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -276,6 +277,18 @@ _ctrlpanel() {
                 elif ((n == 4)) && [[ $sub == add ]]; then
                     # the filesystem type, after the device and the mount point
                     cand=(ext4 xfs btrfs vfat nfs cifs tmpfs swap)
+                fi
+                ;;
+            flatpak)
+                if ((n == 1)); then
+                    cand=(list available remote-add remote-delete install remove update unused)
+                elif ((n == 2)) && [[ $sub == available || $sub == remote-delete || $sub == install ]]; then
+                    # the configured remotes
+                    mapfile -t cand < <(flatpak remotes --columns=name 2>/dev/null)
+                elif ((n == 2)) && [[ $sub == remove ]]; then
+                    mapfile -t cand < <(flatpak list --columns=application 2>/dev/null)
+                elif ((n == 4)) && [[ $sub == remote-add ]]; then
+                    cand=(unsigned)
                 fi
                 ;;
             pkg)

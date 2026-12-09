@@ -21,6 +21,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 26.10, systemd 261 | `e2e-guests.sh` (after `setup-guests.sh`), `tui_test.py`, `e2e-startup.sh`, `e2e-interrupt.py` | 100, 83, 113, 28 |
 | Ubuntu 24.04 + netplan.io, network-manager (`netnoble`) | `e2e-net.sh` (netplan → systemd-networkd, systemd-networkd, NetworkManager) | 47 |
 | Ubuntu 24.04 + ifupdown (`ifnoble`) | `e2e-net.sh` (classic ifupdown, Proxmox VE's interfaces.new) | 14 |
+| Fedora 41 + flatpak 1.16.1, ostree (booted Docker container) | `e2e-flatpak.sh` (remotes, apps, runtimes, rollbacks, against a local repository it builds) | 24 |
 | Fedora 41 + NetworkManager 1.50; Ubuntu 22.04 + netplan.io, network-manager 1.36; Debian 12 + ifupdown; Debian 12 + ifupdown2 (booted Docker containers) | `e2e-net6.sh` (IPv6: auto, static, off, through each tool) | 14; 14, 15, 12; 16; 16 (on a kernel without IPv6: 10 address checks skipped) |
 | AlmaLinux 9.9, systemd 252 | `e2e-alma.sh`, `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` (the RPM database) | 55, 28, 22, 6 |
 | AlmaLinux 10.3, systemd 257 | `e2e-alma.sh` (no su in the image: the PAM checks are skipped), `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` | 50, 28, 22, 6 |

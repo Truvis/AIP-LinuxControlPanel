@@ -52,6 +52,8 @@ pub mod schedule;
 pub mod recommend;
 // Repositories (on, off) and package holds.
 pub mod repos;
+// Flatpak remotes, apps and runtimes.
+pub mod flatpak;
 // Docker and Podman containers and libvirt VMs.
 pub mod containers;
 // SELinux and AppArmor.

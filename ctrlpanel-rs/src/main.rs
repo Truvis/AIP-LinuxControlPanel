@@ -165,6 +165,18 @@ USAGE
   ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
   ctrlpanel pkg recommended install           install the missing ones (one change; rollback removes them)
+  ctrlpanel flatpak [--json]                  Flatpak remotes, installed apps and runtimes
+  ctrlpanel flatpak available REMOTE [--json] the apps a remote offers
+  ctrlpanel flatpak remote-add NAME LOCATION [unsigned]
+                                              add a remote (a .flatpakrepo or https:// URL; unsigned:
+                                              local repositories only); `flatpak remote-add flathub`
+                                              alone adds Flathub
+  ctrlpanel flatpak remote-delete NAME        delete a remote nothing is installed from
+  ctrlpanel flatpak install REMOTE APP-ID [BRANCH]
+                                              install an app (and its runtime); rollback removes it
+  ctrlpanel flatpak remove APP-ID [BRANCH]    remove an app or runtime; rollback installs it again
+  ctrlpanel flatpak update                    update every app and runtime (not rolled back)
+  ctrlpanel flatpak unused                    remove runtimes no app uses
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -406,6 +418,7 @@ fn main() -> ExitCode {
         Some("modules") => modules_cmd(&d, rest, &o),
         Some("apps") => apps_cmd(&d, rest, &o),
         Some("net") => net_cmd(&d, rest, &o),
+        Some("flatpak") => flatpak_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
@@ -1175,6 +1188,84 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         }
         Some(other) => fail(format!("unknown apps command {}; see `ctrlpanel --help`", util::sanitize(other))),
     }
+}
+
+/// The flatpak subcommands: list, available, remote-add, remote-delete, install, remove, update
+/// and unused.
+fn flatpak_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::flatpak;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let Some(st) = flatpak::read(&ctx) else {
+        return fail("flatpak isn't installed (ctrlpanel pkg install flatpak)".into());
+    };
+    let verb = rest.first().map(String::as_str);
+    let arg = |i: usize| rest.get(i).map(String::as_str).unwrap_or("");
+    if !matches!(verb, None | Some("list" | "available")) && !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel flatpak {} needs root (try --dry-run to preview)", util::sanitize(verb.unwrap_or(""))));
+    }
+    let plan = match verb {
+        None | Some("list") => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if st.remotes.is_empty() && st.refs.is_empty() {
+                println!("no remotes and nothing installed; add Flathub with: ctrlpanel flatpak remote-add flathub");
+            }
+            for r in &st.remotes {
+                let flags = [(r.unsigned, "unsigned"), (r.disabled, "disabled")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ");
+                println!("remote   {:<24} {:<40} {}{}", r.name, r.url, r.installation, if flags.is_empty() { String::new() } else { format!(" ({flags})") });
+            }
+            for x in &st.refs {
+                println!("{:<8} {:<40} {:<10} {:<12} {:<10} {:<8} {}", if x.runtime { "runtime" } else { "app" }, x.id, x.branch, x.version, x.origin, x.installation, x.size);
+            }
+            return ExitCode::SUCCESS;
+        }
+        Some("available") => {
+            let Some(r) = st.remotes.iter().find(|r| r.name == arg(1)) else {
+                return fail(format!("no remote {}; `ctrlpanel flatpak` lists them", util::sanitize(arg(1))));
+            };
+            return match flatpak::available(&ctx, r) {
+                Ok(v) if o.json => {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Ok(v) => {
+                    for a in &v {
+                        println!("{:<40} {:<10} {:<12} {}", a.id, a.branch, a.version, a.name);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            };
+        }
+        // `remote-add flathub` alone: Flathub's own location
+        Some("remote-add") if rest.len() == 2 && arg(1) == flatpak::FLATHUB.0 => flatpak::remote_add_plan(&st, flatpak::FLATHUB.0, flatpak::FLATHUB.1, false),
+        Some("remote-add") => match rest.get(3).map(String::as_str) {
+            None => flatpak::remote_add_plan(&st, arg(1), arg(2), false),
+            Some("unsigned") if rest.len() == 4 => flatpak::remote_add_plan(&st, arg(1), arg(2), true),
+            Some(x) => Err(format!("unexpected argument {}: ctrlpanel flatpak remote-add NAME LOCATION [unsigned]", util::sanitize(x))),
+        },
+        Some("remote-delete") => flatpak::remote_remove_plan(&st, arg(1)),
+        Some("install") => flatpak::install_plan(&st, arg(1), arg(2), arg(3)),
+        Some("remove") => {
+            let (id, branch) = (arg(1), arg(2));
+            let found: Vec<&flatpak::Ref> = st.refs.iter().filter(|x| x.id == id && (branch.is_empty() || x.branch == branch)).collect();
+            match found.as_slice() {
+                [x] => flatpak::uninstall_plan(&st, x),
+                [] => Err(format!("{} isn't installed; `ctrlpanel flatpak` lists what is", util::sanitize(id))),
+                _ => Err(format!("{} is installed more than once: name the branch ({})", util::sanitize(id), found.iter().map(|x| x.branch.as_str()).collect::<Vec<_>>().join(", "))),
+            }
+        }
+        Some("update") => Ok(flatpak::update_plan()),
+        Some("unused") => Ok(flatpak::unused_plan()),
+        Some(other) => Err(format!("unknown flatpak command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    };
+    plan_or_fail(plan, o)
 }
 
 /// The settings `net set`/`net add` arguments ask for; what isn't given stays as it is.

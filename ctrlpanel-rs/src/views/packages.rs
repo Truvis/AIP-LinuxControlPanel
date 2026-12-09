@@ -3,25 +3,29 @@
 
 //! Packages: pending updates (security ones flagged) and installed packages; refresh the
 //! metadata, upgrade everything, or install only security updates; search for packages and
-//! install or remove one (previewed with the package manager's dry run).
+//! install or remove one (previewed with the package manager's dry run). Flatpak: remotes, apps
+//! and runtimes; add or delete a remote, browse what a remote offers, install, remove, update.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 
-use crate::app::{Act, Loader, Shared, View};
+use crate::app::{Act, Field, Loader, Shared, View};
 use crate::security::Ctx;
+use crate::sys::flatpak::{self, Ref, Remote};
 use crate::sys::manage;
 use crate::sys::packages::{self, Update};
 use crate::ui::*;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 5] = ["Updates", "Installed", "Search", "Sources", "Recommended"];
+const SUBS: [&str; 6] = ["Updates", "Installed", "Search", "Sources", "Recommended", "Flatpak"];
 /// The repositories tab.
 const SOURCES: usize = 3;
 /// The recommended tools tab.
 pub const RECOMMENDED: usize = 4;
+/// The Flatpak tab.
+pub const FLATPAK: usize = 5;
 
 /// The Packages section.
 pub struct Packages {
@@ -51,7 +55,18 @@ pub struct Packages {
     holds: Vec<String>,
     /// The recommended tools for this family: the tool, its package, whether it is here.
     rec: Vec<(crate::sys::recommend::Tool, &'static str, bool)>,
+    /// Reads Flatpak's remotes and installed refs in the background.
+    fp: Loader<Option<flatpak::State>>,
+    /// Flatpak's remotes and refs: None until read; Some(None) when flatpak isn't installed.
+    fp_data: Option<Option<flatpak::State>>,
+    /// Lists what a remote offers, in the background.
+    fp_avail: Loader<Offer>,
+    /// The remote being browsed, and what it offers (None while it is read).
+    fp_browse: Option<(Remote, Option<Offer>)>,
 }
+
+/// What a remote offers, or why it couldn't be read.
+type Offer = Result<Vec<Ref>, String>;
 
 impl Packages {
     /// Refill the table: updates with security ones first, installed packages, or search results
@@ -90,6 +105,8 @@ impl Packages {
                         .color(3, MUTED)
                 })
                 .collect()
+        } else if self.sub == FLATPAK {
+            self.flatpak_rows()
         } else if self.sub == SOURCES {
             self.repos
                 .iter()
@@ -108,6 +125,146 @@ impl Packages {
             }
         };
         self.table.set_rows(rows);
+    }
+
+    /// The Flatpak tab's rows: what a remote offers while one is browsed, else the remotes, then
+    /// installed apps, then runtimes.
+    fn flatpak_rows(&self) -> Vec<TRow> {
+        if let Some((r, list)) = &self.fp_browse {
+            let installed = |id: &str, b: &str| self.fp_data.as_ref().and_then(|d| d.as_ref()).is_some_and(|d| d.refs.iter().any(|x| x.id == id && x.branch == b && !x.runtime));
+            return match list {
+                None => vec![TRow::new("busy", vec![String::new(), format!("reading {} {}", r.name, spinner())])],
+                Some(Err(e)) => vec![TRow::new("err", vec!["error".into(), e.clone()]).color(1, RED)],
+                Some(Ok(v)) if v.is_empty() => vec![TRow::new("none", vec![String::new(), format!("{} offers no apps", r.name)])],
+                Some(Ok(v)) => v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let here = installed(&a.id, &a.branch);
+                        TRow::new(format!("avail:{i}"), vec![if here { "installed".into() } else { "available".into() }, a.id.clone(), a.name.clone(), a.version.clone(), a.branch.clone(), r.name.clone(), String::new(), a.size.clone()]).color(0, if here { GREEN } else { FG })
+                    })
+                    .collect(),
+            };
+        }
+        match &self.fp_data {
+            None => vec![TRow::new("busy", vec![String::new(), format!("reading Flatpak {}", spinner())])],
+            Some(None) => vec![TRow::new("missing", vec!["missing".into(), "flatpak isn't installed: Enter installs it".into()]).color(0, YELLOW)],
+            Some(Some(d)) => {
+                let mut rows: Vec<TRow> = d
+                    .remotes
+                    .iter()
+                    .map(|r| {
+                        let mut inst = r.installation.clone();
+                        if r.unsigned {
+                            inst.push_str(", unsigned");
+                        }
+                        if r.disabled {
+                            inst.push_str(", disabled");
+                        }
+                        TRow::new(format!("remote:{}", r.name), vec!["remote".into(), r.name.clone(), r.title.clone(), String::new(), String::new(), r.url.clone(), inst, String::new()]).color(0, CYAN).color(6, if r.unsigned { YELLOW } else if r.disabled { DIM } else { FG })
+                    })
+                    .collect();
+                rows.extend(d.refs.iter().enumerate().map(|(i, x)| {
+                    TRow::new(format!("ref:{i}"), vec![if x.runtime { "runtime".into() } else { "app".into() }, x.id.clone(), x.name.clone(), x.version.clone(), x.branch.clone(), x.origin.clone(), x.installation.clone(), x.size.clone()]).color(0, if x.runtime { MUTED } else { GREEN })
+                }));
+                if rows.is_empty() {
+                    rows.push(TRow::new("none", vec![String::new(), "no remotes yet: n adds one (Flathub is filled in)".into()]));
+                }
+                rows
+            }
+        }
+    }
+
+    /// The selected row's remote or ref (for an app a browsed remote offers: that remote too).
+    fn fp_selected(&self) -> (Option<Remote>, Option<Ref>) {
+        let d = self.fp_data.as_ref().and_then(|d| d.as_ref());
+        let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return (None, None) };
+        if let Some(n) = key.strip_prefix("remote:") {
+            return (d.and_then(|d| d.remotes.iter().find(|r| r.name == n).cloned()), None);
+        }
+        if let Some(i) = key.strip_prefix("ref:").and_then(|i| i.parse::<usize>().ok()) {
+            return (None, d.and_then(|d| d.refs.get(i).cloned()));
+        }
+        if let Some(i) = key.strip_prefix("avail:").and_then(|i| i.parse::<usize>().ok()) {
+            let a = self.fp_browse.as_ref().and_then(|(_, l)| l.as_ref()).and_then(|l| l.as_ref().ok()).and_then(|l| l.get(i).cloned());
+            return (self.fp_browse.as_ref().map(|(r, _)| r.clone()), a);
+        }
+        (None, None)
+    }
+
+    /// Read Flatpak's remotes and refs again.
+    fn fp_load(&mut self, sh: &Shared) {
+        let family = sh.distro.family;
+        self.fp.start(move || flatpak::read(&Ctx::system(family)));
+    }
+
+    /// Keys of the Flatpak tab; None for a key it leaves to the section.
+    fn fp_key(&mut self, k: KeyCode, sh: &Shared) -> Option<Act> {
+        let family = sh.distro.family;
+        let state = self.fp_data.clone().flatten().unwrap_or_default();
+        let have = self.fp_data.as_ref().is_some_and(Option::is_some);
+        Some(match k {
+            KeyCode::Enter if self.table.selected().is_some_and(|r| r.key == "missing") => Act::Prepare { title: "Install flatpak".into(), job: Box::new(move || manage::install(&Ctx::system(family), "flatpak")) },
+            KeyCode::Char('n') if have => {
+                let (name, url) = if state.remotes.iter().any(|r| r.name == flatpak::FLATHUB.0) { ("", "") } else { flatpak::FLATHUB };
+                Act::Form {
+                    title: "Add a Flatpak remote".into(),
+                    tag: "fp-remote",
+                    fields: vec![
+                        Field::new("Name", name, "what to call it: letters, digits, - _ ."),
+                        Field::new("Location", url, "a .flatpakrepo URL or the repository's https:// URL; a local repository's path"),
+                        Field::choice("Signatures", "checked", &["checked", "not checked"], "not checked: for a local test repository only"),
+                    ],
+                }
+            }
+            // Enter on a remote: what it offers
+            KeyCode::Enter if self.fp_browse.is_none() => match self.fp_selected() {
+                (Some(r), _) => {
+                    let r2 = r.clone();
+                    self.fp_avail.start(move || flatpak::available(&Ctx::system(family), &r2));
+                    self.fp_browse = Some((r, None));
+                    self.table = TableView::default();
+                    self.rebuild();
+                    Act::None
+                }
+                (_, Some(x)) => Act::info(format!("{} {} from {} ({}); x removes it", x.id, x.branch, x.origin, x.installation)),
+                _ => Act::None,
+            },
+            KeyCode::Char('b') | KeyCode::Backspace if self.fp_browse.is_some() => {
+                self.fp_browse = None;
+                self.table = TableView::default();
+                self.rebuild();
+                Act::None
+            }
+            KeyCode::Char('i') | KeyCode::Enter if self.fp_browse.is_some() => match self.fp_selected() {
+                (Some(r), Some(a)) => Act::plan(flatpak::install_plan(&state, &r.name, &a.id, &a.branch)),
+                _ => Act::None,
+            },
+            KeyCode::Char('i') if have => {
+                let names: Vec<&str> = state.remotes.iter().filter(|r| !r.disabled).map(|r| r.name.as_str()).collect();
+                if names.is_empty() {
+                    return Some(Act::info("add a remote first (n)"));
+                }
+                let first = self.fp_selected().0.map(|r| r.name).unwrap_or_else(|| names[0].to_string());
+                Act::Form {
+                    title: "Install a Flatpak app".into(),
+                    tag: "fp-install",
+                    fields: vec![
+                        Field::choice("Remote", &first, &names, "where it comes from"),
+                        Field::new("App ID", "", "like org.gnome.TextEditor (Enter on a remote lists what it offers)"),
+                        Field::new("Branch", "", "empty for the remote's default (usually stable)"),
+                    ],
+                }
+            }
+            KeyCode::Char('x') if self.fp_browse.is_none() => match self.fp_selected() {
+                (Some(r), _) => Act::plan(flatpak::remote_remove_plan(&state, &r.name)),
+                (_, Some(x)) => Act::plan(flatpak::uninstall_plan(&state, &x)),
+                _ => Act::None,
+            },
+            KeyCode::Char('u') if have => Act::Confirm(flatpak::update_plan()),
+            KeyCode::Char('c') if have => Act::Confirm(flatpak::unused_plan()),
+            _ => return None,
+        })
     }
 
     /// Offer an upgrade of everything, or of security updates only where the distribution can
@@ -156,6 +313,20 @@ impl View for Packages {
                 self.rebuild();
             }
         }
+        if let Some(r) = self.fp.poll() {
+            self.fp_data = Some(r);
+            if self.sub == FLATPAK {
+                self.rebuild();
+            }
+        }
+        if let Some(r) = self.fp_avail.poll() {
+            if let Some((_, l)) = self.fp_browse.as_mut() {
+                *l = Some(r);
+            }
+            if self.sub == FLATPAK {
+                self.rebuild();
+            }
+        }
         if let Some(r) = self.installed.poll() {
             self.data_installed = r;
             if self.sub == 1 || self.sub == 2 {
@@ -177,6 +348,20 @@ impl View for Packages {
             let missing = self.rec.iter().filter(|r| !r.2).count();
             let title = if missing == 0 { "Recommended tools: all installed".to_string() } else { format!("Recommended tools: {missing} missing; each lets the panel show more (Enter: install · a: install all missing)") };
             self.table.render(f, body, &title, &["", "TOOL", "PACKAGE", "WHAT IT ADDS"], &[Constraint::Length(10), Constraint::Length(14), Constraint::Length(30), Constraint::Min(30)], true);
+        } else if self.sub == FLATPAK {
+            let title = match &self.fp_browse {
+                Some((r, _)) => format!("{}: what it offers (i or Enter installs · b back)", if r.title.is_empty() { &r.name } else { &r.title }),
+                None if self.fp.busy() => format!("Flatpak {}", spinner()),
+                None => "Flatpak: remotes, apps and runtimes (Enter on a remote: what it offers)".into(),
+            };
+            self.table.render(
+                f,
+                body,
+                &title,
+                &["", "ID / NAME", "TITLE", "VERSION", "BRANCH", "FROM", "INSTALLATION", "SIZE"],
+                &[Constraint::Length(10), Constraint::Length(34), Constraint::Length(22), Constraint::Length(10), Constraint::Length(8), Constraint::Min(16), Constraint::Length(22), Constraint::Length(10)],
+                true,
+            );
         } else if self.sub == SOURCES {
             self.table.render(
                 f,
@@ -197,6 +382,11 @@ impl View for Packages {
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         if self.table.nav(k.code) {
             return Act::None;
+        }
+        if self.sub == FLATPAK
+            && let Some(a) = self.fp_key(k.code, sh)
+        {
+            return a;
         }
         match k.code {
             KeyCode::Char('r') => match packages::refresh_plan(sh.distro.family) {
@@ -270,8 +460,26 @@ impl View for Packages {
         Act::None
     }
 
-    /// After a change: list updates and installed packages again.
+    /// The Flatpak forms: a remote to add, an app to install.
+    fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        let state = self.fp_data.clone().flatten().unwrap_or_default();
+        match tag {
+            "fp-remote" => flatpak::remote_add_plan(&state, get(0), get(1), get(2) == "not checked").map(Act::Confirm),
+            "fp-install" => flatpak::install_plan(&state, get(0), get(1), get(2)).map(Act::Confirm),
+            _ => Ok(Act::None),
+        }
+    }
+
+    /// After a change: list updates and installed packages again (and Flatpak's state).
     fn applied(&mut self, sh: &Shared) {
+        if self.sub == FLATPAK {
+            self.fp_load(sh);
+            if let Some((r, _)) = &self.fp_browse {
+                let (family, r) = (sh.distro.family, r.clone());
+                self.fp_avail.start(move || flatpak::available(&Ctx::system(family), &r));
+            }
+        }
         self.rec = crate::sys::recommend::status(sh.distro.family);
         if self.sub == RECOMMENDED {
             self.rebuild();
@@ -315,6 +523,10 @@ impl View for Packages {
         if i == RECOMMENDED {
             self.rec = crate::sys::recommend::status(sh.distro.family);
         }
+        if i == FLATPAK {
+            self.fp_browse = None;
+            self.fp_load(sh);
+        }
         if i == 1 {
             self.holds = crate::sys::repos::holds(sh.distro.family);
         }
@@ -338,6 +550,8 @@ impl View for Packages {
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
+            FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],
+            FLATPAK => vec![("n", "add a remote"), ("Enter", "what a remote offers"), ("i", "install"), ("x", "remove"), ("u", "update all"), ("c", "remove unused runtimes")],
             _ => vec![("f", "find"), ("i", "install"), ("x", "remove"), ("l", "install a file")],
         }
     }
@@ -360,6 +574,6 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), holds: Vec::new(), rec: Vec::new() }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
 }

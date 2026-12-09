@@ -457,6 +457,40 @@ Upgrade every package, or install the security updates only (unattended\-upgrade
 Debian and Ubuntu, dnf on the RHEL family; Arch upgrades only in full). Upgrades are not rolled
 back.
 .TP
+.BR flatpak " [" list "] [" \-\-json ]
+Flatpak's remotes (with their installation, and whether they are unsigned or disabled), and the
+installed apps and runtimes with their branch, version, origin and size.
+.TP
+.BR "flatpak available" " \fIREMOTE\fP [" \-\-json ]
+The apps a remote offers
+.RB ( "flatpak remote\-ls \-\-app" ).
+.TP
+\fBflatpak remote\-add\fP \fINAME\fP \fILOCATION\fP [\fBunsigned\fP]
+Add a remote to the system\-wide installation from a .flatpakrepo file or a repository's
+https:// URL, or a local repository's path;
+.B "flatpak remote\-add flathub"
+alone adds Flathub. Only a local repository can be added
+.B unsigned
+(without GPG checks). The rollback deletes it.
+.TP
+.BI "flatpak remote\-delete" " NAME"
+Delete a remote nothing is installed from; its configuration and signing key are saved, so the
+rollback brings it back.
+.TP
+\fBflatpak install\fP \fIREMOTE\fP \fIAPP\-ID\fP [\fIBRANCH\fP]
+Install an app and the runtime it needs; the rollback removes the app (the runtime stays until
+.BR "flatpak unused" ).
+.TP
+\fBflatpak remove\fP \fIAPP\-ID\fP [\fIBRANCH\fP]
+Remove an app or a runtime no app needs; the rollback installs it again from its remote. Users'
+data in ~/.var/app stays.
+.TP
+.B flatpak update
+Update every app and runtime in the system\-wide installation (not rolled back).
+.TP
+.B flatpak unused
+Remove the runtimes no installed app uses.
+.TP
 .BR "fw status" " [" \-\-json ]
 Whether there is a firewall, judged from the loaded rules rather than from what is installed:
 incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed

@@ -165,6 +165,7 @@ _ctrlpanel() {
         'group:add or delete a group'
         'fstab:/etc/fstab entries: list, add, remove, edit, mount, umount'
         'pkg:search, install or remove a package'
+        'flatpak:Flatpak remotes, apps and runtimes'
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
         'modules:kernel modules: settings, problems, what could load'
@@ -248,6 +249,7 @@ _ctrlpanel() {
             _arguments $common '--json[JSON output]' '--now[mount it too]' '1:subcommand:((list\:"entries" add\:"add an entry" remove\:"remove an entry" edit\:"edit the file" mount\:"mount an entry" umount\:"unmount an entry"))' && ret=0
           fi
           ;;
+        flatpak) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"remotes, apps and runtimes" available\:"the apps a remote offers" remote-add\:"add a remote" remote-delete\:"delete a remote" install\:"install an app" remove\:"remove an app or runtime" update\:"update every app and runtime" unused\:"remove runtimes no app uses"))' && ret=0 ;;
         pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, or the security updates"))' '2:security:(security)' && ret=0 ;;
         fw)
           # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one

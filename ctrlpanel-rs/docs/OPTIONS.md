@@ -199,6 +199,14 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `pkg hold PACKAGE`, `pkg unhold PACKAGE` | Keep a package at its version, or let it update again | `--yes`, `--dry-run` | yes |
 | `pkg refresh` | Refresh the package metadata (`apt-get update`, `dnf makecache`) | `--yes`, `--dry-run` | yes |
 | `pkg upgrade [security]` | Upgrade every package, or install the security updates only (unattended-upgrade, dnf; Arch upgrades only in full); not rolled back | `--yes`, `--dry-run` | yes |
+| `flatpak` (`flatpak list`) | Flatpak remotes (installation, unsigned, disabled), installed apps and runtimes (branch, version, origin, size) | `--json` | no |
+| `flatpak available REMOTE` | The apps a remote offers (`flatpak remote-ls --app`) | `--json` | no |
+| `flatpak remote-add NAME LOCATION [unsigned]` | Add a remote to the system-wide installation from a `.flatpakrepo` file, an https:// repository URL, or a local repository; `remote-add flathub` alone adds Flathub; `unsigned` (no GPG checks) only for a local repository; rolled back by deleting it | `--yes`, `--dry-run` | yes |
+| `flatpak remote-delete NAME` | Delete a remote nothing is installed from; its configuration and signing key are saved for the rollback | `--yes`, `--dry-run` | yes |
+| `flatpak install REMOTE APP-ID [BRANCH]` | Install an app and the runtime it needs; rolled back by removing the app | `--yes`, `--dry-run` | yes |
+| `flatpak remove APP-ID [BRANCH]` | Remove an app, or a runtime no app needs; rolled back by installing it again from its remote | `--yes`, `--dry-run` | yes |
+| `flatpak update` | Update every app and runtime (system-wide); not rolled back | `--yes`, `--dry-run` | yes |
+| `flatpak unused` | Remove runtimes no installed app uses | `--yes`, `--dry-run` | yes |
 | `pkg install PACKAGE`, `pkg install /path/FILE`, `pkg remove PACKAGE` | Install or remove a package, or install a package file on this machine (.deb, .rpm, .pkg.tar.zst; the rollback removes it by the name inside it); the preview lists what the dry run pulls in or takes away | `--yes`, `--dry-run` | yes |
 | `fw status` | Whether there is a firewall, from the loaded rules: incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed (nft or iptables installed is not a firewall); who is in charge (ufw, firewalld, nftables, iptables, nothing), the chains that drop, tools and services, other software's rules (Docker, libvirt, Kubernetes, fail2ban: left alone), and what needs attention | `--json` | for the rules |
 | `fw setup` | Where no firewall is in charge: turn ufw or firewalld on (SSH allowed first, undone unless kept), or install the family's usual one first | `--yes`, `--dry-run` | yes |
