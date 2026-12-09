@@ -4,9 +4,11 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 # Accounts, /etc/fstab, packages and firewall rules through `ctrlpanel user|group|fstab|pkg|fw`,
-# as root in the Ubuntu 24.04 test container: each change checked on the system, rolled back,
-# and checked again. The package test installs bc from apt's cache (the container has no
-# network: put bc's .deb in /var/cache/apt/archives first).
+# as root on a booted system of any supported family (Debian and Ubuntu, the RHEL family, Arch):
+# each change checked on the system, rolled back, and checked again. The package test installs
+# bc from the repositories (or, offline on Debian, from apt's cache: put bc's .deb in
+# /var/cache/apt/archives first). The firewall rules run where ufw is active; firewall_matrix.py
+# covers the other firewalls.
 #   sh e2e-manage.sh [path to ctrlpanel]
 
 # -u: an unset variable is an error. Not -e: a failed check must not end the run.
@@ -17,6 +19,31 @@ ok() { pass=$((pass + 1)); echo "  ok    $1"; }
 bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
 # check DESCRIPTION COMMAND...: the command (not a string to eval) decides, its output hidden.
 check() { d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+# the family: its admin group, and how to ask whether a package is installed
+. /etc/os-release
+case " $ID ${ID_LIKE:-} " in
+*" debian "* | *" ubuntu "*) FAM=debian ADMIN=sudo ;;
+*" arch "*) FAM=arch ADMIN=wheel ;;
+*) FAM=rhel ADMIN=wheel ;;
+esac
+installed() {
+    case $FAM in
+    debian) dpkg -s "$1" 2>/dev/null | grep -q "Status: install ok installed" ;;
+    rhel) rpm -q "$1" >/dev/null 2>&1 ;;
+    arch) pacman -Q "$1" >/dev/null 2>&1 ;;
+    esac
+}
+uninstall() {
+    case $FAM in
+    debian) apt-get remove -y "$1" ;;
+    rhel) dnf -y -q remove "$1" ;;
+    arch) pacman -Rns --noconfirm "$1" ;;
+    esac >/dev/null 2>&1
+}
+not_installed() { ! installed "$1"; }
+# byte for byte (minimal RHEL images have no cmp)
+same() { [ "$(sha256sum <"$1")" = "$(sha256sum <"$2")" ]; }
+echo "$PRETTY_NAME ($FAM family, admins in $ADMIN)"
 section() { echo; echo "== $1"; }
 # back: undo the newest change; keep CMD...: run a change and answer keep to its timer prompt.
 back() { "$CP" rollback latest --yes >/dev/null 2>&1; }
@@ -26,13 +53,13 @@ keep() { printf 'keep\n' | "$CP" "$@" --yes; }
 userdel -r cptest >/dev/null 2>&1; groupdel cptgroup >/dev/null 2>&1
 umount /mnt/cptmp 2>/dev/null; sed -i '\#/mnt/cptmp#d; \#/mnt/cpbad#d' /etc/fstab; rmdir /mnt/cptmp /mnt/cpbad 2>/dev/null
 for r in "allow 8443/tcp" "deny from 192.0.2.0/24 to any port 2222 proto tcp"; do ufw delete $r >/dev/null 2>&1; done
-dpkg -s bc >/dev/null 2>&1 && apt-get remove -y bc >/dev/null 2>&1
+installed bc && uninstall bc
 
 section "accounts"
 cp /etc/shadow /tmp/shadow.before
 "$CP" user add cptest shell /bin/sh groups adm name "CP Test" admin --yes >/tmp/m1 2>&1
 check "user add: the account exists, with its home" sh -c 'id cptest && [ -d /home/cptest ]'
-check "with its groups and sudo" sh -c 'id -nG cptest | grep -qw adm && id -nG cptest | grep -qw sudo'
+check "with its groups and $ADMIN" sh -c "id -nG cptest | grep -qw adm && id -nG cptest | grep -qw $ADMIN"
 check "its shell and full name" sh -c 'getent passwd cptest | grep -q ":CP Test:/home/cptest:/bin/sh$"'
 check "no password: locked until passwd sets one" sh -c 'getent shadow cptest | cut -d: -f2 | grep -q "^!"'
 uid=$(id -u cptest)
@@ -43,14 +70,14 @@ check "user shell" sh -c 'getent passwd cptest | grep -q ":/bin/bash$"'
 back
 check "rollback: the shell is back" sh -c 'getent passwd cptest | grep -q ":/bin/sh$"'
 back
-check "rollback: the groups are back" sh -c 'id -nG cptest | grep -qw adm && id -nG cptest | grep -qw sudo'
+check "rollback: the groups are back" sh -c "id -nG cptest | grep -qw adm && id -nG cptest | grep -qw $ADMIN"
 cp /etc/passwd /tmp/passwd.mid; cp /etc/shadow /tmp/shadow.mid; cp /etc/group /tmp/group.mid
 "$CP" user del cptest --yes >/tmp/m2 2>&1
 check "user del: the account is gone" sh -c '! id cptest'
 check "its home stays" [ -d /home/cptest ]
 back
 check "rollback: the account is back with the same UID" [ "$(id -u cptest 2>/dev/null)" = "$uid" ]
-check "the account files are as they were" sh -c 'cmp /etc/passwd /tmp/passwd.mid && cmp /etc/shadow /tmp/shadow.mid && cmp /etc/group /tmp/group.mid'
+check "the account files are as they were" sh -c "[ \"\$(cat /etc/passwd /etc/shadow /etc/group | sha256sum)\" = \"\$(cat /tmp/passwd.mid /tmp/shadow.mid /tmp/group.mid | sha256sum)\" ]"
 check "root can't be deleted" sh -c "! '$CP' user del root --yes"
 check "nor a system account" sh -c "! '$CP' user del daemon --yes"
 check "a bad name is refused" sh -c "! '$CP' user add 'Bad Name' --yes"
@@ -64,7 +91,7 @@ back
 check "and the rollback of group add removes it" sh -c '! getent group cptgroup'
 back
 check "rolling back user add removes the account and its home" sh -c '! id cptest && [ ! -d /home/cptest ]'
-check "/etc/shadow is as it was before the test" cmp -s /etc/shadow /tmp/shadow.before
+check "/etc/shadow is as it was before the test" same /etc/shadow /tmp/shadow.before
 
 section "fstab"
 cp /etc/fstab /tmp/fstab.before
@@ -87,7 +114,7 @@ check "the file is unchanged and the mount point gone" sh -c '! grep -q cpbad /e
 check "the reason is shown" grep -q 'unreachable' /tmp/m4
 # undo the remaining fstab changes, newest first
 back; back; back; back
-check "rollbacks bring /etc/fstab back as it was" cmp -s /etc/fstab /tmp/fstab.before
+check "rollbacks bring /etc/fstab back as it was" same /etc/fstab /tmp/fstab.before
 check "and the mount is gone" sh -c '! findmnt /mnt/cptmp'
 
 section "packages"
@@ -95,11 +122,19 @@ check "pkg search finds bc" sh -c "'$CP' pkg search bc | grep -q '^bc '"
 "$CP" pkg install bc --dry-run >/tmp/m5 2>&1
 check "the preview lists what the dry run installs" grep -q 'installs 1 package(s): bc' /tmp/m5
 "$CP" pkg install bc --yes >/tmp/m6 2>&1
-check "pkg install" sh -c 'dpkg -s bc | grep -q "Status: install ok installed"'
+check "pkg install" installed bc
 back
-check "rollback removes it" sh -c '! dpkg -s bc 2>/dev/null | grep -q "Status: install ok installed"'
+check "rollback removes it" not_installed bc
 check "a name that is an option is refused" sh -c "! '$CP' pkg install -- -y --yes"
 
+if ! { command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; }; then
+    echo
+    echo "== firewall rules: skipped, ufw isn't active here (firewall_matrix.py covers the other firewalls)"
+    echo
+    echo "$pass passed, $fail failed"
+    [ "$fail" = 0 ]
+    exit
+fi
 section "firewall rules (ufw)"
 keep fw add allow 8443 tcp >/tmp/m7 2>&1
 check "fw add: kept, and ufw has it" sh -c 'grep -q kept /tmp/m7 && ufw show added | grep -qx "ufw allow 8443/tcp"'

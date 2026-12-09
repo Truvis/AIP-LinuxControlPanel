@@ -1132,6 +1132,12 @@ interfaces come from sysfs and getifaddrs.
     again. A package searched, previewed with apt's dry run, installed from apt's cache (the
     container has no network) and rolled back. ufw rules added and kept, deleted without keeping
     (rolled back), deleted and kept, a rule from a network, a duplicate and a bad port refused.
+    It now runs on every family, each booted with systemd: Debian 12, Ubuntu 22.04 (with ufw:
+    47), Fedora 41, AlmaLinux 9.9 and Arch (38 each; the admin group is wheel there, the
+    package checks ask rpm or pacman, and the firewall rules run where ufw is active,
+    firewall_matrix.py covering the other firewalls). It found dnf 4's install preview counting
+    its table's column header as a package ("installs 2 package(s): Package bc" on AlmaLinux 9):
+    the preview now reads only the rows under the transaction's headings, on dnf 4 and dnf5.
   - `tests/e2e/e2e-rpm.sh`: dnf through ctrlpanel on AlmaLinux 9.9 (dnf 4, 20 checks) and
     Fedora 41 (dnf5, 22): search, the install preview from dnf's dry run, install and remove with
     their rollbacks, versionlock holds read back by the report, refresh, a pending security update

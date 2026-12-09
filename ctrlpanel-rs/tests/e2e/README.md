@@ -187,8 +187,10 @@ then `python3 tests/e2e/render.py work-noble/shots-apps screenshots/apps`.
 
 ### Accounts, fstab, packages and firewall rules
 
-`e2e-manage.sh` runs in the Ubuntu 24.04 container. Its package test installs bc from apt's
-cache, since the container has no network: `apt-get download bc` on an Ubuntu 24.04 host and
+`e2e-manage.sh` runs on any supported family, booted with systemd (it was also run in booted
+Docker containers of Debian 12, Ubuntu 22.04 with ufw, Fedora 41, AlmaLinux 9.9 and Arch, with
+their mirrors: 38 checks each, 47 with ufw). In the Ubuntu 24.04 container without network, its
+package test installs bc from apt's cache: `apt-get download bc` on an Ubuntu 24.04 host and
 copy the .deb into the container's `/var/cache/apt/archives`. apt refuses to install anything
 while the package database has broken dependencies (a package forced in with `dpkg -i` earlier,
 say); `apt-get check` in the container shows that.

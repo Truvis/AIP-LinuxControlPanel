@@ -484,10 +484,35 @@ fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<Vec<St
     let mut v: Vec<String> = match sim[0] {
         "apt-get" => text.lines().filter_map(|l| l.strip_prefix(if install { "Inst " } else { "Remv " })).map(|l| l.split(' ').next().unwrap_or("").to_string()).collect(),
         "pacman" => text.lines().filter(|l| l.split_whitespace().count() == 2).map(|l| l.split(' ').next().unwrap_or("").to_string()).collect(),
-        _ => text.lines().filter(|l| l.starts_with(' ') && l.split_whitespace().count() >= 4).map(|l| l.split_whitespace().next().unwrap_or("").to_string()).filter(|n| valid_package(n)).collect(),
+        _ => dnf_transaction(&text),
     };
     v.retain(|n| !n.is_empty());
     Ok(v)
+}
+
+/// The packages in dnf's transaction table: the indented rows under its section headings
+/// ("Installing:", "Installing dependencies:", "Removing unused dependencies:"...), up to
+/// "Transaction Summary". dnf 4 indents its column header (" Package  Architecture ..."), which
+/// was counted as a package called Package; dnf5 doesn't.
+fn dnf_transaction(text: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut in_section = false;
+    for l in text.lines() {
+        if l.starts_with("Transaction Summary") {
+            break;
+        }
+        if !l.starts_with(' ') {
+            in_section = l.trim_end().ends_with(':') && !l.trim().is_empty();
+            continue;
+        }
+        if in_section && l.split_whitespace().count() >= 4 {
+            let n = l.split_whitespace().next().unwrap_or("");
+            if valid_package(n) {
+                v.push(n.to_string());
+            }
+        }
+    }
+    v
 }
 
 /// The package files each family installs from: Debian's .deb, the RHEL family's .rpm, Arch's
@@ -999,4 +1024,19 @@ mod tests {
         assert_eq!(runs, ["ufw delete allow 22/tcp / ufw allow 22/tcp", "ufw allow 2222/tcp / ufw delete allow 2222/tcp"]);
         assert!(p.keep.is_some(), "the change waits to be kept");
     }
+
+    /// dnf's dry run, as dnf 4 (AlmaLinux 9.9) and dnf5 (Fedora 41) print it: the packages in
+    /// the transaction table, not dnf 4's indented column header.
+    #[test]
+    fn dnf_dry_runs() {
+        let dnf4 = "Last metadata expiration check: 2:17:39 ago on Wed Dec  9 13:43:34 2026.\nDependencies resolved.\n================================================================================\n Package             Arch       Version                     Repository     Size\n================================================================================\nInstalling:\n git-core            x86_64     2.52.1-1.el9_9              appstream     5.0 M\nInstalling dependencies:\n libcbor             x86_64     0.7.0-5.el9                 baseos         56 k\n openssh             x86_64     9.9p1-17.el9_9.alma.1       baseos        423 k\n\nTransaction Summary\n================================================================================\nInstall  3 Packages\n\nTotal download size: 6.4 M\nOperation aborted.\n";
+        assert_eq!(dnf_transaction(dnf4), ["git-core", "libcbor", "openssh"]);
+        let dnf4_header_named = "================================================================================\n Package      Architecture     Version                   Repository        Size\n================================================================================\nInstalling:\n bc           x86_64           1.07.1-14.el9             baseos           118 k\n\nTransaction Summary\n";
+        assert_eq!(dnf_transaction(dnf4_header_named), ["bc"]);
+        let dnf5 = "Updating and loading repositories:\nRepositories loaded.\nPackage Arch   Version        Repository      Size\nInstalling:\n bc     x86_64 1.07.1-22.fc41 fedora     229.6 KiB\n\nTransaction Summary:\n Installing:         1 package\n";
+        assert_eq!(dnf_transaction(dnf5), ["bc"]);
+        let removal = " Package                 Arch        Version              Repository       Size\n================================================================================\nRemoving:\n python3-pip             noarch      21.3.1-2.el9_8       @appstream      8.8 M\nRemoving unused dependencies:\n python3-setuptools      noarch      53.0.0-15.el9        @baseos         4.1 M\n\nTransaction Summary\n";
+        assert_eq!(dnf_transaction(removal), ["python3-pip", "python3-setuptools"]);
+    }
+
 }
