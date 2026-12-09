@@ -14,7 +14,8 @@
 //! | pacman | /etc/pacman.conf | (shown only) | pacman.conf(5) |
 //!
 //! Holds: `apt-mark hold/unhold` (apt-mark(8)), `dnf versionlock add/delete` (the versionlock
-//! plugin, dnf-plugins-core).
+//! plugin, dnf-plugins-core), IgnorePkg in pacman.conf's [options] (pacman.conf(5); repeated
+//! IgnorePkg lines add up, as `pacman-conf IgnorePkg` shows).
 
 use crate::distro::Family;
 use crate::engine::{Plan, Step};
@@ -284,11 +285,63 @@ pub fn toggle_plan(r: &Repo, on: bool) -> Result<Plan, String> {
     Ok(p)
 }
 
+/// pacman.conf with `pkg` added to IgnorePkg in [options] (hold), or taken out of every
+/// IgnorePkg line (release; a line left empty goes). A new line goes under pacman's commented
+/// `#IgnorePkg` template in the first [options], else right after that header.
+pub fn pacman_ignore(text: &str, pkg: &str, hold: bool) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let header = |l: &str| l.trim().strip_prefix('[').and_then(|x| x.strip_suffix(']')).map(str::to_string);
+    // the section each line is in
+    let mut sec = String::new();
+    let secs: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            if let Some(h) = header(l) {
+                sec = h;
+            }
+            sec.clone()
+        })
+        .collect();
+    let ignore = |l: &str| l.split_once('=').filter(|(k, _)| k.trim() == "IgnorePkg" && !l.trim_start().starts_with('#')).map(|(_, v)| v.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+    let held = lines.iter().zip(&secs).any(|(l, s)| s == "options" && ignore(l).is_some_and(|v| v.iter().any(|x| x == pkg)));
+    if hold == held {
+        return Err(format!("{pkg} is {} held", if hold { "already" } else { "not" }));
+    }
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    if hold {
+        if let Some(i) = (0..lines.len()).find(|&i| secs[i] == "options" && ignore(lines[i]).is_some()) {
+            out[i] = format!("{} {pkg}", lines[i].trim_end());
+        } else {
+            let first = (0..lines.len()).find(|&i| header(lines[i]).as_deref() == Some("options")).ok_or("pacman.conf has no [options] section")?;
+            let end = (first + 1..lines.len()).find(|&i| header(lines[i]).is_some()).unwrap_or(lines.len());
+            let at = (first + 1..end).find(|&i| lines[i].trim_start().trim_start_matches('#').trim_start().starts_with("IgnorePkg")).map_or(first + 1, |i| i + 1);
+            out.insert(at, format!("IgnorePkg   = {pkg}"));
+        }
+    } else {
+        let mut keep = Vec::with_capacity(out.len());
+        for (i, l) in out.into_iter().enumerate() {
+            match ignore(lines[i]).filter(|_| secs[i] == "options") {
+                Some(v) if v.iter().any(|x| x == pkg) => {
+                    let rest: Vec<&String> = v.iter().filter(|x| *x != pkg).collect();
+                    if !rest.is_empty() {
+                        let key = lines[i].split_once('=').map_or("IgnorePkg ", |(k, _)| k);
+                        keep.push(format!("{key}= {}", rest.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")));
+                    }
+                }
+                _ => keep.push(l),
+            }
+        }
+        out = keep;
+    }
+    Ok(out.join("\n") + if text.ends_with('\n') { "\n" } else { "" })
+}
+
 /// Packages held at their version now.
 pub fn holds(fam: Family) -> Vec<String> {
     let o = match fam {
         Family::Debian => crate::util::run(&["apt-mark", "showhold"]),
         Family::Rhel => crate::util::run(&["dnf", "-q", "versionlock", "list"]),
+        Family::Arch => crate::util::run(&["pacman-conf", "IgnorePkg"]),
         _ => return Vec::new(),
     };
     parse_holds(fam, &o.out)
@@ -326,7 +379,17 @@ pub fn hold_plan(fam: Family, pkg: &str, hold: bool) -> Result<Plan, String> {
         (Family::Debian, false) => (vec!["apt-mark", "unhold", pkg], vec!["apt-mark", "hold", pkg]),
         (Family::Rhel, true) => (vec!["dnf", "-y", "versionlock", "add", pkg], vec!["dnf", "-y", "versionlock", "delete", pkg]),
         (Family::Rhel, false) => (vec!["dnf", "-y", "versionlock", "delete", pkg], vec!["dnf", "-y", "versionlock", "add", pkg]),
-        _ => return Err("holding packages is done in /etc/pacman.conf (IgnorePkg) here: edit it".into()),
+        (Family::Arch, _) => {
+            let text = std::fs::read_to_string("/etc/pacman.conf").map_err(|e| format!("/etc/pacman.conf: {e}"))?;
+            let new = pacman_ignore(&text, pkg, hold)?;
+            let mode = std::fs::metadata("/etc/pacman.conf").map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777).unwrap_or(0o644);
+            let mut p = Plan::new(format!("{} {pkg}", if hold { "Hold" } else { "Release the hold on" }), "packages").step(Step::Write { path: "/etc/pacman.conf".into(), content: new, mode });
+            if hold {
+                p.notes.push(format!("pacman -Syu skips {pkg} (with a warning) until the hold is released, security fixes included; Arch doesn't support partial upgrades, so holding a library others need can break them"));
+            }
+            return Ok(p);
+        }
+        _ => return Err("holding packages isn't supported here".into()),
     };
     let mut p = Plan::new(format!("{} {pkg}", if hold { "Hold" } else { "Release the hold on" }), "packages").step(Step::run_undo(&a, &b));
     if hold {
@@ -389,4 +452,24 @@ mod tests {
         assert_eq!(toggled(repo, &rr[0], false).unwrap(), "[a]\nname=A\nenabled=0\n[b]\nname=B\n");
         assert_eq!(toggled(repo, &rr[1], false).unwrap(), "[a]\nname=A\nenabled=1\n[b]\nname=B\nenabled=0\n");
     }
+
+    /// IgnorePkg: a hold goes under pacman's commented template, a second one onto that line,
+    /// and releasing both gives back the file byte for byte; a second [options] (as Arch's
+    /// container image appends) is left alone.
+    #[test]
+    fn pacman_holds() {
+        let conf = "[options]\nHoldPkg     = pacman glibc\n# Pacman won't upgrade packages listed in IgnorePkg and members of IgnoreGroup\n#IgnorePkg   =\n#IgnoreGroup =\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[options]\nNoExtract = usr/share/man/*\n";
+        let one = pacman_ignore(conf, "tree", true).unwrap();
+        assert!(one.contains("#IgnorePkg   =\nIgnorePkg   = tree\n#IgnoreGroup"), "{one}");
+        let two = pacman_ignore(&one, "curl", true).unwrap();
+        assert!(two.contains("\nIgnorePkg   = tree curl\n"), "{two}");
+        assert!(pacman_ignore(&two, "tree", true).unwrap_err().contains("already held"));
+        let back = pacman_ignore(&pacman_ignore(&two, "tree", false).unwrap(), "curl", false).unwrap();
+        assert_eq!(back, conf);
+        assert!(pacman_ignore(conf, "tree", false).unwrap_err().contains("not held"));
+        // a commented IgnorePkg line naming it isn't a hold
+        assert!(pacman_ignore("[options]\n#IgnorePkg = tree\n", "tree", true).is_ok());
+        assert!(pacman_ignore("[core]\nInclude = x\n", "tree", true).is_err(), "no [options]");
+    }
+
 }

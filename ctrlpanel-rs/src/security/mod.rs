@@ -1286,7 +1286,18 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions("/run/sshd", std::fs::Permissions::from_mode(0o755));
         }
-        let o = ctx.cmd(&[&ctx.bin("sshd"), "-T"]);
+        let mut o = ctx.cmd(&[&ctx.bin("sshd"), "-T"]);
+        // sshd -T loads the host keys and stops without them. Arch generates them when sshd
+        // first starts (sshdgenkeys.service), so an sshd that hasn't run yet has none. sshd -G
+        // (sshd(8): "Parse and print configuration file") prints the same configuration without
+        // loading them, where this OpenSSH has it.
+        let no_keys = |o: &Output| o.err.contains("no hostkeys available") || o.out.contains("no hostkeys available");
+        if !o.ok() && no_keys(&o) {
+            let g = ctx.cmd(&[&ctx.bin("sshd"), "-G"]);
+            if g.ok() {
+                o = g;
+            }
+        }
         if o.ok() {
             let mut values: HashMap<String, String> = HashMap::new();
             for line in o.out.lines() {
@@ -1301,7 +1312,7 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
         }
         // Any other failure means the configuration itself is broken: report that rather than guess
         // from the files.
-        if !o.err.contains("privilege separation") {
+        if !o.err.contains("privilege separation") && !no_keys(&o) {
             return Err(format!("sshd -T failed: {}", o.reason()));
         }
         why = format!("sshd -T failed: {}", o.reason());

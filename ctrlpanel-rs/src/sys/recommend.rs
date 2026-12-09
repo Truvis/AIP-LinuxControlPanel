@@ -40,6 +40,8 @@ pub const TOOLS: &[Tool] = &[
     Tool { probe: "auditctl", debian: "auditd", rhel: "audit", arch: "audit", adds: "the loaded audit rules in Logs and the audit checks in Security (starts auditd)" },
     Tool { probe: "/usr/lib/python3/dist-packages/dnf-plugins/versionlock.py", debian: "", rhel: "python3-dnf-plugin-versionlock", arch: "", adds: "holding packages at a version in Packages (dnf versionlock)" },
     Tool { probe: "checkupdates", debian: "", rhel: "", arch: "pacman-contrib", adds: "pending updates in Packages without touching the package database (and paccache for Clean-up)" },
+    // pacman-contrib only suggests it ("fakeroot: for checkupdates"), and checkupdates stops without it
+    Tool { probe: "fakeroot", debian: "", rhel: "", arch: "fakeroot", adds: "what checkupdates (pacman-contrib) needs to list pending updates" },
     Tool { probe: "arch-audit", debian: "", rhel: "", arch: "arch-audit", adds: "which pending updates fix security issues on Arch" },
 ];
 

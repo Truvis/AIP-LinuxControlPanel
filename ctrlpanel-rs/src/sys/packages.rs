@@ -135,6 +135,10 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
                 return Ok(vec![]);
             }
             if !o.ok() {
+                // pacman-contrib only suggests fakeroot ("fakeroot: for checkupdates")
+                if o.reason().contains("fakeroot") {
+                    return Err("checkupdates needs fakeroot, which pacman-contrib only suggests: install fakeroot (Packages › Recommended)".into());
+                }
                 return Err(o.reason());
             }
             Ok(o.out

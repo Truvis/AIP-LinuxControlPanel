@@ -22,6 +22,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 24.04 + netplan.io, network-manager (`netnoble`) | `e2e-net.sh` (netplan → systemd-networkd, systemd-networkd, NetworkManager) | 47 |
 | Ubuntu 24.04 + ifupdown (`ifnoble`) | `e2e-net.sh` (classic ifupdown, Proxmox VE's interfaces.new) | 14 |
 | AlmaLinux 9.9 (dnf 4); Fedora 41 (dnf5) (booted Docker containers, with their mirrors) | `e2e-rpm.sh` (search, previews, install and remove with rollbacks, versionlock, updates and advisories, the pending-security and automatic-updates fixes) | 20; 22 |
+| Arch Linux, systemd 262 (a booted Docker container with its own cgroup2 hierarchy, below; the mirrors, archive.archlinux.org, security.archlinux.org) | `e2e-arch.sh` (Startup, hardening fixes, SSH logins for the umask and root-login fixes, the SSH checks without host keys, pacman installs, holds and updates with arch-audit) | 79 |
 | Debian 12; Ubuntu 22.04; Arch; Fedora 41; AlmaLinux 9.9 (containers, with the mirrors and the vendors' sites) | `e2e-repos.sh` (the repository catalog: the distribution's repositories on and off, read back by apt, dnf and pacman-conf, rollbacks byte for byte; third-party repositories added with fingerprint-checked keys, then their signed metadata or a package verified by apt or dnf with that key) | 27; 25; 11; 11; 26 |
 | AlmaLinux 9.9; Fedora 41 (booted Docker containers, with their mirrors) | `e2e-rhel-checks.sh` (crypto policy fix, also without update-crypto-policies; auditd not applicable in a container; grubby on synthetic boot entries: kernel parameters with exact and out-of-order rollbacks, repeated `console=`, the default entry, a menu timeout failing cleanly) | 26; 30 |
 | seven Docker containers with NET_ADMIN: Debian 12 (nothing; nftables default; hand-written nftables), Arch, Ubuntu 22.04 (iptables; ufw), Fedora 41 (firewalld, no systemd) | `firewall_matrix.py BINARY` (from ctrlpanel-rs/; `EXTRA_CA=` for a TLS proxy in front of the mirrors), rule sets included | 63 |
@@ -347,3 +348,24 @@ It turns ufw off first, applies the firewall fix for real, keeps it, rolls it ba
 history, and runs the audit commands in a pseudo-terminal so their colors show; the renderer
 trims the empty rows under command-line output. In fish, the `&&` lines work as they are; the
 background `python3 ... &` line is the same.
+
+### Arch with systemd 262 on a cgroup v1 host
+
+systemd 262 refuses the legacy cgroup hierarchy ("Detected cgroup v1 hierarchy ... refusing
+execution"), and Docker on a cgroup v1 host gives a container one. A privileged container can
+mount its own cgroup2 hierarchy before systemd starts:
+
+```bash
+docker run -d --name archb --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock \
+    -v "$PWD/work:/work" archlinux:latest \
+    sh -c 'umount -R /sys/fs/cgroup 2>/dev/null; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
+```
+
+```bash
+docker exec archb sh -c 'pacman -Sy --noconfirm && pacman -S --noconfirm --needed python python-pyte pacman-contrib openssh arch-audit procps-ng'
+```
+
+```bash
+docker exec archb bash /work/e2e-arch.sh
+```
+

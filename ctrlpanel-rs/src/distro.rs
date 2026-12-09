@@ -42,14 +42,14 @@ impl Family {
         }
     }
 
-    /// Debian/Ubuntu is exercised end to end against a real systemd in the test suite;
-    /// the other families are implemented from upstream documentation.
-    /// How much of this family has run against a real system, for the header.
+    /// How much of this family has run against a real system, for the header: Debian and
+    /// Ubuntu end to end on real systemd; the RHEL family and Arch in booted containers (Arch's
+    /// e2e-arch.sh, systemd 262), not on bare metal; anything else not at all.
     pub fn test_note(self) -> Option<&'static str> {
         match self {
             Family::Debian => None,
-            Family::Rhel => Some("partly tested"),
-            _ => Some("untested"),
+            Family::Rhel | Family::Arch => Some("partly tested"),
+            Family::Other => Some("untested"),
         }
     }
 
