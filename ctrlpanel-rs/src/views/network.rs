@@ -285,7 +285,7 @@ impl Network {
         let addrs: Vec<String> = self.data.ifaces.iter().find(|x| x.name == name).map(|x| x.addrs.iter().filter(|a| a.contains('.')).cloned().collect()).unwrap_or_default();
         let gateway = self.data.routes.iter().find(|l| l.starts_with("default") && l.contains(&format!(" dev {name}"))).and_then(|l| l.split(" via ").nth(1)).and_then(|g| g.split_whitespace().next()).unwrap_or("").to_string();
         let dns: Vec<String> = self.data.dns.iter().filter_map(|l| l.strip_prefix("nameserver")).map(|v| v.trim().to_string()).filter(|v| !v.starts_with("127.")).collect();
-        Cfg { dhcp: addrs.is_empty(), addrs, gateway, dns, mtu: String::new() }
+        Cfg { dhcp: addrs.is_empty(), addrs, gateway, dns, ..Default::default() }
     }
 
     /// The address form for an interface, filled with its current settings (what it has now,
@@ -293,6 +293,12 @@ impl Network {
     fn form(&mut self, i: &ifaces::Iface, tag: &'static str) -> Act {
         let c = i.cfg.clone().unwrap_or_else(|| self.live_cfg(&i.name));
         self.target = i.name.clone();
+        let now6: Vec<&String> = self.data.ifaces.iter().find(|x| x.name == i.name).map(|x| x.addrs.iter().filter(|a| a.contains(':') && !a.starts_with("fe80")).collect()).unwrap_or_default();
+        // what it has now first: a long hint is cut at the dialog's edge
+        let v6_hint = format!(
+            "now {} · keep leaves it · auto: router advertisements (and DHCPv6) · off: none",
+            if now6.is_empty() { "no global address".to_string() } else { now6.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ") }
+        );
         let title = if tag == "add" {
             format!("{} · new configuration ({})", i.name, self.net.default.label())
         } else if tag == "none" {
@@ -309,6 +315,9 @@ impl Network {
                 Field::new("Gateway", c.gateway, "IPv4 default gateway; empty for none").when(0, "static"),
                 Field::new("DNS servers", c.dns.join(", "), "IPv4 or IPv6, comma-separated; empty for none"),
                 Field::new("MTU", c.mtu, "empty for the default (usually 1500)"),
+                Field::choice("IPv6", "keep", &["keep", "auto", "static", "off"], &v6_hint),
+                Field::new("IPv6 addresses", String::new(), "IPv6 with prefix length, comma-separated: 2001:db8::10/64").when(5, "static"),
+                Field::new("IPv6 gateway", String::new(), "IPv6 default gateway, often a link-local fe80:: address; empty for none").when(5, "static"),
             ],
         }
     }
@@ -746,7 +755,7 @@ impl View for Network {
             }
             return crate::sys::firewall::rule_plan(&c, &self.data.fw, &r, true, crate::util::systemd_timer()).map(Act::Confirm);
         }
-        let cfg = Cfg::parse(get(0), get(1), get(2), get(3), get(4))?;
+        let cfg = Cfg::parse(get(0), get(1), get(2), get(3), get(4))?.with_v6(get(5), get(6), get(7))?;
         let i = self.net.get(&self.target).cloned().ok_or_else(|| format!("{} is gone", self.target))?;
         let session = self.session();
         let c = ctx(sh);

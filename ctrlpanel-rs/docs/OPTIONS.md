@@ -167,7 +167,7 @@ changes that aren't applied, ifupdown interfaces are locked.
 |---|---|---|---|
 | `net` (`net list`) | Interfaces, the tool that configures each one, IPv4 settings, the file behind it, and where a new configuration would go | `--json` | for netplan's settings |
 | `net show IFACE` | One interface, with its tool's own view (`nmcli connection show`, `netplan get`, `networkctl status`, `ifquery`) | `--json` | for netplan's settings |
-| `net set IFACE dhcp\|static [ADDR/PREFIX,...] [gw IP\|none] [dns IP,...\|none] [mtu N\|default]` | Change the IPv4 method, addresses, gateway, name servers and MTU through the interface's tool; what isn't given stays; IPv6 and other options are left alone | `--yes`, `--dry-run` | yes |
+| `net set IFACE dhcp\|static [ADDR/PREFIX,...] [gw IP\|none] [dns IP,...\|none] [mtu N\|default] [ipv6 keep\|auto\|static\|off] [addr6 ADDR6/PREFIX] [gw6 IP6]` | Change the IPv4 method, addresses, gateway, name servers and MTU through the interface's tool; what isn't given stays. IPv6 changes only when `ipv6` is given (or IPv6 addresses): `auto` (router advertisements, DHCPv6 where offered), `static` (`addr6`, `gw6`), `off`. Other options are left alone | `--yes`, `--dry-run` | yes |
 | `net add IFACE dhcp\|static ...` | Configure an interface nothing configures yet, with the host's usual tool | `--yes`, `--dry-run` | yes |
 | `net edit IFACE` | Edit the file behind it (netplan YAML, keyfile, `.network`, interfaces stanza) in the editor, then check (`netplan generate`, `nmcli --offline`, `ifquery --list`, `ifup -a -s`) and apply it | `--yes`, `--dry-run` | yes |
 | `net remove IFACE` | Remove its configuration (profile, definition, file or stanza) | `--yes`, `--dry-run` | yes |
