@@ -693,7 +693,7 @@ Boot loader changes follow each distribution's documented tool:
 | Loader | Detected by | Kernel parameters | Menu timeout | Default entry |
 |---|---|---|---|---|
 | GRUB, Debian/Ubuntu/Proxmox | `/etc/default/grub` and a generated `grub.cfg` | added to `GRUB_CMDLINE_LINUX_DEFAULT` in the file that sets it last (`/etc/default/grub` or `/etc/default/grub.d/*.cfg`; a parameter to remove is also looked for in `GRUB_CMDLINE_LINUX`), `sh -n` check, then `update-grub` (on Proxmox that also runs `proxmox-boot-tool refresh`) | `GRUB_TIMEOUT`, same way | entries from grub.cfg, submenus as `id>id` paths. With `GRUB_DEFAULT=saved`: `grub-editenv grubenv set saved_entry=…` (not grub-set-default, whose script ends in `exit 0` even when grub-editenv failed, and which also clears a pending grub-reboot); otherwise `GRUB_DEFAULT`, then `update-grub` |
-| GRUB, RHEL family | same | `grubby --update-kernel=ALL --args=…` / `--remove-args=…`, with exact undo | `GRUB_TIMEOUT`, then `grub2-mkconfig -o /boot/grub2/grub.cfg` | `grubby --set-default`, back to the kernel `grubby --default-kernel` named |
+| GRUB, RHEL family | same | `grubby --update-kernel=ALL --args=…` / `--remove-args=…`, key by key: `--args=k=v` drops every `k` first, so a repeated key (`console=`) is given whole and in order, both ways. Rollback puts each boot entry, `/etc/default/grub` and `/etc/kernel/cmdline` back byte for byte while they are as the change left it; edited since (a later change) or gone (a kernel removed), grubby's own undo stands and the entry isn't brought back | `GRUB_TIMEOUT`, then `grub2-mkconfig -o /boot/grub2/grub.cfg` | `grubby --set-default`, back to the kernel `grubby --default-kernel` named |
 | GRUB, Arch | same | `GRUB_CMDLINE_LINUX_DEFAULT`, then `grub-mkconfig -o /boot/grub/grub.cfg` | same | as Debian, with grub-mkconfig |
 | Proxmox VE, either loader | `proxmox-boot-tool` | as above | as above | `proxmox-boot-tool kernel pin VERSION` (undo: the earlier pin, or `unpin`), then `refresh` on hosts it manages |
 | systemd-boot on Proxmox | the `LoaderInfo` EFI variable systemd-boot sets (boot loader interface) | `/etc/kernel/cmdline`, then `proxmox-boot-tool refresh` | not changed | the pin above |
@@ -986,7 +986,7 @@ file by file in the preview. All clean-ups are one-way.
 | Family | Detected from | Status |
 |---|---|---|
 | Debian, Ubuntu, Proxmox VE | `ID`/`ID_LIKE` debian or ubuntu | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261, where SysV and rc.local support are gone), below. GRUB's grub-editenv ran for real; update-grub, Proxmox's qm, pct and proxmox-boot-tool, and Incus are unit-tested only |
-| RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. firewalld's status and rules ran on Fedora 41 (`firewall_matrix.py`), Flatpak and autofs too, and dnf on both generations (`e2e-rpm.sh`: dnf 4 on AlmaLinux 9.9, dnf5 on Fedora 41): search, previews, installs and removals with their rollbacks, versionlock, updates and security advisories, and the automatic-updates fix. Crypto policies, auditd and grubby are implemented from upstream documentation and untested |
+| RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. firewalld's status and rules ran on Fedora 41 (`firewall_matrix.py`), Flatpak and autofs too, and dnf on both generations (`e2e-rpm.sh`: dnf 4 on AlmaLinux 9.9, dnf5 on Fedora 41): search, previews, installs and removals with their rollbacks, versionlock, updates and security advisories, and the automatic-updates fix. The crypto policy fix (also on Fedora's minimal image, which has no update-crypto-policies) and grubby (kernel parameters with exact and out-of-order rollbacks, the default entry, on Boot Loader Specification entries) ran on both too (`e2e-rhel-checks.sh`). Untested: the auditd fix (a container can't run auditd, so the check is not applicable there) and menu timeouts through grub2-mkconfig (it can't probe a container's root; only the clean failure is tested) |
 | Arch, CachyOS | `ID`/`ID_LIKE` arch | **Command line tested** in an Arch container (below); the full panel on a real Arch system is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
 | Other | | views work; package and some hardening features report "unsupported" |
 
@@ -1112,6 +1112,19 @@ interfaces come from sysfs and getifaddrs.
     (holds weren't recognised). All four are fixed, dnf 4 still passes, and the automatic-updates
     fix now works on dnf5 too (dnf5-plugin-automatic, a drop-in that applies security updates,
     dnf5-automatic.timer) where it used to stop with instructions.
+  - `tests/e2e/e2e-rhel-checks.sh`: the RHEL family's own tools on AlmaLinux 9.9 (26 checks) and
+    Fedora 41 (30, from a minimal image without update-crypto-policies): the crypto policy check
+    and fix (LEGACY to DEFAULT, OpenSSH's back end following, rollback; on Fedora also read from
+    the state file and fixed by installing the tool first), auditd not applicable in a container,
+    and grubby on two synthetic boot entries: removing `console=tty0` keeps `console=ttyS0`, a new
+    `crashkernel=` value replaces the old one, a new console goes last, every rollback byte for
+    byte, an out-of-order rollback keeping the later change (and the consoles in order), a removed
+    kernel's entry not brought back, the default entry and its rollback, and a menu timeout change
+    failing cleanly. It found that grubby's `--args=k=v` drops every `k` first: rolling back the
+    removal of `console=tty0` also deleted `console=ttyS0,115200`, adding a console dropped the
+    others, and a rollback put a removed parameter at the end of the line (the last `console=` is
+    the one /dev/console uses). Fixed as above. Fedora's minimal image also has no
+    update-crypto-policies: the check now reads the state file, and the fix installs the tool.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on

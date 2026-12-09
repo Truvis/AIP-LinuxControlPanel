@@ -59,6 +59,16 @@ pub enum Step {
         /// The file's absolute path.
         path: String,
     },
+    /// The same, for a file whose command has an undo of its own that reverses the change, but
+    /// not byte for byte (grubby puts a parameter it removed back at the end of the line). The
+    /// file's contents after the change are recorded too: a rollback puts the saved copy back
+    /// (or removes a file the command created) only while the file is exactly as the change left
+    /// it. Edited or removed since (another change, a kernel uninstalled), the command's undo
+    /// stands, and later edits aren't thrown away.
+    SnapshotExact {
+        /// The file's absolute path.
+        path: String,
+    },
     /// Delete a file for good (clean-up). Not reversible.
     Delete {
         /// The file's absolute path.
@@ -192,7 +202,7 @@ impl Step {
         match self {
             Step::Write { path, .. } => format!("write {path}"),
             Step::Remove { path } | Step::Delete { path } => format!("remove {path}"),
-            Step::Snapshot { path } => format!("save {path}"),
+            Step::Snapshot { path } | Step::SnapshotExact { path } => format!("save {path}"),
             Step::Chmod { path, mode } => format!("chmod {mode:04o} {path}"),
             Step::Chown { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
             Step::Sysctl { key, value } => format!("sysctl {key}={value}"),
@@ -377,6 +387,10 @@ pub enum Undo {
         gid: u32,
         /// The hash of what the step wrote, hex; empty for removals and snapshots.
         sha256_after: String,
+        /// `Step::SnapshotExact`: `sha256_after` is filled in once the change is complete (the
+        /// fingerprint: a hash, or "absent"), and a rollback restores only over exactly that.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
     },
     /// Restore a file's permission bits.
     Mode {
@@ -659,7 +673,7 @@ impl Engine {
     pub fn snapshot(&self, plan: &mut Plan) {
         plan.base.clear();
         for s in &plan.steps {
-            if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } = s
+            if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } | Step::SnapshotExact { path } = s
                 && !plan.base.iter().any(|(p, _)| p == path)
             {
                 plan.base.push((path.clone(), self.fingerprint(path)));
@@ -696,6 +710,7 @@ impl Engine {
                 },
                 Step::Remove { path } => out.push(pl(Pk::Del, format!("remove {path} (a backup is kept)"))),
                 Step::Snapshot { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now)"))),
+                Step::SnapshotExact { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now, unless it changes again first)"))),
                 Step::Delete { path } => out.push(pl(Pk::Del, format!("delete {path} (not reversible)"))),
                 Step::Chmod { path, mode } => {
                     let now = self.root.stat(path).map(|m| format!("{:04o}", m.mode)).unwrap_or_else(|| "missing".into());
@@ -852,6 +867,12 @@ impl Engine {
             self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "error": e}));
             return Err(format!("{e}{rb}"));
         }
+        // What the commands left in the files saved for an exact rollback: it restores only over this.
+        for u in &mut rec.undo {
+            if let Undo::File { path, exact: true, sha256_after, .. } = u {
+                *sha256_after = self.fingerprint(path);
+            }
+        }
         // Complete: the final manifest names no step in progress and no process.
         rec.interrupted = None;
         rec.pid = 0;
@@ -920,6 +941,7 @@ impl Engine {
                     uid: meta.map_or(0, |x| x.uid),
                     gid: meta.map_or(0, |x| x.gid),
                     sha256_after: sha256(content.as_bytes()),
+                    exact: false,
                 });
             }
             // The same backup as a write, but nothing is written here: a later command rewrites the
@@ -928,9 +950,17 @@ impl Engine {
                 Some(meta) => {
                     let name = format!("{i}.orig");
                     write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new() });
+                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: false });
                 }
-                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new() }),
+                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: false }),
+            },
+            Step::SnapshotExact { path } => match self.root.stat(path) {
+                Some(meta) => {
+                    let name = format!("{i}.orig");
+                    write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: true });
+                }
+                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true }),
             },
             Step::Remove { path } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
@@ -946,6 +976,7 @@ impl Engine {
                     uid: meta.uid,
                     gid: meta.gid,
                     sha256_after: String::new(),
+                    exact: false,
                 });
             }
             Step::Delete { path } => {
@@ -1202,10 +1233,25 @@ impl Engine {
                 problems.push(format!("the original of the file it was changing is saved as {}", dir.join(o).display()));
             }
         }
+        // Exact snapshots whose file changed after this change (decided before any undo runs, as
+        // the commands' own undo rewrites the same files): those are left to that undo.
+        let moved: Vec<String> = rec
+            .undo
+            .iter()
+            .filter_map(|u| match u {
+                Undo::File { path, exact: true, sha256_after, .. } if !sha256_after.is_empty() && self.fingerprint(path) != *sha256_after => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
         for u in rec.undo.iter().rev() {
+            if let Undo::File { path, exact: true, .. } = u
+                && moved.contains(path)
+            {
+                continue;
+            }
             // A file edited again after this change wrote it is still restored from the backup; the
             // person is told, because that later edit is lost.
-            if let Undo::File { path, sha256_after, existed: true, .. } = u
+            if let Undo::File { path, sha256_after, existed: true, exact: false, .. } = u
                 && !sha256_after.is_empty()
                 && self.root.read(path).map(|d| sha256(&d)).ok().as_deref() != Some(sha256_after.as_str())
             {
@@ -1803,6 +1849,45 @@ mod tests {
         e.rollback(&rec.id).unwrap();
         assert!(root.exists("/etc/profile.d/proxy.sh") && !root.exists("/etc/profile.d/proxy.sh.ctrlpanel-off"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An exact snapshot: a rollback puts the saved copy back (or removes a file the command
+    /// created) only over what the change left; a file edited or removed since is left to the
+    /// command's own undo, which runs first (as grubby's does, putting a parameter back at the end).
+    #[test]
+    fn exact_snapshots_restore_only_what_the_change_left() {
+        let root = temp_root("exact");
+        let d = root.0.display().to_string();
+        for f in ["/e/1.conf", "/e/2.conf", "/e/3.conf"] {
+            root.write_atomic(f, b"options a b c\n", 0o644, None).unwrap();
+        }
+        let e = Engine::new(root.clone(), false);
+        // like grubby: takes b out of every entry and writes the template; its undo appends b
+        let each = |cmd: &str| format!("for f in {d}/e/*.conf; do {cmd}; done");
+        let fwd = format!("{}; echo 'a c' > {d}/e/cmdline", each("sed -i 's/ b / /' \"$f\""));
+        let back = format!("{}; echo 'a c b' > {d}/e/cmdline", each("sed -i 's/$/ b/' \"$f\""));
+        let mut plan = Plan::new("remove b", "t");
+        for f in ["/e/1.conf", "/e/2.conf", "/e/3.conf", "/e/cmdline"] {
+            plan = plan.step(Step::SnapshotExact { path: f.into() });
+        }
+        let plan = plan.step(Step::run_undo(&["sh", "-c", &fwd], &["sh", "-c", &back]));
+        assert!(e.preview(&plan).iter().any(|l| l.text.contains("save /e/1.conf (a rollback puts it back as it is now, unless it changes again first)")));
+        let rec = e.apply(&plan).unwrap();
+        assert_eq!(root.read_string("/e/1.conf").unwrap(), "options a c\n");
+        // since then: 2.conf edited by a later change, 3.conf's kernel uninstalled
+        root.write_atomic("/e/2.conf", b"options a c d\n", 0o644, None).unwrap();
+        root.remove("/e/3.conf").unwrap();
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(root.read_string("/e/1.conf").unwrap(), "options a b c\n", "unchanged since: exactly as before, b in its place");
+        assert_eq!(root.read_string("/e/2.conf").unwrap(), "options a c d b\n", "edited since: the command's undo stands, the later edit kept");
+        assert!(!root.exists("/e/3.conf"), "removed since: not brought back");
+        assert!(!root.exists("/e/cmdline"), "created by the change: removed");
+        // a failed change is undone at once, exactly: nothing can have changed in between
+        root.write_atomic("/e/1.conf", b"options a b c\n", 0o644, None).unwrap();
+        let failing = Plan::new("remove b, then fail", "t").step(Step::SnapshotExact { path: "/e/1.conf".into() }).step(Step::run_undo(&["sh", "-c", &fwd], &["sh", "-c", &back])).step(Step::check(&["false"]));
+        assert!(e.apply(&failing).is_err());
+        assert_eq!(root.read_string("/e/1.conf").unwrap(), "options a b c\n");
+        let _ = fs::remove_dir_all(&root.0);
     }
 
     /// Changes made within the same second list newest first, however their ids would sort.

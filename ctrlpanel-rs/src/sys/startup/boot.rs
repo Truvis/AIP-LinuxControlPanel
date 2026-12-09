@@ -361,6 +361,64 @@ pub fn edit_params(current: &str, param: &str, add: bool) -> Result<String, Stri
     Ok(out.join(" "))
 }
 
+/// grubby's steps from one kernel command line to another, key by key, each with its undo.
+/// grubby-bls (update_args) takes `--remove-args=k=v` out as that exact token, but
+/// `--args=k=v` first drops every `k[=…]`, whatever its value, then appends: `--args=console=tty0`
+/// alone would also drop console=ttyS0. So a key whose tokens only lose some is changed with
+/// `--remove-args` and those exact tokens; any other change, and the undo of a key that had
+/// tokens, gives the key's whole list in order (`--args=console=tty0 console=ttyS0,115200`), so
+/// the repeated ones come back with the last still last.
+fn grubby_steps(cur: &str, new: &str) -> Vec<Step> {
+    let key_of = |t: &str| t.split('=').next().unwrap_or(t).to_string();
+    let of = |line: &str, k: &str| -> Vec<String> { line.split_whitespace().filter(|t| key_of(t) == k).map(str::to_string).collect() };
+    let mut keys: Vec<String> = Vec::new();
+    for k in cur.split_whitespace().chain(new.split_whitespace()).map(key_of) {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let mut steps = Vec::new();
+    for k in keys {
+        let (was, now) = (of(cur, &k), of(new, &k));
+        if was == now {
+            continue;
+        }
+        // the tokens of `was` that aren't in `now`, if `now` is just `was` with those taken out
+        let mut rest = now.iter().peekable();
+        let mut gone = Vec::new();
+        for t in &was {
+            if rest.peek() == Some(&t) {
+                rest.next();
+            } else {
+                gone.push(t.as_str());
+            }
+        }
+        let fwd = if rest.peek().is_none() && !gone.is_empty() { format!("--remove-args={}", gone.join(" ")) } else { format!("--args={}", now.join(" ")) };
+        let undo = if was.is_empty() { format!("--remove-args={}", now.join(" ")) } else { format!("--args={}", was.join(" ")) };
+        steps.push(Step::run_undo(&["grubby", "--update-kernel=ALL", &fwd], &["grubby", "--update-kernel=ALL", &undo]));
+    }
+    steps
+}
+
+/// The files `grubby --update-kernel=ALL --args/--remove-args` rewrites (grubby-bls,
+/// update_bls_fragment): each boot entry's options line, GRUB_CMDLINE_LINUX in /etc/default/grub,
+/// the kernelopts variable in grubenv where entries use it (RHEL 8), and /etc/kernel/cmdline, the
+/// line newly installed kernels get (created when missing). grubby appends what it adds, so its
+/// own undo would put a removed parameter back at the end of the line, and order can matter (the
+/// last console= is /dev/console): these are saved first, and a rollback puts back each one that
+/// is still as the change left it.
+fn grubby_files(root: &Root) -> Vec<String> {
+    let dir = "/boot/loader/entries";
+    let mut v: Vec<String> = root.list(dir).into_iter().filter(|f| f.ends_with(".conf")).map(|f| format!("{dir}/{f}")).collect();
+    v.sort();
+    v.push("/etc/default/grub".into());
+    if root.read_string("/boot/grub2/grubenv").is_some_and(|t| t.lines().any(|l| l.starts_with("kernelopts="))) {
+        v.push("/boot/grub2/grubenv".into());
+    }
+    v.push("/etc/kernel/cmdline".into());
+    v
+}
+
 /// The plan to add or remove one kernel parameter with this machine's tool: grubby on RHEL,
 /// the GRUB defaults file (then the menu generator) elsewhere, /etc/kernel/cmdline with
 /// proxmox-boot-tool on Proxmox's systemd-boot. Parameters that find or unlock the root file
@@ -395,16 +453,9 @@ pub fn params_plan(root: &Root, family: Family, b: &Boot, params: &[&str], add: 
         LoaderKind::Grub if b.grubby => {
             let cur = b.cmdline.clone().unwrap_or_default();
             let new = fold(&cur)?;
-            // edit_params works out the new line; grubby gets the tokens to take out (an old value of the
-            // same key) and the ones to add, each as a step with its undo
-            let gone: Vec<&str> = cur.split_whitespace().filter(|t| !new.split_whitespace().any(|n| n == *t)).collect();
-            if !gone.is_empty() {
-                let g = gone.join(" ");
-                plan.steps.push(Step::run_undo(&["grubby", "--update-kernel=ALL", &format!("--remove-args={g}")], &["grubby", "--update-kernel=ALL", &format!("--args={g}")]));
-            }
-            if add {
-                plan.steps.push(Step::run_undo(&["grubby", "--update-kernel=ALL", &format!("--args={what}")], &["grubby", "--update-kernel=ALL", &format!("--remove-args={what}")]));
-            }
+            // edit_params works out the new line; grubby gets it key by key
+            plan.steps.extend(grubby_files(root).into_iter().map(|path| Step::SnapshotExact { path }));
+            plan.steps.extend(grubby_steps(&cur, &new));
             plan.notes.push("grubby changes every boot entry; RHEL 9.1 and later carry the parameters over to newly installed kernels".into());
         }
         LoaderKind::Grub => {
@@ -1000,10 +1051,32 @@ menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
         assert!(b.grubby && b.loader == LoaderKind::Grub);
         b.cmdline = Some("ro crashkernel=1G-4G:192M rhgb quiet".into());
         let p = param_plan(&root, Family::Rhel, &b, "crashkernel=2G-64G:256M", true).unwrap();
-        assert_eq!(argvs(&p), vec!["grubby --update-kernel=ALL --remove-args=crashkernel=1G-4G:192M", "grubby --update-kernel=ALL --args=crashkernel=2G-64G:256M"]);
+        assert_eq!(argvs(&p), vec!["save /etc/default/grub", "save /etc/kernel/cmdline", "grubby --update-kernel=ALL --args=crashkernel=2G-64G:256M"]);
+        assert_eq!(p.steps[2], Step::run_undo(&["grubby", "--update-kernel=ALL", "--args=crashkernel=2G-64G:256M"], &["grubby", "--update-kernel=ALL", "--args=crashkernel=1G-4G:192M"]));
         let p = param_plan(&root, Family::Rhel, &b, "rhgb", false).unwrap();
-        assert_eq!(p.steps, vec![Step::run_undo(&["grubby", "--update-kernel=ALL", "--remove-args=rhgb"], &["grubby", "--update-kernel=ALL", "--args=rhgb"])]);
+        let snap = |p: &str| Step::SnapshotExact { path: p.into() };
+        assert_eq!(p.steps, vec![snap("/etc/default/grub"), snap("/etc/kernel/cmdline"), Step::run_undo(&["grubby", "--update-kernel=ALL", "--remove-args=rhgb"], &["grubby", "--update-kernel=ALL", "--args=rhgb"])]);
+        // the boot entries are saved too, and grubenv where it holds kernelopts (RHEL 8)
+        let root2 = tree("grubby8", &[("/etc/default/grub", "GRUB_TIMEOUT=5\n"), ("/boot/grub2/grub.cfg", ""), ("/boot/grub2/grubenv", "# GRUB Environment Block\nkernelopts=root=/dev/sda1 ro rhgb\n"), ("/boot/loader/entries/b-5.14.conf", "options $kernelopts\n"), ("/boot/loader/entries/a-5.15.conf", "options $kernelopts\n"), ("/boot/loader/entries/README", "")]);
+        let p = param_plan(&root2, Family::Rhel, &b, "rhgb", false).unwrap();
+        let saved: Vec<&str> = p.steps.iter().filter_map(|s| if let Step::SnapshotExact { path } = s { Some(path.as_str()) } else { None }).collect();
+        assert_eq!(saved, ["/boot/loader/entries/a-5.15.conf", "/boot/loader/entries/b-5.14.conf", "/etc/default/grub", "/boot/grub2/grubenv", "/etc/kernel/cmdline"]);
+        let _ = fs::remove_dir_all(&root2.0);
         let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// grubby's `--args=k=v` drops every k first: a repeated key is handed over whole, in order,
+    /// both ways, and a removal names only the exact tokens.
+    #[test]
+    fn grubby_keeps_repeated_keys_whole() {
+        let line = |s: &[Step]| s.iter().map(|s| if let Step::Run { argv, undo } = s { format!("{} / {}", argv[2], undo.as_ref().unwrap()[2]) } else { String::new() }).collect::<Vec<_>>();
+        let cur = "ro console=tty0 console=ttyS0,115200 rhgb quiet";
+        assert_eq!(line(&grubby_steps(cur, "ro console=ttyS0,115200 rhgb quiet")), ["--remove-args=console=tty0 / --args=console=tty0 console=ttyS0,115200"]);
+        assert_eq!(line(&grubby_steps(cur, &edit_params(cur, "console=ttyS1", true).unwrap())), ["--args=console=tty0 console=ttyS0,115200 console=ttyS1 / --args=console=tty0 console=ttyS0,115200"]);
+        assert_eq!(line(&grubby_steps(cur, &edit_params(cur, "console", false).unwrap())), ["--remove-args=console=tty0 console=ttyS0,115200 / --args=console=tty0 console=ttyS0,115200"]);
+        assert_eq!(line(&grubby_steps(cur, &edit_params(cur, "audit=1", true).unwrap())), ["--args=audit=1 / --remove-args=audit=1"]);
+        assert_eq!(line(&grubby_steps(cur, &edit_params(cur, "nosmt", true).unwrap())), ["--args=nosmt / --remove-args=nosmt"]);
+        assert!(grubby_steps(cur, cur).is_empty());
     }
 
     /// LoaderInfo picks systemd-boot over a leftover GRUB file, Proxmox's /etc/kernel/cmdline is

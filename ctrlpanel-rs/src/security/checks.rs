@@ -1166,13 +1166,25 @@ pub fn pending_sec_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String
     Ok(Plan::default().step(Step::Run { argv, undo: None }).note("package upgrades aren't rolled back automatically; services may restart, and a new kernel needs a reboot"))
 }
 
+/// The active system-wide crypto policy: update-crypto-policies --show, or, where that tool
+/// isn't installed (it is crypto-policies-scripts; minimal images leave it out), the state file
+/// the base package keeps, then its config.
+fn crypto_policy_current(ctx: &Ctx) -> Option<String> {
+    let o = ctx.cmd(&["update-crypto-policies", "--show"]);
+    if o.ok() && !o.out.trim().is_empty() {
+        return Some(o.out.trim().to_string());
+    }
+    ["/etc/crypto-policies/state/current", "/etc/crypto-policies/config"]
+        .iter()
+        .filter_map(|f| ctx.file(f))
+        .find_map(|t| t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string))
+}
+
 /// The system-wide crypto policy (RHEL family) must not be LEGACY, with or without modules.
 pub fn crypto_policy_detect(ctx: &Ctx, _: &Check) -> Finding {
-    let o = ctx.cmd(&["update-crypto-policies", "--show"]);
-    if !o.ok() {
-        return Finding::error(format!("update-crypto-policies: {}", o.reason()));
-    }
-    let p = o.out.trim().to_string();
+    let Some(p) = crypto_policy_current(ctx) else {
+        return Finding::na("no system-wide crypto policy here (the crypto-policies package isn't installed)");
+    };
     if p.starts_with("LEGACY") {
         Finding::fail(format!("system-wide crypto policy is {p}: SHA-1 signatures and small keys are allowed for SSH, TLS and more"))
     } else {
@@ -1180,12 +1192,16 @@ pub fn crypto_policy_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
 }
 
-/// Set DEFAULT; the undo sets the old policy back.
+/// Set DEFAULT (installing the tool first where it is missing); the undo sets the old policy
+/// back.
 pub fn crypto_policy_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
-    let old = ctx.cmd(&["update-crypto-policies", "--show"]).out.trim().to_string();
-    Ok(Plan::default()
-        .step(Step::run_undo(&["update-crypto-policies", "--set", "DEFAULT"], &["update-crypto-policies", "--set", &old]))
-        .note("running services keep the old policy until restarted; reboot to apply it everywhere"))
+    let old = crypto_policy_current(ctx).ok_or("no system-wide crypto policy here to change")?;
+    let mut plan = Plan::default();
+    if !ctx.have("update-crypto-policies") {
+        plan.steps.push(Step::run_undo(&["dnf", "-y", "install", "crypto-policies-scripts"], &["dnf", "-y", "remove", "crypto-policies-scripts"]));
+    }
+    plan.steps.push(Step::run_undo(&["update-crypto-policies", "--set", "DEFAULT"], &["update-crypto-policies", "--set", &old]));
+    Ok(plan.note("running services keep the old policy until restarted; reboot to apply it everywhere"))
 }
 
 // ------------------------------------------------------------------------------- filesystem scan
