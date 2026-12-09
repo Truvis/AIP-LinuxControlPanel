@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! Hardware health for the Dashboard: temperatures from the kernel's hwmon sensors (CPU

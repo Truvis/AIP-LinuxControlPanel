@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! The change engine. Every write the program makes, from restarting a service to a
@@ -971,8 +973,10 @@ impl Engine {
                 let o = run_with_start_limit_retry(argv, std::time::Duration::from_secs(1800));
                 if !o.ok() {
                     // Cut short (a signal, Ctrl-C, the time limit), it may have done part of its
-                    // work, as a stop job systemd carries on with: the rollback runs its inverse too.
-                    if let (true, Some(u)) = (o.code == 124 || o.code > 128, inverse) {
+                    // work, as a stop job systemd carries on with; `systemctl enable --now` that
+                    // enabled the unit and then failed to start it has too: the rollback runs its
+                    // inverse as well (both halves of those are harmless when already undone).
+                    if let (true, Some(u)) = (o.code == 124 || o.code > 128 || two_part_systemctl(argv), inverse) {
                         undo.push(Undo::Run { argv: u.clone() });
                     }
                     return Err(o.reason());
@@ -1489,6 +1493,12 @@ fn start_limit_reset(argv: &[String], o: &crate::util::Output) -> Option<Vec<Str
     start_reset(argv)
 }
 
+/// A systemctl command that does two things, so a failure can leave the first one done:
+/// enable, disable, mask or unmask with --now.
+fn two_part_systemctl(argv: &[String]) -> bool {
+    argv.first().is_some_and(|a| a == "systemctl" || a.ends_with("/systemctl")) && argv.iter().any(|a| a == "--now") && argv.iter().any(|a| matches!(a.as_str(), "enable" | "disable" | "mask" | "unmask"))
+}
+
 /// `systemctl reset-failed -- UNITS` for a systemctl command that starts units (start, restart,
 /// `enable --now`), or None for anything else.
 fn start_reset(argv: &[String]) -> Option<Vec<String>> {
@@ -1763,6 +1773,10 @@ mod tests {
         let other = crate::util::Output { code: 1, out: String::new(), err: "Unit x.service not found.".into() };
         assert_eq!(start_limit_reset(&a(&["systemctl", "start", "x.service"]), &other), None);
         assert_eq!(start_limit_reset(&a(&["docker", "start", "web"]), &hit), None);
+        assert!(two_part_systemctl(&a(&["systemctl", "enable", "--now", "autofs"])) && two_part_systemctl(&a(&["/usr/bin/systemctl", "disable", "--now", "x.timer"])));
+        assert!(!two_part_systemctl(&a(&["systemctl", "enable", "autofs"])) && !two_part_systemctl(&a(&["systemctl", "start", "autofs"])) && !two_part_systemctl(&a(&["echo", "enable", "--now"])));
+        let note = crate::util::Output { code: 1, out: String::new(), err: "Created symlink '/etc/systemd/system/multi-user.target.wants/autofs.service' → '/usr/lib/systemd/system/autofs.service'.\nJob for autofs.service failed because the control process exited with error code.\n".into() };
+        assert!(note.reason().starts_with("Job for autofs.service failed"), "{}", note.reason());
         assert_eq!(start_reset(&a(&["systemctl", "start", "ssh.service"])), Some(a(&["systemctl", "reset-failed", "--", "ssh.service"])), "rollbacks reset first");
         assert_eq!(start_reset(&a(&["systemctl", "disable", "ssh.socket"])), None);
     }

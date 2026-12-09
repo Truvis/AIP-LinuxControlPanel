@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Write ctrlpanel-rs-VERSION.tar.gz (the source, with the vendored crossterm and Cargo.lock) to
 # OUTDIR (default packaging/arch) and put its sha256 into packaging/arch/PKGBUILD.

@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Build a complete release into dist/: the binary (for glibc 2.17, with cargo-zigbuild), the .deb
 # and .rpm (when dpkg-deb and rpmbuild are there), the source tarball for the PKGBUILD,

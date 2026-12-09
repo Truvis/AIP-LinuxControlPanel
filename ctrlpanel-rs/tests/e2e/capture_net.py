@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 """Screens for Network > Interfaces: drive the panel in a pseudo-terminal inside the Ubuntu
 24.04 network test container (e2e-net.sh sets it up: tnp0 is configured by netplan in front of

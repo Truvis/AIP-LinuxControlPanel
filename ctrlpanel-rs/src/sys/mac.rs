@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! Mandatory access control: SELinux (RHEL family, Fedora) and AppArmor (Debian, Ubuntu,

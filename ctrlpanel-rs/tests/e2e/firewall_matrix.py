@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 #
 # Firewall scenarios: each in a container of its own (with CAP_NET_ADMIN, so the rules live in

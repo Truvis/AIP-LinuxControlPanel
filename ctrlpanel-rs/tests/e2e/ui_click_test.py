@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 """Click and key test of the whole panel: every section, every tab, every toolbar button and
 every key in the hint bar, by mouse and by keyboard. Each action must show a reaction (a

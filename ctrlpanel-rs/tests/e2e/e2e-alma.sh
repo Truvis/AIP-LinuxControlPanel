@@ -1,5 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # End-to-end tests on AlmaLinux 9 (RHEL family, systemd 252) in nspawn: the Startup section's
 # RHEL paths and a set of hardening fixes, each checked with the system's own tools (a login

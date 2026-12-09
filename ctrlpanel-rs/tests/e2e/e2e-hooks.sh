@@ -1,5 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # End-to-end tests on Ubuntu 24.04 (systemd 255) in nspawn for the less common places things
 # start from: hand-wired and instance units, SysV scripts, transient units, generators, login

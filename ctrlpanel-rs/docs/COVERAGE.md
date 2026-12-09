@@ -54,7 +54,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | Swap: add without disturbing the system | Volumes and swap `n` (a swap file), `ctrlpanel swap add` | panel, cli |
 | Make VFAT, ext4 and XFS file systems; mount and unmount | Storage › Disks `f`, `m`, `u`; fstab `m` | panel, cli |
 | Mount NFS | fstab `n` with host:/export and type nfs | panel, cli |
-| autofs | | open |
+| autofs | Storage › Automount: `n` a new automount directory (an indirect map), `a` a share in it, `d` a direct mount, `x` remove, `s` start autofs; `ctrlpanel autofs` | panel, cli |
 | Diagnose and correct permission problems | Storage › Disk usage `i`, `p`, `o` | panel |
 
 ## Deploying and maintaining
@@ -102,4 +102,5 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 
 ## Still open
 
-autofs maps. It is planned; until then they are done in the F12 terminal.
+Nothing in the list: every objective has a screen, a command, or (for work that is typing by
+nature: shell syntax, archives, scripts) the F12 terminal.

@@ -1,5 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # End-to-end tests against a real systemd (Ubuntu 24.04 in systemd-nspawn).
 # Each test applies a fix through the CLI, checks the real effect, rolls back, checks again.

@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Flatpak through `ctrlpanel flatpak`, as root in a booted container with flatpak and ostree
 # installed: a remote added and deleted (and brought back by its rollback), an app installed and

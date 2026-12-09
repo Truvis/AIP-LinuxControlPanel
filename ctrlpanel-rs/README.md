@@ -31,7 +31,7 @@ terminal escape sequences before it is drawn.
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
 | 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
-| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
+| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
 | 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
@@ -238,6 +238,9 @@ ctrlpanel flatpak [--json]                  Flatpak remotes, installed apps and 
 ctrlpanel flatpak available REMOTE          the apps a remote offers
 ctrlpanel flatpak remote-add NAME LOCATION [unsigned] | remote-add flathub | remote-delete NAME
 ctrlpanel flatpak install REMOTE APP-ID [BRANCH] | remove APP-ID [BRANCH] | update | unused
+ctrlpanel autofs [--json]                   autofs mount points, their maps and shares
+ctrlpanel autofs add-dir MOUNT NAME [SECONDS] | add MOUNT KEY LOCATION [OPTIONS]
+ctrlpanel autofs add-direct PATH LOCATION [OPTIONS] | remove MOUNT [KEY] | start
 ctrlpanel fw [--json]                       firewall rules added to ufw or firewalld, numbered
 ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]   wait to be kept, like every firewall change
 ctrlpanel fw delete N
@@ -521,6 +524,20 @@ runtimes. Each install is rolled back by removing the app, each removal by insta
 from its remote, a new remote by deleting it, and a deleted remote by putting back its
 configuration and signing key (saved first). Updates aren't rolled back. Users' per-user
 installations aren't shown, only the system-wide one and that of the user running ctrlpanel.
+
+Storage › Automount reads autofs's master map (/etc/auto.master and the `.autofs` files it
+includes from /etc/auto.master.d) and lists each mount point with the shares in its map. `n`
+makes a new automount directory: a map /etc/auto.NAME and its line in
+/etc/auto.master.d/NAME.autofs, with an idle timeout. `a` adds a share to the selected one (a
+name under it, an NFS export or a local path with `fstype=bind`, and mount options; `*` with `&`
+covers every name), `d` a direct mount at a full path, `x` removes a share or a mount point, `e`
+edits the file behind a row, and `s` starts autofs and enables it at boot. Maps are written 0644:
+autofs runs an executable map as a program, as root, on every lookup, and the list warns about
+one, about a master or map file someone other than root can change, about a mount point listed
+twice (autofs ignores the second), and about NFS shares without mount.nfs. `automount -m` exits 0
+even when it drops a line it can't read, so values are checked first and every addition is
+verified against what `automount -m` reports, or rolled back. A running autofs is reloaded
+after each change (direct maps and the master map need it).
 
 Network › Rules lists the rules added to ufw (`ufw show added`) or firewalld's default zone
 (ports, services, rich rules); `n` adds one (allow, deny, reject or limit; a port, a range or a
@@ -1062,6 +1079,19 @@ interfaces come from sysfs and getifaddrs.
     again. A package searched, previewed with apt's dry run, installed from apt's cache (the
     container has no network) and rolled back. ufw rules added and kept, deleted without keeping
     (rolled back), deleted and kept, a rule from a network, a duplicate and a bad port refused.
+  - `tests/e2e/e2e-autofs.sh`: 27 checks each on Debian 12 (autofs 5.1.8) and Fedora 41 (5.1.9):
+    a new automount directory (its files 0644, the mount point in `automount -m`), a bind share
+    and an NFS share verified through `automount -m`, a direct mount, the refusals (the same
+    mount point or key again, a system directory, a key, location or options that would read as
+    something else), removals with rollbacks that restore the files byte for byte, the warnings
+    (an executable map, which `automount -m` then calls a program map; a map others can write; a
+    mount point listed twice), and an unprivileged user. The kernel had no autofs, so `autofs
+    start` failed there, and the rollback left the service disabled as before; the two checks of
+    a share mounted on use were skipped. That failure found an engine bug: `systemctl enable
+    --now` that enabled a unit and then failed to start it left the unit enabled after the
+    rollback. A failed `enable`/`disable`/`mask --now` step now has its inverse run too, which
+    fixes the same case in the security fixes that use it (auditd, firewalld, usbguard and
+    others).
   - `tests/e2e/e2e-flatpak.sh`: 24 checks with Flatpak 1.16.1 on Fedora 41, against a tiny local
     repository the test builds (an app, and a runtime committed with ostree): an unsigned remote
     over the network refused, a local one added and listed, what it offers, an install (with its

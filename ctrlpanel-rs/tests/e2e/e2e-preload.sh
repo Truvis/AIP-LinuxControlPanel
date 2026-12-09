@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Loader-hijack detection on a real system (run as root in a test container): plants inert
 # artifacts (a copy of libz, an executable memfd mapping, settings that name missing files),

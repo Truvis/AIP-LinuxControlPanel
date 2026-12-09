@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Discovered apps on a real system (run as root in the Ubuntu 24.04 test container, with nginx
 # and haproxy installed): discovery, configuration checks, edits through a scripted "editor",

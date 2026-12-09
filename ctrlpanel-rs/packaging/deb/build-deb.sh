@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Build ctrlpanel_VERSION-1_amd64.deb from the release binary, with dpkg-deb only.
 #

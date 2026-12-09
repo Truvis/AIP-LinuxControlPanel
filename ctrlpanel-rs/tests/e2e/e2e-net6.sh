@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # IPv6 through each tool, as root in a booted test container with its own network namespace:
 # `ctrlpanel net set IFACE ... ipv6 auto|static|off`, then what the tool itself reads back

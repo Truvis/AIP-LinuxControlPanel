@@ -491,6 +491,35 @@ Update every app and runtime in the system\-wide installation (not rolled back).
 .B flatpak unused
 Remove the runtimes no installed app uses.
 .TP
+.BR autofs " [" list "] [" \-\-json ]
+autofs's mount points (from /etc/auto.master and the .autofs files in /etc/auto.master.d), each
+with its map and the shares in it, and what needs attention: an executable map (autofs runs it
+as a program, as root, on every lookup), a map or master file someone other than root can change,
+NFS shares without mount.nfs.
+.TP
+\fBautofs add\-dir\fP \fIMOUNT\fP \fINAME\fP [\fISECONDS\fP]
+A new automount directory: the map /etc/auto.\fINAME\fP and a line for it in
+/etc/auto.master.d/\fINAME\fP.autofs (or /etc/auto.master), with
+.BI \-\-timeout= SECONDS
+when given. Maps are written 0644: an executable map is run as a program.
+.TP
+\fBautofs add\fP \fIMOUNT\fP \fIKEY\fP \fILOCATION\fP [\fIOPTIONS\fP]
+A share: \fIMOUNT\fP/\fIKEY\fP is mounted from \fILOCATION\fP (server:/export, or :/path with
+fstype=bind) when first used. \fIKEY\fP * with & in the location stands for every name.
+After the change,
+.B automount \-m
+must list the entry as it was meant, or it is rolled back.
+.TP
+\fBautofs add\-direct\fP \fIPATH\fP \fILOCATION\fP [\fIOPTIONS\fP]
+A direct mount at \fIPATH\fP, in the direct map (/etc/auto.direct and a /\- line when there is
+none yet).
+.TP
+\fBautofs remove\fP \fIMOUNT\fP [\fIKEY\fP]
+Remove a share, or a mount point (its line, and its map when nothing is left in it).
+.TP
+.B autofs start
+Start autofs, and start it at boot. A running autofs is reloaded after every change.
+.TP
 .BR "fw status" " [" \-\-json ]
 Whether there is a firewall, judged from the loaded rules rather than from what is installed:
 incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed

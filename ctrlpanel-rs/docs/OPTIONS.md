@@ -207,6 +207,12 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `flatpak remove APP-ID [BRANCH]` | Remove an app, or a runtime no app needs; rolled back by installing it again from its remote | `--yes`, `--dry-run` | yes |
 | `flatpak update` | Update every app and runtime (system-wide); not rolled back | `--yes`, `--dry-run` | yes |
 | `flatpak unused` | Remove runtimes no installed app uses | `--yes`, `--dry-run` | yes |
+| `autofs` (`autofs list`) | autofs mount points (master map and /etc/auto.master.d), their maps and shares; warnings for executable maps (run as programs by root), files others can write, NFS without mount.nfs | `--json` | no |
+| `autofs add-dir MOUNT NAME [SECONDS]` | A new automount directory: the map /etc/auto.NAME (0644) and its master line in /etc/auto.master.d/NAME.autofs, with `--timeout=SECONDS` | `--yes`, `--dry-run` | yes |
+| `autofs add MOUNT KEY LOCATION [OPTIONS]` | A share MOUNT/KEY from LOCATION (server:/export, or :/path with fstype=bind); `automount -m` must list it as meant | `--yes`, `--dry-run` | yes |
+| `autofs add-direct PATH LOCATION [OPTIONS]` | A direct mount at PATH (the direct map, created with its `/-` line if needed) | `--yes`, `--dry-run` | yes |
+| `autofs remove MOUNT [KEY]` | Remove a share, or a mount point and its map when empty | `--yes`, `--dry-run` | yes |
+| `autofs start` | Start autofs and enable it at boot (rolled back as it was) | `--yes`, `--dry-run` | yes |
 | `pkg install PACKAGE`, `pkg install /path/FILE`, `pkg remove PACKAGE` | Install or remove a package, or install a package file on this machine (.deb, .rpm, .pkg.tar.zst; the rollback removes it by the name inside it); the preview lists what the dry run pulls in or takes away | `--yes`, `--dry-run` | yes |
 | `fw status` | Whether there is a firewall, from the loaded rules: incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed (nft or iptables installed is not a firewall); who is in charge (ufw, firewalld, nftables, iptables, nothing), the chains that drop, tools and services, other software's rules (Docker, libvirt, Kubernetes, fail2ban: left alone), and what needs attention | `--json` | for the rules |
 | `fw setup` | Where no firewall is in charge: turn ufw or firewalld on (SSH allowed first, undone unless kept), or install the family's usual one first | `--yes`, `--dry-run` | yes |

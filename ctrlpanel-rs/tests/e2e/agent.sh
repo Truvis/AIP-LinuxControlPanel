@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Runs scripts dropped into /work/queue and leaves output in /work/done (test harness only).
 mkdir -p /work/queue /work/done

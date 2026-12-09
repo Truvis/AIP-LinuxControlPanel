@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! Shared helpers: sanitizing untrusted text, running commands, formatting, time.
@@ -81,15 +83,18 @@ impl Output {
         self.code == 0
     }
 
-    /// First non-empty line of stderr (or stdout), sanitized, for status messages.
+    /// First non-empty line of stderr (or stdout), sanitized, for status messages. systemctl's
+    /// progress notes (the links it created or removed, SysV syncing) come before its error and
+    /// are skipped.
     pub fn reason(&self) -> String {
         // stderr first: that's where tools explain a failure. stdout second, for tools that print
         // their errors there (`ufw`, some `firewall-cmd` messages).
+        let note = |l: &str| ["Created symlink ", "Removed \"", "Removed '", "Removed /", "Synchronizing state of ", "Executing: "].iter().any(|p| l.starts_with(p));
         self.err
             .lines()
             .chain(self.out.lines())
             .map(str::trim)
-            .find(|l| !l.is_empty())
+            .find(|l| !l.is_empty() && !note(l))
             .map(sanitize)
             // Nothing printed at all: the exit code is the only clue.
             .unwrap_or_else(|| format!("exit {}", self.code))
