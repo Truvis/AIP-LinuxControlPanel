@@ -631,6 +631,9 @@ pub struct App {
     /// The sidebar has the keyboard (↑ ↓ change the section); otherwise the section does. It has it
     /// when the panel starts, so the arrows move through the sections at once.
     side_focus: bool,
+    /// The sidebar's cursor is on one of the current section's sub-sections (its current tab)
+    /// rather than on the section's own row: ↑ ↓ walk the tree, sub-sections included.
+    side_on_sub: bool,
     /// The open drop-down list of a form field: the field and the highlighted choice.
     dropdown: Option<(usize, usize)>,
     /// The process the process popup's "any signal" question or priority form is about, with its
@@ -730,7 +733,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -950,11 +953,30 @@ impl App {
         }
     }
 
-    /// One step through the sidebar's sections, opening the one it lands on: ↑ and ↓ change the
-    /// section, so a section with many sub-sections (Network has nine) is one step like any
-    /// other. Its sub-sections stay a click away in the tree, and `v` (or ← → on an app's tabs)
-    /// steps through them inside the section.
+    /// One step through the sidebar tree, opening what it lands on, as in a file manager's tree:
+    /// ↓ from a section goes to its first sub-section, through the others, then on to the next
+    /// section; ↑ goes back the same way (from a section to the one above it, whose sub-sections
+    /// then open under it). A sub-section reached this way is shown at once.
     fn side_step(&mut self, down: bool) {
+        let subs = if self.cur < self.fixed { self.views[self.cur].tabs().len() } else { 0 };
+        let t = self.views[self.cur].tab();
+        let open_tab = |app: &mut App, t: usize| {
+            app.side_on_sub = true;
+            let a = app.views[app.cur].set_tab(t, &app.sh);
+            app.handle(a);
+        };
+        if subs > 1 {
+            match (down, self.side_on_sub) {
+                (true, false) => return open_tab(self, 0),
+                (true, true) if t + 1 < subs => return open_tab(self, t + 1),
+                (false, true) if t > 0 => return open_tab(self, t - 1),
+                (false, true) => {
+                    self.side_on_sub = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
         let secs: Vec<usize> = self.side_rows().into_iter().filter_map(|r| if let Side::Section(i) = r { Some(i) } else { None }).collect();
         let Some(pos) = secs.iter().position(|&i| i == self.cur) else { return };
         let next = if down { (pos + 1).min(secs.len().saturating_sub(1)) } else { pos.saturating_sub(1) };
@@ -986,6 +1008,7 @@ impl App {
     /// stale). Leaving a view ends filtering.
     fn switch(&mut self, i: usize) {
         self.cur = i;
+        self.side_on_sub = false;
         self.filtering = false;
         if !self.activated[i] {
             self.activated[i] = true;
@@ -2058,6 +2081,7 @@ impl App {
             Hit::Open(i, t) if self.dialog.is_none() && i < self.views.len() => {
                 self.side_focus = true;
                 self.switch(i);
+                self.side_on_sub = true;
                 if t < self.views[i].tabs().len() {
                     let a = self.views[i].set_tab(t, &self.sh);
                     self.handle(a);
@@ -2426,7 +2450,12 @@ impl App {
         }
         let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
-        self.draw_header(f, Rect { x: header.x + 1, y: header.y + 1, width: header.width.saturating_sub(2), height: 1 });
+        // the mark at the top left, the header's full height; a click on it opens About
+        let mark = Rect { x: header.x + 2, y: header.y, width: (crate::logo::MINI_W as u16).min(header.width.saturating_sub(2)), height: header.height.min(3) };
+        f.render_widget(Paragraph::new(crate::logo::mini()), mark);
+        hit(mark, Hit::About);
+        let after = mark.x + mark.width + 1 - header.x;
+        self.draw_header(f, Rect { x: header.x + after, y: header.y + 1, width: header.width.saturating_sub(after + 1), height: 1 });
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
         // (The built-in sections list their sub-sections in the sidebar tree; an app's section
@@ -2588,7 +2617,7 @@ impl App {
         let up = fmt_duration(crate::sys::proc::uptime_secs());
         let fam = self.sh.distro.family;
         let mut spans = vec![
-            Span::styled(" ◆ ctrlpanel ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(" ctrlpanel ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
             // sethostname(2) accepts any bytes, escape sequences included, so the name is sanitized.
             Span::styled(format!("  {}", sanitize(&host)), bold(FG)),
             Span::styled(format!("  {}", self.sh.distro.name), fg(MUTED)),
@@ -2688,17 +2717,30 @@ impl App {
                     let label: String = name.chars().take(w.saturating_sub(6)).collect();
                     let text = format!("{}{label}", if on { "▸ " } else { "" });
                     let pad = w.saturating_sub(branch.chars().count() + text.chars().count());
-                    Line::from(vec![
-                        Span::styled(branch, fg(sc)),
-                        Span::styled(format!("{text}{}", " ".repeat(pad)), if on { Style::new().fg(sc).bg(SEL).add_modifier(Modifier::BOLD) } else { fg(MUTED) }),
-                    ])
+                    // the sidebar's cursor on it: filled, as a selected section is
+                    let cursor = on && self.side_on_sub && self.side_focus;
+                    let style = if cursor {
+                        Style::new().bg(sc).fg(BG).add_modifier(Modifier::BOLD)
+                    } else if on {
+                        Style::new().fg(sc).bg(SEL).add_modifier(Modifier::BOLD)
+                    } else {
+                        fg(MUTED)
+                    };
+                    Line::from(vec![Span::styled(branch, fg(sc)), Span::styled(format!("{text}{}", " ".repeat(pad)), style)])
                 }
                 Side::Section(i) => {
                     let v = &self.views[i];
                     let sel = i == self.cur;
-                    // the current section filled with its colour; the others with their key in it
+                    // the current section filled with its colour (outlined in it while the cursor is on
+                    // one of its sub-sections); the others with their key in it
                     let sc = section_color(i);
-                    let base = if sel { Style::new().bg(sc).fg(BG).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG) };
+                    let base = if sel && self.side_on_sub && self.side_focus {
+                        Style::new().fg(sc).bg(SEL).add_modifier(Modifier::BOLD)
+                    } else if sel {
+                        Style::new().bg(sc).fg(BG).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(FG)
+                    };
                     let badge = v.badge(&self.sh);
                     let bw = badge.as_ref().map_or(0, |(b, _)| b.chars().count() + 1);
                     // The label's room: the width minus the key column and the badge. A longer label is cut,
@@ -2810,7 +2852,7 @@ impl App {
             // the sidebar's keys, then the section's actions (their keys work either way; Enter goes
             // into the section)
             None if self.side_focus => {
-                let mut h = vec![("↑↓", "sections"), ("→/Enter", "into the section")];
+                let mut h = vec![("↑↓", "sections and sub-sections"), ("→/Enter", "into the section")];
                 h.extend(self.views[self.cur].hints().into_iter().filter(|(k, _)| !k.starts_with("Enter")));
                 h
             }

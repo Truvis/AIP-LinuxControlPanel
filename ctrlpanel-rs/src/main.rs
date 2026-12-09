@@ -205,6 +205,12 @@ USAGE
                                               add a rule (ACTION: allow, deny, reject, limit);
                                               keep it within 180 seconds or it is undone
   ctrlpanel fw delete N                       delete rule N of `ctrlpanel fw`, with the same keep
+  ctrlpanel fw preset                         the rule sets: presets by task, and what listens now
+  ctrlpanel fw preset NAME|listening [from ADDRESS] [only]
+                                              allow a preset's ports, or those of the services
+                                              listening now (client and ephemeral ports skipped);
+                                              SSH is always allowed; only: remove the other allow
+                                              rules, so everything else incoming is denied
   ctrlpanel fw bans [--json]                  addresses fail2ban has banned, by jail
   ctrlpanel fw unban JAIL ADDRESS             lift a fail2ban ban (rollback bans it again)
   ctrlpanel service start|stop|restart UNIT   start, stop or restart a unit now (start and stop roll back)
@@ -1546,7 +1552,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none());
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -1741,6 +1747,40 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ("fw", Some("unban")) => sys::diag::unban_plan(&arg(1), &arg(2)),
+        ("fw", Some("preset")) if rest.len() == 1 => {
+            use sys::fwpresets;
+            println!("listening    what listens now: one allow per port other machines can reach (client and ephemeral ports skipped)");
+            for p in fwpresets::PRESETS {
+                let ports = p.ports.iter().map(|(n, pr, _)| format!("{n}/{pr}")).collect::<Vec<_>>().join(" ");
+                println!("{:<12} {}{}", p.id, p.title, if ports.is_empty() { String::new() } else { format!(": {ports}") });
+            }
+            println!("SSH is always allowed. ctrlpanel fw preset NAME [from ADDRESS] [only]");
+            return ExitCode::SUCCESS;
+        }
+        ("fw", Some("preset")) => {
+            use sys::fwpresets;
+            let st = sys::firewall::state(&ctx);
+            let listeners = sys::net::sockets(true);
+            let ssh = fwpresets::ssh_ports(&listeners, std::env::var("SSH_CONNECTION").ok().as_deref());
+            let (mut from, mut only) = (String::new(), false);
+            let mut words = rest.get(2..).unwrap_or(&[]).iter();
+            let mut bad = None;
+            while let Some(w) = words.next() {
+                match w.as_str() {
+                    "from" => from = words.next().cloned().unwrap_or_default(),
+                    "only" => only = true,
+                    other => bad = Some(format!("unknown argument {}: give from ADDRESS or only", util::sanitize(other))),
+                }
+            }
+            let set = match arg(1).as_str() {
+                "listening" => Ok(("allow what listens now".to_string(), fwpresets::from_listening(&listeners, &ssh))),
+                id => fwpresets::PRESETS.iter().find(|p| p.id == id).map(|p| (p.title.to_string(), fwpresets::from_preset(p, &ssh))).ok_or_else(|| format!("no rule set {}; `ctrlpanel fw preset` lists them", util::sanitize(id))),
+            };
+            match (bad, set) {
+                (Some(e), _) | (None, Err(e)) => Err(e),
+                (None, Ok((title, wants))) => fwpresets::plan(&ctx, &st, &title, &wants, if from == "any" { "" } else { &from }, only, util::systemd_timer()),
+            }
+        }
         ("fw", Some("delete")) => m::fw_rules(&ctx).and_then(|(_, have)| {
             // N is the rule's position in `ctrlpanel fw`, read again just now.
             let n: usize = arg(1).parse().map_err(|_| "give the rule's number from `ctrlpanel fw`".to_string())?;

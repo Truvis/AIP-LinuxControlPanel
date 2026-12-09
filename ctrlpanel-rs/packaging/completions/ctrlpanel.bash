@@ -309,7 +309,11 @@ _ctrlpanel() {
                 ;;
             fw)
                 if ((n == 1)); then
-                    cand=(status setup list add delete bans unban)
+                    cand=(status setup list add delete preset bans unban)
+                elif ((n == 2)) && [[ $sub == preset ]]; then
+                    cand=(listening ssh web mail dns ntp dhcp files postgres mysql redis mongodb desktop)
+                elif ((n >= 3)) && [[ $sub == preset ]]; then
+                    cand=(from only)
                 elif ((n == 2)) && [[ $sub == add ]]; then
                     # the action of a new rule; after the port, a protocol or the from keyword
                     cand=(allow deny reject limit)

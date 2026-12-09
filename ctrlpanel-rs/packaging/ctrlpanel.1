@@ -566,6 +566,21 @@ with the same keep timer.
 .BR "fw bans" " [" \-\-json ]
 The addresses fail2ban has banned, by jail.
 .TP
+\fBfw preset\fP [\fINAME\fP|\fBlistening\fP [\fBfrom\fP \fIADDRESS\fP] [\fBonly\fP]]
+Without a name, the rule sets: presets by task (ssh, web, mail, dns, ntp, dhcp, files, postgres,
+mysql, redis, mongodb, desktop) and
+.BR listening .
+With one, allow its ports through the firewall in charge as one change behind the keep timer:
+a preset's (ports from IANA's registry), or one per port the services listening now can be
+reached on (loopback-only ones need none; client ports such as DHCP's and ephemeral ones are
+skipped and named). SSH is always allowed, from anywhere: the ports sshd listens on and the one
+this session came in on.
+.B from
+limits the rest to a network;
+.B only
+removes the other allow rules too, so everything else incoming is denied by the firewall's
+default policy (deny rules, unreadable rules and the DHCP client ports stay).
+.TP
 .BI "fw unban" " JAIL ADDRESS"
 Lift a fail2ban ban; a rollback bans the address again.
 .TP

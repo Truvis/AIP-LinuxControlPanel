@@ -58,6 +58,8 @@ pub mod repos;
 pub mod flatpak;
 // autofs: the master map, mount points and their maps.
 pub mod autofs;
+// Firewall rule sets: presets by task, and one built from what listens.
+pub mod fwpresets;
 // Docker and Podman containers and libvirt VMs.
 pub mod containers;
 // SELinux and AppArmor.

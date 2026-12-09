@@ -81,6 +81,9 @@ pub struct Network {
     target: String,
     /// the firewall rule the open Edit form changes
     editing_rule: Option<manage::Rule>,
+    /// A rule set being chosen: its title, the ports proposed, the source, and whether the other
+    /// allow rules go.
+    fw_set: Option<(String, Vec<crate::sys::fwpresets::Want>, String, bool)>,
     /// Traffic: samples of the TCP byte counters, and the rates between them.
     traffic: crate::sys::traffic::Tracker,
     /// Takes a Traffic sample in the background (TCP connections, UDP holders).
@@ -324,6 +327,9 @@ impl Network {
         }
     }
 }
+
+/// The rule set built from the listening sockets, first in the rule set form's list.
+const LISTENING_SET: &str = "What listens now (allow only those)";
 
 /// The firewall rule form: action and protocol as options, port and source as text.
 fn rule_form(tool: &str, title: String, tag: &'static str, (action, port, proto, from): (&str, &str, &str, &str)) -> Act {
@@ -671,11 +677,25 @@ impl View for Network {
         }
         if self.sub == 5 {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
-            if tool.is_empty() && matches!(k.code, KeyCode::Char('n' | 'e' | 'x')) {
+            if tool.is_empty() && matches!(k.code, KeyCode::Char('n' | 'e' | 'x' | 'p')) {
                 return Act::info(self.data.rules.as_ref().err().cloned().filter(|e| !e.is_empty()).unwrap_or_else(|| "no firewall is in charge here: s in Network > Firewall sets one up".into()));
             }
             match k.code {
                 KeyCode::Char('n') if !tool.is_empty() => return rule_form(&tool, format!(" New {tool} rule "), "rule", ("allow", "", "tcp", "any")),
+                // a rule set: a preset by task, or what listens now
+                KeyCode::Char('p') if !tool.is_empty() => {
+                    let mut names: Vec<&str> = vec![LISTENING_SET];
+                    names.extend(crate::sys::fwpresets::PRESETS.iter().map(|p| p.title));
+                    return Act::Form {
+                        title: format!(" Firewall rule set ({tool}) "),
+                        tag: "fw-set",
+                        fields: vec![
+                            Field::choice("Rule set", LISTENING_SET, &names, "what to allow; SSH is always allowed. Next: the ports, to tick or untick"),
+                            Field::new("From", "any", "any, or the network the rest is allowed from (192.0.2.0/24); SSH stays open from anywhere"),
+                            Field::check("Only these", false, "remove the other allow rules too, so everything else incoming is denied (SSH and the DHCP client ports stay)"),
+                        ],
+                    };
+                }
                 // Edit: the same form, filled from the selected rule; the change deletes it and adds
                 // the new one together
                 KeyCode::Char('e') if !tool.is_empty() => {
@@ -736,6 +756,35 @@ impl View for Network {
         }
         if tag == "none" {
             return Err("nothing here can save interface settings: install netplan, NetworkManager, systemd-networkd or ifupdown, or edit the configuration by hand".into());
+        }
+        if tag == "fw-set" {
+            use crate::sys::fwpresets;
+            let listeners = crate::sys::net::sockets(true);
+            let ssh = fwpresets::ssh_ports(&listeners, std::env::var("SSH_CONNECTION").ok().as_deref());
+            let (title, wants) = if get(0) == LISTENING_SET {
+                ("allow what listens now".to_string(), fwpresets::from_listening(&listeners, &ssh))
+            } else {
+                let p = fwpresets::PRESETS.iter().find(|p| p.title == get(0)).ok_or("choose a rule set")?;
+                (p.title.to_string(), fwpresets::from_preset(p, &ssh))
+            };
+            let from = if get(1).trim().eq_ignore_ascii_case("any") { String::new() } else { get(1).trim().to_string() };
+            let only = get(2) == "yes";
+            let ssh_list = wants.iter().filter(|w| w.ssh).map(|w| format!("{}/tcp", w.port)).collect::<Vec<_>>().join(", ");
+            let fields: Vec<Field> = wants.iter().filter(|w| !w.ssh).map(|w| Field::check(&format!("{}/{}", w.port, w.proto), w.on, &w.why)).collect();
+            self.fw_set = Some((title.clone(), wants, from, only));
+            if fields.is_empty() {
+                // SSH only: nothing to tick
+                let (t, w, f, o) = self.fw_set.clone().unwrap_or_default();
+                return crate::sys::fwpresets::plan(&ctx(sh), &self.data.fw, &t, &w, &f, o, crate::util::systemd_timer()).map(Act::Confirm);
+            }
+            return Ok(Act::Form { title: format!(" {title}: SSH ({ssh_list}) always, and ticked "), tag: "fw-set-ports", fields });
+        }
+        if tag == "fw-set-ports" {
+            let (title, mut wants, from, only) = self.fw_set.clone().ok_or("the rule set is gone: start again with p")?;
+            for (i, w) in wants.iter_mut().filter(|w| !w.ssh).enumerate() {
+                w.on = get(i) == "yes";
+            }
+            return crate::sys::fwpresets::plan(&ctx(sh), &self.data.fw, &title, &wants, &from, only, crate::util::systemd_timer()).map(Act::Confirm);
         }
         if tag == "rule_edit" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
@@ -825,7 +874,7 @@ impl View for Network {
                 Chip::button("▼ Down (d)", KeyCode::Char('d')),
             ],
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
-            5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
+            5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x')), Chip::button("☰ Rule set… (p)", KeyCode::Char('p'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
             TRAFFIC => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
             _ => Vec::new(),
@@ -859,7 +908,7 @@ impl View for Network {
                 }
                 h
             }
-            5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
+            5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete"), ("p", "rule set: by task, or what listens")],
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
             TRAFFIC => {
                 let mut h = vec![("Enter", "everything about it"), ("o", "its connections")];
