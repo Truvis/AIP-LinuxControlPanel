@@ -115,6 +115,7 @@ USAGE
                                               it, devices it drives, mounts); the idle ones by default
   ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that (ctrlpanel's own
                                               modprobe.d file only)
+  ctrlpanel modules load|unload MODULE        load or unload a module now (modprobe; not one in use)
 
   ctrlpanel apps [--json]                     installed server software found from running and enabled
                                               services, with where its configuration lives
@@ -156,15 +157,27 @@ USAGE
   ctrlpanel pkg search TERM                   search package names (apt-cache, dnf, pacman)
   ctrlpanel pkg install|remove PACKAGE        install or remove a package, previewed with a dry run
   ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or let it update again
+  ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
+  ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
   ctrlpanel pkg recommended install           install the missing ones (one change; rollback removes them)
-  ctrlpanel fw [--json]                       the firewall rules added to ufw or firewalld
+  ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
+                                              dropped by default, judged from the loaded rules, who is
+                                              in charge (ufw, firewalld, nftables, iptables, nothing),
+                                              what else has rules (Docker, fail2ban) and what needs
+                                              attention
+  ctrlpanel fw setup                          turn a firewall on where none is in charge (SSH stays
+                                              reachable; undone unless kept), or install ufw or
+                                              firewalld first
+  ctrlpanel fw [--json]                       the rules added to the firewall in charge (ufw, firewalld;
+                                              for nftables and iptables, the ones ctrlpanel added)
   ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
                                               add a rule (ACTION: allow, deny, reject, limit);
                                               keep it within 180 seconds or it is undone
   ctrlpanel fw delete N                       delete rule N of `ctrlpanel fw`, with the same keep
   ctrlpanel fw bans [--json]                  addresses fail2ban has banned, by jail
   ctrlpanel fw unban JAIL ADDRESS             lift a fail2ban ban (rollback bans it again)
+  ctrlpanel service start|stop|restart UNIT   start, stop or restart a unit now (start and stop roll back)
   ctrlpanel service limits UNIT [memory SIZE|none] [cpu PERCENT|none] [tasks N|none] [nice N|none]
                                               [nofile N|none]
                                               resource limits as a drop-in (what isn't given stays;
@@ -189,6 +202,20 @@ USAGE
   ctrlpanel power reboot|poweroff [now|+MINUTES|HH:MM] [MESSAGE...]
                                               reboot or power off, now or later (logged-in users are told)
   ctrlpanel power cancel                      cancel a scheduled reboot or power off
+  ctrlpanel system [--json]                   host name, time zone, NTP, locale, keymap, and whether a
+                                              reboot or a service restart is needed
+  ctrlpanel system hostname NAME              set the host name (hostnamectl)
+  ctrlpanel system timezone ZONE              set the time zone (timedatectl list-timezones)
+  ctrlpanel system ntp on|off                 network time synchronization
+  ctrlpanel system locale LANG                the system language, such as en_US.UTF-8 (localectl)
+  ctrlpanel system keymap MAP                 the console keyboard layout, such as us or de
+  ctrlpanel system restart-services           restart the services that run replaced files
+  ctrlpanel proc PID [--json]                 a process's priority, policy, I/O class, CPUs, OOM
+                                              adjustment and open-files limit
+  ctrlpanel proc signal PID SIGNAL            send a signal (TERM, KILL, HUP, STOP, CONT, a name or a
+                                              number); not to PID 1 or a reused PID
+  ctrlpanel proc set PID KEY VALUE...         change them: nice, policy, rt, io, io-level, cpus, oom,
+                                              nofile (for as long as it runs)
 
   ctrlpanel startup [--all] [--json]          what starts at boot, at login and on a schedule
   ctrlpanel startup boot [--json]             boot time, slowest units, boot loader, kernel command line
@@ -371,6 +398,8 @@ fn main() -> ExitCode {
         Some("net") => net_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
+        Some("system") => system_cmd(rest, &o),
+        Some("proc") => proc_cmd(rest, &o),
         Some(c @ ("sshkey" | "ca" | "mac" | "swap" | "lv" | "container" | "power")) => admin_cmd(&d, c, rest, &o),
         Some("completions") => completions(rest),
         Some("manpage") => manpage(rest),
@@ -1335,7 +1364,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none());
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none());
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -1442,6 +1471,41 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             if m::valid_package(&arg(1)) { sys::repos::hold_plan(d.family, &arg(1), v == "hold") } else { Err("usage: ctrlpanel pkg hold|unhold PACKAGE".into()) }
         }
         ("pkg", Some("remove")) => m::remove(&ctx, &arg(1)),
+        ("pkg", Some("refresh")) => sys::packages::refresh_plan(d.family).ok_or_else(|| "pacman: checkupdates syncs its own copy of the databases; nothing to refresh".to_string()),
+        ("pkg", Some("upgrade")) => match rest.get(1).map(String::as_str) {
+            None => sys::packages::upgrade_plan(d.family, false, None),
+            Some("security") => sys::packages::upgrade_plan(d.family, true, None),
+            Some(x) => Err(format!("unexpected argument {}: ctrlpanel pkg upgrade [security]", util::sanitize(x))),
+        },
+        ("fw", Some("status")) => {
+            let st = sys::firewall::state(&ctx);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("{}", st.summary());
+            let part = |title: &str, v: &[String]| {
+                if !v.is_empty() {
+                    println!("{title}:");
+                    for x in v {
+                        println!("  {x}");
+                    }
+                }
+            };
+            part("needs attention", &st.warnings);
+            part("what drops incoming traffic", &st.why);
+            part("installed", &st.tools);
+            part("services", &st.services);
+            part("other software's rules (left alone)", &st.others);
+            if let Some(e) = &st.read_error {
+                println!("couldn't read the rules: {e}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("fw", Some("setup")) => {
+            let st = sys::firewall::state(&ctx);
+            sys::firewall::setup_plan(&ctx, &st)
+        }
         ("fw", None | Some("list")) => {
             return match m::fw_rules(&ctx) {
                 Ok((tool, v)) if o.json => {
@@ -1459,6 +1523,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             };
         }
         ("fw", Some("add")) => m::fw_rules(&ctx).and_then(|(tool, have)| {
+            let st = sys::firewall::state(&ctx);
             let mut words = rest.get(2..).unwrap_or(&[]).iter();
             let port = words.next().cloned().unwrap_or_default();
             let (mut proto, mut from) = (String::new(), String::new());
@@ -1469,14 +1534,14 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     other => return Err(format!("unknown argument {}: give tcp, udp, any or from ADDRESS", util::sanitize(other))),
                 }
             }
-            let r = m::fw_rule(&tool, &arg(1), &port, &proto, &from)?;
+            let r = sys::firewall::rule(&ctx, &st, &arg(1), &port, &proto, &from)?;
             // A rule the firewall already has is refused: adding it again would change nothing, and
             // undoing that add would delete the existing rule.
             if have.iter().any(|x| x.text == r.text) {
                 return Err(format!("{tool} already has {}", r.text));
             }
             // With systemd-run, the plan carries the timer that undoes it if the session drops.
-            Ok(m::fw_plan(&r, true, util::which("systemd-run")))
+            sys::firewall::rule_plan(&ctx, &st, &r, true, util::systemd_timer())
         }),
         ("fw", Some("bans")) => {
             let b = sys::diag::bans();
@@ -1496,7 +1561,8 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("fw", Some("delete")) => m::fw_rules(&ctx).and_then(|(_, have)| {
             // N is the rule's position in `ctrlpanel fw`, read again just now.
             let n: usize = arg(1).parse().map_err(|_| "give the rule's number from `ctrlpanel fw`".to_string())?;
-            have.get(n).map(|r| m::fw_plan(r, false, util::which("systemd-run"))).ok_or_else(|| format!("there is no rule {n}"))
+            let r = have.get(n).ok_or_else(|| format!("there is no rule {n}"))?;
+            sys::firewall::rule_plan(&ctx, &sys::firewall::state(&ctx), r, false, util::systemd_timer())
         }),
         _ => Err(format!("unknown command: ctrlpanel {cmd} {}; see `ctrlpanel --help`", util::sanitize(sub.unwrap_or("")))),
     };
@@ -1680,8 +1746,19 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             let ctx = security::Ctx::system(d.family);
             plan_or_fail(if verb == "block" { security::block_modules_plan(&ctx, &[name.as_str()]) } else { security::unblock_module_plan(&ctx, name) }, o)
         }
+        Some(verb @ ("load" | "unload")) => {
+            let Some(name) = rest.get(1) else {
+                eprintln!("usage: ctrlpanel modules {verb} MODULE");
+                return ExitCode::from(1);
+            };
+            if !util::is_root() && !o.dry {
+                eprintln!("loading or unloading a module needs root (try --dry-run to preview)");
+                return ExitCode::from(1);
+            }
+            plan_or_fail(sys::modules::load_plan(name, verb == "load"), o)
+        }
         Some(other) => {
-            eprintln!("unknown modules command {}; try `ctrlpanel modules`, `modules block MODULE` or `modules unblock MODULE`", util::sanitize(other));
+            eprintln!("unknown modules command {}; try `ctrlpanel modules`, `modules block|unblock MODULE` or `modules load|unload MODULE`", util::sanitize(other));
             ExitCode::from(1)
         }
     }
@@ -1863,14 +1940,182 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
 
 /// `service limits UNIT ...`: resource limits as ctrlpanel's drop-in, starting from the ones it
 /// already set (the Services section's form, from the command line).
+/// The Dashboard's settings: host name, time zone, network time, language and keyboard, and the
+/// services that run replaced files; the listing only reads.
+fn system_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    use sys::systemd;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let sub = rest.first().map(String::as_str);
+    let value = rest.get(1).map(String::as_str);
+    if rest.len() > 2 {
+        return fail(format!("unexpected argument {}; see `ctrlpanel --help`", util::sanitize(&rest[2])));
+    }
+    if sub.is_none() {
+        let t = systemd::time_settings();
+        let (lang, keymap) = sys::locale::current();
+        let needs = sys::power::needs(distro::detect().family);
+        let host = util::read_trim("/proc/sys/kernel/hostname");
+        if o.json {
+            let v = serde_json::json!({
+                "hostname": host, "timezone": t.timezone, "ntp": t.ntp, "synchronized": t.synced, "locale": lang, "keymap": keymap,
+                "reboot_needed": needs.reboot, "services_to_restart": needs.services.iter().map(|(u, _)| u).collect::<Vec<_>>(),
+            });
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return ExitCode::SUCCESS;
+        }
+        for (k, v) in [("host name", host), ("time zone", t.timezone), ("NTP", t.ntp), ("synchronized", t.synced), ("locale", lang), ("keymap", keymap)] {
+            println!("{k:<14}{}", if v.is_empty() { "unknown".to_string() } else { v });
+        }
+        println!("{:<14}{}", "reboot", needs.reboot.unwrap_or_else(|| "not needed".into()));
+        let svc: Vec<&str> = needs.services.iter().map(|(u, _)| u.as_str()).collect();
+        println!("{:<14}{}", "restart", if svc.is_empty() { "no service runs replaced files".into() } else { svc.join(", ") });
+        return ExitCode::SUCCESS;
+    }
+    if !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel system {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
+    }
+    let need = |what: &str| value.map(str::to_string).ok_or_else(|| format!("usage: ctrlpanel system {} {what}", sub.unwrap_or("")));
+    let plan = match sub {
+        Some("hostname") => need("NAME").and_then(|v| systemd::hostname_plan(&util::read_trim("/proc/sys/kernel/hostname"), &v)),
+        Some("timezone") => need("ZONE").and_then(|v| systemd::timezone_plan(&systemd::time_settings().timezone, &v, &systemd::timezones())),
+        Some("ntp") => match value {
+            Some("on") => Ok(systemd::ntp_plan(true)),
+            Some("off") => Ok(systemd::ntp_plan(false)),
+            _ => Err("usage: ctrlpanel system ntp on|off".into()),
+        },
+        Some("locale") => need("LANG").and_then(|v| sys::locale::plan(&sys::locale::current(), &v, "")),
+        Some("keymap") => need("MAP").and_then(|v| sys::locale::plan(&sys::locale::current(), "", &v)),
+        Some("restart-services") if value.is_none() => {
+            let n = sys::power::needs(distro::detect().family);
+            if n.services.is_empty() {
+                println!("no service runs replaced files{}", n.reboot.map(|r| format!("; a reboot is needed: {r}")).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            Ok(sys::power::restart_plan(&n.services))
+        }
+        Some(x) => Err(format!("unknown system command {}: hostname, timezone, ntp, locale, keymap, restart-services", util::sanitize(x))),
+        None => unreachable!("handled above"),
+    };
+    plan_or_fail(plan, o)
+}
+
+/// A process: its scheduling and limits, a signal, or new settings (the Processes section's
+/// control form). Signals check that the PID still names the process it named when asked.
+fn proc_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    use sys::sched;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let usage = "usage: ctrlpanel proc PID [--json], proc signal PID SIGNAL, proc set PID KEY VALUE... (nice, policy, rt, io, io-level, cpus, oom, nofile)";
+    let (sub, pid_arg) = match rest.first().map(String::as_str) {
+        Some(v @ ("signal" | "set")) => (v, rest.get(1)),
+        Some(_) => ("show", rest.first()),
+        None => return fail(usage.into()),
+    };
+    let Some(pid) = pid_arg.and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0) else { return fail(usage.into()) };
+    let Some(s) = sys::proctree::sample(&std::iter::once(pid).collect()).into_iter().next() else {
+        return fail(format!("no process {pid}"));
+    };
+    let cur = match sched::read(pid) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    match sub {
+        "show" => {
+            if rest.len() > 1 {
+                return fail(usage.into());
+            }
+            if o.json {
+                let v = serde_json::json!({"pid": pid, "command": s.cmd, "nice": cur.nice, "policy": cur.policy, "rt_priority": cur.rt_prio, "io_class": cur.io_class, "io_level": cur.io_level, "cpus": cur.cpus, "oom_adj": cur.oom_adj, "nofile": cur.nofile, "threads": cur.tids.len()});
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("{pid}  {}", s.cmd);
+            for (k, v) in [("nice", cur.nice.to_string()), ("policy", cur.policy.clone()), ("rt", cur.rt_prio.to_string()), ("io", cur.io_class.clone()), ("io-level", cur.io_level.to_string()), ("cpus", cur.cpus.clone()), ("oom", cur.oom_adj.to_string()), ("nofile", cur.nofile.clone()), ("threads", cur.tids.len().to_string())] {
+                println!("  {k:<10}{v}");
+            }
+            ExitCode::SUCCESS
+        }
+        "signal" => {
+            if rest.len() != 3 {
+                return fail("usage: ctrlpanel proc signal PID SIGNAL (TERM, KILL, HUP, STOP, CONT, a name or a number)".into());
+            }
+            if !util::is_root() && !o.dry && s.uid != util::euid() {
+                return fail(format!("process {pid} belongs to another user: signalling it needs root (try --dry-run to preview)"));
+            }
+            let Some((name, sig)) = sched::parse_signal(&rest[2]) else { return fail(format!("unknown signal {}", util::sanitize(&rest[2]))) };
+            plan_or_fail(sys::proc::signal_plan(pid, &s.cmd, s.start, sig, &name), o)
+        }
+        _ => {
+            let pairs = rest.get(2..).unwrap_or(&[]);
+            if pairs.is_empty() || pairs.len() % 2 != 0 {
+                return fail(usage.into());
+            }
+            if !util::is_root() && !o.dry {
+                return fail("changing a process's scheduling or limits needs root (try --dry-run to preview)".into());
+            }
+            let mut new = cur.clone();
+            let num = |v: &str, what: &str| v.parse::<i64>().map_err(|_| format!("{what}: a whole number"));
+            for p in pairs.chunks(2) {
+                let v = p[1].as_str();
+                let r: Result<(), String> = match p[0].as_str() {
+                    "nice" => num(v, "nice").map(|n| new.nice = n as i32),
+                    "policy" => {
+                        new.policy = v.to_string();
+                        Ok(())
+                    }
+                    "rt" => num(v, "rt").map(|n| new.rt_prio = n.max(0) as u32),
+                    "io" => {
+                        new.io_class = v.to_string();
+                        Ok(())
+                    }
+                    "io-level" => num(v, "io-level").map(|n| new.io_level = n.max(0) as u32),
+                    "cpus" => {
+                        new.cpus = v.to_string();
+                        Ok(())
+                    }
+                    "oom" => num(v, "oom").map(|n| new.oom_adj = n as i32),
+                    "nofile" => {
+                        new.nofile = v.to_string();
+                        Ok(())
+                    }
+                    k => Err(format!("unknown setting {}: nice, policy, rt, io, io-level, cpus, oom, nofile", util::sanitize(k))),
+                };
+                if let Err(e) = r {
+                    return fail(e);
+                }
+            }
+            let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
+            plan_or_fail(sched::plan(pid, &s.cmd, &cur, &new, ncpu), o)
+        }
+    }
+}
+
 fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
     use sys::svclimits::{self, Limits};
     let fail = |e: String| {
         eprintln!("{e}");
         ExitCode::from(1)
     };
+    if let (Some(verb @ ("start" | "stop" | "restart")), Some(unit)) = (rest.first().map(String::as_str), rest.get(1)) {
+        if rest.len() > 2 {
+            return fail(format!("unexpected argument {}; see `ctrlpanel --help`", util::sanitize(&rest[2])));
+        }
+        if !util::is_root() && !o.dry {
+            return fail(format!("ctrlpanel service {verb} needs root (try --dry-run to preview)"));
+        }
+        let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
+        return match sys::systemd::unit_action_plan(verb, &unit) {
+            Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+            Err(e) => fail(e),
+        };
+    }
     let (Some("limits"), Some(unit)) = (rest.first().map(String::as_str), rest.get(1)) else {
-        return fail("usage: ctrlpanel service limits UNIT [memory SIZE|none] [cpu PERCENT|none] [tasks N|none] [nice N|none] [nofile N|none]".into());
+        return fail("usage: ctrlpanel service start|stop|restart UNIT, or ctrlpanel service limits UNIT [memory SIZE|none] [cpu PERCENT|none] [tasks N|none] [nice N|none] [nofile N|none]".into());
     };
     let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
     if !unit.ends_with(".service") || unit.contains("@.") || !unit.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@:".contains(c)) {

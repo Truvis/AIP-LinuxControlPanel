@@ -671,8 +671,7 @@ impl View for Dashboard {
             },
             KeyCode::Char('n') => {
                 let on = self.info.as_ref().is_some_and(|i| i.time.ntp == "yes");
-                let (to, back) = if on { ("false", "true") } else { ("true", "false") };
-                Act::Confirm(Plan::new(format!("Turn NTP time synchronization {}", if on { "off" } else { "on" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
+                Act::Confirm(systemd::ntp_plan(!on))
             }
             KeyCode::Char('b') => self.power_form(),
             // who is using the disks: Processes at Disk I/O
@@ -738,23 +737,10 @@ impl View for Dashboard {
     /// Check the host name or time zone typed, and offer the change (the undo sets the old one).
     fn input(&mut self, tag: &str, value: String, _sh: &Shared) -> Act {
         match tag {
-            "hostname" => {
-                if !systemd::valid_hostname(&value) {
-                    return Act::Status(format!("\"{value}\" isn't a valid host name"), Level::Warn);
-                }
-                let old = read_trim("/proc/sys/kernel/hostname");
-                Act::Confirm(
-                    Plan::new(format!("Set the host name to {value}"), "dashboard")
-                        .step(Step::run_undo(&["hostnamectl", "set-hostname", &value], &["hostnamectl", "set-hostname", &old]))
-                        .note("update /etc/hosts if other software resolves the old name"),
-                )
-            }
+            "hostname" => Act::plan(systemd::hostname_plan(&read_trim("/proc/sys/kernel/hostname"), &value)),
             "timezone" => {
-                if !systemd::timezones().contains(&value) {
-                    return Act::Status(format!("unknown time zone \"{value}\" (timedatectl list-timezones shows them all)"), Level::Warn);
-                }
                 let old = self.info.as_ref().map(|i| i.time.timezone.clone()).unwrap_or_else(|| "UTC".into());
-                Act::Confirm(Plan::new(format!("Set the time zone to {value}"), "dashboard").step(Step::run_undo(&["timedatectl", "set-timezone", &value], &["timedatectl", "set-timezone", &old])))
+                Act::plan(systemd::timezone_plan(&old, &value, &systemd::timezones()))
             }
             _ => Act::None,
         }

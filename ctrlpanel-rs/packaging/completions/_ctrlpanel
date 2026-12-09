@@ -148,7 +148,9 @@ _ctrlpanel() {
         'report:a Markdown report of the machine or one section'
         'profile:system profiles: list, show, export, load'
         'tune:kernel settings, suggestions and profiles'
-        'service:resource limits of a service'
+        'service:start, stop or restart a unit; resource limits of a service'
+        'system:host name, time zone, NTP, locale, keymap, restarts'
+        'proc:a process: its settings, a signal, new settings'
         'sshkey:authorized SSH keys: list, add, remove, fix'
         'ca:trust or untrust a CA certificate'
         'mac:SELinux or AppArmor: mode, booleans, profiles'
@@ -192,7 +194,21 @@ _ctrlpanel() {
         lv) _arguments $common '1:subcommand:(grow)' '2:volume (VG/LV): ' '3:size: ' && ret=0 ;;
         container) _arguments $common '--json[JSON output]' '1:subcommand:(start stop restart policy rm)' '2:name: ' '3:policy:(no always unless-stopped on-failure)' && ret=0 ;;
         power) _arguments $common '1:subcommand:(reboot poweroff cancel)' '2:when:(now +5 +15 +60)' '*:message: ' && ret=0 ;;
-        service) _arguments $common '1:subcommand:(limits)' '2:service: ' '*:limit:(memory cpu tasks nice nofile)' && ret=0 ;;
+        service) _arguments $common '1:subcommand:(start stop restart limits)' '2:service: ' '*:limit:(memory cpu tasks nice nofile)' && ret=0 ;;
+        system)
+          case $words[2] in
+            ntp) _arguments $common '1:subcommand: ' '2:state:(on off)' && ret=0 ;;
+            timezone) _arguments $common '1:subcommand: ' '2:time zone:(${(f)"$(timedatectl list-timezones 2>/dev/null)"})' && ret=0 ;;
+            *) _arguments $common '--json[JSON output]' '1:subcommand:(hostname timezone ntp locale keymap restart-services)' '2:value: ' && ret=0 ;;
+          esac
+          ;;
+        proc)
+          case $words[2] in
+            signal) _arguments $common '1:subcommand: ' '2:process ID:_pids' '3:signal:(TERM KILL HUP INT QUIT USR1 USR2 STOP CONT)' && ret=0 ;;
+            set) _arguments $common '1:subcommand: ' '2:process ID:_pids' '*:setting:(nice policy rt io io-level cpus oom nofile)' && ret=0 ;;
+            *) _arguments $common '--json[JSON output]' '1:process ID or subcommand:(signal set)' && ret=0 ;;
+          esac
+          ;;
         tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
         manpage) ret=0 ;;
@@ -232,7 +248,7 @@ _ctrlpanel() {
             _arguments $common '--json[JSON output]' '--now[mount it too]' '1:subcommand:((list\:"entries" add\:"add an entry" remove\:"remove an entry" edit\:"edit the file" mount\:"mount an entry" umount\:"unmount an entry"))' && ret=0
           fi
           ;;
-        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" recommended\:"tools that let the panel show more"))' && ret=0 ;;
+        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, or the security updates"))' '2:security:(security)' && ret=0 ;;
         fw)
           # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one
           # word late: at the action itself only the options are offered. From 5 on, a protocol or the
@@ -242,7 +258,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
             _values 'option' tcp udp any from && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"the rules" add\:"add a rule" delete\:"delete a rule" bans\:"fail2ban's bans" unban\:"lift a fail2ban ban"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" bans\:"fail2ban's bans" unban\:"lift a fail2ban ban"))' && ret=0
           fi
           ;;
         net)
@@ -270,7 +286,7 @@ _ctrlpanel() {
             local -a mods=(${(f)"$(awk '$1 == "blacklist" { print $2 }' /etc/modprobe.d/60-ctrlpanel-hardening.conf 2>/dev/null)"})
             _wanted modules expl 'blocked module' compadd -a mods && ret=0
           else
-            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((idle\:"what uses each loaded module" block\:"stop a module from loading" unblock\:"let a blocked module load again"))' && ret=0
+            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((idle\:"what uses each loaded module" block\:"stop a module from loading" unblock\:"let a blocked module load again" load\:"load a module now" unload\:"unload a module now"))' && ret=0
           fi
           ;;
       esac

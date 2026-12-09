@@ -91,17 +91,6 @@ impl AppView {
             .unwrap_or_default()
     }
 
-    /// Offer to signal the selected process (as the Processes section does).
-    fn signal(&self, sig: i32, name: &str) -> Act {
-        let Some(pid) = self.ptree.selected_pid() else { return Act::None };
-        if pid <= 1 || pid == std::process::id() as i32 {
-            return Act::warn("refusing to signal PID 1 or ctrlpanel itself");
-        }
-        let Some(r) = self.ptree.sample_of(pid) else { return Act::None };
-        let plan = crate::engine::Plan::new(format!("Send {name} to process {pid} ({})", self.app.title), "apps").step(crate::engine::Step::Signal { pid, sig, label: crate::util::ellipsize(&r.cmd, 60), start: r.start });
-        Act::Confirm(plan)
-    }
-
     /// The configuration file of the selected row.
     fn selected(&self) -> Option<&Conf> {
         let key = &self.table.selected()?.key;
@@ -334,10 +323,8 @@ impl View for AppView {
     /// e edits it, n makes a new one, x removes one, t turns a site, conf or module on or off.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         match k.code {
-            _ if self.sub == PROCS && !matches!(k.code, KeyCode::Char('x' | 'K' | 'H' | 'c' | 'r')) => self.ptree.key(k).unwrap_or(Act::None),
-            KeyCode::Char('x') if self.sub == PROCS => self.signal(libc::SIGTERM, "SIGTERM (ask to exit)"),
-            KeyCode::Char('K') if self.sub == PROCS => self.signal(libc::SIGKILL, "SIGKILL (end at once)"),
-            KeyCode::Char('H') if self.sub == PROCS => self.signal(libc::SIGHUP, "SIGHUP (reload, for most daemons)"),
+            // the tree's keys and the process popup's actions, but c and r: check and reload
+            _ if self.sub == PROCS && !matches!(k.code, KeyCode::Char('c' | 'r')) => self.ptree.key(k).unwrap_or(Act::None),
             KeyCode::Char('c') => self.check_now(),
             KeyCode::Char('r') => Act::Confirm(apps::service_plan(&self.app, "reload")),
             KeyCode::Enter if self.sub == CONFIG => self.selected().map_or(Act::None, |c| self.view_file(c)),
@@ -434,8 +421,9 @@ impl View for AppView {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.sub == PROCS {
-            let mut h = self.ptree.hints();
-            h.extend([("x", "TERM"), ("K", "KILL"), ("H", "HUP")]);
+            // c is the app's check here: resume is the popup's button
+            let mut h: Vec<_> = self.ptree.hints().into_iter().filter(|(k, _)| *k != "z/c").collect();
+            h.push(("z", "freeze"));
             h
         } else if self.sub == CONFIG {
             vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]

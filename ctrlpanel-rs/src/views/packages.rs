@@ -11,7 +11,6 @@ use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
 
 use crate::app::{Act, Loader, Shared, View};
-use crate::engine::{owned, Plan, Step};
 use crate::security::Ctx;
 use crate::sys::manage;
 use crate::sys::packages::{self, Update};
@@ -114,20 +113,12 @@ impl Packages {
     /// Offer an upgrade of everything, or of security updates only where the distribution can
     /// tell them apart. Upgrades can't be rolled back by ctrlpanel.
     fn upgrade(&self, sh: &Shared, security: bool) -> Act {
-        let f = sh.distro.family;
-        let Some(argv) = packages::upgrade_argv(f, security) else {
-            return Act::warn(if security { "security-only upgrades need unattended-upgrades (Debian/Ubuntu) or dnf (RHEL); Arch supports full upgrades only" } else { "no supported package manager" });
-        };
         let n = match (&self.data_updates, security) {
-            (Ok(v), true) => v.iter().filter(|u| u.security).count(),
-            (Ok(v), false) => v.len(),
-            _ => 0,
+            (Ok(v), true) => Some(v.iter().filter(|u| u.security).count()),
+            (Ok(v), false) => Some(v.len()),
+            _ => None,
         };
-        Act::Confirm(
-            Plan::new(if security { format!("Install security updates ({n})") } else { format!("Upgrade all packages ({n})") }, "packages")
-                .step(Step::Run { argv: owned(&argv), undo: None })
-                .note("package upgrades aren't rolled back automatically; services may restart, and a new kernel needs a reboot"),
-        )
+        Act::plan(packages::upgrade_plan(sh.distro.family, security, n))
     }
 }
 
@@ -208,8 +199,8 @@ impl View for Packages {
             return Act::None;
         }
         match k.code {
-            KeyCode::Char('r') => match packages::refresh_argv(sh.distro.family) {
-                Some(a) => Act::Confirm(Plan::new("Refresh package metadata", "packages").step(Step::Run { argv: owned(&a), undo: None })),
+            KeyCode::Char('r') => match packages::refresh_plan(sh.distro.family) {
+                Some(p) => Act::Confirm(p),
                 // Arch: checkupdates syncs its own copy of the databases, so listing again is the refresh
                 None => {
                     self.activate(sh);

@@ -28,6 +28,27 @@ use crate::fsys::Root;
 use crate::sys::preload::{Hit, Level};
 use crate::util::sanitize;
 
+/// The plan that loads (or unloads) a module now with modprobe; the undo does the opposite. Not
+/// kept across a reboot: blocking it, or Startup's boot modules, do that. Unloading one that
+/// something holds (its /sys/module/NAME/refcnt above 0) is refused.
+pub fn load_plan(name: &str, load: bool) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if name.is_empty() || name.starts_with('-') || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(format!("{} isn't a module name", sanitize(name)));
+    }
+    if !load {
+        let refs: u64 = crate::util::read_trim(&format!("/sys/module/{}/refcnt", name.replace('-', "_"))).parse().unwrap_or(0);
+        if refs > 0 {
+            return Err(format!("{name} is in use ({refs} references): unload what uses it first"));
+        }
+    }
+    let (on, off) = (vec!["modprobe".to_string(), name.to_string()], vec!["modprobe".to_string(), "-r".to_string(), name.to_string()]);
+    let mut p = Plan::new(format!("{} kernel module {name}", if load { "Load" } else { "Unload" }), "kernel");
+    p.steps.push(if load { Step::Run { argv: on, undo: Some(off) } } else { Step::Run { argv: off, undo: Some(on) } });
+    p.notes.push("for now only: after a reboot the module loads (or not) as before".into());
+    Ok(p)
+}
+
 /// The modprobe.d directories in the order modprobe reads them, highest precedence first;
 /// /lib/modprobe.d is for systems without a merged /usr.
 pub const MODPROBE_DIRS: [&str; 5] = ["/etc/modprobe.d", "/run/modprobe.d", "/usr/local/lib/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d"];

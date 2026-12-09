@@ -288,30 +288,24 @@ pub fn load_plan(ctx: &Ctx, family: Family, p: &SysProfile) -> Result<Plan, Stri
 /// The plan that adds the profile's firewall rules this machine lacks, as one change that waits
 /// to be kept (its timer removes them again unless confirmed).
 pub fn firewall_plan(ctx: &Ctx, p: &SysProfile) -> Result<Plan, String> {
-    let (tool, have) = sys::manage::fw_rules(ctx)?;
+    let st = sys::firewall::state(ctx);
+    let (_, have) = sys::firewall::rules(ctx, &st)?;
     let have: Vec<String> = have.iter().map(|r| r.text.clone()).collect();
-    let mut plan = Plan::new(format!("Load the firewall rules of system profile {}", p.name), "firewall");
-    let mut revert = Vec::new();
+    let mut add = Vec::new();
     let mut skipped = Vec::new();
     for e in &p.firewall {
-        match sys::manage::fw_rule(&tool, &e.action, &e.port, &e.proto, &e.from) {
-            Ok(r) if have.contains(&r.text) => {}
-            Ok(r) => {
-                for (g, b) in r.add.iter().zip(&r.del) {
-                    plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
-                    revert.push(sys::keep::line(b));
-                }
-            }
+        match sys::firewall::rule(ctx, &st, &e.action, &e.port, &e.proto, &e.from) {
+            Ok(r) if have.contains(&r.text) || add.iter().any(|x: &sys::manage::Rule| x.text == r.text) => {}
+            Ok(r) => add.push(r),
             Err(err) => skipped.push(format!("{} {}: {err}", e.action, e.port)),
         }
     }
-    if plan.steps.is_empty() {
+    if add.is_empty() {
         return Err("this machine already has the profile's firewall rules".into());
     }
-    // one timer undoes them all unless the change is kept
-    let steps = std::mem::take(&mut plan.steps);
-    sys::keep::commands(&mut plan, "firewall", &revert, &format!("the firewall rules of profile {}", p.name), crate::util::which("systemd-run"));
-    plan.steps.extend(steps);
+    // one change, one timer that undoes them all unless the change is kept, and the rules kept
+    // across reboots the way the firewall in charge keeps them
+    let mut plan = sys::firewall::batch_plan(ctx, &st, &[], &add, Some(format!("Load the firewall rules of system profile {}", p.name)), crate::util::systemd_timer())?;
     for s in skipped {
         plan.notes.push(format!("skipped: {s}"));
     }

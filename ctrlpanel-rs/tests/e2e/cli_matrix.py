@@ -56,6 +56,21 @@ CASES = [
     (RO, ["report", "firewall"]), (RO, ["report", "process", "1"]),
     (BAD, ["report", "process"]), (BAD, ["report", "process", "x;reboot"]), (BAD, ["report", "process", "2147483647"]), (BAD, ["report", "process", "1", "extra"]),
     (BAD, ["report", "no-such-section"]),
+    # the Dashboard's settings, a process, a unit, packages and modules now (CLI parity 3); PID 1
+    # stands in for a process that exists everywhere, and signalling it is refused
+    (RO, ["system"]), (RO, ["system", "--json"]), (RO, ["proc", "1"]), (RO, ["proc", "1", "--json"]),
+    (DRY, ["system", "hostname", "cpmatrix-host", "--dry-run"]), (DRY, ["system", "ntp", "on", "--dry-run"]),
+    (DRY, ["proc", "set", "1", "oom", "0", "--dry-run"]), (DRY, ["service", "restart", "cpmatrix.service", "--dry-run"]),
+    (MAYBE, ["pkg", "refresh", "--dry-run"]), (MAYBE, ["pkg", "upgrade", "--dry-run"]), (DRY, ["modules", "load", "dummy", "--dry-run"]),
+    (BAD, ["system", "hostname", "bad_name!", "--yes"]), (BAD, ["system", "hostname", LONG, "--yes"]), (BAD, ["system", "timezone", "Mars/Olympus", "--yes"]),
+    (BAD, ["system", "ntp", "maybe", "--yes"]), (BAD, ["system", "frob"]), (BAD, ["system", "hostname", "a", "b"]),
+    (BAD, ["proc"]), (BAD, ["proc", "x;reboot"]), (BAD, ["proc", "signal", "1", "KILL", "--yes"]), (BAD, ["proc", "signal", "2147483647", "TERM", "--yes"]),
+    (BAD, ["proc", "set", "1", "nice", "abc", "--yes"]), (BAD, ["proc", "set", "1", "frob", "1", "--yes"]),
+    (BAD, ["service", "start", "a;reboot", "--yes"]), (BAD, ["service", "frob", "x"]), (BAD, ["pkg", "upgrade", "everything", "--yes"]),
+    (BAD, ["modules", "unload", "a;b", "--yes"]), (BAD, ["modules", "load"]),
+    # the firewall as it is, and setting one up where none is in charge (fw setup may have nothing
+    # to do: a firewall is already in charge)
+    (RO, ["fw", "status"]), (RO, ["fw", "status", "--json"]), (MAYBE, ["fw", "setup", "--dry-run"]),
     (RO, ["completions", "bash"]), (RO, ["completions", "zsh"]), (RO, ["completions", "fish"]), (RO, ["manpage"]),
     # missing, unknown and extra arguments, and an escape sequence in an argument (ESC [2J would
     # clear the screen)

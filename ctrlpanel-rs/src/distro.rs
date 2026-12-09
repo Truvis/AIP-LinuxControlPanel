@@ -11,7 +11,7 @@
 
 use serde::Serialize;
 
-use crate::util::{read, sanitize, which};
+use crate::util::{read, sanitize};
 
 /// The distribution family, from ID and ID_LIKE in /etc/os-release (see os-release(5)).
 /// Serialized in lower case ("debian", "rhel") in JSON output.
@@ -127,20 +127,6 @@ pub fn parse(text: &str) -> Distro {
     Distro { id, name, version: get("VERSION_ID"), family }
 }
 
-/// Which host firewall front-end is installed, in order of preference for this family.
-///
-/// A host can have more than one installed (ufw pulled in by a package on a RHEL box, nft
-/// always present underneath both), so the family's usual front-end is preferred: ufw on
-/// Debian, firewalld (`firewall-cmd`) on RHEL. `nft` comes last: plain nftables has no
-/// front-end to manage rules through, so it is only reported, not changed.
-pub fn firewall_tool(family: Family) -> Option<&'static str> {
-    let order: &[&str] = match family {
-        Family::Debian => &["ufw", "firewall-cmd", "nft"],
-        Family::Rhel => &["firewall-cmd", "ufw", "nft"],
-        _ => &["ufw", "firewall-cmd", "nft"],
-    };
-    order.iter().copied().find(|t| which(t))
-}
 
 #[cfg(test)]
 mod tests {

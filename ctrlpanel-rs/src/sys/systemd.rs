@@ -432,6 +432,62 @@ pub fn time_settings() -> TimeSettings {
     TimeSettings { timezone: get("Timezone"), ntp: get("NTP"), synced: get("NTPSynchronized") }
 }
 
+/// The plan that sets the host name, undone by setting `old` again.
+pub fn hostname_plan(old: &str, new: &str) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if !valid_hostname(new) {
+        return Err(format!("\"{}\" isn't a valid host name (letters, digits, inner hyphens; dots separate labels)", sanitize(new)));
+    }
+    if new == old {
+        return Err(format!("the host name is {new} already"));
+    }
+    Ok(Plan::new(format!("Set the host name to {new}"), "dashboard")
+        .step(Step::run_undo(&["hostnamectl", "set-hostname", new], &["hostnamectl", "set-hostname", old]))
+        .note("update /etc/hosts if other software resolves the old name"))
+}
+
+/// The plan that sets the time zone to one of `known` (timedatectl's list), undone by `old`.
+pub fn timezone_plan(old: &str, new: &str, known: &[String]) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if !known.iter().any(|z| z == new) {
+        return Err(format!("unknown time zone \"{}\" (timedatectl list-timezones shows them all)", sanitize(new)));
+    }
+    let old = if old.is_empty() || old == "unknown" { "UTC" } else { old };
+    Ok(Plan::new(format!("Set the time zone to {new}"), "dashboard").step(Step::run_undo(&["timedatectl", "set-timezone", new], &["timedatectl", "set-timezone", old])))
+}
+
+/// The plan that turns network time synchronization on or off, undone by the opposite.
+pub fn ntp_plan(on: bool) -> crate::engine::Plan {
+    use crate::engine::{Plan, Step};
+    let (to, back) = if on { ("true", "false") } else { ("false", "true") };
+    Plan::new(format!("Turn NTP time synchronization {}", if on { "on" } else { "off" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back]))
+}
+
+/// The plan that starts, stops or restarts a unit now: start and stop are undone by the
+/// opposite; a restart has nothing to undo. Stopping the SSH server or a core service carries a
+/// warning.
+pub fn unit_action_plan(verb: &str, unit: &str) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if !valid_unit(unit) {
+        return Err(format!("{} isn't a unit name", sanitize(unit)));
+    }
+    let step = match verb {
+        "start" => Step::run_undo(&["systemctl", "start", unit], &["systemctl", "stop", unit]),
+        "stop" => Step::run_undo(&["systemctl", "stop", unit], &["systemctl", "start", unit]),
+        "restart" => Step::run(&["systemctl", "restart", unit]),
+        v => return Err(format!("unknown action {}: start, stop or restart", sanitize(v))),
+    };
+    let title = format!("{}{} {unit}", verb[..1].to_uppercase(), &verb[1..]);
+    let mut plan = Plan::new(title, "services").step(step);
+    if (verb == "stop" || verb == "restart") && unit.starts_with("ssh") {
+        plan.notes.push("this is the SSH server: open sessions usually survive, but new logins fail while it is stopped".into());
+    }
+    if verb == "stop" && matches!(unit, "systemd-journald.service" | "dbus.service" | "systemd-logind.service") {
+        plan.notes.push("core system service: stopping it can break logins or logging".into());
+    }
+    Ok(plan)
+}
+
 /// Every time zone name timedatectl knows.
 pub fn timezones() -> Vec<String> {
     sanitize_lines(&run(&["timedatectl", "list-timezones"]).out)

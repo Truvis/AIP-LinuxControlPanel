@@ -8,7 +8,7 @@
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::distro::Family;
@@ -41,7 +41,9 @@ struct Data {
     /// The resolver configuration, as lines.
     dns: Vec<String>,
     /// The firewall in use and its status lines.
-    fw: (String, Vec<String>),
+    fw: crate::sys::firewall::State,
+    /// The firewall manager's own view (a heading and its lines).
+    fw_detail: (String, Vec<String>),
     /// The tool (ufw or firewalld) and the rules added to it. Err("") means not loaded this time:
     /// the previous rules are kept.
     rules: Result<(String, Vec<Rule>), String>,
@@ -50,7 +52,7 @@ struct Data {
 impl Default for Data {
     /// Nothing loaded yet; the rules start as an empty Ok (Result has no Default to derive).
     fn default() -> Self {
-        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), rules: Ok(Default::default()) }
+        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), fw_detail: Default::default(), rules: Ok(Default::default()) }
     }
 }
 
@@ -208,8 +210,29 @@ impl Network {
                 self.text.set(lines);
             }
             _ => {
-                let mut lines = vec![heading(&format!("Firewall: {}", d.fw.0))];
-                lines.extend(crate::views::plain(&d.fw.1, FG));
+                // is there a firewall, who runs it, and why the answer is what it is
+                let f = &d.fw;
+                let c = if f.v4 && f.v6 { GREEN } else if f.v4 || f.v6 { YELLOW } else { RED };
+                let mut lines = vec![heading("Firewall"), Line::from(Span::styled(format!("  {}", f.summary()), fg(c)))];
+                if f.manager == crate::sys::firewall::Manager::None {
+                    lines.push(Line::from(Span::styled("  s sets one up: it keeps SSH reachable first, and undoes itself unless you keep it", fg(MUTED))));
+                }
+                let mut part = |title: &str, v: &[String], color| {
+                    if !v.is_empty() {
+                        lines.push(Line::from(""));
+                        lines.push(heading(title));
+                        lines.extend(v.iter().map(|x| Line::from(Span::styled(format!("  {x}"), fg(color)))));
+                    }
+                };
+                part("Needs attention", &f.warnings, YELLOW);
+                part("What drops incoming traffic", &f.why, FG);
+                part("Installed", &f.tools, FG);
+                part("Services", &f.services, FG);
+                part("Other software's rules (left alone)", &f.others, MUTED);
+                if let Some(e) = &f.read_error {
+                    part("Couldn't read the rules", std::slice::from_ref(e), YELLOW);
+                }
+                part(&d.fw_detail.0, &d.fw_detail.1, FG);
                 self.text.set(lines);
             }
         }
@@ -334,14 +357,20 @@ impl View for Network {
         let fam: Family = sh.distro.family;
         // the rules come from ufw or firewall-cmd (both slow to start): only for the views that show them
         let rules = self.sub >= 4 || self.ticks == 0;
-        self.loader.start(move || Data {
-            ifaces: net::interfaces(),
-            listening: net::sockets(true),
-            conns: net::sockets(false),
-            routes: net::routes(),
-            dns: net::dns(),
-            fw: net::firewall(fam),
-            rules: if rules { manage::fw_rules(&Ctx::system(fam)) } else { Err(String::new()) },
+        self.loader.start(move || {
+            // one context, so the firewall's commands run once for the state, the rules and the view
+            let c = Ctx::system(fam);
+            let fw = crate::sys::firewall::state(&c);
+            Data {
+                ifaces: net::interfaces(),
+                listening: net::sockets(true),
+                conns: net::sockets(false),
+                routes: net::routes(),
+                dns: net::dns(),
+                fw_detail: crate::sys::firewall::detail(&c, &fw),
+                rules: if rules { crate::sys::firewall::rules(&c, &fw) } else { Err(String::new()) },
+                fw,
+            }
         });
     }
 
@@ -492,7 +521,16 @@ impl View for Network {
         }
         if self.sub == TRAFFIC {
             match (k.code, &self.drill) {
+                // a process row: the process popup, the same as everywhere (views::procpop)
                 (KeyCode::Enter, None) => {
+                    let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("no process is using TCP right now") };
+                    return match key.split_once(':').and_then(|(p, _)| p.parse::<i32>().ok()) {
+                        Some(pid) => Act::Process(pid),
+                        None => Act::info("this process's PID isn't known (it belongs to another user: run with sudo)"),
+                    };
+                }
+                // o: its connections, one row each
+                (KeyCode::Char('o'), None) => {
                     let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("no process is using TCP right now") };
                     let (pid, name) = key.split_once(':').unwrap_or(("", &key));
                     self.drill = Some((pid.parse().ok(), name.to_string()));
@@ -508,6 +546,11 @@ impl View for Network {
                         self.table.select_key(&k);
                     }
                     return Act::None;
+                }
+                // the process popup's actions on a process row
+                (code, None) if crate::views::procpop::is_action(code) => {
+                    let pid = self.table.selected().and_then(|r| r.key.split_once(':').and_then(|(p, _)| p.parse::<i32>().ok()));
+                    return crate::views::procpop::key(code, pid.and_then(crate::views::procpop::ProcRef::now)).unwrap_or(Act::None);
                 }
                 (KeyCode::Enter, Some(_)) => {
                     let Some(row) = self.table.selected() else { return Act::None };
@@ -594,10 +637,24 @@ impl View for Network {
                 _ => {}
             }
         }
+        // Firewall: s turns one on where none is in charge (or installs the family's usual one)
+        if self.sub == 4 && k.code == KeyCode::Char('s') {
+            return Act::plan(crate::sys::firewall::setup_plan(&ctx(sh), &self.data.fw));
+        }
+        // e: a hand-written ruleset's file, in the editor (checked, not applied on save)
+        if self.sub == 4 && k.code == KeyCode::Char('e') {
+            return match crate::sys::firewall::config_file(&ctx(sh), &self.data.fw) {
+                Some(path) => {
+                    let missing = !std::path::Path::new(&path).exists();
+                    Act::Edit { path, initial: missing.then(String::new) }
+                }
+                None => Act::info("ufw and firewalld rules are changed in Rules (n, e, x), or with their own commands"),
+            };
+        }
         if self.sub == 5 {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             if tool.is_empty() && matches!(k.code, KeyCode::Char('n' | 'e' | 'x')) {
-                return Act::info("no firewall tool here: install ufw (Debian, Ubuntu) or firewalld (RHEL, Fedora) to manage rules");
+                return Act::info(self.data.rules.as_ref().err().cloned().filter(|e| !e.is_empty()).unwrap_or_else(|| "no firewall is in charge here: s in Network > Firewall sets one up".into()));
             }
             match k.code {
                 KeyCode::Char('n') if !tool.is_empty() => return rule_form(&tool, format!(" New {tool} rule "), "rule", ("allow", "", "tcp", "any")),
@@ -617,7 +674,7 @@ impl View for Network {
                     if let Some(r) = r {
                         // every rule change waits to be kept; with systemd-run a timer also undoes
                         // it by itself if this session is cut off
-                        return Act::Confirm(manage::fw_plan(&r, false, crate::util::which("systemd-run")));
+                        return Act::plan(crate::sys::firewall::rule_plan(&ctx(sh), &self.data.fw, &r, false, crate::util::systemd_timer()));
                     }
                 }
                 _ => {}
@@ -665,19 +722,22 @@ impl View for Network {
         if tag == "rule_edit" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             let old = self.editing_rule.clone().ok_or("the rule being edited is gone")?;
-            let new = manage::fw_rule(&tool, get(0), get(1), get(2), get(3))?;
+            let _ = tool;
+            let c = ctx(sh);
+            let new = crate::sys::firewall::rule(&c, &self.data.fw, get(0), get(1), get(2), get(3))?;
             if new.text == old.text {
                 return Err("nothing changed".into());
             }
-            return Ok(Act::Confirm(manage::fw_replace_plan(&old, &new, crate::util::which("systemd-run"))));
+            return crate::sys::firewall::replace_plan(&c, &self.data.fw, &old, &new, crate::util::systemd_timer()).map(Act::Confirm);
         }
         if tag == "rule" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
-            let r = manage::fw_rule(&tool, get(0), get(1), get(2), get(3))?;
+            let c = ctx(sh);
+            let r = crate::sys::firewall::rule(&c, &self.data.fw, get(0), get(1), get(2), get(3))?;
             if self.data.rules.as_ref().is_ok_and(|(_, v)| v.iter().any(|x| x.text == r.text)) {
                 return Err(format!("{tool} already has {}", r.text));
             }
-            return Ok(Act::Confirm(manage::fw_plan(&r, true, crate::util::which("systemd-run"))));
+            return crate::sys::firewall::rule_plan(&c, &self.data.fw, &r, true, crate::util::systemd_timer()).map(Act::Confirm);
         }
         let cfg = Cfg::parse(get(0), get(1), get(2), get(3), get(4))?;
         let i = self.net.get(&self.target).cloned().ok_or_else(|| format!("{} is gone", self.target))?;
@@ -693,7 +753,8 @@ impl View for Network {
     /// The editor closed: the resolver settings are written and checked like any configuration
     /// file; an interface's file goes through its tool (with the keep timer when it matters).
     fn edited(&mut self, path: &str, content: String, existed: bool, sh: &Shared) -> Act {
-        if path == "/etc/resolv.conf" || path.starts_with("/etc/systemd/resolved.conf") {
+        let firewall = path.contains("nftables") || path.contains("iptables");
+        if firewall || path == "/etc/resolv.conf" || path.starts_with("/etc/systemd/resolved.conf") {
             return Act::Confirm(crate::sys::confedit::plan(path, &content, existed));
         }
         let Some(i) = self.net.get(&self.target).cloned() else { return Act::warn(format!("{} is gone", self.target)) };
@@ -748,7 +809,7 @@ impl View for Network {
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
             5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
-            TRAFFIC => vec![Chip::button("⤵ Connections (Enter)", KeyCode::Enter)],
+            TRAFFIC => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
             _ => Vec::new(),
         }
     }
@@ -770,9 +831,23 @@ impl View for Network {
         match self.sub {
             0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down")],
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
+            4 => {
+                let mut h = Vec::new();
+                if self.data.fw.manager == crate::sys::firewall::Manager::None {
+                    h.push(("s", "set up a firewall"));
+                }
+                if matches!(self.data.fw.manager, crate::sys::firewall::Manager::Nftables | crate::sys::firewall::Manager::Iptables) {
+                    h.push(("e", "edit the ruleset file"));
+                }
+                h
+            }
             5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete")],
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
-            TRAFFIC => vec![("Enter", "its connections")],
+            TRAFFIC => {
+                let mut h = vec![("Enter", "everything about it"), ("o", "its connections")];
+                h.extend(crate::views::procpop::hints());
+                h
+            }
             TOOLS => vec![("f", "run a tool")],
             PROCS => self.ptree.as_ref().map(|t| t.hints()).unwrap_or_default(),
             _ => vec![],

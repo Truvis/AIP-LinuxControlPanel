@@ -577,27 +577,16 @@ pub fn firewalld_rules(ports: &str, services: &str, rich: &str) -> Vec<Rule> {
     out
 }
 
-/// The rules added to the firewall in use (ufw first, then firewalld's default zone), with the
-/// tool's name.
+/// The rules added to the firewall in charge, with the tool's name (see sys::firewall::rules):
+/// ufw's or firewalld's, or the ones ctrlpanel added to raw nftables or iptables.
 pub fn fw_rules(ctx: &Ctx) -> Result<(String, Vec<Rule>), String> {
-    if ctx.have("ufw") {
-        let o = ctx.cmd(&["ufw", "show", "added"]);
-        return if o.ok() { Ok(("ufw".into(), ufw_rules(&o.out))) } else { Err(o.reason()) };
-    }
-    if ctx.have("firewall-cmd") {
-        let p = ctx.cmd(&["firewall-cmd", "--list-ports"]);
-        if !p.ok() {
-            return Err(p.reason());
-        }
-        return Ok(("firewalld".into(), firewalld_rules(&p.out, &ctx.cmd(&["firewall-cmd", "--list-services"]).out, &ctx.cmd(&["firewall-cmd", "--list-rich-rules"]).out)));
-    }
-    Err("no ufw or firewalld here".into())
+    crate::sys::firewall::rules(ctx, &crate::sys::firewall::state(ctx))
 }
 
-/// The rule for `action` (allow, deny, reject, limit) on `port` (a number, a range like
-/// 6000:6007, or a service name), `proto` (tcp, udp or any) and `from` (any, an address or a
-/// network).
-pub fn fw_rule(tool: &str, action: &str, port: &str, proto: &str, from: &str) -> Result<Rule, String> {
+/// A rule's fields checked and normalized: the action in lower case, the port (a number, a range
+/// written low:high, or a service name), the protocol (tcp, udp or any), the source (empty for
+/// any; an address or a network), and whether the port is a service name.
+pub fn fw_check(action: &str, port: &str, proto: &str, from: &str) -> Result<(String, String, String, String, bool), String> {
     let action = action.trim().to_ascii_lowercase();
     let port = port.trim();
     let proto = match proto.trim().to_ascii_lowercase().as_str() {
@@ -620,6 +609,15 @@ pub fn fw_rule(tool: &str, action: &str, port: &str, proto: &str, from: &str) ->
     if port.contains(':') && proto == "any" {
         return Err("a port range needs a protocol (tcp or udp)".into());
     }
+    Ok((action, port.to_string(), proto, from, service))
+}
+
+/// The rule for `action` (allow, deny, reject, limit) on `port` (a number, a range like
+/// 6000:6007, or a service name), `proto` (tcp, udp or any) and `from` (any, an address or a
+/// network).
+pub fn fw_rule(tool: &str, action: &str, port: &str, proto: &str, from: &str) -> Result<Rule, String> {
+    let (action, port, proto, from, service) = fw_check(action, port, proto, from)?;
+    let port = port.as_str();
     match tool {
         "ufw" => {
             if !matches!(action.as_str(), "allow" | "deny" | "reject" | "limit") {

@@ -9,7 +9,6 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::distro::{firewall_tool, Family};
 use crate::sys::proc;
 use crate::util::{read, read_trim, run, sanitize, sanitize_lines};
 
@@ -266,47 +265,6 @@ pub fn sockets(listening_only: bool) -> Vec<Listener> {
     v
 }
 
-/// The firewall front-end in use and its status as text lines, for the Firewall tab.
-pub fn firewall(family: Family) -> (String, Vec<String>) {
-    match firewall_tool(family) {
-        Some("ufw") => {
-            let o = run(&["ufw", "status", "verbose"]);
-            ("ufw".into(), if o.ok() { sanitize_lines(&o.out) } else { vec![o.reason()] })
-        }
-        Some("firewall-cmd") => {
-            let state = run(&["firewall-cmd", "--state"]);
-            let mut lines = vec![format!("state: {}", sanitize(state.out.trim()).if_empty(&state.reason()))];
-            if state.ok() {
-                lines.extend(sanitize_lines(&run(&["firewall-cmd", "--list-all"]).out));
-            }
-            ("firewalld".into(), lines)
-        }
-        Some(_) => {
-            let o = run(&["nft", "list", "ruleset"]);
-            if !o.ok() {
-                return ("nftables".into(), vec![o.reason()]);
-            }
-            // A rough rule count: lines that start with a keyword and don't open a block.
-            let rules = o.out.lines().filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_lowercase()) && !l.contains('{')).count();
-            let mut lines = vec![format!("{} tables, about {rules} rules", o.out.matches("table ").count())];
-            lines.extend(o.out.lines().take(200).map(sanitize));
-            ("nftables".into(), lines)
-        }
-        None => ("none".into(), vec!["no firewall front-end found (ufw, firewalld or nft)".into()]),
-    }
-}
-
-/// `s.if_empty(other)`: the string, or `other` when it is empty.
-trait IfEmpty {
-    /// The string, or `other` when it is empty.
-    fn if_empty(self, other: &str) -> String;
-}
-
-impl IfEmpty for String {
-    fn if_empty(self, other: &str) -> String {
-        if self.is_empty() { other.to_string() } else { self }
-    }
-}
 
 /// Per-interface rx/tx byte totals, for throughput deltas.
 pub fn counters() -> HashMap<String, (u64, u64)> {

@@ -216,7 +216,7 @@ const ND_DIRS: [&str; 4] = ["/etc/systemd/network", "/run/systemd/network", "/us
 
 /// Who configures each of `names` (the kernel's interfaces) and how.
 pub fn discover(ctx: &Ctx, names: &[String]) -> Net {
-    let mut net = Net { systemd: ctx.have("systemd-run"), ..Default::default() };
+    let mut net = Net { systemd: ctx.have("systemd-run") && (ctx.is_fake() || std::path::Path::new("/run/systemd/system").is_dir()), ..Default::default() };
     let nm = nm_state(ctx);
     let nd = networkd_state(ctx);
     let netplan = netplan_files(ctx);

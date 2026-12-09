@@ -176,17 +176,6 @@ fn ships(t: Trust) -> &'static str {
     }
 }
 
-/// Load (or unload) a module now with modprobe; the undo does the opposite. Not kept across a
-/// reboot: blocking (b) or Startup's boot modules do that.
-fn module_plan(name: &str, load: bool) -> crate::engine::Plan {
-    use crate::engine::{Plan, Step};
-    let (on, off) = (vec!["modprobe".to_string(), name.to_string()], vec!["modprobe".to_string(), "-r".to_string(), name.to_string()]);
-    let mut p = Plan::new(format!("{} kernel module {name}", if load { "Load" } else { "Unload" }), "kernel");
-    p.steps.push(if load { Step::Run { argv: on, undo: Some(off) } } else { Step::Run { argv: off, undo: Some(on) } });
-    p.notes.push("for now only: after a reboot the module loads (or not) as before".into());
-    p
-}
-
 /// The first column for a finding: ALERT in red, review in yellow, nothing for information.
 fn level_cell(l: Level) -> (String, Color) {
     match l {
@@ -672,13 +661,13 @@ impl View for Kernel {
                 if used > 0 {
                     return Act::warn(format!("{name} is in use ({used} references): unload what uses it first"));
                 }
-                Act::Confirm(module_plan(&name, false))
+                Act::plan(crate::sys::modules::load_plan(&name, false))
             }
             KeyCode::Char('l') if self.sub == COULD => match self.selected_module() {
                 Some(m) if m.state == "built in" => Act::info(format!("{} is built into the kernel: always there", m.name)),
                 Some(m) if m.state == "loaded" => Act::info(format!("{} is loaded already", m.name)),
                 Some(m) if m.state == "blocked" || m.state == "blacklisted" => Act::warn(format!("{} is {} ({}): unblock it first", m.name, m.state, m.by)),
-                Some(m) => Act::Confirm(module_plan(&m.name.clone(), true)),
+                Some(m) => Act::plan(crate::sys::modules::load_plan(&m.name.clone(), true)),
                 None => Act::info("select a module row to load it"),
             },
             code => {

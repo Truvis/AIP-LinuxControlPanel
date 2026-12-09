@@ -9,6 +9,26 @@ use std::fs;
 
 use crate::util::{read, read_trim, sanitize};
 
+/// The plan that sends `sig` (named `name`, such as SIGTERM) to process `pid`, whose command is
+/// `comm` and which started `start` clock ticks after boot: the engine checks the PID still names
+/// that process, not a new one that reused the number, before it signals. PID 1 and ctrlpanel
+/// itself are refused: signalling init can bring the system down, and signalling the panel ends
+/// it mid-change.
+pub fn signal_plan(pid: i32, comm: &str, start: u64, sig: i32, name: &str) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return Err("refusing to signal PID 1 or ctrlpanel itself".into());
+    }
+    let mut plan = Plan::new(format!("Send {name} to process {pid}"), "processes").step(Step::Signal { pid, sig, label: crate::util::ellipsize(comm, 60), start });
+    if sig == libc::SIGKILL {
+        plan.notes.push("SIGKILL can't be caught: the process gets no chance to save state or clean up".into());
+    }
+    if sig == libc::SIGSTOP {
+        plan.notes.push("the process is frozen until it gets SIGCONT (c in Processes); a stopped service looks hung to its clients".into());
+    }
+    Ok(plan)
+}
+
 /// Clock ticks per second (usually 100), the unit of the CPU times in /proc. At least 1, so
 /// it is safe to divide by.
 pub fn clk_tck() -> u64 {

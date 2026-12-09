@@ -115,6 +115,20 @@ pub fn handling(path: &str, have: impl Fn(&str) -> bool) -> Handling {
         h.note = "read at every lookup, so it applies at once (where nsswitch.conf lists files first, as usual)".into();
     } else if is("/etc/issue") || is("/etc/issue.net") || is("/etc/motd") {
         h.note = "shown at the next login (issue on consoles before it; issue.net over SSH only when sshd's Banner names it; motd after it)".into();
+    } else if is("/etc/nftables.conf") || is("/etc/sysconfig/nftables.conf") || under("/etc/nftables.d/") || under("/etc/nftables/") {
+        // the main configuration is what nftables.service loads, included files with it
+        let main = if is("/etc/sysconfig/nftables.conf") || under("/etc/nftables/") { "/etc/sysconfig/nftables.conf" } else { "/etc/nftables.conf" };
+        check(&mut h, "nft", v(&["nft", "-c", "-f", main]), "nft -c -f (a check that loads nothing)");
+        h.mode = 0o600;
+        h.note.push_str(&format!("; not applied now, so a mistake can't lock you out: systemctl restart nftables (or nft -f {main}) loads it"));
+    } else if is("/etc/iptables/rules.v4") || is("/etc/iptables/iptables.rules") || is("/etc/sysconfig/iptables") {
+        check(&mut h, "iptables-restore", v(&["iptables-restore", "--test", path]), "iptables-restore --test");
+        h.mode = 0o600;
+        h.note.push_str("; not applied now, so a mistake can't lock you out: it loads at boot, or with iptables-restore");
+    } else if is("/etc/iptables/rules.v6") || is("/etc/iptables/ip6tables.rules") || is("/etc/sysconfig/ip6tables") {
+        check(&mut h, "ip6tables-restore", v(&["ip6tables-restore", "--test", path]), "ip6tables-restore --test");
+        h.mode = 0o600;
+        h.note.push_str("; not applied now, so a mistake can't lock you out: it loads at boot, or with ip6tables-restore");
     } else if is("/etc/crontab") || under("/etc/cron.d/") {
         h.note = "cron rereads changed files by itself".into();
     } else {

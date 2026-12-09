@@ -72,6 +72,10 @@ pub struct Fw {
     pub default_in: String,
     /// Rules for incoming traffic: (what, ports, protocol or "" for both, allow, from).
     pub rules: Vec<FwRule>,
+    /// The firewall's state in one line, from the loaded rules (sys::firewall::State::summary).
+    pub summary: String,
+    /// What needs attention (two managers, rules lost at reboot, Docker bypassing ufw...).
+    pub warnings: Vec<String>,
 }
 
 /// One incoming rule.
@@ -178,16 +182,19 @@ fn firewalld_service_ports(name: &str) -> Vec<(u16, u16, String)> {
 
 /// The firewall as this machine runs it.
 pub fn firewall_now(family: Family) -> Fw {
-    let (tool, _) = sys::net::firewall(family);
-    match tool.as_str() {
-        "ufw" => parse_ufw(&crate::util::run(&["ufw", "status", "verbose"]).out),
-        "firewalld" => {
-            let ok = crate::util::run(&["firewall-cmd", "--state"]).ok();
-            parse_firewalld(ok, &crate::util::run(&["firewall-cmd", "--list-all"]).out, &firewalld_service_ports)
-        }
-        "nftables" => Fw { tool: "nftables".into(), active: Some(true), ..Fw::default() },
-        _ => Fw { tool: "none".into(), active: Some(false), ..Fw::default() },
-    }
+    use sys::firewall::Manager;
+    let ctx = Ctx::system(family);
+    let st = sys::firewall::state(&ctx);
+    let mut fw = match st.manager {
+        Manager::Ufw => parse_ufw(&ctx.cmd(&["ufw", "status", "verbose"]).out),
+        Manager::Firewalld => parse_firewalld(true, &ctx.cmd(&["firewall-cmd", "--list-all"]).out, &firewalld_service_ports),
+        // a hand-written ruleset: its default is known, its rules aren't read port by port
+        m @ (Manager::Nftables | Manager::Iptables) => Fw { tool: m.tool().into(), active: Some(true), default_in: if st.v4 { "drop".into() } else { "accept".into() }, ..Fw::default() },
+        Manager::None => Fw { tool: "none".into(), active: Some(false), ..Fw::default() },
+    };
+    fw.summary = st.summary();
+    fw.warnings = st.warnings.clone();
+    fw
 }
 
 /// What happens to traffic from other hosts to `port`/`proto`, and whether it gets in.
@@ -195,8 +202,8 @@ pub fn verdict(fw: &Fw, port: u16, proto: &str) -> (String, bool) {
     if fw.tool == "none" || fw.active == Some(false) {
         return ("open: no active firewall".into(), true);
     }
-    if fw.tool == "nftables" {
-        return ("unknown: plain nftables rules (read them in Network > Firewall)".into(), true);
+    if fw.tool == "nftables" || fw.tool == "iptables" {
+        return (format!("unknown: {} rules of your own (read them in Network > Firewall)", fw.tool), true);
     }
     let base = proto.trim_end_matches('6');
     if let Some(r) = fw.rules.iter().find(|r| r.ports.iter().any(|(a, b)| (*a..=*b).contains(&port)) && (r.proto.is_empty() || r.proto == base)) {
@@ -378,8 +385,14 @@ fn security_section(a: &Audit) -> String {
 /// The firewall, the traffic path drawn, and every listening port with whether other hosts reach it.
 fn firewall_section(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
     let mut s = String::from("## Firewall and exposure\n\n");
-    if fw.tool == "nftables" {
-        s.push_str("> Plain nftables rules: ctrlpanel doesn't interpret the ruleset, so whether each port below is reachable is shown as unknown. `nft list ruleset` (Network > Firewall) has the rules.\n\n");
+    if !fw.summary.is_empty() {
+        let _ = writeln!(s, "**{}**\n", cell(&fw.summary));
+    }
+    for w in &fw.warnings {
+        let _ = writeln!(s, "> {}\n", cell(w));
+    }
+    if fw.tool == "nftables" || fw.tool == "iptables" {
+        let _ = writeln!(s, "> A hand-written {} ruleset: ctrlpanel judges it by what drops by default, not rule by rule, so whether each port below is reachable is shown as unknown. Network > Firewall shows the rules.\n", fw.tool);
     }
     let _ = writeln!(
         s,

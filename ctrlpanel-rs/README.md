@@ -30,7 +30,7 @@ terminal escape sequences before it is drawn.
 | 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries, edit the unit or an override drop-in, set resource limits (memory, CPU quota, tasks, nice, open files) as a drop-in (`L`) |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
-| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture), and Enter drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
+| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
@@ -183,6 +183,12 @@ ctrlpanel report [SECTION]                  a Markdown report: the full snapshot
                                             firewall, network, users, services, packages, storage,
                                             certificates, modules or tuning (Mermaid diagrams, usage bars)
 ctrlpanel report process PID                everything about one process for an incident (E in the panel)
+ctrlpanel system [hostname|timezone|ntp|locale|keymap|restart-services ...]   the Dashboard's settings
+ctrlpanel proc PID | proc signal PID SIGNAL | proc set PID KEY VALUE...  a process, as in Processes
+ctrlpanel service start|stop|restart UNIT   a unit now (start and stop roll back)
+ctrlpanel pkg refresh | pkg upgrade [security]   package metadata and upgrades
+ctrlpanel modules load|unload MODULE        a module now (modprobe)
+ctrlpanel fw status [--json] | fw setup    is there a firewall (from the loaded rules), who runs it; turn one on
 ctrlpanel tune [--json]                     kernel settings: now, default, at boot (disk settings per disk)
 ctrlpanel tune suggest [--json]             suggestions for this machine, with evidence and source
 ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change
@@ -273,8 +279,9 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles. The
 sidebar is a tree: the current section lists its sub-sections under it (click one, or `v` steps).
-`←` moves the keyboard to the sidebar, where `↑`/`↓` walk the sections and sub-sections (each opens
-as you land on it) and `→` or Enter go back into the section (an app's section keeps its tabs on
+The keyboard starts in the sidebar, where `↑`/`↓` change the section (each opens as you land on
+it; sub-sections are a click away, or `v` inside the section), `→` or Enter go into the section,
+any other key acts in the section, and `←` comes back to the sidebar (an app's section keeps its tabs on
 top: `←` `→` step through them first). In a section, `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End move
 (mouse wheel too; a click or a drag on a scrollbar moves there), a click selects a row (the key bar at the bottom names it, ▸ NAME, and
 lists every action for it) and a double click (or Enter) opens it: its details
@@ -331,8 +338,8 @@ shows only changed ones. Suggestions: Enter previews one, `a` applies all in one
 why and whose advice. `b` (any tab) sizes TCP buffers for a link from its speed and round-trip
 time, using ESnet's cases. Profiles: Enter applies one, `n` saves the current values as a profile
 (`/etc/ctrlpanel/profiles/NAME.conf`, lines of `setting = value`), `e` edits a saved one, `x`
-deletes it, `i` lists its values against the current ones. In Network › Traffic: Enter drills
-into a process's connections, Esc goes back; rates need two samples (a second).
+deletes it, `i` lists its values against the current ones. In Network › Traffic: Enter opens the
+process popup, `o` drills into a process's connections, Esc goes back; rates need two samples (a second).
 In Kernel › Modules: Enter says why a module got its verdict and what uses it; the group chips
 (with counts) show All, ⚠ Check (hidden, rootkit names, unknown files, odd taint), Third-party,
 With Linux or Idle (`a` `n` `t` `k` `i`, or `f` steps through them); the USE column says whether
@@ -347,8 +354,7 @@ on any module without the intree mark that kbuild gives everything built inside 
 tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
 `/etc/ld.so.preload` off. In an app's Processes view: its process tree (every process in its units'
 cgroups) with CPU, memory, threads, storage reads and writes per second, open files and sockets,
-live; Enter shows everything about one (internals and the raw /proc status, limits, io, wchan, stat
-and memory-map summary); `x` `K` `H` signal it. Kernel › Modules also shows when each module's file
+live; Enter opens the process popup (as in Processes); `x` `K` `H` `z` signal it, `p` its priority. Kernel › Modules also shows when each module's file
 arrived on disk (its change time) and when its package was installed, and flags a packaged file
 that changed afterwards; Kernel › sysctl says what each key does (636 keys, written for ctrlpanel
 from the kernel documentation, with the page). In an app's Config view: Enter shows a file, `e` edits it, `n` adds a
@@ -365,8 +371,13 @@ is deleted and the new one added as one change, kept or rolled back together) an
 deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`
 removes one, `e` edits the file, `m` mounts or unmounts. In Packages: `f` searches, `i`
 installs, `x` removes.
-In Processes › Tree (and Network › Processes, and an app's Processes): Enter shows everything
-about a process, `space` folds a branch, `[` and `]` fold and unfold all, `t` shows kernel
+A process opens the same popup wherever it is listed (Processes' three tabs, Network › Traffic
+and Processes, an app's Processes; Enter or a double click): its signs, network use, chain of
+parents, storage I/O, internals, scheduling and limits and raw /proc files, with one set of
+buttons the panel itself acts on, so they work from any section: `E` export it all, `p` priority,
+CPUs and limits, `x` TERM, `K` KILL, `H` HUP, `z`/`c` freeze and resume, `s` any signal (the same
+keys on a process row). In Processes › Tree (and Network › Processes, and an app's Processes):
+`space` folds a branch, `[` and `]` fold and unfold all, `t` shows kernel
 threads. In Storage › Disks: `t` a new partition table, `n` a new partition, `f` format, `m`
 mount, `u` unmount, `d` delete, `r` read again. In Network › Tools: `f` runs a tool; in Routes &
 DNS, `h` edits /etc/hosts. In Services: `L` sets resource limits. In Users › Login environment:

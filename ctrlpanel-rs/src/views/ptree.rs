@@ -12,7 +12,6 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
-use ratatui::text::{Line, Span};
 
 use crate::app::{Act, Loader};
 use crate::sys::preload::Level;
@@ -195,8 +194,9 @@ impl ProcTree {
     }
 
     /// Space folds or unfolds the selected subtree; [ folds every process with children, ]
-    /// unfolds all; t shows or hides kernel threads; Enter opens the selected process. Other keys
-    /// are the caller's (None).
+    /// unfolds all; t shows or hides kernel threads; Enter opens the process popup, and its
+    /// action keys (E, p, x, K, H, z, c, s) act on the selected process. Other keys are the
+    /// caller's (None).
     pub fn key(&mut self, k: KeyEvent) -> Option<Act> {
         if self.table.nav(k.code) {
             return Some(Act::None);
@@ -227,66 +227,14 @@ impl ProcTree {
                 self.rebuild();
                 Some(Act::info(if self.kernel { "kernel threads shown" } else { "kernel threads hidden" }))
             }
-            KeyCode::Enter => {
-                let pid = self.selected_pid()?;
-                Some(self.detail(pid))
+            // the process popup, the same from every section (views::procpop)
+            KeyCode::Enter => Some(Act::Process(self.selected_pid()?)),
+            // its actions (export, priority, signals), which the panel does
+            code => {
+                let r = self.selected_pid().and_then(|pid| self.sample_of(pid).map(|s| crate::views::procpop::ProcRef { pid, start: s.start, comm: s.cmd.clone() }));
+                crate::views::procpop::key(code, r)
             }
-            KeyCode::Char('E') => {
-                let pid = self.selected_pid()?;
-                Some(export(pid, self.sample_of(pid).map(|s| s.start)))
-            }
-            _ => None,
         }
-    }
-
-    /// Everything about one process: its signs, network use, the details the Processes
-    /// section shows, then its raw /proc files.
-    pub fn detail(&self, pid: i32) -> Act {
-        let mut lines = Vec::new();
-        if let Some(v) = self.signs.get(&pid) {
-            lines.push(heading("Signs"));
-            for x in v {
-                let (l, c) = match x.level {
-                    Level::Alert => ("ALERT ", RED),
-                    Level::Review => ("review", YELLOW),
-                    Level::Info => ("note  ", DIM),
-                };
-                lines.push(Line::from(vec![Span::styled(format!("  {l} "), fg(c)), Span::styled(format!("{}{}", x.what, if x.attack.is_empty() { String::new() } else { format!("  [{}]", x.attack) }), fg(FG))]));
-            }
-            lines.push(Line::from(""));
-        }
-        if let Some(n) = self.net.get(&pid) {
-            lines.push(heading("Network"));
-            lines.push(kv("Listens on", n.listen.join(", "), GREEN));
-            lines.push(kv("Connections", n.conns.to_string(), FG));
-            lines.push(kv("Talks to", n.remote.join(", "), PURPLE));
-            lines.push(Line::from(""));
-        }
-        // its place in the tree: the chain of parents up to the root
-        let by_pid: HashMap<i32, &Sample> = self.tracker.rows.iter().map(|r| (r.s.pid, &r.s)).collect();
-        let mut chain = Vec::new();
-        let mut at = pid;
-        while let Some(s) = by_pid.get(&at) {
-            chain.push(format!("{} ({})", s.comm, s.pid));
-            if s.ppid == at || chain.len() > 64 {
-                break;
-            }
-            at = s.ppid;
-        }
-        if chain.len() > 1 {
-            chain.reverse();
-            lines.push(heading("Started by"));
-            lines.push(Line::from(Span::styled(format!("  {}", chain.join("  →  ")), fg(FG))));
-            lines.push(Line::from(""));
-        }
-        lines.extend(crate::views::processes::detail_lines(pid));
-        for (h, body) in crate::sys::proctree::raw(pid) {
-            lines.push(Line::from(""));
-            lines.push(heading(&h));
-            lines.extend(body.into_iter().map(|l| Line::from(Span::styled(format!("  {l}"), fg(FG)))));
-        }
-        let comm = by_pid.get(&pid).map(|s| s.comm.clone()).unwrap_or_default();
-        Act::Detail(format!("{comm} (process {pid})"), lines)
     }
 
     /// Fold and kernel-thread toggles for the toolbar.
@@ -296,7 +244,9 @@ impl ProcTree {
 
     /// The keys, for the bar.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "everything about it"), ("E", "export it all"), ("space", "fold"), ("[ ]", "fold, unfold all"), ("t", "kernel threads")]
+        let mut h = vec![("Enter", "everything about it"), ("space", "fold"), ("[ ]", "fold, unfold all"), ("t", "kernel threads")];
+        h.extend(crate::views::procpop::hints());
+        h
     }
 }
 

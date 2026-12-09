@@ -13,7 +13,6 @@ use ratatui::style::Color;
 use ratatui::text::Line;
 
 use crate::app::{Act, Field, Loader, Shared, View};
-use crate::engine::{Plan, Step};
 use crate::sys::startup::{self, UnitAction, UnitFile};
 use crate::sys::systemd::{self, Timer, Unit};
 use crate::ui::*;
@@ -137,19 +136,7 @@ impl Services {
             };
             return Act::plan(startup::unit_plan(&crate::fsys::Root::default(), &uf, if verb == "enable" { UnitAction::Enable } else { UnitAction::Disable }));
         }
-        let step = match verb {
-            "start" => Step::run_undo(&["systemctl", "start", &u], &["systemctl", "stop", &u]),
-            "stop" => Step::run_undo(&["systemctl", "stop", &u], &["systemctl", "start", &u]),
-            _ => Step::run(&["systemctl", "restart", &u]),
-        };
-        let mut plan = Plan::new(format!("{} {u}", capitalize(verb)), "services").step(step);
-        if (verb == "stop" || verb == "restart") && (u.starts_with("ssh") || u.starts_with("sshd")) {
-            plan.notes.push("this is the SSH server: open sessions usually survive, but new logins fail while it is stopped".into());
-        }
-        if verb == "stop" && matches!(u.as_str(), "systemd-journald.service" | "dbus.service" | "systemd-logind.service") {
-            plan.notes.push("core system service: stopping it can break logins or logging".into());
-        }
-        Act::Confirm(plan)
+        Act::plan(systemd::unit_action_plan(verb, &u))
     }
 }
 
@@ -197,12 +184,6 @@ impl Services {
         // a copy in /etc takes the vendor file's place; a package update no longer changes it
         Act::Edit { path: format!("/etc/systemd/system/{u}"), initial: Some(vendor) }
     }
-}
-
-/// The word with its first letter in upper case.
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
 impl View for Services {
