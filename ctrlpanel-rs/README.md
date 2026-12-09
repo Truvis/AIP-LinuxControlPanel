@@ -1122,7 +1122,17 @@ interfaces come from sysfs and getifaddrs.
     the empty conf.d, rollbacks, a restart that fails on a bad value (undone, and the service up
     again), paths outside the app and private keys refused. sshd's guard: kept within the window,
     then with ctrlpanel killed before confirming, after which the timer put the old file back on
-    its own.
+    its own. It now runs on every family, with nginx, HAProxy and the OpenSSH server running:
+    Debian 12 and Ubuntu 22.04 (31 checks), Fedora 41 and AlmaLinux 9.9 (30), Arch (31). It found
+    two things on the way:
+    - On RHEL 9 and Fedora, nginx's files were listed as "local", not the package's, and their
+      changes unknown: they belong to nginx-core (which has /usr/sbin/nginx), while the unit is
+      the nginx metapackage's and /etc/nginx is nginx-filesystem's. The packages with an app's
+      programs now count too, where they are named for the app (so a unit running /bin/sh
+      doesn't bring in bash's files).
+    - A new file nginx doesn't include was written, passed `nginx -t`, was reloaded, and changed
+      nothing (Arch's nginx.conf includes no conf.d). The preview now says so, from the include
+      lines of `nginx -T`, and suggests the include to add.
   - `tests/e2e/e2e-manage.sh`: 47 checks. An account added with groups, sudo, shell and full
     name (locked until a password is set), its groups and shell changed and rolled back,
     deleted (home kept) and brought back with the same UID and byte-identical account files;

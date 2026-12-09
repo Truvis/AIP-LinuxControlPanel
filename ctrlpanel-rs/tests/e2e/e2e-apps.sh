@@ -3,8 +3,10 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# Discovered apps on a real system (run as root in the Ubuntu 24.04 test container, with nginx
-# and haproxy installed): discovery, configuration checks, edits through a scripted "editor",
+# Discovered apps on a real system, as root on any supported family booted with systemd, with
+# nginx, haproxy and the OpenSSH server installed and running (first run in the Ubuntu 24.04
+# test container; also on Debian 12, Ubuntu 22.04, Fedora 41, AlmaLinux 9.9 and Arch): discovery,
+# configuration checks, edits through a scripted "editor",
 # a check that fails, a reload that fails, a new file, rollbacks, and the sshd lockout guard
 # both kept and abandoned (the guard timer puts the file back after 180 s). About 4 minutes.
 # The binary under test, the counters, and check NAME CONDITION (the condition is a shell
@@ -13,7 +15,7 @@ C=${1:-/work/ctrlpanel}
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1"; }
-check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; return 1; fi; }
 # Two stand-in editors: sub replaces $ED_FROM with $ED_TO, add appends $ED_LINE. ctrlpanel
 # runs $EDITOR on a temporary copy, so the edits happen without a person.
 T=$(mktemp -d)
@@ -59,22 +61,36 @@ EOF
 systemctl daemon-reload
 systemctl enable --now demoapp.service >/dev/null 2>&1
 
+# nginx's shipped worker_connections (768 on Debian and Ubuntu, 1024 elsewhere), and whether
+# sshd is socket-activated (Ubuntu 22.10 on)
+WC=$(grep -o 'worker_connections *[0-9]*' /etc/nginx/nginx.conf | head -1)
+SOCKET=no; systemctl is-enabled --quiet ssh.socket 2>/dev/null && SOCKET=yes
 list=$($C apps)
 check "nginx discovered, running, with its check" 'echo "$list" | grep -E "^nginx .*running.*check: nginx -t"'
 check "haproxy discovered" 'echo "$list" | grep -q "^haproxy"'
-check "socket-activated sshd is 'on demand'" 'echo "$list" | grep -E "^sshd .*on demand"'
+if [ $SOCKET = yes ]; then
+    check "socket-activated sshd is 'on demand'" 'echo "$list" | grep -E "^sshd .*on demand"'
+else
+    check "sshd discovered, running" 'echo "$list" | grep -E "^sshd .*running"'
+fi
 check "an unpackaged local service is an app" 'echo "$list" | grep -q "^demoapp"'
 check "plumbing is left out" '! echo "$list" | grep -qE "^(systemd|dbus)"'
 show=$($C apps show nginx)
 check "nginx listens on port 80" 'echo "$show" | grep -q "listening: tcp 0.0.0.0:80"'
 check "nginx.conf comes from the package" 'echo "$show" | grep -qE "package +/etc/nginx/nginx.conf"'
-check "sites-enabled link shown with its target" 'echo "$show" | grep -q "sites-enabled/default -> /etc/nginx/sites-available/default"'
-check "sshd listens through its socket" '$C apps show sshd | grep -q "ssh.socket"'
+if [ -L /etc/nginx/sites-enabled/default ]; then
+    check "sites-enabled link shown with its target" 'echo "$show" | grep -q "sites-enabled/default -> /etc/nginx/sites-available/default"'
+fi
+if [ $SOCKET = yes ]; then
+    check "sshd listens through its socket" '$C apps show sshd | grep -q "ssh.socket"'
+else
+    check "sshd listens on port 22" '$C apps show sshd | grep -q "listening: tcp 0.0.0.0:22"'
+fi
 check "json parses" '$C apps --json | python3 -c "import json,sys; assert any(a[\"id\"]==\"nginx\" for a in json.load(sys.stdin))"'
 check "configuration check passes" '$C apps check haproxy >/dev/null'
 
 # a good edit: checked with nginx -t, reloaded, recorded
-ED_FROM="worker_connections 768" ED_TO="worker_connections 512" EDITOR="$T/sub" $C apps edit nginx /etc/nginx/nginx.conf --yes > "$T/out" 2>&1; rc=$?
+ED_FROM="$WC" ED_TO="worker_connections 512" EDITOR="$T/sub" $C apps edit nginx /etc/nginx/nginx.conf --yes > "$T/out" 2>&1; rc=$?
 check "edit applied" '[ $rc -eq 0 ] && grep -q "worker_connections 512" /etc/nginx/nginx.conf'
 check "preview showed the check and the reload" 'grep -q "nginx -t" "$T/out" && grep -q "systemctl reload nginx.service" "$T/out"'
 check "nginx runs with it" 'active nginx && nginx -T 2>/dev/null | grep -q "worker_connections 512"'
@@ -82,14 +98,29 @@ check "nginx runs with it" 'active nginx && nginx -T 2>/dev/null | grep -q "work
 ED_FROM="events {" ED_TO="events {{" EDITOR="$T/sub" $C apps edit nginx /etc/nginx/nginx.conf --yes > "$T/out" 2>&1; rc=$?
 check "bad edit refused (exit 1)" '[ $rc -eq 1 ] && grep -q "validation failed" "$T/out"'
 check "bad edit undone" 'grep -q "worker_connections 512" /etc/nginx/nginx.conf && ! grep -q "events {{" /etc/nginx/nginx.conf && active nginx'
-# a new file
+# a new file: where nginx includes conf.d (Debian, Ubuntu, the RHEL family), it is loaded. Arch's
+# nginx.conf includes no conf.d and Arch has none: a file there is refused (not nginx's); with the
+# directory made, it is written, and the preview says nginx won't read it
+MADE=no
+if ! nginx -T 2>/dev/null | grep -qE '^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf\.d/\*\.conf'; then
+    if [ ! -d /etc/nginx/conf.d ]; then
+        ED_LINE="gzip_comp_level 5;" EDITOR="$T/add" $C apps edit nginx /etc/nginx/conf.d/zz-e2e.conf --yes > "$T/out" 2>&1
+        check "a new file outside nginx's directories is refused" 'grep -q "isn.t one of nginx.s configuration files" "$T/out" && [ ! -e /etc/nginx/conf.d/zz-e2e.conf ]'
+        mkdir /etc/nginx/conf.d && MADE=yes
+    fi
+fi
 ED_LINE="gzip_comp_level 5;" EDITOR="$T/add" $C apps edit nginx /etc/nginx/conf.d/zz-e2e.conf --yes > "$T/out" 2>&1; rc=$?
-check "new file created and loaded" '[ $rc -eq 0 ] && nginx -T 2>/dev/null | grep -q "gzip_comp_level 5"'
+if nginx -T 2>/dev/null | grep -qE '^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf\.d/\*\.conf'; then
+    check "new file created and loaded" '[ $rc -eq 0 ] && nginx -T 2>/dev/null | grep -q "gzip_comp_level 5"'
+else
+    check "new file in a directory nginx doesn't include: created, with a warning" '[ $rc -eq 0 ] && [ -e /etc/nginx/conf.d/zz-e2e.conf ] && grep -q "nginx won.t read /etc/nginx/conf.d/zz-e2e.conf" "$T/out"'
+fi
 $C rollback latest --yes > /dev/null 2>&1
 check "rollback removes the new file" '[ ! -e /etc/nginx/conf.d/zz-e2e.conf ] && active nginx'
+[ $MADE = yes ] && rmdir /etc/nginx/conf.d
 id=$($C history --json | python3 -c 'import json,sys; print(next(r["id"] for r in json.load(sys.stdin) if r["title"]=="Edit /etc/nginx/nginx.conf" and not r.get("rolled_back")))')
 $C rollback "$id" --yes > /dev/null 2>&1
-check "rollback of the edit restores the file and reloads" 'grep -q "worker_connections 768" /etc/nginx/nginx.conf && nginx -T 2>/dev/null | grep -q "worker_connections 768"'
+check "rollback of the edit restores the file and reloads" 'grep -q "$WC" /etc/nginx/nginx.conf && nginx -T 2>/dev/null | grep -q "$WC"'
 check "outside the app's files: refused" '! $C apps edit nginx /etc/passwd --yes 2>/dev/null'
 check "secrets: refused" '! EDITOR=true $C apps edit sshd /etc/ssh/ssh_host_ed25519_key --yes 2>/dev/null'
 
@@ -102,8 +133,8 @@ check "good edit restarts it" '[ $rc -eq 0 ] && grep -q "extra=1" /etc/demoapp/d
 
 # sshd: kept within the window
 echo keep | ED_FROM="#MaxAuthTries 6" ED_TO="MaxAuthTries 5" EDITOR="$T/sub" $C apps edit sshd /etc/ssh/sshd_config --yes > "$T/out" 2>&1; rc=$?
-check "sshd change kept" '[ $rc -eq 0 ] && grep -q "kept; the automatic revert is cancelled" "$T/out"'
-check "sshd -T reads it" 'sshd -T 2>/dev/null | grep -qx "maxauthtries 5"'
+check "sshd change kept" '[ $rc -eq 0 ] && grep -q "kept; the automatic revert is cancelled" "$T/out"' || sed 's/^/      /' "$T/out" | tail -12
+check "sshd -T reads it" 'sshd -T 2>/dev/null | grep -qix "maxauthtries 5"'
 check "no guard timer left" '[ -z "$(systemctl list-units --plain --no-legend "ctrlpanel-keep-*")" ]'
 check "history says kept" '$C history | grep "Edit /etc/ssh/sshd_config" | head -1 | grep -q "confirmed"'
 # sshd: the session drops before the change is kept; the guard timer undoes it
