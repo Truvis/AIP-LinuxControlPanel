@@ -225,6 +225,10 @@ complete -c ctrlpanel -n '__ctrlpanel_cmd modules idle' -l all -d 'Every loaded 
 complete -c ctrlpanel -n '__ctrlpanel_cmd modules idle' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a block -d 'Stop a module from loading'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a unblock -d 'Let a blocked module load again'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a tree -d 'What a module requires and what uses it'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a add -d 'Load a module now and/or at every boot'
+complete -c ctrlpanel -n '__ctrlpanel_cmd modules add' -l now -d 'Load it now'
+complete -c ctrlpanel -n '__ctrlpanel_cmd modules add' -l boot -d 'Load it at every boot'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 modules' -a 'load unload' -d 'Load or unload a module now'
 # modules from the full list whose state column says loaded, can (load) or blacklisted
 complete -c ctrlpanel -n '__ctrlpanel_at 2 modules block' -a '(command ctrlpanel modules --all 2>/dev/null | awk \'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }\')'

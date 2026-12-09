@@ -71,7 +71,7 @@ _ctrlpanel() {
             mac | container) [[ -z $sub ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
-            modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json) ;;
+            modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
@@ -341,7 +341,7 @@ _ctrlpanel() {
                 ;;
             modules)
                 if ((n == 1)); then
-                    cand=(idle block unblock load unload)
+                    cand=(idle block unblock load unload tree add)
                 elif ((n == 2)) && [[ $sub == block ]]; then
                     # modules from the full list whose state column says loaded, can (load) or blacklisted
                     mapfile -t cand < <(_ctrlpanel_run modules --all | awk 'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }')

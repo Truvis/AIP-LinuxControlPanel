@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
+# SPDX-License-Identifier: MIT
+"""Drive a QEMU guest over its serial console (a unix socket), for the tests that need a real
+kernel with modules (e2e-modules.sh, modules_ui.py): a container shares its host's kernel,
+which may have no module support at all. Works without KVM (TCG); Debian 12's nocloud image
+boots in about 40 seconds that way and logs root in without a password on the console.
+
+  vm.py boot NAME IMAGE [MEM]   start NAME from a fresh overlay of IMAGE, wait for the login prompt, log in as root
+  vm.py run NAME 'CMD' [TIMEOUT] run CMD as root in the guest, print its output, exit with its status
+  vm.py stop NAME                power the guest off
+
+  vm.py reboot NAME             reboot the guest and log in again (the overlay keeps its state)
+
+The work folder ($CTRLPANEL_WORK, the folder with ctrlpanel and the test scripts) is shared into
+the guest over 9p; `run` mounts it at /work. The overlay disk, the serial socket and QEMU's log
+go next to this script's state folder ($CTRLPANEL_VM_DIR, default ./vm).
+"""
+import os, re, socket, subprocess, sys, time
+
+HERE = os.path.abspath(os.environ.get("CTRLPANEL_VM_DIR", "vm"))
+WORK = os.path.abspath(os.environ.get("CTRLPANEL_WORK", "work"))
+os.makedirs(HERE, exist_ok=True)
+
+
+def sock_path(name):
+    return os.path.join(HERE, f"{name}.serial")
+
+
+def connect(name):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path(name))
+    s.settimeout(0.5)
+    return s
+
+
+def read_until(s, pattern, timeout):
+    buf = b""
+    end = time.time() + timeout
+    rx = re.compile(pattern)
+    while time.time() < end:
+        try:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if rx.search(buf.decode("utf-8", "replace")):
+                return buf.decode("utf-8", "replace")
+        except socket.timeout:
+            pass
+    raise TimeoutError(f"no match for {pattern!r} in {timeout}s; last output: {buf[-600:].decode('utf-8', 'replace')!r}")
+
+
+def boot(name, image, mem="2048"):
+    overlay = os.path.join(HERE, f"{name}.qcow2")
+    if os.path.exists(overlay):
+        os.remove(overlay)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", os.path.abspath(image), overlay, "8G"], check=True)
+    sp = sock_path(name)
+    if os.path.exists(sp):
+        os.remove(sp)
+    log = open(os.path.join(HERE, f"{name}.qemu.log"), "w")
+    subprocess.Popen(
+        ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "4", "-m", mem,
+         "-drive", f"file={overlay},if=virtio",
+         "-nic", "user,model=virtio-net-pci",
+         "-virtfs", f"local,path={WORK},mount_tag=work,security_model=none",
+         "-display", "none", "-monitor", "none",
+         "-serial", f"unix:{sp},server=on,wait=off",
+         "-pidfile", os.path.join(HERE, f"{name}.pid")],
+        stdout=log, stderr=log, start_new_session=True)
+    for _ in range(100):
+        if os.path.exists(sp):
+            break
+        time.sleep(0.2)
+    s = connect(name)
+    out = read_until(s, r"login: ?$", 900)
+    s.sendall(b"root\n")
+    read_until(s, r"# ?$", 120)
+    # no line wrapping or colour noise in what `run` reads
+    s.sendall(b"stty cols 400 rows 50 -echo; export TERM=dumb PAGER=cat SYSTEMD_PAGER=cat; dmesg -n 1\n")
+    time.sleep(1)
+    print(out.splitlines()[-3:] if out else "")
+    print("logged in")
+
+
+def run(name, cmd, timeout=600):
+    s = connect(name)
+    tag = f"CPEND{int(time.time() * 1000)}"
+    mount = "mountpoint -q /work || { mkdir -p /work; mount -t 9p -o trans=virtio,version=9p2000.L work /work; }"
+    s.sendall(f"{mount}; ( {cmd} ) 2>&1; echo {tag} $?\n".encode())
+    out = read_until(s, rf"{tag} (\d+)", timeout)
+    # the last sentinel with a status is the real one (an echoed command line has "$?")
+    m = list(re.finditer(rf"{tag} (\d+)", out))[-1]
+    body, code = out[:m.start()], int(m.group(1))
+    # drop the echoed command line if the terminal echoed it before -echo took effect
+    lines = [l for l in body.replace("\r", "").splitlines() if tag not in l and not l.startswith(mount[:20])]
+    print("\n".join(lines).strip("\n"))
+    return code
+
+
+def reboot(name):
+    """Reboot the guest and log in again (the overlay disk keeps its state)."""
+    s = connect(name)
+    s.sendall(b"systemctl reboot\n")
+    read_until(s, r"login: ?$", 900)
+    s.sendall(b"root\n")
+    read_until(s, r"# ?$", 120)
+    s.sendall(b"stty cols 400 rows 50 -echo; export TERM=dumb PAGER=cat SYSTEMD_PAGER=cat; dmesg -n 1\n")
+    time.sleep(1)
+    print("rebooted, logged in")
+
+
+def stop(name):
+    try:
+        s = connect(name)
+        s.sendall(b"systemctl poweroff\n")
+    except OSError:
+        pass
+    pid = os.path.join(HERE, f"{name}.pid")
+    for _ in range(60):
+        if not os.path.exists(pid):
+            break
+        try:
+            os.kill(int(open(pid).read()), 0)
+        except (OSError, ValueError):
+            break
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    what = sys.argv[1]
+    if what == "boot":
+        boot(sys.argv[2], sys.argv[3], *(sys.argv[4:5]))
+    elif what == "run":
+        sys.exit(run(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 600))
+    elif what == "reboot":
+        reboot(sys.argv[2])
+    elif what == "stop":
+        stop(sys.argv[2])
