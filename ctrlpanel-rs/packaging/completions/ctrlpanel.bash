@@ -302,9 +302,13 @@ _ctrlpanel() {
                 ;;
             pkg)
                 if ((n == 1)); then
-                    cand=(search install remove hold unhold recommended refresh upgrade)
+                    cand=(search install remove hold unhold repos repo recommended refresh upgrade)
                 elif ((n == 2)) && [[ $sub == upgrade ]]; then
                     cand=(security)
+                elif ((n == 2)) && [[ $sub == repo ]]; then
+                    cand=(on off)
+                elif ((n == 3)) && [[ $sub == repo ]]; then
+                    mapfile -t cand < <(_ctrlpanel_run pkg repos | awk 'NF >= 2 && $1 ~ /^(on|off|partly|n\/a|info)$/ { print $2 }')
                 fi
                 ;;
             fw)

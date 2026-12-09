@@ -33,7 +33,7 @@ terminal escape sequences before it is drawn.
 | 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
-| 9 | Packages | pending updates (security ones flagged), installed packages, a package search, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
+| 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
 | 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
@@ -202,6 +202,10 @@ ctrlpanel service limits UNIT [memory SIZE] [cpu PERCENT] [tasks N] [nice N] [no
 ctrlpanel user lock|unlock NAME             lock or unlock an account's password
 ctrlpanel user reset NAME                   reset its failed logins
 ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or release it
+ctrlpanel pkg repos [--json]                the distribution's repositories and common third-party
+                                            ones: on by default or not, what each holds, state here
+ctrlpanel pkg repo on|off ID                turn one on or off; a third-party one is added with its
+                                            signing key, refused unless it has the published fingerprint
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
 ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
 ctrlpanel ca trust|untrust FILE             the system CA trust store
@@ -515,6 +519,30 @@ Packages › Search finds packages by name (`apt-cache search --names-only`, `dn
 `pacman -Ss`); `i` installs and `x` removes, and the preview lists what the package manager's
 dry run (`apt-get -s`, `dnf --assumeno`, `pacman --print`) would pull in or take away with it,
 or says that the dry run fails. A rollback removes or reinstalls the package itself.
+
+Packages › Catalog lists the repositories this distribution ships, which of them a default
+install turns on, what each holds and what to know before turning it on, with its state here,
+then common third-party repositories (`ctrlpanel pkg repos` prints the same). `t` turns one on
+or off by the smallest edit its format allows, `i` shows the details and the page the facts come
+from. Every change is previewed and rolled back byte for byte.
+
+| Distribution | Its own (default on in bold) | Changed by | Third party |
+|---|---|---|---|
+| Debian | components **main**, contrib, non-free, **non-free-firmware**; pockets **-updates**, **-security**, -backports (priority 100), -proposed-updates (priority 500); **source packages**; debug symbols (shown) | the component or suite in every archive entry (one-line or deb822, any mirror); a pocket's own entries commented out or `Enabled: no`, never deleted | Microsoft, HashiCorp (trixie), Google Chrome, PostgreSQL (PGDG); Docker shown only |
+| Ubuntu (and ID_LIKE=ubuntu) | **main**, **restricted**, **universe**, **multiverse**; **-updates**, **-security**, **-backports**, -proposed; source packages; Ubuntu Pro ESM, ddebs and the retired Partner archive (shown) | the same; components spread over lines of their own (22.04's sources.list) are read and changed per suite | the same |
+| Fedora | **fedora**, **updates**, updates-testing, **fedora-cisco-openh264**, updates-archive; Fedora's third-party set (google-chrome, PyCharm, NVIDIA driver, Steam) | `enabled=` in the `.repo` file, or in dnf5's override where `dnf config-manager setopt` set it | RPM Fusion free and nonfree, Docker CE, Microsoft, HashiCorp |
+| AlmaLinux, Rocky | **baseos**, **appstream**, **extras**, crb (**on in AlmaLinux 10**), highavailability, resilientstorage (9), rt, nfv, sap, saphana, plus; Rocky's security and devel | `enabled=` | EPEL (the distribution's epel-release, CRB first), RPM Fusion (EPEL first), ELRepo, Microsoft, HashiCorp |
+| RHEL | **BaseOS**, **AppStream**, CodeReady Linux Builder, High Availability, Resilient Storage (9), Real Time | `subscription-manager repos` (it rewrites redhat.repo) | EPEL (CodeReady Linux Builder first), RPM Fusion, ELRepo, Docker CE, Microsoft, HashiCorp |
+| Arch, CachyOS | **core**, **extra**, multilib, core-testing and extra-testing (together), multilib-testing, gnome-unstable, kde-unstable; staging (never turned on); CachyOS's tiers (shown) | the section and its directives commented in or out, added above the repositories it tests when missing; then `pacman -Syu` | Chaotic-AUR shown only |
+
+A third-party repository is added with its vendor's signing key, downloaded when the change is
+previewed: every primary key in the file must have a fingerprint the vendor publishes (pinned in
+`src/sys/repocat.rs`, each cited), or nothing is written, so a key swapped on the server or one
+appended to the file is refused (apt trusts every key in a `Signed-By` file). The repository
+file follows the vendor's own definition and points at that key alone (`Signed-By`, `gpgkey=`).
+Where a vendor publishes no fingerprint (Docker's apt key, Chaotic-AUR's), the entry is shown
+with that reason and not offered. Repositories the system needs (Debian's and Ubuntu's main,
+Fedora's fedora and updates, BaseOS, AppStream, core, extra) can be turned back on, never off.
 
 Packages › Flatpak lists the remotes (with their installation, and whether they are unsigned or
 disabled), then the installed apps and runtimes. `n` adds a remote to the system-wide
@@ -1125,6 +1153,19 @@ interfaces come from sysfs and getifaddrs.
     others, and a rollback put a removed parameter at the end of the line (the last `console=` is
     the one /dev/console uses). Fixed as above. Fedora's minimal image also has no
     update-crypto-policies: the check now reads the state file, and the fix installs the tool.
+  - `tests/e2e/e2e-repos.sh`: the repository catalog on Debian 12 (27 checks), Ubuntu 22.04 (25),
+    Arch (11), Fedora 41 (11) and AlmaLinux 9.9 (26), each read back by the package manager
+    itself (`apt-get update` and `apt-cache policy`, `dnf makecache` and `repolist`,
+    `pacman-conf`): components, pockets and source packages on and off, multiverse on Ubuntu
+    22.04's per-component lines, CRB, updates-testing, multilib, the testing pair and kde-unstable
+    above them, and EPEL (CRB first, then epel-release), every rollback byte for byte. Third-party
+    repositories were added with keys downloaded and checked against the published fingerprints,
+    and the package manager then verified them: apt checked the signed InRelease of Microsoft's,
+    PGDG's, Chrome's and HashiCorp's repositories; dnf checked Microsoft's signed repomd, and a
+    package from HashiCorp, ELRepo and RPM Fusion verified against only the key ctrlpanel wrote
+    (`rpmkeys -K` with a database of its own: `digests signatures OK`, and `NOT OK` with no key).
+    With another vendor's key in place of Microsoft's, apt reported the bad signature (while
+    exiting 0, so the test reads its output).
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
@@ -1438,6 +1479,8 @@ LICENSE                MIT
 - Incus instance options (`boot.autostart`, `boot.autostart.priority`): https://linuxcontainers.org/incus/docs/main/reference/instance_options/
 - GRUB environment block (saved_entry): https://www.gnu.org/software/grub/manual/grub/html_node/Environment-block.html
 - linux-pam pam_umask (UMASK from login.defs; v1.5.1 as in RHEL 9): https://github.com/linux-pam/linux-pam/blob/v1.5.1/modules/pam_umask/pam_umask.c
+- Repository catalog: Debian archive areas https://www.debian.org/doc/debian-policy/ch-archive.html#archive-areas and https://wiki.debian.org/SourcesList ; sources.list(5) https://manpages.debian.org/trixie/apt/sources.list.5.en.html ; Ubuntu's archive https://documentation.ubuntu.com/project/how-ubuntu-is-made/concepts/package-archive/ ; Fedora https://docs.fedoraproject.org/en-US/quick-docs/fedora-repositories/ and its third-party set https://docs.fedoraproject.org/en-US/workstation-working-group/third-party-repos/ ; AlmaLinux https://wiki.almalinux.org/repos/AlmaLinux.html ; Rocky https://docs.rockylinux.org/10/teams/rel_eng/repo/ ; Arch https://wiki.archlinux.org/title/Official_repositories ; dnf5 config-manager (overrides) https://dnf5.readthedocs.io/en/latest/dnf5_plugins/config-manager.8.html ; each third-party fingerprint's source is cited at its entry in src/sys/repocat.rs
+- OpenPGP fingerprints and packet format (v4 and v6, and the sample keys the tests use): RFC 9580 https://www.rfc-editor.org/rfc/rfc9580.html
 
 ## About
 

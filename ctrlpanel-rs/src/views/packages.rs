@@ -11,7 +11,8 @@
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::security::Ctx;
@@ -21,13 +22,15 @@ use crate::sys::packages::{self, Update};
 use crate::ui::*;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 6] = ["Updates", "Installed", "Search", "Sources", "Recommended", "Flatpak"];
+const SUBS: [&str; 7] = ["Updates", "Installed", "Search", "Sources", "Catalog", "Recommended", "Flatpak"];
 /// The repositories tab.
 const SOURCES: usize = 3;
+/// The repository catalog tab: the distribution's repositories and common third-party ones.
+pub const CATALOG: usize = 4;
 /// The recommended tools tab.
-pub const RECOMMENDED: usize = 4;
+pub const RECOMMENDED: usize = 5;
 /// The Flatpak tab.
-pub const FLATPAK: usize = 5;
+pub const FLATPAK: usize = 6;
 
 /// The Packages section.
 pub struct Packages {
@@ -53,6 +56,8 @@ pub struct Packages {
     term: String,
     /// The repositories, read when Sources is shown.
     repos: Vec<crate::sys::repos::Repo>,
+    /// The catalog's entries for this distribution and their states, read when Catalog is shown.
+    cat: Vec<(&'static crate::sys::repocat::Known, crate::sys::repocat::State, crate::sys::repocat::Origin)>,
     /// Packages held at their version, read with the installed list.
     holds: Vec<String>,
     /// The recommended tools for this family: the tool, its package, whether it is here.
@@ -109,6 +114,31 @@ impl Packages {
                 .collect()
         } else if self.sub == FLATPAK {
             self.flatpak_rows()
+        } else if self.sub == CATALOG {
+            use crate::sys::repocat::{Origin, State};
+            self.cat
+                .iter()
+                .map(|(k, st, here)| {
+                    let origin = match here {
+                        Origin::Default => "default",
+                        Origin::Optional => "optional",
+                        Origin::ThirdParty => "3rd party",
+                    };
+                    let mut about = k.about.to_string();
+                    if let State::Partly(w) | State::Unavailable(w) = st {
+                        about = format!("{about} ({w})");
+                    }
+                    // the description last: a flexible last column may be cut short rather than scroll
+                    TRow::new(k.id.to_string(), vec![st.word().to_string(), k.name.to_string(), origin.to_string(), if k.warn.is_empty() { String::new() } else { "!".into() }, about])
+                        .color(0, match st {
+                            State::On => GREEN,
+                            State::Partly(_) => YELLOW,
+                            _ => DIM,
+                        })
+                        .color(2, if k.origin == Origin::ThirdParty { YELLOW } else { MUTED })
+                        .color(3, YELLOW)
+                })
+                .collect()
         } else if self.sub == SOURCES {
             self.repos
                 .iter()
@@ -364,6 +394,15 @@ impl View for Packages {
                 &[Constraint::Length(10), Constraint::Length(34), Constraint::Length(22), Constraint::Length(10), Constraint::Length(8), Constraint::Min(16), Constraint::Length(22), Constraint::Length(10)],
                 true,
             );
+        } else if self.sub == CATALOG {
+            self.table.render(
+                f,
+                body,
+                "Catalog: this distribution's repositories and common third-party ones (t: on/off · i: about · !: read first)",
+                &["", "REPOSITORY", "ORIGIN", "", "WHAT IT HOLDS"],
+                &[Constraint::Length(7), Constraint::Length(30), Constraint::Length(10), Constraint::Length(1), Constraint::Min(30)],
+                true,
+            );
         } else if self.sub == SOURCES {
             self.table.render(
                 f,
@@ -415,6 +454,23 @@ impl View for Packages {
                     let held = r.cells.get(2).is_some_and(|c| c == "held");
                     Act::plan(crate::sys::repos::hold_plan(sh.distro.family, &r.key, !held))
                 }
+                None => Act::None,
+            },
+            KeyCode::Char('t') if self.sub == CATALOG => match self.table.selected().and_then(|r| self.cat.iter().find(|(k, _, _)| k.id == r.key)) {
+                Some((k, st, _)) => {
+                    let (family, id, on) = (sh.distro.family, k.id, !matches!(st, crate::sys::repocat::State::On));
+                    let verb = match (on, k.origin == crate::sys::repocat::Origin::ThirdParty) {
+                        (true, true) => "Add",
+                        (false, true) => "Remove",
+                        (true, false) => "Turn on",
+                        (false, false) => "Turn off",
+                    };
+                    Act::Prepare { title: format!("{verb} {}", k.name), job: Box::new(move || crate::sys::repocat::set_plan(&Ctx::system(family), id, on, &crate::sys::repocat::fetch)) }
+                }
+                None => Act::None,
+            },
+            KeyCode::Char('i') | KeyCode::Enter if self.sub == CATALOG => match self.table.selected().and_then(|r| self.cat.iter().find(|(k, _, _)| k.id == r.key)) {
+                Some((k, st, _)) => Act::Detail(k.name.to_string(), catalog_detail(k, st)),
                 None => Act::None,
             },
             KeyCode::Char('t') if self.sub == SOURCES => match self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| self.repos.get(i)) {
@@ -491,6 +547,10 @@ impl View for Packages {
         if self.sub == SOURCES {
             self.rebuild();
         }
+        if self.sub == CATALOG {
+            self.cat = crate::sys::repocat::catalog(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
         self.activate(sh);
         let f = sh.distro.family;
         if !self.installed.busy() {
@@ -522,6 +582,9 @@ impl View for Packages {
         if i == SOURCES {
             self.repos = crate::sys::repos::all(sh.distro.family);
         }
+        if i == CATALOG {
+            self.cat = crate::sys::repocat::catalog(&Ctx::system(sh.distro.family));
+        }
         if i == RECOMMENDED {
             self.rec = crate::sys::recommend::status(sh.distro.family);
         }
@@ -551,6 +614,7 @@ impl View for Packages {
             0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find"), ("l", "install a file")],
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
+            CATALOG => vec![("t", "on / off (add / remove)"), ("i", "about it"), ("r", "refresh")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
             FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],
             FLATPAK => vec![("n", "add a remote"), ("Enter", "what a remote offers"), ("i", "install"), ("x", "remove"), ("u", "update all"), ("c", "remove unused runtimes")],
@@ -576,6 +640,45 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
+}
+
+/// The Catalog tab's detail pane for one repository: what it is, its state here, what to know,
+/// how ctrlpanel changes it, and where the facts come from.
+fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::State) -> Vec<Line<'static>> {
+    use crate::sys::repocat::{Ctl, How, State};
+    let mut v = vec![Line::from(k.about.to_string()), Line::from("")];
+    let state = match st {
+        State::On => "on".to_string(),
+        State::Off => "off (or not set up)".to_string(),
+        State::Partly(w) => format!("partly: {w}"),
+        State::Unavailable(w) => format!("not available here: {w}"),
+        State::Shown => "shown only".to_string(),
+    };
+    v.push(Line::from(format!("State here: {state}")));
+    if k.required {
+        v.push(Line::from("The system needs it: it can be turned back on, not off."));
+    }
+    if !k.warn.is_empty() {
+        v.push(Line::from(Span::styled(format!("Read first: {}", k.warn), Style::default().fg(YELLOW))));
+    }
+    let how = match k.ctl {
+        Ctl::AptComponent(c) => format!("the {c} component, in every entry of the distribution's archive in the apt sources"),
+        Ctl::AptPocket { suffix, .. } => format!("the CODENAME-{suffix} suite: next to the release's own, or its own entry turned on and off (nothing is deleted)"),
+        Ctl::AptSource => "deb-src in the archive's entries (deb822 Types, or the deb-src lines)".into(),
+        Ctl::Dnf(id) => format!("enabled= in the [{id}] section of its .repo file, or of dnf5's override where `dnf config-manager setopt` set it"),
+        Ctl::SubMan(id) => format!("subscription-manager repos --enable/--disable ({id})"),
+        Ctl::Pacman { section, .. } => format!("the [{section}] section of /etc/pacman.conf, commented in or out with its directives"),
+        Ctl::Info => "ctrlpanel doesn't change it".into(),
+        Ctl::Third(t) => match &t.how {
+            How::Package { pkg } => format!("the distribution's own signed {pkg} package"),
+            How::Keyed { fingerprints, .. } => format!("the vendor's signing key, downloaded when the change is previewed and refused unless it is {}; then the vendor's repository definition", fingerprints.join(" or ")),
+        },
+    };
+    v.push(Line::from(""));
+    v.push(Line::from(format!("How ctrlpanel changes it: {how}. Every change is previewed and can be rolled back.")));
+    v.push(Line::from(""));
+    v.push(Line::from(format!("Source: {}", k.source)));
+    v
 }

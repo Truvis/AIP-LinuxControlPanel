@@ -163,6 +163,10 @@ USAGE
   ctrlpanel pkg install /path/FILE            install a package file on this machine (.deb, .rpm,
                                               .pkg.tar.zst); the rollback removes it
   ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or let it update again
+  ctrlpanel pkg repos [--json]                the distribution's repositories (on by default or not,
+                                              what each holds) and common third-party ones
+  ctrlpanel pkg repo on|off ID                turn one on or off; a third-party one is added with its
+                                              signing key, refused unless it has the published fingerprint
   ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
   ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
@@ -1656,6 +1660,52 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
         }
+        ("pkg", Some("repos")) => {
+            let cat = sys::repocat::catalog(&ctx);
+            if o.json {
+                let v: Vec<serde_json::Value> = cat
+                    .iter()
+                    .map(|(k, st, here)| {
+                        let why = match st {
+                            sys::repocat::State::Partly(w) | sys::repocat::State::Unavailable(w) => w.as_str(),
+                            _ => "",
+                        };
+                        serde_json::json!({"id": k.id, "name": k.name, "state": st.word(), "detail": why, "origin": format!("{here:?}").to_lowercase(), "required": k.required, "about": k.about, "warning": k.warn, "source": k.source})
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if cat.is_empty() {
+                println!("the repository catalog has nothing for this distribution (`ctrlpanel report packages` lists the configured repositories)");
+                return ExitCode::SUCCESS;
+            }
+            for (k, st, here) in &cat {
+                let origin = match here {
+                    sys::repocat::Origin::Default => "default",
+                    sys::repocat::Origin::Optional => "optional",
+                    sys::repocat::Origin::ThirdParty => "3rd party",
+                };
+                let color = match st {
+                    sys::repocat::State::On => "32",
+                    sys::repocat::State::Partly(_) => "33",
+                    _ => "2",
+                };
+                println!("{}  {:<18} {:<10} {}", paint(&format!("{:<7}", st.word()), color), k.id, origin, k.about);
+                if let sys::repocat::State::Partly(w) | sys::repocat::State::Unavailable(w) = st {
+                    println!("{:30}{}", "", paint(w, "2"));
+                }
+                if !k.warn.is_empty() {
+                    println!("{:30}{}", "", paint(k.warn, "33"));
+                }
+            }
+            println!("change with: ctrlpanel pkg repo on|off ID");
+            return ExitCode::SUCCESS;
+        }
+        ("pkg", Some("repo")) => match (arg(1).as_str(), arg(2)) {
+            (v @ ("on" | "off"), id) if !id.is_empty() => sys::repocat::set_plan(&ctx, &id, v == "on", &sys::repocat::fetch),
+            _ => Err("usage: ctrlpanel pkg repo on|off ID  (`ctrlpanel pkg repos` lists them)".into()),
+        },
         ("pkg", Some(v @ ("hold" | "unhold"))) => {
             if m::valid_package(&arg(1)) { sys::repos::hold_plan(d.family, &arg(1), v == "hold") } else { Err("usage: ctrlpanel pkg hold|unhold PACKAGE".into()) }
         }

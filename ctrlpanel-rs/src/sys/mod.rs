@@ -54,6 +54,10 @@ pub mod schedule;
 pub mod recommend;
 // Repositories (on, off) and package holds.
 pub mod repos;
+/// OpenPGP key fingerprints, to check a repository signing key against the published one.
+pub mod pgp;
+/// The repositories each distribution ships, and common third-party ones, by name.
+pub mod repocat;
 // Flatpak remotes, apps and runtimes.
 pub mod flatpak;
 // autofs: the master map, mount points and their maps.
