@@ -447,6 +447,19 @@ installs the missing ones as one change.
 Keep a package at its version (apt\-mark hold, dnf versionlock, pacman IgnorePkg), or let it
 update again.
 .TP
+.BR "pkg repos" " [\-\-json]"
+The repository catalog: the distribution's own repositories (Debian's and Ubuntu's components
+and pockets and source packages, the repository ids of Fedora, AlmaLinux, Rocky and RHEL, the
+pacman sections of Arch and CachyOS), whether each is on by default, what it holds and what to
+know first, and common third\-party ones (EPEL, RPM Fusion, ELRepo, Docker CE, Microsoft,
+HashiCorp, Google Chrome, PostgreSQL), each with its state here and its source.
+.TP
+.BR "pkg repo" " on|off \fIID\fP"
+Turn a catalog repository on or off by the smallest edit. A third\-party repository is added
+with its vendor's signing key, downloaded when the change is previewed and refused unless every
+key in it has the fingerprint the vendor publishes. Repositories the system needs are only
+turned back on.
+.TP
 .B pkg refresh
 Refresh the package metadata
 .RB ( "apt\-get update" ,

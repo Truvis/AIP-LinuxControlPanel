@@ -756,3 +756,21 @@ fn dnf5_automatic_updates() {
         let _ = std::fs::remove_dir_all(&r.0);
     }
 }
+
+/// The crypto policy where update-crypto-policies isn't installed (minimal images): read from
+/// the base package's state file, and the fix installs the tool first.
+#[test]
+fn crypto_policy_without_the_tool() {
+    let root = tree("cryptopol", &[("/etc/crypto-policies/state/current", "LEGACY\n"), ("/etc/crypto-policies/config", "# configured\nLEGACY\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
+    let f = evaluate(&ctx, &check("upd-crypto-policy"));
+    assert_eq!(f.status, Status::Fail, "{f:?}");
+    let plan = plan_fix(&ctx, &[&check("upd-crypto-policy")]).unwrap();
+    let runs: Vec<String> = plan.steps.iter().filter_map(|s| if let Step::Run { argv, undo } = s { Some(format!("{} / {}", argv.join(" "), undo.as_ref().map(|u| u.join(" ")).unwrap_or_default())) } else { None }).collect();
+    assert_eq!(runs, ["dnf -y install crypto-policies-scripts / dnf -y remove crypto-policies-scripts", "update-crypto-policies --set DEFAULT / update-crypto-policies --set LEGACY"]);
+    let none = tree("cryptopol2", &[]);
+    assert_eq!(evaluate(&Ctx::fake(none.clone(), Family::Rhel, &[]), &check("upd-crypto-policy")).status, Status::Na);
+    for r in [root, none] {
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+}

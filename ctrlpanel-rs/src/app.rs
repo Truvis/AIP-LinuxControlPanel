@@ -955,8 +955,9 @@ impl App {
 
     /// One step through the sidebar tree, opening what it lands on, as in a file manager's tree:
     /// ↓ from a section goes to its first sub-section, through the others, then on to the next
-    /// section; ↑ goes back the same way (from a section to the one above it, whose sub-sections
-    /// then open under it). A sub-section reached this way is shown at once.
+    /// section; ↑ goes back the same way, the exact reverse (from a section to the last
+    /// sub-section of the one above it, up through its sub-sections, then its own row). A
+    /// sub-section reached this way is shown at once.
     fn side_step(&mut self, down: bool) {
         let subs = if self.cur < self.fixed { self.views[self.cur].tabs().len() } else { 0 };
         let t = self.views[self.cur].tab();
@@ -982,6 +983,11 @@ impl App {
         let next = if down { (pos + 1).min(secs.len().saturating_sub(1)) } else { pos.saturating_sub(1) };
         if next != pos {
             self.switch(secs[next]);
+            // going up, the row above a section is the last sub-section of the one before it
+            let n = if self.cur < self.fixed { self.views[self.cur].tabs().len() } else { 0 };
+            if !down && n > 1 {
+                open_tab(self, n - 1);
+            }
         }
     }
 
@@ -3731,6 +3737,8 @@ pub fn undo_lines(rec: &Record) -> Vec<String> {
         .iter()
         .rev()
         .map(|u| match u {
+            Undo::File { path, existed: true, exact: true, .. } => format!("restore {path} from the backup, if it is still as this change left it"),
+            Undo::File { path, exact: true, .. } => format!("remove {path} (it didn't exist before), if it is still as this change left it"),
             Undo::File { path, existed: true, .. } => format!("restore {path} from the backup"),
             Undo::File { path, .. } => format!("remove {path} (it didn't exist before)"),
             Undo::Mode { path, mode } => format!("chmod {mode:04o} {path}"),

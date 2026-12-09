@@ -141,7 +141,9 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab' -a 'list add remove edit mount
 # fstab entries by mount point, or by device for swap, which has none; comment lines skipped
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab remove; or __ctrlpanel_at 2 fstab mount; or __ctrlpanel_at 2 fstab umount' -a '(awk \'$1 !~ /^#/ && NF >= 3 { print ($3 == "swap" ? $1 : $2) }\' /etc/fstab)'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab add' -l now -d 'Mount it too'
-complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold recommended refresh upgrade'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold repos repo recommended refresh upgrade'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg repo' -a 'on off'
+complete -c ctrlpanel -n '__ctrlpanel_at 3 pkg repo' -a '(command ctrlpanel pkg repos 2>/dev/null | awk \'NF >= 2 && $1 ~ /^(on|off|partly|n\\/a|info)$/ { print $2 }\')'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg upgrade' -a security
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg recommended' -a install
 complete -c ctrlpanel -n '__ctrlpanel_at 1 flatpak' -a 'list available remote-add remote-delete install remove update unused'
