@@ -73,7 +73,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | Objective | Where | Status |
 |---|---|---|
 | IPv4 addresses | Network › Interfaces: the settings form, for NetworkManager, netplan, systemd-networkd, ifupdown and ifupdown2, behind the keep timer | panel, cli |
-| IPv6 addresses | the form keeps IPv6 as it is; its own settings are not edited yet | open |
+| IPv6 addresses | Network › Interfaces: the form's IPv6 field (keep, automatic, static with addresses and a gateway, off), for the same five tools; `net set ... ipv6` | panel, cli |
 | Host name and name resolution | Dashboard `h`; Network › Routes & DNS: the resolver settings, /etc/hosts | panel, cli |
 | Network services at boot | Startup › At boot | panel, cli |
 | Restrict access with the firewall | Network › Firewall and Rules, for firewalld, ufw, nftables or iptables; `ctrlpanel fw` | panel, cli |
@@ -102,5 +102,5 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 
 ## Still open
 
-IPv6 settings in the interface form, Flatpak remotes and applications, and autofs maps. Each is
-planned; until then they are done in the F12 terminal.
+Flatpak remotes and applications, and autofs maps. Each is planned; until then they are done in
+the F12 terminal.

@@ -217,6 +217,7 @@ ctrlpanel apps reload APP                   check, then reload (or restart)
 ctrlpanel net [--json]                      interfaces, the tool that configures each, IPv4 settings
 ctrlpanel net show IFACE [--json]           one interface, with its tool's own view
 ctrlpanel net set IFACE dhcp|static [ADDR/PREFIX,...] [gw IP|none] [dns IP,...|none] [mtu N|default]
+                  [ipv6 keep|auto|static|off] [addr6 ADDR6/PREFIX] [gw6 IP6]
                                             change it through its tool; what isn't given stays
 ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
 ctrlpanel net edit IFACE                    edit the file behind it, check, apply
@@ -454,8 +455,24 @@ way its documentation says to:
 | ifupdown | an `iface` stanza in `/etc/network/interfaces` or a file it sources | the stanza rewritten (other options kept), checked with `ifquery --list`, then `ifdown` and `ifup` |
 | ifupdown2 (Proxmox VE) | the same, with `ifreload` present | the stanza rewritten, checked with `ifup -a -s`, then `ifreload -a` |
 
-The form edits the IPv4 method, addresses, gateway, name servers and MTU; IPv6 settings, other
-routes, bridge ports and the like stay as they are. `e` opens the file behind the interface
+The form edits the IPv4 method, addresses, gateway, name servers and MTU, and IPv6 when its
+field says so (it starts at keep, which leaves IPv6 exactly as it is); other routes, bridge
+ports and the like stay as they are. IPv6 is automatic (router advertisements, and DHCPv6 where
+the router offers it), static (addresses with a prefix length and a gateway, which may be a
+link-local fe80:: address) or off:
+
+| Tool | automatic | static | off |
+|---|---|---|---|
+| NetworkManager | `ipv6.method auto` | `manual`, `ipv6.addresses`, `ipv6.gateway` | `disabled` (`ignore` before 1.20) |
+| netplan | `dhcp6` and `accept-ra` true | the addresses, a `to: default` route, `accept-ra: false` | `accept-ra: false`, `link-local: []` |
+| systemd-networkd | `IPv6AcceptRA=yes` | `Address=`, `Gateway=`, `IPv6AcceptRA=no` | `LinkLocalAddressing=no`, `IPv6AcceptRA=no` |
+| ifupdown | `iface NAME inet6 auto` | `inet6 static` stanzas (one address each), `accept_ra 0` | a `pre-up` line that sets `disable_ipv6` |
+| ifupdown2 | no IPv6 lines (the kernel's SLAAC; `inet6 dhcp` stays) | one `inet6 static` stanza | the same `pre-up` line |
+
+networkd and netplan have no switch that turns IPv6 off: off leaves the link without an IPv6
+address, the kernel's `disable_ipv6` untouched. ifupdown has none either, so off is a `pre-up`
+line that sets it, and every IPv6 change (and its rollback) sets it back to 0 before the
+interface comes up again. `e` opens the file behind the interface
 (netplan YAML, keyfile, `.network` file, interfaces stanza) in your editor, `a` gives an
 unconfigured interface a configuration with the host's usual tool, `x` removes one, `u` and `d`
 bring it up and down. Every change that can take the interface down waits to be kept, and a
@@ -1029,6 +1046,16 @@ interfaces come from sysfs and getifaddrs.
     again. A package searched, previewed with apt's dry run, installed from apt's cache (the
     container has no network) and rolled back. ufw rules added and kept, deleted without keeping
     (rolled back), deleted and kept, a rule from a network, a duplicate and a bad port refused.
+  - `tests/e2e/e2e-net6.sh`: IPv6 through each tool, in booted Docker containers with veth
+    pairs: NetworkManager 1.50.3 on Fedora 41 (14 checks) and 1.36.6 on Ubuntu 22.04 (14),
+    netplan 0.107.1 in front of systemd-networkd (15) and systemd-networkd 249 (12) on Ubuntu
+    22.04, classic ifupdown 0.8.41 (16) and ifupdown2 3.0.0 (16) on Debian 12. Static, off and
+    automatic, each read back from the tool (nmcli's properties, the YAML and the `.network` file
+    netplan renders, networkd's journal, `ifquery`, `ifup -a -s`); an IPv4 change leaves IPv6
+    alone; a change not kept is rolled back; ifupdown comes up again with the off hook. The
+    containers' kernel had IPv6 turned off, so the address checks on the link (10) were skipped
+    and the changes that add an IPv6 address ran as dry runs (their diffs checked) everywhere
+    but NetworkManager.
   - `tests/e2e/e2e-net.sh`: 47 checks in a copy of the container with netplan and
     NetworkManager installed (veth pairs in its own network namespace): who configures which
     interface; systemd-networkd set and kept, not kept (rolled back), edited, down and up;
@@ -1196,12 +1223,20 @@ interfaces come from sysfs and getifaddrs.
 - Network interfaces: netplan in front of systemd-networkd, systemd-networkd on its own and
   NetworkManager (its netplan storage on Ubuntu) ran for real on Ubuntu 24.04, and classic
   ifupdown too, with veth pairs; `netplan apply` needs udev, which containers don't run, so the
-  test answers `udevadm control` and `trigger` with a shim. ifupdown2 (and so Proxmox VE) didn't
-  run: Debian's mirror isn't reachable from the test sandbox and Ubuntu doesn't ship it, so its
-  `ifup -a -s` check and `ifreload -a` come from its manual and are unit-tested only; run
-  `tests/e2e/e2e-net.sh` on a Proxmox host to cover it. NetworkManager keyfiles outside netplan
-  (Fedora, RHEL, Arch) and its pre-1.40 versions (no `nmcli --offline` check) weren't run. The
-  form sets IPv4 only; VLANs, bridges, bonds, Wi-Fi and IPv6 are edited in the file (`e`). A
+  test answers `udevadm control` and `trigger` with a shim. ifupdown2 3.0.0 ran in a Debian 12
+  container for `e2e-net6.sh` (its `ifup -a -s` check, `ifreload -a`, a stanza without a family,
+  IPv4 and IPv6 in one stanza), not on a Proxmox host; `tests/e2e/e2e-net.sh` there covers the
+  rest. NetworkManager keyfiles ran on Fedora 41 (NetworkManager 1.50) for the IPv6 suite only;
+  versions before 1.40 (no `nmcli --offline` check) weren't run. systemd 249 (Ubuntu 22.04) names
+  networkctl's setup state `SetupState`, which is read too. The
+  form sets IPv4 and IPv6; VLANs, bridges, bonds and Wi-Fi are edited in the file (`e`). IPv6
+  was checked in containers whose kernel had IPv6 turned off (`ipv6.disable=1`): what each tool
+  reads back (nmcli's properties on NetworkManager 1.36 and 1.50, netplan 0.107's rendered
+  `.network` file, systemd-networkd 249, ifupdown 0.8.41 and ifupdown2 3.0.0, `ifquery`,
+  `ifup -a -s`), with the changes that add an address as dry runs there, since networkd and
+  ifupdown fail a link they can't give an IPv6 address; `tests/e2e/e2e-net6.sh` also checks
+  the addresses on the link where the kernel has IPv6. DHCPv6 on ifupdown needs an `inet6 dhcp`
+  stanza (`e`); automatic there is router advertisements only. A
   change undone by its keep timer after the session dropped still shows as applied in the history
   (rolling it back then says the file changed since, and restores the backup). netplan rewrites a
   file it changes in its own layout, so comments in it are lost (the preview says so).

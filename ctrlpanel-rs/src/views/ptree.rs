@@ -60,8 +60,11 @@ pub struct ProcTree {
     net_memo: std::sync::Arc<std::sync::Mutex<(u32, HashMap<i32, NetUse>)>>,
     /// Open-file counts by (PID, start) from the last time they were counted (every third
     /// sample, as the network use).
-    fds_memo: std::sync::Arc<std::sync::Mutex<HashMap<(i32, u64), (usize, usize)>>>,
+    fds_memo: std::sync::Arc<std::sync::Mutex<FdCounts>>,
 }
+
+/// Open-file counts (all, sockets) by (PID, start time).
+type FdCounts = HashMap<(i32, u64), (usize, usize)>;
 
 impl ProcTree {
     /// A tree of `scope`, kernel threads hidden.
@@ -84,7 +87,7 @@ impl ProcTree {
             let all: BTreeSet<i32> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
             let (net, count_fds) = {
                 let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
-                let fresh = m.0 % 3 == 0;
+                let fresh = m.0.is_multiple_of(3);
                 if fresh {
                     m.1 = crate::sys::proctree::net_by_pid();
                 }

@@ -44,6 +44,23 @@ fn form_values_are_checked() {
     assert!(!gateway_outside(&c));
 }
 
+/// IPv6: keep by default, the mode words the tools use, static addresses with prefixes and a
+/// gateway that may be link-local, and the combinations that make no sense.
+#[test]
+fn ipv6_values_are_checked() {
+    let dhcp = Cfg::parse("dhcp", "", "", "", "").unwrap();
+    assert_eq!(dhcp.clone().with_v6("", "", "").unwrap(), dhcp, "keep: IPv6 isn't touched");
+    assert_eq!(dhcp.clone().with_v6("keep", "", "").unwrap().v6, "");
+    assert_eq!(dhcp.clone().with_v6("Auto", "", "").unwrap().v6, "auto");
+    assert_eq!(dhcp.clone().with_v6("disabled", "", "").unwrap().v6, "off");
+    let s = dhcp.clone().with_v6("manual", "2001:db8::10/64, 2001:db8:1::10/64", "fe80::1").unwrap();
+    assert_eq!((s.v6.as_str(), s.addrs6.clone(), s.gateway6.as_str()), ("static", vec!["2001:db8::10/64".to_string(), "2001:db8:1::10/64".into()], "fe80::1"));
+    for (m, a, g) in [("bogus", "", ""), ("static", "", ""), ("static", "2001:db8::10", ""), ("static", "2001:db8::10/129", ""), ("static", "192.0.2.10/24", ""), ("static", "::/0", ""), ("static", "ff02::1/64", ""), ("static", "::1/128", ""), ("static", "2001:db8::10/64", "192.0.2.1"), ("auto", "2001:db8::10/64", ""), ("off", "", "fe80::1"), ("keep", "2001:db8::10/64", "")] {
+        assert!(dhcp.clone().with_v6(m, a, g).is_err(), "{m} {a} {g}");
+    }
+    assert!(describe(&s).ends_with(", IPv6 2001:db8::10/64, 2001:db8:1::10/64 via fe80::1"), "{}", describe(&s));
+}
+
 /// nmcli's terse escapes: \: inside a field and \\ for a backslash.
 #[test]
 fn nmcli_terse_fields() {
@@ -63,7 +80,7 @@ fn netplan_yaml_subset() {
     let (kind, node) = netplan_node(&y, "tnp0").unwrap();
     assert_eq!(kind, "ethernets");
     let c = netplan_cfg(&node);
-    assert_eq!(c, Cfg { dhcp: false, addrs: vec!["10.10.1.2/24".into(), "10.10.1.3/24".into()], gateway: "10.10.1.1".into(), dns: vec!["10.10.1.1".into()], mtu: "1400".into() });
+    assert_eq!(c, Cfg { dhcp: false, addrs: vec!["10.10.1.2/24".into(), "10.10.1.3/24".into()], gateway: "10.10.1.1".into(), dns: vec!["10.10.1.1".into()], mtu: "1400".into(), ..Default::default() });
     assert_eq!(netplan_node(&y, "vlan10").unwrap().0, "vlans");
     assert_eq!(node.get("nameservers").unwrap().get("search"), Some(&Y::L(vec![Y::S("lan".into(), false)])));
     // what goes back to netplan set: IPv6 addresses and other routes survive, the default route is replaced
@@ -84,8 +101,8 @@ fn netplan_yaml_subset() {
 fn networkd_files() {
     let text = "# lab\n[Match]\nName=tnd0\n\n[Network]\nDHCP=yes\nAddress=10.10.2.2/24\nAddress=2001:db8::2/64\nGateway=10.10.2.1\nDNS=10.10.2.1 10.10.2.2\nDomains=lan\n\n[Link]\nMTUBytes=1400\n";
     let c = nd_cfg(text);
-    assert_eq!(c, Cfg { dhcp: true, addrs: vec!["10.10.2.2/24".into()], gateway: "10.10.2.1".into(), dns: vec!["10.10.2.1".into(), "10.10.2.2".into()], mtu: "1400".into() });
-    let out = nd_rewrite(text, &Cfg { dhcp: false, addrs: vec!["10.10.2.7/24".into()], gateway: "10.10.2.254".into(), dns: vec![], mtu: String::new() }).unwrap();
+    assert_eq!(c, Cfg { dhcp: true, addrs: vec!["10.10.2.2/24".into()], gateway: "10.10.2.1".into(), dns: vec!["10.10.2.1".into(), "10.10.2.2".into()], mtu: "1400".into(), ..Default::default() });
+    let out = nd_rewrite(text, &Cfg { dhcp: false, addrs: vec!["10.10.2.7/24".into()], gateway: "10.10.2.254".into(), dns: vec![], mtu: String::new(), ..Default::default() }).unwrap();
     assert_eq!(out, "# lab\n[Match]\nName=tnd0\n\n[Network]\nAddress=2001:db8::2/64\nDomains=lan\nDHCP=ipv6\nAddress=10.10.2.7/24\nGateway=10.10.2.254\n\n[Link]\n", "DHCP for IPv6 stays; the IPv6 address and Domains stay");
     assert_eq!(nd_cfg(&out).addrs, ["10.10.2.7/24"]);
     let fresh = nd_rewrite("[Match]\nName=eth1\n", &Cfg { dhcp: true, mtu: "9000".into(), ..Default::default() }).unwrap();
@@ -110,11 +127,11 @@ fn ifupdown_files() {
     assert_eq!(names, [("vmbr0", "inet"), ("lo", "inet"), ("eth0", "inet"), ("eth0", "inet6"), ("eth1", "inet")], "source is followed where it appears");
     assert!(u.auto.contains("eth0") && u.auto.contains("eth2") && u.up.contains("eth0"));
     let eth0 = u.stanzas.iter().find(|s| s.name == "eth0").unwrap();
-    assert_eq!(ifup_cfg(eth0), Cfg { dhcp: false, addrs: vec!["192.0.2.10/24".into()], gateway: "192.0.2.1".into(), dns: vec!["192.0.2.53".into()], mtu: String::new() }, "netmask becomes a prefix length");
+    assert_eq!(ifup_cfg(eth0), Cfg { dhcp: false, addrs: vec!["192.0.2.10/24".into()], gateway: "192.0.2.1".into(), dns: vec!["192.0.2.53".into()], mtu: String::new(), ..Default::default() }, "netmask becomes a prefix length");
     let vmbr = u.stanzas.iter().find(|s| s.name == "vmbr0").unwrap();
     assert_eq!(ifup_cfg(vmbr).addrs, ["10.0.0.2/24"]);
 
-    let out = ifup_rewrite(INTERFACES, &u.stanzas, "eth0", &Cfg { dhcp: false, addrs: vec!["192.0.2.20/24".into()], gateway: "192.0.2.254".into(), dns: vec![], mtu: "9000".into() }, false).unwrap();
+    let out = ifup_rewrite(INTERFACES, &u.stanzas, "eth0", &Cfg { dhcp: false, addrs: vec!["192.0.2.20/24".into()], gateway: "192.0.2.254".into(), dns: vec![], mtu: "9000".into(), ..Default::default() }, false).unwrap();
     assert!(out.contains("iface eth0 inet static\n    # keep\n    post-up echo hi\n    address 192.0.2.20/24\n    gateway 192.0.2.254\n    mtu 9000\n\niface eth0 inet6 auto\n"), "{out}");
     let dhcp = ifup_rewrite(INTERFACES, &u.stanzas, "eth0", &Cfg { dhcp: true, ..Default::default() }, false).unwrap();
     assert!(dhcp.contains("iface eth0 inet dhcp\n    # keep\n    post-up echo hi\n\niface eth0 inet6"), "{dhcp}");
@@ -159,7 +176,7 @@ fn networkmanager_interfaces_and_plans() {
     assert_eq!(net.get("veth9").unwrap().owner, Owner::None, "unmanaged by NetworkManager and nothing else");
     assert!(!net.get("lo").unwrap().block.is_empty());
 
-    let new = Cfg { dhcp: false, addrs: vec!["192.0.2.20/24".into()], gateway: "192.0.2.1".into(), dns: vec!["192.0.2.53".into(), "2001:db8::53".into()], mtu: "9000".into() };
+    let new = Cfg { dhcp: false, addrs: vec!["192.0.2.20/24".into()], gateway: "192.0.2.1".into(), dns: vec!["192.0.2.53".into(), "2001:db8::53".into()], mtu: "9000".into(), ..Default::default() };
     let plan = set_plan(&ctx, &net, e1, &new, Some("enp1s0")).unwrap();
     let Step::Run { argv, undo: Some(back) } = plan.steps.iter().find(|s| matches!(s, Step::Run { argv, .. } if argv.get(2).is_some_and(|a| a == "modify"))).unwrap() else { panic!() };
     assert_eq!(argv.join(" "), "nmcli connection modify uuid 1111-aaaa ipv4.method manual ipv4.addresses 192.0.2.20/24 ipv4.gateway 192.0.2.1 ipv4.dns 192.0.2.53 ipv6.dns 2001:db8::53 802-3-ethernet.mtu 9000");
@@ -178,9 +195,10 @@ fn networkmanager_interfaces_and_plans() {
 
 /// networkd and netplan: netplan's generated files make netplan the owner, a .network rewrite
 /// reloads and waits, a vendor file is copied to /etc, and an unmanaged interface is nobody's.
+/// tnd0's entry has systemd 249's SetupState in place of AdministrativeState.
 #[test]
 fn networkd_and_netplan_interfaces() {
-    let json = r#"{"Interfaces":[{"Name":"tnp0","AdministrativeState":"configured","OperationalState":"routable","NetworkFile":"/run/systemd/network/10-netplan-tnp0.network"},{"Name":"tnd0","AdministrativeState":"configured","OperationalState":"routable","NetworkFile":"/etc/systemd/network/50-tnd0.network"},{"Name":"host0","AdministrativeState":"configured","OperationalState":"routable","NetworkFile":"/usr/lib/systemd/network/80-container-host0.network"},{"Name":"tnx0","AdministrativeState":"unmanaged","OperationalState":"off","NetworkFile":null}]}"#;
+    let json = r#"{"Interfaces":[{"Name":"tnp0","AdministrativeState":"configured","OperationalState":"routable","NetworkFile":"/run/systemd/network/10-netplan-tnp0.network"},{"Name":"tnd0","SetupState":"configured","OperationalState":"routable","NetworkFile":"/etc/systemd/network/50-tnd0.network"},{"Name":"host0","AdministrativeState":"configured","OperationalState":"routable","NetworkFile":"/usr/lib/systemd/network/80-container-host0.network"},{"Name":"tnx0","AdministrativeState":"unmanaged","OperationalState":"off","NetworkFile":null}]}"#;
     let root = tree("nd", &[("/etc/netplan/50-test.yaml", "network:\n  ethernets:\n    tnp0:\n      dhcp4: true\n"), ("/etc/systemd/network/50-tnd0.network", "[Match]\nName=tnd0\n\n[Network]\nAddress=10.10.2.2/24\nGateway=10.10.2.1\n"), ("/usr/lib/systemd/network/80-container-host0.network", "[Match]\nVirtualization=container\nName=host0\n\n[Network]\nDHCP=yes\n")]);
     let ctx = Ctx::fake(root, Family::Debian, &[("networkctl list --json=short", 0, json), ("systemctl is-active systemd-networkd.service", 0, "active\n"), ("netplan get", 0, NETPLAN_GET), ("systemd-run", 0, "")]);
     let net = discover(&ctx, &names(&["tnp0", "tnd0", "host0", "tnx0"]));
@@ -220,7 +238,7 @@ fn ifupdown_plans_and_proxmox() {
     assert_eq!(net.default, Owner::Ifupdown);
     let eth0 = net.get("eth0").unwrap();
     assert_eq!((eth0.owner, eth0.active, eth0.state.as_str()), (Owner::Ifupdown, true, "up, auto"));
-    let plan = set_plan(&ctx, &net, eth0, &Cfg { dhcp: false, addrs: vec!["192.0.2.20/24".into()], gateway: "192.0.2.1".into(), dns: vec!["192.0.2.53".into()], mtu: String::new() }, None).unwrap();
+    let plan = set_plan(&ctx, &net, eth0, &Cfg { dhcp: false, addrs: vec!["192.0.2.20/24".into()], gateway: "192.0.2.1".into(), dns: vec!["192.0.2.53".into()], mtu: String::new(), ..Default::default() }, None).unwrap();
     assert!(plan.steps.iter().any(|s| matches!(s, Step::Check { argv } if argv.join(" ") == "ifquery --list")));
     assert_eq!(plan.after, [vec!["sh".to_string(), "-c".into(), "ifdown --force 'eth0' >/dev/null 2>&1; ifup 'eth0'".into()]]);
     let rm = remove_plan(&ctx, &net, eth0, None).unwrap();
@@ -240,4 +258,121 @@ fn ifupdown_plans_and_proxmox() {
     let eth0 = net.get("eth0").unwrap();
     assert!(set_plan(&ctx, &net, eth0, &Cfg { dhcp: true, ..Default::default() }, None).unwrap_err().contains("interfaces.new"));
     assert!(edit_target(&ctx, eth0).is_err() && add_plan(&ctx, &net, net.get("eth3").unwrap(), &Cfg { dhcp: true, ..Default::default() }, None).is_err());
+}
+
+/// A configuration with IPv6 set as `mode`, addresses and gateway as the form takes them.
+fn v6(c: Cfg, mode: &str, addrs: &str, gw: &str) -> Cfg {
+    c.with_v6(mode, addrs, gw).unwrap()
+}
+
+/// NetworkManager: IPv6 properties only when asked; addresses and the gateway cleared with
+/// every method but manual (NetworkManager refuses them otherwise); ignore before 1.20.
+#[test]
+fn networkmanager_ipv6_properties() {
+    let i = Iface { kind: "802-3-ethernet".into(), ..Default::default() };
+    let base = Cfg { dhcp: true, ..Default::default() };
+    let props = |c: &Cfg, ok: bool| nm_props_for(&i, c, ok).unwrap().into_iter().filter(|(k, _)| k.starts_with("ipv6.")).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+    assert_eq!(props(&base, true), "", "keep: IPv6 isn't touched");
+    assert_eq!(props(&v6(base.clone(), "auto", "", ""), true), "ipv6.method=auto ipv6.addresses= ipv6.gateway=");
+    assert_eq!(props(&v6(base.clone(), "static", "2001:db8::10/64,2001:db8::11/64", "fe80::1"), true), "ipv6.method=manual ipv6.addresses=2001:db8::10/64,2001:db8::11/64 ipv6.gateway=fe80::1");
+    assert_eq!(props(&v6(base.clone(), "off", "", ""), true), "ipv6.method=disabled ipv6.addresses= ipv6.gateway=");
+    assert_eq!(props(&v6(base, "off", "", ""), false), "ipv6.method=ignore ipv6.addresses= ipv6.gateway=", "NetworkManager before 1.20");
+    let dns6 = v6(Cfg { dhcp: true, dns: vec!["2001:db8::53".into()], ..Default::default() }, "off", "", "");
+    assert!(nm_props_for(&i, &dns6, true).unwrap_err().contains("2001:db8::53"), "NetworkManager refuses IPv6 name servers without IPv6");
+}
+
+/// netplan: dhcp6 and accept-ra, the link-local list, IPv6 addresses and the IPv6 default route
+/// replaced only when IPv6 changes (netplan 0.107 renders these as checked in the e2e).
+#[test]
+fn netplan_ipv6_values() {
+    let node = netplan_node(&yaml(NETPLAN_GET), "tnp0").unwrap().1;
+    let new = Cfg { addrs: vec!["10.10.1.5/24".into()], gateway: "10.10.1.254".into(), ..Default::default() };
+    assert_eq!(netplan_v6(&new, Some(&node)), (vec![], None), "keep");
+    let st = v6(new.clone(), "static", "2001:db8::5/64", "fe80::1");
+    let (addrs, routes) = netplan_values(&st, Some(&node)).unwrap();
+    assert_eq!(addrs.flow(), r#"["10.10.1.5/24", "2001:db8::5/64"]"#, "the old IPv6 address goes");
+    assert_eq!(routes.flow(), r#"[{to: "default", via: "10.10.1.254"}, {to: "default", via: "fe80::1"}, {metric: 50, to: "10.20.0.0/16", via: "10.10.1.9"}]"#);
+    let (sc, ll) = netplan_v6(&st, Some(&node));
+    assert_eq!((Y::M(sc).flow(), ll), ("{dhcp6: false, accept-ra: false}".to_string(), None));
+    let (sc, ll) = netplan_v6(&v6(new.clone(), "auto", "", ""), Some(&node));
+    assert_eq!((Y::M(sc).flow(), ll), ("{dhcp6: true, accept-ra: true}".to_string(), None));
+    assert_eq!(netplan_v6(&v6(new.clone(), "off", "", ""), Some(&node)).1, Some(vec![]), "off: link-local: []");
+    let ll4 = yaml("link-local: [ipv4]\n");
+    assert_eq!(netplan_v6(&v6(new.clone(), "off", "", ""), Some(&ll4)).1, None, "no IPv6 link-local already");
+    assert_eq!(netplan_v6(&v6(new.clone(), "auto", "", ""), Some(&ll4)).1, Some(vec!["ipv4".into(), "ipv6".into()]), "IPv6 gets its link-local address back");
+    let (addrs, routes) = netplan_values(&v6(new, "off", "", ""), Some(&yaml("addresses: [\"2001:db8::2/64\"]\nroutes:\n  - to: \"::/0\"\n    via: \"2001:db8::1\"\n"))).unwrap();
+    assert_eq!((addrs.flow(), routes.flow()), (r#"["10.10.1.5/24"]"#.to_string(), r#"[{to: "default", via: "10.10.1.254"}]"#.to_string()));
+}
+
+/// systemd-networkd: IPv6 Address= and Gateway=, IPv6AcceptRA=, LinkLocalAddressing= and the
+/// DHCPv6 half, each only when IPv6 changes.
+#[test]
+fn networkd_ipv6_rewrite() {
+    let text = "[Match]\nName=tnd0\n\n[Network]\nDHCP=yes\nAddress=2001:db8::2/64\nGateway=2001:db8::1\nDomains=lan\n";
+    let dhcp = Cfg { dhcp: true, ..Default::default() };
+    let keep = nd_rewrite(text, &dhcp).unwrap();
+    assert!(keep.contains("Address=2001:db8::2/64\nGateway=2001:db8::1\n") && keep.contains("DHCP=yes"), "{keep}");
+    let st = nd_rewrite(text, &v6(dhcp.clone(), "static", "2001:db8::7/64", "fe80::1")).unwrap();
+    assert_eq!(st, "[Match]\nName=tnd0\n\n[Network]\nDomains=lan\nDHCP=ipv4\nAddress=2001:db8::7/64\nGateway=fe80::1\nIPv6AcceptRA=no\n");
+    let auto = nd_rewrite(&st, &v6(dhcp.clone(), "auto", "", "")).unwrap();
+    assert_eq!(auto, "[Match]\nName=tnd0\n\n[Network]\nDomains=lan\nDHCP=ipv4\nIPv6AcceptRA=yes\n");
+    let off = nd_rewrite(text, &v6(dhcp.clone(), "off", "", "")).unwrap();
+    assert_eq!(off, "[Match]\nName=tnd0\n\n[Network]\nDomains=lan\nDHCP=ipv4\nLinkLocalAddressing=no\nIPv6AcceptRA=no\n");
+    let back = nd_rewrite(&off, &v6(dhcp.clone(), "auto", "", "")).unwrap();
+    assert_eq!(back, "[Match]\nName=tnd0\n\n[Network]\nDomains=lan\nDHCP=ipv4\nLinkLocalAddressing=ipv6\nIPv6AcceptRA=yes\n", "the link-local address comes back");
+    let ll4 = nd_rewrite("[Network]\nLinkLocalAddressing=yes\n", &v6(dhcp, "off", "", "")).unwrap();
+    assert!(ll4.contains("LinkLocalAddressing=ipv4\n"), "{ll4}");
+}
+
+/// ifupdown and ifupdown2: inet6 stanzas for auto and static, the hook for off, and an
+/// ifupdown2 stanza whose IPv6 lines survive an IPv4 change.
+#[test]
+fn ifupdown_ipv6_rewrite() {
+    let root = tree("ifup6", &[("/etc/network/interfaces", INTERFACES)]);
+    let ctx = Ctx::fake(root, Family::Debian, &[("ifquery --state", 0, ""), ("ifup", 0, "")]);
+    let u = ifupdown_state(&ctx).unwrap();
+    let base = Cfg { dhcp: false, addrs: vec!["192.0.2.10/24".into()], gateway: "192.0.2.1".into(), ..Default::default() };
+    let st = ifup_rewrite(INTERFACES, &u.stanzas, "eth0", &v6(base.clone(), "static", "2001:db8::10/64 2001:db8::11/64", "fe80::1"), false).unwrap();
+    assert!(st.contains("    post-up echo hi\n    address 192.0.2.10/24\n    gateway 192.0.2.1\n\niface eth0 inet6 static\n    address 2001:db8::10/64\n    gateway fe80::1\n    accept_ra 0\n\niface eth0 inet6 static\n    address 2001:db8::11/64\n\nallow-hotplug"), "{st}");
+    assert_eq!(st.matches("inet6").count(), 2, "the old inet6 auto stanza goes: {st}");
+    let off = ifup_rewrite(INTERFACES, &u.stanzas, "eth0", &v6(base.clone(), "off", "", ""), false).unwrap();
+    assert!(off.contains(&format!("    {IFUP_V6_OFF}\n")) && !off.contains("inet6"), "{off}");
+    // and back: the hook goes, an inet6 auto stanza comes
+    let root2 = tree("ifup6b", &[("/etc/network/interfaces", &off)]);
+    let u2 = ifupdown_state(&Ctx::fake(root2, Family::Debian, &[("ifquery --state", 0, ""), ("ifup", 0, "")])).unwrap();
+    let auto = ifup_rewrite(&off, &u2.stanzas, "eth0", &v6(base.clone(), "auto", "", ""), false).unwrap();
+    assert!(!auto.contains("disable_ipv6") && auto.contains("    gateway 192.0.2.1\n\niface eth0 inet6 auto\n\nallow-hotplug"), "{auto}");
+
+    // ifupdown2: IPv4 and IPv6 in one stanza without a family
+    let two = "auto eth0\niface eth0\n    address 192.0.2.10/24\n    address 2001:db8::10/64\n    gateway 192.0.2.1\n    gateway 2001:db8::1\n\niface eth0 inet6 dhcp\n";
+    let root3 = tree("ifup6c", &[("/etc/network/interfaces", two)]);
+    let u3 = ifupdown_state(&Ctx::fake(root3, Family::Debian, &[("ifquery --state", 0, ""), ("ifup", 0, ""), ("ifreload", 0, "")])).unwrap();
+    assert!(u3.two);
+    assert_eq!(ifup_cfg(&u3.stanzas[0]).gateway, "192.0.2.1", "the IPv4 gateway, not the IPv6 one");
+    let ctx3 = Ctx::fake(tree("ifup6d", &[("/etc/network/interfaces", two)]), Family::Debian, &[("ifup", 0, ""), ("ifreload", 0, ""), ("ip -br link show dev eth0", 0, "eth0 UP \n")]);
+    let net3 = discover(&ctx3, &names(&["eth0"]));
+    let e = net3.get("eth0").unwrap();
+    assert_eq!((e.owner, e.cfg.as_ref().map(|c| c.addrs.clone())), (Owner::Ifupdown2, Some(vec!["192.0.2.10/24".to_string()])), "a stanza without a family is inet static to ifupdown2");
+    let keep = ifup_rewrite(two, &u3.stanzas, "eth0", &Cfg { addrs: vec!["192.0.2.20/24".into()], gateway: "192.0.2.254".into(), ..Default::default() }, true).unwrap();
+    assert!(keep.contains("iface eth0 inet static\n    address 2001:db8::10/64\n    gateway 2001:db8::1\n    address 192.0.2.20/24\n    gateway 192.0.2.254\n\niface eth0 inet6 dhcp\n"), "IPv6 lines stay with keep: {keep}");
+    let st2 = ifup_rewrite(two, &u3.stanzas, "eth0", &v6(base.clone(), "static", "2001:db8::10/64, 2001:db8::11/64", "fe80::1"), true).unwrap();
+    assert!(st2.ends_with("    gateway 192.0.2.1\n\niface eth0 inet6 static\n    address 2001:db8::10/64\n    address 2001:db8::11/64\n    gateway fe80::1\n"), "{st2}");
+    let auto2 = ifup_rewrite(two, &u3.stanzas, "eth0", &v6(base, "auto", "", ""), true).unwrap();
+    assert!(auto2.ends_with("    gateway 192.0.2.1\n\niface eth0 inet6 dhcp\n") && !auto2.contains("2001:db8"), "ifupdown2 has no inet6 auto; DHCPv6 stays: {auto2}");
+}
+
+/// The ifupdown plan turns IPv6 back on before the interface comes up again, and the keep
+/// timer does the same before its reapply.
+#[test]
+fn ifupdown_ipv6_plan() {
+    let root = tree("ifup6p", &[("/etc/network/interfaces", INTERFACES)]);
+    let ctx = Ctx::fake(root, Family::Debian, &[("ifquery --state", 0, "eth0=eth0\n"), ("ifup", 0, ""), ("ifquery", 0, ""), ("systemd-run", 0, "")]);
+    let net = discover(&ctx, &names(&["eth0"]));
+    let eth0 = net.get("eth0").unwrap();
+    let cur = eth0.cfg.clone().unwrap();
+    let plan = set_plan(&ctx, &net, eth0, &v6(cur, "off", "", ""), None).unwrap();
+    let on = "{ test ! -e /proc/sys/net/ipv6/conf/'eth0'/disable_ipv6 || echo 0 > /proc/sys/net/ipv6/conf/'eth0'/disable_ipv6; }; ";
+    assert_eq!(plan.after, [vec!["sh".to_string(), "-c".into(), format!("{on}ifdown --force 'eth0' >/dev/null 2>&1; ifup 'eth0'")]]);
+    assert!(script(&plan).contains(on), "{}", script(&plan));
+    assert!(plan.title.ends_with(", IPv6 off"), "{}", plan.title);
 }

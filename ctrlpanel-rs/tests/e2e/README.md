@@ -21,6 +21,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 26.10, systemd 261 | `e2e-guests.sh` (after `setup-guests.sh`), `tui_test.py`, `e2e-startup.sh`, `e2e-interrupt.py` | 100, 83, 113, 28 |
 | Ubuntu 24.04 + netplan.io, network-manager (`netnoble`) | `e2e-net.sh` (netplan → systemd-networkd, systemd-networkd, NetworkManager) | 47 |
 | Ubuntu 24.04 + ifupdown (`ifnoble`) | `e2e-net.sh` (classic ifupdown, Proxmox VE's interfaces.new) | 14 |
+| Fedora 41 + NetworkManager 1.50; Ubuntu 22.04 + netplan.io, network-manager 1.36; Debian 12 + ifupdown; Debian 12 + ifupdown2 (booted Docker containers) | `e2e-net6.sh` (IPv6: auto, static, off, through each tool) | 14; 14, 15, 12; 16; 16 (on a kernel without IPv6: 10 address checks skipped) |
 | AlmaLinux 9.9, systemd 252 | `e2e-alma.sh`, `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` (the RPM database) | 55, 28, 22, 6 |
 | AlmaLinux 10.3, systemd 257 | `e2e-alma.sh` (no su in the image: the PAM checks are skipped), `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` | 50, 28, 22, 6 |
 | Debian 12, Debian 13, Fedora 45, no systemd | not booted: `cli_matrix.py` and `tui_fuzz.py --wrap` from the host, `e2e-deploy.sh` with `--as-pid2` | 105 each |
@@ -213,6 +214,23 @@ systemd-networkd test interfaces to them. ifupdown2 isn't covered: Debian's mirr
 reachable from the sandbox and Ubuntu doesn't ship it; on a Proxmox VE host, `sh e2e-net.sh`
 runs nothing (it skips ifupdown2), so for now check `ctrlpanel net` and a `net set ... --dry-run`
 there by hand.
+
+`e2e-net6.sh` (IPv6) runs in any booted container with its own network namespace; privileged
+Docker containers running systemd do (packages installed first, then systemd as PID 1):
+
+```sh
+docker run -d --name net6 --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+  --tmpfs /run --tmpfs /run/lock -v $PWD/work:/work debian:12 sh -c \
+  'apt-get update && apt-get install -y systemd systemd-sysv ifupdown2 iproute2 procps python3; exec /sbin/init'
+docker exec net6 sh /work/e2e-net6.sh
+```
+
+with `netplan.io network-manager udev` on Ubuntu 22.04, `ifupdown` on Debian 12, or `dnf -y
+install systemd NetworkManager iproute procps-ng python3` on Fedora. It runs the sections for
+the tools it finds. On a kernel booted with `ipv6.disable=1` (the test sandbox's) the address
+checks are skipped, and the changes that add an IPv6 address run as dry runs on systemd-networkd,
+netplan, ifupdown and ifupdown2, which fail a link they can't give one; NetworkManager applies
+them (its IPv6 may fail without failing the profile).
 
 The screens in `screenshots/net/` come from `capture_net.py` in `netnoble` after `e2e-net.sh`:
 `echo 'python3 /work/capture_net.py' > work-netnoble/queue/cap.sh`, then

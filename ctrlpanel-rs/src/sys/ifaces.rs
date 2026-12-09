@@ -15,7 +15,7 @@
 //! `ifdown`/`ifup`, ifupdown2 by editing the stanza and `ifreload -a`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::Serialize;
 
@@ -55,7 +55,8 @@ impl Owner {
     }
 }
 
-/// The IPv4 settings the panel edits. IPv6 settings are left as they are.
+/// The settings the panel edits: IPv4, DNS and the MTU, and IPv6 when asked (`v6` other than
+/// keep); otherwise IPv6 is left as it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Cfg {
     /// DHCP for IPv4: the addresses and the gateway come from the server.
@@ -68,6 +69,13 @@ pub struct Cfg {
     pub dns: Vec<String>,
     /// "" for the default
     pub mtu: String,
+    /// IPv6: "" (keep: left exactly as it is), "auto" (router advertisements, and DHCPv6 where
+    /// the network offers it), "static" (`addrs6`, `gateway6`) or "off" (no IPv6 on the link).
+    pub v6: String,
+    /// IPv6 addresses with prefix length, for static.
+    pub addrs6: Vec<String>,
+    /// The IPv6 default gateway, for static, or empty.
+    pub gateway6: String,
 }
 
 impl Cfg {
@@ -113,8 +121,53 @@ impl Cfg {
         if !dhcp && addrs.is_empty() {
             return Err("a static configuration needs at least one address, like 192.0.2.10/24".into());
         }
-        Ok(Cfg { dhcp, addrs, gateway, dns, mtu })
+        Ok(Cfg { dhcp, addrs, gateway, dns, mtu, ..Default::default() })
     }
+}
+
+impl Cfg {
+    /// The IPv6 settings as typed: mode keep, auto, static or off; for static, addresses with
+    /// prefix lengths (2001:db8::10/64) and an optional gateway.
+    pub fn with_v6(mut self, mode: &str, addrs: &str, gateway: &str) -> Result<Cfg, String> {
+        let mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "keep" | "keep as it is" => String::new(),
+            m @ ("auto" | "static" | "off") => m.to_string(),
+            "manual" => "static".into(),
+            "disabled" | "disable" | "none" => "off".into(),
+            m => return Err(format!("IPv6 is keep, auto, static or off, not {m:?}")),
+        };
+        let list = |s: &str| s.split([',', ' ', ';']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect::<Vec<_>>();
+        let addrs = list(addrs);
+        let gateway = gateway.trim().to_string();
+        if mode == "static" {
+            if addrs.is_empty() {
+                return Err("static IPv6 needs at least one address, like 2001:db8::10/64".into());
+            }
+            for a in &addrs {
+                let (ip, p) = cidr6(a).ok_or_else(|| format!("{a} isn't an IPv6 address with a prefix length, like 2001:db8::10/64"))?;
+                if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() || p == 0 {
+                    return Err(format!("{a} can't be an interface address"));
+                }
+            }
+            if !gateway.is_empty() && gateway.parse::<Ipv6Addr>().is_err() {
+                return Err(format!("{gateway} isn't an IPv6 address"));
+            }
+        } else if !addrs.is_empty() || !gateway.is_empty() {
+            return Err("IPv6 addresses and a gateway go with static IPv6 only".into());
+        }
+        self.v6 = mode;
+        self.addrs6 = addrs;
+        self.gateway6 = gateway;
+        Ok(self)
+    }
+}
+
+/// "addr/p" as an IPv6 address and a prefix length from 0 to 128.
+pub fn cidr6(s: &str) -> Option<(Ipv6Addr, u8)> {
+    let (ip, p) = s.split_once('/')?;
+    let p: u8 = p.parse().ok()?;
+    (p <= 128).then_some(())?;
+    Some((ip.parse().ok()?, p))
 }
 
 /// "a.b.c.d/p" as an address and a prefix length from 0 to 32.
@@ -350,11 +403,16 @@ fn nm_props(ctx: &Ctx, uuid: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// nmcli's version as (major, minor); (0, 0) when it can't be read.
+fn nm_version(ctx: &Ctx) -> (u32, u32) {
+    let v = ctx.cmd(&["nmcli", "--version"]).out;
+    let n: Vec<u32> = v.rsplit(' ').next().unwrap_or("").trim().split(['.', '-']).filter_map(|x| x.parse().ok()).collect();
+    if n.len() >= 2 { (n[0], n[1]) } else { (0, 0) }
+}
+
 /// `nmcli --offline` came with NetworkManager 1.40.
 fn nm_offline(ctx: &Ctx) -> bool {
-    let v = ctx.cmd(&["nmcli", "--version"]).out;
-    let n: Vec<u32> = v.rsplit(' ').next().unwrap_or("").trim().split('.').filter_map(|x| x.parse().ok()).collect();
-    n.len() >= 2 && (n[0], n[1]) >= (1, 40)
+    nm_version(ctx) >= (1, 40)
 }
 
 /// The MTU property for a profile type; other types have none that ctrlpanel sets.
@@ -405,6 +463,7 @@ fn nm_iface(ctx: &Ctx, nm: &NmState, i: &mut Iface, netplan: &[(String, String)]
         gateway: props.get("ipv4.gateway").cloned().unwrap_or_default(),
         dns,
         mtu: if mtu == "auto" || mtu == "0" { String::new() } else { mtu },
+        ..Default::default()
     });
     if !matches!(method.as_str(), "auto" | "manual" | "") {
         i.notes.push(format!("IPv4 is set to {method}"));
@@ -437,7 +496,9 @@ fn networkd_state(ctx: &Ctx) -> Option<BTreeMap<String, (String, String, String)
     {
         for i in v.get("Interfaces").and_then(|x| x.as_array()).into_iter().flatten() {
             let s = |k: &str| i.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-            map.insert(s("Name"), (s("AdministrativeState"), s("NetworkFile"), s("OperationalState")));
+            // systemd 249 (Ubuntu 22.04's backport) calls the setup state SetupState
+            let setup = Some(s("AdministrativeState")).filter(|v| !v.is_empty()).unwrap_or_else(|| s("SetupState"));
+            map.insert(s("Name"), (setup, s("NetworkFile"), s("OperationalState")));
         }
     } else {
         // systemd before 250: the table, then `status` for the file
@@ -554,6 +615,7 @@ fn netplan_cfg(n: &Y) -> Cfg {
         gateway,
         dns: n.get("nameservers").and_then(|x| x.get("addresses")).map(|a| a.items().iter().filter_map(Y::str).collect()).unwrap_or_default(),
         mtu: n.get("mtu").and_then(Y::str).unwrap_or_default(),
+        ..Default::default()
     }
 }
 
@@ -614,6 +676,9 @@ fn ifupdown_state(ctx: &Ctx) -> Option<Ifup> {
     Some(u)
 }
 
+/// The words that start a stanza in interfaces(5), besides iface and allow-*.
+const IFUP_HEADS: [&str; 8] = ["auto", "mapping", "rename", "no-auto-down", "no-scripts", "source", "source-directory", "source-dir"];
+
 /// interfaces(5): stanzas start with iface, mapping, auto, allow-*, source, source-directory
 /// (and rename, no-auto-down, no-scripts); other lines after `iface` are its options.
 fn parse_interfaces(ctx: &Ctx, path: &str, u: &mut Ifup, seen: &mut BTreeSet<String>, depth: u8) {
@@ -641,7 +706,7 @@ fn parse_interfaces(ctx: &Ctx, path: &str, u: &mut Ifup, seen: &mut BTreeSet<Str
                 close(&mut cur, u);
                 cur = Some(Stanza { file: path.into(), start: n, end: n + 1, name: rest.first().unwrap_or(&"").to_string(), family: rest.get(1).unwrap_or(&"").to_string(), method: rest.get(2).unwrap_or(&"").to_string(), opts: vec![] });
             }
-            "auto" | "mapping" | "rename" | "no-auto-down" | "no-scripts" | "source" | "source-directory" | "source-dir" => {
+            h if IFUP_HEADS.contains(&h) => {
                 close(&mut cur, u);
                 if first == "auto" {
                     u.auto.extend(rest.iter().map(|s| s.to_string()));
@@ -700,9 +765,11 @@ fn ifup_cfg(st: &Stanza) -> Cfg {
     Cfg {
         dhcp: st.method == "dhcp",
         addrs,
-        gateway: get("gateway").first().cloned().unwrap_or_default(),
+        // ifupdown2 can hold IPv6 lines in the same stanza
+        gateway: get("gateway").into_iter().find(|g| g.parse::<Ipv4Addr>().is_ok()).unwrap_or_default(),
         dns: get("dns-nameservers").iter().flat_map(|v| v.split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect(),
         mtu: get("mtu").first().cloned().unwrap_or_default(),
+        ..Default::default()
     }
 }
 
@@ -713,22 +780,20 @@ fn ifup_iface(ctx: &Ctx, u: &Ifup, i: &mut Iface) -> bool {
         return false;
     }
     i.owner = if u.two { Owner::Ifupdown2 } else { Owner::Ifupdown };
-    let v4 = mine.iter().find(|s| s.family == "inet");
+    // ifupdown2 takes `iface NAME` without a family (or method) as inet static
+    let v4 = mine.iter().find(|s| s.family == "inet" || (u.two && s.family.is_empty()));
     i.file = v4.unwrap_or(&mine[0]).file.clone();
     i.kind = v4.map(|s| s.method.clone()).unwrap_or_default();
     // For ifupdown2 the link state decides; the `ifquery --state` record is ifupdown's.
     i.active = if u.two { ctx.cmd(&["ip", "-br", "link", "show", "dev", &i.name]).out.contains(" UP ") } else { u.up.contains(&i.name) };
     i.state = format!("{}{}", if i.active { "up" } else { "down" }, if u.auto.contains(&i.name) { ", auto" } else { "" });
     match v4 {
-        Some(s) if matches!(s.method.as_str(), "static" | "dhcp" | "manual") => i.cfg = Some(ifup_cfg(s)),
+        Some(s) if matches!(s.method.as_str(), "static" | "dhcp" | "manual") || (u.two && s.method.is_empty()) => i.cfg = Some(ifup_cfg(s)),
         Some(s) => i.notes.push(format!("its IPv4 method is {}", s.method)),
         None => i.cfg = Some(Cfg::default()),
     }
     if mine.iter().any(|s| s.opts.iter().any(|(k, _)| k == "inherits")) {
         i.block = "it inherits from another stanza: edit the file (e)".into();
-    }
-    if mine.iter().any(|s| s.family == "inet6") {
-        i.notes.push("its IPv6 stanza is left as it is".into());
     }
     true
 }
@@ -1019,6 +1084,15 @@ pub fn nd_cfg(text: &str) -> Cfg {
 
 /// The .network file with `new` IPv4 settings: DHCP=, IPv4 Address= and Gateway= and all DNS=
 /// lines of `[Network]` are replaced, MTUBytes= in `[Link]` too; everything else stays.
+///
+/// IPv6, when `new.v6` asks (systemd.network(5) has no switch that turns IPv6 off):
+/// - auto: IPv6AcceptRA=yes (SLAAC, and DHCPv6 when the router advertises it); the DHCPv6
+///   half of DHCP= stays as it was.
+/// - static: the IPv6 Address= lines and Gateway=, IPv6AcceptRA=no, no DHCPv6.
+/// - off: LinkLocalAddressing=no (ipv4 where IPv4 link-local was on) and IPv6AcceptRA=no, so the
+///   link gets no IPv6 address; the kernel's disable_ipv6 isn't set.
+///
+/// The IPv6 link-local address comes back for auto and static where the file had turned it off.
 pub fn nd_rewrite(text: &str, new: &Cfg) -> Result<String, String> {
     let lines: Vec<&str> = text.lines().collect();
     let secs = nd_sections(&lines);
@@ -1027,8 +1101,10 @@ pub fn nd_rewrite(text: &str, new: &Cfg) -> Result<String, String> {
     if secs.iter().any(|s| s == "Address" || s == "Route") {
         return Err("the file has [Address] or [Route] sections: edit it (e) instead".into());
     }
-    let old_dhcp = lines.iter().zip(&secs).filter(|(_, s)| *s == "Network").filter_map(|(l, _)| nd_key(l)).find(|(k, _)| k == "DHCP").map(|(_, v)| v).unwrap_or_default();
-    let v6 = dhcp_v6(&old_dhcp);
+    let net_key = |key: &str| lines.iter().zip(&secs).filter(|(_, s)| *s == "Network").filter_map(|(l, _)| nd_key(l)).find(|(k, _)| k == key).map(|(_, v)| v);
+    let old_dhcp = net_key("DHCP").unwrap_or_default();
+    let set6 = !new.v6.is_empty();
+    let v6 = dhcp_v6(&old_dhcp) && matches!(new.v6.as_str(), "" | "auto");
     // DHCPv6 stays as it was: an old DHCP=yes or ipv6 keeps the IPv6 half.
     let dhcp = match (new.dhcp, v6) {
         (true, true) => Some("yes"),
@@ -1044,13 +1120,35 @@ pub fn nd_rewrite(text: &str, new: &Cfg) -> Result<String, String> {
     if !new.gateway.is_empty() {
         add_net.push(format!("Gateway={}", new.gateway));
     }
+    if set6 {
+        // IPv4 link-local stays as the file had it (default: off, except for some ports)
+        let ll = net_key("LinkLocalAddressing").map(|v| v.to_ascii_lowercase());
+        let ll4 = ll.as_deref().is_some_and(|v| matches!(v, "yes" | "true" | "on" | "1" | "ipv4" | "fallback" | "ipv4-fallback"));
+        let ll6_off = ll.as_deref().is_some_and(|v| matches!(v, "no" | "false" | "off" | "0" | "ipv4" | "fallback" | "ipv4-fallback"));
+        if new.v6 == "static" {
+            add_net.extend(new.addrs6.iter().map(|a| format!("Address={a}")));
+            if !new.gateway6.is_empty() {
+                add_net.push(format!("Gateway={}", new.gateway6));
+            }
+        }
+        match new.v6.as_str() {
+            "off" => add_net.push(format!("LinkLocalAddressing={}", if ll4 { "ipv4" } else { "no" })),
+            _ if ll6_off => add_net.push(format!("LinkLocalAddressing={}", if ll4 { "yes" } else { "ipv6" })),
+            _ => {}
+        }
+        add_net.push(format!("IPv6AcceptRA={}", if new.v6 == "auto" { "yes" } else { "no" }));
+    }
     if !new.dns.is_empty() {
         add_net.push(format!("DNS={}", new.dns.join(" ")));
     }
     let add_link: Vec<String> = if new.mtu.is_empty() { vec![] } else { vec![format!("MTUBytes={}", new.mtu)] };
+    // a LinkLocalAddressing= that already gives IPv6 its link-local address stays where it is
+    let keep_ll = set6 && !add_net.iter().any(|l| l.starts_with("LinkLocalAddressing="));
     let drop = |s: &str, k: &str, v: &str| match (s, k) {
         ("Network", "DHCP") | ("Network", "DNS") => true,
-        ("Network", "Address") | ("Network", "Gateway") => is_v4(v),
+        ("Network", "Address") | ("Network", "Gateway") => is_v4(v) || set6,
+        ("Network", "IPv6AcceptRA") => set6,
+        ("Network", "LinkLocalAddressing") => set6 && !keep_ll,
         ("Link", "MTUBytes") => true,
         _ => false,
     };
@@ -1105,10 +1203,25 @@ fn trim_blank(v: &mut Vec<String>) {
 
 // ------------------------------------------------------------------------------- ifupdown files
 
+/// The hook that turns IPv6 off on an ifupdown interface: interfaces(5) has no option for it
+/// (ifupdown2's disable-ipv6 came with 3.3.0). It runs through sh with $IFACE set, before the
+/// interface comes up; a kernel without IPv6 has no such file, and that is no failure.
+pub const IFUP_V6_OFF: &str = "pre-up test ! -e /proc/sys/net/ipv6/conf/$IFACE/disable_ipv6 || echo 1 > /proc/sys/net/ipv6/conf/$IFACE/disable_ipv6";
+
+/// The shell line that turns IPv6 back on (what IFUP_V6_OFF turned off): ifupdown never does it
+/// itself, ifupdown2 only for some ports.
+fn ifup_v6_on(name: &str) -> String {
+    let p = format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", sq(name));
+    format!("{{ test ! -e {p} || echo 0 > {p}; }}")
+}
+
 /// The option lines for `new`, with the stanza's indentation. ifupdown, unlike ifupdown2, takes
 /// one address per stanza.
 fn ifup_opts(new: &Cfg, two: bool, ind: &str) -> Result<Vec<String>, String> {
     let mut v = Vec::new();
+    if new.v6 == "off" {
+        v.push(format!("{ind}{IFUP_V6_OFF}"));
+    }
     if !new.dhcp {
         if !two && new.addrs.len() > 1 {
             return Err("ifupdown takes one address per stanza: edit the file (e) to add more".into());
@@ -1128,21 +1241,30 @@ fn ifup_opts(new: &Cfg, two: bool, ind: &str) -> Result<Vec<String>, String> {
 }
 
 /// The file with the interface's `inet` stanza set to `new` (added after its other stanzas if
-/// it has none); other options and stanzas stay.
+/// it has none); other options and stanzas stay. ifupdown2 can hold IPv6 address and gateway
+/// lines in that stanza: they stay unless IPv6 changes. IPv6 changes go through ifup_v6.
 pub fn ifup_rewrite(text: &str, stanzas: &[Stanza], name: &str, new: &Cfg, two: bool) -> Result<String, String> {
     let lines: Vec<&str> = text.lines().collect();
     let method = if new.dhcp { "dhcp" } else { "static" };
+    let set6 = !new.v6.is_empty();
     let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    if let Some(st) = stanzas.iter().find(|s| s.name == name && s.family == "inet") {
+    // ifupdown2 takes `iface NAME` without a family as inet
+    if let Some(st) = stanzas.iter().find(|s| s.name == name && (s.family == "inet" || (two && s.family.is_empty()))) {
         let opt_lines = (st.start + 1)..st.end;
         let ind = lines[opt_lines.clone()].iter().find(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).map(|l| l[..l.len() - l.trim_start().len()].to_string()).unwrap_or_else(|| "    ".into());
         // The options this replaces; the rest (bridge-ports, up commands, comments...) stay.
-        let gone = ["address", "netmask", "gateway", "dns-nameservers", "mtu", "broadcast", "network", "pointopoint"];
+        let gone = ["netmask", "dns-nameservers", "mtu", "broadcast", "network", "pointopoint"];
         let kept: Vec<String> = lines[opt_lines]
             .iter()
             .filter(|l| {
-                let k = l.split_whitespace().next().unwrap_or("");
-                !gone.contains(&k)
+                let mut w = l.split_whitespace();
+                let k = w.next().unwrap_or("");
+                let v6 = w.next().is_some_and(|v| v.contains(':'));
+                let ours = match k {
+                    "address" | "gateway" => !v6 || set6,
+                    _ => gone.contains(&k),
+                };
+                !ours && !(set6 && l.trim() == IFUP_V6_OFF)
             })
             .map(|s| s.to_string())
             .collect();
@@ -1160,7 +1282,112 @@ pub fn ifup_rewrite(text: &str, stanzas: &[Stanza], name: &str, new: &Cfg, two: 
         stanza.extend(ifup_opts(new, two, "    ")?);
         out.splice(at..at, stanza);
     }
-    Ok(out.join("\n") + "\n")
+    let out = out.join("\n") + "\n";
+    if set6 { ifup_v6(&out, name, new, two) } else { Ok(out) }
+}
+
+/// The interface's `inet6` stanzas in a file rewritten for `new.v6`:
+/// - ifupdown: auto is `inet6 auto` (router advertisements); static is `inet6 static` with one
+///   address, the gateway and accept_ra 0, and one more `inet6 static` stanza for each other
+///   address (interfaces(5)); off has none, and the inet stanza's IFUP_V6_OFF hook.
+/// - ifupdown2, which has no `inet6 auto`: auto leaves IPv6 to the kernel (SLAAC) and keeps an
+///   `inet6 dhcp` stanza; static is one `inet6 static` stanza with every address; off as above.
+///
+/// The first inet6 stanza's other options and comments stay for auto and static.
+fn ifup_v6(text: &str, name: &str, new: &Cfg, two: bool) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    // (start, end, family, method) of each of the interface's stanzas; end is after its last
+    // option line, as parse_interfaces counts it
+    let mut st: Vec<(usize, usize, String, String)> = Vec::new();
+    let mut cur: Option<(usize, usize, String, String, bool)> = None;
+    for (n, raw) in lines.iter().enumerate() {
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let head = w[0];
+        if head == "iface" || IFUP_HEADS.contains(&head) || head.starts_with("allow-") {
+            if let Some((s, e, f, m, true)) = cur.take() {
+                st.push((s, e, f, m));
+            }
+            if head == "iface" {
+                let mine = w.get(1) == Some(&name);
+                cur = Some((n, n + 1, w.get(2).unwrap_or(&"").to_string(), w.get(3).unwrap_or(&"").to_string(), mine));
+            }
+        } else if let Some(c) = cur.as_mut() {
+            c.1 = n + 1;
+        }
+    }
+    if let Some((s, e, f, m, true)) = cur.take() {
+        st.push((s, e, f, m));
+    }
+    let inet_end = st.iter().filter(|(_, _, f, _)| f == "inet" || (two && f.is_empty())).map(|s| s.1).max().unwrap_or(lines.len());
+    let gone6 = ["address", "netmask", "gateway", "accept_ra", "autoconf", "dhcp", "request_prefix"];
+    let mut drop = vec![false; lines.len()];
+    let mut kept: Option<Vec<String>> = None;
+    for (s, e, _, m) in st.iter().filter(|x| x.2 == "inet6") {
+        if two && new.v6 == "auto" && m == "dhcp" {
+            continue;
+        }
+        if kept.is_none() {
+            kept = Some(lines[s + 1..*e].iter().filter(|l| !gone6.contains(&l.split_whitespace().next().unwrap_or(""))).map(|l| l.to_string()).collect());
+        }
+        drop[*s..*e].iter_mut().for_each(|d| *d = true);
+    }
+    let kept = kept.unwrap_or_default();
+    let ind = kept.iter().find(|l| !l.trim().is_empty()).map(|l| l[..l.len() - l.trim_start().len()].to_string()).unwrap_or_else(|| "    ".into());
+    let mut add: Vec<String> = Vec::new();
+    let head = |method: &str, add: &mut Vec<String>| {
+        add.push(String::new());
+        add.push(format!("iface {name} inet6 {method}"));
+    };
+    match (new.v6.as_str(), two) {
+        ("auto", false) => {
+            head("auto", &mut add);
+            add.extend(kept);
+        }
+        ("static", false) => {
+            for (n, a) in new.addrs6.iter().enumerate() {
+                head("static", &mut add);
+                if n == 0 {
+                    add.extend(kept.iter().cloned());
+                }
+                add.push(format!("{ind}address {a}"));
+                if n == 0 {
+                    if !new.gateway6.is_empty() {
+                        add.push(format!("{ind}gateway {}", new.gateway6));
+                    }
+                    // as NetworkManager's manual method: no routes or addresses from router advertisements
+                    add.push(format!("{ind}accept_ra 0"));
+                }
+            }
+        }
+        ("static", true) => {
+            head("static", &mut add);
+            add.extend(kept);
+            add.extend(new.addrs6.iter().map(|a| format!("{ind}address {a}")));
+            if !new.gateway6.is_empty() {
+                add.push(format!("{ind}gateway {}", new.gateway6));
+            }
+        }
+        _ => {}
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (n, l) in lines.iter().enumerate() {
+        if !drop[n] {
+            out.push(l.to_string());
+        }
+        if n + 1 == inet_end {
+            out.append(&mut add);
+        }
+    }
+    out.append(&mut add);
+    let mut text = out.join("\n");
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    Ok(text.trim_matches('\n').to_string() + "\n")
 }
 
 /// The file without the interface's stanzas and auto/allow-* mentions.
@@ -1260,8 +1487,10 @@ pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
         Owner::Ifupdown | Owner::Ifupdown2 => {
             let u = net.ifup.as_ref().ok_or("ifupdown isn't set up here")?;
             let text = ctx.file(&i.file).ok_or_else(|| format!("can't read {}", i.file))?;
-            let content = ifup_rewrite(&text, &u.stanzas, &i.name, new, u.two)?;
-            ifup_write(net, i, &mut plan, vec![(i.file.clone(), Some(content), true)], Mode::Change);
+            // line numbers count in the stanza's own file
+            let mine: Vec<Stanza> = u.stanzas.iter().filter(|s| s.file == i.file).cloned().collect();
+            let content = ifup_rewrite(&text, &mine, &i.name, new, u.two)?;
+            ifup_write(net, i, &mut plan, vec![(i.file.clone(), Some(content), true)], Mode::Change, !new.v6.is_empty());
             if !new.dns.is_empty() && !ctx.have("resolvconf") {
                 plan.notes.push("dns-nameservers takes effect only with the resolvconf package (or systemd-resolved's resolvconf)".into());
             }
@@ -1284,13 +1513,24 @@ fn describe(c: &Cfg) -> String {
     if !c.mtu.is_empty() {
         s.push_str(&format!(", MTU {}", c.mtu));
     }
+    match c.v6.as_str() {
+        "auto" => s.push_str(", IPv6 automatic"),
+        "off" => s.push_str(", IPv6 off"),
+        "static" => s.push_str(&format!(", IPv6 {}{}", c.addrs6.join(", "), if c.gateway6.is_empty() { String::new() } else { format!(" via {}", c.gateway6) })),
+        _ => {}
+    }
     s
 }
 
 /// The nmcli properties for `new`. DNS servers split into ipv4.dns and ipv6.dns (ipv6.dns is
 /// only touched when there are IPv6 servers now or before); the MTU property depends on the
 /// profile type.
-fn nm_props_for(i: &Iface, new: &Cfg) -> Result<Vec<(String, String)>, String> {
+///
+/// IPv6 (only when `new.v6` asks): auto, manual with addresses and gateway, or disabled.
+/// NetworkManager refuses addresses with any method but auto and manual, and a gateway with no
+/// addresses, so both are cleared in the same call when they don't apply. `disabled` came with
+/// NetworkManager 1.20; before it `ignore` leaves IPv6 to the kernel.
+fn nm_props_for(i: &Iface, new: &Cfg, disabled_ok: bool) -> Result<Vec<(String, String)>, String> {
     let (v4, v6): (Vec<String>, Vec<String>) = new.dns.iter().cloned().partition(|d| d.parse::<Ipv4Addr>().is_ok());
     let mut p = vec![
         ("ipv4.method".to_string(), if new.dhcp { "auto" } else { "manual" }.to_string()),
@@ -1300,6 +1540,20 @@ fn nm_props_for(i: &Iface, new: &Cfg) -> Result<Vec<(String, String)>, String> {
     ];
     if !v6.is_empty() || i.raw.get("ipv6.dns").is_some_and(|v| !v.is_empty()) {
         p.push(("ipv6.dns".into(), v6.join(",")));
+    }
+    let method6 = match new.v6.as_str() {
+        "auto" => Some("auto"),
+        "static" => Some("manual"),
+        "off" => Some(if disabled_ok { "disabled" } else { "ignore" }),
+        _ => None,
+    };
+    if let Some(m) = method6 {
+        if !v6.is_empty() && matches!(m, "disabled" | "ignore") {
+            return Err(format!("the IPv6 name servers ({}) need IPv6: remove them, or leave IPv6 on", v6.join(", ")));
+        }
+        p.push(("ipv6.method".into(), m.into()));
+        p.push(("ipv6.addresses".into(), new.addrs6.join(",")));
+        p.push(("ipv6.gateway".into(), new.gateway6.clone()));
     }
     let old_mtu = i.cfg.as_ref().map(|c| c.mtu.clone()).unwrap_or_default();
     if new.mtu != old_mtu {
@@ -1326,7 +1580,7 @@ fn nm_set(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, plan: &mut Plan) -> Result
     if i.id == i.name || i.id.is_empty() {
         return Err(format!("NetworkManager has no profile for {}: add one (a)", i.name));
     }
-    let props = nm_props_for(i, new)?;
+    let props = nm_props_for(i, new, nm_version(ctx) >= (1, 20))?;
     // The old values; an MTU that wasn't set goes back as "auto".
     let undo: Vec<(String, String)> = props.iter().map(|(k, _)| (k.clone(), i.raw.get(k).cloned().map(|v| if v.is_empty() && k.ends_with(".mtu") { "auto".into() } else { v }).unwrap_or_default())).collect();
     let modify = nm_modify(&i.id, &props);
@@ -1413,29 +1667,66 @@ fn netplan_stage(ctx: &Ctx, sets: &[(Option<String>, String)]) -> Result<Vec<(St
     result
 }
 
-/// The addresses and routes to set: the new IPv4 addresses plus the IPv6 ones already there,
-/// and the existing routes except the IPv4 default, with the new gateway as the first route.
+/// The addresses and routes to set: the new IPv4 addresses plus the IPv6 ones (those already
+/// there when IPv6 is kept, else the new static ones), and the existing routes except the IPv4
+/// default (and the IPv6 default when IPv6 changes), with the new gateways as the first routes.
+/// `to: default` with an IPv6 `via` is the IPv6 default route (netplan renders ::/0).
 fn netplan_values(new: &Cfg, node: Option<&Y>) -> Result<(Y, Y), String> {
-    // keep IPv6 addresses and routes other than the IPv4 default route
+    let keep6 = new.v6.is_empty();
     let mut addrs: Vec<Y> = new.addrs.iter().map(|a| q(a)).collect();
     let mut routes: Vec<Y> = Vec::new();
     if let Some(n) = node {
-        addrs.extend(n.get("addresses").map(Y::items).unwrap_or_default().into_iter().filter(|a| a.key_or_str().is_some_and(|s| !is_v4(&s))));
+        if keep6 {
+            addrs.extend(n.get("addresses").map(Y::items).unwrap_or_default().into_iter().filter(|a| a.key_or_str().is_some_and(|s| !is_v4(&s))));
+        }
         for r in n.get("routes").map(Y::items).unwrap_or_default() {
             if !matches!(r, Y::M(_)) {
                 return Err("its routes aren't in a form the panel can rewrite: edit the file (e)".into());
             }
             let to = r.get("to").and_then(Y::str).unwrap_or_default();
-            let v4_default = (to == "default" || to == "0.0.0.0/0") && r.get("via").and_then(Y::str).is_some_and(|v| is_v4(&v));
-            if !v4_default {
+            let via = r.get("via").and_then(Y::str).unwrap_or_default();
+            let v4_default = (to == "default" || to == "0.0.0.0/0") && is_v4(&via);
+            let v6_default = to == "::/0" || (to == "default" && via.contains(':'));
+            if !v4_default && (keep6 || !v6_default) {
                 routes.push(r);
             }
         }
     }
-    if !new.gateway.is_empty() {
-        routes.insert(0, Y::M(vec![("to".into(), q("default")), ("via".into(), q(&new.gateway))]));
+    if !keep6 {
+        addrs.extend(new.addrs6.iter().map(|a| q(a)));
     }
+    let mut first = Vec::new();
+    if !new.gateway.is_empty() {
+        first.push(Y::M(vec![("to".into(), q("default")), ("via".into(), q(&new.gateway))]));
+    }
+    if !keep6 && !new.gateway6.is_empty() {
+        first.push(Y::M(vec![("to".into(), q("default")), ("via".into(), q(&new.gateway6))]));
+    }
+    routes.splice(0..0, first);
     Ok((Y::L(addrs), Y::L(routes)))
+}
+
+/// netplan's IPv6 switches for `new.v6` (nothing when IPv6 is kept): dhcp6 and accept-ra, and
+/// the link-local list when it has to change (None: leave it). Under networkd, auto renders
+/// DHCP=ipv6 and IPv6AcceptRA=yes; static IPv6AcceptRA=no; off also LinkLocalAddressing=no
+/// (`link-local: []`), so the link has no IPv6 address. Off keeps an IPv4 link-local entry.
+fn netplan_v6(new: &Cfg, node: Option<&Y>) -> (Vec<(String, Y)>, Option<Vec<String>>) {
+    if new.v6.is_empty() {
+        return (vec![], None);
+    }
+    let auto = new.v6 == "auto";
+    let scalars = vec![("dhcp6".to_string(), Y::S(auto.to_string(), false)), ("accept-ra".into(), Y::S(auto.to_string(), false))];
+    let old: Option<Vec<String>> = node.and_then(|n| n.get("link-local")).map(|l| l.items().iter().filter_map(Y::str).collect());
+    let ll = match (new.v6.as_str(), old) {
+        ("off", old) => {
+            let old = old.unwrap_or_else(|| vec!["ipv6".into()]);
+            old.contains(&"ipv6".to_string()).then(|| old.into_iter().filter(|x| x != "ipv6").collect())
+        }
+        // IPv6 needs its link-local address: added back where the list leaves it out
+        (_, Some(old)) if !old.contains(&"ipv6".to_string()) => Some(old.into_iter().chain(["ipv6".to_string()]).collect()),
+        _ => None,
+    };
+    (scalars, ll)
 }
 
 /// Change a netplan definition with `netplan set` on a staged copy, in three calls: the
@@ -1447,11 +1738,24 @@ fn netplan_set(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, old: &Cfg, plan: &mut
     // The file the definition is in, when it is in /etc/netplan: new settings go there too.
     let hint = i.file.rsplit('/').next().and_then(|f| f.strip_suffix(".yaml")).filter(|_| i.file.starts_with("/etc/netplan/")).map(str::to_string);
     let (addrs, routes) = netplan_values(new, Some(&node))?;
+    let (v6, link_local) = netplan_v6(new, Some(&node));
     // scalars first so the definition never goes empty (netplan drops an empty one, file and all)
     let mut first = vec![("dhcp4".to_string(), Y::S(new.dhcp.to_string(), false))];
     first.push(("mtu".into(), if new.mtu.is_empty() { Y::Null } else { Y::S(new.mtu.clone(), false) }));
-    let clear = Y::M(vec![("addresses".into(), Y::Null), ("routes".into(), Y::Null), ("gateway4".into(), Y::Null), ("nameservers".into(), Y::M(vec![("addresses".into(), Y::Null)]))]);
+    first.extend(v6);
+    let mut clear = vec![("addresses".into(), Y::Null), ("routes".into(), Y::Null), ("gateway4".into(), Y::Null), ("nameservers".into(), Y::M(vec![("addresses".into(), Y::Null)]))];
+    if !new.v6.is_empty() {
+        // the deprecated gateway6 would add a second IPv6 default route
+        clear.push(("gateway6".into(), Y::Null));
+    }
+    if link_local.is_some() {
+        clear.push(("link-local".into(), Y::Null));
+    }
+    let clear = Y::M(clear);
     let mut fill = vec![];
+    if let Some(ll) = link_local {
+        fill.push(("link-local".to_string(), Y::L(ll.iter().map(|x| Y::S(x.clone(), false)).collect())));
+    }
     if !addrs.items().is_empty() {
         fill.push(("addresses".to_string(), addrs));
     }
@@ -1543,18 +1847,24 @@ enum Mode {
 /// Write ifupdown files and apply them. ifupdown2 applies everything with `ifreload -a` (which
 /// also brings down interfaces whose stanza is gone); ifupdown needs the interface taken down
 /// with the configuration it was brought up with, so a removal runs `ifdown` first.
-fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<String>, bool)>, mode: Mode) {
+///
+/// `v6`: IPv6 changes, so IPv6 is turned back on before the interface comes up again (and before
+/// the keep timer's reapply): ifupdown leaves disable_ipv6 as IFUP_V6_OFF set it, and the hook
+/// sets it again where the configuration still turns IPv6 off.
+fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<String>, bool)>, mode: Mode, v6: bool) {
     let two = i.owner == Owner::Ifupdown2;
     let n = sq(&i.name);
-    let cycle = format!("ifdown --force {n} >/dev/null 2>&1; ifup {n}");
+    let on = if v6 { format!("{}; ", ifup_v6_on(&i.name)) } else { String::new() };
+    let cycle = format!("{on}ifdown --force {n} >/dev/null 2>&1; ifup {n}");
     // What the keep timer runs after putting the files back: ifupdown2 reloads everything; for
     // ifupdown, a changed interface is cycled, an added one loses the addresses it got, and a
     // removed one comes back up.
     let reapply: Vec<String> = match (two, mode) {
-        (true, _) => vec!["ifreload -a".into()],
+        (true, _) => vec![format!("{on}ifreload -a")],
         (false, Mode::Change) if i.active => vec![cycle.clone()],
+        (false, Mode::Change) if v6 => vec![ifup_v6_on(&i.name)],
         (false, Mode::Change) => vec![],
-        (false, Mode::Add) => vec![format!("ip -4 address flush dev {n} scope global")],
+        (false, Mode::Add) => vec![format!("ip address flush dev {n} scope global")],
         (false, Mode::Remove) if i.active => vec![format!("ifup {n}")],
         (false, Mode::Remove) => vec![],
     };
@@ -1578,11 +1888,18 @@ fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<
     // file; either fails on a broken file before anything is applied.
     plan.steps.push(if two { Step::check(&["ifup", "-a", "-s"]) } else { Step::check(&["ifquery", "--list"]) });
     match (two, mode) {
+        (true, _) if v6 => plan.after.push(vec!["sh".into(), "-c".into(), format!("{on}ifreload -a")]),
         (true, _) => plan.after.push(owned(&["ifreload", "-a"])),
         (false, Mode::Change) if i.active => plan.after.push(vec!["sh".into(), "-c".into(), cycle]),
-        (false, Mode::Change) => plan.notes.push(format!("{} is down: the settings take effect at the next ifup {}", i.name, i.name)),
+        (false, Mode::Change) => {
+            if v6 {
+                plan.after.push(vec!["sh".into(), "-c".into(), ifup_v6_on(&i.name)]);
+            }
+            plan.notes.push(format!("{} is down: the settings take effect at the next ifup {}", i.name, i.name));
+        }
         // a step, not an after-command: rolling back takes it down again before the file goes
         (false, Mode::Add) => plan.steps.push(Step::run_undo(&["ifup", &i.name], &["ifdown", "--force", &i.name])),
+        (false, Mode::Remove) if v6 => plan.after.push(vec!["sh".into(), "-c".into(), ifup_v6_on(&i.name)]),
         (false, Mode::Remove) => {}
     }
 }
@@ -1625,7 +1942,11 @@ pub fn edit_plan(ctx: &Ctx, net: &Net, i: &Iface, path: &str, content: &str, exi
             }
         }
         Owner::Networkd => networkd_write(ctx, net, i, &mut plan, content),
-        Owner::Ifupdown | Owner::Ifupdown2 => ifup_write(net, i, &mut plan, vec![(path.to_string(), Some(content.to_string()), existed)], Mode::Change),
+        Owner::Ifupdown | Owner::Ifupdown2 => {
+            // a hand edit that turns IPv6 off or on through the hook
+            let v6 = content.contains("disable_ipv6") || ctx.file(path).is_some_and(|t| t.contains("disable_ipv6"));
+            ifup_write(net, i, &mut plan, vec![(path.to_string(), Some(content.to_string()), existed)], Mode::Change, v6);
+        }
         Owner::None => return Err(format!("nothing configures {} yet: add a configuration (a)", i.name)),
     }
     note_session(&mut plan, i, session);
@@ -1680,7 +2001,12 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
             // A file of its own: /etc/netplan/60-ctrlpanel-NAME.yaml.
             let file = format!("60-ctrlpanel-{}", keep::slug(&i.name));
             let (addrs, routes) = netplan_values(new, None)?;
+            let (v6, link_local) = netplan_v6(new, None);
             let mut m = vec![("dhcp4".to_string(), Y::S(new.dhcp.to_string(), false))];
+            m.extend(v6);
+            if let Some(ll) = link_local {
+                m.push(("link-local".into(), Y::L(ll.iter().map(|x| Y::S(x.clone(), false)).collect())));
+            }
             if !addrs.items().is_empty() {
                 m.push(("addresses".into(), addrs));
             }
@@ -1702,7 +2028,7 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
             let uuid = ctx.file("/proc/sys/kernel/random/uuid").map(|u| u.trim().to_string()).filter(|u| u.len() == 36).ok_or("can't make a profile UUID")?;
             let mut argv = owned(&["nmcli", "connection", "add", "type", "ethernet", "ifname", &i.name, "con-name", &i.name, "connection.uuid", &uuid]);
             let probe = Iface { kind: "802-3-ethernet".into(), ..Default::default() };
-            for (k, v) in nm_props_for(&probe, new)? {
+            for (k, v) in nm_props_for(&probe, new, nm_version(ctx) >= (1, 20))? {
                 if !v.is_empty() {
                     argv.push(k);
                     argv.push(v);
@@ -1740,7 +2066,7 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
             let content = add_auto(&ifup_rewrite(&text, &[], &i.name, new, u.two)?, &i.name);
             i2.file = path.clone();
             i2.owner = if u.two { Owner::Ifupdown2 } else { Owner::Ifupdown };
-            ifup_write(net, &i2, &mut plan, vec![(path, Some(content), existed)], Mode::Add);
+            ifup_write(net, &i2, &mut plan, vec![(path, Some(content), existed)], Mode::Add, false);
         }
         Owner::None => return Err("no network configuration tool found (netplan, NetworkManager, systemd-networkd or ifupdown)".into()),
     }
@@ -1814,14 +2140,18 @@ pub fn remove_plan(ctx: &Ctx, net: &Net, i: &Iface, session: Option<&str>) -> Re
             let u = net.ifup.as_ref().ok_or("ifupdown isn't set up here")?;
             let files: BTreeSet<String> = u.stanzas.iter().filter(|s| s.name == i.name).map(|s| s.file.clone()).collect();
             let mut changes = Vec::new();
+            let mut v6 = false;
             for f in files {
                 let text = ctx.file(&f).unwrap_or_default();
-                let left = ifup_remove(&text, &u.stanzas, &i.name);
+                v6 |= text.contains(IFUP_V6_OFF);
+                // line numbers count in the stanza's own file
+                let mine: Vec<Stanza> = u.stanzas.iter().filter(|s| s.file == f).cloned().collect();
+                let left = ifup_remove(&text, &mine, &i.name);
                 // A sourced file left with nothing in it is removed; the main file always stays.
                 let removable = f != "/etc/network/interfaces" && !has_content(&left);
                 changes.push((f, if removable { None } else { Some(left) }, true));
             }
-            ifup_write(net, i, &mut plan, changes, Mode::Remove);
+            ifup_write(net, i, &mut plan, changes, Mode::Remove, v6);
         }
         Owner::None => return Err(format!("nothing configures {}", i.name)),
     }

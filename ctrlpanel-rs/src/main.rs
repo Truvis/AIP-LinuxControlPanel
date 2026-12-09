@@ -131,9 +131,11 @@ USAGE
                                               its IPv4 settings
   ctrlpanel net show IFACE [--json]           one interface, with its tool's own view of it
   ctrlpanel net set IFACE dhcp|static [ADDR/PREFIX[,...]] [gw IP|none] [dns IP[,...]|none]
-                                              [mtu N|default]
-                                              change its IPv4 settings through its tool (what isn't given
-                                              stays); keep the change within 180 seconds or it is undone
+                                              [mtu N|default] [ipv6 keep|auto|static|off]
+                                              [addr6 ADDR6/PREFIX] [gw6 IP6]
+                                              change its settings through its tool (what isn't given
+                                              stays; IPv6 only when asked); keep the change within 180
+                                              seconds or it is undone
   ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
   ctrlpanel net edit IFACE                    edit the file behind it in $EDITOR, then check and apply it
   ctrlpanel net remove IFACE                  remove its configuration
@@ -1186,15 +1188,21 @@ fn net_args(args: &[String], cur: &sys::ifaces::Cfg) -> Result<sys::ifaces::Cfg,
         m => return Err(format!("the method is dhcp or static, not {}", util::sanitize(m))),
     };
     let (mut addrs, mut gw, mut dns, mut mtu) = (None::<String>, None::<String>, None::<String>, None::<String>);
+    let (mut v6, mut addrs6, mut gw6) = (None::<String>, Vec::<String>::new(), String::new());
     while let Some(t) = it.next() {
         let mut val = || it.next().map(str::to_string).ok_or_else(|| format!("{t} needs a value"));
         match t {
             "gw" | "gateway" | "via" => gw = Some(val()?),
             "dns" | "nameservers" => dns = Some(val()?),
             "mtu" => mtu = Some(val()?),
-            // A word with a / or a . is an address; several are joined with commas.
-            a if a.contains('/') || a.contains('.') => addrs = Some(addrs.map(|x| format!("{x},{a}")).unwrap_or_else(|| a.to_string())),
-            other => return Err(format!("unknown argument {}: give addresses, gw, dns or mtu", util::sanitize(other))),
+            "ipv6" | "v6" => v6 = Some(val()?),
+            "addr6" | "address6" => addrs6.push(val()?),
+            "gw6" | "gateway6" => gw6 = val()?,
+            // A word with a : and a / is an IPv6 address; one with a / or a . an IPv4 address.
+            // Several are joined with commas.
+            a if a.contains(':') && a.contains('/') => addrs6.push(a.to_string()),
+            a if !a.contains(':') && (a.contains('/') || a.contains('.')) => addrs = Some(addrs.map(|x| format!("{x},{a}")).unwrap_or_else(|| a.to_string())),
+            other => return Err(format!("unknown argument {}: give addresses, gw, dns, mtu, ipv6, addr6 or gw6", util::sanitize(other))),
         }
     }
     // "none" (or "default" for the MTU) clears a setting. What isn't given stays as it is,
@@ -1204,7 +1212,9 @@ fn net_args(args: &[String], cur: &sys::ifaces::Cfg) -> Result<sys::ifaces::Cfg,
     let gw = if dhcp { gw.map(|g| none(g, "none")).unwrap_or_default() } else { gw.map(|g| none(g, "none")).unwrap_or_else(|| cur.gateway.clone()) };
     let dns = dns.map(|d| none(d, "none")).unwrap_or_else(|| cur.dns.join(","));
     let mtu = mtu.map(|m| none(m, "default")).unwrap_or_else(|| cur.mtu.clone());
-    sys::ifaces::Cfg::parse(if dhcp { "dhcp" } else { "static" }, &addrs, &gw, &dns, &mtu)
+    // IPv6 stays as it is unless asked; IPv6 addresses or a gateway alone mean static.
+    let v6 = v6.unwrap_or_else(|| if addrs6.is_empty() && gw6.is_empty() { String::new() } else { "static".into() });
+    sys::ifaces::Cfg::parse(if dhcp { "dhcp" } else { "static" }, &addrs, &gw, &dns, &mtu)?.with_v6(&v6, &addrs6.join(","), &gw6)
 }
 
 /// The net subcommands: list, show, set, add, edit, remove, up and down.

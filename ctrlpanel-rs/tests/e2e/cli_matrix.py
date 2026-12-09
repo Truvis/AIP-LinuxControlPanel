@@ -151,6 +151,12 @@ CASES = [
     # a method that doesn't exist, an address without its prefix length, an MTU below 68 (the IPv4
     # minimum, RFC 791)
     (BAD, ["net", "set", "lo", "bogus", "--yes"]), (BAD, ["net", "set", "lo", "static", "10.0.0.1", "--yes"]), (BAD, ["net", "set", "lo", "static", "10.0.0.1/8", "mtu", "9", "--yes"]),
+    # IPv6 (after dhcp, so IPv4 is no reason to refuse): a mode that doesn't exist, static without
+    # an address, an address without its prefix length, a multicast address, a gateway with
+    # automatic IPv6
+    (BAD, ["net", "set", "lo", "dhcp", "ipv6", "bogus", "--yes"]), (BAD, ["net", "set", "lo", "dhcp", "ipv6", "static", "--yes"]),
+    (BAD, ["net", "set", "lo", "dhcp", "addr6", "2001:db8::1", "--yes"]), (BAD, ["net", "set", "lo", "dhcp", "ff02::1/64", "--yes"]),
+    (BAD, ["net", "set", "lo", "dhcp", "ipv6", "auto", "gw6", "fe80::1", "--yes"]),
     (RO, ["fstab"]), (RO, ["fstab", "--json"]), (MAYBE, ["fw"]), (MAYBE, ["fw", "--json"]), (MAYBE, ["pkg", "search", "zzzz-no-such-package"]),
     (DRY, ["user", "add", "cpmatrix", "--dry-run"]), (DRY, ["group", "add", "cpmatrix", "--dry-run"]), (DRY, ["fstab", "add", "tmpfs", "/mnt/cpmatrix", "tmpfs", "--dry-run"]),
     (DRY, ["pkg", "install", "zzzz-no-such-package", "--dry-run"]), (DRY, ["fw", "add", "allow", "8443", "tcp", "--dry-run"]),

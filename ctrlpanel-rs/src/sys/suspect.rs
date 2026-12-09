@@ -80,7 +80,10 @@ pub fn raw_sockets(root: &Root) -> BTreeMap<u64, &'static str> {
 /// working them out reads every open file it has (for raw sockets), so a sample works them out
 /// only for processes it hasn't seen, and every [`REDO_EVERY`]th sample for all of them again (a
 /// raw socket opened later still shows within half a minute at the panel's 2 s sample rate).
-static CACHE: Mutex<Option<(u32, HashMap<(i32, u64), Vec<Sign>>)>> = Mutex::new(None);
+static CACHE: Mutex<Option<(u32, SignMap)>> = Mutex::new(None);
+
+/// Signs by (PID, start time).
+type SignMap = HashMap<(i32, u64), Vec<Sign>>;
 
 /// How many samples a cached sign lasts.
 const REDO_EVERY: u32 = 15;
