@@ -123,9 +123,23 @@ pub fn add_user(ctx: &Ctx, name: &str, full: &str, shell: &str, groups: &str, ad
     plan.steps.push(Step::Run { argv, undo: Some(owned(&["userdel", "--remove", "--", name])) });
     plan.notes.push(format!("{name} has no password yet: set one with `passwd {name}`, or add an SSH key; until then password logins are refused"));
     if admin {
-        plan.notes.push(format!("{name} can run commands as root with sudo (group {})", admin_group(ctx)));
+        let g = admin_group(ctx);
+        plan.notes.push(admin_note(ctx, name, &g).unwrap_or_else(|| format!("{name} can run commands as root with sudo (group {g})")));
     }
     Ok(plan)
+}
+
+/// When membership in the admin group `g` wouldn't let `name` become root: sudo isn't
+/// installed, or sudoers doesn't grant the group (Arch ships its %wheel line commented out).
+/// None when it does, or when sudoers can't be read to tell.
+fn admin_note(ctx: &Ctx, name: &str, g: &str) -> Option<String> {
+    let grants = crate::security::root_grants(ctx);
+    if !grants.known {
+        return (!ctx.exists("/usr/bin/sudo") && !ctx.exists("/usr/sbin/sudo") && !ctx.exists("/usr/bin/doas")).then(|| format!("sudo isn't installed, so group {g} doesn't let {name} run commands as root yet: install sudo and make sure sudoers grants %{g}"));
+    }
+    (!grants.groups.contains(g)).then(|| {
+        format!("sudoers doesn't grant group {g} here{}, so {name} can't run commands as root with sudo yet: run visudo and enable the %{g} line", if grants.commented { " (its %group line is commented out)" } else { "" })
+    })
 }
 
 /// Lock or unlock an account's password (`usermod -L` puts a ! in front of the hash, -U takes it
@@ -191,6 +205,12 @@ pub fn set_groups(ctx: &Ctx, name: &str, groups: &str) -> Result<Plan, String> {
     let admin = admin_group(ctx);
     if have.contains(&admin) && !want.contains(&admin) && std::env::var("SUDO_USER").is_ok_and(|u| u == name) {
         plan.notes.insert(0, format!("you are taking yourself out of {admin}: your next sudo will be refused (this session keeps root)"));
+    }
+    if want.contains(&admin)
+        && !have.contains(&admin)
+        && let Some(n) = admin_note(ctx, name, &admin)
+    {
+        plan.notes.push(n);
     }
     plan.notes.push("group changes apply at the user's next login".into());
     Ok(plan)
@@ -908,6 +928,28 @@ mod tests {
         Ctx::fake(root, Family::Debian, &[])
     }
 
+    /// The admin note follows sudoers: granted on Debian, not on Arch's default sudoers (its
+    /// %wheel line commented out), granted again once a sudoers.d drop-in names the group.
+    #[test]
+    fn admin_follows_sudoers() {
+        let deb = tree("sudoers-deb", &[("/etc/passwd", PASSWD), ("/etc/group", GROUP), ("/etc/shells", "/bin/bash\n"), ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n")]);
+        let p = add_user(&Ctx::fake(deb.clone(), Family::Debian, &[]), "carol", "", "", "", true).unwrap();
+        assert!(p.notes.iter().any(|n| n == "carol can run commands as root with sudo (group sudo)"), "{:?}", p.notes);
+        let arch_group = "root:x:0:\nwheel:x:998:\nalice:x:1000:\nbob:x:1001:\n";
+        let arch = tree("sudoers-arch", &[("/etc/passwd", PASSWD), ("/etc/group", arch_group), ("/etc/shells", "/bin/bash\n"), ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n# %wheel ALL=(ALL:ALL) ALL\n")]);
+        let ctx = Ctx::fake(arch.clone(), Family::Arch, &[]);
+        let p = add_user(&ctx, "carol", "", "", "", true).unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("doesn't grant group wheel") && n.contains("commented out") && n.contains("visudo")), "{:?}", p.notes);
+        let p = set_groups(&ctx, "bob", "wheel").unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("doesn't grant group wheel")), "{:?}", p.notes);
+        arch.write_atomic("/etc/sudoers.d/wheel", b"%wheel ALL=(ALL:ALL) ALL\n", 0o440, None).unwrap();
+        let p = add_user(&Ctx::fake(arch.clone(), Family::Arch, &[]), "carol", "", "", "", true).unwrap();
+        assert!(p.notes.iter().any(|n| n == "carol can run commands as root with sudo (group wheel)"), "{:?}", p.notes);
+        for r in [deb, arch] {
+            let _ = std::fs::remove_dir_all(&r.0);
+        }
+    }
+
     /// Name rules, the admin group, useradd's exact command and undo, refusals, gpasswd's
     /// differences, shells and groups.
     #[test]
@@ -921,6 +963,8 @@ mod tests {
         let Some(Step::Run { argv, undo: Some(u) }) = p.steps.last() else { panic!() };
         assert_eq!(argv.join(" "), "useradd --create-home --shell /usr/bin/fish --comment Carol C --groups adm,sudo -- carol");
         assert_eq!(u.join(" "), "userdel --remove -- carol");
+        // no sudoers here and no sudo program: the note says so instead of promising sudo
+        assert!(p.notes.iter().any(|n| n.contains("sudo isn't installed")), "{:?}", p.notes);
         assert!(add_user(&ctx, "alice", "", "", "", false).is_err() && add_user(&ctx, "dave", "", "/bin/zsh", "", false).is_err() && add_user(&ctx, "dave", "", "", "nope", false).is_err());
         assert!(delete_user(&ctx, "root").is_err() && delete_user(&ctx, "bin").is_err());
         assert!(delete_user(&ctx, "bob").unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, undo: None } if argv.join(" ") == "userdel -- bob")));

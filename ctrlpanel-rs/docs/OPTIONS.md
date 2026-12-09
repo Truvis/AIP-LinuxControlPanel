@@ -36,7 +36,7 @@ clean-up tasks work without it.
 |---|---|---|---|
 | `audit` | Run the 125 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
-| `fix --failed` | The same for every failing check that is safe to fix in bulk | `--yes`, `--dry-run` | yes |
+| `fix --failed` | The same for every failing check that is safe to fix in bulk; one that can't be fixed on this system (no separate /home, a PAM stack to edit by hand) is left out and named in the preview instead of stopping the rest | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |
 
 Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kptr-restrict`.

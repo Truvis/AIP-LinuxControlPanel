@@ -94,8 +94,14 @@ Lockout protection:
   `sshd_config`. Either way they win, because sshd uses the first value it reads.
 - `sshd -t` must pass, then `sshd -T` must report each new value. If an earlier file overrides
   a value, the change is undone rather than silently doing nothing.
-- `PermitRootLogin no` is refused unless another sudo/wheel/admin account can log in, with an
-  SSH key, or with a password while password logins are on.
+- sshd is then reloaded, except while its socket listens (socket activation): there it is
+  restarted, because a reloaded sshd re-executes, tries to bind the port the socket holds and
+  exits (seen on Debian 12 with ssh.socket enabled). The socket keeps the port and open
+  sessions stay. The same goes for SSH edits in the Apps section.
+- `PermitRootLogin no` is refused unless another account that sudo or doas lets become root can
+  log in, with an SSH key, or with a password while password logins are on. Membership in wheel
+  or sudo counts only where sudoers (or doas.conf) grants that group: Arch ships its `%wheel`
+  line commented out. Adding an admin account says the same in its preview.
 - The **firewall** fix starts a transient systemd timer before enabling ufw or firewalld. You get
   180 seconds to confirm. If you don't, or your session drops, the timer turns the firewall off
   by itself. SSH's port is allowed first, and the preview lists the listening ports that will be
@@ -171,7 +177,8 @@ version 240, some views have less detail, for example no sandboxing exposure sco
 ctrlpanel [--dry-run]                       the full-screen panel
 ctrlpanel audit [--json] [--fail-only]      hardening audit; exit 2 if anything fails
 ctrlpanel fix ID... [--yes] [--dry-run]     preview and apply fixes for the given checks
-ctrlpanel fix --failed [--yes] [--dry-run]  fix every failing check that is safe in bulk
+ctrlpanel fix --failed [--yes] [--dry-run]  fix every failing check that is safe in bulk (a fix
+                                            that can't be made here is left out and named)
 ctrlpanel rollback ID|latest [--yes]        undo a recorded change
 ctrlpanel history [--json]                  list recorded changes
 ctrlpanel cleanup [--json]                  what each clean-up task would free
@@ -651,7 +658,7 @@ describes, so turning it back on restores exactly what was there:
 | motd scripts (Debian, Ubuntu) | /etc/update-motd.d | not executable. pam_motd runs them as root at every SSH and console login with `run-parts --lsbsysinit`; names that skips are marked as never run | pam_motd, run-parts(8) |
 | udev rules that run programs | /etc/udev/rules.d/*.rules with RUN or PROGRAM | renamed (udev reads only *.rules), then `udevadm control --reload` | udev(7) |
 | /etc/ld.so.preload | the file | renamed; programs started afterwards don't preload the libraries | ld.so(8) |
-| Network hooks | ifupdown's if-up.d and if-pre-up.d, NetworkManager's dispatcher.d, networkd-dispatcher | not executable; ifupdown names run-parts skips are marked as never run | NetworkManager-dispatcher(8), run-parts(8) |
+| Network hooks | ifupdown's if-up.d and if-pre-up.d, NetworkManager's dispatcher.d, networkd-dispatcher | not executable; ifupdown names run-parts skips are marked as never run, and a folder whose program isn't installed (no ifup and no Debian NetworkManager bridge script for ifupdown's, no NetworkManager, no networkd-dispatcher) is listed as run by nothing | NetworkManager-dispatcher(8), run-parts(8) |
 | cloud-init scripts | /var/lib/cloud/scripts/per-boot, per-instance, per-once | not executable | cloud-init documentation |
 | Lingering | `/var/lib/systemd/linger` | `loginctl disable-linger`; refused while systemd-logind is masked (container images mask it), since loginctl can't reach it and nothing would start the user's services | loginctl(1) |
 | User units for everyone | `/etc/systemd/user/*.wants` | `systemctl --global disable` | systemctl(1) |
@@ -1023,7 +1030,7 @@ file by file in the preview. All clean-ups are one-way.
 |---|---|---|
 | Debian, Ubuntu, Proxmox VE | `ID`/`ID_LIKE` debian or ubuntu | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261, where SysV and rc.local support are gone), below. Startup also ran on Debian 12 and Ubuntu 22.04 (`e2e-startup.sh`, 120 checks each), where 22.04's ssh.socket, which conflicts with ssh.service, showed that a socket's `Conflicts=` needs steps of its own. GRUB's grub-editenv ran for real; update-grub, Proxmox's qm, pct and proxmox-boot-tool, and Incus are unit-tested only |
 | RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. firewalld's status and rules ran on Fedora 41 (`firewall_matrix.py`), Flatpak and autofs too, and dnf on both generations (`e2e-rpm.sh`: dnf 4 on AlmaLinux 9.9, dnf5 on Fedora 41): search, previews, installs and removals with their rollbacks, versionlock, updates and security advisories, and the automatic-updates fix. Startup ran on both (`e2e-startup.sh`, 84 checks on Fedora 41 and 88 on AlmaLinux 9.9), which found that Fedora's and RHEL's systemd runs `/etc/rc.d/rc.local`, not `/etc/rc.local`, and that the AlmaLinux image masks systemd-logind, both now reported. The crypto policy fix (also on Fedora's minimal image, which has no update-crypto-policies) and grubby (kernel parameters with exact and out-of-order rollbacks, the default entry, on Boot Loader Specification entries) ran on both too (`e2e-rhel-checks.sh`). Untested: the auditd fix (a container can't run auditd, so the check is not applicable there) and menu timeouts through grub2-mkconfig (it can't probe a container's root; only the clean failure is tested) |
-| Arch, CachyOS | `ID`/`ID_LIKE` arch | **Tested** in an Arch container booted with systemd 262 (`e2e-arch.sh`, 79 checks): units, rc.local through the rc-local.service ctrlpanel writes (run at a real boot), the default target, profile.d, modules-load.d, the login.defs, TMOUT, journal, core dump and network sysctl fixes, the umask fix and root logins checked through real SSH logins, the SSH checks before sshd's host keys exist, and pacman (installs and removals with their rollbacks, IgnorePkg holds, pending and security updates through checkupdates and arch-audit, a full upgrade), and the panel's click test there (`ui_click_test.py`: 653 actions over every section, each with a visible reaction). A bare-metal Arch install (boot loaders) is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
+| Arch, CachyOS | `ID`/`ID_LIKE` arch | **Tested** in an Arch container booted with systemd 262 (`e2e-arch.sh`, 81 checks): units, rc.local through the rc-local.service ctrlpanel writes (run at a real boot), the default target, profile.d, modules-load.d, the login.defs, TMOUT, journal, core dump and network sysctl fixes, the umask fix and root logins checked through real SSH logins, the SSH checks before sshd's host keys exist, and pacman (installs and removals with their rollbacks, IgnorePkg holds, pending and security updates through checkupdates and arch-audit, a full upgrade), and the panel's click test there (`ui_click_test.py`: 653 actions over every section, each with a visible reaction). A bare-metal Arch install (boot loaders) is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
 | Other | | views work; package and some hardening features report "unsupported" |
 
 The header shows "untested" or "partly tested" for those families. Linux only: building for
@@ -1092,7 +1099,11 @@ interfaces come from sysfs and getifaddrs.
     real effect (`sshd -T`, a real SSH handshake, `systemctl`, `findmnt`, `visudo -c`, file
     modes, the container's own network sysctls), rolls back, and checks that the original state
     is back. Failure paths are tested on purpose: an overriding sshd drop-in, the root-login
-    lockout guard, non-root.
+    lockout guard, non-root. The suite also ran on Debian 12, Ubuntu 22.04 (97 checks each),
+    Fedora 41, AlmaLinux 9.9 (93 each) and Arch (94). It found that a bulk fix stopped at the
+    first fix that can't be made on the system (`mnt-home` without a separate /home,
+    `acct-pwquality` on Arch), that reloading sshd behind Debian 12's listening ssh.socket kills
+    it, and that the root-login guard counted wheel members whom Arch's sudoers grants nothing.
   - `tests/e2e/e2e-fw.sh`: 19 firewall checks. No confirmation means it's rolled back. `keep`
     keeps the rules, stops the timer, and is recorded: the history says "applied, confirmed" and
     the journal has a `kept` event. `ctrlpanel` killed with SIGKILL right after enabling ufw
@@ -1182,7 +1193,7 @@ interfaces come from sysfs and getifaddrs.
     toolbar it took the sidebar's app mark, ○ on Fedora's rpm row, for a toggle and clicked the
     sidebar's border) and one click on the Dashboard's `l` while six runs shared the CPU; with
     the test fixed, those sections passed again on their own (323 actions).
-  - `tests/e2e/e2e-arch.sh`: Arch booted with systemd 262 (79 checks; it needs a cgroup2
+  - `tests/e2e/e2e-arch.sh`: Arch booted with systemd 262 (81 checks; it needs a cgroup2
     hierarchy, which a container on a cgroup v1 host mounts itself, see tests/e2e/README.md): the
     Startup paths (rc.local through the rc-local.service written for systemd 260 and later, which
     also ran /etc/rc.local at a real boot of the container), the hardening fixes checked with the
@@ -1277,6 +1288,12 @@ interfaces come from sysfs and getifaddrs.
     scripts by real SSH logins (pam_motd's /run/motd.dynamic); ld.so.preload by ldd; ifupdown
     hooks by `run-parts --test`; udev rules, NetworkManager and cloud-init scripts by name and
     mode. A CRLF cron.d file without a final newline is edited and rolled back byte for byte.
+    The same suite ran on Debian 12, Ubuntu 22.04 (74 checks each), Fedora 41 (68), AlmaLinux
+    9.9 (68) and Arch (63): SysV scripts through chkconfig and `/etc/rc.d/init.d` on Fedora and
+    RHEL (which found that ctrlpanel only knew Debian's `/etc/init.d` as a script's source), and
+    listed as not run on Arch's systemd 262; motd scripts only on Debian, where pam_motd runs
+    them; network hooks listed as run by nothing where no ifup, NetworkManager or
+    networkd-dispatcher is installed.
 - Ubuntu 26.10 with real systemd 261 (no SysV or rc-local generators):
   - `tests/e2e/e2e-guests.sh`: 100 checks with real Docker 29, Podman 5.8, LXC 7, libvirt 12's LXC
     driver, at, anacron and grub-common. Restart policies are judged by restarting docker.service

@@ -796,6 +796,9 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
         return Err("fixes need root, previews too (they read files only root can read, such as sshd -T and the sudoers files): run ctrlpanel with sudo".into());
     }
     let mut parts = Vec::new();
+    // In a batch, a fix that can't be made here (/home isn't a separate file system, a PAM
+    // stack to edit by hand) is left out and named, rather than stopping every other fix.
+    let mut left_out: Vec<String> = Vec::new();
     for c in selected {
         // Evaluated now, after the fixes before it were absorbed: a check that an earlier fix in the
         // batch already satisfies is skipped.
@@ -811,7 +814,14 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
             }
             continue;
         }
-        let mut p = fix_one(ctx, c, &f).map_err(|e| format!("{}: {e}", c.id))?;
+        let mut p = match fix_one(ctx, c, &f) {
+            Ok(p) => p,
+            Err(e) if selected.len() > 1 => {
+                left_out.push(format!("{}: {e}", c.id));
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", c.id)),
+        };
         p.title = format!("Fix: {}", c.title);
         p.source = c.id.to_string();
         if !c.risk.is_empty() {
@@ -821,9 +831,19 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
         ctx.absorb(&p);
         parts.push(p);
     }
+    let left_out_note = |plan: &mut Plan| {
+        for (i, l) in left_out.iter().enumerate() {
+            plan.notes.insert(i, format!("left out, can't be fixed here: {l}"));
+        }
+    };
     match parts.len() {
+        0 if !left_out.is_empty() => Err(format!("none of these can be fixed here: {}", left_out.join("; "))),
         0 => Err("nothing to fix: the selected checks already pass".into()),
-        1 => Ok(coalesce(parts.remove(0))),
+        1 => {
+            let mut plan = coalesce(parts.remove(0));
+            left_out_note(&mut plan);
+            Ok(plan)
+        }
         // Several fixes become one plan: their steps in order, each `after` command and note once,
         // and the lockout guard if any fix has one.
         n => {
@@ -844,6 +864,7 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
                     plan.keep = p.keep;
                 }
             }
+            left_out_note(&mut plan);
             Ok(coalesce(plan))
         }
     }
@@ -1499,6 +1520,17 @@ fn sshd_managed_content(ctx: &Ctx, settings: &[(&str, String)]) -> Result<(Strin
     }
 }
 
+/// How sshd is made to read a new configuration: `try-reload-or-restart`, or `try-restart`
+/// while its socket listens (socket activation). There a reload takes sshd down: on SIGHUP it
+/// re-executes, tries to bind the port the socket holds and exits (Debian 12's openssh-server
+/// 9.2p1 with its ssh.socket). Restarted, it takes the socket's descriptor again, and open
+/// sessions stay (the unit has KillMode=process). `try-` leaves an sshd that isn't running
+/// alone: the next connection starts it with the new file.
+pub fn ssh_apply_verb(ctx: &Ctx, unit: &str) -> &'static str {
+    let sock = format!("{}.socket", unit.trim_end_matches(".service"));
+    if ctx.cmd(&["systemctl", "is-active", "--", &sock]).out.trim() == "active" { "try-restart" } else { "try-reload-or-restart" }
+}
+
 /// The SSH server's unit: the family's usual name (ssh.service on Debian, sshd.service
 /// elsewhere) if it is loaded, else the other name if that one is, else the usual name.
 pub fn ssh_unit(ctx: &Ctx) -> String {
@@ -1536,38 +1568,26 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     for (k, v) in settings {
         plan.steps.push(Step::Verify { argv: vec![sshd.clone(), "-T".into()], expect: format!("{} {v}", k.to_ascii_lowercase()) });
     }
-    plan.after.push(vec!["systemctl".into(), "try-reload-or-restart".into(), ssh_unit(ctx)]);
+    let unit = ssh_unit(ctx);
+    plan.after.push(vec!["systemctl".into(), ssh_apply_verb(ctx, &unit).into(), unit]);
     plan.notes.push("open SSH sessions stay connected through the reload; open a second session and log in before closing this one".into());
     Ok(plan)
 }
 
 /// Refuse to turn off root SSH logins unless another admin account can log in.
 fn admin_access_guard(ctx: &Ctx) -> Result<(), String> {
+    let RootGrants { mut users, groups, commented, .. } = root_grants(ctx);
     let group = ctx.file("/etc/group").unwrap_or_default();
-    // Members of the usual admin groups (sudo, wheel, admin), by name, and the groups' ids for
-    // accounts whose primary group it is.
-    let mut members: HashSet<String> = HashSet::new();
+    // members of the granted groups, by name, and the groups' ids for accounts whose primary
+    // group it is
     let mut gids: HashSet<u32> = HashSet::new();
     for l in group.lines() {
         let f: Vec<&str> = l.split(':').collect();
-        if f.len() >= 4 && matches!(f[0], "sudo" | "wheel" | "admin") {
+        if f.len() >= 4 && groups.contains(f[0]) {
             if let Ok(g) = f[2].parse() {
                 gids.insert(g);
             }
-            members.extend(f[3].split(',').filter(|m| !m.is_empty()).map(str::to_string));
-        }
-    }
-    // Plus users named in sudoers lines that mention ALL. A rough reading: a line limited to a
-    // few commands counts too, while aliases and other groups (%name) don't.
-    let mut sudoers = ctx.file("/etc/sudoers").unwrap_or_default();
-    for n in ctx.list("/etc/sudoers.d") {
-        sudoers.push_str(&ctx.file(&format!("/etc/sudoers.d/{n}")).unwrap_or_default());
-    }
-    for l in sudoers.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('%') && !l.starts_with("Defaults")) {
-        if let Some(u) = l.split_whitespace().next()
-            && l.contains("ALL")
-        {
-            members.insert(u.to_string());
+            users.extend(f[3].split(',').filter(|m| !m.is_empty()).map(str::to_string));
         }
     }
     let shadow = ctx.file("/etc/shadow").unwrap_or_default();
@@ -1577,7 +1597,7 @@ fn admin_access_guard(ctx: &Ctx) -> Result<(), String> {
         Err(_) => true,
     };
     for (name, uid, gid, _, home, shell) in crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()) {
-        if uid == 0 || !(members.contains(&name) || gids.contains(&gid)) || shell.ends_with("nologin") || shell.ends_with("false") {
+        if uid == 0 || !(users.contains(&name) || gids.contains(&gid)) || shell.ends_with("nologin") || shell.ends_with("false") {
             continue;
         }
         // Can the account log in? A key in ~/.ssh/authorized_keys (other AuthorizedKeysFile places
@@ -1587,7 +1607,98 @@ fn admin_access_guard(ctx: &Ctx) -> Result<(), String> {
             return Ok(());
         }
     }
-    Err("refusing to turn off root logins: no other sudo/wheel/admin account can log in over SSH (no key, or no password while password logins are on), so this could lock you out. Create one first, for example: adduser NAME && usermod -aG sudo NAME, then add an SSH key for it".into())
+    Err(format!(
+        "refusing to turn off root logins: no account that sudo or doas lets become root can log in over SSH (no key, or no password while password logins are on), so this could lock you out. Create one first, for example: useradd -m -G {} NAME, give it an SSH key, and make sure sudoers grants that group{}",
+        if ctx.family == Family::Debian { "sudo" } else { "wheel" },
+        if commented { " (a %group line in /etc/sudoers is commented out here)" } else { "" }
+    ))
+}
+
+/// Who sudo or doas lets become root, read from sudoers (with sudoers.d) and doas.conf.
+pub(crate) struct RootGrants {
+    /// Users named in a sudoers line that mentions ALL, or in a doas permit rule.
+    pub users: HashSet<String>,
+    /// Groups named the same way (`%name` in sudoers, `:name` in doas.conf).
+    pub groups: HashSet<String>,
+    /// A `%group` line in sudoers is commented out (Arch ships `# %wheel ALL=(ALL:ALL) ALL`).
+    pub commented: bool,
+    /// /etc/sudoers or /etc/doas.conf could be read: without either (sudo not installed, or not
+    /// root), the sets say nothing.
+    pub known: bool,
+}
+
+/// Who sudo or doas lets become root: users and groups named in sudoers lines that mention ALL
+/// (a rough reading: a line limited to a few commands counts too, aliases don't), and in
+/// doas.conf permit rules. Being in wheel or sudo alone grants nothing: Arch's sudoers ships its
+/// %wheel line commented out.
+pub(crate) fn root_grants(ctx: &Ctx) -> RootGrants {
+    let main = ctx.file("/etc/sudoers");
+    let doas = ctx.file("/etc/doas.conf");
+    let known = main.is_some() || doas.is_some();
+    let mut sudoers = main.unwrap_or_default();
+    for n in ctx.list("/etc/sudoers.d") {
+        // sudo skips files in sudoers.d whose name has a dot or ends in ~ (sudoers(5), #includedir)
+        if !n.contains('.') && !n.ends_with('~') {
+            sudoers.push('\n');
+            sudoers.push_str(&ctx.file(&format!("/etc/sudoers.d/{n}")).unwrap_or_default());
+        }
+    }
+    let (mut users, mut groups) = sudo_grants(&sudoers);
+    let (du, dg) = doas_grants(&doas.unwrap_or_default());
+    users.extend(du);
+    groups.extend(dg);
+    let commented = sudoers.lines().map(str::trim).any(|l| l.strip_prefix('#').is_some_and(|r| r.trim_start().starts_with('%')));
+    RootGrants { users, groups, commented, known }
+}
+
+/// Users and groups (from `%name`) that sudoers lines mentioning ALL grant; comments, Defaults
+/// and aliases are skipped.
+fn sudo_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
+    let (mut users, mut groups) = (HashSet::new(), HashSet::new());
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("Defaults") && l.contains("ALL")) {
+        let Some(who) = l.split_whitespace().next() else { continue };
+        if let Some(g) = who.strip_prefix('%') {
+            // %#gid and non-Unix groups (%:name) aren't resolved
+            if !g.starts_with('#') && !g.starts_with(':') {
+                groups.insert(g.to_string());
+            }
+        } else if !who.ends_with("_Alias") {
+            users.insert(who.to_string());
+        }
+    }
+    (users, groups)
+}
+
+/// Users and groups (`:name`) that doas.conf permit rules name (doas.conf(5): `permit [options]
+/// identity [as target] [cmd command]`); deny rules are skipped.
+fn doas_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
+    let (mut users, mut groups) = (HashSet::new(), HashSet::new());
+    for l in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()) {
+        let mut toks = l.split_whitespace();
+        if toks.next() != Some("permit") {
+            continue;
+        }
+        let mut in_env = false;
+        for t in toks {
+            if in_env {
+                in_env = !t.ends_with('}');
+                continue;
+            }
+            match t {
+                "nopass" | "nolog" | "persist" | "keepenv" => {}
+                "setenv" => in_env = true,
+                _ if t.starts_with('{') => in_env = !t.ends_with('}'),
+                _ => {
+                    match t.strip_prefix(':') {
+                        Some(g) => groups.insert(g.to_string()),
+                        None => users.insert(t.to_string()),
+                    };
+                    break;
+                }
+            }
+        }
+    }
+    (users, groups)
 }
 
 /// Remove the weak algorithms from the effective list, refusing if nothing strong is left.

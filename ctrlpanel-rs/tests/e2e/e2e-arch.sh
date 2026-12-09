@@ -153,15 +153,24 @@ t "rollback: the umasks as before" test "$($SSH root@127.0.0.1 umask) $($SSH ali
 $CP fix ssh-root-login --yes > $O/root-refused.txt 2>&1
 t "root logins aren't turned off while no other admin can log in over SSH" sh -c "grep -q 'lock you out' $O/root-refused.txt && $SSH root@127.0.0.1 true"
 usermod -aG wheel alice
+# Arch's sudoers ships `# %wheel ALL=(ALL:ALL) ALL` commented out: wheel alone lets alice become
+# root by no means, so turning off root logins is still refused
+command -v sudo >/dev/null || pacman -S --noconfirm --needed sudo >/dev/null 2>&1
+$CP fix ssh-root-login --yes > $O/root-wheel.txt 2>&1
+t "wheel alone isn't enough while sudoers doesn't grant it" sh -c "grep -q 'lock you out' $O/root-wheel.txt && grep -q 'commented out' $O/root-wheel.txt && $SSH root@127.0.0.1 true"
+echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/90-cptest-wheel; chmod 440 /etc/sudoers.d/90-cptest-wheel
+t "  sudo now lets alice run commands as root" sh -c "sudo -l -U alice | grep -q '(ALL : ALL) ALL'"
 apply ssh-root fix ssh-root-login
 t "with alice an admin with a key, root can't log in over SSH any more" sh -c "! $SSH root@127.0.0.1 true"
 t "  and alice still can" $SSH alice@127.0.0.1 true
 rb
 t "rollback: root can log in again" $SSH root@127.0.0.1 true
-gpasswd -d alice wheel >/dev/null 2>&1; systemctl stop sshd
+gpasswd -d alice wheel >/dev/null 2>&1; rm -f /etc/sudoers.d/90-cptest-wheel; systemctl stop sshd
 
 section "pacman: search, install, hold, remove, each rolled back"
 pacman -Rns --noconfirm tree >/dev/null 2>&1
+# a hold left by an interrupted run would make "hold" a no-op: released first
+pacman-conf IgnorePkg | grep -qx tree && $CP pkg unhold tree --yes >/dev/null 2>&1
 cp /etc/pacman.conf $O/pacman.conf.orig
 t "search finds tree by name" sh -c "$CP pkg search tree | grep -q '^tree '"
 $CP pkg install tree --dry-run > $O/pi.txt 2>&1

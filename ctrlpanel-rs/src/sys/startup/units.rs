@@ -197,11 +197,32 @@ pub fn annotate(root: &Root, u: &mut UnitFile, links: &[(String, String)]) {
     // systemd-sysv-generator turns /etc/init.d/NAME into a `generated` unit; whether it starts
     // at boot is up to its S links in /etc/rc2.d to rc5.d (S, a two-digit order, the name)
     let base = u.name.strip_suffix(".service").unwrap_or("");
-    if u.state == "generated" && !base.is_empty() && root.exists(&format!("/etc/init.d/{base}")) {
+    if u.state == "generated" && !base.is_empty() && sysv_script(root, base).is_some() {
         u.sysv = true;
-        let on = (2..=5).any(|lvl| root.list(&format!("/etc/rc{lvl}.d")).iter().any(|f| f.starts_with('S') && f.get(3..) == Some(base)));
-        u.state = if on { "enabled".into() } else { "disabled".into() };
+        u.state = if sysv_started(root, base) { "enabled".into() } else { "disabled".into() };
     }
+}
+
+/// Where SysV init scripts live: Debian's /etc/init.d, and /etc/rc.d/init.d on Fedora and RHEL,
+/// whose systemd is built to read that (`-Dsysvinit-path=/etc/rc.d/init.d`; chkconfig links
+/// /etc/init.d there).
+pub(crate) const SYSV_DIRS: [&str; 2] = ["/etc/init.d", "/etc/rc.d/init.d"];
+
+/// The init script NAME, in the first of [`SYSV_DIRS`] that has it.
+pub(crate) fn sysv_script(root: &Root, name: &str) -> Option<String> {
+    SYSV_DIRS.iter().map(|d| format!("{d}/{name}")).find(|p| root.exists(p))
+}
+
+/// An S link (S, a two-digit order, the name) for NAME in a runlevel 2 to 5 directory:
+/// /etc/rcN.d (Debian; a link to rc.d/rcN.d on RHEL), or /etc/rc.d/rcN.d.
+pub(crate) fn sysv_started(root: &Root, name: &str) -> bool {
+    (2..=5).any(|lvl| [format!("/etc/rc{lvl}.d"), format!("/etc/rc.d/rc{lvl}.d")].iter().any(|d| root.list(d).iter().any(|f| f.starts_with('S') && f.get(3..) == Some(name))))
+}
+
+/// A unit's SourcePath= is an init script: in /etc/init.d, or /etc/rc.d/init.d on RHEL.
+fn sysv_source(path: &str) -> bool {
+    let p = path.trim();
+    SYSV_DIRS.iter().any(|d| p.strip_prefix(d).is_some_and(|rest| rest.len() > 1 && rest.starts_with('/') && !rest[1..].contains('/')))
 }
 
 /// A unit's type: the part of its name after the last dot.
@@ -305,8 +326,8 @@ pub fn lookup_unit(name: &str) -> Result<UnitFile, String> {
     let root = Root::default();
     annotate(&root, &mut u, &boot_links(&root));
     // for a SysV unit is-enabled answers enabled or disabled rather than `generated`, so
-    // annotate() can't spot it; a SourcePath= in /etc/init.d gives it away
-    if !u.sysv && root.exists(&format!("/etc/init.d/{}", name.strip_suffix(".service").unwrap_or(""))) && run(&["systemctl", "show", "-p", "SourcePath", "--value", "--", name]).out.trim().starts_with("/etc/init.d/") {
+    // annotate() can't spot it; a SourcePath= in an init script directory gives it away
+    if !u.sysv && sysv_script(&root, name.strip_suffix(".service").unwrap_or("")).is_some() && sysv_source(&run(&["systemctl", "show", "-p", "SourcePath", "--value", "--", name]).out) {
         u.sysv = true;
     }
     if u.sysv {
@@ -790,6 +811,24 @@ mod tests {
         let mut legacy = UnitFile { name: "legacy.service".into(), state: "generated".into(), ..Default::default() };
         annotate(&root, &mut legacy, &links);
         assert!(legacy.sysv && legacy.state == "enabled" && legacy.boot_label() == "yes (SysV)");
+        // Fedora and RHEL: scripts in /etc/rc.d/init.d, links in /etc/rc.d/rcN.d (without
+        // chkconfig's /etc/init.d and /etc/rcN.d links); a K link only means it doesn't start
+        let rhel = tree("sysvrhel", &[("/etc/rc.d/init.d/oldd", "#!/bin/sh\n"), ("/etc/rc.d/init.d/offd", "#!/bin/sh\n")]);
+        for (l, t) in [("/etc/rc.d/rc3.d/S90oldd", "../init.d/oldd"), ("/etc/rc.d/rc3.d/K10offd", "../init.d/offd")] {
+            fs::create_dir_all(rhel.p("/etc/rc.d/rc3.d")).unwrap();
+            std::os::unix::fs::symlink(t, rhel.p(l)).unwrap();
+        }
+        let rl = boot_links(&rhel);
+        let mut old = UnitFile { name: "oldd.service".into(), state: "generated".into(), ..Default::default() };
+        annotate(&rhel, &mut old, &rl);
+        assert!(old.sysv && old.state == "enabled");
+        let mut off = UnitFile { name: "offd.service".into(), state: "generated".into(), ..Default::default() };
+        annotate(&rhel, &mut off, &rl);
+        assert!(off.sysv && off.state == "disabled");
+        assert_eq!(sysv_script(&rhel, "oldd").as_deref(), Some("/etc/rc.d/init.d/oldd"));
+        // SourcePath= as systemctl shows it, on Debian and on RHEL
+        assert!(sysv_source("/etc/init.d/legacy\n") && sysv_source("/etc/rc.d/init.d/oldd") && !sysv_source("/etc/init.d/") && !sysv_source("/etc/init.d/a/b") && !sysv_source("/usr/lib/systemd/system/x.service"));
+        let _ = fs::remove_dir_all(&rhel.0);
         // disabling a hand-wired unit removes exactly its links; rollback recreates them
         let p = unit_plan(&root, &hand, UnitAction::Disable).unwrap();
         assert_eq!(p.steps, vec![Step::Unlink { path: "/etc/systemd/system/multi-user.target.wants/hand.service".into() }]);
