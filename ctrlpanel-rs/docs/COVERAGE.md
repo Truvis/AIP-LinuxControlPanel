@@ -26,7 +26,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 |---|---|---|
 | Repository access | Packages › Sources: each repository on or off, its file edited | panel |
 | Install and remove packages | Packages: `f` find, `i` install, `x` remove, `l` install a package file, `h` hold | panel, cli |
-| Flatpak remotes and applications | Clean-up removes unused Flatpak runtimes | open |
+| Flatpak remotes and applications | Packages › Flatpak: add and delete remotes (Flathub filled in), browse what a remote offers, install, remove, update; `ctrlpanel flatpak` | panel, cli |
 | Updates | Packages › Updates: `U` all, `S` security only; the Dashboard shows what is pending | panel, cli |
 
 ## Operating a running system
@@ -102,5 +102,4 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 
 ## Still open
 
-Flatpak remotes and applications, and autofs maps. Each is planned; until then they are done in
-the F12 terminal.
+autofs maps. It is planned; until then they are done in the F12 terminal.

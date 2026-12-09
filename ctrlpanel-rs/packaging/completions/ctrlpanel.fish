@@ -128,6 +128,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a user -d 'Add, delete or change an
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a group -d 'Add or delete a group'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a fstab -d '/etc/fstab entries'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a pkg -d 'Search, install or remove a package'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a flatpak -d 'Flatpak remotes, apps and runtimes'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a fw -d 'Firewall rules'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 user' -a 'add del groups shell lock unlock reset'
 # accounts with regular-user ids, 1000 up to 60000 (login.defs' default UID_MIN and UID_MAX);
@@ -142,6 +143,10 @@ complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab add' -l now -d 'Mount it too'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold recommended refresh upgrade'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg upgrade' -a security
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg recommended' -a install
+complete -c ctrlpanel -n '__ctrlpanel_at 1 flatpak' -a 'list available remote-add remote-delete install remove update unused'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 flatpak; or __ctrlpanel_at 2 flatpak list; or __ctrlpanel_at 2 flatpak available' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 flatpak available; or __ctrlpanel_at 2 flatpak remote-delete; or __ctrlpanel_at 2 flatpak install' -a '(flatpak remotes --columns=name 2>/dev/null)'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 flatpak remove' -a '(flatpak list --columns=application 2>/dev/null)'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'status setup list add delete bans unban'
 complete -c ctrlpanel -n '__ctrlpanel_cmd fw bans' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a service -d 'Start, stop or restart a unit; resource limits'

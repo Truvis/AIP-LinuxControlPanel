@@ -33,7 +33,7 @@ terminal escape sequences before it is drawn.
 | 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
-| 9 | Packages | pending updates (security ones flagged), installed packages, a package search | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run) |
+| 9 | Packages | pending updates (security ones flagged), installed packages, a package search, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
 | 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
@@ -234,6 +234,10 @@ ctrlpanel fstab remove|mount|umount MOUNTPOINT|DEVICE
 ctrlpanel fstab edit                        edit /etc/fstab, checked the same way
 ctrlpanel pkg search TERM                   search package names
 ctrlpanel pkg install|remove PACKAGE        previewed with the package manager's dry run
+ctrlpanel flatpak [--json]                  Flatpak remotes, installed apps and runtimes
+ctrlpanel flatpak available REMOTE          the apps a remote offers
+ctrlpanel flatpak remote-add NAME LOCATION [unsigned] | remote-add flathub | remote-delete NAME
+ctrlpanel flatpak install REMOTE APP-ID [BRANCH] | remove APP-ID [BRANCH] | update | unused
 ctrlpanel fw [--json]                       firewall rules added to ufw or firewalld, numbered
 ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]   wait to be kept, like every firewall change
 ctrlpanel fw delete N
@@ -505,6 +509,18 @@ Packages › Search finds packages by name (`apt-cache search --names-only`, `dn
 `pacman -Ss`); `i` installs and `x` removes, and the preview lists what the package manager's
 dry run (`apt-get -s`, `dnf --assumeno`, `pacman --print`) would pull in or take away with it,
 or says that the dry run fails. A rollback removes or reinstalls the package itself.
+
+Packages › Flatpak lists the remotes (with their installation, and whether they are unsigned or
+disabled), then the installed apps and runtimes. `n` adds a remote to the system-wide
+installation, with Flathub's own `.flatpakrepo` filled in; signatures stay checked unless the
+remote is a local repository (over the network anyone on the path could hand out apps). Enter on
+a remote lists the apps it offers (`flatpak remote-ls`), where `i` installs one with the runtime
+it needs; `i` elsewhere takes a remote, an app ID and a branch. `x` removes an app, a runtime no
+app needs, or a remote nothing is installed from; `u` updates everything and `c` removes unused
+runtimes. Each install is rolled back by removing the app, each removal by installing it again
+from its remote, a new remote by deleting it, and a deleted remote by putting back its
+configuration and signing key (saved first). Updates aren't rolled back. Users' per-user
+installations aren't shown, only the system-wide one and that of the user running ctrlpanel.
 
 Network › Rules lists the rules added to ufw (`ufw show added`) or firewalld's default zone
 (ports, services, rich rules); `n` adds one (allow, deny, reject or limit; a port, a range or a
@@ -1046,6 +1062,13 @@ interfaces come from sysfs and getifaddrs.
     again. A package searched, previewed with apt's dry run, installed from apt's cache (the
     container has no network) and rolled back. ufw rules added and kept, deleted without keeping
     (rolled back), deleted and kept, a rule from a network, a duplicate and a bad port refused.
+  - `tests/e2e/e2e-flatpak.sh`: 24 checks with Flatpak 1.16.1 on Fedora 41, against a tiny local
+    repository the test builds (an app, and a runtime committed with ostree): an unsigned remote
+    over the network refused, a local one added and listed, what it offers, an install (with its
+    runtime), refusals for a second install, deleting the remote in use and removing the runtime
+    the app needs, each rollback (the install, a removal, and a deleted remote, whose
+    configuration comes back byte for byte), unused runtimes, update, and an unprivileged user
+    who can list but not change.
   - `tests/e2e/e2e-net6.sh`: IPv6 through each tool, in booted Docker containers with veth
     pairs: NetworkManager 1.50.3 on Fedora 41 (14 checks) and 1.36.6 on Ubuntu 22.04 (14),
     netplan 0.107.1 in front of systemd-networkd (15) and systemd-networkd 249 (12) on Ubuntu

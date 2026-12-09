@@ -157,6 +157,13 @@ CASES = [
     (BAD, ["net", "set", "lo", "dhcp", "ipv6", "bogus", "--yes"]), (BAD, ["net", "set", "lo", "dhcp", "ipv6", "static", "--yes"]),
     (BAD, ["net", "set", "lo", "dhcp", "addr6", "2001:db8::1", "--yes"]), (BAD, ["net", "set", "lo", "dhcp", "ff02::1/64", "--yes"]),
     (BAD, ["net", "set", "lo", "dhcp", "ipv6", "auto", "gw6", "fe80::1", "--yes"]),
+    # Flatpak (where it isn't installed, each says so): listings, previews, and a remote over the
+    # network without signatures, unknown names and a hostile ID refused
+    (MAYBE, ["flatpak"]), (MAYBE, ["flatpak", "--json"]), (MAYBE, ["flatpak", "available", "no-such-remote"]),
+    (DRY, ["flatpak", "remote-add", "flathub", "--dry-run"]), (DRY, ["flatpak", "update", "--dry-run"]), (DRY, ["flatpak", "unused", "--dry-run"]),
+    (BAD, ["flatpak", "frob"]), (BAD, ["flatpak", "remote-add", "evil", "https://example.org/repo", "unsigned", "--yes"]),
+    (BAD, ["flatpak", "remote-delete", "no-such-remote", "--yes"]), (BAD, ["flatpak", "install", "no-such-remote", "org.example.App", "--yes"]),
+    (BAD, ["flatpak", "remove", "org.example.NotInstalled", "--yes"]), (BAD, ["flatpak", "remote-add", "x", "--gpg-import=/etc/shadow", "--yes"]),
     (RO, ["fstab"]), (RO, ["fstab", "--json"]), (MAYBE, ["fw"]), (MAYBE, ["fw", "--json"]), (MAYBE, ["pkg", "search", "zzzz-no-such-package"]),
     (DRY, ["user", "add", "cpmatrix", "--dry-run"]), (DRY, ["group", "add", "cpmatrix", "--dry-run"]), (DRY, ["fstab", "add", "tmpfs", "/mnt/cpmatrix", "tmpfs", "--dry-run"]),
     (DRY, ["pkg", "install", "zzzz-no-such-package", "--dry-run"]), (DRY, ["fw", "add", "allow", "8443", "tcp", "--dry-run"]),
