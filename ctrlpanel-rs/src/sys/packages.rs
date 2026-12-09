@@ -77,6 +77,22 @@ pub fn parse_installed(f: Family, out: &str) -> Vec<(String, String)> {
 }
 
 /// Pending updates. Uses whatever metadata is cached; `refresh_argv` updates it.
+/// `dnf updateinfo list` as (advisory, package NEVRA) pairs. dnf 4 prints `ADVISORY
+/// SEVERITY/Sec. NEVRA`; dnf5 a header row, then `ADVISORY TYPE SEVERITY NEVRA DATE TIME`.
+pub fn dnf_advisories(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 || (f[0] == "Name" && f.get(1) == Some(&"Type")) {
+                return None;
+            }
+            // dnf5 has a type column (security, bugfix, enhancement)
+            let p = if matches!(f[1], "security" | "bugfix" | "enhancement" | "newpackage" | "unspecified") { f.get(3)? } else { f[2] };
+            Some((f[0].to_string(), p.to_string()))
+        })
+        .collect()
+}
+
 pub fn updates(f: Family) -> Result<Vec<Update>, String> {
     match f {
         Family::Debian => {
@@ -94,12 +110,7 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
             }
             // Security advisories name a full NEVRA (openssl-1:3.0.7-27.el9.x86_64): the package name is
             // what is left before the last two hyphens.
-            let sec: HashSet<String> = run(&["dnf", "-q", "updateinfo", "list", "--security"])
-                .out
-                .lines()
-                .filter_map(|l| l.split_whitespace().nth(2))
-                .map(|p| p.rsplitn(3, '-').last().unwrap_or(p).to_string())
-                .collect();
+            let sec: HashSet<String> = dnf_advisories(&run(&["dnf", "-q", "updateinfo", "list", "--security"]).out).into_iter().map(|(_, p)| p.rsplitn(3, '-').last().unwrap_or(&p).to_string()).collect();
             Ok(o.out
                 .lines()
                 // One "name.arch version repository" line per update; continuation lines start with a space,
@@ -304,6 +315,16 @@ pub fn recent_changes(f: Family, n: usize) -> Vec<Change> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Security advisories as dnf 4 (AlmaLinux 9) and dnf5 (Fedora 41) print them.
+    #[test]
+    fn dnf_advisory_lines() {
+        let dnf4 = "ALSA-2026:100686 Important/Sec. curl-minimal-7.76.1-44.el9_9.1.x86_64\nALSA-2026:99715  Important/Sec. krb5-libs-1.21.1-10.el9_9.2.x86_64\n";
+        assert_eq!(dnf_advisories(dnf4), [("ALSA-2026:100686".to_string(), "curl-minimal-7.76.1-44.el9_9.1.x86_64".to_string()), ("ALSA-2026:99715".into(), "krb5-libs-1.21.1-10.el9_9.2.x86_64".into())]);
+        let dnf5 = "Name                   Type     Severity                    Package              Issued\nFEDORA-2025-d936540ef5 security Important expat-2.7.2-1.fc41.x86_64 2025-09-24 15:53:08\n";
+        assert_eq!(dnf_advisories(dnf5), [("FEDORA-2025-d936540ef5".to_string(), "expat-2.7.2-1.fc41.x86_64".to_string())], "the header row isn't an advisory");
+        assert!(dnf_advisories("Name Type Severity Package Issued\n").is_empty());
+    }
 
     /// Security and ordinary updates from apt's list.
     #[test]

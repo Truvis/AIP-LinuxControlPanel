@@ -1052,7 +1052,10 @@ pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
         }
         Family::Rhel => {
             let st = unit_states(ctx, &["dnf-automatic-install.timer", "dnf-automatic.timer", "dnf5-automatic.timer"]);
-            let applies = |u: &str| u == "dnf-automatic-install.timer" || ctx.file("/etc/dnf/automatic.conf").is_some_and(|t| t.lines().any(|l| l.replace(' ', "") == "apply_updates=yes"));
+            // dnf5 reads /etc/dnf/automatic.conf and then its drop-ins (dnf5-automatic(8))
+            let confs: Vec<String> = std::iter::once("/etc/dnf/automatic.conf".to_string()).chain(ctx.glob("/etc/dnf/automatic.conf.d/*.conf")).collect();
+            let apply = confs.iter().filter_map(|f| ctx.file(f)).flat_map(|t| t.lines().map(|l| l.replace(' ', "")).filter(|l| l.starts_with("apply_updates=")).collect::<Vec<_>>()).last().is_some_and(|l| matches!(l.trim_start_matches("apply_updates=").to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "on"));
+            let applies = |u: &str| u == "dnf-automatic-install.timer" || apply;
             match st.iter().find(|u| is_enabled(&u.enabled) && applies(&u.name)) {
                 Some(u) => Finding::pass(format!("{} installs updates automatically", u.name)),
                 None => Finding::fail("no dnf-automatic timer installs updates"),
@@ -1063,8 +1066,12 @@ pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
 }
 
+/// The drop-in the dnf5 automatic fix writes.
+const DNF5_AUTOMATIC_DROPIN: &str = "/etc/dnf/automatic.conf.d/50-ctrlpanel.conf";
+
 /// Debian: install unattended-upgrades and switch it on. RHEL: install dnf-automatic and enable
-/// the timer that installs. dnf5 systems are told what to do by hand.
+/// the timer that installs; on dnf5, the automatic plugin with a drop-in that applies security
+/// updates, and dnf5-automatic.timer.
 pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     let mut plan = Plan::default();
     match ctx.family {
@@ -1079,7 +1086,17 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
         }
         Family::Rhel => {
             if ctx.have("dnf5") && !ctx.have("dnf-3") {
-                return Err("on dnf5 systems install dnf5-plugin-automatic, set apply_updates = yes in /etc/dnf/automatic.conf, and enable dnf5-automatic.timer".into());
+                // dnf5 (Fedora 41 on): the automatic plugin, a drop-in that applies security
+                // updates, and its timer (dnf5-automatic(8))
+                if !ctx.installed().contains("dnf5-plugin-automatic") {
+                    plan.steps.push(Step::run_undo(&["dnf", "-y", "install", "dnf5-plugin-automatic"], &["dnf", "-y", "remove", "dnf5-plugin-automatic"]));
+                }
+                plan.steps.push(Step::Mkdir { path: "/etc/dnf/automatic.conf.d".into(), mode: 0o755 });
+                plan.steps.push(Step::Write { path: DNF5_AUTOMATIC_DROPIN.into(), content: "# Managed by ctrlpanel: install security updates automatically (dnf5-automatic.timer).\n[commands]\napply_updates = yes\nupgrade_type = security\n".into(), mode: 0o644 });
+                plan.steps.push(Step::run_undo(&["systemctl", "enable", "dnf5-automatic.timer"], &["systemctl", "disable", "dnf5-automatic.timer"]));
+                plan.steps.push(Step::run_undo(&["systemctl", "start", "dnf5-automatic.timer"], &["systemctl", "stop", "dnf5-automatic.timer"]));
+                plan.notes.push(format!("security updates only (upgrade_type = security in {DNF5_AUTOMATIC_DROPIN}); set default there for every update. Reboots stay manual (reboot = never)"));
+                return Ok(plan);
             }
             if !ctx.installed().contains("dnf-automatic") {
                 plan.steps.push(Step::run_undo(&["dnf", "-y", "install", "dnf-automatic"], &["dnf", "-y", "remove", "dnf-automatic"]));
@@ -1113,7 +1130,7 @@ pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
             if !o.ok() {
                 return Finding::error(format!("dnf updateinfo: {}", o.reason()));
             }
-            let sec: Vec<String> = o.out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+            let sec: Vec<String> = crate::sys::packages::dnf_advisories(&o.out).into_iter().map(|(a, p)| format!("{a} {p}")).collect();
             if sec.is_empty() { Finding::pass("no pending security advisories") } else { Finding::fail(format!("{} security advisory update(s) waiting", sec.len())).items(sec) }
         }
         Family::Arch => {

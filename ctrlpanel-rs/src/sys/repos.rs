@@ -291,10 +291,29 @@ pub fn holds(fam: Family) -> Vec<String> {
         Family::Rhel => crate::util::run(&["dnf", "-q", "versionlock", "list"]),
         _ => return Vec::new(),
     };
-    o.out.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| {
-        // versionlock prints name-epoch:version-release.arch; the name is enough to match
-        l.to_string()
-    }).collect()
+    parse_holds(fam, &o.out)
+}
+
+/// The held package names: one per line from apt-mark; dnf 4's versionlock prints
+/// name-epoch:version-release.*, dnf5's a block per package with `Package name: NAME`.
+pub fn parse_holds(fam: Family, out: &str) -> Vec<String> {
+    let lines = out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    match fam {
+        Family::Rhel => lines
+            .filter_map(|l| {
+                if let Some(n) = l.strip_prefix("Package name:") {
+                    return Some(n.trim().to_string());
+                }
+                if l.contains(" = ") || l.ends_with(':') {
+                    return None;
+                }
+                // name-epoch:version-release.arch: the name is what is left before the last two hyphens
+                let parts: Vec<&str> = l.rsplitn(3, '-').collect();
+                (parts.len() == 3).then(|| parts[2].to_string())
+            })
+            .collect(),
+        _ => lines.map(str::to_string).collect(),
+    }
 }
 
 /// The plan that holds `pkg` at its version, or lets it be updated again.
@@ -324,6 +343,15 @@ mod tests {
     use super::*;
 
     const SOURCES: &str = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\nTypes: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: noble-security\nComponents: main\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n";
+
+    /// Held packages as dnf 4's and dnf5's versionlock print them, by name.
+    #[test]
+    fn versionlock_lists() {
+        assert_eq!(parse_holds(Family::Rhel, "bash-0:5.1.8-9.el9.*\npython3-libs-0:3.9.18-1.el9.*\n"), ["bash", "python3-libs"]);
+        let dnf5 = "# Added by 'versionlock add' command on 2026-12-09 04:20:45\nPackage name: bash\nevr = 5.2.32-1.fc41\n\n# Added by 'versionlock add' command on 2026-12-09 04:21:00\nPackage name: python3-libs\nevr = 3.13.0-1.fc41\n";
+        assert_eq!(parse_holds(Family::Rhel, dnf5), ["bash", "python3-libs"]);
+        assert_eq!(parse_holds(Family::Debian, "vim\nopenssl\n"), ["vim", "openssl"]);
+    }
 
     /// Each format read, on and off.
     #[test]

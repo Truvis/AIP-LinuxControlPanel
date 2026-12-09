@@ -725,3 +725,34 @@ fn remote_logs_and_nts() {
         let _ = std::fs::remove_dir_all(&r.0);
     }
 }
+
+/// Automatic updates on dnf5 (Fedora 41 on): the fix installs the automatic plugin, writes a
+/// drop-in that applies security updates, and enables and starts dnf5-automatic.timer as two
+/// steps (a failed start undoes the enable); the check reads that drop-in.
+#[test]
+fn dnf5_automatic_updates() {
+    let units = "systemctl show --property=Id,LoadState,UnitFileState,ActiveState dnf-automatic-install.timer dnf-automatic.timer dnf5-automatic.timer";
+    let off = "Id=dnf-automatic-install.timer\nLoadState=not-found\nUnitFileState=\nActiveState=inactive\n\nId=dnf-automatic.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n\nId=dnf5-automatic.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n";
+    let root = tree("dnf5auto", &[]);
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[(units, 0, off), ("dnf5 --version", 0, "dnf5 version 5.2.17.0\n")]);
+    assert_eq!(evaluate(&ctx, &check("upd-auto")).status, Status::Fail);
+    let plan = plan_fix(&ctx, &[&check("upd-auto")]).unwrap();
+    let steps: Vec<String> = plan.steps.iter().map(|s| format!("{s:?}")).collect();
+    assert!(steps.iter().any(|s| s.contains("dnf5-plugin-automatic")), "{steps:?}");
+    assert!(plan.steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == "/etc/dnf/automatic.conf.d/50-ctrlpanel.conf" && content.contains("apply_updates = yes") && content.contains("upgrade_type = security"))), "{steps:?}");
+    let enable = steps.iter().position(|s| s.contains("\"enable\", \"dnf5-automatic.timer\"")).unwrap();
+    let start = steps.iter().position(|s| s.contains("\"start\", \"dnf5-automatic.timer\"")).unwrap();
+    assert!(enable < start, "enable, then start: separate steps");
+    // the check: the timer on and the drop-in applying updates
+    let on = off.replace("Id=dnf5-automatic.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive", "Id=dnf5-automatic.timer\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active");
+    let root2 = tree("dnf5auto2", &[("/etc/dnf/automatic.conf.d/50-ctrlpanel.conf", "[commands]\napply_updates = yes\nupgrade_type = security\n")]);
+    let ctx2 = Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, &on), ("dnf5 --version", 0, "")]);
+    assert_eq!(evaluate(&ctx2, &check("upd-auto")).status, Status::Pass);
+    // a later drop-in that turns it off wins
+    root2.write_atomic("/etc/dnf/automatic.conf.d/90-local.conf", b"[commands]\napply_updates = no\n", 0o644, None).unwrap();
+    let ctx3 = Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, &on), ("dnf5 --version", 0, "")]);
+    assert_eq!(evaluate(&ctx3, &check("upd-auto")).status, Status::Fail);
+    for r in [root, root2] {
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+}
