@@ -642,8 +642,11 @@ impl View for Network {
             }
         }
         // Firewall: s turns one on where none is in charge (or installs the family's usual one)
+        // (in the background: installing one previews with the package manager's dry run, which
+        // takes seconds, and the panel must not freeze meanwhile)
         if self.sub == 4 && k.code == KeyCode::Char('s') {
-            return Act::plan(crate::sys::firewall::setup_plan(&ctx(sh), &self.data.fw));
+            let (fam, st) = (sh.distro.family, self.data.fw.clone());
+            return Act::Prepare { title: "Setting up a firewall".into(), job: Box::new(move || crate::sys::firewall::setup_plan(&Ctx::system(fam), &st)) };
         }
         // e: a hand-written ruleset's file, in the editor (checked, not applied on save)
         if self.sub == 4 && k.code == KeyCode::Char('e') {
