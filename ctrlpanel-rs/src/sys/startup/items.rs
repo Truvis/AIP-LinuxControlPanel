@@ -357,23 +357,55 @@ fn desktop_items(root: &Root, v: &mut Vec<Item>) {
     }
 }
 
-/// Where systemd's compatibility looks for the script (RHEL links it to /etc/rc.d/rc.local).
+/// Where systemd's compatibility looks for the script upstream (`-Drc-local=` at build time).
+/// Fedora and RHEL build systemd with /etc/rc.d/rc.local instead, and RHEL links /etc/rc.local
+/// to it; [`rc_script`] reads which one this systemd uses.
 const RC_LOCAL: &str = "/etc/rc.local";
 
-/// The generator that pulls rc-local.service in when /etc/rc.local is executable
+/// The RHEL-family path (systemd.spec: `-Drc-local=/etc/rc.d/rc.local`).
+const RC_LOCAL_RHEL: &str = "/etc/rc.d/rc.local";
+
+/// The generator that pulls rc-local.service in when the script is executable
 /// (systemd-rc-local-generator(8)), at its /usr-merged and older paths.
 const RC_GENERATORS: [&str; 2] = ["/usr/lib/systemd/system-generators/systemd-rc-local-generator", "/lib/systemd/system-generators/systemd-rc-local-generator"];
 
 /// Where ctrlpanel writes its replacement unit when the generator is gone.
 const RC_UNIT: &str = "/etc/systemd/system/rc-local.service";
 
-/// What runs /etc/rc.local on this machine.
+/// rc-local.service in the order systemd reads it: /etc first, then the vendor unit.
+const RC_UNITS: [&str; 3] = [RC_UNIT, "/usr/lib/systemd/system/rc-local.service", "/lib/systemd/system/rc-local.service"];
+
+/// The script systemd runs at boot: the `ConditionFileIsExecutable=` of rc-local.service, which
+/// is the path the generator checks too (both come from the same build option). Without the
+/// unit (systemd 260 and later), /etc/rc.local, or /etc/rc.d/rc.local where only that exists.
+pub fn rc_script(root: &Root) -> String {
+    for u in RC_UNITS {
+        let text = root.read_string(u).unwrap_or_default();
+        let found = text.lines().map(str::trim).find_map(|l| l.strip_prefix("ConditionFileIsExecutable=")).map(str::trim);
+        if let Some(path) = found.filter(|p| p.starts_with('/') && !p.contains("..")) {
+            return path.to_string();
+        }
+    }
+    if !root.exists(RC_LOCAL) && root.exists(RC_LOCAL_RHEL) {
+        return RC_LOCAL_RHEL.into();
+    }
+    RC_LOCAL.into()
+}
+
+/// What runs the rc.local script on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RcLocal {
-    /// The file after following links (RHEL: /etc/rc.d/rc.local).
+    /// The script systemd runs ([`rc_script`]): /etc/rc.local, or /etc/rc.d/rc.local on RHEL.
+    pub script: String,
+    /// The file shown: the script, or /etc/rc.local when only that is there.
+    pub path: String,
+    /// `path` after following links (RHEL: /etc/rc.local leads to /etc/rc.d/rc.local).
     pub real: String,
     /// Executable: the generator and the unit both run it only then (ConditionFileIsExecutable=).
     pub exec: bool,
+    /// The file is /etc/rc.local, but this systemd runs another path (Fedora without the link):
+    /// it never runs, whatever its mode.
+    pub stray: bool,
     /// systemd's rc-local generator is installed (removed in systemd 260).
     pub generator: bool,
     /// /etc/systemd/system/rc-local.service exists.
@@ -383,21 +415,30 @@ pub struct RcLocal {
 }
 
 impl RcLocal {
-    /// It runs at boot: executable, and the generator or an enabled unit starts it.
+    /// It runs at boot: the script systemd looks for, executable, and the generator or an
+    /// enabled unit starts it.
     pub fn runs(&self) -> bool {
-        self.exec && (self.generator || self.unit_enabled)
+        self.exec && !self.stray && (self.generator || self.unit_enabled)
     }
 }
 
-/// What runs /etc/rc.local here, or None when there is no such file (or it is a directory).
+/// What runs rc.local here, or None when there is no such file (or it is a directory).
 pub fn rc_local(root: &Root) -> Option<RcLocal> {
-    let meta = root.stat(RC_LOCAL)?;
+    let script = rc_script(root);
+    let (path, meta) = match root.stat(&script) {
+        Some(m) => (script.clone(), m),
+        None => (RC_LOCAL.to_string(), root.stat(RC_LOCAL)?),
+    };
     if meta.is_dir {
         return None;
     }
+    let real = resolve(root, &path);
     let unit_enabled = wants_entries(root, "/etc/systemd/system").iter().any(|(_, u)| u == "rc-local.service");
     Some(RcLocal {
-        real: resolve(root, RC_LOCAL),
+        stray: path != script && real != resolve(root, &script),
+        script,
+        path,
+        real,
         exec: meta.mode & 0o111 != 0,
         generator: RC_GENERATORS.iter().any(|g| root.exists(g)),
         unit: root.exists(RC_UNIT),
@@ -405,36 +446,42 @@ pub fn rc_local(root: &Root) -> Option<RcLocal> {
     })
 }
 
-/// Replacement for the rc-local.service that systemd 260 removed, modeled on the upstream unit.
+/// Replacement for the rc-local.service that systemd 260 removed, modeled on the upstream unit,
+/// for the script at `script`.
 /// Type=forking with RemainAfterExit=yes: the script counts as started once it exits, what it
 /// left running in the background stays in the unit, and the unit stays active.
 /// GuessMainPID=no: there's no main process to guess. TimeoutSec=infinity: no time limit.
 /// The `[Install]` section is ctrlpanel's addition: without the generator, enabling is what
 /// pulls the unit in.
-pub const RC_UNIT_TEXT: &str = "\
-# Created by ctrlpanel: runs /etc/rc.local at boot. systemd 260 removed
+pub fn rc_unit_text(script: &str) -> String {
+    format!(
+        "\
+# Created by ctrlpanel: runs {script} at boot. systemd 260 removed
 # rc-local.service and systemd-rc-local-generator, which used to do this.
 [Unit]
-Description=/etc/rc.local compatibility (created by ctrlpanel)
-ConditionFileIsExecutable=/etc/rc.local
+Description={script} compatibility (created by ctrlpanel)
+ConditionFileIsExecutable={script}
 After=network.target
 
 [Service]
 Type=forking
-ExecStart=/etc/rc.local start
+ExecStart={script} start
 TimeoutSec=infinity
 RemainAfterExit=yes
 GuessMainPID=no
 
 [Install]
 WantedBy=multi-user.target
-";
+"
+    )
+}
 
 /// The rc.local item: whether it runs, and its first few commands.
 fn rc_local_item(root: &Root, v: &mut Vec<Item>) {
     let Some(rc) = rc_local(root) else { return };
-    let mut it = Item::new("rc-local".into(), ItemKind::RcLocal, RC_LOCAL, rc.runs());
+    let mut it = Item::new("rc-local".into(), ItemKind::RcLocal, rc.path.clone(), rc.runs());
     it.state = match (rc.runs(), rc.exec, rc.generator) {
+        _ if rc.stray => format!("off (systemd runs {})", rc.script),
         (true, _, true) => "on".into(),
         (true, _, false) => "on (rc-local.service)".into(),
         (false, true, false) => "off (systemd 260+)".into(),
@@ -443,7 +490,7 @@ fn rc_local_item(root: &Root, v: &mut Vec<Item>) {
     it.when = "late boot".into();
     // the first three commands, without comments and the customary `exit 0`
     let cmds: Vec<String> = root
-        .read_string(RC_LOCAL)
+        .read_string(&rc.path)
         .unwrap_or_default()
         .lines()
         .map(str::trim)
@@ -452,30 +499,36 @@ fn rc_local_item(root: &Root, v: &mut Vec<Item>) {
         .map(str::to_string)
         .collect();
     it.detail = sanitize(&if cmds.is_empty() { "(no commands)".to_string() } else { cmds.join("; ") });
-    it.path = RC_LOCAL.into();
-    if !rc.generator && !rc.unit_enabled {
-        it.note = "systemd 260 and later no longer run /etc/rc.local; turning it on creates and enables rc-local.service".into();
+    it.path = rc.path.clone();
+    if rc.stray {
+        it.note = format!("this systemd runs {}, not {}: move the script there for it to run at boot", rc.script, rc.path);
+    } else if !rc.generator && !rc.unit_enabled {
+        it.note = format!("systemd 260 and later no longer run {} by themselves; turning it on creates and enables rc-local.service", rc.path);
     }
     v.push(it);
 }
 
 /// Switch rc.local. On: chmod +x (on the file the link leads to), plus writing and enabling
 /// rc-local.service where the generator is gone. Off: chmod -x where the generator runs it,
-/// and disabling the unit where one is enabled.
+/// and disabling the unit where one is enabled. A stray /etc/rc.local (systemd runs another
+/// path) is refused with where the script has to go.
 fn rc_local_plan(root: &Root, enable: bool) -> Result<Plan, String> {
-    let rc = rc_local(root).ok_or("/etc/rc.local isn't there")?;
-    let m = root.stat(&rc.real).ok_or("can't read /etc/rc.local")?;
-    let mut plan = Plan::new(format!("{} /etc/rc.local at boot", if enable { "Run" } else { "Don't run" }), "startup");
+    let rc = rc_local(root).ok_or("there is no rc.local script")?;
+    if rc.stray {
+        return Err(if enable { format!("this systemd runs {}, not {}: move the script there, then turn it on", rc.script, rc.path) } else { format!("{} already doesn't run at boot (this systemd runs {})", rc.path, rc.script) });
+    }
+    let m = root.stat(&rc.real).ok_or_else(|| format!("can't read {}", rc.path))?;
+    let mut plan = Plan::new(format!("{} {} at boot", if enable { "Run" } else { "Don't run" }, rc.path), "startup");
     if enable {
         if !rc.exec {
             plan.steps.push(Step::Chmod { path: rc.real.clone(), mode: m.mode | 0o111 });
         }
         if !rc.generator && !rc.unit_enabled {
             if !rc.unit {
-                plan.steps.push(Step::Write { path: RC_UNIT.into(), content: RC_UNIT_TEXT.into(), mode: 0o644 });
+                plan.steps.push(Step::Write { path: RC_UNIT.into(), content: rc_unit_text(&rc.script), mode: 0o644 });
             }
             plan.steps.push(Step::run_undo(&["systemctl", "enable", "rc-local.service"], &["systemctl", "disable", "rc-local.service"]));
-            plan.notes.push("this systemd no longer runs /etc/rc.local by itself (removed in systemd 260), so rc-local.service runs it".into());
+            plan.notes.push(format!("this systemd no longer runs {} by itself (removed in systemd 260), so rc-local.service runs it", rc.path));
         }
     } else {
         if rc.generator && rc.exec {
@@ -486,7 +539,7 @@ fn rc_local_plan(root: &Root, enable: bool) -> Result<Plan, String> {
         }
     }
     if plan.steps.is_empty() {
-        return Err(format!("/etc/rc.local already {}", if enable { "runs at boot" } else { "doesn't run at boot" }));
+        return Err(format!("{} already {}", rc.path, if enable { "runs at boot" } else { "doesn't run at boot" }));
     }
     // daemon-reload reruns the generators, so the generator sees the new mode and systemd the
     // new unit
@@ -602,15 +655,32 @@ fn module_items(root: &Root, v: &mut Vec<Item>) {
 /// and keeps it after logout (loginctl(1), enable-linger), which shows as a file in
 /// /var/lib/systemd/linger.
 fn linger_items(root: &Root, v: &mut Vec<Item>) {
+    let masked = logind_masked(root);
     for (user, ..) in humans(root) {
         let on = root.exists(&format!("/var/lib/systemd/linger/{user}"));
-        let mut it = Item::new(format!("linger:{user}"), ItemKind::Linger, format!("{user}'s user services"), on);
-        it.state = if on { "on (start at boot)".into() } else { "off (login only)".into() };
+        let mut it = Item::new(format!("linger:{user}"), ItemKind::Linger, format!("{user}'s user services"), on && !masked);
+        it.state = match (on, masked) {
+            (_, true) => "off (logind masked)".into(),
+            (true, _) => "on (start at boot)".into(),
+            _ => "off (login only)".into(),
+        };
         it.when = "boot".into();
         it.scope = format!("user {user}");
         it.detail = "the account's systemd --user services run without a login session".into();
+        if masked {
+            it.note = LOGIND_MASKED.into();
+        }
         v.push(it);
     }
+}
+
+/// Why lingering can't be switched while logind is masked.
+const LOGIND_MASKED: &str = "systemd-logind is masked here (container images often mask it): nothing starts user services at boot, and loginctl can't change lingering until it is unmasked";
+
+/// systemd-logind is masked (a /dev/null link in /etc or /run): loginctl can't reach it, and
+/// lingering does nothing, since logind is what starts a lingering user's manager.
+fn logind_masked(root: &Root) -> bool {
+    ["/etc/systemd/system/systemd-logind.service", "/run/systemd/system/systemd-logind.service"].iter().any(|p| is_link_to_null(root, p))
 }
 
 /// User units enabled for everyone (/etc/systemd/user, `systemctl --global enable`) and by each
@@ -885,6 +955,9 @@ pub fn toggle_plan(root: &Root, it: &Item, enable: bool) -> Result<Plan, String>
             if user.is_empty() || user.starts_with('-') {
                 return Err("unexpected user name".into());
             }
+            if logind_masked(root) {
+                return Err(LOGIND_MASKED.into());
+            }
             let (a, b) = if enable { ("enable-linger", "disable-linger") } else { ("disable-linger", "enable-linger") };
             plan.steps.push(Step::run_undo(&["loginctl", a, user], &["loginctl", b, user]));
             if !enable {
@@ -1048,11 +1121,11 @@ mod tests {
         let it = autostart_items(&root, Family::Debian).into_iter().find(|i| i.id == "rc-local").unwrap();
         assert!(!it.enabled && it.state == "off (systemd 260+)" && it.note.contains("260"));
         let p = toggle_plan(&root, &it, true).unwrap();
-        assert_eq!(p.steps[0], Step::Write { path: RC_UNIT.into(), content: RC_UNIT_TEXT.into(), mode: 0o644 });
+        assert_eq!(p.steps[0], Step::Write { path: RC_UNIT.into(), content: rc_unit_text("/etc/rc.local"), mode: 0o644 });
         assert_eq!(p.steps[1], Step::run_undo(&["systemctl", "enable", "rc-local.service"], &["systemctl", "disable", "rc-local.service"]));
         assert_eq!(p.steps.len(), 2, "already executable: no chmod");
         // once enabled, turning it off disables the unit and leaves the mode alone
-        root.write_atomic(RC_UNIT, RC_UNIT_TEXT.as_bytes(), 0o644, None).unwrap();
+        root.write_atomic(RC_UNIT, rc_unit_text("/etc/rc.local").as_bytes(), 0o644, None).unwrap();
         fs::create_dir_all(root.p("/etc/systemd/system/multi-user.target.wants")).unwrap();
         std::os::unix::fs::symlink(RC_UNIT, root.p("/etc/systemd/system/multi-user.target.wants/rc-local.service")).unwrap();
         let it = autostart_items(&root, Family::Debian).into_iter().find(|i| i.id == "rc-local").unwrap();
@@ -1065,6 +1138,60 @@ mod tests {
         assert_eq!(toggle_plan(&rhel, &it, true).unwrap().steps, vec![Step::Chmod { path: "/etc/rc.d/rc.local".into(), mode: 0o755 }]);
         let _ = fs::remove_dir_all(&root.0);
         let _ = fs::remove_dir_all(&rhel.0);
+    }
+
+    /// Fedora and RHEL build systemd to run /etc/rc.d/rc.local: the item follows the path in
+    /// rc-local.service, and a lone /etc/rc.local there is reported as never running.
+    #[test]
+    fn rc_local_follows_the_unit_path() {
+        let unit = ("/usr/lib/systemd/system/rc-local.service", "[Unit]\nConditionFileIsExecutable=/etc/rc.d/rc.local\n[Service]\nExecStart=/etc/rc.d/rc.local start\n");
+        let generator = ("/usr/lib/systemd/system-generators/systemd-rc-local-generator", "");
+        // Fedora with a hand-made /etc/rc.local: executable, but systemd never looks at it
+        let fed = tree("rcfed", &[unit, generator, ("/etc/rc.local", "#!/bin/sh\ntouch /run/x\n")]);
+        fed.chmod("/etc/rc.local", 0o755).unwrap();
+        assert_eq!(rc_script(&fed), "/etc/rc.d/rc.local");
+        let rc = rc_local(&fed).unwrap();
+        assert!(rc.stray && rc.exec && !rc.runs() && rc.path == "/etc/rc.local");
+        let it = autostart_items(&fed, Family::Rhel).into_iter().find(|i| i.id == "rc-local").unwrap();
+        assert!(!it.enabled && it.state == "off (systemd runs /etc/rc.d/rc.local)" && it.note.contains("move the script"));
+        assert!(toggle_plan(&fed, &it, true).unwrap_err().contains("/etc/rc.d/rc.local"));
+        assert!(toggle_plan(&fed, &it, false).unwrap_err().contains("already"));
+        // the script where systemd looks: shown and switched there
+        fed.write_atomic("/etc/rc.d/rc.local", b"#!/bin/sh\ntouch /run/y\n", 0o644, None).unwrap();
+        let it = autostart_items(&fed, Family::Rhel).into_iter().find(|i| i.id == "rc-local").unwrap();
+        assert!(it.path == "/etc/rc.d/rc.local" && it.detail == "touch /run/y" && it.state == "off (not executable)");
+        assert_eq!(toggle_plan(&fed, &it, true).unwrap().steps, vec![Step::Chmod { path: "/etc/rc.d/rc.local".into(), mode: 0o755 }]);
+        // RHEL: /etc/rc.local is a link to the script, so nothing is stray
+        let alma = tree("rcalma", &[unit, generator, ("/etc/rc.d/rc.local", "#!/bin/bash\ntouch /var/lock/subsys/local\n")]);
+        std::os::unix::fs::symlink("rc.d/rc.local", alma.p("/etc/rc.local")).unwrap();
+        let rc = rc_local(&alma).unwrap();
+        assert!(!rc.stray && rc.path == "/etc/rc.d/rc.local" && rc.real == "/etc/rc.d/rc.local");
+        // without the unit and the generator (systemd 260+), a lone /etc/rc.d/rc.local gets a
+        // replacement unit that runs that path
+        let new = tree("rc260rhel", &[("/etc/rc.d/rc.local", "#!/bin/sh\n")]);
+        new.chmod("/etc/rc.d/rc.local", 0o755).unwrap();
+        let it = autostart_items(&new, Family::Rhel).into_iter().find(|i| i.id == "rc-local").unwrap();
+        let p = toggle_plan(&new, &it, true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Write { content, .. } if content.contains("ConditionFileIsExecutable=/etc/rc.d/rc.local\n") && content.contains("ExecStart=/etc/rc.d/rc.local start\n")));
+        for r in [fed, alma, new] {
+            let _ = fs::remove_dir_all(&r.0);
+        }
+    }
+
+    /// With systemd-logind masked (container images), lingering reads as off and can't be
+    /// switched: loginctl couldn't reach logind, and nothing would start the user's manager.
+    #[test]
+    fn linger_with_logind_masked() {
+        let root = tree("lingermask", &[("/etc/passwd", "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n"), ("/var/lib/systemd/linger/alice", "")]);
+        let it = autostart_items(&root, Family::Rhel).into_iter().find(|i| i.id == "linger:alice").unwrap();
+        assert!(it.enabled && it.state == "on (start at boot)" && it.note.is_empty());
+        assert_eq!(toggle_plan(&root, &it, false).unwrap().steps, vec![Step::run_undo(&["loginctl", "disable-linger", "alice"], &["loginctl", "enable-linger", "alice"])]);
+        fs::create_dir_all(root.p("/etc/systemd/system")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", root.p("/etc/systemd/system/systemd-logind.service")).unwrap();
+        let it = autostart_items(&root, Family::Rhel).into_iter().find(|i| i.id == "linger:alice").unwrap();
+        assert!(!it.enabled && it.state == "off (logind masked)" && it.note.contains("unmasked"));
+        assert!(toggle_plan(&root, &it, true).unwrap_err().contains("masked"));
+        let _ = fs::remove_dir_all(&root.0);
     }
 
     /// `resolve` follows a relative link to its target and leaves a plain file alone.

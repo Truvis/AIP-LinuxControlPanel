@@ -4,7 +4,12 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 # End-to-end tests for the Startup section against a real systemd (Ubuntu 24.04 with systemd 255,
-# and Ubuntu 26.10 with systemd 261, in nspawn).
+# and Ubuntu 26.10 with systemd 261, in nspawn; also Debian 12, Ubuntu 22.04, Fedora 41,
+# AlmaLinux 9.9 and Arch booted in Docker, with a cron daemon running). The SSH socket sections
+# run where an ssh.socket is installed (Debian's hands its descriptor to sshd; Ubuntu 22.04's
+# conflicts with ssh.service), the GRUB section with Debian's update-grub flow on the Debian
+# family only. rc.local follows the path this systemd runs (/etc/rc.d/rc.local on Fedora and
+# RHEL), and lingering is checked with systemd-logind masked where the image masks it.
 # Each test changes something through the CLI, checks the effect with the system's own tools,
 # rolls back, and checks the original state. About 8 minutes: the cron test waits for cron's
 # minute ticks, and the last test waits for a 180-second revert timer.
@@ -18,7 +23,7 @@ bad()  { echo "  FAIL  $*"; FAIL=$((FAIL+1)); }
 t()    { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 tn()   { local d="$1"; shift; if "$@" >/dev/null 2>&1; then bad "$d"; else ok "$d"; fi; }
 section() { echo; echo "== $*"; }
-O=/work/out/startup; mkdir -p $O
+O=/tmp/e2e-startup; mkdir -p $O   # per machine: several runs can share /work
 # id of the first listed item matching a Python condition on `i`
 item() { $CP startup --json | python3 -c "import json,sys; d=json.load(sys.stdin); m=[i for i in d['autostart']+d['scheduled'] if $1]; print(m[0]['id'] if m else '')"; }
 state_of() { $CP startup --json | python3 -c "import json,sys; d=json.load(sys.stdin); print([i['state'] for i in d['autostart']+d['scheduled'] if i['id']=='$1'][0])"; }
@@ -28,6 +33,10 @@ rb() { $CP rollback latest --yes > $O/last-rollback.txt 2>&1 || { bad "rollback 
 
 id alice >/dev/null 2>&1 || useradd -m -s /bin/bash alice
 systemctl --version | head -1
+. /etc/os-release; echo "$PRETTY_NAME"
+case " $ID ${ID_LIKE:-} " in *" debian "* | *" ubuntu "*) FAM=debian ;; *" arch "*) FAM=arch ;; *) FAM=rhel ;; esac
+# byte for byte (minimal RHEL images have no cmp)
+same() { [ -e "$1" ] && [ -e "$2" ] && [ "$(sha256sum <"$1")" = "$(sha256sum <"$2")" ]; }
 
 section "units: start at boot, start now and at boot, mask; each rolled back"
 mkdir -p /usr/local/lib/systemd/system
@@ -75,9 +84,39 @@ before=$($CP history | wc -l)
 $CP startup enable cpdemo.service --dry-run > $O/dry.txt 2>&1 && ok "dry run previews" || bad "dry run failed"
 t "dry run changed nothing" test "$(en cpdemo.service) $($CP history | wc -l)" = "disabled $before"
 
-section "SSH: from a standalone sshd to socket activation and back (systemd refuses the socket while sshd runs)"
 # Whether something accepts connections on port 22 (bash's /dev/tcp opens a TCP connection).
 port22() { timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22' 2>/dev/null; }
+# Ubuntu 22.04's ssh.socket (Accept=yes) has Conflicts=ssh.service: the two never run together
+SSHCONFLICT=0; systemctl show -p Conflicts --value ssh.socket 2>/dev/null | grep -qw ssh.service && SSHCONFLICT=1
+if [ $SSHCONFLICT = 1 ]; then
+section "SSH (Ubuntu 22.04): ssh.socket conflicts with ssh.service: starting the socket stops and disables the service"
+systemctl reset-failed ssh.service ssh.socket >/dev/null 2>&1
+systemctl disable --now ssh.socket >/dev/null 2>&1; systemctl enable --now ssh.service >/dev/null 2>&1
+t "before: socket off, sshd enabled and running, port 22 open" sh -c "[ \"$(en ssh.socket) $(ac ssh.socket) $(en ssh.service) $(ac ssh.service)\" = 'disabled inactive enabled active' ] && timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22'"
+echo keep | $CP startup enable ssh.socket --now --yes > $O/ssh-conflict.txt 2>&1 && ok "applied and kept" || { bad "failed"; cat $O/ssh-conflict.txt; }
+grep -q "Conflicts=" $O/ssh-conflict.txt && ok "preview explains the conflict" || bad "no conflict note"
+grep -q "180s to confirm" $O/ssh-conflict.txt && ok "stopping sshd is under the revert timer" || bad "no timer"
+grep -q "systemctl disable ssh.service" $O/ssh-conflict.txt && ok "sshd stops starting at boot too" || bad "ssh.service left enabled"
+t "socket enabled and active, sshd disabled and stopped" test "$(en ssh.socket) $(ac ssh.socket) $(en ssh.service) $(ac ssh.service)" = "enabled active disabled inactive"
+t "port 22 open (socket activation, one sshd per connection)" port22
+rb; t "rollback: socket off, sshd enabled and running" test "$(en ssh.socket) $(ac ssh.socket) $(en ssh.service) $(ac ssh.service)" = "disabled inactive enabled active"
+t "rollback: port 22 open" port22
+
+section "SSH (Ubuntu 22.04): stopping the socket now; revert timer; keep; unconfirmed"
+systemctl disable --now ssh.service >/dev/null 2>&1; systemctl enable --now ssh.socket >/dev/null 2>&1
+t "before: socket enabled and active" test "$(en ssh.socket) $(ac ssh.socket) $(ac ssh.service)" = "enabled active inactive"
+echo keep | $CP startup disable ssh.socket --now --yes > $O/ssh-keep.txt 2>&1 && ok "applied and kept" || { bad "keep path failed"; cat $O/ssh-keep.txt; }
+grep -q "180s to confirm" $O/ssh-keep.txt && ok "preview explains the timer" || bad "no timer note"
+grep -q "remote logins fail" $O/ssh-keep.txt && ok "preview names the SSH risk" || bad "no SSH risk note"
+t "socket disabled and stopped" test "$(en ssh.socket) $(ac ssh.socket)" = "disabled inactive"
+tn "port 22 closed" port22
+rb; t "rollback: socket enabled and active" test "$(en ssh.socket) $(ac ssh.socket)" = "enabled active"
+t "rollback: port 22 open" port22
+$CP startup disable ssh.socket --now --yes < /dev/null > $O/ssh-nokeep.txt 2>&1 && bad "an unconfirmed change should exit 1" || ok "not confirmed: rolled back at once (exit 1)"
+t "socket enabled and active again" test "$(en ssh.socket) $(ac ssh.socket)" = "enabled active"
+tn "no revert timer left behind" sh -c "systemctl list-timers --all --no-legend | grep -q ctrlpanel-startup-revert"
+elif systemctl cat ssh.socket >/dev/null 2>&1; then
+section "SSH: from a standalone sshd to socket activation and back (systemd refuses the socket while sshd runs)"
 # start from a clean slate: an earlier run's rapid restarts can leave ssh.service rate-limited
 systemctl reset-failed ssh.service ssh.socket >/dev/null 2>&1
 systemctl disable --now ssh.socket >/dev/null 2>&1; systemctl start ssh.service
@@ -104,6 +143,9 @@ t "rollback: port 22 open" port22
 $CP startup disable ssh.socket --now --yes < /dev/null > $O/ssh-nokeep.txt 2>&1 && bad "an unconfirmed change should exit 1" || ok "not confirmed: rolled back at once (exit 1)"
 t "socket enabled and active, sshd running again" test "$(en ssh.socket) $(ac ssh.socket) $(ac ssh.service)" = "enabled active active"
 tn "no revert timer left behind" sh -c "systemctl list-timers --all --no-legend | grep -q ctrlpanel-startup-revert"
+else
+echo; echo "== SSH socket handoffs: skipped, no ssh.socket here (Debian's OpenSSH packaging)"
+fi
 
 section "default target"
 cur=$(systemctl get-default); want=multi-user; [ "$cur" = multi-user.target ] && want=graphical
@@ -112,36 +154,55 @@ t "get-default: $want.target" test "$(systemctl get-default)" = "$want.target"
 rb; t "rollback: $cur" test "$(systemctl get-default)" = "$cur"
 
 G=/usr/lib/systemd/system-generators/systemd-rc-local-generator
+# The script this systemd runs: Fedora and RHEL build it to run /etc/rc.d/rc.local (RHEL links
+# /etc/rc.local there). Both paths are saved and put back afterwards.
+RC=$(systemctl cat rc-local.service 2>/dev/null | sed -n 's/^ConditionFileIsExecutable=//p' | tail -1); RC=${RC:-/etc/rc.local}
+echo "rc.local script: $RC"
+mkdir -p $O/rcsave; rm -rf $O/rcsave/*
+for f in /etc/rc.local $RC; do { [ -e $f ] || [ -L $f ]; } && cp -a $f $O/rcsave/$(echo $f | tr / _); done
+rc_restore() { rm -f /etc/rc.local $RC; for f in /etc/rc.local $RC; do [ -e $O/rcsave/$(echo $f | tr / _) ] || [ -L $O/rcsave/$(echo $f | tr / _) ] && cp -a $O/rcsave/$(echo $f | tr / _) $f; done; systemctl daemon-reload; }
+mkdir -p "$(dirname $RC)"
 if [ -e $G ]; then
 section "rc.local with systemd 255's generator: the executable bit decides"
-printf '#!/bin/sh\ntouch /run/cpdemo-rc-local-ran\nexit 0\n' > /etc/rc.local; chmod 644 /etc/rc.local; rm -f /run/cpdemo-rc-local-ran; systemctl daemon-reload
+printf '#!/bin/sh\ntouch /run/cpdemo-rc-local-ran\nexit 0\n' > $RC; chmod 644 $RC; rm -f /run/cpdemo-rc-local-ran; systemctl daemon-reload
 $CP startup on rc-local --yes > $O/rc-on.txt 2>&1 && ok "turned on" || { bad "rc.local on failed"; cat $O/rc-on.txt; }
-t "now executable" test -x /etc/rc.local
+t "now executable" test -x $RC
 t "generator pulls rc-local.service into multi-user.target" sh -c "systemctl show -p Wants --value multi-user.target | grep -qw rc-local.service"
 systemctl start rc-local.service; t "rc-local.service runs it" test -e /run/cpdemo-rc-local-ran; systemctl stop rc-local.service
-rb; tn "rollback: not executable" test -x /etc/rc.local
+rb; tn "rollback: not executable" test -x $RC
 t "rollback: no longer pulled in" sh -c "! systemctl show -p Wants --value multi-user.target | grep -qw rc-local.service"
 fi
 
 section "rc.local without the generator (systemd 260+, or moved away to act like it): a replacement rc-local.service"
 MOVED=0; if [ -e $G ]; then mv $G /root/rc-local-generator.bak; MOVED=1; fi
-printf '#!/bin/sh\ntouch /run/cpdemo-rc-local-ran\nexit 0\n' > /etc/rc.local; chmod 755 /etc/rc.local; rm -f /run/cpdemo-rc-local-ran; systemctl daemon-reload
+printf '#!/bin/sh\ntouch /run/cpdemo-rc-local-ran\nexit 0\n' > $RC; chmod 755 $RC; rm -f /run/cpdemo-rc-local-ran; systemctl daemon-reload
 st=$(state_of rc-local); echo "$st" | grep -q "systemd 260+" && ok "reported as not running although executable: $st" || bad "state: $st"
 $CP startup on rc-local --yes > $O/rc260-on.txt 2>&1 && ok "turned on" || { bad "failed"; cat $O/rc260-on.txt; }
-t "unit written" grep -q "created by ctrlpanel" /etc/systemd/system/rc-local.service
+t "unit written, for $RC" sh -c "grep -q 'created by ctrlpanel' /etc/systemd/system/rc-local.service && grep -qx 'ExecStart=$RC start' /etc/systemd/system/rc-local.service"
 t "unit enabled" test "$(en rc-local.service)" = enabled
 t "listed as on" sh -c "$CP startup --json | grep -q '\"state\": \"on (rc-local.service)\"'"
-systemctl start rc-local.service; t "it runs /etc/rc.local" test -e /run/cpdemo-rc-local-ran; systemctl stop rc-local.service
+systemctl start rc-local.service; t "it runs $RC" test -e /run/cpdemo-rc-local-ran; systemctl stop rc-local.service
 rb; tn "rollback removed the unit" test -e /etc/systemd/system/rc-local.service
 tn "rollback removed the enablement link" test -L /etc/systemd/system/multi-user.target.wants/rc-local.service
-[ $MOVED = 1 ] && mv /root/rc-local-generator.bak $G; rm -f /etc/rc.local; systemctl daemon-reload
+[ $MOVED = 1 ] && mv /root/rc-local-generator.bak $G
+rc_restore
+
+if [ "$RC" != /etc/rc.local ] && [ -e $G ]; then
+section "a lone /etc/rc.local where systemd runs $RC: reported as never running, refused"
+rm -f /etc/rc.local $RC; printf '#!/bin/sh\ntouch /run/cpdemo-rc-local-ran\nexit 0\n' > /etc/rc.local; chmod 755 /etc/rc.local; systemctl daemon-reload
+tn "systemd doesn't pull rc-local.service in for it" sh -c "systemctl show -p Wants --value multi-user.target | grep -qw rc-local.service"
+st=$(state_of rc-local); [ "$st" = "off (systemd runs $RC)" ] && ok "listed as: $st" || bad "state: $st"
+$CP startup on rc-local --yes > $O/rc-stray.txt 2>&1 && bad "should be refused" || ok "refused: $(head -1 $O/rc-stray.txt)"
+grep -q "move the script" $O/rc-stray.txt && ok "says where the script has to go" || bad "no reason"
+rc_restore
+fi
 
 section "desktop autostart: Hidden=true; a user's copy keeps its owner; no writing through planted links"
 mkdir -p /etc/xdg/autostart
 printf '[Desktop Entry]\nType=Application\nName=CP Demo\nExec=/bin/true\n' > /etc/xdg/autostart/cpdemo.desktop; cp /etc/xdg/autostart/cpdemo.desktop $O/desktop.orig
 $CP startup off desktop:/etc/xdg/autostart/cpdemo.desktop --yes > $O/desk-off.txt 2>&1 && ok "turned off" || { bad "failed"; cat $O/desk-off.txt; }
 t "Hidden=true added" grep -qx "Hidden=true" /etc/xdg/autostart/cpdemo.desktop
-rb; t "rollback restores the exact file" cmp -s /etc/xdg/autostart/cpdemo.desktop $O/desktop.orig
+rb; t "rollback restores the exact file" same /etc/xdg/autostart/cpdemo.desktop $O/desktop.orig
 mkdir -p /home/alice/.config/autostart; cp $O/desktop.orig /home/alice/.config/autostart/cpdemo.desktop; chown -R alice:alice /home/alice/.config; chmod 600 /home/alice/.config/autostart/cpdemo.desktop
 $CP startup off desktop:/home/alice/.config/autostart/cpdemo.desktop --yes >/dev/null 2>&1 && ok "alice's copy turned off" || bad "user copy failed"
 t "still owned by alice, mode 600" test "$(stat -c '%U %a' /home/alice/.config/autostart/cpdemo.desktop)" = "alice 600"
@@ -150,7 +211,7 @@ rb
 # would change the system one
 mv /home/alice/.config/autostart /home/alice/.config/autostart.real; ln -s /etc/xdg/autostart /home/alice/.config/autostart; chown -h alice:alice /home/alice/.config/autostart
 $CP startup off desktop:/home/alice/.config/autostart/cpdemo.desktop --yes > $O/desk-link.txt 2>&1 && bad "should refuse through alice's link" || ok "refused: $(head -1 $O/desk-link.txt)"
-t "system file untouched" cmp -s /etc/xdg/autostart/cpdemo.desktop $O/desktop.orig
+t "system file untouched" same /etc/xdg/autostart/cpdemo.desktop $O/desktop.orig
 rm /home/alice/.config/autostart; mv /home/alice/.config/autostart.real /home/alice/.config/autostart
 
 section "cron: alice's jobs; owner, group and mode kept; cron honours the rewritten file (about 4 minutes)"
@@ -159,6 +220,9 @@ rm -f /tmp/cpdemo-cron-a /tmp/cpdemo-cron-b
 # alice's crontab: an @reboot line to list, and two every-minute jobs that leave marker files
 printf '@reboot /bin/true # cpdemo\n* * * * * touch /tmp/cpdemo-cron-a\n* * * * * touch /tmp/cpdemo-cron-b\n' | crontab -u alice -
 crontab -u alice -l > $O/cron.orig
+# Debian's spool is crontabs/ (alice, group crontab); cronie's (the RHEL family, Arch) the user's file in /var/spool/cron
+CRONFILE=/var/spool/cron/crontabs/alice; [ -e $CRONFILE ] || CRONFILE=/var/spool/cron/alice
+CRONSTAT=$(stat -c '%U %G %a' $CRONFILE)
 CID=$(item "i['kind']=='cron' and 'cpdemo' in i['name'] and i['when']=='at boot'")
 [ -n "$CID" ] && ok "@reboot line listed as $CID" || bad "@reboot line not listed"
 waitfile /tmp/cpdemo-cron-a 75 && ok "baseline: cron runs alice's every-minute jobs" || bad "cron never ran alice's job"
@@ -166,27 +230,30 @@ AID=$(item "i['kind']=='cron' and 'cpdemo-cron-a' in i['name']")
 mark=$(date '+%Y-%m-%d %H:%M:%S')
 $CP startup off "$AID" --yes > $O/cron-off.txt 2>&1 && ok "job a turned off" || { bad "failed"; cat $O/cron-off.txt; }
 t "line prefixed" sh -c "crontab -u alice -l | grep -qx '#ctrlpanel-off# \* \* \* \* \* touch /tmp/cpdemo-cron-a'"
-t "owner alice, group crontab, mode 600" test "$(stat -c '%U %G %a' /var/spool/cron/crontabs/alice)" = "alice crontab 600"
+t "owner, group and mode as cron left them ($CRONSTAT)" test "$(stat -c '%U %G %a' $CRONFILE)" = "$CRONSTAT"
 # Wait for the next minute (10# reads "08" as decimal, not octal), clear the markers, and wait
 # one more: then only the job still on can have left its marker.
 s=$(date +%S); sleep $((63 - 10#$s)); rm -f /tmp/cpdemo-cron-a /tmp/cpdemo-cron-b; sleep 62
 tn "job a no longer runs" test -e /tmp/cpdemo-cron-a
 t "job b in the same file still runs (cron loaded the rewritten file)" test -e /tmp/cpdemo-cron-b
-tn "no WRONG FILE OWNER from cron" sh -c "journalctl -u cron --since '$mark' --no-pager | grep -q WRONG"
-rb; t "rollback restores the crontab exactly" sh -c "crontab -u alice -l | cmp -s - $O/cron.orig"
+tn "no WRONG FILE OWNER from cron" sh -c "journalctl --since '$mark' --no-pager | grep -q 'WRONG FILE OWNER'"
+rb; t "rollback restores the crontab exactly" sh -c "[ \"\$(crontab -u alice -l | sha256sum)\" = \"\$(sha256sum < $O/cron.orig)\" ]"
 rm -f /tmp/cpdemo-cron-a; waitfile /tmp/cpdemo-cron-a 75 && ok "job a runs again after the rollback" || bad "job a didn't come back"
 crontab -u alice -r; rm -f /tmp/cpdemo-cron-a /tmp/cpdemo-cron-b
 
 section "cron.daily script: the executable bit decides"
-$CP startup off periodic:/etc/cron.daily/dpkg --yes >/dev/null 2>&1 && ok "turned off" || bad "failed"
-tn "run-parts no longer runs it" sh -c "run-parts --test /etc/cron.daily | grep -q /dpkg$"
-rb; t "run-parts runs it again" sh -c "run-parts --test /etc/cron.daily | grep -q /dpkg$"
+mkdir -p /etc/cron.daily; printf '#!/bin/sh\nexit 0\n' > /etc/cron.daily/cpdemo; chmod 755 /etc/cron.daily/cpdemo
+$CP startup off periodic:/etc/cron.daily/cpdemo --yes >/dev/null 2>&1 && ok "turned off" || bad "failed"
+tn "no longer executable, so run-parts skips it" test -x /etc/cron.daily/cpdemo
+if [ $FAM = debian ]; then tn "Debian's run-parts --test leaves it out" sh -c "run-parts --test /etc/cron.daily | grep -q /cpdemo$"; fi
+rb; t "executable again" test -x /etc/cron.daily/cpdemo
+rm -f /etc/cron.daily/cpdemo
 
 section "kernel modules at boot: a line in /etc, and a vendor file masked with /dev/null"
 printf 'loop\ndummy\n' > /etc/modules-load.d/cpdemo.conf; cp /etc/modules-load.d/cpdemo.conf $O/mod.orig
 $CP startup off module:/etc/modules-load.d/cpdemo.conf:dummy --yes >/dev/null 2>&1 && ok "dummy turned off" || bad "failed"
 t "line prefixed (a comment for modules-load.d)" grep -qx "#ctrlpanel-off# dummy" /etc/modules-load.d/cpdemo.conf
-rb; t "rollback restores the file" cmp -s /etc/modules-load.d/cpdemo.conf $O/mod.orig
+rb; t "rollback restores the file" same /etc/modules-load.d/cpdemo.conf $O/mod.orig
 rm -f /etc/modules-load.d/cpdemo.conf
 mkdir -p /usr/lib/modules-load.d; echo vhost_net > /usr/lib/modules-load.d/cpdemo-vendor.conf
 $CP startup off modfile:cpdemo-vendor.conf --yes >/dev/null 2>&1 && ok "vendor file turned off" || bad "failed"
@@ -197,6 +264,15 @@ rb; t "rolling back 'on' recreates the link" test "$(readlink /etc/modules-load.
 rb; tn "rolling back 'off' removes it" test -L /etc/modules-load.d/cpdemo-vendor.conf
 rm -f /usr/lib/modules-load.d/cpdemo-vendor.conf
 
+LOGINDMASK=0; [ "$(readlink /etc/systemd/system/systemd-logind.service 2>/dev/null)" = /dev/null ] && LOGINDMASK=1
+if [ $LOGINDMASK = 1 ]; then
+section "lingering while systemd-logind is masked (container image): reported and refused"
+st=$(state_of linger:alice); [ "$st" = "off (logind masked)" ] && ok "listed as: $st" || bad "state: $st"
+$CP startup on linger:alice --yes > $O/linger-masked.txt 2>&1 && bad "should be refused" || ok "refused: $(head -1 $O/linger-masked.txt)"
+tn "no linger file" test -e /var/lib/systemd/linger/alice
+systemctl unmask systemd-logind.service >/dev/null 2>&1; systemctl start systemd-logind.service
+t "logind unmasked and running for the rest" test "$(ac systemd-logind.service)" = active
+fi
 section "lingering and user units enabled for every user"
 loginctl disable-linger alice >/dev/null 2>&1
 $CP startup on linger:alice --yes >/dev/null 2>&1 && ok "lingering on" || bad "failed"
@@ -209,11 +285,15 @@ $CP startup off global-unit:cpdemo-user.service --yes >/dev/null 2>&1 && ok "off
 tn "link gone" test -e /etc/systemd/user/default.target.wants/cpdemo-user.service
 rb; t "rollback: link back" test -L /etc/systemd/user/default.target.wants/cpdemo-user.service
 systemctl --global disable cpdemo-user.service >/dev/null 2>&1; rm -f /etc/systemd/user/cpdemo-user.service
+[ $LOGINDMASK = 1 ] && { systemctl stop systemd-logind.service; systemctl mask systemd-logind.service; } >/dev/null 2>&1
 
+if [ ! -e /etc/default/grub ] && [ ! -d /boot/loader/entries ]; then
 section "boot settings in a container (no boot loader): refused with the reason"
 $CP startup param add intel_iommu=on --yes > $O/param.txt 2>&1 && bad "should refuse" || ok "parameter refused: $(head -1 $O/param.txt)"
 $CP startup timeout 3 --yes > $O/timeout.txt 2>&1 && bad "should refuse" || ok "timeout refused: $(head -1 $O/timeout.txt)"
+fi
 
+if [ $FAM = debian ] && [ ! -e /etc/default/grub ]; then
 section "GRUB files with a stand-in update-grub (real GRUB isn't installed here; the files and flow are real)"
 mkdir -p /etc/default/grub.d /boot/grub
 printf 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\nGRUB_CMDLINE_LINUX=""\n' > /etc/default/grub
@@ -232,9 +312,9 @@ chmod 755 /usr/local/sbin/update-grub; update-grub
 cp /etc/default/grub.d/50-cloudimg-settings.cfg $O/cloud.orig; cp /etc/default/grub $O/grub.orig
 $CP startup param add intel_iommu=on --yes > $O/grub-param.txt 2>&1 && ok "parameter added" || { bad "failed"; cat $O/grub-param.txt; }
 t "written to the grub.d file that wins" grep -qx 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0 intel_iommu=on"' /etc/default/grub.d/50-cloudimg-settings.cfg
-t "/etc/default/grub untouched" cmp -s /etc/default/grub $O/grub.orig
+t "/etc/default/grub untouched" same /etc/default/grub $O/grub.orig
 t "update-grub ran after the edit" grep -q "console=ttyS0 intel_iommu=on" /boot/grub/grub.cfg
-rb; t "rollback restores the file" cmp -s /etc/default/grub.d/50-cloudimg-settings.cfg $O/cloud.orig
+rb; t "rollback restores the file" same /etc/default/grub.d/50-cloudimg-settings.cfg $O/cloud.orig
 t "and runs update-grub again" sh -c "! grep -q intel_iommu /boot/grub/grub.cfg"
 $CP startup param remove root --yes > $O/grub-root.txt 2>&1 && bad "root= must be refused" || ok "root= refused"
 $CP startup timeout 2 --yes >/dev/null 2>&1 && ok "menu timeout set" || bad "timeout failed"
@@ -243,14 +323,16 @@ rb; t "rollback: timeout 5" grep -qx "set timeout=5" /boot/grub/grub.cfg
 # an unterminated quote: sh -n must reject the file, and the change must be undone
 echo 'GRUB_BROKEN="unterminated' >> /etc/default/grub; cp /etc/default/grub $O/grub.broken
 $CP startup timeout 3 --yes > $O/grub-broken.txt 2>&1 && bad "sh -n should fail on a broken file" || ok "sh -n check failed, change undone"
-t "file left as it was" cmp -s /etc/default/grub $O/grub.broken
+t "file left as it was" same /etc/default/grub $O/grub.broken
 rm -rf /etc/default/grub /etc/default/grub.d /boot/grub /usr/local/sbin/update-grub
+fi
 
 section "JSON and audit trail"
 t "startup --json parses" sh -c "$CP startup --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
 t "startup boot --json parses" sh -c "$CP startup boot --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
 t "startup changes are in the journal" sh -c "journalctl -t ctrlpanel --no-pager | grep -q 'cpdemo.service'"
 
+if systemctl cat ssh.socket >/dev/null 2>&1; then
 section "SSH socket: ctrlpanel killed before confirming; the timer restores SSH by itself (waits 3 minutes)"
 # A FIFO opened read-write on fd 3 never reaches end of file: ctrlpanel waits for an answer
 # until timeout kills it with SIGKILL, and only the revert timer is left to restore SSH.
@@ -264,6 +346,8 @@ tn "port 22 closed while unconfirmed" port22
 sleep 185
 t "the timer re-enabled and restarted ssh.socket" test "$(en ssh.socket) $(ac ssh.socket)" = "enabled active"
 t "port 22 answers again (socket activation)" port22
+fi
 
+[ $SSHCONFLICT = 1 ] && { systemctl disable --now ssh.socket; systemctl enable --now ssh.service; } >/dev/null 2>&1
 systemctl disable --now cpdemo.service >/dev/null 2>&1; rm -f /usr/local/lib/systemd/system/cpdemo.service /etc/xdg/autostart/cpdemo.desktop /home/alice/.config/autostart/cpdemo.desktop; systemctl daemon-reload
 echo; echo "RESULT: $PASS passed, $FAIL failed"
