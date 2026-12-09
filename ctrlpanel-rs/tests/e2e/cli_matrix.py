@@ -171,6 +171,10 @@ CASES = [
     (MAYBE, ["autofs"]), (MAYBE, ["autofs", "--json"]), (DRY, ["autofs", "add-dir", "/cpmatrix", "cpmatrix", "--dry-run"]),
     (BAD, ["autofs", "frob"]), (BAD, ["autofs", "add-dir", "/etc", "etc", "--yes"]), (BAD, ["autofs", "add", "/no-such-point", "k", "srv:/x", "--yes"]),
     (BAD, ["autofs", "add-direct", "relative/path", "srv:/x", "--yes"]), (BAD, ["autofs", "add-direct", "/data/x", "srv:/x;reboot", "--yes"]), (BAD, ["autofs", "remove", "/no-such-point", "--yes"]),
+    # firewall rule sets: the list, a preset previewed (where no firewall is in charge it says
+    # so), and names and arguments that don't exist
+    (RO, ["fw", "preset"]), (DRY, ["fw", "preset", "web", "--dry-run"]), (DRY, ["fw", "preset", "listening", "only", "--dry-run"]),
+    (BAD, ["fw", "preset", "nosuch", "--yes"]), (BAD, ["fw", "preset", "web", "bogus", "--yes"]),
     (RO, ["fstab"]), (RO, ["fstab", "--json"]), (MAYBE, ["fw"]), (MAYBE, ["fw", "--json"]), (MAYBE, ["pkg", "search", "zzzz-no-such-package"]),
     (DRY, ["user", "add", "cpmatrix", "--dry-run"]), (DRY, ["group", "add", "cpmatrix", "--dry-run"]), (DRY, ["fstab", "add", "tmpfs", "/mnt/cpmatrix", "tmpfs", "--dry-run"]),
     (DRY, ["pkg", "install", "zzzz-no-such-package", "--dry-run"]), (DRY, ["fw", "add", "allow", "8443", "tcp", "--dry-run"]),

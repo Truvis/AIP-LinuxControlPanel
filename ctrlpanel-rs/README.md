@@ -287,8 +287,10 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles. The
 sidebar is a tree: the current section lists its sub-sections under it (click one, or `v` steps).
-The keyboard starts in the sidebar, where `↑`/`↓` change the section (each opens as you land on
-it; sub-sections are a click away, or `v` inside the section), `→` or Enter go into the section,
+The keyboard starts in the sidebar, where `↑`/`↓` walk the tree: from a section `↓` goes to its
+first sub-section, through the others, then to the next section, and `↑` goes back the same way;
+whatever the cursor lands on opens at once (`v` inside a section steps its sub-sections too). `→`
+or Enter go into the section,
 any other key acts in the section, and `←` comes back to the sidebar (an app's section keeps its tabs on
 top: `←` `→` step through them first). In a section, `↑`/`↓`/`j` `k`/PgUp/PgDn/Home/End move
 (mouse wheel too; a click or a drag on a scrollbar moves there), a click selects a row (the key bar at the bottom names it, ▸ NAME, and
@@ -296,8 +298,9 @@ lists every action for it) and a double click (or Enter) opens it: its details
 in a popup with a button for each of its actions, Edit among them (a row with nothing of its own
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
-refreshes, `?` shows help, `A` (or a click on About in the header) shows the About box (with the
-mark drawn in half-block characters in the theme's colours, when the window is tall enough), `q`
+refreshes, `?` shows help, `A` (or a click on About, or on the mark at the header's left) shows
+the About box (with the mark drawn in half-block characters in the theme's colours, when the
+window is tall enough), `q`
 quits. `T` switches the colour theme, one of twenty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
 Slate, Neon and Starship with drawn backgrounds, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor,
 Graphite, and the light Solar, Paper and Sakura; remembered; every one is held to WCAG contrast
@@ -547,6 +550,20 @@ firewalld each rule goes into the runtime and the permanent configuration. A pla
 port or service in the zone; a deny or reject, or a rule from an address, is a rich rule, with
 no family (so IPv4 and IPv6) unless a source address needs one, and protocol any as a tcp rule
 and a udp rule kept together.
+
+`p` in Rules (and `ctrlpanel fw preset`) applies a rule set as one change: a preset by task (SSH
+only, web server, mail server, DNS, NTP, DHCP, file server, PostgreSQL, MySQL, Redis, MongoDB,
+remote desktop; ports from IANA's service-names registry) or one built from what listens now:
+one allow per port other machines can reach, with the programs holding it, loopback-only
+listeners left out (they need no rule), and client ports (DHCP, mDNS, LLMNR) and ephemeral ones
+listed but unticked. The ports come up as checkboxes to review; `From` limits them to a network.
+SSH is always allowed, from anywhere: the ports sshd listens on and the one this session came in
+on. With "Only these", the other allow rules go too, so everything else incoming is denied by the
+firewall's default policy (deny by default for incoming traffic, as NIST SP 800-41 rev. 1 section
+4.1 recommends); deny rules, rules ctrlpanel can't read, and the DHCP client ports (68/udp,
+546/udp, so the machine keeps its address) stay. It waits to be kept like any firewall change,
+and one rollback undoes the whole set. Where nothing filters incoming traffic yet, the preview
+says the rules change nothing until the firewall is on (`s` in Firewall).
 
 ## Loader hijacks and kernel modules
 
@@ -969,7 +986,7 @@ file by file in the preview. All clean-ups are one-way.
 | Family | Detected from | Status |
 |---|---|---|
 | Debian, Ubuntu, Proxmox VE | `ID`/`ID_LIKE` debian or ubuntu | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261, where SysV and rc.local support are gone), below. GRUB's grub-editenv ran for real; update-grub, Proxmox's qm, pct and proxmox-boot-tool, and Incus are unit-tested only |
-| RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. firewalld's status and rules ran on Fedora 41 (`firewall_matrix.py`), Flatpak and autofs too; dnf, crypto policies, auditd and grubby are implemented from upstream documentation and untested |
+| RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. firewalld's status and rules ran on Fedora 41 (`firewall_matrix.py`), Flatpak and autofs too, and dnf on both generations (`e2e-rpm.sh`: dnf 4 on AlmaLinux 9.9, dnf5 on Fedora 41): search, previews, installs and removals with their rollbacks, versionlock, updates and security advisories, and the automatic-updates fix. Crypto policies, auditd and grubby are implemented from upstream documentation and untested |
 | Arch, CachyOS | `ID`/`ID_LIKE` arch | **Command line tested** in an Arch container (below); the full panel on a real Arch system is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
 | Other | | views work; package and some hardening features report "unsupported" |
 
@@ -1083,14 +1100,30 @@ interfaces come from sysfs and getifaddrs.
     again. A package searched, previewed with apt's dry run, installed from apt's cache (the
     container has no network) and rolled back. ufw rules added and kept, deleted without keeping
     (rolled back), deleted and kept, a rule from a network, a duplicate and a bad port refused.
-  - `tests/e2e/firewall_matrix.py`: 55 checks over seven firewalls, each in a container of its
+  - `tests/e2e/e2e-rpm.sh`: dnf through ctrlpanel on AlmaLinux 9.9 (dnf 4, 20 checks) and
+    Fedora 41 (dnf5, 22): search, the install preview from dnf's dry run, install and remove with
+    their rollbacks, versionlock holds read back by the report, refresh, a pending security update
+    (expat put back to the release's version) flagged in the report and by
+    `upd-pending-security`, that check's fix, and the automatic-updates fix with its rollback.
+    It found that dnf5 broke four things: it refuses `--` after install and remove (every install
+    and removal failed on Fedora 41 on), prints search results tab-separated (search found
+    nothing), adds a header row and a type column to `updateinfo` (the header was counted as an
+    advisory, and the package column misread), and prints versionlock as `Package name:` blocks
+    (holds weren't recognised). All four are fixed, dnf 4 still passes, and the automatic-updates
+    fix now works on dnf5 too (dnf5-plugin-automatic, a drop-in that applies security updates,
+    dnf5-automatic.timer) where it used to stop with instructions.
+  - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
     Fedora 41 without systemd). The firewalld one adds a port, a deny with protocol any, a rule
     from a network, a change not kept, a delete and its rollback, and checks runtime and
     permanent each time and that `firewall-cmd --reload` keeps them. It found that rich rules
     always carried `family="ipv4"` (a deny didn't cover IPv6) and that protocol any wrote a tcp
-    rule only (UDP stayed open); both are fixed.
+    rule only (UDP stayed open); both are fixed. Rule sets: on ufw, `fw preset listening` with a
+    web server on 8000 and a loopback-only listener (8000 and SSH allowed, the other not), `web
+    only` (80 and 443 added; 8000 and a stray 9999 removed; SSH kept) and its rollback; on
+    firewalld, the mail preset (SSH, already a service, not added again) and `mail only` (mdns and
+    the stray ports go; ssh and dhcpv6-client stay) and its rollback.
   - `tests/e2e/e2e-autofs.sh`: 27 checks each on Debian 12 (autofs 5.1.8) and Fedora 41 (5.1.9):
     a new automount directory (its files 0644, the mount point in `automount -m`), a bind share
     and an NFS share verified through `automount -m`, a direct mount, the refusals (the same
@@ -1279,8 +1312,9 @@ interfaces come from sysfs and getifaddrs.
   and doesn't revert it when disabled (the preview says so).
 - The firewall fix covers ufw and firewalld; plain nftables is audit-only, and so are its rules.
 - Accounts, fstab, packages and firewall rules ran for real on Ubuntu 24.04 (useradd and
-  friends, findmnt, apt, ufw). dnf and pacman searches, dry runs and installs come from their
-  manuals and are unit-tested only. firewalld's rules ran for real (firewalld on Fedora 41, in
+  friends, findmnt, apt, ufw). dnf ran for real on AlmaLinux 9.9 (dnf 4) and Fedora 41 (dnf5,
+  `tests/e2e/e2e-rpm.sh`); pacman's searches, dry runs and installs come from its manual and are
+  unit-tested only. firewalld's rules ran for real (firewalld on Fedora 41, in
   `tests/e2e/firewall_matrix.py`). Passwords aren't set from the panel
   (type them into `passwd`, not into a form). A package rollback reinstalls the current version
   from the repositories, not necessarily the one removed, and leaves what it pulled in until
@@ -1343,7 +1377,8 @@ tests/e2e/             systemd-nspawn harness: agent, e2e scripts, fixtures, the
                        screen capture
 assets/                the logo: logo.svg (the mark), wordmark.svg (mark and name; light and dark
                        pages), logo-64.png to logo-512.png; docs/make_logo.py writes them, and
-                       src/logo.rs draws the same mark in the About box with half-block characters
+                       src/logo.rs draws the same mark in the About box with half-block characters,
+                       and a three-row version of it (its sliders and knobs) at the header's left
 docs/                  DEPLOY.md (with deployment.svg and its generator), OPTIONS.md, make_logo.py
 packaging/             install.sh, release.sh, the man page, completions, deb/, rpm/, arch/,
                        ansible/, examples/ (sudoers, auditd, Vector, cloud-init), the SBOM and

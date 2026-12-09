@@ -413,12 +413,14 @@ struct Pm {
 }
 
 /// The commands of the package manager that is installed: apt, dnf or pacman, in that order.
-/// `--` ends the options, so a package name is never taken for one.
+/// `--` ends the options, so a package name is never taken for one; dnf5 (Fedora 41 on) refuses
+/// `--` after install and remove, so dnf goes without: [`valid_package`] names never start with
+/// a dash.
 fn pm(ctx: &Ctx) -> Option<Pm> {
     if ctx.have("apt-get") {
         Some(Pm { search: vec!["apt-cache", "search", "--names-only"], install: vec!["apt-get", "install", "-y", "--"], remove: vec!["apt-get", "remove", "-y", "--"], sim_install: vec!["apt-get", "-s", "install", "--"], sim_remove: vec!["apt-get", "-s", "remove", "--"] })
     } else if ctx.have("dnf") {
-        Some(Pm { search: vec!["dnf", "-q", "search"], install: vec!["dnf", "install", "-y", "--"], remove: vec!["dnf", "remove", "-y", "--"], sim_install: vec!["dnf", "install", "--assumeno", "--"], sim_remove: vec!["dnf", "remove", "--assumeno", "--"] })
+        Some(Pm { search: vec!["dnf", "-q", "search"], install: vec!["dnf", "install", "-y"], remove: vec!["dnf", "remove", "-y"], sim_install: vec!["dnf", "install", "--assumeno"], sim_remove: vec!["dnf", "remove", "--assumeno"] })
     } else if ctx.have("pacman") {
         Some(Pm { search: vec!["pacman", "-Ss"], install: vec!["pacman", "-S", "--noconfirm", "--needed", "--"], remove: vec!["pacman", "-R", "--noconfirm", "--"], sim_install: vec!["pacman", "-S", "--print", "--print-format", "%n %v", "--"], sim_remove: vec!["pacman", "-R", "--print", "--print-format", "%n %v", "--"] })
     } else {
@@ -451,9 +453,10 @@ pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
             if !l.starts_with(' ') && let Some(name) = l.split_whitespace().next().and_then(|n| n.rsplit('/').next()) {
                 out.push((name.to_string(), lines.get(i + 1).map(|s| s.trim().to_string()).unwrap_or_default()));
             }
-        } else if let Some((n, s)) = l.split_once(" - ").or_else(|| l.split_once(" : ")) {
-            // apt prints "name - summary"; dnf prints "name.arch : summary", and the arch is dropped.
-            let name = n.trim().split('.').next().filter(|_| argv[0] == "dnf").unwrap_or(n.trim());
+        } else if let Some((n, s)) = if argv[0] == "dnf" { l.split_once(" : ").or_else(|| l.starts_with(' ').then(|| l.split_once('\t')).flatten()) } else { l.split_once(" - ") } {
+            // apt prints "name - summary"; dnf 4 "name.arch : summary", dnf5 " name.arch<TAB>summary"
+            // under "Matched fields:" headers; the arch is dropped.
+            let name = n.trim().rsplit_once('.').map(|(n, _)| n).filter(|_| argv[0] == "dnf").unwrap_or(n.trim());
             if valid_package(name) {
                 out.push((name.to_string(), s.trim().to_string()));
             }
@@ -842,6 +845,20 @@ pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
 mod tests {
     use super::*;
     use crate::fsys::Root;
+
+    /// dnf 4's and dnf5's search output (captured on AlmaLinux 9 and Fedora 41): names without
+    /// the arch, dots in names kept, headers and continuation lines skipped; dnf without `--`.
+    #[test]
+    fn dnf_search_and_commands() {
+        let dnf4 = "========================= Name & Summary Matched: tree =========================\ntree.x86_64 : File system tree viewer\npython3.11.x86_64 : Version 3.11 of the Python interpreter\n            : that goes on\n";
+        let c4 = Ctx::fake(tree("dnf4", &[]), crate::distro::Family::Rhel, &[("dnf -q search tree", 0, dnf4)]);
+        assert_eq!(search(&c4, "tree").unwrap(), [("tree".to_string(), "File system tree viewer".to_string()), ("python3.11".into(), "Version 3.11 of the Python interpreter".into())]);
+        let dnf5 = "Matched fields: name (exact), summary\n tree.x86_64\tFile system tree viewer\nMatched fields: name, summary\n NearTree-devel.x86_64\tDevelopment tools for compiling programs using NearTree\n";
+        let c5 = Ctx::fake(tree("dnf5", &[]), crate::distro::Family::Rhel, &[("dnf -q search tree", 0, dnf5)]);
+        assert_eq!(search(&c5, "tree").unwrap(), [("tree".to_string(), "File system tree viewer".to_string()), ("NearTree-devel".into(), "Development tools for compiling programs using NearTree".into())]);
+        let p = pm(&c5).unwrap();
+        assert!(!p.install.contains(&"--") && !p.sim_install.contains(&"--"), "dnf5 refuses -- after install");
+    }
 
     /// A temporary root holding these files, unique to this test and process.
     fn tree(tag: &str, files: &[(&str, &str)]) -> Root {

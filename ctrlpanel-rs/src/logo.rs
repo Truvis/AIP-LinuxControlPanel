@@ -83,9 +83,48 @@ pub fn lines() -> Vec<Line<'static>> {
         .collect()
 }
 
+/// Cells across the small mark's tracks.
+pub const MINI_W: usize = 6;
+
+/// The mark small enough for the header: its three sliders, one row of cells each, every knob a
+/// ◆ at the same place along its track as in the full mark (the track filled in the slider's
+/// colour up to it, dim after it).
+pub fn mini() -> Vec<Line<'static>> {
+    SLIDERS
+        .iter()
+        .map(|&(_, knob, colour)| {
+            let k = knob_cell(knob);
+            let spans: Vec<Span<'static>> = (0..MINI_W)
+                .map(|c| match c.cmp(&k) {
+                    std::cmp::Ordering::Less => Span::styled("━", Style::new().fg(colour)),
+                    std::cmp::Ordering::Equal => Span::styled("◆", Style::new().fg(FG).add_modifier(ratatui::style::Modifier::BOLD)),
+                    std::cmp::Ordering::Greater => Span::styled("─", Style::new().fg(BORDER)),
+                })
+                .collect();
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// The cell of a knob on the small mark's track, in proportion to its place on the full one.
+fn knob_cell(knob: i32) -> usize {
+    let span = (TRACK.1 - TRACK.0) as f64;
+    (((knob - TRACK.0) as f64 / span) * (MINI_W - 1) as f64).round() as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The small mark: three rows, each knob where it sits on the full mark's track.
+    #[test]
+    fn mini_mark() {
+        let m = mini();
+        assert_eq!(m.len(), 3);
+        let knobs: Vec<usize> = m.iter().map(|l| l.spans.iter().position(|s| s.content == "◆").unwrap()).collect();
+        assert_eq!(knobs, [3, 2, 4], "the knobs at 12, 8 and 14 of the 3..17 track");
+        assert!(m.iter().all(|l| l.spans.len() == MINI_W));
+    }
 
     /// The numbers here are docs/make_logo.py's, so the SVG and the terminal show one mark.
     #[test]

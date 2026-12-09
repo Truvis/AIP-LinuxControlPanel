@@ -189,8 +189,25 @@ def main():
         check("fw add goes through ufw", code == 0 and "ufw allow 8080/tcp" in out, out)
         code, out = sh(n, "iptables -N DOCKER-USER; ctrlpanel fw status")
         check("Docker's chains: left alone, and that ufw doesn't cover its ports is pointed out", "Docker" in out and "doesn't protect them" in out, out)
+        # rule sets: what listens now, then a preset that removes the rest
+        code, out = sh(n, "ctrlpanel fw preset")
+        check("fw preset lists the rule sets", code == 0 and "listening" in out and "web" in out and "SSH is always allowed" in out, out)
+        sh(n, "ctrlpanel fw delete 0 --yes", "keep\n")
+        sh(n, "(python3 -m http.server 8000 >/dev/null 2>&1 &); python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\", 5432)); s.listen(); time.sleep(600)' >/dev/null 2>&1 & sleep 1")
+        code, out = sh(n, "ctrlpanel fw preset listening --yes", "keep\n")
+        code2, added = sh(n, "ufw show added")
+        check("listening: SSH and the web server allowed; the loopback-only listener not", code == 0 and "ufw allow 22/tcp" in added and "ufw allow 8000/tcp" in added and "5432" not in added, out + added)
+        sh(n, "ufw allow 9999/tcp >/dev/null")
+        code, out = sh(n, "ctrlpanel fw preset web only --yes", "keep\n")
+        code2, added = sh(n, "ufw show added")
+        check("web only: 80 and 443 added, 9999 and 8000 removed, SSH kept", code == 0 and all(f"ufw allow {p}" in added for p in ["22/tcp", "80/tcp", "443/tcp", "443/udp"]) and "9999" not in added and "8000" not in added, out + added)
+        code, out = sh(n, "ctrlpanel rollback latest --yes")
+        code2, added = sh(n, "ufw show added")
+        check("rollback: back as before the preset", "ufw allow 9999/tcp" in added and "ufw allow 8000/tcp" in added and "80/tcp" not in added, out + added)
+        code, out = sh(n, "ctrlpanel fw preset nosuch --yes")
+        check("an unknown rule set is refused", code == 1 and "no rule set" in out, out)
 
-    scenario("ufw enabled", UBU, APT.format("ufw nftables") + " && ufw --force enable >/dev/null", ufw_on)
+    scenario("ufw enabled", UBU, APT.format("ufw nftables python3-minimal") + " && ufw --force enable >/dev/null", ufw_on)
 
     def firewalld_on(n):
         s = status(n)
@@ -221,6 +238,17 @@ def main():
         check("firewall-cmd --reload keeps them (they are permanent)", "8080/tcp" in out and "7070" in out and "9090" in out, out)
         code, out = sh(n, "ctrlpanel fw add limit 22 tcp --yes", "keep\n")
         check("ufw's limit is refused for firewalld", code != 0 and "allow, deny or reject" in out, out)
+        # rule sets: the mail preset, then only it (mdns and the stray ports go; ssh and
+        # dhcpv6-client stay)
+        code, out = sh(n, "ctrlpanel fw preset mail --yes", "keep\n")
+        p = ports()
+        check("mail: its five ports, runtime and permanent; SSH already a service, not added again", code == 0 and all(f"{x}/tcp" in p for x in [25, 465, 587, 993, 995]) and "22/tcp" not in p, out + p)
+        code, out = sh(n, "ctrlpanel fw preset mail only --yes", "keep\n")
+        code2, svc = sh(n, "firewall-cmd --list-services; firewall-cmd --list-ports; firewall-cmd --list-rich-rules")
+        check("mail only: mdns and the other ports and rich allows go; ssh and dhcpv6-client stay", code == 0 and "ssh" in svc and "dhcpv6-client" in svc and "mdns" not in svc and "8080" not in svc and "9090" not in svc and "25/tcp" in svc, out + svc)
+        code, out = sh(n, "ctrlpanel rollback latest --yes")
+        code2, svc = sh(n, "firewall-cmd --permanent --list-services; firewall-cmd --permanent --list-ports")
+        check("rollback: mdns and 8080 back, permanent too", "mdns" in svc and "8080/tcp" in svc, out + svc)
 
     fwd = ("(update-ca-trust 2>/dev/null; dnf -y -q install firewalld dbus-daemon >/dev/null 2>&1) && mkdir -p /run/dbus && dbus-daemon --system --fork && firewalld"
            " && for i in $(seq 1 30); do [ \"$(firewall-cmd --state 2>/dev/null)\" = running ] && break; sleep 1; done; firewall-cmd --state")
