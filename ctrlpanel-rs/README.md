@@ -104,8 +104,15 @@ Lockout protection:
   line commented out. Adding an admin account says the same in its preview.
 - The **firewall** fix starts a transient systemd timer before enabling ufw or firewalld. You get
   180 seconds to confirm. If you don't, or your session drops, the timer turns the firewall off
-  by itself. SSH's port is allowed first, and the preview lists the listening ports that will be
-  blocked.
+  by itself. SSH's ports are allowed first, and the preview lists the listening ports that will
+  be blocked. With firewalld, SSH is allowed in whichever zone is the default (an administrator's
+  `drop` zone gets the ssh service). With ufw, a deny or reject rule of yours on an SSH port makes
+  the fix refuse: `ufw allow` would replace that rule (and the rollback lose it), or a narrower
+  deny would stay ahead of the allow. firewalld must answer `firewall-cmd --state` before you are
+  asked to confirm: `systemctl enable --now` returns while it is still loading its rules, so a
+  confirmation could otherwise come before the firewall is enforcing (and a stop that early
+  leaves its rules loaded with no daemon on AlmaLinux 9's firewalld 1.3.4, which a rollback now
+  clears).
 - **Stopping the SSH server or networking now** from Startup (`D`, or `startup disable --now`)
   gets the same 180-second timer, which starts the unit again unless you confirm. Disabling
   them for the next boot only warns, because a timer can't watch a reboot.
@@ -1109,7 +1116,17 @@ interfaces come from sysfs and getifaddrs.
     the journal has a `kept` event. `ctrlpanel` killed with SIGKILL right after enabling ufw
     leaves the timer, which turned ufw off about 180 seconds later; the history then lists the
     change as undone by its safety timer, not as applied, and a rollback afterwards still removes
-    the SSH rule.
+    the SSH rule. The suite also ran with ufw on Debian 12, Ubuntu 22.04 and Arch (29 checks
+    each) and with firewalld on Fedora 41 and AlmaLinux 9.9 (31 each), and `fw_reach.sh` judged
+    each from the Docker host: SSH connects with the firewall on, a test listener doesn't. Found
+    on the way: firewalld's default zone set to drop was enabled with SSH blocked while the
+    preview promised SSH; the firewalld rollback's `--remove-service` is a lokkit option
+    firewall-offline-cmd refuses beside `--zone`; firewalld stopped while still starting leaves
+    its table loaded (AlmaLinux 9), and its start returned before the rules were enforced; ufw's
+    `allow` replaces an administrator's `deny` for the same port (and the rollback then lost it);
+    ufw's jumps left in INPUT after `ufw disable` were taken for a hand-written iptables
+    firewall, so ufw couldn't be turned on again; and without nft (Ubuntu 22.04's image) only
+    IPv4 was read, so IPv6 looked open.
   - `tests/e2e/e2e-startup.sh`: 119 startup checks. Units are enabled, started, masked and rolled
     back with `systemctl is-enabled`/`is-active` as the judge; refusals (core, template, static,
     missing units, a unit file in /etc for mask, non-root) are checked. SSH is switched from a

@@ -116,6 +116,9 @@ pub struct Chain {
     pub policy: Option<String>,
     /// How many rules it has.
     pub rules: usize,
+    /// How many of them only jump to one of ufw's chains: ufw leaves those in iptables' INPUT
+    /// when it is turned off (its chains then empty), so they filter nothing.
+    pub ufw_jumps: usize,
     /// The verdict of its last rule when that rule matches everything (drop, reject, accept).
     pub last: Option<String>,
     /// Its table is dormant: not evaluated.
@@ -152,6 +155,13 @@ pub struct Ruleset {
     pub rules: Vec<NftRule>,
     /// Every table, as (family, name).
     pub tables: Vec<(String, String)>,
+}
+
+/// A rule that is only a jump (or goto) to one of ufw's chains, with at most a counter before it.
+fn jumps_to_ufw(expr: &[Value]) -> bool {
+    let Some((last, before)) = expr.split_last() else { return false };
+    let target = last.get("jump").or_else(|| last.get("goto")).and_then(|j| j.get("target")).and_then(Value::as_str).unwrap_or("");
+    owner_of("ip", "filter", target) == Owner::Ufw && before.iter().all(|e| e.get("counter").is_some())
 }
 
 /// The verdict a rule's expressions end in, when nothing before it matches packets: counters,
@@ -198,6 +208,9 @@ pub fn parse_nft(json: &str) -> Result<Ruleset, String> {
             if let Some(c) = set.chains.iter_mut().find(|c| c.family == family && c.table == table && c.name == chain) {
                 c.rules += 1;
                 c.last = unconditional_verdict(&expr);
+                if jumps_to_ufw(&expr) {
+                    c.ufw_jumps += 1;
+                }
             }
             set.rules.push(NftRule { family, table, chain, handle: r.get("handle").and_then(Value::as_u64).unwrap_or(0), comment: r.get("comment").and_then(Value::as_str).map(str::to_string) });
         }
@@ -219,7 +232,12 @@ pub fn legacy_blocks(out: &str) -> (bool, usize) {
         if l == "-P INPUT DROP" {
             policy_drop = true;
         } else if let Some(rest) = l.strip_prefix("-A INPUT ") {
-            n += 1;
+            // ufw's jumps into its own chains stay in INPUT when ufw is turned off; they filter
+            // nothing once those chains are empty, so they don't count as rules of the
+            // administrator's
+            if !rest.trim().strip_prefix("-j ").is_some_and(|t| owner_of("ip", "filter", t.trim()) == Owner::Ufw) {
+                n += 1;
+            }
             // a rule that is only a jump to DROP or REJECT (maybe with --reject-with) matches all
             let w: Vec<&str> = rest.split_whitespace().collect();
             last_all = Some(matches!(w.as_slice(), ["-j", "DROP"] | ["-j", "REJECT"] | ["-j", "REJECT", "--reject-with", _]));
@@ -369,15 +387,25 @@ pub fn state(ctx: &Ctx) -> State {
             st.read_error = Some(if ctx.is_root { o.reason() } else { "the ruleset needs root to read (run ctrlpanel with sudo)".into() });
         }
     } else if ctx.have("iptables") && variant == "nf_tables" {
-        // no nft: iptables-nft's own view of its rules
-        let o = ctx.cmd(&["iptables", "-S", "INPUT"]);
-        if o.ok() {
-            let (b, n) = legacy_blocks(&o.out);
-            if b {
-                st.v4 = true;
-                st.why.push("iptables (nf_tables): INPUT drops by default".into());
+        // no nft (Ubuntu 22.04's image has none): iptables-nft's own view of its rules, for IPv4
+        // and, through ip6tables, IPv6
+        for (bin, v6) in [("iptables", false), ("ip6tables", true)] {
+            if v6 && !ctx.have(bin) {
+                continue;
             }
-            ipt_nft_input = n > 0 || b;
+            let o = ctx.cmd(&[bin, "-S", "INPUT"]);
+            if o.ok() {
+                let (b, n) = legacy_blocks(&o.out);
+                if b {
+                    if v6 {
+                        st.v6 = true;
+                    } else {
+                        st.v4 = true;
+                    }
+                    st.why.push(format!("{bin} (nf_tables): INPUT drops by default"));
+                }
+                ipt_nft_input |= n > 0 || b;
+            }
         }
     }
     if let Some(rs) = &st.ruleset {
@@ -404,7 +432,7 @@ pub fn state(ctx: &Ctx) -> State {
             if o == Owner::Own && c.hook.as_deref() == Some("input") && !c.dormant {
                 own_inputs.push(c);
             }
-            if o == Owner::IptablesNft && c.name == "INPUT" && (c.rules > 0 || c.policy.as_deref() == Some("drop")) {
+            if o == Owner::IptablesNft && c.name == "INPUT" && (c.rules > c.ufw_jumps || c.policy.as_deref() == Some("drop")) {
                 ipt_nft_input = true;
             }
         }
@@ -933,7 +961,9 @@ pub fn setup_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
         let check = crate::security::catalog::all().into_iter().find(|c| c.id == "svc-firewall").ok_or("the firewall check is missing")?;
         let f = crate::security::checks::firewall_detect(ctx, &check);
         let mut p = crate::security::checks::firewall_fix(ctx, &check, &f)?;
-        p.title = format!("Turn on the firewall ({})", if ctx.have("ufw") { "ufw" } else { "firewalld" });
+        // the same choice as the fix: firewalld first on the RHEL family, ufw first elsewhere
+        let firewalld = ctx.have("firewall-cmd") && (ctx.family == Family::Rhel || !ctx.have("ufw"));
+        p.title = format!("Turn on the firewall ({})", if firewalld { "firewalld" } else { "ufw" });
         return Ok(p);
     }
     let pkg = if ctx.family == Family::Rhel { "firewalld" } else { "ufw" };
@@ -957,6 +987,9 @@ mod tests {
     /// firewalld's table: policy accept, but the input chain ends in a plain reject; and ufw's
     /// iptables-nft tables: INPUT policy drop with ufw chains.
     const FIREWALLD: &str = r#"{"nftables": [{"table": {"family": "inet", "name": "firewalld", "handle": 5}}, {"chain": {"family": "inet", "table": "firewalld", "name": "filter_INPUT", "handle": 1, "type": "filter", "hook": "input", "prio": 10, "policy": "accept"}}, {"rule": {"family": "inet", "table": "firewalld", "chain": "filter_INPUT", "handle": 7, "expr": [{"jump": {"target": "filter_INPUT_ZONES"}}]}}, {"rule": {"family": "inet", "table": "firewalld", "chain": "filter_INPUT", "handle": 8, "expr": [{"counter": null}, {"reject": {"type": "icmpx", "expr": "admin-prohibited"}}]}}]}"#;
+    /// After `ufw disable` (Debian 12's iptables-nft): INPUT policy accept, a counter-and-jump into
+    /// each ufw chain, the chains empty.
+    const UFW_OFF: &str = r#"{"nftables": [{"table": {"family": "ip", "name": "filter", "handle": 1}}, {"chain": {"family": "ip", "table": "filter", "name": "INPUT", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}}, {"chain": {"family": "ip", "table": "filter", "name": "ufw-before-input", "handle": 2}}, {"chain": {"family": "ip", "table": "filter", "name": "ufw-after-input", "handle": 3}}, {"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "handle": 4, "expr": [{"counter": {"packets": 0, "bytes": 0}}, {"jump": {"target": "ufw-before-input"}}]}}, {"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "handle": 5, "expr": [{"counter": {"packets": 0, "bytes": 0}}, {"jump": {"target": "ufw-after-input"}}]}}]}"#;
     const UFW: &str = r#"{"nftables": [{"table": {"family": "ip", "name": "filter", "handle": 1}}, {"chain": {"family": "ip", "table": "filter", "name": "INPUT", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}}, {"chain": {"family": "ip", "table": "filter", "name": "ufw-before-input", "handle": 2}}, {"table": {"family": "ip6", "name": "filter", "handle": 2}}, {"chain": {"family": "ip6", "table": "filter", "name": "INPUT", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}}]}"#;
 
     fn ctx(cmds: &[(&str, i32, &str)]) -> Ctx {
@@ -1006,9 +1039,23 @@ mod tests {
         assert_eq!(s.manager, Manager::Ufw);
         let s = state(&ctx(&[("ufw status verbose", 0, "Status: inactive"), ("nft -j list ruleset", 0, UFW)]));
         assert_eq!(s.manager, Manager::Iptables, "ufw off but its iptables rules loaded");
+        // what `ufw disable` leaves: INPUT accepts, with jumps into ufw's now empty chains; no
+        // manager is in charge, so the firewall can be turned on again
+        let s = state(&ctx(&[("ufw status verbose", 0, "Status: inactive"), ("nft -j list ruleset", 0, UFW_OFF)]));
+        assert_eq!(s.manager, Manager::None, "{s:?}");
+        assert_eq!(legacy_blocks("-P INPUT ACCEPT\n-A INPUT -j ufw-before-logging-input\n-A INPUT -j ufw-before-input\n"), (false, 0));
+        assert_eq!(legacy_blocks("-P INPUT ACCEPT\n-A INPUT -j ufw-before-input\n-A INPUT -p tcp --dport 22 -j ACCEPT\n"), (false, 1));
 
         let s = state(&ctx(&[("nft -j list ruleset", 1, "")]));
         assert!(s.read_error.is_some());
+
+        // no nft (Ubuntu 22.04's image): iptables and ip6tables (nf_tables) tell both families
+        let v4 = "-P INPUT DROP\n-A INPUT -j ufw-before-logging-input\n";
+        let v6 = "-P INPUT DROP\n-A INPUT -j ufw6-before-logging-input\n";
+        let s = state(&ctx(&[("ufw status verbose", 0, "Status: active"), ("iptables -V", 0, "iptables v1.8.7 (nf_tables)"), ("iptables -S INPUT", 0, v4), ("ip6tables -S INPUT", 0, v6)]));
+        assert!(s.v4 && s.v6 && s.manager == Manager::Ufw, "{s:?}");
+        let s = state(&ctx(&[("ufw status verbose", 0, "Status: active"), ("iptables -V", 0, "iptables v1.8.7 (nf_tables)"), ("iptables -S INPUT", 0, v4), ("ip6tables -S INPUT", 0, "-P INPUT ACCEPT\n")]));
+        assert!(s.v4 && !s.v6, "IPv6 really open");
     }
 
     /// Legacy iptables: a drop policy, a final reject (RHEL's sample), and an open INPUT.
