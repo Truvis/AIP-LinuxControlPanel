@@ -35,6 +35,15 @@ pub struct UnitFile {
     /// and starting the socket again fails while the service holds the port.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggers_active: Vec<String>,
+    /// Units it conflicts with (Conflicts=, either way round) that are running now: systemd stops
+    /// them when this one starts (Ubuntu 22.04's ssh.socket and ssh.service, chronyd and
+    /// systemd-timesyncd).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts_running: Vec<String>,
+    /// …and those that start at boot: with both enabled, boot pulls in two units systemd won't
+    /// run together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts_at_boot: Vec<String>,
     /// Links that pull it in at boot: `/etc/systemd/system/<target>.{wants,requires,upholds}/<unit>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
@@ -289,7 +298,8 @@ pub fn lookup_unit(name: &str) -> Result<UnitFile, String> {
             }
         }
     }
-    let mut u = UnitFile { name: name.to_string(), kind: kind_of(name), state: st, active, description, triggers_active, ..Default::default() };
+    let (conflicts_running, conflicts_at_boot) = conflicts(name);
+    let mut u = UnitFile { name: name.to_string(), kind: kind_of(name), state: st, active, description, triggers_active, conflicts_running, conflicts_at_boot, ..Default::default() };
     // is-enabled already answers for SysV scripts (through systemd-sysv-install); keep that.
     let sysv_state = u.state.clone();
     let root = Root::default();
@@ -303,6 +313,39 @@ pub fn lookup_unit(name: &str) -> Result<UnitFile, String> {
         u.state = sysv_state;
     }
     Ok(u)
+}
+
+/// The services, sockets, timers and paths `name` conflicts with (Conflicts= and ConflictedBy=;
+/// targets such as shutdown.target are left out), split into those running now and those that
+/// start at boot. A service also checks its same-named socket: systemd unloads an inactive
+/// socket, which then leaves the service's ConflictedBy= empty.
+fn conflicts(name: &str) -> (Vec<String>, Vec<String>) {
+    let mut peers: Vec<String> = Vec::new();
+    let mut add = |text: &str| {
+        for t in text.split_whitespace() {
+            if valid_unit(t) && t != name && matches!(kind_of(t).as_str(), "service" | "socket" | "timer" | "path") && !peers.iter().any(|p| p == t) {
+                peers.push(t.to_string());
+            }
+        }
+    };
+    add(&run(&["systemctl", "show", "-p", "Conflicts", "-p", "ConflictedBy", "--value", "--", name]).out);
+    if let Some(stem) = name.strip_suffix(".service") {
+        let sock = format!("{stem}.socket");
+        if run(&["systemctl", "show", "-p", "Conflicts", "--value", "--", &sock]).out.split_whitespace().any(|t| t == name) {
+            add(&sock);
+        }
+    }
+    let mut running = Vec::new();
+    let mut at_boot = Vec::new();
+    for p in peers {
+        if matches!(run(&["systemctl", "is-active", "--", &p]).out.trim(), "active" | "activating" | "reloading") {
+            running.push(p.clone());
+        }
+        if run(&["systemctl", "is-enabled", "--", &p]).out.trim() == "enabled" {
+            at_boot.push(p);
+        }
+    }
+    (running, at_boot)
 }
 
 /// systemd time spans: "1min 2.345s", "123ms", "2.001s", "1h 2min 3.4s", "500us".
@@ -492,17 +535,27 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
             // own ("Socket service … already active, refusing"): stop the service, start the
             // socket, then start the service again so it takes over the socket.
             let handoff: Vec<&String> = if now && !u.running() { u.triggers_active.iter().filter(|t| valid_unit(t)).collect() } else { Vec::new() };
-            // the handoff stops the SSH or network service for a moment: arm the revert timer, which
-            // starts it again, before anything else
-            if !handoff.is_empty() && matches!(boot_risk(n), Some((Risk::Remote | Risk::Network, _))) {
+            // units systemd won't run alongside this one (Conflicts=): starting it would stop them
+            // anyway, so they're stopped as a step of their own that rollback can undo
+            let rivals: Vec<&String> = if now && !u.running() { u.conflicts_running.iter().filter(|t| valid_unit(t) && !handoff.contains(t)).collect() } else { Vec::new() };
+            // the handoff or a conflict stops the SSH or network service for a moment: arm the
+            // revert timer, which starts it again, before anything else
+            let risky = |x: &str| matches!(boot_risk(x), Some((Risk::Remote | Risk::Network, _)));
+            let stopped: Vec<&String> = handoff.iter().chain(rivals.iter()).copied().collect();
+            if !stopped.is_empty() && (risky(n) || stopped.iter().any(|s| risky(s))) {
                 let t = format!("ctrlpanel-startup-revert-{}", now_epoch());
                 let mut back = vec![bin_path("systemctl"), "start".into()];
-                back.extend(handoff.iter().map(|h| h.to_string()));
-                p.steps.push(revert_guard(&t, &back, &[]));
+                back.extend(stopped.iter().map(|h| h.to_string()));
+                let also: Vec<String> = rivals.iter().map(|r| r.to_string()).collect();
+                p.steps.push(revert_guard(&t, &back, &also));
                 p.keep = Some(Keep { secs: 180, unit: format!("{t}.timer") });
             }
             for h in &handoff {
                 p.steps.push(run2(&["systemctl", "stop", h], &["systemctl", "start", h]));
+            }
+            for r in &rivals {
+                p.steps.push(run2(&["systemctl", "stop", r], &["systemctl", "start", r]));
+                p.notes.push(format!("{r} conflicts with {n} (Conflicts=), so systemd won't run both: {r} is stopped first, and rollback starts it again"));
             }
             // start the unit itself (in a handoff, the socket)
             if now && !u.running() {
@@ -511,6 +564,14 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
             for h in &handoff {
                 p.steps.push(run2(&["systemctl", "start", h], &["systemctl", "stop", h]));
                 p.notes.push(format!("{h} is running on its own, and systemd won't start {n} while it does: {h} is stopped, {n} started, and {h} started again through it"));
+            }
+            // a conflicting unit that also starts at boot would leave systemd two units it won't run
+            // together; it stops starting at boot, before this one starts to
+            if !u.at_boot() {
+                for r in u.conflicts_at_boot.iter().filter(|t| valid_unit(t)) {
+                    p.steps.push(run2(&["systemctl", "disable", r], &["systemctl", "enable", r]));
+                    p.notes.push(format!("{r} also starts at boot and conflicts with {n}: it no longer starts at boot, so boot doesn't have to drop one of them"));
+                }
             }
             // Enable last: rollback then disables first, so an [Install] RequiredBy= link (ssh.socket
             // has one for ssh.service) can't pull the socket back in when the service restarts.
@@ -804,6 +865,25 @@ mod tests {
         let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &sock, UnitAction::EnableNow).unwrap();
         assert_eq!(argvs(&p)[1..], ["systemctl stop ssh.service", "systemctl start ssh.socket", "systemctl start ssh.service", "systemctl enable ssh.socket"]);
         assert!(matches!(&p.steps[0], Step::Guard { argv } if argv.ends_with(&["start".to_string(), "ssh.service".to_string()])) && p.keep.is_some());
+        // Ubuntu 22.04: ssh.socket (Accept=yes) conflicts with ssh.service, which runs and starts
+        // at boot: the service is stopped and disabled as steps of their own, under the timer
+        let mut sock = uf("ssh.socket", "disabled", "inactive");
+        sock.conflicts_running = vec!["ssh.service".into()];
+        sock.conflicts_at_boot = vec!["ssh.service".into()];
+        let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &sock, UnitAction::EnableNow).unwrap();
+        assert_eq!(argvs(&p)[1..], ["systemctl stop ssh.service", "systemctl start ssh.socket", "systemctl disable ssh.service", "systemctl enable ssh.socket"]);
+        assert!(matches!(&p.steps[0], Step::Guard { argv } if argv.ends_with(&["start".to_string(), "ssh.service".to_string()]) && argv.iter().any(|a| a.ends_with("reset-failed ssh.service"))));
+        assert!(p.keep.is_some() && p.notes.iter().any(|n| n.contains("Conflicts=")) && p.notes.iter().any(|n| n.contains("no longer starts at boot")));
+        // only at boot: nothing is stopped, but the rival stops starting at boot
+        let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &sock, UnitAction::Enable).unwrap();
+        assert_eq!(argvs(&p), ["systemctl disable ssh.service", "systemctl enable ssh.socket"]);
+        assert!(p.keep.is_none());
+        // a conflict between two harmless units: stopped, no timer
+        let mut ntp = uf("chronyd.service", "disabled", "inactive");
+        ntp.conflicts_running = vec!["systemd-timesyncd.service".into()];
+        let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &ntp, UnitAction::EnableNow).unwrap();
+        assert_eq!(argvs(&p), ["systemctl stop systemd-timesyncd.service", "systemctl start chronyd.service", "systemctl enable chronyd.service"]);
+        assert!(p.keep.is_none());
         // ...but not when it only stops starting at boot
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("ssh.service", "enabled", "active"), UnitAction::Disable).unwrap().keep.is_none());
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("ssh.service", "masked", ""), UnitAction::Unmask).is_ok());
