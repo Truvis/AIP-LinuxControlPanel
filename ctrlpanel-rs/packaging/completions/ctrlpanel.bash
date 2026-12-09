@@ -78,6 +78,7 @@ _ctrlpanel() {
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
+            autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             system) [[ -z $sub ]] && cand+=(--json) ;;
             proc) [[ $sub != signal && $sub != set ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
@@ -91,7 +92,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs fw preload modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -277,6 +278,14 @@ _ctrlpanel() {
                 elif ((n == 4)) && [[ $sub == add ]]; then
                     # the filesystem type, after the device and the mount point
                     cand=(ext4 xfs btrfs vfat nfs cifs tmpfs swap)
+                fi
+                ;;
+            autofs)
+                if ((n == 1)); then
+                    cand=(list add-dir add add-direct remove start)
+                elif ((n == 2)) && [[ $sub == add || $sub == remove ]]; then
+                    # the mount points of the master map and its .autofs files
+                    mapfile -t cand < <(cat /etc/auto.master /etc/auto.master.d/*.autofs 2>/dev/null | awk '$1 ~ /^\// { print $1 }')
                 fi
                 ;;
             flatpak)

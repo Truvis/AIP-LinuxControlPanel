@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Storage: mounts with usage and options, block devices, and a "what uses the space"
-//! browser that stays on one filesystem.
+//! browser that stays on one filesystem; fstab, volumes, disks, and autofs's automounts.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -19,11 +19,13 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 6] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks"];
+const SUBS: [&str; 7] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
 /// The disk map and partitioning.
 const DISKS: usize = 5;
+/// autofs: mount points and their maps.
+const AUTOMOUNT: usize = 6;
 
 /// The Storage section.
 pub struct Storage {
@@ -51,12 +53,16 @@ pub struct Storage {
     disks: crate::views::disks::Disks,
     /// Disk usage: the file or directory a permissions or owner form is for.
     perm: Option<crate::sys::fileperm::Info>,
+    /// autofs as configured, read when Automount is shown.
+    autofs: crate::sys::autofs::State,
+    /// The mount point a share form is for (None: a direct mount).
+    af_point: Option<crate::sys::autofs::Point>,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None }
     }
 }
 
@@ -76,6 +82,7 @@ impl Storage {
     /// Refill the table of the current sub-view.
     fn rebuild(&mut self) {
         let rows = match self.sub {
+            AUTOMOUNT => self.automount_rows(),
             VOLUMES => {
                 let (vgs, lvs, swaps, pvs) = &self.vols;
                 let mut v: Vec<TRow> = Vec::new();
@@ -166,6 +173,97 @@ impl Storage {
         self.table.set_rows(rows);
     }
 
+    /// The Automount rows: what needs attention, then each mount point followed by its map's
+    /// entries.
+    fn automount_rows(&self) -> Vec<TRow> {
+        let st = &self.autofs;
+        if !st.installed {
+            return vec![TRow::new("missing", vec!["missing".into(), "autofs isn't installed: Enter installs it".into()]).color(0, YELLOW)];
+        }
+        let mut rows: Vec<TRow> = st.warnings.iter().enumerate().map(|(i, w)| TRow::new(format!("warn:{i}"), vec!["!".into(), w.clone()]).color(0, YELLOW).color(1, YELLOW)).collect();
+        for (i, p) in st.points.iter().enumerate() {
+            let (what, color) = if p.mount == "/-" { ("direct", PURPLE) } else { ("mount point", CYAN) };
+            rows.push(TRow::new(format!("point:{i}"), vec![what.into(), p.mount.clone(), p.map.clone(), p.options.clone(), format!("{} · {}", p.source, p.file)]).color(0, color).color(1, color).color(4, MUTED));
+            for (j, e) in st.entries.iter().enumerate().filter(|(_, e)| p.source == "file" && e.map == p.map_file) {
+                let key = if p.mount == "/-" { e.key.clone() } else { format!("{}/{}", p.mount, e.key) };
+                rows.push(TRow::new(format!("entry:{j}:{i}"), vec!["  share".into(), key, e.location.clone(), e.options.clone(), e.map.clone()]).color(0, MUTED).color(4, MUTED));
+            }
+        }
+        if st.points.is_empty() {
+            rows.push(TRow::new("none", vec![String::new(), "no automount points: n adds a directory whose shares mount when first used".into()]));
+        }
+        rows
+    }
+
+    /// The selected Automount row: its mount point, and its entry when it is one.
+    fn af_selected(&self) -> (Option<crate::sys::autofs::Point>, Option<crate::sys::autofs::Entry>) {
+        let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return (None, None) };
+        let st = &self.autofs;
+        if let Some(i) = key.strip_prefix("point:").and_then(|i| i.parse::<usize>().ok()) {
+            return (st.points.get(i).cloned(), None);
+        }
+        if let Some((j, i)) = key.strip_prefix("entry:").and_then(|r| r.split_once(':')) {
+            return (i.parse::<usize>().ok().and_then(|i| st.points.get(i).cloned()), j.parse::<usize>().ok().and_then(|j| st.entries.get(j).cloned()));
+        }
+        (None, None)
+    }
+
+    /// The share form: a key under a mount point, or a full path for a direct mount.
+    fn af_share_form(&mut self, point: Option<crate::sys::autofs::Point>) -> Act {
+        let direct = point.as_ref().is_none_or(|p| p.mount == "/-");
+        let title = match &point {
+            Some(p) if !direct => format!("Add a share under {}", p.mount),
+            _ => "Add a direct mount".into(),
+        };
+        self.af_point = point;
+        Act::Form {
+            title,
+            tag: "af-share",
+            fields: vec![
+                if direct { Field::new("Path", "", "the full path where it appears, like /data/projects") } else { Field::new("Name", "", "the directory under the mount point, like projects; * for every name (with & in the location)") },
+                Field::new("Location", "", "server:/export/path for NFS; :/local/path with fstype=bind"),
+                Field::new("Options", "rw,soft", "mount options, comma-separated: rw or ro, soft, fstype=nfs4, sec=krb5p..."),
+            ],
+        }
+    }
+
+    /// Keys of the Automount tab; None for keys it leaves to the section.
+    fn af_key(&mut self, k: KeyCode, sh: &Shared) -> Option<Act> {
+        use crate::sys::autofs;
+        let family = sh.distro.family;
+        let ctx = Ctx::system(family);
+        Some(match k {
+            KeyCode::Enter if self.table.selected().is_some_and(|r| r.key == "missing") => Act::Prepare { title: "Install autofs".into(), job: Box::new(move || manage::install(&Ctx::system(family), "autofs")) },
+            KeyCode::Char('n') if self.autofs.installed => Act::Form {
+                title: "New automount directory".into(),
+                tag: "af-point",
+                fields: vec![
+                    Field::new("Mount point", "", "a directory autofs manages, like /shares or /rhome: its shares appear under it when first used"),
+                    Field::new("Map name", "", "the map is /etc/auto.NAME, like shares"),
+                    Field::new("Idle timeout", "", "seconds a share stays mounted unused; empty for autofs's default (600)"),
+                ],
+            },
+            KeyCode::Char('a') if self.autofs.installed => match self.af_selected().0 {
+                Some(p) => self.af_share_form(Some(p)),
+                None => Act::info("select a mount point (or one of its shares) first, or d for a direct mount"),
+            },
+            KeyCode::Char('d') if self.autofs.installed => self.af_share_form(None),
+            KeyCode::Char('x') => match self.af_selected() {
+                (_, Some(e)) => Act::plan(autofs::remove_entry_plan(&ctx, &self.autofs, &e)),
+                (Some(p), None) => Act::plan(autofs::remove_point_plan(&ctx, &self.autofs, &p)),
+                _ => Act::None,
+            },
+            KeyCode::Char('e') => match self.af_selected() {
+                (_, Some(e)) => Act::Edit { path: e.map, initial: None },
+                (Some(p), None) if p.source == "file" && !p.map_file.is_empty() => Act::Edit { path: p.map_file, initial: None },
+                (Some(p), None) => Act::Edit { path: p.file, initial: None },
+                _ => Act::Edit { path: autofs::MASTER.into(), initial: None },
+            },
+            KeyCode::Char('s') if self.autofs.installed => Act::plan(autofs::service_plan(&self.autofs)),
+            _ => return None,
+        })
+    }
+
     /// Measure `dir` again in the background. The scan stays on one file system and stops
     /// counting after 400 000 entries, after which sizes are lower bounds.
     fn rescan(&mut self) {
@@ -236,6 +334,18 @@ impl View for Storage {
                 &[Constraint::Length(20), Constraint::Length(10), Constraint::Length(6), Constraint::Length(10), Constraint::Min(16), Constraint::Length(20), Constraint::Length(12)],
                 true,
             ),
+            AUTOMOUNT => {
+                let st = &self.autofs;
+                let state = if !st.installed { "not installed".to_string() } else { format!("autofs {}{}", if st.active { "running" } else { "not running" }, if st.enabled { ", starts at boot" } else { ", not at boot" }) };
+                self.table.render(
+                    f,
+                    body,
+                    &format!("Automount ({state}): n new directory · a add a share · d direct mount · x remove · e edit · s start"),
+                    &["", "MOUNT POINT / PATH", "MAP / LOCATION", "OPTIONS", "SOURCE / FILE"],
+                    &[Constraint::Length(12), Constraint::Length(30), Constraint::Length(34), Constraint::Length(24), Constraint::Min(20)],
+                    true,
+                )
+            }
             VOLUMES => self.table.render(
                 f,
                 body,
@@ -267,6 +377,11 @@ impl View for Storage {
         }
         if self.table.nav(k.code) {
             return Act::None;
+        }
+        if self.sub == AUTOMOUNT
+            && let Some(a) = self.af_key(k.code, sh)
+        {
+            return a;
         }
         if self.sub == 3 {
             let sel = self.table.selected().and_then(|r| self.fstab.iter().find(|e| e.line.to_string() == r.key)).cloned();
@@ -433,6 +548,9 @@ impl View for Storage {
         if i == VOLUMES {
             self.vols = crate::sys::volumes::read();
         }
+        if i == AUTOMOUNT {
+            self.autofs = crate::sys::autofs::read(&Ctx::system(_sh.distro.family));
+        }
         if i == DISKS {
             self.disks.activate();
             return Act::None;
@@ -454,6 +572,10 @@ impl View for Storage {
             self.vols = crate::sys::volumes::read();
             self.rebuild();
         }
+        if self.sub == AUTOMOUNT {
+            self.autofs = crate::sys::autofs::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
         self.activate(sh);
     }
 
@@ -466,6 +588,7 @@ impl View for Storage {
             3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
             VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
+            AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
             _ => vec![],
         }
     }
@@ -491,6 +614,12 @@ impl View for Storage {
             let i = self.perm.clone().ok_or("the file is no longer selected")?;
             let get = |n: usize| v.get(n).map(String::as_str).unwrap_or("");
             return if tag == "perm" { crate::sys::fileperm::chmod_plan(&i, get(0)) } else { crate::sys::fileperm::chown_plan(&i, get(0), get(1)) }.map(Act::Confirm);
+        }
+        if tag == "af-point" || tag == "af-share" {
+            use crate::sys::autofs;
+            let ctx = Ctx::system(sh.distro.family);
+            let g = |n: usize| v.get(n).map(String::as_str).unwrap_or("");
+            return if tag == "af-point" { autofs::add_point_plan(&ctx, &self.autofs, g(0), g(1), g(2)) } else { autofs::add_entry_plan(&ctx, &self.autofs, self.af_point.as_ref(), g(0), g(2), g(1)) }.map(Act::Confirm);
         }
         if tag.starts_with("disk-") {
             return self.disks.form(tag, &v, &Ctx::system(sh.distro.family));
@@ -550,7 +679,20 @@ impl View for Storage {
     }
 
     /// The editor closed on /etc/fstab: the plan that writes it after checking it.
-    fn edited(&mut self, _path: &str, content: String, _existed: bool, sh: &Shared) -> Act {
+    fn edited(&mut self, path: &str, content: String, existed: bool, sh: &Shared) -> Act {
+        if path != "/etc/fstab" {
+            // an autofs file: written 0644 (an executable map would be run as a program), checked
+            // by nothing (automount -m accepts anything), and re-read by a running autofs
+            let mut p = crate::sys::confedit::plan(path, &content, existed);
+            if let Some(crate::engine::Step::Write { mode, .. }) = p.steps.first_mut() {
+                *mode = 0o644;
+            }
+            if self.autofs.active {
+                p.after.push(crate::engine::owned(&["systemctl", "reload", "autofs"]));
+            }
+            p.notes.push("autofs takes lines it can't read without a word: Automount shows what it made of them afterwards".into());
+            return Act::Confirm(p);
+        }
         Act::Confirm(manage::fstab_edit(&Ctx::system(sh.distro.family), &content))
     }
 }

@@ -177,6 +177,18 @@ USAGE
   ctrlpanel flatpak remove APP-ID [BRANCH]    remove an app or runtime; rollback installs it again
   ctrlpanel flatpak update                    update every app and runtime (not rolled back)
   ctrlpanel flatpak unused                    remove runtimes no app uses
+  ctrlpanel autofs [--json]                   autofs mount points, their maps and shares, and what needs
+                                              attention (executable maps, files others can write)
+  ctrlpanel autofs add-dir MOUNT NAME [SECONDS]
+                                              a new automount directory with its map /etc/auto.NAME
+                                              (SECONDS: how long a share stays mounted unused)
+  ctrlpanel autofs add MOUNT KEY LOCATION [OPTIONS]
+                                              a share under a mount point: MOUNT/KEY from LOCATION
+                                              (server:/export, or :/path with fstype=bind)
+  ctrlpanel autofs add-direct PATH LOCATION [OPTIONS]
+                                              a direct mount at PATH
+  ctrlpanel autofs remove MOUNT [KEY]         remove a share (KEY), or a mount point and its empty map
+  ctrlpanel autofs start                      start autofs, and start it at boot
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -419,6 +431,7 @@ fn main() -> ExitCode {
         Some("apps") => apps_cmd(&d, rest, &o),
         Some("net") => net_cmd(&d, rest, &o),
         Some("flatpak") => flatpak_cmd(&d, rest, &o),
+        Some("autofs") => autofs_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
@@ -1188,6 +1201,64 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         }
         Some(other) => fail(format!("unknown apps command {}; see `ctrlpanel --help`", util::sanitize(other))),
     }
+}
+
+/// The autofs subcommands: list, add-dir, add, add-direct, remove and start.
+fn autofs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::autofs;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let st = autofs::read(&ctx);
+    let verb = rest.first().map(String::as_str);
+    let arg = |i: usize| rest.get(i).map(String::as_str).unwrap_or("");
+    if !matches!(verb, None | Some("list")) && !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel autofs {} needs root (try --dry-run to preview)", util::sanitize(verb.unwrap_or(""))));
+    }
+    if !st.installed && !matches!(verb, None | Some("list")) {
+        return fail("autofs isn't installed (ctrlpanel pkg install autofs)".into());
+    }
+    let point = |m: &str| st.points.iter().find(|p| p.mount == m.trim_end_matches('/')).cloned().ok_or_else(|| format!("{} isn't an automount point; `ctrlpanel autofs` lists them", util::sanitize(m)));
+    let plan = match verb {
+        None | Some("list") => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if !st.installed {
+                println!("autofs isn't installed");
+                return ExitCode::SUCCESS;
+            }
+            println!("autofs {}, {}", if st.active { "running" } else { "not running" }, if st.enabled { "starts at boot" } else { "doesn't start at boot" });
+            for w in &st.warnings {
+                println!("{} {w}", paint("!", "33"));
+            }
+            for p in &st.points {
+                println!("{:<24} {:<28} {:<12} {}{}", p.mount, p.map, p.source, p.file, if p.options.is_empty() { String::new() } else { format!("  ({})", p.options) });
+                for e in st.entries.iter().filter(|e| p.source == "file" && e.map == p.map_file) {
+                    let key = if p.mount == "/-" { e.key.clone() } else { format!("{}/{}", p.mount, e.key) };
+                    println!("  {key:<32} {:<36} {}", e.location, e.options);
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        Some("add-dir") if rest.len() <= 4 => autofs::add_point_plan(&ctx, &st, arg(1), arg(2), arg(3)),
+        Some("add") if rest.len() <= 5 => point(arg(1)).and_then(|p| autofs::add_entry_plan(&ctx, &st, Some(&p), arg(2), arg(4), arg(3))),
+        Some("add-direct") if rest.len() <= 4 => autofs::add_entry_plan(&ctx, &st, None, arg(1), arg(3), arg(2)),
+        Some("remove") if rest.len() <= 3 => point(arg(1)).and_then(|p| match rest.get(2) {
+            None => autofs::remove_point_plan(&ctx, &st, &p),
+            Some(k) => {
+                let e = st.entries.iter().find(|e| e.map == p.map_file && e.key == *k).cloned().ok_or_else(|| format!("{} has no {}", p.mount, util::sanitize(k)))?;
+                autofs::remove_entry_plan(&ctx, &st, &e)
+            }
+        }),
+        Some("start") => autofs::service_plan(&st),
+        Some(v @ ("add-dir" | "add" | "add-direct" | "remove")) => Err(format!("too many arguments for autofs {v}; see `ctrlpanel --help`")),
+        Some(other) => Err(format!("unknown autofs command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    };
+    plan_or_fail(plan, o)
 }
 
 /// The flatpak subcommands: list, available, remote-add, remote-delete, install, remove, update

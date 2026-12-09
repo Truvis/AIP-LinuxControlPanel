@@ -54,6 +54,8 @@ pub mod recommend;
 pub mod repos;
 // Flatpak remotes, apps and runtimes.
 pub mod flatpak;
+// autofs: the master map, mount points and their maps.
+pub mod autofs;
 // Docker and Podman containers and libvirt VMs.
 pub mod containers;
 // SELinux and AppArmor.

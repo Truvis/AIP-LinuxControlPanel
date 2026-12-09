@@ -164,6 +164,11 @@ CASES = [
     (BAD, ["flatpak", "frob"]), (BAD, ["flatpak", "remote-add", "evil", "https://example.org/repo", "unsigned", "--yes"]),
     (BAD, ["flatpak", "remote-delete", "no-such-remote", "--yes"]), (BAD, ["flatpak", "install", "no-such-remote", "org.example.App", "--yes"]),
     (BAD, ["flatpak", "remove", "org.example.NotInstalled", "--yes"]), (BAD, ["flatpak", "remote-add", "x", "--gpg-import=/etc/shadow", "--yes"]),
+    # autofs (where it isn't installed, the listing says so and changes are refused): a system
+    # directory, a mount point that doesn't exist, a relative direct path, a hostile location
+    (MAYBE, ["autofs"]), (MAYBE, ["autofs", "--json"]), (DRY, ["autofs", "add-dir", "/cpmatrix", "cpmatrix", "--dry-run"]),
+    (BAD, ["autofs", "frob"]), (BAD, ["autofs", "add-dir", "/etc", "etc", "--yes"]), (BAD, ["autofs", "add", "/no-such-point", "k", "srv:/x", "--yes"]),
+    (BAD, ["autofs", "add-direct", "relative/path", "srv:/x", "--yes"]), (BAD, ["autofs", "add-direct", "/data/x", "srv:/x;reboot", "--yes"]), (BAD, ["autofs", "remove", "/no-such-point", "--yes"]),
     (RO, ["fstab"]), (RO, ["fstab", "--json"]), (MAYBE, ["fw"]), (MAYBE, ["fw", "--json"]), (MAYBE, ["pkg", "search", "zzzz-no-such-package"]),
     (DRY, ["user", "add", "cpmatrix", "--dry-run"]), (DRY, ["group", "add", "cpmatrix", "--dry-run"]), (DRY, ["fstab", "add", "tmpfs", "/mnt/cpmatrix", "tmpfs", "--dry-run"]),
     (DRY, ["pkg", "install", "zzzz-no-such-package", "--dry-run"]), (DRY, ["fw", "add", "allow", "8443", "tcp", "--dry-run"]),
