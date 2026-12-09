@@ -21,6 +21,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 26.10, systemd 261 | `e2e-guests.sh` (after `setup-guests.sh`), `tui_test.py`, `e2e-startup.sh`, `e2e-interrupt.py` | 100, 83, 113, 28 |
 | Ubuntu 24.04 + netplan.io, network-manager (`netnoble`) | `e2e-net.sh` (netplan → systemd-networkd, systemd-networkd, NetworkManager) | 47 |
 | Ubuntu 24.04 + ifupdown (`ifnoble`) | `e2e-net.sh` (classic ifupdown, Proxmox VE's interfaces.new) | 14 |
+| Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with nginx, haproxy and the OpenSSH server) | `e2e-apps.sh` (discovery, checks, edits with nginx -t, sshd's guard) | 31; 31; 30; 30; 31 |
 | Fedora 41; AlmaLinux 9.9 (booted Docker containers, pyte from pip) | `ui_click_test.py` (every section; on Fedora the sections it first missed re-run with the fix for the sidebar's app marks: 323 actions) | 662 (re-run: 323), 653 |
 | AlmaLinux 9.9 (dnf 4); Fedora 41 (dnf5) (booted Docker containers, with their mirrors) | `e2e-rpm.sh` (search, previews, install and remove with rollbacks, versionlock, updates and advisories, the pending-security and automatic-updates fixes) | 20; 22 |
 | Arch Linux, systemd 262 (a booted Docker container with its own cgroup2 hierarchy, below; the mirrors, archive.archlinux.org, security.archlinux.org) | `e2e-arch.sh` (Startup, hardening fixes, SSH logins for the umask and root-login fixes, the SSH checks without host keys, pacman installs, holds and updates with arch-audit), `ui_click_test.py` (every section) | 79, 653 |
@@ -169,7 +170,11 @@ session fails with the panel still running (use a debug build for symbols).
 /etc/ld.so.preload), checks what `ctrlpanel preload` and the audit report, turns ld.so.preload off
 and back on, and removes everything. Nothing runs code that wasn't already on the system.
 
-`e2e-apps.sh` needs nginx and haproxy in the Ubuntu 24.04 container (the container has no network:
+`e2e-apps.sh` runs on any family booted with systemd, with nginx, haproxy and the OpenSSH server
+installed and running (also run in booted Docker containers of Debian 12, Ubuntu 22.04, Fedora
+41, AlmaLinux 9.9 and Arch; on a kernel without IPv6, nginx's default `listen [::]:80` lines have
+to go, and Arch's sample haproxy.cfg asks for more file descriptors than a container allows:
+lower its maxconn). In the Ubuntu 24.04 container it needs nginx and haproxy (the container has no network:
 `apt-get download nginx nginx-common haproxy liblua5.4-0` on an Ubuntu 24.04 host, then `dpkg -i`;
 the sandbox had no IPv6, so the default site's `listen [::]:80` line was removed). It edits through
 a scripted editor (`EDITOR` set to a sed script): an edit nginx -t accepts, one it refuses, a new

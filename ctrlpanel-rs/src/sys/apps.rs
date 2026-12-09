@@ -637,6 +637,15 @@ pub fn owners(ctx: &Ctx, paths: &[String]) -> BTreeMap<String, String> {
     paths.iter().filter_map(|p| found.get(p).or_else(|| twin(p).and_then(|t| found.get(&t))).map(|o| (p.clone(), o.clone()))).collect()
 }
 
+/// The packages with the app's programs, where they are named for the app: on RHEL 9 and Fedora
+/// nginx's configuration comes from nginx-core, which has /usr/sbin/nginx, while the unit is the
+/// nginx metapackage's and /etc/nginx is nginx-filesystem's. A program from a package named for
+/// something else (`ExecStart=/bin/sh ...` is bash's) adds nothing.
+fn program_packages(ctx: &Ctx, units: &[Unit], names: &[&str]) -> BTreeSet<String> {
+    let progs: Vec<String> = units.iter().map(|u| u.exec.clone()).filter(|e| e.starts_with('/')).collect();
+    owners(ctx, &progs).into_values().filter(|p| names.iter().any(|n| !n.is_empty() && p.starts_with(n))).collect()
+}
+
 /// Packages that own the app's configuration directories: nginx's files come from
 /// nginx-common, not from the nginx package that has the program.
 fn dir_owners(ctx: &Ctx, dirs: &[String]) -> BTreeSet<String> {
@@ -898,6 +907,7 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
         if !pkg.is_empty() {
             pkgs.insert(pkg.clone());
         }
+        pkgs.extend(program_packages(ctx, &units, &names));
         let mut pkg_confs = BTreeMap::new();
         for p in &pkgs {
             pkg_confs.extend(package_confs(ctx, p));
@@ -1085,7 +1095,48 @@ pub fn edit_plan(app: &App, path: &str, content: &str, existed: bool) -> Plan {
     // 0644 is for a new file only: an existing file keeps its mode and owner (the engine's Write)
     plan.steps.push(Step::Write { path: path.to_string(), content: content.to_string(), mode: 0o644 });
     finish(app, &mut plan);
+    // a new nginx file is read only where an include covers it: Arch's nginx.conf includes no
+    // conf.d, so a file there passes nginx -t, is reloaded, and changes nothing
+    if !existed && app.id == "nginx" {
+        let o = crate::util::run(&["nginx", "-T"]);
+        if o.ok() && !nginx_includes(&o.out, path) {
+            plan.notes.push(format!("nginx won't read {path}: no include in its configuration covers it (nginx -T). Add one to /etc/nginx/nginx.conf, for example `include {}/*.conf;` in the http block", path.rsplit_once('/').map_or("/etc/nginx", |(d, _)| d)));
+        }
+    }
     plan
+}
+
+/// Whether an `include` in nginx's effective configuration (`nginx -T`) covers `path`. Relative
+/// patterns are under /etc/nginx (the configuration prefix); `*` matches within a name.
+fn nginx_includes(dump: &str, path: &str) -> bool {
+    let glob = |pat: &str, s: &str| -> bool {
+        let parts: Vec<&str> = pat.split('*').collect();
+        if parts.len() == 1 {
+            return pat == s;
+        }
+        let (first, last) = (parts[0], parts[parts.len() - 1]);
+        if !s.starts_with(first) || !s.ends_with(last) || s.len() < first.len() + last.len() {
+            return false;
+        }
+        // the middle parts in order, and no wildcard crossing a directory
+        let mut rest = &s[first.len()..s.len() - last.len()];
+        for mid in &parts[1..parts.len() - 1] {
+            match rest.find(mid) {
+                Some(i) => rest = &rest[i + mid.len()..],
+                None => return false,
+            }
+        }
+        !s[first.len()..s.len() - last.len()].contains('/')
+    };
+    dump.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("include").filter(|r| r.starts_with(char::is_whitespace)))
+        .map(|r| r.trim().trim_end_matches(';').trim().trim_matches(|c| c == '"' || c == '\''))
+        .any(|pat| {
+            let full = if pat.starts_with('/') { pat.to_string() } else { format!("/etc/nginx/{pat}") };
+            glob(&full, path)
+        })
 }
 
 /// Remove a file an administrator added (package files stay: the package would put them back).
@@ -1374,6 +1425,20 @@ mod tests {
         assert_eq!(service_plan(my, "reload").steps.iter().map(Step::describe).collect::<Vec<_>>(), ["systemctl restart myapp.service"]);
     }
 
+    /// nginx -T's include lines: RHEL's and Debian's conf.d, Arch's none, relative ones.
+    #[test]
+    fn nginx_include_coverage() {
+        let rhel = "# configuration file /etc/nginx/nginx.conf:\nhttp {\n    include             /etc/nginx/mime.types;\n    include /etc/nginx/conf.d/*.conf;\n    server {\n        include /etc/nginx/default.d/*.conf;\n    }\n}\n";
+        assert!(nginx_includes(rhel, "/etc/nginx/conf.d/zz-e2e.conf"));
+        assert!(nginx_includes(rhel, "/etc/nginx/default.d/a.conf"));
+        assert!(!nginx_includes(rhel, "/etc/nginx/conf.d/zz-e2e.txt"), "*.conf only");
+        assert!(!nginx_includes(rhel, "/etc/nginx/conf.d/sub/x.conf"), "* stays within a name");
+        let arch = "# configuration file /etc/nginx/nginx.conf:\nhttp {\n    include       mime.types;\n    # include conf.d/*.conf;\n}\n";
+        assert!(!nginx_includes(arch, "/etc/nginx/conf.d/zz-e2e.conf"), "a commented include doesn't count");
+        assert!(nginx_includes(arch, "/etc/nginx/mime.types"), "relative to /etc/nginx");
+        assert!(nginx_includes("include sites-enabled/*;", "/etc/nginx/sites-enabled/default"));
+    }
+
     /// rpm -qc with rpm -V, rpm -qf through the /usr-merge twin, and pacman -Qii's backup list.
     #[test]
     fn rpm_and_pacman_package_data() {
@@ -1391,6 +1456,14 @@ mod tests {
         assert_eq!(c.get("/etc/nginx/nginx.conf"), Some(&Some(true)));
         assert_eq!(c.get("/etc/nginx/mime.types"), Some(&Some(false)));
         assert_eq!(owners(&ctx, &["/usr/bin/nginx".to_string()]).get("/usr/bin/nginx").map(String::as_str), Some("nginx"));
+        // RHEL 9 and Fedora: the program (and the configuration) is nginx-core's; a shell isn't
+        let ctx = Ctx::fake(
+            tree("rpm2", &[]),
+            Family::Rhel,
+            &[("rpm -qf --qf %{NAME}\\n /bin/sh /sbin/nginx /usr/bin/sh /usr/sbin/nginx", 0, "bash\nfile /sbin/nginx is not owned by any package\nbash\nnginx-core\n")],
+        );
+        let u = |exec: &str| Unit { exec: exec.into(), ..Default::default() };
+        assert_eq!(program_packages(&ctx, &[u("/usr/sbin/nginx"), u("/bin/sh")], &["nginx", "nginx.service"]).into_iter().collect::<Vec<_>>(), ["nginx-core"]);
         let ctx = Ctx::fake(
             root,
             Family::Arch,
