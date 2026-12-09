@@ -158,6 +158,7 @@ fn ssh_root(tag: &str, include: bool) -> Root {
             ("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"),
             ("/etc/group", "root:x:0:\nsudo:x:27:alice\nalice:x:1000:\n"),
             ("/etc/shadow", "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n"),
+            ("/etc/sudoers", "Defaults env_reset\nroot ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n"),
         ],
     )
 }
@@ -187,6 +188,10 @@ fn sshd_checks_and_dropin_fix() {
     assert_eq!(plan.steps.iter().filter(|s| matches!(s, Step::Verify { .. })).count(), 3);
     assert!(plan.steps.iter().any(|s| matches!(s, Step::Mkdir { path, .. } if path == "/run/sshd")));
     assert_eq!(plan.after, vec![owned(&["systemctl", "try-reload-or-restart", "ssh.service"])]);
+    // with ssh.socket listening, a reload would take sshd down: it is restarted instead
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T), ("systemctl show -p LoadState --value ssh.service", 0, "loaded\n"), ("systemctl is-active -- ssh.socket", 0, "active\n")]);
+    let plan = plan_fix(&ctx, &[&check("ssh-x11")]).unwrap();
+    assert_eq!(plan.after, vec![owned(&["systemctl", "try-restart", "ssh.service"])]);
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -214,7 +219,51 @@ fn root_login_fix_needs_another_admin() {
     root.write_atomic("/home/alice/.ssh/authorized_keys", b"ssh-ed25519 AAAAC3Nza alice@laptop\n", 0o600, None).unwrap();
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
     assert!(plan_fix(&ctx, &[&check("ssh-root-login")]).is_ok());
+    // Arch: alice is in wheel, but sudoers ships the %wheel line commented out, so wheel grants
+    // nothing and she couldn't become root
+    root.write_atomic("/etc/group", b"root:x:0:\nwheel:x:998:alice\nalice:x:1000:\n", 0o644, None).unwrap();
+    root.write_atomic("/etc/sudoers", b"root ALL=(ALL:ALL) ALL\n## Uncomment to allow members of group wheel to execute any command\n# %wheel ALL=(ALL:ALL) ALL\n", 0o440, None).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]);
+    let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
+    assert!(err.contains("lock you out") && err.contains("commented out") && err.contains("-G wheel"), "{err}");
+    // the same line in a sudoers.d drop-in grants it; a dotted drop-in name is skipped by sudo
+    root.write_atomic("/etc/sudoers.d/wheel.conf", b"%wheel ALL=(ALL:ALL) ALL\n", 0o440, None).unwrap();
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]), &[&check("ssh-root-login")]).is_err());
+    root.write_atomic("/etc/sudoers.d/wheel", b"%wheel ALL=(ALL:ALL) ALL\n", 0o440, None).unwrap();
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]), &[&check("ssh-root-login")]).is_ok());
+    // doas instead of sudo
+    std::fs::remove_file(root.p("/etc/sudoers.d/wheel")).unwrap();
+    root.write_atomic("/etc/doas.conf", b"permit persist setenv { PATH=/bin } :wheel\n", 0o400, None).unwrap();
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]), &[&check("ssh-root-login")]).is_ok());
     let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// In a batch (fix --failed, several chosen in the panel, a profile), a fix that can't be made
+/// here is left out and named in the preview while the rest go ahead; chosen alone, it is the
+/// error; when none can be made, the reasons are the error.
+#[test]
+fn batch_leaves_out_what_cant_be_fixed() {
+    let root = ssh_root("batch-leftout", true);
+    root.chmod("/etc/shadow", 0o644).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
+    let plan = plan_fix(&ctx, &[&check("ssh-root-login"), &check("files-shadow")]).unwrap();
+    assert!(plan.notes[0].starts_with("left out, can't be fixed here: ssh-root-login: refusing to turn off root logins"), "{:?}", plan.notes);
+    assert!(plan.steps.contains(&Step::Chmod { path: "/etc/shadow".into(), mode: 0o640 }));
+    assert!(plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err().starts_with("ssh-root-login: refusing"));
+    root.chmod("/etc/shadow", 0o640).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
+    assert!(plan_fix(&ctx, &[&check("ssh-root-login"), &check("files-shadow")]).unwrap_err().starts_with("none of these can be fixed here: ssh-root-login"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// What sudoers and doas.conf grant, read roughly: users and %groups on lines with ALL;
+/// doas permit rules with their options skipped.
+#[test]
+fn sudo_and_doas_grants() {
+    let (u, g) = super::sudo_grants("# %wheel ALL=(ALL) ALL\nDefaults:alice !requiretty\nroot ALL=(ALL) ALL\n%admin ALL=(ALL) ALL\nbob host=(root) /usr/bin/systemctl\nUser_Alias OPS = carol\n%#27 ALL=(ALL) ALL\n");
+    assert_eq!((u.into_iter().collect::<std::collections::BTreeSet<_>>(), g.into_iter().collect::<std::collections::BTreeSet<_>>()), (["root".to_string()].into(), ["admin".to_string()].into()));
+    let (u, g) = super::doas_grants("deny :guests\npermit nopass keepenv dave as root cmd reboot\npermit setenv { -ENV PS1=$DOAS_PS1 } :staff # admins\n");
+    assert!(u.contains("dave") && g.contains("staff") && !g.contains("guests") && u.len() == 1 && g.len() == 1);
 }
 
 /// Without root (no sshd -T), values come from the files up to the first Match, defaults fill

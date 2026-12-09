@@ -221,6 +221,21 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// The systemctl verb that makes it read a new configuration: reload where `reload` allows
+    /// it and the unit can, else restart. sshd behind a listening socket is always restarted: on
+    /// SIGHUP it re-executes, tries to bind the port the socket holds and exits (Debian 12's
+    /// openssh-server 9.2p1 with its ssh.socket); restarted, it takes the socket's descriptor
+    /// again, and open sessions stay (its unit has KillMode=process).
+    pub fn apply_verb(&self, reload: bool) -> &'static str {
+        if self.socket && matches!(self.name.as_str(), "ssh.service" | "sshd.service") {
+            "restart"
+        } else if reload && self.can_reload {
+            "reload"
+        } else {
+            "restart"
+        }
+    }
+
     /// Up: active, or in the middle of a reload (still serving).
     pub fn running(&self) -> bool {
         self.active == "active" || self.active == "reloading"
@@ -351,8 +366,7 @@ impl App {
         let reload = self.profile().is_none_or(|p| p.reload);
         let mut v = Vec::new();
         for u in self.units.iter().filter(|u| u.running()) {
-            let verb = if reload && u.can_reload { "reload" } else { "restart" };
-            v.push(vec!["systemctl".to_string(), verb.to_string(), u.name.clone()]);
+            v.push(vec!["systemctl".to_string(), u.apply_verb(reload).to_string(), u.name.clone()]);
             // is-active --quiet answers with its exit status alone. It asks right after the reload: a
             // Type=simple daemon counts as started once forked (systemd.service(5)), so one that dies on
             // the new configuration a moment later can still pass
@@ -1046,7 +1060,7 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
     let unit = format!("ctrlpanel-keep-{}-{}", slug(path), crate::util::now_epoch());
     // after the file goes back, reload what runs now; an idle socket-activated sshd reads the
     // restored file on its next connection
-    let reload: Vec<String> = app.units.iter().filter(|u| u.running()).map(|u| format!("systemctl reload-or-restart {}", sq(&u.name))).collect();
+    let reload: Vec<String> = app.units.iter().filter(|u| u.running()).map(|u| format!("systemctl {} {}", if u.apply_verb(true) == "reload" { "reload-or-restart" } else { "restart" }, sq(&u.name))).collect();
     // undo only while the file still holds exactly this change; hashing stdin keeps the file
     // name out of sha256sum's output, so cut gets the bare hash
     let still = format!("[ \"$(sha256sum < {} | cut -d' ' -f1)\" = {} ]", sq(path), crate::engine::sha256(new.as_bytes()));
@@ -1219,7 +1233,7 @@ pub fn service_plan(app: &App, verb: &str) -> Plan {
         // a reload that wouldn't apply the configuration (no reload support, or the profile says it
         // needs a restart) becomes a restart
         let v = match verb {
-            "reload" if !u.can_reload || app.profile().is_some_and(|p| !p.reload) => "restart",
+            "reload" => u.apply_verb(app.profile().is_none_or(|p| p.reload)),
             v => v,
         };
         // only start touches units that aren't running
@@ -1369,6 +1383,18 @@ mod tests {
         assert!(!ssh.confs.iter().any(|c| c.path == "/etc/ssh/ssh_config"), "the profile's roots are exact: client config isn't sshd's");
         assert!(secret("/etc/ssh/ssh_host_ed25519_key") && secret("/etc/nginx/ssl/shop.key") && !secret("/etc/nginx/nginx.conf"));
         assert!(!ssh.running() && ssh.after_change().is_empty(), "socket-activated and idle: the next connection starts it with the new configuration");
+        // socket-activated and running: restarted, never reloaded (a SIGHUP'd sshd tries to bind
+        // the socket's port and exits); a plain sshd is reloaded
+        let mut up = ssh.clone();
+        for u in up.units.iter_mut().filter(|u| u.name == "ssh.service") {
+            (u.active, u.sub, u.can_reload, u.socket) = ("active".into(), "running".into(), true, true);
+        }
+        assert_eq!(up.after_change()[0], ["systemctl", "restart", "ssh.service"]);
+        assert_eq!(service_plan(&up, "reload").steps.iter().map(Step::describe).collect::<Vec<_>>(), ["sshd -t", "systemctl restart ssh.service"], "checked first, then restarted");
+        for u in up.units.iter_mut() {
+            u.socket = false;
+        }
+        assert_eq!(up.after_change()[0], ["systemctl", "reload", "ssh.service"]);
 
         let my = &apps[0];
         assert_eq!(my.package, "");
