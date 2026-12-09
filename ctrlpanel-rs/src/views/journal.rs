@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! Logs > Journal: the journal itself, queried: by unit, program, priority, boot, time and

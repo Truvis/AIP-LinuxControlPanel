@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! TLS certificates on this machine: what each one is, when it expires and whether its chain

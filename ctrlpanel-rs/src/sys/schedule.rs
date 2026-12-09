@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! A new scheduled job: a systemd timer with its service, or a cron.d entry.

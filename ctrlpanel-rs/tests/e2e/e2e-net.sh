@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Interface configuration through each tool, as root in a booted test container with its own
 # network namespace (systemd-nspawn --private-network): veth pairs stand in for network cards.

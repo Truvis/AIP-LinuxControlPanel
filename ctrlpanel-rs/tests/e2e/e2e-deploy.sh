@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Deployment tests, as root in a test container: install.sh (install, reinstall, upgrade, a bad
 # checksum, non-root, --user, --prefix, DESTDIR, --dry-run, --uninstall, --purge), then the .deb or

@@ -1,5 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # End-to-end tests on Ubuntu 26.10 (systemd 261) in nspawn: VMs and containers that start at
 # boot (Docker, Podman, Podman quadlets, libvirt's LXC driver, LXC), at jobs, anacron, GRUB's

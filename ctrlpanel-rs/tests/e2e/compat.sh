@@ -1,5 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 #
 # Compatibility matrix: the release build (glibc 2.17, cargo-zigbuild) inside containers of

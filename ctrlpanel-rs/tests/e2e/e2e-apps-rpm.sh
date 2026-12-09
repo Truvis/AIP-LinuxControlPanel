@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # App discovery against the RPM database (run as root in a booted AlmaLinux or Fedora container).
 # The test images carry no server software and the package mirrors aren't reachable, so a unit

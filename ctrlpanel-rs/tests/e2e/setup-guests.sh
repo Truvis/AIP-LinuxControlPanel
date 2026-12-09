@@ -1,5 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # Fixtures for e2e-guests.sh and tui_test.py in the Ubuntu 26.10 container: a tiny local image
 # for Docker and Podman (built from the container's own /usr/bin/sleep, so nothing is pulled),

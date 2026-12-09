@@ -1,4 +1,6 @@
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # python3 docs/make_deployment_svg.py writes docs/deployment.svg, the diagram in DEPLOY.md: one
 # SVG for light and dark pages (prefers-color-scheme), with a width check that fails when a line

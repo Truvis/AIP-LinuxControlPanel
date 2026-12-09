@@ -1,4 +1,6 @@
 // Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
 // SPDX-License-Identifier: MIT
 
 //! Checks that professional hardening guides (CIS Benchmarks, DISA STIGs, ANSSI-BP-028) ask for

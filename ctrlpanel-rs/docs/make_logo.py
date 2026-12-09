@@ -1,4 +1,6 @@
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # python3 docs/make_logo.py writes the ctrlpanel mark: assets/logo.svg (the tile alone) and
 # assets/wordmark.svg (the tile, the name and what it is; one SVG for light and dark pages,

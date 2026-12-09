@@ -1,5 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
 # SPDX-License-Identifier: MIT
 # autofs through `ctrlpanel autofs`, as root in a booted container with autofs installed: a new
 # automount directory, shares in it (a bind mount and an NFS export), a direct mount, removals
