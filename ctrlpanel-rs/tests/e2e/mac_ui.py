@@ -104,7 +104,8 @@ if selinux:
     check("P again: back to the booleans", wait_for("booleans", "Enter or space"))
 else:
     check("Access control opens on the AppArmor profiles", wait_for("AppArmor profiles", "tcpdump"))
-    check("  with the Profiles and LSMs chips and the buttons", all(c in text() for c in ["Profiles (P)", "LSMs (L)", "Edit (E)", "New (n)"]))
+    # page chips in the toolbar; the buttons whose keys the key bar lists show there only
+    check("  with the Profiles and LSMs chips, and the keys in the key bar", all(c in text() for c in ["Profiles (P)", "LSMs (L)", "E  edit", "n  new", "d  disable/enable"]))
     filt("tcpdump")
     key("E", 2)
     check("E opens tcpdump's profile in the editor", "profile tcpdump" in text())
