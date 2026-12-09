@@ -774,3 +774,24 @@ fn crypto_policy_without_the_tool() {
         let _ = std::fs::remove_dir_all(&r.0);
     }
 }
+
+/// Arch generates sshd's host keys when sshd first starts, and sshd -T stops without them: the
+/// configuration then comes from sshd -G, which doesn't load them; where this OpenSSH has no -G,
+/// from the files, marked approximate, rather than an error on every SSH check.
+#[test]
+fn sshd_without_host_keys() {
+    let root = tree("sshd-nokeys", &[("/etc/ssh/sshd_config", "PermitRootLogin no\n")]);
+    let nokeys = "sshd: no hostkeys available -- exiting.\n";
+    let ctx = Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 1, nokeys), ("sshd -G", 0, "Port 22\nPermitRootLogin no\nX11Forwarding no\n")]);
+    let s = ctx.sshd().as_ref().unwrap();
+    assert!(s.approximate.is_none(), "{:?}", s.approximate);
+    assert_eq!(s.values.get("permitrootlogin").map(String::as_str), Some("no"));
+    let f = evaluate(&ctx, &check("ssh-root-login"));
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    // an older OpenSSH without -G: from the files, approximate, not an error
+    let ctx = Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 1, nokeys), ("sshd -G", 255, "sshd: illegal option -- G\n")]);
+    let s = ctx.sshd().as_ref().unwrap();
+    assert!(s.approximate.as_deref().is_some_and(|w| w.contains("no hostkeys")), "{:?}", s.approximate);
+    assert_ne!(evaluate(&ctx, &check("ssh-root-login")).status, Status::Error);
+    let _ = std::fs::remove_dir_all(&root.0);
+}

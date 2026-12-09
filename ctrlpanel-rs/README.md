@@ -520,6 +520,10 @@ Packages › Search finds packages by name (`apt-cache search --names-only`, `dn
 dry run (`apt-get -s`, `dnf --assumeno`, `pacman --print`) would pull in or take away with it,
 or says that the dry run fails. A rollback removes or reinstalls the package itself.
 
+Packages › Installed: `h` holds a package at its version or releases it (`apt-mark hold`, `dnf
+versionlock`, and on Arch `IgnorePkg` in pacman.conf's [options], which `pacman -Syu` then skips;
+a hold and its release give back the file byte for byte).
+
 Packages › Catalog lists the repositories this distribution ships, which of them a default
 install turns on, what each holds and what to know before turning it on, with its state here,
 then common third-party repositories (`ctrlpanel pkg repos` prints the same). `t` turns one on
@@ -1015,7 +1019,7 @@ file by file in the preview. All clean-ups are one-way.
 |---|---|---|
 | Debian, Ubuntu, Proxmox VE | `ID`/`ID_LIKE` debian or ubuntu | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261, where SysV and rc.local support are gone), below. GRUB's grub-editenv ran for real; update-grub, Proxmox's qm, pct and proxmox-boot-tool, and Incus are unit-tested only |
 | RHEL, Rocky, Alma, Fedora, Amazon Linux | `ID`/`ID_LIKE` rhel, fedora, centos, amzn | **Partly tested** on AlmaLinux 9.9 (systemd 252) and 10.3 (systemd 257): units, rc.local through `/etc/rc.d/rc.local` and the generator, the default target, profile.d and sh.local, modules-load.d, and the login.defs, umask (through PAM), TMOUT, /dev/shm, journald, core dump and network sysctl fixes. firewalld's status and rules ran on Fedora 41 (`firewall_matrix.py`), Flatpak and autofs too, and dnf on both generations (`e2e-rpm.sh`: dnf 4 on AlmaLinux 9.9, dnf5 on Fedora 41): search, previews, installs and removals with their rollbacks, versionlock, updates and security advisories, and the automatic-updates fix. The crypto policy fix (also on Fedora's minimal image, which has no update-crypto-policies) and grubby (kernel parameters with exact and out-of-order rollbacks, the default entry, on Boot Loader Specification entries) ran on both too (`e2e-rhel-checks.sh`). Untested: the auditd fix (a container can't run auditd, so the check is not applicable there) and menu timeouts through grub2-mkconfig (it can't probe a container's root; only the clean failure is tested) |
-| Arch, CachyOS | `ID`/`ID_LIKE` arch | **Command line tested** in an Arch container (below); the full panel on a real Arch system is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
+| Arch, CachyOS | `ID`/`ID_LIKE` arch | **Tested** in an Arch container booted with systemd 262 (`e2e-arch.sh`, 79 checks): units, rc.local through the rc-local.service ctrlpanel writes (run at a real boot), the default target, profile.d, modules-load.d, the login.defs, TMOUT, journal, core dump and network sysctl fixes, the umask fix and root logins checked through real SSH logins, the SSH checks before sshd's host keys exist, and pacman (installs and removals with their rollbacks, IgnorePkg holds, pending and security updates through checkupdates and arch-audit, a full upgrade), and the panel's click test there (`ui_click_test.py`: 653 actions over every section, each with a visible reaction). A bare-metal Arch install (boot loaders) is untested. Implemented from upstream documentation (pacman, paccache, checkupdates, arch-audit). Current systemd has no rc.local support, which Startup handles; systemd-boot's default entry goes through `bootctl set-default`; Limine is shown, not changed |
 | Other | | views work; package and some hardening features report "unsupported" |
 
 The header shows "untested" or "partly tested" for those families. Linux only: building for
@@ -1153,6 +1157,24 @@ interfaces come from sysfs and getifaddrs.
     others, and a rollback put a removed parameter at the end of the line (the last `console=` is
     the one /dev/console uses). Fixed as above. Fedora's minimal image also has no
     update-crypto-policies: the check now reads the state file, and the fix installs the tool.
+  - `tests/e2e/e2e-arch.sh`: Arch booted with systemd 262 (79 checks; it needs a cgroup2
+    hierarchy, which a container on a cgroup v1 host mounts itself, see tests/e2e/README.md): the
+    Startup paths (rc.local through the rc-local.service written for systemd 260 and later, which
+    also ran /etc/rc.local at a real boot of the container), the hardening fixes checked with the
+    system's tools, the umask fix and root logins checked through real SSH logins (Arch's `su -`
+    doesn't go through pam_umask), and pacman with the Arch Linux Archive and the security
+    tracker: an older curl (AVG-2895) flagged by arch-audit, listed by checkupdates, and gone after
+    a full upgrade. It found three things:
+    - Every SSH check was an error on an Arch system whose sshd had never started: Arch makes the
+      host keys at sshd's first start, and `sshd -T` stops without them. The audit now reads
+      `sshd -G` (sshd(8): "Parse and print configuration file"), whose output matched `sshd -T`
+      line for line on OpenSSH 10.6p2, and the files where an older OpenSSH has no `-G`.
+    - checkupdates stops without fakeroot, which pacman-contrib only suggests ("fakeroot: for
+      checkupdates"): Packages said so only as checkupdates' own error. It now names the fix,
+      and Recommended offers fakeroot.
+    - `pkg hold` and the Installed tab's `h` didn't hold anything on Arch, though the man page
+      said IgnorePkg: they now edit IgnorePkg (repeated IgnorePkg lines add up, as
+      `pacman-conf IgnorePkg` shows), and the holds are read back from pacman-conf.
   - `tests/e2e/e2e-repos.sh`: the repository catalog on Debian 12 (27 checks), Ubuntu 22.04 (25),
     Arch (11), Fedora 41 (11) and AlmaLinux 9.9 (26), each read back by the package manager
     itself (`apt-get update` and `apt-cache policy`, `dnf makecache` and `repolist`,
@@ -1317,7 +1339,7 @@ interfaces come from sysfs and getifaddrs.
 ## Blind spots and limits
 
 - Debian/Ubuntu have been exercised against real systems, the RHEL family in part (AlmaLinux 9
-  and 10), Arch not at all, and only on x86-64. Treat the untested parts as a first draft.
+  and 10), Arch in a container (not on bare metal), and only on x86-64. Treat the untested parts as a first draft.
 - Deployment: the PKGBUILD hasn't been built with makepkg on Arch, the Vector example hasn't run,
   nothing ran on a Proxmox host, and no system as old as glibc 2.17 ran the binary (its symbol
   versions were checked instead). Signing used a throwaway key; publishing needs your own keys.
