@@ -1157,6 +1157,11 @@ interfaces come from sysfs and getifaddrs.
     others, and a rollback put a removed parameter at the end of the line (the last `console=` is
     the one /dev/console uses). Fixed as above. Fedora's minimal image also has no
     update-crypto-policies: the check now reads the state file, and the fix installs the tool.
+  - `ui_click_test.py` in booted Fedora 41 and AlmaLinux 9.9 containers: 653 actions on AlmaLinux,
+    each with a visible reaction; on Fedora the misses were the test's own (on views without a
+    toolbar it took the sidebar's app mark, ○ on Fedora's rpm row, for a toggle and clicked the
+    sidebar's border) and one click on the Dashboard's `l` while six runs shared the CPU; with
+    the test fixed, those sections passed again on their own (323 actions).
   - `tests/e2e/e2e-arch.sh`: Arch booted with systemd 262 (79 checks; it needs a cgroup2
     hierarchy, which a container on a cgroup v1 host mounts itself, see tests/e2e/README.md): the
     Startup paths (rc.local through the rc-local.service written for systemd 260 and later, which
