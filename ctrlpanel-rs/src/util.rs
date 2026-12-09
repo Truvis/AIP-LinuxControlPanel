@@ -331,6 +331,44 @@ pub fn systemd_timer() -> bool {
     which("systemd-run") && std::path::Path::new("/run/systemd/system").is_dir()
 }
 
+/// The PATH the panel uses as root: sudo's usual secure_path, every directory owned by root.
+pub const SECURE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Variables that make a program load or run code from somewhere else: the dynamic loader's,
+/// the interpreters' (dnf, firewall-cmd and many other tools are Python), and the shell's.
+pub const LOADER_VARS: [&str; 20] = [
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PERL5LIB", "PERLLIB", "PERL5OPT",
+    "RUBYOPT", "RUBYLIB", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "IFS", "CDPATH", "GCONV_PATH", "LOCPATH",
+];
+
+/// As root, before anything runs: PATH set to [`SECURE_PATH`], [`LOADER_VARS`] removed, and a
+/// umask of 022. Every program the panel starts is found by name in PATH, so a PATH kept from a
+/// user (su without -, sudo -E, or a sudoers env_keep) could put a planted systemctl or apt-get
+/// first, and PYTHONPATH could hand root's Python tools a planted module (CWE-426, CWE-427). A
+/// user's umask of 000 would make files the tools create world-writable. Returns what it took
+/// out, for the journal.
+///
+/// # Safety
+/// Changes the process environment: call it before any other thread starts.
+pub unsafe fn harden_root_env() -> Vec<String> {
+    let mut removed = Vec::new();
+    if std::env::var("PATH").as_deref() != Ok(SECURE_PATH) {
+        removed.push(format!("PATH={}", sanitize(&std::env::var("PATH").unwrap_or_default())));
+        // SAFETY: the caller guarantees no other thread runs yet
+        unsafe { std::env::set_var("PATH", SECURE_PATH) };
+    }
+    for v in LOADER_VARS {
+        if std::env::var_os(v).is_some() {
+            removed.push(v.to_string());
+            // SAFETY: as above
+            unsafe { std::env::remove_var(v) };
+        }
+    }
+    // SAFETY: umask has no preconditions
+    unsafe { libc::umask(0o022) };
+    removed
+}
+
 /// The effective user ID this process runs as.
 pub fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.

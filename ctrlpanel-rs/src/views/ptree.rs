@@ -55,12 +55,18 @@ pub struct ProcTree {
     users: HashMap<u32, String>,
     /// Seconds since boot at the last sample, for each process's age.
     uptime: u64,
+    /// Network use from the last time it was read, and how many samples it has served: it is
+    /// read every third sample (walking every process's open files is the costly part).
+    net_memo: std::sync::Arc<std::sync::Mutex<(u32, HashMap<i32, NetUse>)>>,
+    /// Open-file counts by (PID, start) from the last time they were counted (every third
+    /// sample, as the network use).
+    fds_memo: std::sync::Arc<std::sync::Mutex<HashMap<(i32, u64), (usize, usize)>>>,
 }
 
 impl ProcTree {
     /// A tree of `scope`, kernel threads hidden.
     pub fn new(scope: Scope) -> ProcTree {
-        ProcTree { scope, tracker: Tracker::default(), net: HashMap::new(), signs: HashMap::new(), loader: Loader::default(), folded: HashSet::new(), kernel: false, table: TableView::default(), users: HashMap::new(), uptime: 0 }
+        ProcTree { scope, tracker: Tracker::default(), net: HashMap::new(), signs: HashMap::new(), loader: Loader::default(), folded: HashSet::new(), kernel: false, table: TableView::default(), users: HashMap::new(), uptime: 0, net_memo: Default::default(), fds_memo: Default::default() }
     }
 
     /// Take a sample in the background, unless one is being taken.
@@ -72,15 +78,36 @@ impl ProcTree {
             self.users = crate::sys::proc::user_names();
         }
         let scope = self.scope.clone();
+        let memo = self.net_memo.clone();
+        let fds_memo = self.fds_memo.clone();
         self.loader.start(move || {
             let all: BTreeSet<i32> = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
-            let net = crate::sys::proctree::net_by_pid();
+            let (net, count_fds) = {
+                let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+                let fresh = m.0 % 3 == 0;
+                if fresh {
+                    m.1 = crate::sys::proctree::net_by_pid();
+                }
+                m.0 += 1;
+                (m.1.clone(), fresh)
+            };
             let pids = match &scope {
                 Scope::All => all.clone(),
                 Scope::Pids(f) => f(),
                 Scope::Network => all.iter().copied().filter(|p| net.contains_key(p)).collect(),
             };
-            let mut samples = crate::sys::proctree::sample(&pids);
+            let mut samples = crate::sys::proctree::sample_opts(&pids, count_fds);
+            // open-file counts: counted every third sample, carried over in between
+            {
+                let mut f = fds_memo.lock().unwrap_or_else(|e| e.into_inner());
+                if count_fds {
+                    *f = samples.iter().filter_map(|s| Some(((s.pid, s.start), s.fds?))).collect();
+                } else {
+                    for s in &mut samples {
+                        s.fds = f.get(&(s.pid, s.start)).copied();
+                    }
+                }
+            }
             // network scope: the ancestors too, so each process is seen under what started it
             if matches!(scope, Scope::Network) {
                 let mut have: BTreeSet<i32> = samples.iter().map(|s| s.pid).collect();
@@ -92,8 +119,11 @@ impl ProcTree {
                     samples.extend(more);
                 }
             }
-            let names = crate::sys::proc::user_names();
-            let signs = crate::sys::proc::processes(&names).into_iter().filter(|p| !p.signs.is_empty()).map(|p| (p.pid, p.signs)).collect();
+            // the signs of the processes sampled, from the cache for those already seen (a second
+            // scan of every process just for them would double the work)
+            let root = crate::fsys::Root::default();
+            let keys: Vec<(i32, u64)> = samples.iter().map(|s| (s.pid, s.start)).collect();
+            let signs = crate::sys::suspect::signs_for(&root, &keys, &crate::sys::suspect::raw_sockets(&root)).into_iter().filter(|(_, v)| !v.is_empty()).collect();
             (samples, net, signs)
         });
     }

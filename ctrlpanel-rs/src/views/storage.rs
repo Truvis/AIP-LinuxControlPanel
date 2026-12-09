@@ -46,30 +46,47 @@ pub struct Storage {
     /// /etc/fstab's entries, with whether each is mounted.
     fstab: Vec<Entry>,
     /// Volume groups, logical volumes and swap areas, read when shown.
-    vols: (Vec<crate::sys::volumes::Vg>, Vec<crate::sys::volumes::Lv>, Vec<crate::sys::volumes::Swap>),
+    vols: (Vec<crate::sys::volumes::Vg>, Vec<crate::sys::volumes::Lv>, Vec<crate::sys::volumes::Swap>, Vec<crate::sys::volumes::Pv>),
     /// The Disks tab: the map and the partitioning.
     disks: crate::views::disks::Disks,
+    /// Disk usage: the file or directory a permissions or owner form is for.
+    perm: Option<crate::sys::fileperm::Info>,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default() }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None }
     }
 }
 
 impl Storage {
+    /// The volume group a Volumes row belongs to: the group itself, or a volume's or physical
+    /// volume's group.
+    fn vg_of(&self, key: &str) -> Option<String> {
+        if let Some(g) = key.strip_prefix("vg:") {
+            return Some(g.to_string());
+        }
+        if let Some(l) = key.strip_prefix("lv:") {
+            return l.split('/').next().map(str::to_string);
+        }
+        key.strip_prefix("pv:").and_then(|p| self.vols.3.iter().find(|x| x.name == p)).map(|x| x.vg.clone()).filter(|g| !g.is_empty())
+    }
+
     /// Refill the table of the current sub-view.
     fn rebuild(&mut self) {
         let rows = match self.sub {
             VOLUMES => {
-                let (vgs, lvs, swaps) = &self.vols;
+                let (vgs, lvs, swaps, pvs) = &self.vols;
                 let mut v: Vec<TRow> = Vec::new();
+                for p in pvs {
+                    v.push(TRow::new(format!("pv:{}", p.name), vec!["physical volume".into(), p.name.clone(), fmt_bytes(p.size), if p.vg.is_empty() { "unused".into() } else { format!("in {}", p.vg) }, String::new()]).color(0, MUTED).color(3, if p.vg.is_empty() { GREEN } else { DIM }));
+                }
                 for g in vgs {
                     v.push(TRow::new(format!("vg:{}", g.name), vec!["volume group".into(), g.name.clone(), fmt_bytes(g.size), format!("{} free", fmt_bytes(g.free)), String::new()]).color(0, ACCENT).color(3, if g.free > 0 { GREEN } else { DIM }));
                 }
                 for l in lvs {
-                    v.push(TRow::new(format!("lv:{}/{}", l.vg, l.name), vec!["logical volume".into(), format!("{}/{}", l.vg, l.name), fmt_bytes(l.size), String::new(), if l.origin.is_empty() { l.path.clone() } else { format!("snapshot of {}", l.origin) }]).color(0, CYAN));
+                    v.push(TRow::new(format!("lv:{}/{}", l.vg, l.name), vec!["logical volume".into(), format!("{}/{}", l.vg, l.name), fmt_bytes(l.size), if l.open { "in use".into() } else { String::new() }, if l.origin.is_empty() { l.path.clone() } else { format!("snapshot of {}", l.origin) }]).color(0, CYAN));
                 }
                 for sw in swaps {
                     v.push(TRow::new(format!("swap:{}", sw.path), vec![format!("swap {}", sw.kind), sw.path.clone(), fmt_bytes(sw.size), format!("{} used", fmt_bytes(sw.used)), format!("priority {}", sw.priority)]).color(0, PURPLE));
@@ -114,9 +131,35 @@ impl Storage {
                 .collect(),
             _ => {
                 let max = self.entries.iter().map(|e| e.1).max().unwrap_or(1).max(1);
+                // the mode and owner of each, as ls -l shows them (lstat: a link is a link)
+                let users = crate::sys::proc::user_names();
+                let groups: std::collections::HashMap<u32, String> = crate::util::read("/etc/group").lines().filter_map(|l| {
+                    let f: Vec<&str> = l.split(':').collect();
+                    Some((f.get(2)?.parse().ok()?, f[0].to_string()))
+                }).collect();
                 self.entries
                     .iter()
-                    .map(|(n, s, d)| TRow::new(n.clone(), vec![format!("{n}{}", if *d { "/" } else { "" }), fmt_bytes(*s), bar(*s as f64 / max as f64, 20)]).color(0, if *d { ACCENT } else { FG }).color(2, PURPLE))
+                    .map(|(n, s, d)| {
+                        use std::os::unix::fs::MetadataExt;
+                        let m = std::fs::symlink_metadata(format!("{}/{n}", self.dir.trim_end_matches('/')));
+                        let (mode, owner, odd) = match &m {
+                            Ok(m) => {
+                                let bits = m.mode() & 0o7777;
+                                let kind = if m.file_type().is_symlink() { 'l' } else if m.is_dir() { 'd' } else { '-' };
+                                let name = |map: &dyn Fn(u32) -> Option<String>, id: u32| map(id).unwrap_or_else(|| id.to_string());
+                                let own = format!("{}:{}", name(&|u| users.get(&u).cloned(), m.uid()), name(&|g| groups.get(&g).cloned(), m.gid()));
+                                // world-writable (a directory without the sticky bit), or setuid / setgid
+                                let odd = kind != 'l' && ((bits & 0o002 != 0 && !(kind == 'd' && bits & 0o1000 != 0)) || (kind == '-' && bits & 0o6000 != 0));
+                                (format!("{kind}{}", crate::sys::fileperm::mode_string(bits)), own, odd)
+                            }
+                            Err(_) => (String::new(), String::new(), false),
+                        };
+                        TRow::new(n.clone(), vec![format!("{n}{}", if *d { "/" } else { "" }), fmt_bytes(*s), mode, owner, bar(*s as f64 / max as f64, 20)])
+                            .color(0, if *d { ACCENT } else { FG })
+                            .color(2, if odd { YELLOW } else { MUTED })
+                            .color(3, MUTED)
+                            .color(4, PURPLE)
+                    })
                     .collect()
             }
         };
@@ -196,7 +239,7 @@ impl View for Storage {
             VOLUMES => self.table.render(
                 f,
                 body,
-                "Volumes and swap (e: extend a logical volume · n: new swap file)",
+                "Volumes and swap (P: physical volume · g: group · a: add to group · l: logical volume · e: extend · x: remove · n: swap file)",
                 &["KIND", "NAME", "SIZE", "FREE / USED", "DETAIL"],
                 &[Constraint::Length(16), Constraint::Length(30), Constraint::Length(11), Constraint::Length(16), Constraint::Min(20)],
                 true,
@@ -211,7 +254,7 @@ impl View for Storage {
             ),
             _ => {
                 let title = if self.scan.busy() { format!("{} {}  (scanning, this filesystem only)", self.dir, spinner()) } else { format!("{}  (Enter opens, Backspace goes up)", self.dir) };
-                self.table.render(f, body, &title, &["NAME", "SIZE", ""], &[Constraint::Min(30), Constraint::Length(11), Constraint::Length(21)], true);
+                self.table.render(f, body, &title, &["NAME", "SIZE", "MODE", "OWNER", ""], &[Constraint::Min(24), Constraint::Length(11), Constraint::Length(11), Constraint::Length(20), Constraint::Length(21)], true);
             }
         }
     }
@@ -257,6 +300,53 @@ impl View for Storage {
                     }
                     None => Act::info("select a logical volume to grow"),
                 },
+                // LVM: a physical volume, a group, more room in a group, a logical volume
+                KeyCode::Char('P') => Act::Form { title: " New physical volume ".into(), tag: "lvm-pv", fields: vec![Field::new("Device", "", "an empty disk or partition, such as /dev/sdb or /dev/sdc1 (Block devices lists them)")] },
+                KeyCode::Char('g') => {
+                    let unused: Vec<String> = self.vols.3.iter().filter(|p| p.vg.is_empty()).map(|p| p.name.clone()).collect();
+                    Act::Form { title: " New volume group ".into(), tag: "lvm-vg", fields: vec![Field::new("Name", "", "letters, digits and _ . + -"), Field::new("Physical volumes", unused.join(","), "unused ones, comma-separated (P makes one from an empty device)")] }
+                }
+                KeyCode::Char('a') => match self.vg_of(&key) {
+                    Some(vg) => {
+                        let unused: Vec<String> = self.vols.3.iter().filter(|p| p.vg.is_empty()).map(|p| p.name.clone()).collect();
+                        if unused.is_empty() {
+                            return Act::info("no unused physical volume: P makes one from an empty device");
+                        }
+                        let first = unused[0].clone();
+                        Act::Form { title: format!(" Add to volume group {vg} "), tag: "lvm-extend", fields: vec![Field::choice("Physical volume", &first, &unused.iter().map(String::as_str).collect::<Vec<_>>(), "an unused physical volume")] }
+                    }
+                    None => Act::info("select a volume group (or one of its volumes)"),
+                },
+                KeyCode::Char('l') => match self.vg_of(&key).or_else(|| self.vols.0.first().map(|g| g.name.clone())) {
+                    Some(vg) => {
+                        let free = self.vols.0.iter().find(|g| g.name == vg).map_or(0, |g| g.free);
+                        Act::Form { title: format!(" New logical volume in {vg} "), tag: "lvm-lv", fields: vec![Field::new("Name", "", "letters, digits and _ . + -"), Field::new("Size", "", &format!("such as 10G or 500M, or all ({} free)", fmt_bytes(free)))] }
+                    }
+                    None => Act::info("no volume group: g makes one"),
+                },
+                KeyCode::Char('x') => {
+                    use crate::sys::volumes;
+                    if let Some(n) = key.strip_prefix("lv:") {
+                        return match self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n) {
+                            Some(l) if l.open => Act::warn(format!("{n} is in use (mounted, swap, or open): unmount it first")),
+                            Some(l) => Act::Form { title: format!(" Remove logical volume {n} "), tag: "lvm-lv-rm", fields: vec![Field::new("Type to confirm", "", &format!("type {} to go ahead: everything on it is gone, for good", l.name))] },
+                            None => Act::None,
+                        };
+                    }
+                    if let Some(n) = key.strip_prefix("vg:") {
+                        return match self.vols.0.iter().find(|g| g.name == n) {
+                            Some(g) => Act::plan(volumes::vg_remove_plan(g, &self.vols.3)),
+                            None => Act::None,
+                        };
+                    }
+                    if let Some(n) = key.strip_prefix("pv:") {
+                        return match self.vols.3.iter().find(|p| p.name == n) {
+                            Some(p) => Act::plan(volumes::pv_remove_plan(p)),
+                            None => Act::None,
+                        };
+                    }
+                    Act::info("select a logical volume, an empty volume group or an unused physical volume")
+                }
                 KeyCode::Char('n') => Act::Form {
                     title: " New swap file ".into(),
                     tag: "swap",
@@ -274,6 +364,33 @@ impl View for Storage {
                     self.table = TableView::default();
                     self.rescan();
                 }
+            }
+            // the selected file or directory: details, permissions, owner, SELinux context
+            KeyCode::Char(c @ ('i' | 'p' | 'o' | 'r')) if self.sub == 2 => {
+                use crate::sys::fileperm;
+                let Some(name) = self.table.selected().map(|r| r.key.clone()).filter(|k| !k.starts_with('(')) else { return Act::info("select a file or directory") };
+                let path = format!("{}/{name}", self.dir.trim_end_matches('/'));
+                let i = match fileperm::info(&path) {
+                    Ok(i) => i,
+                    Err(e) => return Act::warn(e),
+                };
+                return match c {
+                    'i' => {
+                        let w = 14;
+                        Act::Detail(path, fileperm::describe(&i).into_iter().map(|(k, v)| kvw(&k, v, w, FG)).collect())
+                    }
+                    'p' => {
+                        let f = vec![Field::new("Mode", format!("{:04o}", i.mode), &format!("octal, now {} : 644 a file, 755 a program or a directory, 600 a secret, 2775 a shared directory", fileperm::mode_string(i.mode)))];
+                        self.perm = Some(i.clone());
+                        Act::Form { title: format!(" Permissions of {path} "), fields: f, tag: "perm" }
+                    }
+                    'o' => {
+                        let f = vec![Field::new("Owner", i.owner.clone(), "an account name or a number"), Field::new("Group", i.group.clone(), "a group name or a number")];
+                        self.perm = Some(i.clone());
+                        Act::Form { title: format!(" Owner of {path} "), fields: f, tag: "owner" }
+                    }
+                    _ => Act::plan(fileperm::restorecon_plan(&i)),
+                };
             }
             KeyCode::Backspace if self.sub == 2 => {
                 // at the top of the file system already: say so rather than do nothing
@@ -344,9 +461,10 @@ impl View for Storage {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => vec![("Enter", "what uses the space")],
-            2 => vec![("Enter", "open"), ("Backspace", "up")],
+            2 if crate::sys::fileperm::selinux_on() => vec![("Enter", "open"), ("Backspace", "up"), ("i", "details"), ("p", "permissions"), ("o", "owner"), ("r", "restore SELinux context")],
+            2 => vec![("Enter", "open"), ("Backspace", "up"), ("i", "details"), ("p", "permissions"), ("o", "owner")],
             3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
-            VOLUMES => vec![("e", "extend volume"), ("n", "new swap file")],
+            VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
             _ => vec![],
         }
@@ -369,11 +487,46 @@ impl View for Storage {
 
     /// The fstab form: the plan that adds the entry (and mounts it, unless Mount now is no).
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
+        if tag == "perm" || tag == "owner" {
+            let i = self.perm.clone().ok_or("the file is no longer selected")?;
+            let get = |n: usize| v.get(n).map(String::as_str).unwrap_or("");
+            return if tag == "perm" { crate::sys::fileperm::chmod_plan(&i, get(0)) } else { crate::sys::fileperm::chown_plan(&i, get(0), get(1)) }.map(Act::Confirm);
+        }
         if tag.starts_with("disk-") {
             return self.disks.form(tag, &v, &Ctx::system(sh.distro.family));
         }
         let get = |i: usize| v.get(i).cloned().unwrap_or_default();
         use crate::sys::volumes;
+        // LVM: the volume group a form is for is the selected row's
+        if tag.starts_with("lvm-") {
+            use crate::sys::volumes;
+            let key = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
+            let (vgs, lvs, _, pvs) = &self.vols;
+            return match tag {
+                "lvm-pv" => {
+                    let dev = get(0).trim().to_string();
+                    volumes::pv_create_plan(&dev, &volumes::device_use(&dev), pvs)
+                }
+                "lvm-vg" => volumes::vg_create_plan(get(0).trim(), &get(1).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), pvs, vgs),
+                "lvm-extend" => volumes::vg_extend_plan(&self.vg_of(&key).unwrap_or_default(), get(0).trim(), pvs),
+                "lvm-lv" => {
+                    let vg_name = self.vg_of(&key).or_else(|| vgs.first().map(|g| g.name.clone())).unwrap_or_default();
+                    let vg = vgs.iter().find(|g| g.name == vg_name).ok_or("the volume group is gone")?;
+                    let size = if get(1).trim().eq_ignore_ascii_case("all") { None } else { Some(volumes::parse_size(get(1).trim()).ok_or("Size: such as 10G or 500M, or all")?) };
+                    volumes::lv_create_plan(vg, get(0).trim(), size, lvs)
+                }
+                "lvm-lv-rm" => {
+                    let n = key.strip_prefix("lv:").unwrap_or("");
+                    let lv = lvs.iter().find(|l| format!("{}/{}", l.vg, l.name) == n).ok_or("the logical volume is gone")?;
+                    if get(0).trim() != lv.name {
+                        return Err(format!("type {} exactly to confirm", lv.name));
+                    }
+                    volumes::lv_remove_plan(lv)
+                }
+                _ => return Ok(Act::None),
+            }
+            .map(Act::Confirm);
+        }
         if tag == "grow" {
             let key = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
             let lv = key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)).ok_or("the volume is no longer selected")?;

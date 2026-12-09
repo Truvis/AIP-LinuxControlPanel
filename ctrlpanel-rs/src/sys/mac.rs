@@ -10,6 +10,7 @@
 //! | SELinux mode now | `getenforce` | `setenforce 0/1` (the other) | setenforce(8) |
 //! | SELinux mode at boot | /etc/selinux/config SELINUX= | the file (its old text) | selinux_config(5) |
 //! | SELinux booleans | `getsebool -a` | `setsebool -P NAME on/off` (the other) | setsebool(8) |
+//! | SELinux port labels | `semanage port -l` (`-C`: the local ones) | `semanage port -a`/`-m`/`-d` (the opposite) | semanage-port(8) |
 //! | AppArmor profiles | /sys/kernel/security/apparmor/profiles | `aa-complain FILE` / `aa-enforce FILE` (the other) | aa-complain(8), aa-enforce(8) |
 //!
 //! Turning SELinux off for good is the `selinux=0` kernel argument on RHEL 9 and later
@@ -17,6 +18,93 @@
 //! off there.
 
 use crate::engine::{Plan, Step};
+
+/// One SELinux port type's ports for one protocol, as `semanage port -l` lists them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PortLabel {
+    /// The port type, such as http_port_t.
+    pub ty: String,
+    /// tcp, udp, dccp or sctp.
+    pub proto: String,
+    /// The ports and ranges, comma-separated as semanage prints them.
+    pub ports: String,
+    /// The ports among them that are local customizations (semanage port -l -C), which `-d`
+    /// can remove; the rest are the policy's.
+    pub local: String,
+}
+
+/// `semanage port -l` output ("SELinux Port Type  Proto  Port Number" and rows of type, protocol
+/// and a comma-separated list), with the local customizations from `semanage port -l -C` marked.
+pub fn parse_ports(all: &str, local: &str) -> Vec<PortLabel> {
+    let rows = |text: &str| -> Vec<(String, String, String)> {
+        text.lines()
+            .filter(|l| !l.starts_with("SELinux Port Type") && !l.trim().is_empty())
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                let (ty, proto) = (w.next()?, w.next()?);
+                matches!(proto, "tcp" | "udp" | "dccp" | "sctp").then(|| (crate::util::sanitize(ty), proto.to_string(), crate::util::sanitize(&w.collect::<Vec<_>>().join(" "))))
+            })
+            .collect()
+    };
+    let local: Vec<(String, String, String)> = rows(local);
+    rows(all).into_iter().map(|(ty, proto, ports)| {
+        let mine = local.iter().find(|(t, p, _)| *t == ty && *p == proto).map(|x| x.2.clone()).unwrap_or_default();
+        PortLabel { ty, proto, ports, local: mine }
+    }).collect()
+}
+
+/// Port labels and their local customizations, read now (semanage is slow to start: call it in
+/// the background).
+pub fn ports() -> Result<Vec<PortLabel>, String> {
+    if !crate::util::which("semanage") {
+        return Err("semanage isn't installed (policycoreutils-python-utils)".into());
+    }
+    let all = crate::util::run(&["semanage", "port", "-l"]);
+    if !all.ok() {
+        return Err(all.reason());
+    }
+    Ok(parse_ports(&all.out, &crate::util::run(&["semanage", "port", "-l", "-C"]).out))
+}
+
+/// Whether `port` (a number or a low-high range) is among a row's comma-separated ports.
+fn has_port(list: &str, port: &str) -> bool {
+    list.split(',').map(str::trim).any(|p| p == port)
+}
+
+/// The plan that labels `port` (N or N-M) for `proto` with port type `ty`: `-a` for a port the
+/// policy doesn't label, `-m` for one it labels otherwise; either is undone by `-d`, which puts
+/// the policy's label back. Removing (`add` false) a local label is undone by adding it again.
+pub fn port_plan(labels: &[PortLabel], ty: &str, proto: &str, port: &str, add: bool) -> Result<Plan, String> {
+    let ty = ty.trim();
+    let port = port.trim();
+    if !(ty.ends_with("_t") && ty.len() <= 64 && ty.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')) {
+        return Err("Type: a port type such as http_port_t or ssh_port_t".into());
+    }
+    if !matches!(proto, "tcp" | "udp" | "dccp" | "sctp") {
+        return Err("Protocol: tcp, udp, dccp or sctp".into());
+    }
+    let ok_port = |p: &str| p.parse::<u16>().is_ok_and(|n| n > 0);
+    if !(ok_port(port) || port.split_once('-').is_some_and(|(a, b)| ok_port(a) && ok_port(b))) {
+        return Err("Port: a number or a range such as 8080 or 8080-8089".into());
+    }
+    if !add {
+        if !labels.iter().any(|l| l.ty == ty && l.proto == proto && has_port(&l.local, port)) {
+            return Err(format!("{ty} {proto} {port} isn't a local label: the policy's own can't be removed, only relabelled"));
+        }
+        return Ok(Plan::new(format!("Remove the SELinux port label {ty} {proto} {port}"), "security").step(Step::run_undo(&["semanage", "port", "-d", "-t", ty, "-p", proto, port], &["semanage", "port", "-a", "-t", ty, "-p", proto, port])));
+    }
+    if labels.iter().any(|l| l.ty == ty && l.proto == proto && has_port(&l.ports, port)) {
+        return Err(format!("{proto} {port} is {ty} already"));
+    }
+    let other = labels.iter().find(|l| l.proto == proto && has_port(&l.ports, port)).map(|l| l.ty.clone());
+    let flag = if other.is_some() { "-m" } else { "-a" };
+    let mut p = Plan::new(format!("Label {proto} port {port} as {ty}"), "security").step(Step::run_undo(&["semanage", "port", flag, "-t", ty, "-p", proto, port], &["semanage", "port", "-d", "-t", ty, "-p", proto, port]));
+    if let Some(o) = other {
+        p.notes.push(format!("the policy labels it {o} now: services confined to {o} lose it"));
+    }
+    p.notes.push("services confined to the type can bind the port once it is labelled (a service on a non-standard port needs this, e.g. sshd on 2222 needs ssh_port_t)".into());
+    Ok(p)
+}
 
 /// What the kernel enforces.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -171,6 +259,26 @@ pub fn mode_plan(cur_now: &str, config: &str, mode: &str) -> Result<Plan, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// semanage's listing with a local label; add, modify (a port the policy labels otherwise),
+    /// remove a local one; the policy's own can't be removed; bad input refused.
+    #[test]
+    fn port_labels() {
+        let all = "SELinux Port Type              Proto    Port Number\n\nhttp_port_t                    tcp      8080, 80, 81, 443\nssh_port_t                     tcp      2222, 22\nhttp_cache_port_t              tcp      8081, 3128\n";
+        let local = "SELinux Port Type              Proto    Port Number\n\nssh_port_t                     tcp      2222\n";
+        let l = parse_ports(all, local);
+        assert_eq!(l.len(), 3);
+        assert_eq!((l[1].local.as_str(), l[0].local.as_str()), ("2222", ""));
+        assert_eq!(l[0].ports, "8080, 80, 81, 443");
+        let p = port_plan(&l, "http_port_t", "tcp", "8888", true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage port -a -t http_port_t -p tcp 8888" && u.join(" ") == "semanage port -d -t http_port_t -p tcp 8888"));
+        let m = port_plan(&l, "http_port_t", "tcp", "3128", true).unwrap();
+        assert!(matches!(&m.steps[0], Step::Run { argv, .. } if argv[2] == "-m") && m.notes[0].contains("http_cache_port_t"));
+        assert!(port_plan(&l, "http_port_t", "tcp", "80", true).unwrap_err().contains("already"));
+        assert!(port_plan(&l, "ssh_port_t", "tcp", "2222", false).is_ok());
+        assert!(port_plan(&l, "ssh_port_t", "tcp", "22", false).unwrap_err().contains("isn't a local label"));
+        assert!(port_plan(&l, "http_port_t;x", "tcp", "1", true).is_err() && port_plan(&l, "http_port_t", "icmp", "1", true).is_err() && port_plan(&l, "http_port_t", "tcp", "0", true).is_err());
+    }
 
     /// The tools' output and the files.
     #[test]

@@ -298,7 +298,8 @@ a letter, Enter, Esc), as is every choice with more than six options. In Setting
 "Auto (time of day)": a day theme and a night theme with the times each starts (`T` turns Auto off).
 `,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
 off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
-`~/.config/ctrlpanel/config`; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
+`~/.config/ctrlpanel/config`; as root, always root's own `~/.config/ctrlpanel/config`, never a
+home kept from the user by sudo or su; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
 section has its own colour (its sidebar key, tabs, pane titles and table headers), and the
 latest message sits in a bordered status box in its level's colour (thick while it is new).
 `F12` (or F12 terminal in the key bar) flips up a terminal panel in the lower part of the window:
@@ -371,6 +372,17 @@ is deleted and the new one added as one change, kept or rolled back together) an
 deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`
 removes one, `e` edits the file, `m` mounts or unmounts. In Packages: `f` searches, `i`
 installs, `x` removes.
+In Storage › Disk usage each entry shows its mode and owner (world-writable and setuid ones in
+yellow); `i` shows its permissions, owner, ACL, SELinux context and capabilities, `p` sets the
+mode, `o` the owner and group, `r` restores its SELinux context, each reversible and never
+through a symbolic link (the engine changes modes and owners through a file opened with
+O_NOFOLLOW, so a link swapped in under a user's directory can't redirect root's change). In
+Volumes and swap: `P` a physical volume from an empty device, `g` a volume group, `a` more room
+for one, `l` a logical volume, `x` removes a logical volume nothing uses (after its name is
+typed: one-way), an empty group or an unused physical volume. In Packages, `l` installs a
+package file. In Startup › Scheduled, a new job can run once at a date and time. In Security ›
+Access control, `P` shows SELinux's port labels: `n` labels a port for a type, `x` removes a
+local label.
 A process opens the same popup wherever it is listed (Processes' three tabs, Network › Traffic
 and Processes, an app's Processes; Enter or a double click): its signs, network use, chain of
 parents, storage I/O, internals, scheduling and limits and raw /proc files, with one set of

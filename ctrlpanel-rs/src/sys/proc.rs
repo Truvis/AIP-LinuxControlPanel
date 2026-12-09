@@ -232,7 +232,7 @@ pub fn processes(names: &HashMap<u32, String>) -> Vec<Proc> {
     let page = page_size();
     let root = crate::fsys::Root::default();
     let raw_socks = crate::sys::suspect::raw_sockets(&root);
-    pids()
+    let mut v: Vec<Proc> = pids()
         .into_iter()
         .filter_map(|pid| {
             let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -255,10 +255,17 @@ pub fn processes(names: &HashMap<u32, String>) -> Vec<Proc> {
                 ticks,
                 start_ticks: start,
                 cpu: 0.0,
-                signs: crate::sys::suspect::signs(&root, pid, &raw_socks),
+                signs: Vec::new(),
             })
         })
-        .collect()
+        .collect();
+    // the signs, from the cache for processes already seen (see suspect::signs_for)
+    let keys: Vec<(i32, u64)> = v.iter().map(|p| (p.pid, p.start_ticks)).collect();
+    let mut signs = crate::sys::suspect::signs_for(&root, &keys, &raw_socks);
+    for p in &mut v {
+        p.signs = signs.remove(&p.pid).unwrap_or_default();
+    }
+    v
 }
 
 /// Capability names by bit number (capabilities(7)): CAP_CHOWN is bit 0, CAP_CHECKPOINT_RESTORE

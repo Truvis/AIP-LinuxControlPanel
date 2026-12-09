@@ -485,6 +485,81 @@ fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<Vec<St
     Ok(v)
 }
 
+/// The package files each family installs from: Debian's .deb, the RHEL family's .rpm, Arch's
+/// .pkg.tar.zst and .pkg.tar.xz.
+pub fn package_file_kind(family: crate::distro::Family, path: &str) -> bool {
+    use crate::distro::Family;
+    match family {
+        Family::Debian => path.ends_with(".deb"),
+        Family::Rhel => path.ends_with(".rpm"),
+        Family::Arch => path.ends_with(".pkg.tar.zst") || path.ends_with(".pkg.tar.xz"),
+        _ => false,
+    }
+}
+
+/// Plan installing a package from a file on this machine (a download, a vendor's package): the
+/// package manager installs it with what it depends on from the repositories (apt-get install
+/// FILE, dnf install FILE, pacman -U FILE), and the undo removes it by the name the file
+/// carries (dpkg-deb -f, rpm -qp, pacman -Qp).
+pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
+    use crate::distro::Family;
+    let path = path.trim();
+    if !path.starts_with('/') || path.contains(char::is_control) || path.contains("/../") {
+        return Err("give the package file's full path, such as /root/tool_1.2_amd64.deb".into());
+    }
+    if !package_file_kind(ctx.family, path) {
+        return Err(format!("{path}: not a package file for this system ({})", match ctx.family {
+            Family::Debian => ".deb",
+            Family::Rhel => ".rpm",
+            Family::Arch => ".pkg.tar.zst",
+            _ => "no package manager known here",
+        }));
+    }
+    if !ctx.exists(path) {
+        return Err(format!("{path} doesn't exist"));
+    }
+    // the name and version inside the file, for the title and the undo
+    let (name, version) = match ctx.family {
+        Family::Debian => {
+            let o = ctx.cmd(&["dpkg-deb", "-f", path, "Package", "Version"]);
+            let get = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(&format!("{k}: "))).unwrap_or("").trim().to_string();
+            (get("Package"), get("Version"))
+        }
+        Family::Rhel => {
+            let o = ctx.cmd(&["rpm", "-qp", "--qf", "%{NAME} %{VERSION}-%{RELEASE}", path]);
+            let mut w = o.out.split_whitespace();
+            (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").to_string())
+        }
+        _ => {
+            let o = ctx.cmd(&["pacman", "-Qp", path]);
+            let mut w = o.out.split_whitespace();
+            (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").to_string())
+        }
+    };
+    if !valid_package(&name) {
+        return Err(format!("{path}: can't read the package's name from it (is it a damaged or foreign package?)"));
+    }
+    let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
+    let inst: Vec<&str> = match ctx.family {
+        Family::Debian => vec!["apt-get", "install", "-y", path],
+        Family::Rhel => vec!["dnf", "install", "-y", path],
+        _ => vec!["pacman", "-U", "--noconfirm", path],
+    };
+    let mut rm = pm.remove.clone();
+    rm.push(&name);
+    let mut plan = Plan::new(format!("Install {name} {version} from {path}"), "packages").step(Step::run_undo(&inst, &rm));
+    if ctx.family != Family::Arch {
+        match simulated(ctx, &pm.sim_install, path, true) {
+            Ok(pulled) if !pulled.is_empty() => plan.notes.push(format!("installs {} package(s): {}", pulled.len(), pulled.join(" "))),
+            Ok(_) => {}
+            Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
+        }
+    }
+    plan.notes.push("a package from a file comes from outside the repositories: it gets no updates unless a repository carries it, and only its source vouches for it".into());
+    plan.notes.push("a rollback removes it again; what it pulled in stays until autoremove".into());
+    Ok(plan)
+}
+
 /// Plan installing a package. The preview lists what the dry run says comes with it; the undo
 /// removes the package again (what it pulled in stays).
 pub fn install(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {

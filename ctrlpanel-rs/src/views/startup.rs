@@ -469,8 +469,9 @@ impl View for Startup {
                     Field::new("Command", "", "one line, run by /bin/sh (pipes and redirections work)"),
                     Field::new("Run as", who, "the account it runs as"),
                     Field::choice("Kind", if timer { "systemd timer" } else { "cron" }, &["systemd timer", "cron"], "a timer logs to the journal and can catch up missed runs; cron is everywhere"),
-                    Field::choice("Schedule", "daily", &PRESETS, "how often"),
+                    Field::choice("Schedule", "daily", &PRESETS, "once: at a date and time (as at does); the others again and again"),
                     Field { show_if: Some((4, "custom".into())), ..Field::new("Custom", "", "timer: an OnCalendar= expression (Mon *-*-* 02:00, *:0/15); cron: five fields (30 2 * * 1-5)") },
+                    Field { show_if: Some((4, "once".into())), ..Field::new("When", "", "a date and time, YYYY-MM-DD HH:MM (local time); with cron chosen, at runs it") },
                     Field { show_if: Some((3, "systemd timer".into())), ..Field::new("Random delay", "0", "minutes to spread the start over (timer only)") },
                     Field { show_if: Some((3, "systemd timer".into())), ..Field::check("Catch up", true, "run a missed run when the machine is next up (timer only)") },
                 ],
@@ -622,8 +623,10 @@ impl View for Startup {
         }
         use crate::sys::schedule;
         let get = |i: usize| v.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
-        let delay: u32 = if get(6).is_empty() { 0 } else { get(6).parse().map_err(|_| "Random delay: minutes, a whole number")? };
-        let job = schedule::Job { name: get(0), command: get(1), user: get(2), cron: get(3) == "cron", preset: get(4), custom: get(5), delay_min: delay, catch_up: get(7) == "yes" };
+        let delay: u32 = if get(7).is_empty() { 0 } else { get(7).parse().map_err(|_| "Random delay: minutes, a whole number")? };
+        // Custom and When share the job's one schedule text: only one of them is shown
+        let custom = if get(4) == "once" { get(6) } else { get(5) };
+        let job = schedule::Job { name: get(0), command: get(1), user: get(2), cron: get(3) == "cron", preset: get(4), custom, delay_min: delay, catch_up: get(8) == "yes" };
         let root = Root::default();
         schedule::plan(&job, |p| root.exists(p), schedule::next_elapse).map(Act::Confirm)
     }

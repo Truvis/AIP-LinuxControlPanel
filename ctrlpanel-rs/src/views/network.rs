@@ -355,19 +355,20 @@ impl View for Network {
             return;
         }
         let fam: Family = sh.distro.family;
-        // the rules come from ufw or firewall-cmd (both slow to start): only for the views that show them
+        // the firewall's state and rules come from ufw, firewall-cmd, nft and systemctl (firewall-cmd
+        // is a Python program, slow to start): only for the tabs that show them, and once at first
         let rules = self.sub >= 4 || self.ticks == 0;
         self.loader.start(move || {
             // one context, so the firewall's commands run once for the state, the rules and the view
             let c = Ctx::system(fam);
-            let fw = crate::sys::firewall::state(&c);
+            let fw = if rules { crate::sys::firewall::state(&c) } else { Default::default() };
             Data {
                 ifaces: net::interfaces(),
                 listening: net::sockets(true),
                 conns: net::sockets(false),
                 routes: net::routes(),
                 dns: net::dns(),
-                fw_detail: crate::sys::firewall::detail(&c, &fw),
+                fw_detail: if rules { crate::sys::firewall::detail(&c, &fw) } else { Default::default() },
                 rules: if rules { crate::sys::firewall::rules(&c, &fw) } else { Err(String::new()) },
                 fw,
             }
@@ -392,8 +393,11 @@ impl View for Network {
             }
         }
         if let Some(mut d) = self.loader.poll() {
+            // a refresh that skipped the firewall keeps what was read last
             if d.rules.as_ref().is_err_and(|e| e.is_empty()) {
                 d.rules = std::mem::replace(&mut self.data.rules, Ok(Default::default()));
+                d.fw = std::mem::take(&mut self.data.fw);
+                d.fw_detail = std::mem::take(&mut self.data.fw_detail);
             }
             self.data = d;
             self.rebuild();
@@ -638,8 +642,11 @@ impl View for Network {
             }
         }
         // Firewall: s turns one on where none is in charge (or installs the family's usual one)
+        // (in the background: installing one previews with the package manager's dry run, which
+        // takes seconds, and the panel must not freeze meanwhile)
         if self.sub == 4 && k.code == KeyCode::Char('s') {
-            return Act::plan(crate::sys::firewall::setup_plan(&ctx(sh), &self.data.fw));
+            let (fam, st) = (sh.distro.family, self.data.fw.clone());
+            return Act::Prepare { title: "Setting up a firewall".into(), job: Box::new(move || crate::sys::firewall::setup_plan(&Ctx::system(fam), &st)) };
         }
         // e: a hand-written ruleset's file, in the editor (checked, not applied on save)
         if self.sub == 4 && k.code == KeyCode::Char('e') {

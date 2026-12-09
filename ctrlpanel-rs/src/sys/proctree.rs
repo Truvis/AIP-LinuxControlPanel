@@ -42,6 +42,13 @@ pub struct Sample {
 
 /// Read the processes in `pids` now (those that exit meanwhile are left out).
 pub fn sample(pids: &BTreeSet<i32>) -> Vec<Sample> {
+    sample_opts(pids, true)
+}
+
+/// [`sample`], with or without the open-file counts (`fds`): counting them reads every
+/// descriptor's link, the costliest part on a busy machine, and they change slowly.
+pub fn sample_opts(pids: &BTreeSet<i32>, fds: bool) -> Vec<Sample> {
+    let want_fds = fds;
     let page = crate::sys::proc::page_size();
     pids.iter()
         .filter_map(|&pid| {
@@ -55,7 +62,7 @@ pub fn sample(pids: &BTreeSet<i32>) -> Vec<Sample> {
                 let field = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
                 (field("read_bytes:"), field("write_bytes:"))
             });
-            let fds = fs::read_dir(format!("/proc/{pid}/fd")).ok().map(|rd| {
+            let fds = if !want_fds { None } else { fs::read_dir(format!("/proc/{pid}/fd")).ok().map(|rd| {
                 let mut n = 0;
                 let mut socks = 0;
                 for e in rd.flatten() {
@@ -65,7 +72,7 @@ pub fn sample(pids: &BTreeSet<i32>) -> Vec<Sample> {
                     }
                 }
                 (n, socks)
-            });
+            }) };
             let comm = sanitize(&comm);
             Some(Sample { pid, ppid, cmd: if cmd.is_empty() { format!("[{comm}]") } else { sanitize(&cmd) }, comm, uid, state, threads, rss: rss * page, ticks, start, io, fds })
         })

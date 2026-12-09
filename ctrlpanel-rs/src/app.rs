@@ -3474,7 +3474,18 @@ fn hint_actions(hints: &[(&'static str, &'static str)]) -> Vec<(String, KeyCode)
 type FieldLayout = (usize, u16, Vec<(u16, u16, u16)>);
 
 /// The folder for the panel's own settings: $XDG_CONFIG_HOME/ctrlpanel, or ~/.config/ctrlpanel.
+/// As root, root's own (its home from /etc/passwd): under sudo or su, HOME and XDG_CONFIG_HOME
+/// can still be the user's, and root writing there would follow a link the user planted (to
+/// /etc/shadow, say) when it saves the settings.
 fn config_dir() -> Option<std::path::PathBuf> {
+    if crate::util::is_root() {
+        let home = crate::util::read("/etc/passwd").lines().find_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f.len() > 5 && f[2] == "0").then(|| f[5].to_string())
+        });
+        let home = home.filter(|h| h.starts_with('/')).unwrap_or_else(|| "/root".into());
+        return Some(std::path::PathBuf::from(home).join(".config").join("ctrlpanel"));
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
     Some(base.join("ctrlpanel"))
 }

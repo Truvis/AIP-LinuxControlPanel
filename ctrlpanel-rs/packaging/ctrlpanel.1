@@ -417,6 +417,12 @@ Search package names
 Install or remove a package; the preview lists what the package manager's dry run would
 install or remove with it.
 .TP
+\fBpkg install\fP \fI/path/FILE\fP
+Install a package file on this machine: a .deb with apt\-get, an .rpm with dnf, a .pkg.tar.zst
+with pacman \-U, with what it depends on from the repositories. Its name and version are read
+from the file; the rollback removes it by that name. A package from a file gets no updates
+unless a repository carries it.
+.TP
 .BR "pkg recommended" " [" install "] [" \-\-json ]
 The tools that let the panel show more (smartmontools for disk health, pciutils and usbutils
 for hardware, iproute2, openssl, traceroute, systemd\-coredump, the audit tools, and the
@@ -807,7 +813,8 @@ and it is off with
 section to open at, kept in
 .I $XDG_CONFIG_HOME/ctrlpanel/config
 (else
-.IR ~/.config/ctrlpanel/config );
+.IR ~/.config/ctrlpanel/config ;
+as root, always root's own, never a home kept from the user by sudo or su);
 .BR CTRLPANEL_THEME " and " CTRLPANEL_MOTION
 override it.
 A configuration file the panel shows (logging rules, resolver settings, sudoers, startup
