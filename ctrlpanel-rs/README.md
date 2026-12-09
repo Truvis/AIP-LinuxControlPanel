@@ -651,7 +651,7 @@ describes, so turning it back on restores exactly what was there:
 | motd scripts (Debian, Ubuntu) | /etc/update-motd.d | not executable. pam_motd runs them as root at every SSH and console login with `run-parts --lsbsysinit`; names that skips are marked as never run | pam_motd, run-parts(8) |
 | udev rules that run programs | /etc/udev/rules.d/*.rules with RUN or PROGRAM | renamed (udev reads only *.rules), then `udevadm control --reload` | udev(7) |
 | /etc/ld.so.preload | the file | renamed; programs started afterwards don't preload the libraries | ld.so(8) |
-| Network hooks | ifupdown's if-up.d and if-pre-up.d, NetworkManager's dispatcher.d, networkd-dispatcher | not executable; ifupdown names run-parts skips are marked as never run | NetworkManager-dispatcher(8), run-parts(8) |
+| Network hooks | ifupdown's if-up.d and if-pre-up.d, NetworkManager's dispatcher.d, networkd-dispatcher | not executable; ifupdown names run-parts skips are marked as never run, and a folder whose program isn't installed (no ifup and no Debian NetworkManager bridge script for ifupdown's, no NetworkManager, no networkd-dispatcher) is listed as run by nothing | NetworkManager-dispatcher(8), run-parts(8) |
 | cloud-init scripts | /var/lib/cloud/scripts/per-boot, per-instance, per-once | not executable | cloud-init documentation |
 | Lingering | `/var/lib/systemd/linger` | `loginctl disable-linger`; refused while systemd-logind is masked (container images mask it), since loginctl can't reach it and nothing would start the user's services | loginctl(1) |
 | User units for everyone | `/etc/systemd/user/*.wants` | `systemctl --global disable` | systemctl(1) |
@@ -1277,6 +1277,12 @@ interfaces come from sysfs and getifaddrs.
     scripts by real SSH logins (pam_motd's /run/motd.dynamic); ld.so.preload by ldd; ifupdown
     hooks by `run-parts --test`; udev rules, NetworkManager and cloud-init scripts by name and
     mode. A CRLF cron.d file without a final newline is edited and rolled back byte for byte.
+    The same suite ran on Debian 12, Ubuntu 22.04 (74 checks each), Fedora 41 (68), AlmaLinux
+    9.9 (68) and Arch (63): SysV scripts through chkconfig and `/etc/rc.d/init.d` on Fedora and
+    RHEL (which found that ctrlpanel only knew Debian's `/etc/init.d` as a script's source), and
+    listed as not run on Arch's systemd 262; motd scripts only on Debian, where pam_motd runs
+    them; network hooks listed as run by nothing where no ifup, NetworkManager or
+    networkd-dispatcher is installed.
 - Ubuntu 26.10 with real systemd 261 (no SysV or rc-local generators):
   - `tests/e2e/e2e-guests.sh`: 100 checks with real Docker 29, Podman 5.8, LXC 7, libvirt 12's LXC
     driver, at, anacron and grub-common. Restart policies are judged by restarting docker.service

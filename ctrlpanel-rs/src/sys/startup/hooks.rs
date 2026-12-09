@@ -516,7 +516,37 @@ fn chmod_items(root: &Root, v: &mut Vec<Item>, dirs: &[(&str, &str)], kind: Item
 pub(crate) fn nethook_items(root: &Root, family: Family, v: &mut Vec<Item>) {
     // ifupdown runs its hook folders with plain run-parts.
     let skipped = |dir: &str, n: &str| (dir.starts_with("/etc/network/") && family == Family::Debian && !run_parts_name(n)).then_some("run-parts runs only names made of letters, digits, _ and -, so this never runs");
+    let before = v.len();
     chmod_items(root, v, &NET_DIRS, ItemKind::NetHook, "nethook", &skipped);
+    // a hook folder whose program isn't installed: the scripts are there, but nothing runs them
+    for it in v[before..].iter_mut() {
+        if let Some(why) = net_runner_missing(root, &it.path) {
+            if it.enabled {
+                it.state = "on, but nothing here runs it".into();
+            }
+            if it.note.is_empty() {
+                it.note = why.into();
+            }
+        }
+    }
+}
+
+/// Why nothing runs the hooks in `path`'s folder, when that's so: ifupdown's folders need ifup
+/// (ifupdown, ifupdown2 or ifupdown-ng) or the 01-ifupdown script Debian's NetworkManager runs
+/// them through (networkd-dispatcher doesn't), NetworkManager's need NetworkManager, and
+/// networkd-dispatcher's need networkd-dispatcher.
+fn net_runner_missing(root: &Root, path: &str) -> Option<&'static str> {
+    let any = |ps: &[&str]| ps.iter().any(|p| root.exists(p));
+    if path.starts_with("/etc/network/") {
+        (!any(&["/sbin/ifup", "/usr/sbin/ifup", "/usr/bin/ifup"]) && !executable(root, "/etc/NetworkManager/dispatcher.d/01-ifupdown"))
+            .then_some("ifupdown isn't installed and NetworkManager doesn't hand its events to these folders here, so nothing runs this script")
+    } else if path.starts_with("/etc/NetworkManager/") {
+        (!any(&["/usr/sbin/NetworkManager", "/usr/bin/NetworkManager"])).then_some("NetworkManager isn't installed, so nothing runs this script")
+    } else if path.starts_with("/etc/networkd-dispatcher/") {
+        (!any(&["/usr/bin/networkd-dispatcher", "/usr/sbin/networkd-dispatcher"])).then_some("networkd-dispatcher isn't installed, so nothing runs this script")
+    } else {
+        None
+    }
 }
 
 /// cloud-init's per-boot, per-instance and per-once scripts, switched by the x bit.
@@ -546,14 +576,17 @@ pub(crate) fn sysv_items(root: &Root, v: &mut Vec<Item>) {
     if ["/usr/lib/systemd/system-generators/systemd-sysv-generator", "/lib/systemd/system-generators/systemd-sysv-generator"].iter().any(|g| root.exists(g)) {
         return; // SysV scripts become units and are listed with them
     }
-    for n in root.list("/etc/init.d") {
-        let p = format!("/etc/init.d/{n}");
+    // /etc/init.d, and RHEL's /etc/rc.d/init.d (which /etc/init.d links to there): each name once
+    let mut names: Vec<String> = SYSV_DIRS.iter().flat_map(|d| root.list(d)).collect();
+    names.sort();
+    names.dedup();
+    for n in names {
+        let Some(p) = sysv_script(root, &n) else { continue };
         // skip non-scripts, and scripts a native unit of the same name replaces
-        if n.starts_with('.') || n == "README" || n == "skeleton" || !executable(root, &p) || fragment(root, &format!("{n}.service")).is_some() {
+        if n.starts_with('.') || n == "README" || n == "skeleton" || n == "functions" || !executable(root, &p) || fragment(root, &format!("{n}.service")).is_some() {
             continue;
         }
-        let linked = (2..=5).any(|lvl| root.list(&format!("/etc/rc{lvl}.d")).iter().any(|f| f.starts_with('S') && f.get(3..) == Some(n.as_str())));
-        if !linked {
+        if !sysv_started(root, &n) {
             continue;
         }
         let mut it = Item::new(format!("sysv:{n}"), ItemKind::SysvScript, n.clone(), false);
@@ -732,10 +765,59 @@ mod tests {
         assert!(v.iter().any(|i| i.kind == ItemKind::Anacron && i.note.contains("cron.* folder")));
         let nh = get("nethook:/etc/network/if-up.d/route-fix");
         assert_eq!(plan_for(&nh, false).steps, vec![Step::Chmod { path: nh.path.clone(), mode: 0o644 }]);
+        // no ifup in this tree: switchable, but listed as run by nothing
+        assert!(nh.enabled && nh.state == "on, but nothing here runs it" && nh.note.contains("ifupdown isn't installed"));
         assert!(get("cloud:/var/lib/cloud/scripts/per-boot/hello").enabled);
         // no sysv generator in this tree: the linked script is reported as not running
         let s = get("sysv:legacy");
         assert!(!s.enabled && !s.changeable && s.state.contains("doesn't run"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Hook folders count as run only where their program is installed: ifup, or Debian's
+    /// NetworkManager bridge script, for ifupdown's; NetworkManager; networkd-dispatcher.
+    #[test]
+    fn network_hooks_need_their_runner() {
+        let root = tree("nethookrunner", &[("/etc/network/if-up.d/a", "#!/bin/sh\n"), ("/etc/NetworkManager/dispatcher.d/50-b", "#!/bin/sh\n"), ("/etc/networkd-dispatcher/routable.d/c", "#!/bin/sh\n")]);
+        for f in ["/etc/network/if-up.d/a", "/etc/NetworkManager/dispatcher.d/50-b", "/etc/networkd-dispatcher/routable.d/c"] {
+            root.chmod(f, 0o755).unwrap();
+        }
+        let states = |r: &Root| {
+            let mut v = Vec::new();
+            nethook_items(r, Family::Debian, &mut v);
+            v.iter().map(|i| (i.id.rsplit('/').next().unwrap_or("").to_string(), i.state.clone())).collect::<Vec<_>>()
+        };
+        assert!(states(&root).iter().all(|(_, s)| s == "on, but nothing here runs it"));
+        // NetworkManager installed: its own folder runs; Debian's bridge script also runs ifupdown's
+        root.write_atomic("/usr/sbin/NetworkManager", b"", 0o755, None).unwrap();
+        let st = states(&root);
+        assert_eq!(st.iter().find(|(n, _)| n == "50-b").unwrap().1, "on");
+        assert_eq!(st.iter().find(|(n, _)| n == "a").unwrap().1, "on, but nothing here runs it");
+        root.write_atomic("/etc/NetworkManager/dispatcher.d/01-ifupdown", b"#!/bin/sh\n", 0o755, None).unwrap();
+        assert_eq!(states(&root).iter().find(|(n, _)| n == "a").unwrap().1, "on");
+        root.write_atomic("/usr/bin/networkd-dispatcher", b"", 0o755, None).unwrap();
+        assert_eq!(states(&root).iter().find(|(n, _)| n == "c").unwrap().1, "on");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// RHEL keeps init scripts in /etc/rc.d/init.d with links in /etc/rc.d/rcN.d; on a systemd
+    /// without SysV support they're listed as not running, each once even where chkconfig's
+    /// /etc/init.d link shows the same directory again.
+    #[test]
+    fn sysv_scripts_in_rhel_paths() {
+        let root = tree("sysvrhelhooks", &[("/etc/rc.d/init.d/oldd", "#!/bin/sh\n"), ("/etc/rc.d/init.d/functions", "# sourced, not run\n"), ("/etc/rc.d/init.d/never", "#!/bin/sh\n")]);
+        for f in ["/etc/rc.d/init.d/oldd", "/etc/rc.d/init.d/functions", "/etc/rc.d/init.d/never"] {
+            root.chmod(f, 0o755).unwrap();
+        }
+        fs::create_dir_all(root.p("/etc/rc.d/rc3.d")).unwrap();
+        std::os::unix::fs::symlink("../init.d/oldd", root.p("/etc/rc.d/rc3.d/S90oldd")).unwrap();
+        std::os::unix::fs::symlink("../init.d/never", root.p("/etc/rc.d/rc3.d/K10never")).unwrap();
+        std::os::unix::fs::symlink("rc.d/init.d", root.p("/etc/init.d")).unwrap();
+        let mut v = Vec::new();
+        sysv_items(&root, &mut v);
+        let ids: Vec<&str> = v.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["sysv:oldd"]);
+        assert_eq!(v[0].path, "/etc/init.d/oldd");
         let _ = fs::remove_dir_all(&root.0);
     }
 }
