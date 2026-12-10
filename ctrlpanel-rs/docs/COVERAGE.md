@@ -99,6 +99,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | Restore default file contexts | Disk usage `r` | panel |
 | SELinux port labels | Security › Access control `P` | panel |
 | SELinux booleans | Security › Access control, `ctrlpanel mac bool` | panel, cli |
+| Rootkit detection (hidden processes, sockets, eBPF, ftrace hooks, trojaned binaries) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
 
 ## Still open
 

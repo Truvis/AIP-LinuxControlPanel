@@ -148,7 +148,7 @@ key("e", 3); shot("09-app-sshd-edit-preview")
 key("y", 6); shot("10-app-sshd-keep-or-roll-back")
 key("r", 6); shot("11-app-sshd-rolled-back")
 # Kernel: the first v goes from Overview to Modules, the second to Could load, the third to
-# Preload.
+# Rootkit scan.
 key("-", 3)
 key("v", 1); key("v", 3); shot("12-kernel-could-load")
 key("v", 6); shot("13-kernel-preload")

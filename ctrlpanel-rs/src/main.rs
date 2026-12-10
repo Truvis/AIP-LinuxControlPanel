@@ -110,6 +110,11 @@ USAGE
   ctrlpanel preload [--json]                  preload libraries, LD_PRELOAD and LD_AUDIT in settings and
                                               running programs, hidden processes (exit 2 on an alert)
   ctrlpanel preload off                       turn /etc/ld.so.preload off (rename it; rollback restores it)
+  ctrlpanel scan [deep] [--json]              rootkit scan: mounts over /proc/PID, sockets hidden from
+                                              /proc/net, eBPF and packet filters, ftrace hooks, known
+                                              files, hidden directory entries, taint, immutable files;
+                                              deep adds every PID and port probed and the system's tools,
+                                              libraries and PAM modules verified (exit 2 on an alert)
   ctrlpanel modules [--all] [--json]          module settings, problems, modprobe.d commands, modules that
                                               aren't from the kernel package (--all: every module; exit 2
                                               on an alert)
@@ -439,6 +444,7 @@ fn main() -> ExitCode {
         Some("profile") => profile_cmd(&d, rest, &o),
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
+        Some("scan") => scan_cmd(&d, rest, &o),
         Some("modules") => modules_cmd(&d, rest, &o),
         Some("apps") => apps_cmd(&d, rest, &o),
         Some("net") => net_cmd(&d, rest, &o),
@@ -1865,6 +1871,37 @@ fn print_hits(hits: &[sys::preload::Hit]) {
 /// Exit status 2 when any finding is an alert, so a monitoring job can act on it.
 fn alert_code(hits: &[&sys::preload::Hit]) -> ExitCode {
     if hits.iter().any(|h| h.level == sys::preload::Level::Alert) { ExitCode::from(2) } else { ExitCode::SUCCESS }
+}
+
+/// The rootkit scan (sys::rootscan): the quick checks, or `deep` with every PID and port
+/// probed and the system's files checked against their packages.
+fn scan_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    let deep = match rest.first().map(String::as_str) {
+        None => false,
+        Some("deep") => true,
+        Some(other) => {
+            eprintln!("unknown scan command {}; try `ctrlpanel scan` or `ctrlpanel scan deep`", util::sanitize(other));
+            return ExitCode::from(1);
+        }
+    };
+    let ctx = security::Ctx::system(d.family);
+    let r = if deep { sys::rootscan::deep(&ctx) } else { sys::rootscan::quick(&ctx) };
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+    } else {
+        for x in &r.ran {
+            println!("{}  {}", paint(&format!("{:<24}", x.check), "1"), paint(&x.summary, "2"));
+        }
+        println!();
+        if r.hits.is_empty() {
+            println!("nothing found");
+        }
+        print_hits(&r.hits);
+        if !util::is_root() {
+            eprintln!("run as root: most of these checks need it");
+        }
+    }
+    alert_code(&r.hits.iter().collect::<Vec<_>>())
 }
 
 /// List preload libraries, loader variables and hidden processes; `off` renames
