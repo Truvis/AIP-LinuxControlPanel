@@ -195,6 +195,8 @@ complete -c ctrlpanel -n '__ctrlpanel_cmd service limits' -a 'memory cpu tasks n
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fw add' -a 'allow deny reject limit'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab; or __ctrlpanel_at 1 fw; or __ctrlpanel_at 2 pkg search' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a preload -d 'Preload libraries, loader variables, hidden processes'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a troubleshoot -d 'What is wrong right now, worst first'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 troubleshoot; or __ctrlpanel_at 2 troubleshoot' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a scan -d 'Rootkit scan'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 scan' -a deep -d 'Every PID and port probed, packages verified'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 scan; or __ctrlpanel_at 2 scan deep' -l json -d 'JSON output'

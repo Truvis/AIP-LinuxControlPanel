@@ -39,6 +39,7 @@ terminal escape sequences before it is drawn.
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
+| ! | Troubleshoot | what is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups, oopses, memory errors, failed units with why, full or read-only file systems), then saturation (memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU throttling, file and thread limits), each with why it matters and where to look next; Right now: the USE grid (utilization, saturation, errors per resource) from 3 s of sampling | Enter goes to the view that narrows it down; `i` why; `r` check again |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
 Screenshots of every section are in [screenshots/](screenshots/) (taken in the Ubuntu 26.10 test
@@ -627,6 +628,33 @@ firewall's default policy (deny by default for incoming traffic, as NIST SP 800-
 546/udp, so the machine keeps its address) stay. It waits to be kept like any firewall change,
 and one rollback undoes the whole set. Where nothing filters incoming traffic yet, the preview
 says the rules change nothing until the firewall is on (`s` in Firewall).
+
+## Troubleshooting
+
+The Troubleshoot section (`!`), and `ctrlpanel troubleshoot`, answer "what is wrong right now"
+in the order two field guides give: errors first, then saturation, then utilization (Brendan
+Gregg's [USE method](https://www.brendangregg.com/usemethod.html) and Netflix's [Linux
+Performance Analysis in 60,000
+Milliseconds](https://netflixtechblog.com/linux-performance-analysis-in-60-000-milliseconds-accc10403c55)):
+errors and saturation are quick to interpret, utilization needs context. Each finding says why
+it matters and points at the view that narrows it down; Enter goes there.
+
+| Resource | Read from | Finding when |
+|---|---|---|
+| CPU | /proc/stat (procs_running sampled each second, per-CPU time), /proc/pressure/cpu | more runnable tasks than twice the CPUs; kernel time over 20%; steal over 10%; one CPU pegged while the rest idle; cpu some avg10 over 40% |
+| Memory | /proc/pressure/memory, /proc/vmstat, /proc/meminfo | memory full avg10 over 10% (critical at 60%, systemd-oomd's default kill point); swapping now (information on zram); OOM kills; under 10% available; swap over 90% used |
+| File systems | statvfs, /proc/self/mounts, /etc/fstab, the kernel log | over 90% of space or inodes on a writable disk file system; one fstab mounts read-write that is read-only, or one the kernel remounted read-only |
+| Disks | /proc/diskstats, /proc/pressure/io, the kernel log | over 60% busy or more than one request queued (with latency); io full avg10 over 10%; I/O errors; hung tasks |
+| Network | /proc/net/dev, /proc/net/snmp, /proc/net/netstat, conntrack | interface errors (drops as information); over 1% of TCP segments retransmitted; listen-queue overflows; UDP receive-buffer drops; conntrack over 80% |
+| Processes | /proc/sys/fs/file-nr, each process's fds against its "Max open files", threads against pid_max and threads-max, zombies by parent | over 80% of a limit; 20 or more zombies under one parent |
+| Services | `systemctl --failed` with Result=, cgroup v2 memory.events, pids.events, cpu.stat | a failed unit (with what its result means: oom-kill, core-dump, start-limit-hit...); an OOM kill in a service's cgroup; fork refused at TasksMax=; throttled in over 10% of CPU periods by CPUQuota= |
+| Kernel, hardware | /sys/kernel/oops_count, taint (D, L, M, W), EDAC, HardwareCorrupted, /sys/fs/pstore, the kernel log | oopses, lockups, machine checks, corrected and uncorrectable memory errors, crash records from before the last boot |
+| Time | adjtimex(2) | not synchronized after 15 minutes up |
+
+Rules of thumb that no source gives (most percentages above) say so in the finding. Without PSI
+(RHEL 8 and later build it in but leave it off) there is an Info finding pointing at `psi=1`.
+In a container, /proc shows much of the host's memory, CPU and pressure, and the kernel's
+checks belong to the host; the section says what it left out.
 
 ## Loader hijacks and kernel modules
 

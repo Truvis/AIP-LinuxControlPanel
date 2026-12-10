@@ -771,6 +771,16 @@ off by renaming it to
 rollback renames it back.
 Programs already running keep what they loaded.
 .TP
+.BR troubleshoot " [\fISECONDS\fP] [" \-\-json ]
+What is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups,
+oopses, memory errors, failed units, full or remounted read-only file systems), then saturation
+(memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU
+throttling, file and thread limits), each with why it matters and where to look next; then the
+USE grid (utilization, saturation and errors per resource), from a
+.IR SECONDS -long
+sample of the kernel's counters (default 3).
+Exits 2 when a finding is critical.
+.TP
 .BR scan " [" deep "] [" \-\-json ]
 The rootkit scan: cross-views that a kernel or eBPF rootkit filtering one view shows up in.
 Mounts over

@@ -47,6 +47,8 @@ mod users;
 mod tuning;
 // Docker and Podman containers, libvirt VMs.
 mod containers;
+// What is wrong right now, worst first, and where to look next.
+mod troubleshoot;
 
 use ratatui::text::{Line, Span};
 
@@ -71,6 +73,8 @@ pub const SECURITY: usize = 9;
 pub const TUNING: usize = 12;
 /// Containers' place in `all`.
 pub const CONTAINERS: usize = 13;
+/// Troubleshoot's place in `all`.
+pub const TROUBLESHOOT: usize = 14;
 
 /// The fixed sections, in the order of the section bar; the constants above must stay in step
 /// with it.
@@ -90,6 +94,7 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(cleanup::Cleanup::default()),
         Box::new(tuning::Tuning::default()),
         Box::new(containers::Containers::default()),
+        Box::new(troubleshoot::Troubleshoot::default()),
     ]
 }
 
