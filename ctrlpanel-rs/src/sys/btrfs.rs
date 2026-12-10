@@ -258,14 +258,7 @@ pub fn parse_ctime(s: &str) -> Option<u64> {
     let (d, y): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
     let t: Vec<i64> = time.split(':').filter_map(|x| x.parse().ok()).collect();
     let [hh, mm, ss] = t[..] else { return None };
-    // days from civil (Howard Hinnant's algorithm)
-    let (yy, mm2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let doy = (153 * mm2 + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
+    crate::util::epoch_of(y, m, d, hh, mm, ss)
 }
 
 /// `btrfs scrub status`.

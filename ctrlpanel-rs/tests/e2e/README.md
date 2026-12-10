@@ -37,6 +37,8 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with the OpenSSH server and client; chkconfig on Fedora and AlmaLinux) | `e2e-hooks.sh` (SysV scripts through update-rc.d or chkconfig, or listed as not run on systemd 262; motd scripts on Debian only; ld.so.preload with ldd on bash; network hooks without the program that runs them; the test removes only the files and folders it made) | 74; 74; 68; 68; 63 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with a cron daemon and the OpenSSH server) | `e2e-startup.sh` (Debian's ssh.socket handoff; Ubuntu 22.04's ssh.socket that conflicts with ssh.service; rc.local at `/etc/rc.d/rc.local` on Fedora and RHEL, and a lone `/etc/rc.local` there refused; lingering with systemd-logind masked, as the AlmaLinux image has it; crontabs in `/var/spool/cron` on Fedora, RHEL and Arch) | 120; 120; 84; 88; 76 |
 | Debian 12 nocloud (kernel 6.1.0-58, mdadm 4.2) and Fedora 44 Cloud (SELinux enforcing, mdadm 4.3) in QEMU with four blank 256 MiB disks (`CTRLPANEL_VM_DISKS=4x256M`, TCG) | `e2e-raid.sh` (software RAID on a raid1 made with mdadm: the list and the stor-md-* checks before and after each change; `raid conf` with the initrd rebuilt and carrying the ARRAY line on Debian, a new /etc/mdadm.conf labelled mdadm_conf_t on Fedora, each rolled back; a check started, stopped, both rolled back; a member out, the last copy refused, a check refused while degraded, the rollback re-adding it; ext4 and a member refused as new disks, a blank disk rebuilt in, a spare, a former member back; the monitor stopped and started by `raid monitor` (Fedora: writing the /etc/mdadm.conf its unit waits for; Debian: MAILADDR root when missing); the scheduled check, checkarray's AUTOCHECK on Debian, raid-check.timer on Fedora), `raid_ui.py` (Storage › RAID: c and s, x on a member, a with the blank disk offered and its name typed, i) | Debian 46, 14; Fedora 44 |
+| Fedora 44 Cloud (kernel 6.19.10, btrfs-progs 6.19.1) in QEMU with four blank 512 MiB disks (`CTRLPANEL_VM_DISKS=4x512M`, TCG) | `e2e-btrfs.sh` (btrfs on the system's root and a raid1 of the test disks: the list and the stor-btrfs-* checks before and after each change; a snapshot of / listed and rolled back; a scrub started, refused while running, cancelled, both rolled back; one copy damaged, repaired by a scrub, the counters found by stor-btrfs-errors and Troubleshooting, then reset; snapshots made, rolled back and deleted, a subvolume's deletion refused; a small file system filled until stor-btrfs-space fails, a balance with nothing unallocated failing and saying why, the space back once btrfs reclaims the emptied chunks; a device gone, mounted degraded), `btrfs_ui.py` (Storage › Btrfs: c and s with the row following the scrub by itself, n, x with a wrong name refused, b, i) | 41, 17 |
+| Debian 13 (systemd 257, restic 0.18.0, borgmatic 1.9.14, rsnapshot 1.5.1, cron 3.0pl1); Fedora 44 (systemd 259, restic 0.19.1, borgmatic 2.2.1, rsnapshot 1.5.1, cronie 1.7.2); AlmaLinux 8 (systemd 239, restic 0.18.1's upstream static build, cronie 1.5.2) (booted Docker containers, below) | `e2e-backups.sh` (a restic unit and timer: found with the timer off, turned on and rolled back, run (listed running, a second run refused), failing with a wrong password, still failing from the journal once systemd forgets the unit, passing again, stor-backup-health and Troubleshooting following; borgmatic's own units with a configuration: run, failing with a wrong passphrase, unconfigured; cron: a restic line run now through systemd-run, a line cron ran found in cron's log, a file cron skips (Debian: a dot in the name; cronie: executable), rsnapshot's newest snapshot as the last success, a remote repository making stor-backup-jobs pass; as a user, results needing root), `backups_ui.py` (Storage › Backups: t, r with the row going running then ok by itself, l, i, a failing run, t off) | Debian 40, 11; Fedora 40, 11; AlmaLinux 8 34 |
 | Debian 12 in QEMU (the nocloud image, kernel 6.1.0-58, TCG without KVM, driven by `qemu_vm.py`) | `e2e-modules.sh` (kernel modules on a real kernel: dependency trees, unloading with the modules that hold one, a wireguard interface and a program holding /dev/net/tun refusing it, several at once, blocking with what needs it, adding dummy with numdummies=3 now and at every boot, checked across a reboot), `modules_ui.py` (the same in the panel: the popup tree, Space marks, the add form) | 44 + 5 after the reboot, 9 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers; pyte from the distribution or pip) | `e2e-preload.sh` (loader hijacks; Docker's /dev/shm is noexec, so the library is planted in /var/tmp and a /dev/shm attempt must read as tried but not loaded), `e2e-interrupt.py` (kill -9, Ctrl-C and a second change during a slow step) | 26, 28 each |
 | AlmaLinux 9.9; Fedora 41 (booted Docker containers, with their mirrors) | `e2e-rhel-checks.sh` (crypto policy fix, also without update-crypto-policies; auditd not applicable in a container; grubby on synthetic boot entries: kernel parameters with exact and out-of-order rollbacks, repeated `console=`, the default entry, a menu timeout failing cleanly) | 26; 30 |
@@ -471,3 +473,44 @@ CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run raid 'python3 /work/raid_ui
 
 Installing mdadm on Debian rebuilds the initramfs, as does `raid conf` and its rollback: several
 minutes each without KVM.
+
+
+## Btrfs in QEMU
+
+`e2e-btrfs.sh` and `btrfs_ui.py` take the same four test disks, 512 MiB each (a raid1 of two
+256 MiB disks has too little room for the space tests), and format only those. Fedora's cloud
+image has btrfs-progs; pyte comes from `dnf download python3-pyte python3-wcwidth` in a fedora:44
+container, and the seed image is the one made for the SELinux tests above.
+
+```bash
+mkdir -p work && cp target/x86_64-unknown-linux-gnu/release/ctrlpanel tests/e2e/e2e-btrfs.sh tests/e2e/btrfs_ui.py work/
+CTRLPANEL_WORK=work CTRLPANEL_VM_DISKS=4x512M CTRLPANEL_VM_SEED=$PWD/seed.iso CTRLPANEL_VM_PASSWORD=ctrlpanel python3 tests/e2e/qemu_vm.py boot btr Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 2048
+CTRLPANEL_WORK=work CTRLPANEL_VM_PASSWORD=ctrlpanel python3 tests/e2e/qemu_vm.py run btr 'dnf -y install /work/*.rpm' 900
+CTRLPANEL_WORK=work CTRLPANEL_VM_PASSWORD=ctrlpanel python3 tests/e2e/qemu_vm.py run btr 'sh /work/e2e-btrfs.sh /work/ctrlpanel' 3400
+CTRLPANEL_WORK=work CTRLPANEL_VM_PASSWORD=ctrlpanel python3 tests/e2e/qemu_vm.py run btr 'python3 /work/btrfs_ui.py /work/ctrlpanel' 1400
+```
+
+## Backups in booted containers
+
+`e2e-backups.sh` and `backups_ui.py` need systemd running, restic, and for the rest of their
+sections borgmatic, rsnapshot and a cron daemon; every repository is local, under /srv. Fedora 44
+(systemd 259) refuses the cgroup v1 hierarchy Docker may give a container, so the container mounts
+its own cgroup2 first, as for Arch. Behind a TLS-inspecting proxy, give dnf the proxy's CA. EPEL 8
+no longer has restic: on AlmaLinux 8, restic's static release build (checked against its
+SHA256SUMS) goes in /usr/bin, and ctrlpanel is the glibc 2.17 build (`cargo zigbuild --target
+x86_64-unknown-linux-gnu.2.17`).
+
+```bash
+docker run -d --name bak-deb13 --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock -v "$PWD/work:/work" debian:13 \
+    sh -c 'apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv dbus restic borgbackup borgmatic cron rsnapshot rsync python3 python3-pyte procps; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
+docker run -d --name bak-fed44 --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock -v "$PWD/work:/work" fedora:44 \
+    sh -c 'dnf -y install systemd restic borgbackup borgmatic cronie rsnapshot rsync python3 python3-pyte procps-ng; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
+docker exec bak-deb13 sh /work/e2e-backups.sh /work/ctrlpanel
+docker exec bak-deb13 python3 /work/backups_ui.py /work/ctrlpanel
+```
+
+Each run names its restic unit afresh (the journal remembers a unit's runs, an earlier test's
+too). Two things the runs found about the tools themselves: restic 0.19 stops when a service has
+neither `$HOME` nor `$XDG_CACHE_HOME` (0.18 only warned), so the test unit sets
+`CacheDirectory=` and `RESTIC_CACHE_DIR`; and a `Persistent=true` timer's stamp file is written
+when the timer first starts, so its LastTriggerUSec is not proof of a run.

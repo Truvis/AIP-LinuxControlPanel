@@ -57,6 +57,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | autofs | Storage › Automount: `n` a new automount directory (an indirect map), `a` a share in it, `d` a direct mount, `x` remove, `s` start autofs; `ctrlpanel autofs` | panel, cli |
 | Software RAID (md) | Storage › RAID: arrays and members with their health, rebuild and check progress; `c`/`p`/`s` check, repair, stop; `x` take a member out; `a` add a disk; `w` record in mdadm.conf; `m` start the monitor; `S` check on a schedule; checks `stor-md-*`; `ctrlpanel raid` | panel, cli |
 | Btrfs | Storage › Btrfs: space as btrfs allocates it, device error counters, last scrub, snapshots; `c`/`s` scrub, `b` balance, `n` snapshot, `x` delete a snapshot, `z` reset counters; checks `stor-btrfs-*`; Troubleshooting; `ctrlpanel btrfs` | panel, cli |
+| Backups | Storage › Backups: jobs found in systemd and cron (restic, borg, borgmatic, rsnapshot, duplicity, rclone sync and more; snapshots and agents), last success and failure from the journal, schedule, destination and whether it is on this machine; `r` run now, `t` timer on/off, `l` log, `e` edit; checks `stor-backup-*`; Troubleshooting; `ctrlpanel backups` | panel, cli |
 | Diagnose and correct permission problems | Storage › Disk usage `i`, `p`, `o` | panel |
 
 ## Deploying and maintaining

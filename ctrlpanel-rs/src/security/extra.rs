@@ -1490,6 +1490,81 @@ pub fn btrfs_scrub_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engin
     Ok(plan)
 }
 
+// ------------------------------------------------------------------------------------ backups
+
+/// What `crate::sys::backups` looks for, for findings that found nothing.
+const BACKUP_LOOKED_FOR: &str = "looked for systemd timers and services and cron entries that run restic, borg, borgmatic, rsnapshot, duplicity, rdiff-backup, backupninja, rclone sync, kopia, btrbk, syncoid or proxmox-backup-client, or are named backup, and the bacula, bareos, UrBackup and Veeam agents";
+
+/// The backup jobs here. A container without jobs of its own is N/A: backing it up is the
+/// host's job, or its volumes'. One with jobs (a system container running restic, say) is
+/// judged as a machine is.
+fn backup_state(ctx: &Ctx) -> Result<crate::sys::backups::State, Finding> {
+    let st = crate::sys::backups::read(ctx);
+    if ctx.in_container && st.jobs.is_empty() {
+        return Err(Finding::na("a container with no backup job of its own: backing it up is the host's job, or its volumes'"));
+    }
+    Ok(st)
+}
+
+/// A job backs this machine up by itself to somewhere else: a backup tool's job (snapshots
+/// alone don't count) that is scheduled and configured, with a destination off this machine
+/// or one it doesn't name; or an agent a backup server drives. NIST SP 800-53 CP-9, and
+/// CP-9(3) for keeping the copy apart from the system.
+pub fn backup_jobs_detect(ctx: &Ctx, _: &Check) -> Finding {
+    use crate::sys::backups::Kind;
+    let st = match backup_state(ctx) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let backups: Vec<&crate::sys::backups::Job> = st.jobs.iter().filter(|j| j.kind != Kind::Snapshot).collect();
+    if backups.is_empty() {
+        let snaps: Vec<String> = st.jobs.iter().filter(|j| j.scheduled && !j.idle).map(|j| j.name.clone()).collect();
+        return if snaps.is_empty() {
+            Finding::warn(format!("no backup job found ({BACKUP_LOOKED_FOR}); if something else backs this machine up (a hypervisor, a backup server that pulls), accept this finding"))
+        } else {
+            Finding::warn(format!("only local snapshots ({}): they share the disk they protect", snaps.join(", ")))
+        };
+    }
+    let live: Vec<&&crate::sys::backups::Job> = backups.iter().filter(|j| j.scheduled && !j.idle).collect();
+    if live.is_empty() {
+        return Finding::warn("backup jobs exist, but none runs by itself").items(items(backups.iter().map(|j| format!("{}: {}", j.name, if j.idle { &j.note } else { &j.off })).collect()));
+    }
+    let listed = |v: &[&&crate::sys::backups::Job]| items(v.iter().map(|j| format!("{} ({}): {}", j.name, j.tool, j.where_to())).collect());
+    if live.iter().all(|j| j.stays_here()) {
+        return Finding::warn("every scheduled backup stays on this machine: a dead disk, theft or ransomware takes the copies too (unless that disk is taken elsewhere)").items(listed(&live));
+    }
+    Finding::pass(format!("{} scheduled backup job{}", live.len(), if live.len() == 1 { "" } else { "s" })).items(listed(&live))
+}
+
+/// The scheduled backup and snapshot jobs succeeded on their last run and aren't overdue
+/// (no success for two runs' time): from systemd's UNIT_SUCCESS and UNIT_FAILURE_RESULT
+/// journal messages (see `crate::sys::backups`). Jobs that do nothing for want of
+/// configuration, and stopped agents, count as overdue.
+pub fn backup_health_detect(ctx: &Ctx, _: &Check) -> Finding {
+    use crate::sys::backups::Health;
+    let st = match backup_state(ctx) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let jobs: Vec<&crate::sys::backups::Job> = st.jobs.iter().filter(|j| j.scheduled).collect();
+    if jobs.is_empty() {
+        return Finding::na("no scheduled backup job (see stor-backup-jobs)");
+    }
+    if st.systemd && !st.journal && jobs.iter().any(|j| !j.service.is_empty()) {
+        return Finding::info("a systemd job's results come from the journal, which needs root");
+    }
+    let now = crate::util::now_epoch();
+    let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    for j in jobs {
+        match j.health(now) {
+            (Health::Failing, why) => bad.push(format!("{}: {why}", j.name)),
+            (Health::Overdue | Health::Off, why) => warn.push(format!("{}: {why}", j.name)),
+            _ => {}
+        }
+    }
+    verdict(bad, warn, "backup jobs failed their last run", "backup jobs are overdue or do nothing", "every scheduled backup job's last run succeeded, on time")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

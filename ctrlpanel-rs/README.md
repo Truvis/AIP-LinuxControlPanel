@@ -31,7 +31,7 @@ terminal escape sequences before it is drawn.
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
 | 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
-| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps; RAID: md arrays, their members, rebuilds and checks, and what watches them; Btrfs: space as btrfs allocates it, device error counters, scrubs, snapshots | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition; start or stop an array's check, take a member out, add a disk, record the arrays in mdadm.conf, start mdadm's monitor; scrub or balance a btrfs file system, make or delete a read-only snapshot, reset its error counters. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
+| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps; RAID: md arrays, their members, rebuilds and checks, and what watches them; Btrfs: space as btrfs allocates it, device error counters, scrubs, snapshots; Backups: the backup jobs found (systemd timers, cron), their last success or failure, where they write, and whether they are overdue | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition; start or stop an array's check, take a member out, add a disk, record the arrays in mdadm.conf, start mdadm's monitor; scrub or balance a btrfs file system, make or delete a read-only snapshot, reset its error counters; run a backup job now, turn its timer on or off, read its log. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
 | 0 | Security | 146 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
@@ -267,6 +267,8 @@ ctrlpanel raid [--json]                     software RAID: md arrays, members, r
 ctrlpanel raid check|repair|idle MD | remove MD DEV | add MD DEV | conf | monitor | schedule
 ctrlpanel btrfs [--json]                    btrfs: space, device errors, scrubs, snapshots
 ctrlpanel btrfs scrub|scrub-cancel MOUNT | balance MOUNT [USAGE] | snapshot MOUNT NAME | delete SNAP | reset MOUNT
+ctrlpanel backups [--json]                  backup jobs: last success or failure, schedule, where to
+ctrlpanel backups run JOB | enable JOB | disable JOB
 ctrlpanel fw [--json]                       firewall rules added to ufw or firewalld, numbered
 ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]   wait to be kept, like every firewall change
 ctrlpanel fw delete N
@@ -685,6 +687,27 @@ its .snapshots folder (a rollback deletes it), `x` deletes a snapshot with its n
 first, once their cause is dealt with. The checks `stor-btrfs-errors`, `stor-btrfs-space` and
 `stor-btrfs-scrub` (monthly, as btrfs-scrub(8) recommends) report the same in the audit, and
 Troubleshooting flags a failing or missing device and space btrfs can't allocate.
+
+Storage › Backups answers what backs this machine up, when it last worked, and where the copies
+go. It finds jobs rather than asking for them: systemd services (with their timers) and cron
+entries that run restic, borg, borgmatic, rsnapshot, duplicity, rdiff-backup, backupninja,
+rclone sync, kopia, btrbk, syncoid or proxmox-backup-client, directly or from a script they run,
+or that are named backup; snapper and timeshift snapshots (listed as snapshots: they share the
+disk); and the bacula, bareos, UrBackup and Veeam agents a backup server drives. A systemd job's
+last success and failure come from the journal (systemd's UNIT_SUCCESS and UNIT_FAILURE_RESULT
+messages, which outlive a reboot and systemd 239 unloading a finished unit; a run its conditions
+skipped counts as neither). Cron keeps no result: a cron line shows its last start from cron's
+own log, and rsnapshot the time of its newest snapshot. Where each job writes is read from its
+command, environment and configuration (restic's repository, borgmatic's repositories,
+rsnapshot's snapshot_root, rclone's destination...) and placed: another machine, a network share,
+another file system here, or the file system / is on. A job is failing when its last run failed,
+overdue when it has had no success for two runs' time, and off when its timer isn't enabled, it
+has no configuration, or cron skips its file (Debian's cron skips /etc/cron.d names with a dot and
+group-writable files; cronie skips any file with more than 0644, an executable one too). `r` runs
+a job now (its service, or a cron line's command in a transient systemd-run service), `t` turns
+its timer on or off, `l` shows its log, `e` edits its unit or crontab. The checks
+`stor-backup-jobs` and `stor-backup-health` report the same in the audit, and Troubleshooting
+flags failing and overdue jobs.
 
 Network › Rules lists the rules added to ufw (`ufw show added`) or firewalld's default zone
 (ports, services, rich rules); `n` adds one (allow, deny, reject or limit; a port, a range or a
@@ -1140,6 +1163,8 @@ Details that matter:
 | `stor-btrfs-errors` | Btrfs devices have no recorded errors | high | guidance |  |  |  |  |  | btrfs-device(8) DEVICE STATS; /sys/fs/btrfs/UUID/devinfo/DEVID/error_stats (5.14); btrfs-scrub(8) exit status 3 |
 | `stor-btrfs-space` | Btrfs file systems have room for new chunks | medium | guidance |  |  |  |  |  | btrfs-progs troubleshooting index: ENOSPC; btrfs-balance(8) usage filters; btrfs-filesystem(8) usage |
 | `stor-btrfs-scrub` | Btrfs file systems are scrubbed monthly | low | auto, single |  |  |  |  |  | btrfs-scrub(8) |
+| `stor-backup-jobs` | A scheduled job backs this machine up elsewhere | medium | guidance |  |  |  |  |  | NIST SP 800-53 Rev. 5 CP-9 (System Backup), CP-9(3) (Separate Storage for Critical Information) |
+| `stor-backup-health` | Backup jobs succeed and run on time | high | guidance |  |  |  |  |  | NIST SP 800-53 Rev. 5 CP-9, CP-9(1) (Testing for Reliability and Integrity); systemd sd-messages.h |
 
 #### Boot
 
@@ -1214,7 +1239,7 @@ Details that matter:
 | `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
 | `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 
-153 checks.
+155 checks.
 
 ## Clean-up tasks
 

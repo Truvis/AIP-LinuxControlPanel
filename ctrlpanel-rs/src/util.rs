@@ -468,6 +468,18 @@ pub fn civil(epoch: u64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m, d, (rem / 3600) as u32, (rem % 3600 / 60) as u32, (rem % 60) as u32)
 }
 
+/// Seconds since 1970 of a UTC date and time (the inverse of [`civil`], days-from-civil from
+/// the same reference); None before 1970.
+pub fn epoch_of(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> Option<u64> {
+    let (yy, mm2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm2 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 /// ISO 8601 UTC timestamp, like 2026-11-24T18:00:00Z, for change records and JSON output.
 pub fn iso_utc(epoch: u64) -> String {
     let (y, mo, d, h, mi, s) = civil(epoch);

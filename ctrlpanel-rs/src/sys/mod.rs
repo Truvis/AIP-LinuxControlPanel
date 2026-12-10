@@ -24,6 +24,8 @@ pub mod firewall;
 pub mod manage;
 /// Software RAID (md arrays, mdadm).
 pub mod mdraid;
+/// Backups: the jobs found, their last success, whether they are due.
+pub mod backups;
 /// Btrfs: space, device errors, scrub, balance, snapshots.
 pub mod btrfs;
 // Kernel internals: version, command line, taint, security modules, lockdown.

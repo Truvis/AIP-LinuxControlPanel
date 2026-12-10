@@ -612,6 +612,23 @@ Delete a snapshot (one\-way). Subvolumes that aren't snapshots are refused.
 Reset the device error counters once their cause is dealt with (one\-way; the preview lists
 them).
 .TP
+.BR backups " [" list "] [" \-\-json ]
+The backup jobs found: systemd services (and their timers) and cron entries that run restic,
+borg, borgmatic, rsnapshot, duplicity, rdiff\-backup, backupninja, rclone sync, kopia, btrbk,
+syncoid or proxmox\-backup\-client, or are named backup; snapper and timeshift snapshots; the
+bacula, bareos, UrBackup and Veeam agents. For each: the schedule, the last success and
+failure (from systemd's journal messages for the unit; cron keeps no result, so for cron the
+last start from cron's log), the next run, where it writes and whether that is on this
+machine, and whether it is failing, overdue (no success for two runs' time) or off (a timer not
+enabled, a cron file cron skips for its name or mode, no configuration).
+.TP
+\fBbackups run\fP \fIJOB\fP
+Run a job now in the background: its service starts as its timer would start it; a cron line's
+command runs as its user in a transient service (systemd\-run), its output in the journal.
+.TP
+\fBbackups enable\fP|\fBdisable\fP \fIJOB\fP
+Turn a job's timer on (enable \-\-now) or off; a rollback turns it back.
+.TP
 .BR "fw status" " [" \-\-json ]
 Whether there is a firewall, judged from the loaded rules rather than from what is installed:
 incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed
