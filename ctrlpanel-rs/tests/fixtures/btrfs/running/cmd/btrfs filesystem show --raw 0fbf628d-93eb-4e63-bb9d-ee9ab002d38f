@@ -1,0 +1,4 @@
+Label: 'ctrltest'  uuid: 0fbf628d-93eb-4e63-bb9d-ee9ab002d38f
+	Total devices 2 FS bytes used 210141184
+	devid    1 size 536870912 used 514850816 path /dev/vdb
+	devid    2 size 536870912 used 514850816 path /dev/vdc

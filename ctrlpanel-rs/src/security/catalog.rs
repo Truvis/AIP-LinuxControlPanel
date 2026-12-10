@@ -629,6 +629,20 @@ pub fn all() -> Vec<Check> {
             "A periodic check reads every copy of every block, finding a disk's unreadable blocks while the other copies can still rewrite them. Debian's mdadm runs checkarray the first Sunday of the month (unless AUTOCHECK=false), Debian 13 mdcheck timers, the RHEL family raid-check.timer each Sunday (ENABLED=yes in /etc/sysconfig/raid-check).")
             .single()
             .refs(r("", "", "", "", "", "").also("md.rst sync_action check; Debian /etc/cron.d/mdadm (checkarray), mdcheck_start.timer; RHEL family raid-check.timer")),
+        // ------------------------------------------------------------------ btrfs
+        Check::new("stor-btrfs-errors", "Btrfs devices have no recorded errors", C::Mounts, High,
+            Custom { detect: crate::security::extra::btrfs_errors_detect, fix: None },
+            "Btrfs counts each device's read, write and flush errors (the disk failing) and the corrupted blocks it found by checksum, and keeps the counts across mounts. A missing device or errors a scrub couldn't repair mean data at risk. Storage › Btrfs shows them by device; once the cause is dealt with (a disk replaced, a scrub that repaired everything), z resets them so that new errors show.")
+            .refs(r("", "", "", "", "", "").also("btrfs-device(8) DEVICE STATS; /sys/fs/btrfs/UUID/devinfo/DEVID/error_stats (5.14); btrfs-scrub(8) exit status 3")),
+        Check::new("stor-btrfs-space", "Btrfs file systems have room for new chunks", C::Mounts, Medium,
+            Custom { detect: crate::security::extra::btrfs_space_detect, fix: None },
+            "Btrfs allocates space to data and metadata in chunks. With metadata nearly full and nothing left unallocated, writes fail with \"No space left on device\" while df still shows space; a balance needs unallocated space to work in. Rules of thumb: metadata 90% or data 95% used with under 1 GiB (or a tenth of a small file system) unallocated; on 16 GiB and more, half-empty data chunks with little unallocated.")
+            .refs(r("", "", "", "", "", "").also("btrfs-progs troubleshooting index: ENOSPC; btrfs-balance(8) usage filters; btrfs-filesystem(8) usage")),
+        Check::new("stor-btrfs-scrub", "Btrfs file systems are scrubbed monthly", C::Mounts, Low,
+            Custom { detect: crate::security::extra::btrfs_scrub_detect, fix: Some(crate::security::extra::btrfs_scrub_fix) },
+            "A scrub reads every block and checks its checksum, repairing a bad copy from a good one where the profile keeps two. Bad blocks are otherwise found only when read, possibly after the other copy is gone. btrfs-scrub(8): the recommended period is a month. The fix starts a scrub now on each file system that is due.")
+            .single()
+            .refs(r("", "", "", "", "", "").also("btrfs-scrub(8)")),
         // ------------------------------------------------------------------ boot
         Check::new("boot-grub-password", "Boot loader password", C::Boot, High,
             Custom { detect: grub_pw_detect, fix: None },

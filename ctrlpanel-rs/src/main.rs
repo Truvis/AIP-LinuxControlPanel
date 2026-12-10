@@ -226,6 +226,17 @@ USAGE
   ctrlpanel raid monitor                      start mdadm's monitor, with the configuration it needs
   ctrlpanel raid schedule                     check the arrays on a schedule (checkarray, mdcheck or
                                               raid-check, as the package provides)
+  ctrlpanel btrfs [--json]                    btrfs file systems: space as btrfs allocates it (data,
+                                              metadata, unallocated), device error counters, the last
+                                              scrub, a balance running, subvolumes and snapshots
+  ctrlpanel btrfs scrub|scrub-cancel MOUNT    start a scrub in the background, or cancel the one running
+  ctrlpanel btrfs balance MOUNT [USAGE]       relocate the data chunks up to USAGE% used (default 50; 0
+                                              frees empty ones), giving their space back (one-way)
+  ctrlpanel btrfs snapshot MOUNT NAME         a read-only snapshot of the subvolume at MOUNT, as
+                                              MOUNT/.snapshots/NAME; rollback deletes it
+  ctrlpanel btrfs delete SNAPSHOT             delete a snapshot (one-way; subvolumes are refused)
+  ctrlpanel btrfs reset MOUNT                 reset the device error counters once their cause is dealt
+                                              with (one-way)
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -492,6 +503,7 @@ fn main() -> ExitCode {
         Some("flatpak") => flatpak_cmd(&d, rest, &o),
         Some("autofs") => autofs_cmd(&d, rest, &o),
         Some("raid") => raid_cmd(&d, rest, &o),
+        Some("btrfs") => btrfs_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
@@ -1386,6 +1398,87 @@ fn raid_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         Some("schedule") if rest.len() == 1 => mdraid::scrub_plan(&ctx, &st),
         Some(v @ ("check" | "repair" | "idle" | "remove" | "add" | "conf" | "monitor" | "schedule")) => Err(format!("wrong arguments for raid {v}; see `ctrlpanel --help`")),
         Some(other) => Err(format!("unknown raid command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    };
+    plan_or_fail(plan, o)
+}
+
+/// The btrfs subcommands: list, scrub, scrub-cancel, balance, snapshot, delete and reset.
+fn btrfs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::btrfs;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let st = btrfs::read(&ctx);
+    let verb = rest.first().map(String::as_str);
+    let arg = |i: usize| rest.get(i).map(String::as_str).unwrap_or("");
+    if !matches!(verb, None | Some("list")) && !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel btrfs {} needs root (try --dry-run to preview)", util::sanitize(verb.unwrap_or(""))));
+    }
+    if !st.installed && !matches!(verb, None | Some("list")) {
+        return fail("the btrfs command isn't installed (ctrlpanel pkg install btrfs-progs)".into());
+    }
+    let plan = match verb {
+        None | Some("list") => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if st.filesystems.is_empty() {
+                println!("no mounted btrfs file system");
+                return ExitCode::SUCCESS;
+            }
+            let now = util::now_epoch();
+            for f in &st.filesystems {
+                let errs = f.errors();
+                let space = f.space_trouble();
+                let (word, color) = match (&errs.is_empty(), &space) {
+                    (false, _) => ("errors", "31"),
+                    (true, Some((true, _))) => ("full", "31"),
+                    (true, Some((false, _))) => ("check space", "33"),
+                    _ => ("ok", "32"),
+                };
+                println!("{} {:<12} {}  {}", paint(&format!("{word:<11}"), color), f.name(), f.mounts.iter().map(|(m, s)| format!("{m} ({s})")).collect::<Vec<_>>().join(", "), f.uuid);
+                println!("  size {}  unallocated {}  data {} of {} ({:.0}%)  metadata {} of {} ({:.0}%)", util::fmt_bytes(f.size), util::fmt_bytes(f.unallocated), util::fmt_bytes(f.data.used), util::fmt_bytes(f.data.total), f.data.fill() * 100.0, util::fmt_bytes(f.metadata.used), util::fmt_bytes(f.metadata.total), f.metadata.fill() * 100.0);
+                if let Some((_, what)) = &space {
+                    println!("  {}", paint(what, color));
+                }
+                for dv in &f.devices {
+                    let bad: Vec<String> = dv.errors.iter().filter(|e| e.1 > 0).map(|(k, n)| format!("{k} {n}")).collect();
+                    println!("  device {} {:<14} {}{}", dv.devid, if dv.path.is_empty() { "?" } else { &dv.path }, util::fmt_bytes(dv.size), if dv.missing { paint("  MISSING", "31") } else if bad.is_empty() { String::new() } else { paint(&format!("  {}", bad.join(", ")), "31") });
+                }
+                let scrub = match f.scrub.status.as_str() {
+                    "" => "unknown (needs root)".to_string(),
+                    "never" => "never scrubbed".to_string(),
+                    "running" => format!("running, {:.1}%", f.scrub.percent.unwrap_or(0.0)),
+                    s => format!("{s} {}{}: {}", f.scrub.started, f.scrub_age_days(now).map(|d| format!(" ({d} days ago)")).unwrap_or_default(), f.scrub.summary),
+                };
+                println!("  scrub {scrub}");
+                if !f.balance.is_empty() {
+                    println!("  {}", f.balance);
+                }
+                for s in f.subvols.iter().filter(|s| s.snapshot) {
+                    println!("  snapshot {}{}{}", if s.at.is_empty() { &s.path } else { &s.at }, if s.readonly { " (read-only)" } else { "" }, if s.created.is_empty() { String::new() } else { format!("  {}", s.created) });
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        Some(v @ ("scrub" | "scrub-cancel")) if rest.len() == 2 => btrfs::find(&st, arg(1)).and_then(|f| btrfs::scrub_plan(f, v == "scrub")),
+        Some("balance") if rest.len() <= 3 && rest.len() >= 2 => match arg(2) {
+            "" => btrfs::find(&st, arg(1)).and_then(|f| btrfs::balance_plan(f, 50)),
+            u => u.trim_end_matches('%').parse::<u32>().map_err(|_| format!("USAGE: a percentage, not {}", util::sanitize(u))).and_then(|n| btrfs::find(&st, arg(1)).and_then(|f| btrfs::balance_plan(f, n))),
+        },
+        Some("snapshot") if rest.len() == 3 => btrfs::find(&st, arg(1)).and_then(|f| btrfs::snapshot_plan(f, arg(1), arg(2))),
+        Some("delete") if rest.len() == 2 => st
+            .filesystems
+            .iter()
+            .find(|f| f.subvols.iter().any(|s| s.at == arg(1)))
+            .ok_or_else(|| format!("{} isn't a snapshot of a mounted btrfs file system (`ctrlpanel btrfs` lists them)", util::sanitize(arg(1))))
+            .and_then(|f| btrfs::delete_plan(f, arg(1))),
+        Some("reset") if rest.len() == 2 => btrfs::find(&st, arg(1)).and_then(btrfs::reset_plan),
+        Some(v @ ("scrub" | "scrub-cancel" | "balance" | "snapshot" | "delete" | "reset")) => Err(format!("wrong arguments for btrfs {v}; see `ctrlpanel --help`")),
+        Some(other) => Err(format!("unknown btrfs command {}; see `ctrlpanel --help`", util::sanitize(other))),
     };
     plan_or_fail(plan, o)
 }
