@@ -18,6 +18,8 @@ pass=0 fail=0 skip=0
 ok() { pass=$((pass + 1)); echo "  ok    $1"; }
 bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
 check() { d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+# byte for byte (minimal RHEL images have no cmp)
+same() { [ "$(sha256sum < "$1")" = "$(sha256sum < "$2")" ]; }
 section() { echo; echo "== $1"; }
 dump() { automount -m 2>/dev/null; }
 umask 022
@@ -66,7 +68,7 @@ cp /etc/auto.shares /tmp/shares.before
 "$CP" autofs remove /shares data --yes >/tmp/a11 2>&1
 check "a share removed" sh -c "! grep -q '^data ' /etc/auto.shares && grep -q '^projects ' /etc/auto.shares"
 "$CP" rollback latest --yes >/tmp/a12 2>&1
-check "rollback: the map is back byte for byte" cmp -s /etc/auto.shares /tmp/shares.before
+check "rollback: the map is back byte for byte" same /etc/auto.shares /tmp/shares.before
 "$CP" autofs remove /shares --yes >/tmp/a13 2>&1
 check "a mount point with shares: its line goes, the map stays" sh -c "[ ! -e /etc/auto.master.d/shares.autofs ] && [ -e /etc/auto.shares ] && ! automount -m | grep -qx 'Mount point: /shares'"
 "$CP" rollback latest --yes >/tmp/a14 2>&1
