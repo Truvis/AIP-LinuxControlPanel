@@ -38,6 +38,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | seven Docker containers with NET_ADMIN: Debian 12 (nothing; nftables default; hand-written nftables), Arch, Ubuntu 22.04 (iptables; ufw), Fedora 41 (firewalld, no systemd) | `firewall_matrix.py BINARY` (from ctrlpanel-rs/; `EXTRA_CA=` for a TLS proxy in front of the mirrors), rule sets included | 63 |
 | Debian 12 + autofs 5.1.8; Fedora 41 + autofs 5.1.9; AlmaLinux 9.9 + autofs 5.1.7; Ubuntu 22.04 + autofs 5.1.8 (booted Docker containers; Arch has autofs only in the AUR) | `e2e-autofs.sh` (master map, indirect and direct maps, rollbacks, warnings; on a kernel without autofs the two mount-on-use checks are skipped) | 27 each |
 | Fedora 41 + flatpak 1.16.1, ostree (booted Docker container) | `e2e-flatpak.sh` (remotes, apps, runtimes, rollbacks, against a local repository it builds) | 24 |
+| Fedora 44 Cloud in QEMU (SELinux enforcing, kernel 6.19.10; TCG, `qemu_vm.py` with a cloud-init seed); Debian 12 nocloud in QEMU (AppArmor 3.0.8, kernel 6.1.0-58) | `e2e-selinux.sh` (file-context rules added, changed and removed with the files relabelled, each rolled back in order; a directory-only rule; permissive domains; disabling a policy module; installing a CIL module, removing it and the rollback that installs the saved copy; port labels; an LSM order without selinux refused), `e2e-apparmor.sh` (disable and enable a packaged profile, the rollback restoring complain mode; a new complain-mode profile confining a program; a broken edit undone by apparmor_parser -Q, a good one loaded; local/ overrides; lsm= without tomoyo across a reboot, then removed across another), `mac_ui.py` (every page in the panel) | Fedora 52, 13; Debian 41 + 6 + 2 after the reboots, 10 |
 | Fedora 41 + NetworkManager 1.50; Ubuntu 22.04 + netplan.io, network-manager 1.36; Debian 12 + ifupdown; Debian 12 + ifupdown2 (booted Docker containers) | `e2e-net6.sh` (IPv6: auto, static, off, through each tool) | 14; 14, 15, 12; 16; 16 (on a kernel without IPv6: 10 address checks skipped) |
 | AlmaLinux 9.9, systemd 252 | `e2e-alma.sh`, `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` (the RPM database) | 55, 28, 22, 6 |
 | AlmaLinux 10.3, systemd 257 | `e2e-alma.sh` (no su in the image: the PAM checks are skipped), `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` | 50, 28, 22, 6 |
@@ -324,6 +325,42 @@ In fish the commands are the same, except the `for` loops (`for d in noble stonk
 ...; end`), `$(...)`, which is `(...)` there, `${spec%%:*}` (use `string split -f1 : $spec`),
 `export GNUPGHOME=...` (`set -gx GNUPGHOME (mktemp -d)`), and the heredoc above, which you write as
 a file and `sudo cp` into place.
+
+## SELinux, AppArmor and LSMs in QEMU
+
+A container can't load an SELinux policy or AppArmor profiles of its own, and shares its host's
+LSMs, so these run in VMs driven by `qemu_vm.py` (TCG is enough; every semanage or semodule change
+rebuilds the policy, about a minute each without KVM). Fedora Cloud needs a cloud-init seed that
+sets a root password; Debian's nocloud image logs root in without one.
+
+```bash
+sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils
+curl -LO https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.qcow2
+curl -LO https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2
+printf '#cloud-config\ndisable_root: false\nchpasswd:\n  expire: false\n  users:\n    - name: root\n      password: ctrlpanel\n      type: text\nssh_pwauth: false\n' > user-data
+printf 'instance-id: fed44\nlocal-hostname: fed44\n' > meta-data && cloud-localds seed.iso user-data meta-data
+mkdir -p work && cp target/x86_64-unknown-linux-gnu/release/ctrlpanel tests/e2e/e2e-selinux.sh tests/e2e/e2e-apparmor.sh tests/e2e/mac_ui.py work/
+```
+
+```bash
+export CTRLPANEL_WORK=work
+CTRLPANEL_VM_SEED=$PWD/seed.iso CTRLPANEL_VM_PASSWORD=ctrlpanel python3 tests/e2e/qemu_vm.py boot fed44 Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 3072
+CTRLPANEL_VM_PASSWORD=ctrlpanel python3 tests/e2e/qemu_vm.py run fed44 'sh /work/e2e-selinux.sh /work/ctrlpanel' 2900
+CTRLPANEL_VM_PASSWORD=ctrlpanel python3 tests/e2e/qemu_vm.py run fed44 'python3 /work/mac_ui.py' 900
+```
+
+```bash
+python3 tests/e2e/qemu_vm.py boot deb12 debian-12-nocloud-amd64.qcow2 3072
+python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-apparmor.sh /work/ctrlpanel 1' 1400
+python3 tests/e2e/qemu_vm.py reboot deb12
+python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-apparmor.sh /work/ctrlpanel 2' 600
+python3 tests/e2e/qemu_vm.py reboot deb12
+python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-apparmor.sh /work/ctrlpanel 3' 600
+python3 tests/e2e/qemu_vm.py run deb12 'python3 /work/mac_ui.py' 900
+```
+
+`mac_ui.py` needs pyte in the guest (`dnf install python3-pyte`, `apt-get install python3-pyte`;
+behind a TLS-inspecting proxy, install its CA in the guest first).
 
 ## Test setups worth knowing
 

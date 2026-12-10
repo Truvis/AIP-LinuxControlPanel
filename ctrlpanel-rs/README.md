@@ -34,7 +34,7 @@ terminal escape sequences before it is drawn.
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
-| 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
+| 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
@@ -223,7 +223,8 @@ ctrlpanel pkg repo on|off ID                turn one on or off; a third-party on
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
 ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
 ctrlpanel ca trust|untrust FILE             the system CA trust store
-ctrlpanel mac [bool|mode|profile ...]       SELinux booleans and mode, AppArmor profiles
+ctrlpanel mac [bool|mode|profile|new-profile|port|fcontext|permissive|module|lsm ...]
+                                             SELinux, AppArmor and the LSM order
 ctrlpanel swap add PATH SIZE; lv grow VG/LV SIZE   a swap file; grow a logical volume
 ctrlpanel container [start|stop|restart|policy|rm NAME]   containers and VMs
 ctrlpanel power reboot|poweroff [now|+MIN|HH:MM] [MESSAGE]; power cancel
@@ -416,8 +417,16 @@ Volumes and swap: `P` a physical volume from an empty device, `g` a volume group
 for one, `l` a logical volume, `x` removes a logical volume nothing uses (after its name is
 typed: one-way), an empty group or an unused physical volume. In Packages, `l` installs a
 package file. In Startup › Scheduled, a new job can run once at a date and time. In Security ›
-Access control, `P` shows SELinux's port labels: `n` labels a port for a type, `x` removes a
-local label.
+Access control, SELinux has pages for its booleans (`B`), port labels (`P`: `n` labels a port,
+`x` removes a local label), file contexts (`F`: `n` adds a local rule, `e` changes its type, `x`
+removes it, each relabelling the files with `restorecon`), permissive domains (`D`: `n`, `x`),
+policy modules (`M`: Enter enables or disables, `i` installs a .cil or .pp at priority 400, `x`
+removes a local one after saving it for the rollback) and the LSMs (`L`). AppArmor's profiles
+take `c` complain, `e` enforce, `d` disable or enable, `E` edit the profile (checked with
+`apparmor_parser -Q`, then loaded), `o` its `local/` overrides, `n` a new profile in complain
+mode and `x` removes one ctrlpanel made. The LSMs page shows the active security modules and the
+kernel's built-in order; Enter sets `lsm=` (refusing an order that drops the SELinux or
+AppArmor in use) and `x` removes it.
 A process opens the same popup wherever it is listed (Processes' three tabs, Network › Traffic
 and Processes, an app's Processes; Enter or a double click): its signs, network use, chain of
 parents, storage I/O, internals, scheduling and limits and raw /proc files, with one set of
