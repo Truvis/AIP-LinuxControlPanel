@@ -22,7 +22,7 @@
 
 use serde::Serialize;
 
-use crate::engine::{Plan, Step};
+use crate::engine::{owned, Plan, Step};
 use crate::security::Ctx;
 
 /// Space for one block group type (data, metadata, system).
@@ -404,6 +404,16 @@ pub fn find<'a>(st: &'a State, which: &str) -> Result<&'a Fs, String> {
         .ok_or_else(|| format!("no mounted btrfs file system at {which} ({})", if st.filesystems.is_empty() { "there are none".to_string() } else { st.filesystems.iter().map(|f| f.mount().to_string()).collect::<Vec<_>>().join(", ") }))
 }
 
+/// `argv` for a btrfs command that goes on in a background process of its own (`scrub start`,
+/// `scrub resume`, `balance start --bg`): run with its output in a temporary file, printed once
+/// it returns. That process would otherwise inherit the pipes ctrlpanel reads to the end, so the
+/// step would last as long as the scrub or the balance. The arguments go to sh as arguments.
+pub fn detached(argv: &[&str]) -> Vec<String> {
+    let mut v = owned(&["sh", "-c", "f=$(mktemp) || exit 1; \"$@\" </dev/null >\"$f\" 2>&1; rc=$?; cat \"$f\"; rm -f \"$f\"; exit $rc", "sh"]);
+    v.extend(argv.iter().map(|a| a.to_string()));
+    v
+}
+
 /// The plan that starts a scrub of `fs` in the background (a rollback cancels it), or cancels
 /// the one running (a rollback resumes it).
 pub fn scrub_plan(fs: &Fs, start: bool) -> Result<Plan, String> {
@@ -416,7 +426,7 @@ pub fn scrub_plan(fs: &Fs, start: bool) -> Result<Plan, String> {
         if running {
             return Err(format!("{} is being scrubbed already ({:.0}%)", fs.name(), fs.scrub.percent.unwrap_or(0.0)));
         }
-        let mut p = Plan::new(format!("Scrub {} ({m})", fs.name()), "storage").step(Step::run_undo(&["btrfs", "scrub", "start", m], &["btrfs", "scrub", "cancel", m]));
+        let mut p = Plan::new(format!("Scrub {} ({m})", fs.name()), "storage").step(Step::Run { argv: detached(&["btrfs", "scrub", "start", m]), undo: Some(owned(&["btrfs", "scrub", "cancel", m])) });
         p.notes.push(format!("reads every block of {} and checks its checksum; a bad copy is rewritten from a good one where the profile keeps two (DUP, RAID1...)", crate::util::fmt_bytes(fs.data.used + fs.metadata.used)));
         p.notes.push("runs in the background at low I/O priority; Storage › Btrfs shows how far it is".into());
         Ok(p)
@@ -424,7 +434,7 @@ pub fn scrub_plan(fs: &Fs, start: bool) -> Result<Plan, String> {
         if !running {
             return Err(format!("no scrub runs on {}", fs.name()));
         }
-        Ok(Plan::new(format!("Cancel the scrub of {} ({m})", fs.name()), "storage").step(Step::run_undo(&["btrfs", "scrub", "cancel", m], &["btrfs", "scrub", "resume", m])).note("its progress is kept: a rollback (btrfs scrub resume) carries on from there"))
+        Ok(Plan::new(format!("Cancel the scrub of {} ({m})", fs.name()), "storage").step(Step::Run { argv: owned(&["btrfs", "scrub", "cancel", m]), undo: Some(detached(&["btrfs", "scrub", "resume", m])) }).note("its progress is kept: a rollback (btrfs scrub resume) carries on from there"))
     }
 }
 
@@ -443,7 +453,7 @@ pub fn balance_plan(fs: &Fs, usage: u32) -> Result<Plan, String> {
         return Err("Usage: a percentage, 0 to 100".into());
     }
     let filter = format!("-dusage={usage}");
-    let mut p = Plan::new(format!("Balance {} ({m}): data chunks up to {usage}% used", fs.name()), "storage").step(Step::run(&["btrfs", "balance", "start", "--bg", &filter, m]));
+    let mut p = Plan::new(format!("Balance {} ({m}): data chunks up to {usage}% used", fs.name()), "storage").step(Step::Run { argv: detached(&["btrfs", "balance", "start", "--bg", &filter, m]), undo: None });
     p.notes.push(if usage == 0 { "frees the data chunks with nothing in them; needs no work space (btrfs-balance(8))".to_string() } else { format!("moves what the data chunks up to {usage}% used hold into others, giving their space back as unallocated: room for new metadata chunks, and for later balances") });
     p.notes.push(format!("needs unallocated space to work in ({} here); if it fails for ENOSPC, try 0 first", crate::util::fmt_bytes(fs.unallocated)));
     p.notes.push("one-way: relocated chunks aren't moved back (no data changes); it runs in the background and can take long on a big file system".into());
@@ -615,12 +625,13 @@ mod tests {
     fn scrub_plans() {
         let st = read(&fixture("errors", &[], &[]));
         let root = &st.filesystems[0];
-        assert_eq!(scrub_plan(root, true).unwrap().steps, vec![Step::run_undo(&["btrfs", "scrub", "start", "/"], &["btrfs", "scrub", "cancel", "/"])]);
+        assert_eq!(scrub_plan(root, true).unwrap().steps, vec![Step::Run { argv: detached(&["btrfs", "scrub", "start", "/"]), undo: Some(owned(&["btrfs", "scrub", "cancel", "/"])) }]);
+        assert_eq!(detached(&["btrfs", "scrub", "start", "/"])[4..], ["btrfs", "scrub", "start", "/"], "the command goes to sh as arguments");
         assert!(scrub_plan(root, false).unwrap_err().contains("no scrub runs"));
         let st = read(&fixture("running", &[], &[]));
         let b = st.filesystems.iter().find(|f| f.label == "ctrltest").unwrap();
         assert!(scrub_plan(b, true).unwrap_err().contains("being scrubbed already (53%)"));
-        assert_eq!(scrub_plan(b, false).unwrap().steps, vec![Step::run_undo(&["btrfs", "scrub", "cancel", "/mnt/b"], &["btrfs", "scrub", "resume", "/mnt/b"])]);
+        assert_eq!(scrub_plan(b, false).unwrap().steps, vec![Step::Run { argv: owned(&["btrfs", "scrub", "cancel", "/mnt/b"]), undo: Some(detached(&["btrfs", "scrub", "resume", "/mnt/b"])) }]);
     }
 
     /// Balance, snapshots, deletion and the counters' reset: what each runs, and what is
@@ -629,7 +640,7 @@ mod tests {
     fn plans() {
         let st = read(&fixture("snapshots", &[], &[]));
         let b = st.filesystems.iter().find(|f| f.label == "ctrltest").unwrap();
-        assert_eq!(balance_plan(b, 50).unwrap().steps, vec![Step::run(&["btrfs", "balance", "start", "--bg", "-dusage=50", "/mnt/b"])]);
+        assert_eq!(balance_plan(b, 50).unwrap().steps, vec![Step::Run { argv: detached(&["btrfs", "balance", "start", "--bg", "-dusage=50", "/mnt/b"]), undo: None }]);
         assert!(balance_plan(b, 0).unwrap().notes[0].contains("needs no work space"));
         assert!(balance_plan(b, 101).is_err());
         let mut busy = b.clone();
@@ -678,7 +689,7 @@ mod tests {
         assert_eq!(s.status, Status::Warn);
         assert!(s.items.join(" ").contains("fedora (/): never scrubbed"), "{:?}", s.items);
         let p = extra::btrfs_scrub_fix(&ctx, &c("stor-btrfs-scrub"), &s).unwrap();
-        assert!(p.steps.contains(&Step::run_undo(&["btrfs", "scrub", "start", "/"], &["btrfs", "scrub", "cancel", "/"])), "{:?}", p.steps);
+        assert!(p.steps.contains(&Step::Run { argv: detached(&["btrfs", "scrub", "start", "/"]), undo: Some(owned(&["btrfs", "scrub", "cancel", "/"])) }), "{:?}", p.steps);
         let full = fixture("full", &[], &[]);
         assert_eq!(extra::btrfs_space_detect(&full, &c("stor-btrfs-space")).status, Status::Fail);
         assert!(tb(&full).iter().any(|x| x.sev == Sev::Critical && x.what.contains("full: data 100% used")));
