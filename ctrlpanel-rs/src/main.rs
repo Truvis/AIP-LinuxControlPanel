@@ -169,6 +169,18 @@ USAGE
                                               balance-tlb or balance-alb; link monitoring every 100 ms)
   ctrlpanel net up|down IFACE                 bring it up or down the way its tool does
 
+  ctrlpanel netdisk [--json]                  network block devices: NBD devices (nbd-client) and
+                                              iSCSI targets (iscsiadm), their disks and mounts
+  ctrlpanel netdisk nbd connect HOST EXPORT [port N] [device nbdN] [noboot]
+                                              connect an NBD export as /dev/nbdN (kept in /etc/nbdtab,
+                                              connected at boot unless noboot)
+  ctrlpanel netdisk nbd disconnect DEVICE     disconnect it and take it out of /etc/nbdtab
+  ctrlpanel netdisk iscsi discover PORTAL     the targets a portal offers (nothing saved)
+  ctrlpanel netdisk iscsi login PORTAL TARGET [noboot]
+                                              log in to a target (node.startup automatic unless noboot)
+  ctrlpanel netdisk iscsi logout TARGET       log out of a target and forget it
+  ctrlpanel netdisk boot DEVICE|TARGET on|off connect (log in) at boot, or not
+
   ctrlpanel ldap [--json]                     where accounts come from (nsswitch.conf), SSSD's domains and
                                               how they reach their server, the PAM wiring, nslcd
   ctrlpanel ldap join SERVER BASE [tls starttls|ldaps|none] [ca FILE] [name NAME] [nohome] [nocache]
@@ -538,6 +550,7 @@ fn main() -> ExitCode {
         Some("apps") => apps_cmd(&d, rest, &o),
         Some("net") => net_cmd(&d, rest, &o),
         Some("ldap") => ldap_cmd(&d, rest, &o),
+        Some("netdisk") => netdisk_cmd(&d, rest, &o),
         Some("flatpak") => flatpak_cmd(&d, rest, &o),
         Some("autofs") => autofs_cmd(&d, rest, &o),
         Some("raid") => raid_cmd(&d, rest, &o),
@@ -1900,6 +1913,74 @@ fn kv_args(args: &[String], flags: &[&str]) -> Result<(std::collections::BTreeMa
         }
     }
     Ok((map, set))
+}
+
+/// The netdisk subcommands: list, nbd connect|disconnect, iscsi discover|login|logout, boot.
+fn netdisk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::netdisk;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let st = netdisk::read(&ctx);
+    let engine = || Engine::new(fsys::Root::default(), o.dry);
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let changes = matches!(words.as_slice(), ["nbd", "connect" | "disconnect", ..] | ["iscsi", "login" | "logout", ..] | ["boot", ..]);
+    if changes && !util::is_root() && !o.dry {
+        return fail("changing network disks needs root (try --dry-run to preview)".into());
+    }
+    let plan = match words.as_slice() {
+        [] | ["list"] => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                for l in netdisk::describe(&st) {
+                    println!("{l}");
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ["nbd", "connect", host, export, more @ ..] => {
+            let (kv, flags) = match kv_args(&more.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &["noboot"]) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            if let Some(k) = kv.keys().find(|k| !matches!(k.as_str(), "port" | "device")) {
+                return fail(format!("unknown argument {}: give port, device or noboot", util::sanitize(k)));
+            }
+            netdisk::nbd_connect_plan(&ctx, &st, host, export, kv.get("port").map(String::as_str).unwrap_or(""), kv.get("device").map(String::as_str).unwrap_or(""), !flags.iter().any(|f| f == "noboot"))
+        }
+        ["nbd", "disconnect", dev] => netdisk::nbd_disconnect_plan(&ctx, &st, dev),
+        ["iscsi", "discover", portal] => {
+            return match netdisk::discover(&ctx, portal) {
+                Ok(found) => {
+                    for (p, t) in found {
+                        println!("{t}  {p}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            };
+        }
+        ["iscsi", "login", portal, target, more @ ..] => {
+            if let Some(w) = more.iter().find(|w| **w != "noboot") {
+                return fail(format!("unknown argument {}: noboot is the only option", util::sanitize(w)));
+            }
+            netdisk::iscsi_login_plan(&ctx, &st, portal, target, !more.contains(&"noboot"))
+        }
+        ["iscsi", "logout", target] => netdisk::iscsi_logout_plan(&st, target),
+        ["boot", what, onoff @ ("on" | "off")] => {
+            let on = *onoff == "on";
+            let dev = what.trim_start_matches("/dev/");
+            if st.nbd.iter().any(|n| n.dev == dev) { netdisk::nbd_boot_plan(&ctx, &st, dev, on) } else { netdisk::iscsi_boot_plan(&st, what, on) }
+        }
+        _ => return fail("usage: ctrlpanel netdisk [list] | nbd connect HOST EXPORT [port N] [device nbdN] [noboot] | nbd disconnect DEVICE | iscsi discover PORTAL | iscsi login PORTAL TARGET [noboot] | iscsi logout TARGET | boot DEVICE|TARGET on|off".into()),
+    };
+    match plan {
+        Ok(p) => apply(&engine(), &p, o),
+        Err(e) => fail(e),
+    }
 }
 
 /// The ldap subcommands: show, join, leave, lookup, flush.

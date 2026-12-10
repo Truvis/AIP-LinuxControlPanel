@@ -22,7 +22,7 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 10] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs", "Backups"];
+const SUBS: [&str; 11] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs", "Backups", "Network disks"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
 /// The disk map and partitioning.
@@ -35,6 +35,8 @@ const RAID: usize = 7;
 const BTRFS: usize = 8;
 /// Backups: the jobs found, their last success, whether they are due.
 const BACKUPS: usize = 9;
+/// Network disks: NBD devices and iSCSI targets (see sys::netdisk).
+const NETDISKS: usize = 10;
 
 /// The Storage section.
 pub struct Storage {
@@ -76,6 +78,10 @@ pub struct Storage {
     btr_for: Option<(String, String)>,
     /// The backup jobs, read when Backups is shown.
     bak: crate::sys::backups::State,
+    /// NBD devices and iSCSI targets, read when Network disks is shown.
+    nd: crate::sys::netdisk::State,
+    /// The portal last discovered and the targets it offers, for the second iSCSI form.
+    nd_found: (String, Vec<(String, String)>),
     /// RAID and Btrfs are read again every few seconds until then (seconds since 1970): a
     /// change was just made, and what it started may show a moment later.
     watch_until: u64,
@@ -84,7 +90,7 @@ pub struct Storage {
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), watch_until: 0 }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), watch_until: 0 }
     }
 }
 
@@ -108,6 +114,7 @@ impl Storage {
             RAID => self.raid_rows(),
             BTRFS => self.btrfs_rows(),
             BACKUPS => self.backup_rows(),
+            NETDISKS => self.netdisk_rows(),
             VOLUMES => {
                 let (vgs, lvs, swaps, pvs) = &self.vols;
                 let mut v: Vec<TRow> = Vec::new();
@@ -507,6 +514,92 @@ impl Storage {
             .collect()
     }
 
+    /// Network disks' rows: NBD devices, then iSCSI targets.
+    fn netdisk_rows(&self) -> Vec<TRow> {
+        let st = &self.nd;
+        let mut rows: Vec<TRow> = Vec::new();
+        for n in &st.nbd {
+            let from = if n.host.is_empty() { "(not in /etc/nbdtab)".to_string() } else { format!("{} on {}", n.export, n.host) };
+            rows.push(
+                TRow::new(format!("nbd:{}", n.dev), vec!["NBD".into(), format!("/dev/{}", n.dev), if n.connected { "connected".into() } else { "disconnected".into() }, from, if n.connected { crate::util::fmt_bytes(n.size) } else { String::new() }, if n.boot { "yes".into() } else { "no".into() }, n.mounted.join(", ")])
+                    .color(2, if n.connected { GREEN } else { YELLOW }),
+            );
+        }
+        for i in &st.iscsi {
+            let dev = if i.disks.is_empty() { "-".to_string() } else { i.disks.iter().map(|d| format!("/dev/{d}")).collect::<Vec<_>>().join(", ") };
+            rows.push(
+                TRow::new(format!("iscsi:{}", i.target), vec!["iSCSI".into(), dev, if i.logged_in { "logged in".into() } else { "logged out".into() }, format!("{} at {}", i.target, i.portal), String::new(), if i.boot { "yes".into() } else { "no".into() }, i.mounted.join(", ")])
+                    .color(2, if i.logged_in { GREEN } else { YELLOW }),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(TRow::new("none", vec![String::new(), String::new(), String::new(), "no network disk: n connects an NBD export, s logs in to an iSCSI target".into()]).color(3, MUTED));
+        }
+        rows
+    }
+
+    /// Keys of the Network disks tab; None for keys it leaves to the section.
+    fn netdisk_key(&mut self, k: KeyCode, sh: &Shared) -> Option<Act> {
+        use crate::sys::netdisk;
+        let ctx = Ctx::system(sh.distro.family);
+        let sel = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
+        Some(match k {
+            KeyCode::Char('n') => Act::Form {
+                title: " Connect an NBD export ".into(),
+                tag: "nd-nbd",
+                fields: vec![
+                    Field::new("Server", "", "the NBD server's host name or address"),
+                    Field::new("Export", "", "the export's name on the server (nbd-server's section name)"),
+                    Field::new("Port", "10809", "the server's port; 10809 is NBD's"),
+                    Field::new("Device", netdisk::free_nbd(&self.nd, &ctx), "the local device it becomes: nbd0, nbd1..."),
+                    Field::check("At boot", true, "connect it at every boot (nbd@.service, the nbd module loaded first)"),
+                ],
+            },
+            KeyCode::Char('s') => Act::Form { title: " Log in to an iSCSI target ".into(), tag: "nd-iscsi", fields: vec![Field::new("Portal", "", "the target's address, IP[:port] (3260 when not given); its targets are listed next")] },
+            KeyCode::Char('x') if sel.starts_with("nbd:") => Act::plan(netdisk::nbd_disconnect_plan(&ctx, &self.nd, &sel[4..])),
+            KeyCode::Char('x') if sel.starts_with("iscsi:") => Act::plan(netdisk::iscsi_logout_plan(&self.nd, &sel[6..])),
+            KeyCode::Char('b') if sel.starts_with("nbd:") => {
+                let on = !self.nd.nbd.iter().find(|n| n.dev == sel[4..]).is_some_and(|n| n.boot);
+                Act::plan(netdisk::nbd_boot_plan(&ctx, &self.nd, &sel[4..], on))
+            }
+            KeyCode::Char('b') if sel.starts_with("iscsi:") => {
+                let on = !self.nd.iscsi.iter().find(|i| i.target == sel[6..]).is_some_and(|i| i.boot);
+                Act::plan(netdisk::iscsi_boot_plan(&self.nd, &sel[6..], on))
+            }
+            KeyCode::Char('x' | 'b') => Act::info("select a network disk first"),
+            _ => return None,
+        })
+    }
+
+    /// The Network disks forms: an NBD export to connect; an iSCSI portal to discover, then the
+    /// target to log in to.
+    fn netdisk_form(&mut self, tag: &str, v: &[String], sh: &Shared) -> Result<Act, String> {
+        use crate::sys::netdisk;
+        let ctx = Ctx::system(sh.distro.family);
+        let get = |n: usize| v.get(n).map(String::as_str).unwrap_or("");
+        match tag {
+            "nd-nbd" => netdisk::nbd_connect_plan(&ctx, &self.nd, get(0), get(1), get(2), get(3), get(4) == "yes").map(Act::Confirm),
+            "nd-iscsi" => {
+                let found = netdisk::discover(&ctx, get(0))?;
+                let names: Vec<String> = found.iter().map(|(_, t)| t.clone()).collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let portal = found[0].0.clone();
+                self.nd_found = (portal.clone(), found);
+                Ok(Act::Form {
+                    title: format!(" iSCSI targets at {portal} "),
+                    tag: "nd-iscsi-pick",
+                    fields: vec![Field::choice("Target", refs[0], &refs, "the target to log in to"), Field::check("At boot", true, "log in at every boot (node.startup automatic)")],
+                })
+            }
+            "nd-iscsi-pick" => {
+                let (_, found) = &self.nd_found;
+                let (portal, target) = found.iter().find(|(_, t)| t == get(0)).cloned().ok_or("the target list is gone: start again with s")?;
+                netdisk::iscsi_login_plan(&ctx, &self.nd, &portal, &target, get(1) == "yes").map(Act::Confirm)
+            }
+            _ => Ok(Act::None),
+        }
+    }
+
     /// The selected backup job.
     fn backup_selected(&self) -> Option<crate::sys::backups::Job> {
         let key = self.table.selected()?.key.clone();
@@ -736,6 +829,18 @@ impl View for Storage {
                     true,
                 )
             }
+            NETDISKS => {
+                let st = &self.nd;
+                let title = format!("Network disks: NBD (nbd-client {}) and iSCSI (iscsiadm {})  (n NBD export · s iSCSI target · x disconnect · b at boot)", if st.nbd_client { "installed" } else { "not installed" }, if st.iscsiadm { "installed" } else { "not installed" });
+                self.table.render(
+                    f,
+                    body,
+                    &title,
+                    &["KIND", "DEVICE", "STATE", "FROM", "SIZE", "AT BOOT", "MOUNTED ON"],
+                    &[Constraint::Length(6), Constraint::Length(14), Constraint::Length(13), Constraint::Min(30), Constraint::Length(10), Constraint::Length(8), Constraint::Length(20)],
+                    true,
+                )
+            }
             RAID => {
                 let st = &self.raid;
                 let mon = if st.monitor.is_some() { "monitored" } else { "not monitored (m)" };
@@ -799,6 +904,11 @@ impl View for Storage {
         }
         if self.sub == BACKUPS
             && let Some(a) = self.backup_key(k.code)
+        {
+            return a;
+        }
+        if self.sub == NETDISKS
+            && let Some(a) = self.netdisk_key(k.code, sh)
         {
             return a;
         }
@@ -979,6 +1089,9 @@ impl View for Storage {
         if i == BACKUPS {
             self.bak = crate::sys::backups::read(&Ctx::system(_sh.distro.family));
         }
+        if i == NETDISKS {
+            self.nd = crate::sys::netdisk::read(&Ctx::system(_sh.distro.family));
+        }
         if i == DISKS {
             self.disks.activate();
             return Act::None;
@@ -1017,6 +1130,10 @@ impl View for Storage {
             self.bak = crate::sys::backups::read(&Ctx::system(sh.distro.family));
             self.rebuild();
         }
+        if self.sub == NETDISKS {
+            self.nd = crate::sys::netdisk::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
         self.activate(sh);
     }
 
@@ -1031,6 +1148,7 @@ impl View for Storage {
             DISKS => self.disks.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
             BACKUPS => vec![("r", "run now"), ("t", "timer on/off"), ("l", "log"), ("e", "edit its file"), ("i", "details")],
+            NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("x", "disconnect / log out"), ("b", "at boot on/off")],
             BTRFS => vec![("c", "scrub"), ("s", "cancel the scrub"), ("b", "balance"), ("n", "new snapshot"), ("x", "delete a snapshot"), ("z", "reset error counters"), ("i", "details")],
             RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
             _ => vec![],
@@ -1067,6 +1185,9 @@ impl View for Storage {
         }
         if tag.starts_with("disk-") {
             return self.disks.form(tag, &v, &Ctx::system(sh.distro.family));
+        }
+        if tag.starts_with("nd-") {
+            return self.netdisk_form(tag, &v, sh);
         }
         if tag.starts_with("btrfs-") {
             use crate::sys::btrfs;

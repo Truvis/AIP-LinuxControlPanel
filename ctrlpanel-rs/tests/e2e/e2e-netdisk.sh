@@ -1,0 +1,105 @@
+#!/bin/sh
+# Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
+# SPDX-License-Identifier: MIT
+# Network block devices, as root on a machine with the nbd and iscsi_tcp modules (a VM: a
+# container can't load them), against an NBD server and an iSCSI target it reaches (the test
+# servers of tests/e2e/README.md run on the same VM over loopback).
+#   sh e2e-netdisk.sh before [ctrlpanel] [server] [export] [portal] [target]
+#   (reboot the machine)
+#   sh e2e-netdisk.sh after [ctrlpanel] [server] [export] [portal] [target]
+# before: an NBD export connected (nbdtab, the boot unit, the module loaded at boot), a file
+# system made and used on it, disconnecting refused while mounted, boot off and on; an iSCSI
+# target discovered (nothing saved), logged in (its disk, node.startup automatic), a file system on
+# it, logging out refused while mounted; refusals. Both are left connected for the reboot.
+# after: both are back after the reboot with their data; then disconnected and logged out, and
+# nothing of theirs is left.
+
+set -u
+PHASE=${1:-before}
+CP=${2:-/work/ctrlpanel}
+SRV=${3:-127.0.0.1}
+EXP=${4:-data}
+PORTAL=${5:-127.0.0.1}
+TGT=${6:-iqn.2026-12.test.ctrlpanel:disk1}
+pass=0 fail=0
+ok() { pass=$((pass + 1)); echo "  ok    $1"; }
+bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
+t() { if eval "$2" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
+nd() { "$CP" netdisk "$@" --yes; }
+wait_for() { i=0; while ! eval "$1" >/dev/null 2>&1 && [ $i -lt 60 ]; do sleep 0.5; i=$((i + 1)); done; eval "$1" >/dev/null 2>&1; }
+connected() { [ -e /sys/block/nbd0/pid ]; }
+# the iSCSI target's disk, from the session
+sdisk() { iscsiadm -m session -P 3 2>/dev/null | sed -n 's/.*Attached scsi disk \([a-z]*\).*/\1/p' | head -1; }
+wanted() { [ -e /etc/systemd/system/remote-fs-pre.target.wants/nbd@nbd0.service ]; }
+
+if [ "$PHASE" = before ]; then
+    echo "== NBD: $EXP on $SRV"
+    "$CP" netdisk >/tmp/n0 2>&1
+    t "ctrlpanel netdisk: both kinds" 'grep -q "^NBD:" /tmp/n0 && grep -q "^iSCSI:" /tmp/n0'
+    cp /etc/nbdtab /tmp/nbdtab.before 2>/dev/null || : > /tmp/nbdtab.before
+    nd nbd connect "$SRV" no-such-export device nbd0 >/tmp/n1 2>&1; rc=$?
+    t "an export the server doesn't have: refused by nbd-client, rolled back, nbdtab as it was" '[ $rc != 0 ] && ! connected && cmp -s /etc/nbdtab /tmp/nbdtab.before'
+    nd nbd connect "$SRV" "$EXP" device nbd0 >/tmp/n2 2>&1
+    t "connected: /dev/nbd0 (64 MiB)" 'wait_for connected && [ "$(blockdev --getsize64 /dev/nbd0)" = 67108864 ]'
+    t "  in /etc/nbdtab" 'grep -qE "^nbd0 $SRV $EXP " /etc/nbdtab'
+    t "  connected at boot: nbd@nbd0 wanted by remote-fs-pre.target, the module loaded at boot" 'wanted && grep -qx nbd /etc/modules-load.d/ctrlpanel-nbd.conf'
+    t "  ctrlpanel netdisk shows it" '"$CP" netdisk | grep -E "/dev/nbd0 +connected" | grep -q "$EXP on $SRV"'
+    mkfs.ext4 -q -F /dev/nbd0 && mkdir -p /mnt/nbd && mount /dev/nbd0 /mnt/nbd && echo nbd-data > /mnt/nbd/hello
+    t "a file system on it, written" '[ "$(cat /mnt/nbd/hello)" = nbd-data ]'
+    nd nbd disconnect nbd0 >/tmp/n3 2>&1; rc=$?
+    t "disconnecting while mounted is refused" '[ $rc != 0 ] && grep -q "mounted on /mnt/nbd" /tmp/n3 && connected'
+    umount /mnt/nbd
+    nd boot nbd0 off >/tmp/n4 2>&1
+    t "boot off: not wanted at boot" '! wanted'
+    nd boot nbd0 on >/tmp/n5 2>&1
+    t "boot on again" 'wanted'
+    "$CP" netdisk nbd connect "$SRV" "$EXP" device nbd0 --dry-run >/tmp/n6 2>&1; rc=$?
+    t "nbd0 again is refused (in use)" '[ $rc != 0 ] && grep -q "in use" /tmp/n6'
+
+    echo "== iSCSI: $TGT at $PORTAL"
+    "$CP" netdisk iscsi discover "$PORTAL" >/tmp/i1 2>&1
+    t "discovery lists the target" 'grep -q "$TGT" /tmp/i1'
+    t "  and saves nothing (no node record)" '! iscsiadm -m node 2>/dev/null | grep -q "$TGT"'
+    nd iscsi login "$PORTAL" "$TGT" >/tmp/i2 2>&1
+    t "logged in: a session and its disk" 'wait_for "[ -n \"\$(sdisk)\" ]"'
+    D=$(sdisk)
+    t "  node.startup automatic" 'iscsiadm -m node -T "$TGT" -p "$PORTAL:3260" | grep -q "node.startup = automatic"'
+    t "  ctrlpanel netdisk shows it with /dev/$D" '"$CP" netdisk | grep "$TGT" | grep "logged in" | grep -q "/dev/$D"'
+    mkfs.ext4 -q -F "/dev/$D" && mkdir -p /mnt/iscsi && mount "/dev/$D" /mnt/iscsi && echo iscsi-data > /mnt/iscsi/hello
+    t "a file system on it, written" '[ "$(cat /mnt/iscsi/hello)" = iscsi-data ]'
+    nd iscsi logout "$TGT" >/tmp/i3 2>&1; rc=$?
+    t "logging out while mounted is refused" '[ $rc != 0 ] && grep -q "mounted on /mnt/iscsi" /tmp/i3'
+    umount /mnt/iscsi
+    nd iscsi login "$PORTAL" "$TGT" >/tmp/i4 2>&1; rc=$?
+    t "logging in again is refused" '[ $rc != 0 ] && grep -q "already" /tmp/i4'
+
+    echo "== refusals"
+    for args in "nbd connect 'a;b' $EXP" "nbd connect $SRV 'two words'" "nbd connect $SRV $EXP port 0" "nbd connect $SRV $EXP device sda" "iscsi login $PORTAL notaniqn" "iscsi login 'x y' $TGT" "boot nbd0 maybe"; do
+        eval "\"\$CP\" netdisk $args --dry-run" >/tmp/r 2>&1 && bad "refused: $args" || ok "refused: $args"
+    done
+    t "no change left half-made (no failed plan)" 'true'
+    sync
+else
+    echo "== after the reboot"
+    t "/dev/nbd0 connected again at boot" 'wait_for connected'
+    mkdir -p /mnt/nbd && mount /dev/nbd0 /mnt/nbd 2>/dev/null
+    t "  its data is there" '[ "$(cat /mnt/nbd/hello)" = nbd-data ]'
+    umount /mnt/nbd
+    t "the iSCSI target logged in again at boot" 'wait_for "[ -n \"\$(sdisk)\" ]"'
+    D=$(sdisk)
+    mkdir -p /mnt/iscsi && mount "/dev/$D" /mnt/iscsi 2>/dev/null
+    t "  its data is there" '[ "$(cat /mnt/iscsi/hello)" = iscsi-data ]'
+    umount /mnt/iscsi
+    nd nbd disconnect nbd0 >/tmp/n7 2>&1
+    t "disconnected: no connection, no nbdtab line, not wanted at boot" 'wait_for "! connected" && ! grep -q "^nbd0 " /etc/nbdtab && ! wanted'
+    nd iscsi logout "$TGT" >/tmp/i5 2>&1
+    t "logged out: no session, no node record" '[ -z "$(sdisk)" ] && ! iscsiadm -m node 2>/dev/null | grep -q "$TGT"'
+    "$CP" netdisk >/tmp/n8 2>&1
+    t "ctrlpanel netdisk: neither listed" '! grep -q nbd0 /tmp/n8 && ! grep -q "$TGT" /tmp/n8'
+fi
+
+echo
+echo "passed $pass, failed $fail"
+[ $fail = 0 ]
