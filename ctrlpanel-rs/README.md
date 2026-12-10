@@ -607,6 +607,15 @@ distribution's archive if its keyring is the distribution's and the index apt ke
 Debian or Ubuntu: a vendor's `https://pkgs.tailscale.com/stable/ubuntu noble main` has the
 archive's shape, and turning a component on no longer edits it.
 
+On dnf systems, rpm checks every package against all the keys it has imported, whichever
+repository the package came from (a repository's gpgkey= only says which key to import when one
+is missing). A key imported for a repository that was later removed by hand keeps vouching for
+any package. `upd-repo-keys` lists the keys rpm trusts that neither an enabled repository's key
+file nor a key file a package installed in /etc/pki/rpm-gpg names, and its fix takes them out
+(`rpmkeys --delete` on rpm 6, `rpm -e gpg-pubkey-...` before), keeping a copy that the rollback
+imports again. Removing a third-party repository through the catalog takes the key rpm imported
+for it out too, when no other repository names it.
+
 Packages › Flatpak lists the remotes (with their installation, and whether they are unsigned or
 disabled), then the installed apps and runtimes. `n` adds a remote to the system-wide
 installation, with Flathub's own `.flatpakrepo` filled in; signatures stay checked unless the
@@ -1452,6 +1461,15 @@ interfaces come from sysfs and getifaddrs.
     keyserver serving the same PPA key laid out differently between two requests: a refresh now
     compares the keys, not the files. `repos_ui.py` (9 checks) drove the Catalog with an expired
     stored key.
+  - The keys rpm trusts (2026-12-10), with `e2e-repos.sh` on Fedora 44 (rpm 6.0, 127 checks) and
+    41 (rpm 4.20, 95), AlmaLinux 8 (rpm 4.14, 224), 9 (220) and 10 (rpm 4.19, 209), Rocky 8 (224)
+    and CentOS Stream 9 (185): every release passed as shipped (AlmaLinux 8 has two keys imported,
+    created in 2021 and 2023, and its key files name both). Removing
+    Grafana's repository through the catalog took the key rpm had imported for it out of rpm's
+    trust, and the rollback imported it again; with only its repository file deleted, the check
+    warned and the fix took the key out, its rollback importing it again. rpm 6 deprecates erasing
+    gpg-pubkey packages (`rpmkeys --delete` instead); rpm 4.19 has `--delete` but takes a package
+    name, so `rpm -e` is used up to rpm 5.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
