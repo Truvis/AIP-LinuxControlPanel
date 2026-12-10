@@ -144,6 +144,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 2 fstab add' -l now -d 'Mount it too'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 pkg' -a 'search install remove hold unhold repos repo recommended refresh upgrade'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg repo' -a 'on off refresh'
 complete -c ctrlpanel -n '__ctrlpanel_at 3 pkg repo' -a '(command ctrlpanel pkg repos 2>/dev/null | awk \'NF >= 2 && $1 ~ /^(on|off|partly|n\\/a|info)$/ { print $2 }\')'
+complete -c ctrlpanel -n '__ctrlpanel_at 4 pkg repo on' -a '(command ctrlpanel pkg repos 2>/dev/null | awk -v id=(commandline -opc)[-1] \'NF >= 2 && $1 ~ /^(on|off|partly|n\\/a|info)$/ { cur = $2; next } cur == id && $1 == "series" { sub(/.*offered: /, ""); sub(/ \\(.*/, ""); gsub(/[,)]/, ""); n = split($0, s, " "); for (j = 1; j <= n; j++) print s[j] }\')' -d 'release series'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg upgrade' -a security
 complete -c ctrlpanel -n '__ctrlpanel_at 2 pkg recommended' -a install
 complete -c ctrlpanel -n '__ctrlpanel_at 1 flatpak' -a 'list available remote-add remote-delete install remove update unused'

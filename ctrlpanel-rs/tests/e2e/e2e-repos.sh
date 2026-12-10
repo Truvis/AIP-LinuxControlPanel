@@ -73,6 +73,41 @@ cycle() {
     back
     check "$r: rolling the addition back leaves nothing (byte for byte)" same
 }
+# the release series of entry $1 set up here is $2 ("none": not one ctrlpanel set up)
+series_is() { [ "$("$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; print(next((r['series_here'] or 'none') for r in json.load(sys.stdin) if r['id']=='$1'))")" = "$2" ]; }
+# the repository files a plan in $1 created or edited
+written() { grep -o "\(create\|edit\) /etc/[^ ]*\.\(sources\|repo\)" "$1" | cut -d' ' -f2 | sort -u; }
+# entry $1 added with release series $2 (not its default), read by the package manager ($4,
+# given the files) with package $5's version from that series (series_ver, per family; @ in the
+# name stands for the series), moved to
+# series $3 and read again (a file named after the old series gone), removed, then every step
+# rolled back: the move's rollback gives $2 again, and the sources end byte for byte as before
+series_cycle() {
+    r=$1 a=$2 b=$3 reads=$4 pkg=$5
+    is "$r" off || { echo "  skip  $r is set up already"; return 0; }
+    "$CP" pkg repo on "$r" "$a" --yes >/tmp/s.out 2>&1
+    check "$r $a added" grep -q "Add .* $a" /tmp/s.out
+    check "$r: the catalog says series $a here" series_is "$r" "$a"
+    check "$r $a: the package manager reads it" $reads $(written /tmp/s.out)
+    check "$r $a: $(echo "$pkg" | sed "s/@/$a/") comes from $a" series_ver "$(echo "$pkg" | sed "s/@/$a/")" "${a%x}"
+    "$CP" pkg repo on "$r" "$b" --yes >/tmp/s2.out 2>&1
+    check "$r moved from $a to $b" grep -q "Switch .* from $a to $b" /tmp/s2.out
+    check "$r: the catalog says series $b here" series_is "$r" "$b"
+    check "$r $b: the package manager reads it" $reads $(written /tmp/s2.out)
+    check "$r $b: $(echo "$pkg" | sed "s/@/$b/") comes from $b" series_ver "$(echo "$pkg" | sed "s/@/$b/")" "${b%x}"
+    for f in $(written /tmp/s.out); do
+        written /tmp/s2.out | grep -qx "$f" || check "$r: $f, $a's file, is gone" test ! -e "$f"
+    done
+    check "$r: moving to $b again is refused" sh -c "! '$CP' pkg repo on $r $b --yes >/tmp/s3.out 2>&1 && grep -q 'already on' /tmp/s3.out"
+    off "$r"
+    check "$r removed: the catalog says off" is "$r" off
+    back
+    check "$r: rolling the removal back gives $b again" series_is "$r" "$b"
+    back
+    check "$r: rolling the move back gives $a again" series_is "$r" "$a"
+    back
+    check "$r: rolling the addition back leaves nothing (byte for byte)" same
+}
 . /etc/os-release
 section "setup ($PRETTY_NAME)"
 
@@ -168,6 +203,22 @@ debian | ubuntu)
         check "MySQL can't be added while MariaDB is set up" sh -c "! '$CP' pkg repo on mysql --yes >/tmp/c.out 2>&1 && grep -q \"can't be on with it\" /tmp/c.out"
         off mariadb
     fi
+    section "release series: added with one, read by apt, moved to another, removed, rolled back"
+    series_ver() { apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ { print $2 }' | grep -qF "$2"; }
+    has() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; sys.exit('$2' not in next(r['series'] for r in json.load(sys.stdin) if r['id']=='$1'))"; }
+    # 11.4 first: Debian 12's and Ubuntu 24.04's own MariaDB is 10.11
+    if has mariadb 11.4; then
+        series_cycle mariadb 11.4 11.8 apt_reads mariadb-server
+    elif has mariadb 12.3; then
+        series_cycle mariadb 12.3 11.8 apt_reads mariadb-server
+        check "MariaDB 10.11 isn't offered for this release: refused" sh -c "! '$CP' pkg repo on mariadb 10.11 --yes >/tmp/s.out 2>&1 && grep -q \"isn't offered for this release (here: 11.8, 12.3)\" /tmp/s.out"
+    fi
+    has mysql 9.7 && series_cycle mysql 9.7 8.4 apt_reads mysql-community-server
+    # Elastic's file is named after the series: the 8.x file gone once moved to 9.x
+    has elastic 8.x && series_cycle elastic 8.x 9.x apt_reads elasticsearch
+    has kubernetes 1.35 && series_cycle kubernetes 1.35 1.37 apt_reads kubeadm
+    check "a series it doesn't have is refused" sh -c "! '$CP' pkg repo on kubernetes 1.20 --yes >/tmp/s.out 2>&1 && grep -q \"isn't one of its release series\" /tmp/s.out"
+    check "byte for byte after" same
     if is kubernetes off; then
         on kubernetes
         k=/etc/apt/keyrings/kubernetes.asc
@@ -299,6 +350,14 @@ fedora | almalinux | rocky | centos | rhel)
         check "removing it resets the module" sh -c "! dnf -q module list --disabled postgresql 2>/dev/null | grep -q postgresql"
         check "byte for byte after" same
     fi
+    section "release series: added with one, read by dnf, moved to another, removed, rolled back"
+    series_ver() { dnf -q repoquery --qf '%{version}\n' "$1" 2>/dev/null | grep -qF "$2"; }
+    has() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; sys.exit('$2' not in next((r['series'] for r in json.load(sys.stdin) if r['id']=='$1'), []))"; }
+    has pgdg 16 && series_cycle pgdg 16 17 dnf_reads postgresql@-server
+    has mariadb 10.11 && series_cycle mariadb 10.11 11.8 dnf_reads MariaDB-server
+    has mysql 9.7 && series_cycle mysql 9.7 8.4 dnf_reads mysql-community-server
+    has elastic 8.x && series_cycle elastic 8.x 9.x dnf_reads elasticsearch
+    check "byte for byte after" same
     section "keys rpm trusts (upd-repo-keys): rpm checks every package against all of them"
     rkeys() { rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | sort; }
     has_grafana() { rpm -q gpg-pubkey --qf '%{SUMMARY}\n' 2>/dev/null | grep -qi grafana; }

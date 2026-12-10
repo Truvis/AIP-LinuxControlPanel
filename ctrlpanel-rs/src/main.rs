@@ -183,6 +183,8 @@ USAGE
                                               what each holds) and common third-party ones
   ctrlpanel pkg repo on|off ID                turn one on or off; a third-party one is added with its
                                               signing key, refused unless it has the pinned fingerprint
+  ctrlpanel pkg repo on ID SERIES             add one with a release series (MariaDB 11.4, Kubernetes
+                                              1.36), or move one ctrlpanel added to that series
   ctrlpanel pkg repo refresh ID               fetch a third-party repository's key again (a vendor
                                               extends an expiring key), checked against the same pin
   ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
@@ -1706,7 +1708,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                             _ => "",
                         };
                         let keys: Vec<serde_json::Value> = sys::repocat::keys_here(&ctx, &e, k).into_iter().map(|(path, exp)| serde_json::json!({"path": path, "expires": exp.map(sys::repocat::day)})).collect();
-                        serde_json::json!({"id": k.id, "name": k.name, "state": st.word(), "detail": why, "origin": format!("{here:?}").to_lowercase(), "required": k.required, "about": k.about, "warning": k.warn, "source": k.source, "keys": keys})
+                        serde_json::json!({"id": k.id, "name": k.name, "state": st.word(), "detail": why, "origin": format!("{here:?}").to_lowercase(), "required": k.required, "about": k.about, "warning": k.warn, "source": k.source, "keys": keys, "series": sys::repocat::series_offered(&e, k), "series_here": sys::repocat::series_here(&ctx, &e, k)})
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -1734,6 +1736,14 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 if !k.warn.is_empty() {
                     println!("{:30}{}", "", paint(k.warn, "33"));
                 }
+                let offered = sys::repocat::series_offered(&e, k);
+                if offered.len() > 1 {
+                    let line = match sys::repocat::series_here(&ctx, &e, k) {
+                        Some(s) => format!("series {s} here (offered: {})", offered.join(", ")),
+                        None => format!("series offered: {} (the first by default)", offered.join(", ")),
+                    };
+                    println!("{:30}{}", "", paint(&line, "2"));
+                }
                 for (path, exp) in sys::repocat::keys_here(&ctx, &e, k) {
                     if let Some(x) = exp {
                         let soon = x < util::now_epoch() + 30 * 86400;
@@ -1742,13 +1752,14 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     }
                 }
             }
-            println!("change with: ctrlpanel pkg repo on|off ID  (refresh ID: fetch a third-party key again)");
+            println!("change with: ctrlpanel pkg repo on|off ID  (on ID SERIES: a release series, or switch to it; refresh ID: fetch a third-party key again)");
             return ExitCode::SUCCESS;
         }
         ("pkg", Some("repo")) => match (arg(1).as_str(), arg(2)) {
-            (v @ ("on" | "off"), id) if !id.is_empty() => sys::repocat::set_plan(&ctx, &id, v == "on", &sys::repocat::fetch),
-            ("refresh", id) if !id.is_empty() => sys::repocat::refresh_plan(&ctx, &id, &sys::repocat::fetch),
-            _ => Err("usage: ctrlpanel pkg repo on|off|refresh ID  (`ctrlpanel pkg repos` lists them)".into()),
+            ("on", id) if !id.is_empty() && rest.len() <= 4 => sys::repocat::set_series_plan(&ctx, &id, true, rest.get(3).map(String::as_str), &sys::repocat::fetch),
+            ("off", id) if !id.is_empty() && rest.len() <= 3 => sys::repocat::set_plan(&ctx, &id, false, &sys::repocat::fetch),
+            ("refresh", id) if !id.is_empty() && rest.len() <= 3 => sys::repocat::refresh_plan(&ctx, &id, &sys::repocat::fetch),
+            _ => Err("usage: ctrlpanel pkg repo on ID [SERIES] | off ID | refresh ID  (`ctrlpanel pkg repos` lists them, with each one's release series)".into()),
         },
         ("pkg", Some(v @ ("hold" | "unhold"))) => {
             if m::valid_package(&arg(1)) { sys::repos::hold_plan(d.family, &arg(1), v == "hold") } else { Err("usage: ctrlpanel pkg hold|unhold PACKAGE".into()) }

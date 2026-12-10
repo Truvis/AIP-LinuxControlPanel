@@ -322,6 +322,9 @@ _ctrlpanel() {
                     cand=(on off refresh)
                 elif ((n == 3)) && [[ $sub == repo ]]; then
                     mapfile -t cand < <(_ctrlpanel_run pkg repos | awk 'NF >= 2 && $1 ~ /^(on|off|partly|n\/a|info)$/ { print $2 }')
+                elif ((n == 4)) && [[ $sub == repo && ${args[2]} == on ]]; then
+                    # the release series `pkg repos` lists under that entry
+                    mapfile -t cand < <(_ctrlpanel_run pkg repos | awk -v id="${args[3]}" 'NF >= 2 && $1 ~ /^(on|off|partly|n\/a|info)$/ { cur = $2; next } cur == id && $1 == "series" { sub(/.*offered: /, ""); sub(/ \(.*/, ""); gsub(/[,)]/, ""); n = split($0, s, " "); for (j = 1; j <= n; j++) print s[j] }')
                 fi
                 ;;
             fw)

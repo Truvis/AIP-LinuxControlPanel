@@ -31,6 +31,9 @@ pub struct Env {
     /// The architecture as the package manager names it: dpkg's (amd64, arm64) on Debian and
     /// Ubuntu, the kernel's (x86_64, aarch64) elsewhere.
     pub arch: String,
+    /// The release series chosen for an entry that has several (MariaDB 11.4, Kubernetes 1.36);
+    /// empty for its default.
+    pub series: String,
 }
 
 /// This system's release, read through `ctx`.
@@ -44,7 +47,7 @@ pub fn env(ctx: &Ctx) -> Env {
     let ubuntu_like = like.iter().any(|l| l == "ubuntu");
     let codename = if ubuntu_like && !get("UBUNTU_CODENAME").is_empty() { get("UBUNTU_CODENAME") } else { get("VERSION_CODENAME") };
     let arch = clean(if ctx.family == Family::Debian { ctx.cmd(&["dpkg", "--print-architecture"]).out.trim().to_string() } else { ctx.cmd(&["uname", "-m"]).out.trim().to_string() }.as_str());
-    Env { id: get("ID"), version: get("VERSION_ID"), major: get("VERSION_ID").split('.').next().unwrap_or("").to_string(), codename, family: ctx.family, like, arch }
+    Env { id: get("ID"), version: get("VERSION_ID"), major: get("VERSION_ID").split('.').next().unwrap_or("").to_string(), codename, family: ctx.family, like, arch, series: String::new() }
 }
 
 /// Where a catalog entry comes from.
@@ -161,6 +164,9 @@ pub struct Known {
     pub required: bool,
     /// Whether it is for this release at all (PowerTools: AlmaLinux and Rocky 8 only).
     pub only: fn(&Env) -> bool,
+    /// The release series one can choose, the default first (MariaDB's 11.8, 11.4...); empty
+    /// where the repository has one. Every one is signed with the same key.
+    pub series: &'static [&'static str],
     /// What it holds, in a sentence.
     pub about: &'static str,
     /// What to know before turning it on (or why ctrlpanel doesn't); empty when nothing.
@@ -428,7 +434,7 @@ pub fn state(ctx: &Ctx, e: &Env, k: &Known) -> State {
             if here || pkg {
                 State::On
             } else if let How::Keyed { setup, .. } = t.how
-                && setup(e).is_none()
+                && (if k.series.is_empty() { setup(e).is_none() } else { series_offered(e, k).is_empty() })
             {
                 State::Unavailable(format!("not offered for {} {}", e.id, if e.codename.is_empty() { &e.major } else { &e.codename }))
             } else {
@@ -487,9 +493,31 @@ fn armor(key: &[u8]) -> String {
 /// The plan that turns catalog entry `id` on or off (adds or removes a third-party one).
 /// `fetch` downloads a vendor's key (the tests pass their own).
 pub fn set_plan(ctx: &Ctx, id: &str, on: bool, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Plan, String> {
+    set_series_plan(ctx, id, on, None, fetch)
+}
+
+/// `set_plan`, turning an entry with release series on with `series` (None: the default, or
+/// the first offered here). For an entry ctrlpanel set up with another series, the plan that
+/// moves it to `series`.
+pub fn set_series_plan(ctx: &Ctx, id: &str, on: bool, series: Option<&str>, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Plan, String> {
     let e = env(ctx);
     let k = find(ctx, id).ok_or_else(|| format!("{id} isn't in the repository catalog for {} (ctrlpanel pkg repos lists it)", if e.id.is_empty() { "this system" } else { &e.id }))?;
     let st = state(ctx, &e, k);
+    let offered = series_offered(&e, k);
+    let chosen: Option<&'static str> = match series {
+        None => None,
+        Some(_) if !on => return Err(format!("a release series is chosen when {} is turned on", k.name)),
+        Some(_) if k.series.is_empty() => return Err(format!("{} has no release series to choose", k.name)),
+        Some(s) => match k.series.iter().find(|x| **x == s) {
+            None => return Err(format!("{}: {} isn't one of its release series ({})", k.name, crate::util::sanitize(s), k.series.join(", "))),
+            Some(x) if offered.is_empty() => return Err(format!("{} {x} isn't offered for this release", k.name)),
+            Some(x) if !offered.contains(x) => return Err(format!("{} {x} isn't offered for this release (here: {})", k.name, offered.join(", "))),
+            Some(x) => Some(*x),
+        },
+    };
+    if let (State::On, Some(to)) = (&st, chosen) {
+        return switch_plan(ctx, &e, k, to, fetch);
+    }
     match (&st, on) {
         (State::Shown, _) => return Err(format!("{}: {}", k.name, if k.warn.is_empty() { "ctrlpanel only shows it" } else { k.warn })),
         (State::On, true) => return Err(format!("{} is already on", k.name)),
@@ -505,7 +533,14 @@ pub fn set_plan(ctx: &Ctx, id: &str, on: bool, fetch: &dyn Fn(&str) -> Result<Ve
         (true, false) => "Turn on",
         (false, false) => "Turn off",
     };
-    let mut plan = Plan::new(format!("{verb} {}", k.name), "packages");
+    // on: the series chosen, or the first offered here; off: the one set up here
+    let e = if !on {
+        here_env(ctx, &e, k)
+    } else {
+        with_series(&e, chosen.or_else(|| offered.first().copied()).unwrap_or(""))
+    };
+    let title = if e.series.is_empty() { k.name.to_string() } else { format!("{} {}", k.name, e.series) };
+    let mut plan = Plan::new(format!("{verb} {title}"), "packages");
     match k.ctl {
         Ctl::Info => unreachable!("handled above"),
         Ctl::AptComponent(c) => {
@@ -588,6 +623,108 @@ pub fn set_plan(ctx: &Ctx, id: &str, on: bool, fetch: &dyn Fn(&str) -> Result<Ve
     if on && !k.warn.is_empty() {
         plan.notes.push(k.warn.into());
     }
+    if on && offered.len() > 1 {
+        plan.notes.push(format!("release series {} (also offered here: {}; ctrlpanel pkg repo on {} SERIES)", e.series, offered.iter().filter(|s| **s != e.series).copied().collect::<Vec<_>>().join(", "), k.id));
+    }
+    Ok(plan)
+}
+
+/// `e` with release series `s` chosen (empty: the default).
+pub fn with_series(e: &Env, s: &str) -> Env {
+    Env { series: s.to_string(), ..e.clone() }
+}
+
+/// The release series of entry `k` offered for this release, the default first; empty for an
+/// entry without series.
+pub fn series_offered(e: &Env, k: &Known) -> Vec<&'static str> {
+    let Ctl::Third(t) = k.ctl else { return Vec::new() };
+    let How::Keyed { setup, .. } = t.how else { return Vec::new() };
+    k.series.iter().copied().filter(|s| setup(&with_series(e, s)).is_some()).collect()
+}
+
+/// The release series of entry `k` that ctrlpanel set up here: the one whose repository file is
+/// here as ctrlpanel writes it or, edited since, the one it shares the most lines with (None
+/// on a tie). None for an entry without series, or one ctrlpanel didn't set up.
+pub fn series_here(ctx: &Ctx, e: &Env, k: &Known) -> Option<&'static str> {
+    let Ctl::Third(t) = k.ctl else { return None };
+    let How::Keyed { setup, .. } = t.how else { return None };
+    let (mut best, mut top) = (None, 0);
+    for s in k.series {
+        let Some((path, want)) = setup(&with_series(e, s)).and_then(|x| x.files.into_iter().next()) else { continue };
+        let Some(have) = ctx.file(path) else { continue };
+        if have == want {
+            return Some(*s);
+        }
+        let lines: Vec<&str> = have.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        let n = want.lines().map(str::trim).filter(|l| lines.contains(l)).count();
+        if n > top {
+            (best, top) = (Some(*s), n);
+        } else if n == top {
+            best = None;
+        }
+    }
+    best
+}
+
+/// `e` with the release series of entry `k` set up here (the default where none is).
+fn here_env(ctx: &Ctx, e: &Env, k: &Known) -> Env {
+    with_series(e, series_here(ctx, e, k).unwrap_or(""))
+}
+
+/// Whether key data `a` and `b` hold the same keys (fingerprints, subkeys) lasting as long,
+/// however their files are laid out (a keyserver may serve a key with other armor or
+/// certifications).
+fn same_key(a: &[u8], b: &[u8]) -> bool {
+    let certs = |d: &[u8]| crate::sys::pgp::certificates(d).ok().map(|cs| cs.into_iter().map(|c| (c.fpr, c.subkeys)).collect::<Vec<_>>());
+    certs(a).is_some() && certs(a) == certs(b) && crate::sys::pgp::expiries(a).ok() == crate::sys::pgp::expiries(b).ok()
+}
+
+/// The plan that moves keyed entry `k`, set up by ctrlpanel with another release series, to
+/// series `to`: its repository files rewritten for `to` (a file only the old series has is
+/// removed), and its keys fetched from `to`'s addresses, checked against the same pins, and
+/// written where they differ.
+fn switch_plan(ctx: &Ctx, e: &Env, k: &Known, to: &'static str, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Plan, String> {
+    let Ctl::Third(t) = k.ctl else { return Err(format!("{} has no release series to choose", k.name)) };
+    let How::Keyed { fingerprints, setup, .. } = t.how else { return Err(format!("{} has no release series to choose", k.name)) };
+    let from = series_here(ctx, e, k).ok_or_else(|| {
+        if k.series.iter().any(|s| setup(&with_series(e, s)).is_some_and(|x| x.files.first().is_some_and(|(f, _)| ctx.exists(f)))) {
+            format!("{}'s repository file was changed since ctrlpanel wrote it, so which series it is isn't clear: remove {} and add it again", k.name, k.id)
+        } else {
+            format!("{} was set up outside ctrlpanel: turn its entry off in Sources, then add it here", k.name)
+        }
+    })?;
+    if from == to {
+        return Err(format!("{} {to} is already on", k.name));
+    }
+    let old = setup(&with_series(e, from)).ok_or_else(|| format!("{} {from} isn't offered for this release", k.name))?;
+    let new = setup(&with_series(e, to)).ok_or_else(|| format!("{} {to} isn't offered for this release", k.name))?;
+    let mut plan = Plan::new(format!("Switch {} from {from} to {to}", k.name), "packages");
+    for (url, path) in &new.keys {
+        let key = fetch(url)?;
+        crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?;
+        if !same_key(ctx.file(path).unwrap_or_default().as_bytes(), &key) {
+            plan.steps.push(Step::Write { path: path.to_string(), content: armor(&key), mode: 0o644 });
+            plan.notes.push(format!("{path}: the key from {url} differs from the one here, and is written"));
+        }
+    }
+    let removing: Vec<&str> = old.files.iter().map(|(f, _)| *f).filter(|f| !new.files.iter().any(|(p, _)| p == f)).collect();
+    for (path, content) in new.files {
+        if ctx.file(path).as_deref() != Some(content.as_str()) {
+            plan.steps.push(Step::Write { path: path.to_string(), content, mode: 0o644 });
+        }
+    }
+    for path in &removing {
+        if ctx.exists(path) {
+            plan.steps.push(Step::Remove { path: path.to_string() });
+        }
+    }
+    for (_, key) in &old.keys {
+        if !new.keys.iter().any(|(_, p)| p == key) && ctx.exists(key) && key_user(ctx, key, &removing).is_none() {
+            plan.steps.push(Step::Remove { path: key.to_string() });
+        }
+    }
+    plan.notes.push(format!("{} reads it at its next refresh (Packages › refresh)", if e.family == Family::Rhel { "dnf" } else { "apt" }));
+    plan.notes.push(format!("packages already installed from {from} stay as they are: an upgrade moves them to a newer series; going back to an older one isn't an upgrade (see the vendor's notes on downgrading)"));
     Ok(plan)
 }
 
@@ -802,7 +939,7 @@ pub fn day(secs: u64) -> String {
 pub fn keys_here(ctx: &Ctx, e: &Env, k: &Known) -> Vec<(String, Option<u64>)> {
     let Ctl::Third(t) = k.ctl else { return Vec::new() };
     let How::Keyed { setup, .. } = t.how else { return Vec::new() };
-    let Some(s) = setup(e) else { return Vec::new() };
+    let Some(s) = setup(&here_env(ctx, e, k)) else { return Vec::new() };
     if !s.files.first().is_some_and(|(f, _)| ctx.exists(f)) {
         return Vec::new();
     }
@@ -819,7 +956,7 @@ pub fn managed(ctx: &Ctx) -> Vec<(&'static str, Vec<&'static str>)> {
         .filter_map(|k| {
             let Ctl::Third(t) = k.ctl else { return None };
             let How::Keyed { setup, .. } = t.how else { return None };
-            let s = setup(&e)?;
+            let s = setup(&here_env(ctx, &e, k))?;
             s.files.first().is_some_and(|(f, _)| ctx.exists(f)).then(|| (k.id, s.files.iter().map(|(f, _)| *f).collect()))
         })
         .collect()
@@ -834,7 +971,7 @@ pub fn refresh_plan(ctx: &Ctx, id: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>,
     let k = find(ctx, id).ok_or_else(|| format!("{id} isn't in the repository catalog here (ctrlpanel pkg repos lists it)"))?;
     let Ctl::Third(t) = k.ctl else { return Err(format!("{} is the distribution's own: its keys come with the distribution", k.name)) };
     let How::Keyed { fingerprints, setup, .. } = t.how else { return Err(format!("{}'s key comes with its package", k.name)) };
-    let s = setup(&e).ok_or_else(|| format!("{} isn't offered for this release", k.name))?;
+    let s = setup(&here_env(ctx, &e, k)).ok_or_else(|| format!("{} isn't offered for this release", k.name))?;
     if !s.files.first().is_some_and(|(f, _)| ctx.exists(f)) {
         return Err(format!("{} wasn't set up by ctrlpanel here, so there's no key of ctrlpanel's to refresh", k.name));
     }
@@ -845,10 +982,7 @@ pub fn refresh_plan(ctx: &Ctx, id: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>,
         let new = armor(&key);
         let old = ctx.file(path).unwrap_or_default();
         let when = |b: &[u8]| key_expiry(b).map_or("never expires".to_string(), |x| format!("expires {}", day(x)));
-        // the same keys (fingerprints, subkeys) lasting as long: the same key, however its file is
-        // laid out (a keyserver may serve it with other armor or certifications)
-        let certs = |d: &[u8]| crate::sys::pgp::certificates(d).ok().map(|cs| cs.into_iter().map(|c| (c.fpr, c.subkeys)).collect::<Vec<_>>());
-        if certs(old.as_bytes()).is_some() && certs(old.as_bytes()) == certs(new.as_bytes()) && crate::sys::pgp::expiries(old.as_bytes()).ok() == crate::sys::pgp::expiries(new.as_bytes()).ok() {
+        if same_key(old.as_bytes(), new.as_bytes()) {
             plan.notes.push(format!("{path}: the vendor serves the same key ({})", when(new.as_bytes())));
             continue;
         }
@@ -933,7 +1067,7 @@ pub fn apt_src_edit_skip(text: &str, deb822: bool, on: bool, codename: &str, for
 /// A catalog entry, optional by default; `Known { required: true, ..k(..) }` and the like for more.
 #[allow(clippy::too_many_arguments)]
 const fn k(id: &'static str, name: &'static str, distros: &'static [&'static str], origin: Origin, about: &'static str, warn: &'static str, ctl: Ctl, source: &'static str) -> Known {
-    Known { id, name, distros, origin, default_in: &[], required: false, only: always, about, warn, ctl, source }
+    Known { id, name, distros, origin, default_in: &[], required: false, only: always, series: &[], about, warn, ctl, source }
 }
 
 const EL: &[&str] = &["almalinux", "rocky"];
@@ -1023,9 +1157,9 @@ pub static KNOWN: &[Known] = &[
     // ---- Third party, more vendors (each fingerprint re-checked against the vendor's served key on 2026-12-10)
     k("nodejs-24", "Node.js 24 LTS (NodeSource)", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Node.js 24 and npm, built by NodeSource", "replaces the distribution's nodejs and npm (pinned to priority 600 on apt); one NodeSource version at a time", Ctl::Third(&Third { base: "nodesource.com/*_24.x", first: &[], instead: &["nodejs-26"], how: How::Keyed { fingerprints: &["6F71 F525 2828 41EE DAF8 51B4 2F59 B5F9 9B1B E0B4", "242B 8138 31AF 0956 2B6C 46F7 6B88 DA4E 3AF2 8A14"], published: false, setup: v::nodesource_24 } }), "https://github.com/nodesource/distributions"),
     k("nodejs-26", "Node.js 26 LTS (NodeSource)", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Node.js 26 and npm, built by NodeSource", "replaces the distribution's nodejs and npm (pinned to priority 600 on apt); one NodeSource version at a time", Ctl::Third(&Third { base: "nodesource.com/*_26.x", first: &[], instead: &["nodejs-24"], how: How::Keyed { fingerprints: &["6F71 F525 2828 41EE DAF8 51B4 2F59 B5F9 9B1B E0B4", "242B 8138 31AF 0956 2B6C 46F7 6B88 DA4E 3AF2 8A14"], published: false, setup: v::nodesource_26 } }), "https://github.com/nodesource/distributions"),
-    k("pgdg", "PostgreSQL 18 (PGDG)", &["fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "PostgreSQL 18 (postgresql18-server) and its extensions, from the PostgreSQL project", "on the 8 releases the distribution's postgresql module is turned off first (and reset when it is removed)", Ctl::Third(&Third { base: "download.postgresql.org/pub/repos/yum", first: &[], instead: &[], how: How::Keyed { fingerprints: &["D4BF 08AE 67A0 B4C7 A1DB CCD2 40BC A2B4 08B4 0D20", "B031 F89F C983 E982 6290 6B6E 177B 343B B973 8825"], published: false, setup: v::pgdg_rpm } }), "https://www.postgresql.org/download/linux/redhat/"),
-    k("mariadb", "MariaDB 11.8 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MariaDB Community Server 11.8 and its tools, from MariaDB", "replaces the distribution's mariadb and mysql packages; can't be on with MySQL's repository", Ctl::Third(&Third { base: "mariadb.com/repo|mariadb.org", first: &[], instead: &["mysql"], how: How::Keyed { fingerprints: &["177F 4010 FE56 CA33 3630 0305 F165 6F24 C74C D1D8"], published: true, setup: v::mariadb } }), "https://mariadb.com/kb/en/gpg/"),
-    k("mysql", "MySQL 8.4 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MySQL Community Server 8.4 and MySQL's tools (Shell, Router), from Oracle", "the dnf repository's metadata isn't signed (each package is); on the 8 releases the mysql module is turned off first; can't be on with MariaDB's repository", Ctl::Third(&Third { base: "repo.mysql.com", first: &[], instead: &["mariadb"], how: How::Keyed { fingerprints: &["BCA4 3417 C3B4 85DD 128E C6D4 B7B3 B788 A8D3 785C"], published: true, setup: v::mysql } }), "https://dev.mysql.com/doc/refman/8.4/en/checking-gpg-signature.html"),
+    Known { series: &["18", "17", "16", "15", "14"], ..k("pgdg", "PostgreSQL (PGDG)", &["fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "PostgreSQL (postgresqlNN-server: 18, 17, 16, 15 or 14) and its extensions, from the PostgreSQL project", "on the 8 releases the distribution's postgresql module is turned off first (and reset when it is removed)", Ctl::Third(&Third { base: "download.postgresql.org/pub/repos/yum", first: &[], instead: &[], how: How::Keyed { fingerprints: &["D4BF 08AE 67A0 B4C7 A1DB CCD2 40BC A2B4 08B4 0D20", "B031 F89F C983 E982 6290 6B6E 177B 343B B973 8825"], published: false, setup: v::pgdg_rpm } }), "https://www.postgresql.org/download/linux/redhat/") },
+    Known { series: &["11.8", "11.4", "10.11", "12.3"], ..k("mariadb", "MariaDB", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MariaDB Community Server and its tools, from MariaDB (series 11.8, 11.4, 10.11 or 12.3)", "replaces the distribution's mariadb and mysql packages; can't be on with MySQL's repository", Ctl::Third(&Third { base: "mariadb.com/repo|mariadb.org", first: &[], instead: &["mysql"], how: How::Keyed { fingerprints: &["177F 4010 FE56 CA33 3630 0305 F165 6F24 C74C D1D8"], published: true, setup: v::mariadb } }), "https://mariadb.com/kb/en/gpg/") },
+    Known { series: &["8.4", "9.7"], ..k("mysql", "MySQL", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MySQL Community Server and MySQL's tools (Shell, Router), from Oracle (the 8.4 or 9.7 long-term series)", "the dnf repository's metadata isn't signed (each package is); on the 8 releases the mysql module is turned off first; can't be on with MariaDB's repository", Ctl::Third(&Third { base: "repo.mysql.com", first: &[], instead: &["mariadb"], how: How::Keyed { fingerprints: &["BCA4 3417 C3B4 85DD 128E C6D4 B7B3 B788 A8D3 785C"], published: true, setup: v::mysql } }), "https://dev.mysql.com/doc/refman/8.4/en/checking-gpg-signature.html") },
     k("redis", "Redis", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Redis Open Source, from Redis", "the dnf repository's metadata isn't signed (each package is); replaces the distribution's redis or valkey-compat-redis", Ctl::Third(&Third { base: "packages.redis.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["5431 8FA4 052D 1E61 A6B6 F7BB 5F43 49D6 BF53 AA0C"], published: false, setup: v::redis } }), "https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/"),
     k("mongodb", "MongoDB 9.0", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MongoDB Community Server 9.0 and its tools, from MongoDB", "each major version has its own key and repository; MongoDB's licence is the SSPL", Ctl::Third(&Third { base: "repo.mongodb.org", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B3B4 2B6C 39E5 CDDE C0A2 7E3C F366 D55B 602E 502D"], published: false, setup: v::mongodb } }), "https://www.mongodb.com/docs/manual/administration/install-community-linux/"),
     k("nginx", "nginx (nginx.org)", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "nginx's own stable builds, newer than the distribution's, with its modules", "replaces the distribution's nginx (pinned to priority 900 on apt)", Ctl::Third(&Third { base: "nginx.org/packages", first: &[], instead: &[], how: How::Keyed { fingerprints: &["573B FD6B 3D8F BC64 1079 A6AB ABF5 BD82 7BD9 BF62", "8540 A6F1 8833 A80E 9C16 53A4 2FD2 1310 B49F 6B46", "9E9B E90E ACBC DE69 FE9B 204C BCDC D8A3 8D88 A2B3"], published: true, setup: v::nginx } }), "https://nginx.org/en/linux_packages.html"),
@@ -1033,14 +1167,14 @@ pub static KNOWN: &[Known] = &[
     k("php", "PHP (deb.sury.org)", &["debian"], Origin::ThirdParty, "Every supported PHP version and its extensions, built by Ondřej Surý (Debian's PHP maintainer)", "replaces Debian's PHP packages of the same names", Ctl::Third(&Third { base: "packages.sury.org/php", first: &[], instead: &[], how: How::Keyed { fingerprints: &["1505 8500 A023 5D97 F5D1 0063 B188 E2B6 95BD 4743"], published: false, setup: v::sury } }), "https://packages.sury.org/php/README.txt"),
     k("php", "PHP (ondrej/php PPA)", &["ubuntu"], Origin::ThirdParty, "Every supported PHP version and its extensions, built by Ondřej Surý", "a PPA: one person's builds; replaces Ubuntu's PHP packages of the same names", Ctl::Third(&Third { base: "launchpadcontent.net/ondrej/php|launchpad.net/ondrej/php", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B8DC 7E53 9466 56EF BCE4 C1DD 71DA EAAB 4AD4 CAB6"], published: false, setup: v::ondrej } }), "https://launchpad.net/~ondrej/+archive/ubuntu/php"),
     k("grafana", "Grafana", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Grafana (OSS and Enterprise), Loki, Alloy and Grafana's other agents", "", Ctl::Third(&Third { base: "apt.grafana.com|rpm.grafana.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B53A E77B ADB6 30A6 8304 6005 963F A277 1045 8545"], published: false, setup: v::grafana } }), "https://grafana.com/docs/grafana/latest/setup-grafana/installation/debian/"),
-    k("elastic", "Elastic 9.x", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Elasticsearch, Kibana, Logstash and the Beats 9.x, from Elastic", "Elastic ships its .repo turned off, so upgrades happen only when asked: turn it off in Sources after installing for the same", Ctl::Third(&Third { base: "artifacts.elastic.co/packages", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4609 5ACC 8548 582C 1A26 99A9 D27D 666C D88E 42B4"], published: true, setup: v::elastic } }), "https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-with-debian-package"),
+    Known { series: &["9.x", "8.x"], ..k("elastic", "Elastic", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Elasticsearch, Kibana, Logstash and the Beats (9.x or 8.x), from Elastic", "Elastic ships its .repo turned off, so upgrades happen only when asked: turn it off in Sources after installing for the same", Ctl::Third(&Third { base: "artifacts.elastic.co/packages", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4609 5ACC 8548 582C 1A26 99A9 D27D 666C D88E 42B4"], published: true, setup: v::elastic } }), "https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-with-debian-package") },
     k("zabbix", "Zabbix 7.0 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Zabbix server, proxy, web front end and agents (7.0 LTS), from Zabbix", "on RHEL's family EPEL has zabbix packages too: Zabbix's docs add excludepkgs=zabbix* to EPEL's [epel] section", Ctl::Third(&Third { base: "repo.zabbix.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4C3D 6F2C C75F 5146 754F C374 D913 219A B533 3005"], published: false, setup: v::zabbix } }), "https://www.zabbix.com/documentation/7.0/en/manual/installation/install_from_packages"),
     k("netdata", "Netdata", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Netdata monitoring agent, from Netdata", "needs EPEL on RHEL's family, which is set up with it", Ctl::Third(&Third { base: "repository.netdata.cloud/repos/stable", first: &["epel"], instead: &[], how: How::Keyed { fingerprints: &["6E15 5DC1 5390 6B73 765A 74A9 9DD4 A74C ECFA 8F4F"], published: true, setup: v::netdata } }), "https://learn.netdata.cloud/docs/netdata-agent/installation/linux/native-linux-distribution-packages"),
     k("wazuh", "Wazuh 4.x", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Wazuh agent, manager, indexer and dashboard (4.x), from Wazuh", "Wazuh advises turning it off once the agent is installed, so an upgrade can't move the agent past the manager's version", Ctl::Third(&Third { base: "packages.wazuh.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["0DCF CA55 47B1 9D2A 6099 5060 96B3 EE5F 2911 1145"], published: false, setup: v::wazuh } }), "https://documentation.wazuh.com/current/installation-guide/wazuh-agent/wazuh-agent-package-linux.html"),
     k("falco", "Falco", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Falco, the CNCF runtime security engine (syscall rules), from the Falco project", "the dnf repository's metadata isn't signed (each package is); its kernel-module driver needs the kernel headers, the modern eBPF one doesn't", Ctl::Third(&Third { base: "download.falco.org", first: &[], instead: &[], how: How::Keyed { fingerprints: &["478B 2FBB C75F 4237 B731 DA43 6510 6822 B35B 1B1F"], published: true, setup: v::falco } }), "https://falco.org/docs/setup/packages/"),
     k("trivy", "Trivy", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Trivy, Aqua Security's scanner for vulnerabilities, misconfigurations and secrets", "the dnf repository's metadata isn't signed (each package is)", Ctl::Third(&Third { base: "aquasecurity.github.io/trivy-repo|get.trivy.dev", first: &[], instead: &[], how: How::Keyed { fingerprints: &["825A D903 6F7C 850E 6A6F ED49 35B8 ACA4 4FD9 CA9F"], published: false, setup: v::trivy } }), "https://trivy.dev/docs/latest/getting-started/installation/"),
     k("tailscale", "Tailscale", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Tailscale client and daemon (WireGuard mesh VPN), from Tailscale", "", Ctl::Third(&Third { base: "pkgs.tailscale.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["2596 A99E AAB3 3821 893C 0A79 458C A832 957F 5868"], published: false, setup: v::tailscale } }), "https://tailscale.com/kb/1031/install-linux"),
-    k("kubernetes", "Kubernetes v1.37 (pkgs.k8s.io)", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "kubeadm, kubelet, kubectl and cri-tools for Kubernetes v1.37, from the Kubernetes project", "one repository per minor version; dnf installs them only with --disableexcludes=kubernetes, and on apt hold them (apt-mark hold kubelet kubeadm kubectl). The project renews its short-lived key: refresh it (ctrlpanel pkg repo refresh kubernetes)", Ctl::Third(&Third { base: "pkgs.k8s.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["DE15 B144 86CD 377B 9E87 6E1A 2346 54DA 9A29 6436"], published: false, setup: v::kubernetes } }), "https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/"),
+    Known { series: &["1.37", "1.36", "1.35"], ..k("kubernetes", "Kubernetes", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "kubeadm, kubelet, kubectl and cri-tools for one Kubernetes minor version (1.37, 1.36 or 1.35, those the project supports), from the Kubernetes project's pkgs.k8s.io", "one repository per minor version; dnf installs them only with --disableexcludes=kubernetes, and on apt hold them (apt-mark hold kubelet kubeadm kubectl). The project renews its short-lived key: refresh it (ctrlpanel pkg repo refresh kubernetes)", Ctl::Third(&Third { base: "pkgs.k8s.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["DE15 B144 86CD 377B 9E87 6E1A 2346 54DA 9A29 6436"], published: false, setup: v::kubernetes } }), "https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/") },
     k("gitlab-runner", "GitLab Runner", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "GitLab Runner, which runs GitLab CI/CD jobs, from GitLab", "", Ctl::Third(&Third { base: "packages.gitlab.com/runner/gitlab-runner", first: &[], instead: &[], how: How::Keyed { fingerprints: &["F640 3F65 44A3 8863 DAA0 B6E0 3F01 618A 5131 2F3F", "931D A69C FA3A FEBB C97D AA8C 6C57 C29C 6BA7 5A4E"], published: true, setup: v::gitlab_runner } }), "https://docs.gitlab.com/omnibus/update/package_signatures/"),
     k("jenkins", "Jenkins LTS", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Jenkins automation server (LTS), from the Jenkins project", "needs Java 21 (openjdk-21-jre, java-21-openjdk), which its package doesn't pull in", Ctl::Third(&Third { base: "pkg.jenkins.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["5E38 6EAD B55F 0150 4CAE 8BCF 7198 F4B7 14AB FC68"], published: true, setup: v::jenkins } }), "https://pkg.jenkins.io/debian-stable/"),
     // ---- Third party, Arch
@@ -1056,6 +1190,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: true,
         only: always,
+        series: &[],
         about: "Packages for booting, networking, building packages, file systems and setup; the base system",
         warn: "",
         ctl: Ctl::Pacman { section: "core", include: "/etc/pacman.d/mirrorlist", before: &["extra-testing", "extra"], needs: &[] },
@@ -1069,6 +1204,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: true,
         only: always,
+        series: &[],
         about: "Everything that isn't in core (holds the former community repository since 2023)",
         warn: "",
         ctl: Ctl::Pacman { section: "extra", include: "/etc/pacman.d/mirrorlist", before: &["multilib-testing", "multilib"], needs: &[] },
@@ -1082,6 +1218,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "32-bit software and libraries for 64-bit systems (Steam, Wine), installed in /usr/lib32",
         warn: "before turning it off, remove the packages installed from it",
         ctl: Ctl::Pacman { section: "multilib", include: "/etc/pacman.d/mirrorlist", before: &[], needs: &[] },
@@ -1095,6 +1232,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "Candidates for core, before they move there (pre-release versions)",
         warn: "testing: the system may break after an update; only for experienced users. Turned on and off together with extra-testing",
         ctl: Ctl::Pacman { section: "core-testing", include: "/etc/pacman.d/mirrorlist", before: &["core"], needs: &["extra-testing"] },
@@ -1108,6 +1246,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "Candidates for extra, before they move there (pre-release versions)",
         warn: "testing: the system may break after an update; only for experienced users. Turned on and off together with core-testing",
         ctl: Ctl::Pacman { section: "extra-testing", include: "/etc/pacman.d/mirrorlist", before: &["extra"], needs: &["core-testing"] },
@@ -1121,6 +1260,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "Candidates for multilib, before they move there",
         warn: "testing: the system may break after an update. Needs core-testing and extra-testing, which are turned on with it",
         ctl: Ctl::Pacman { section: "multilib-testing", include: "/etc/pacman.d/mirrorlist", before: &["multilib"], needs: &["core-testing", "extra-testing"] },
@@ -1134,6 +1274,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "GNOME pre-releases (alpha, beta, release candidates), before they move to extra-testing",
         warn: "unstable: needs core-testing and extra-testing, which are turned on with it; it goes above them",
         ctl: Ctl::Pacman { section: "gnome-unstable", include: "/etc/pacman.d/mirrorlist", before: &["kde-unstable", "core-testing", "core"], needs: &["core-testing", "extra-testing"] },
@@ -1147,6 +1288,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "The latest beta or release candidate of KDE Plasma and its applications",
         warn: "unstable: needs core-testing and extra-testing, which are turned on with it; it goes above them",
         ctl: Ctl::Pacman { section: "kde-unstable", include: "/etc/pacman.d/mirrorlist", before: &["gnome-unstable", "core-testing", "core"], needs: &["core-testing", "extra-testing"] },
@@ -1160,6 +1302,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "Packages in the middle of a rebuild, for Arch's developers",
         warn: "the Arch wiki: \"Do not enable the staging repositories for any reason. Your system will unquestionably break.\" ctrlpanel won't",
         ctl: Ctl::Info,
@@ -1174,6 +1317,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "CachyOS's own packages for any x86-64 CPU, including its fork of pacman; above Arch's repositories",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1187,6 +1331,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "Packages rebuilt for x86-64-v3 CPUs (AVX2), set up by the installer when the CPU has it",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1200,6 +1345,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "Packages rebuilt for x86-64-v4 CPUs (AVX-512); Intel 12th generation and later report v4 but can't run it",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1213,6 +1359,7 @@ pub static KNOWN: &[Known] = &[
         default_in: &[],
         required: false,
         only: always,
+        series: &[],
         about: "Packages rebuilt for AMD Zen 4 and Zen 5 CPUs, set up by the installer on those",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1723,7 +1870,7 @@ deb-src http://deb.debian.org/debian bookworm-updates main non-free-firmware
     #[test]
     fn removal_takes_the_imported_key_out() {
         const DOCKER: &str = include_str!("../../tests/fixtures/keys/docker-ce-rpm.asc");
-        let e = Env { id: "fedora".into(), like: vec![], version: "43".into(), major: "43".into(), codename: String::new(), family: Family::Rhel, arch: "x86_64".into() };
+        let e = Env { id: "fedora".into(), like: vec![], version: "43".into(), major: "43".into(), codename: String::new(), family: Family::Rhel, arch: "x86_64".into(), series: String::new() };
         let repo = v::docker_rpm(&e).unwrap().files[0].1.clone();
         let q = "rpm -q gpg-pubkey --qf %{NAME}-%{VERSION}-%{RELEASE}\t%{VERSION}\t%{SUMMARY}\n";
         let base = [("/etc/os-release", "ID=fedora\nVERSION_ID=43\n"), ("/etc/yum.repos.d/docker-ce.repo", repo.as_str()), ("/etc/pki/rpm-gpg/docker-ce.asc", DOCKER)];
@@ -1983,7 +2130,7 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
     fn every_vendor_definition_is_consistent() {
         let mut checked = 0;
         for (id, like, ver, code, family, arch) in RELEASES {
-            let e = Env { id: id.to_string(), like: like.split_whitespace().map(String::from).collect(), version: ver.to_string(), major: ver.split('.').next().unwrap().to_string(), codename: code.to_string(), family: *family, arch: arch.to_string() };
+            let e = Env { id: id.to_string(), like: like.split_whitespace().map(String::from).collect(), version: ver.to_string(), major: ver.split('.').next().unwrap().to_string(), codename: code.to_string(), family: *family, arch: arch.to_string(), series: String::new() };
             for k in KNOWN.iter().filter(|k| applies(k, &e)) {
                 let Ctl::Third(t) = k.ctl else { continue };
                 let How::Keyed { fingerprints, setup, .. } = t.how else { continue };
@@ -2055,12 +2202,14 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
             }
         }
         for (id, like, ver, code, family, arch) in rel {
-            let e = Env { id: id.into(), like: like.split_whitespace().map(String::from).collect(), version: ver.into(), major: ver.split('.').next().unwrap().into(), codename: code.into(), family, arch: arch.into() };
-            for k in KNOWN.iter().filter(|k| applies(k, &e)) {
+            let e = Env { id: id.into(), like: like.split_whitespace().map(String::from).collect(), version: ver.into(), major: ver.split('.').next().unwrap().into(), codename: code.into(), family, arch: arch.into(), series: String::new() };
+            // every release series of an entry that has several
+            for (k, series) in KNOWN.iter().filter(|k| applies(k, &e)).flat_map(|k| if k.series.is_empty() { vec![(k, "")] } else { k.series.iter().map(|s| (k, *s)).collect() }) {
                 let Ctl::Third(t) = k.ctl else { continue };
                 let How::Keyed { fingerprints, setup, .. } = t.how else { continue };
+                let e = with_series(&e, series);
                 let Some(s) = setup(&e) else { continue };
-                let what = format!("{} {id} {ver} {arch}", k.id);
+                let what = if series.is_empty() { format!("{} {id} {ver} {arch}", k.id) } else { format!("{}@{series} {id} {ver} {arch}", k.id) };
                 for (url, _) in &s.keys {
                     println!("key\t{what}\t{url}\t{}", fingerprints.iter().map(|f| crate::sys::pgp::normalize(f)).collect::<Vec<_>>().join(","));
                 }
@@ -2092,7 +2241,7 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
     /// sources.list(5) requires; Netdata's adds By-Hash.
     #[test]
     fn flat_apt_repositories() {
-        let e = Env { id: "debian".into(), like: vec![], version: "13".into(), major: "13".into(), codename: "trixie".into(), family: Family::Debian, arch: "amd64".into() };
+        let e = Env { id: "debian".into(), like: vec![], version: "13".into(), major: "13".into(), codename: "trixie".into(), family: Family::Debian, arch: "amd64".into(), series: String::new() };
         let k8s = v::kubernetes(&e).unwrap();
         assert_eq!(k8s.files[0].1, "# Kubernetes v1.37, set up by ctrlpanel\nTypes: deb\nURIs: https://pkgs.k8s.io/core:/stable:/v1.37/deb/\nSuites: /\nSigned-By: /etc/apt/keyrings/kubernetes.asc\n");
         assert!(v::jenkins(&e).unwrap().files[0].1.contains("Suites: binary/\nSigned-By:"));
@@ -2139,7 +2288,7 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
     fn shared_key_is_kept() {
         const KEY: &str = include_str!("../../tests/fixtures/keys/microsoft.asc");
         let osr = "ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n";
-        let e = Env { id: "debian".into(), like: vec![], version: "12".into(), major: "12".into(), codename: "bookworm".into(), family: Family::Debian, arch: "amd64".into() };
+        let e = Env { id: "debian".into(), like: vec![], version: "12".into(), major: "12".into(), codename: "bookworm".into(), family: Family::Debian, arch: "amd64".into(), series: String::new() };
         let prod = v::microsoft(&e).unwrap().files[0].1.clone();
         let vscode = "Types: deb\nURIs: https://packages.microsoft.com/repos/code\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/microsoft.asc\n";
         let base = [("/etc/os-release", osr), ("/etc/apt/sources.list.d/microsoft-prod.sources", prod.as_str()), ("/etc/apt/keyrings/microsoft.asc", KEY)];
@@ -2167,7 +2316,7 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         let ctx = system("conflict", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/mariadb.sources", maria)], &[("dpkg --print-architecture", 0, "amd64\n")]);
         assert!(states(&ctx).contains(&("mariadb", "on".into())));
         let err = set_plan(&ctx, "mysql", true, &no_fetch).unwrap_err();
-        assert!(err.contains("MariaDB 11.8 LTS is set up") && err.contains("remove it first"), "{err}");
+        assert!(err.contains("MariaDB is set up") && err.contains("remove it first"), "{err}");
     }
 
     /// PostgreSQL's dnf repository on AlmaLinux 8: the distribution's postgresql module is
@@ -2205,7 +2354,7 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
     fn key_expiry_and_refresh() {
         const KEY: &str = include_str!("../../tests/fixtures/keys/kubernetes-v1.37.asc");
         let osr = "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n";
-        let e = Env { id: "debian".into(), like: vec![], version: "13".into(), major: "13".into(), codename: "trixie".into(), family: Family::Debian, arch: "amd64".into() };
+        let e = Env { id: "debian".into(), like: vec![], version: "13".into(), major: "13".into(), codename: "trixie".into(), family: Family::Debian, arch: "amd64".into(), series: String::new() };
         let src = v::kubernetes(&e).unwrap().files[0].1.clone();
         // a stored key that isn't the vendor's (here another key altogether) is replaced
         let stale = crate::sys::pgp::tests_key().to_string();
@@ -2269,5 +2418,124 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         let e = env(&ctx);
         assert_eq!(e.codename, "bookwormnTrustedyes");
         assert!(!e.codename.contains(['\n', ' ', ':']));
+    }
+
+    /// An entry with release series: added with the one chosen (the default otherwise, with
+    /// the others named), refused a series it doesn't have; the series set up here is read
+    /// back from its file (edited, by the lines it still shares); one set up here moves to
+    /// another by rewriting its file (the same key stays), and is removed as it is.
+    #[test]
+    fn release_series() {
+        const KEY: &str = include_str!("../../tests/fixtures/keys/kubernetes-v1.37.asc");
+        let osr = "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n";
+        let arch = [("dpkg --print-architecture", 0, "amd64\n")];
+        let src = "/etc/apt/sources.list.d/kubernetes.sources";
+        let keyfile = "/etc/apt/keyrings/kubernetes.asc";
+        let fetch_v = |want: &'static str| move |url: &str| -> Result<Vec<u8>, String> {
+            assert_eq!(url, format!("https://pkgs.k8s.io/core:/stable:/v{want}/deb/Release.key"));
+            Ok(KEY.as_bytes().to_vec())
+        };
+        let ctx = system("ser-off", Family::Debian, &[("/etc/os-release", osr)], &arch);
+        let e = env(&ctx);
+        let k = find(&ctx, "kubernetes").unwrap();
+        assert_eq!(series_offered(&e, k), vec!["1.37", "1.36", "1.35"]);
+        assert_eq!(series_here(&ctx, &e, k), None);
+        // a series chosen
+        let p = set_series_plan(&ctx, "kubernetes", true, Some("1.36"), &fetch_v("1.36")).unwrap();
+        assert_eq!(p.title, "Add Kubernetes 1.36");
+        let file = written(&p, src).unwrap().to_string();
+        assert!(file.contains("URIs: https://pkgs.k8s.io/core:/stable:/v1.36/deb/\n"), "{file}");
+        assert!(written(&p, keyfile).is_some());
+        assert!(p.notes.iter().any(|n| n.contains("release series 1.36") && n.contains("1.37, 1.35")), "{:?}", p.notes);
+        // the default, with the others named
+        let p = set_plan(&ctx, "kubernetes", true, &fetch_v("1.37")).unwrap();
+        assert!(written(&p, src).unwrap().contains("/v1.37/deb/"));
+        assert!(p.notes.iter().any(|n| n.contains("release series 1.37") && n.contains("1.36, 1.35")), "{:?}", p.notes);
+        // refused: a series it doesn't have, one where it has none, one when turning it off
+        assert!(set_series_plan(&ctx, "kubernetes", true, Some("1.30"), &no_fetch).unwrap_err().contains("isn't one of its release series (1.37, 1.36, 1.35)"));
+        assert!(set_series_plan(&ctx, "docker", true, Some("1"), &no_fetch).unwrap_err().contains("has no release series"));
+        assert!(set_series_plan(&ctx, "kubernetes", false, Some("1.36"), &no_fetch).unwrap_err().contains("is turned on"));
+
+        // 1.36 set up here
+        let ctx = system("ser-on", Family::Debian, &[("/etc/os-release", osr), (src, file.as_str()), (keyfile, KEY)], &arch);
+        let e = env(&ctx);
+        assert_eq!(state(&ctx, &e, k), State::On);
+        assert_eq!(series_here(&ctx, &e, k), Some("1.36"));
+        assert_eq!(keys_here(&ctx, &e, k).len(), 1);
+        assert!(set_series_plan(&ctx, "kubernetes", true, Some("1.36"), &fetch_v("1.36")).unwrap_err().contains("1.36 is already on"));
+        assert!(set_plan(&ctx, "kubernetes", true, &no_fetch).unwrap_err().contains("already on"));
+        // moved to 1.37: the file rewritten, the same key left as it is
+        let p = set_series_plan(&ctx, "kubernetes", true, Some("1.37"), &fetch_v("1.37")).unwrap();
+        assert_eq!(p.title, "Switch Kubernetes from 1.36 to 1.37");
+        assert_eq!(p.steps.len(), 1, "{:?}", p.steps);
+        assert!(written(&p, src).unwrap().contains("/v1.37/deb/"));
+        assert!(p.notes.iter().any(|n| n.contains("stay as they are")), "{:?}", p.notes);
+        // a key that isn't pinned is refused there too
+        let other = |_: &str| -> Result<Vec<u8>, String> { Ok(crate::sys::pgp::tests_key().as_bytes().to_vec()) };
+        assert!(set_series_plan(&ctx, "kubernetes", true, Some("1.35"), &other).unwrap_err().contains("refused the signing key"));
+        // removed as set up
+        let p = set_plan(&ctx, "kubernetes", false, &no_fetch).unwrap();
+        assert_eq!(p.title, "Remove Kubernetes 1.36");
+        assert!(p.steps.contains(&Step::Remove { path: src.into() }) && p.steps.contains(&Step::Remove { path: keyfile.into() }), "{:?}", p.steps);
+
+        // edited since: a comment added still reads as 1.36; another address altogether doesn't
+        let commented = format!("# pinned for the cluster\n{file}");
+        let ctx = system("ser-edit", Family::Debian, &[("/etc/os-release", osr), (src, commented.as_str()), (keyfile, KEY)], &arch);
+        assert_eq!(series_here(&ctx, &env(&ctx), k), Some("1.36"));
+        let moved = file.replace("pkgs.k8s.io/core:/stable:/v1.36", "pkgs.k8s.io/core:/stable:/v1.38");
+        let ctx = system("ser-edit2", Family::Debian, &[("/etc/os-release", osr), (src, moved.as_str()), (keyfile, KEY)], &arch);
+        assert_eq!(series_here(&ctx, &env(&ctx), k), None);
+        assert!(set_series_plan(&ctx, "kubernetes", true, Some("1.37"), &no_fetch).unwrap_err().contains("changed since ctrlpanel wrote it"));
+        // set up outside ctrlpanel
+        let own = "deb [signed-by=/etc/apt/keyrings/k8s.gpg] https://pkgs.k8s.io/core:/stable:/v1.34/deb/ /\n";
+        let ctx = system("ser-own", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/k8s.list", own)], &arch);
+        assert_eq!(state(&ctx, &env(&ctx), k), State::On);
+        assert!(set_series_plan(&ctx, "kubernetes", true, Some("1.37"), &no_fetch).unwrap_err().contains("set up outside ctrlpanel"));
+    }
+
+    /// Elastic's apt file is named after its series, as Elastic's instructions name theirs: a
+    /// move from 9.x to 8.x writes the 8.x file and removes the 9.x one, and keeps the key both
+    /// name. On dnf, PostgreSQL's server series is the second section of one file.
+    #[test]
+    fn release_series_files() {
+        const ELASTIC: &str = include_str!("../../tests/fixtures/keys/elastic.asc");
+        const PGDG: &str = include_str!("../../tests/fixtures/keys/pgdg-rhel.asc");
+        let osr = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n";
+        let arch = [("dpkg --print-architecture", 0, "amd64\n")];
+        let e = Env { id: "ubuntu".into(), like: vec!["debian".into()], version: "24.04".into(), major: "24".into(), codename: "noble".into(), family: Family::Debian, arch: "amd64".into(), series: String::new() };
+        let nine = v::elastic(&e).unwrap().files.remove(0);
+        assert_eq!(nine.0, "/etc/apt/sources.list.d/elastic-9.x.sources", "the name earlier versions wrote");
+        let fetch = |url: &str| -> Result<Vec<u8>, String> {
+            assert_eq!(url, "https://artifacts.elastic.co/GPG-KEY-elasticsearch");
+            Ok(ELASTIC.as_bytes().to_vec())
+        };
+        let key = "/etc/apt/keyrings/elasticsearch.asc";
+        let ctx = system("ser-el", Family::Debian, &[("/etc/os-release", osr), (nine.0, nine.1.as_str()), (key, ELASTIC)], &arch);
+        let k = find(&ctx, "elastic").unwrap();
+        assert_eq!(series_here(&ctx, &env(&ctx), k), Some("9.x"));
+        let p = set_series_plan(&ctx, "elastic", true, Some("8.x"), &fetch).unwrap();
+        let eight = written(&p, "/etc/apt/sources.list.d/elastic-8.x.sources").unwrap();
+        assert!(eight.contains("URIs: https://artifacts.elastic.co/packages/8.x/apt\n"), "{eight}");
+        assert!(p.steps.contains(&Step::Remove { path: nine.0.into() }));
+        assert!(!p.steps.iter().any(|s| matches!(s, Step::Remove { path } | Step::Write { path, .. } if path == key)), "{:?}", p.steps);
+        let ctx = system("ser-el8", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/elastic-8.x.sources", eight), (key, ELASTIC)], &arch);
+        let e8 = env(&ctx);
+        assert_eq!(series_here(&ctx, &e8, k), Some("8.x"));
+        assert_eq!(managed(&ctx), vec![("elastic", vec!["/etc/apt/sources.list.d/elastic-8.x.sources"])]);
+        let p = set_plan(&ctx, "elastic", false, &no_fetch).unwrap();
+        assert!(p.steps.contains(&Step::Remove { path: "/etc/apt/sources.list.d/elastic-8.x.sources".into() }) && p.steps.contains(&Step::Remove { path: key.into() }), "{:?}", p.steps);
+
+        let osr = "ID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.7\"\n";
+        let fetch = |_: &str| -> Result<Vec<u8>, String> { Ok(PGDG.as_bytes().to_vec()) };
+        let ctx = system("ser-pg", Family::Rhel, &[("/etc/os-release", osr)], &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
+        let p = set_series_plan(&ctx, "pgdg", true, Some("16"), &fetch).unwrap();
+        let repo = written(&p, "/etc/yum.repos.d/pgdg-redhat-all.repo").unwrap();
+        assert!(repo.contains("[pgdg-common]\n") && repo.contains("[pgdg16]\n") && repo.contains("baseurl=https://download.postgresql.org/pub/repos/yum/16/redhat/rhel-9-$basearch\n"), "{repo}");
+        assert!(!repo.contains("pgdg18"), "{repo}");
+        let ctx = system("ser-pg2", Family::Rhel, &[("/etc/os-release", osr), ("/etc/yum.repos.d/pgdg-redhat-all.repo", repo), ("/etc/pki/rpm-gpg/PGDG-RPM-GPG-KEY-RHEL", PGDG)], &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
+        let p = set_series_plan(&ctx, "pgdg", true, Some("17"), &fetch).unwrap();
+        assert_eq!(p.title, "Switch PostgreSQL (PGDG) from 16 to 17");
+        assert!(written(&p, "/etc/yum.repos.d/pgdg-redhat-all.repo").unwrap().contains("[pgdg17]\n"));
+        assert!(!p.steps.iter().any(|s| matches!(s, Step::Run { .. })), "no module step on a move: {:?}", p.steps);
     }
 }

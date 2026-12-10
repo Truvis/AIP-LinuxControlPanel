@@ -10,14 +10,14 @@ reported. Read-only: the panel runs with --dry-run, $EDITOR is a no-op, and ever
 answered with Esc (never y), so nothing on the machine changes.
 
 usage: python3 tests/e2e/ui_click_test.py [BINARY [SECTIONS]]   (needs pyte: pip install pyte)
-SECTIONS is the section keys to test (default all: 1234567890-=); run several at once to
+SECTIONS is the section keys to test (default all: 1234567890-=+*!); run several at once to
 go faster, each in its own pseudo-terminal.
 exit status: 0 when every action reacted, 1 otherwise."""
 import fcntl, os, pty, select, struct, sys, termios, time, tempfile
 import pyte
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else "target/release/ctrlpanel"
-SECTIONS = sys.argv[2] if len(sys.argv) > 2 else "1234567890-=+*"
+SECTIONS = sys.argv[2] if len(sys.argv) > 2 else "1234567890-=+*!"
 COLS, ROWS = 160, 46
 # the palette's colours as pyte reports them (Night theme)
 MUTED, CYAN, ACCENT, SEL = "737aa2", "7dcfff", "7aa2f7", "2e3c64"

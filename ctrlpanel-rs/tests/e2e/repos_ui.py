@@ -6,7 +6,8 @@
 # Packages > Catalog in the panel (run as root in a Debian or Ubuntu container with network
 # access, with pyte): Kubernetes' repository is added from the command line with its stored key
 # replaced by one that expired in 2020; the Catalog row shows that, i shows the key and how its
-# pin was made, K previews fetching the vendor's key again and y applies it, and t removes the entry.
+# pin was made, K previews fetching the vendor's key again and y applies it, V moves it to another
+# release series (the form's choice, then the preview), and t removes the entry.
 #   python3 repos_ui.py [path to ctrlpanel]
 import os, pty, select, subprocess, sys, time, fcntl, termios, struct, pyte
 
@@ -100,8 +101,17 @@ try:
     check("  writing only the key file", f"write {KEY}" in text() or KEY in text())
     key("y", 4)
     check("y applies it: the vendor's key replaces the expired one", wait_for("done: Refresh", t=30) and "mDMEXgvhABYJKwYBBAHaRw8BAQdA6rWpq" not in open(KEY).read())
+    check("the row names the series set up and those offered", wait_for("Kubernetes 1.37", "series 1.37, 1.36, 1.35 (V)", t=10))
+    key("V", 1)
+    check("V opens the release series form at the series here", wait_for("Kubernetes release series", "Series", "1.37", t=10))
+    key("\x1b[C", 0.5)   # Right: the next series
+    check("  Right chooses 1.36", "1.36" in text())
+    key("\r", 1)
+    check("Enter previews the move, rewriting the repository file", wait_for("Switch Kubernetes from 1.37 to 1.36", "edit /etc/apt/sources.list.d/kubernetes.sources", t=60))
+    key("y", 4)
+    check("y moves it: the file names v1.36, the row says 1.36", wait_for("done: Switch", "Kubernetes 1.36", t=30) and "/v1.36/deb/" in open("/etc/apt/sources.list.d/kubernetes.sources").read())
     key("t", 1)
-    check("t previews removing it", wait_for("Remove Kubernetes", t=30))
+    check("t previews removing it", wait_for("Remove Kubernetes 1.36", t=30))
     key("y", 4)
     check("y removes it", wait_for("done: Remove", t=30) and not os.path.exists("/etc/apt/sources.list.d/kubernetes.sources") and not os.path.exists(KEY))
 finally:
