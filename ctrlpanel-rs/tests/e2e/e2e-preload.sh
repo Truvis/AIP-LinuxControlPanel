@@ -19,10 +19,11 @@ LIBZ=$(ls /usr/lib/x86_64-linux-gnu/libz.so.1 /usr/lib64/libz.so.1 /usr/lib/libz
 # Remove every artifact and stop the helper processes: at exit, and once before starting, in
 # case an earlier run was cut short.
 cleanup() {
-    rm -f /etc/ld.so.preload /etc/ld.so.preload.ctrlpanel-off /etc/sudoers.d/zz-e2e /dev/shm/libz-e2e.so /etc/profile.d/zz-e2e.sh
+    rm -f /etc/ld.so.preload /etc/ld.so.preload.ctrlpanel-off /etc/sudoers.d/zz-e2e /dev/shm/libz-e2e.so /var/tmp/libz-e2e.so /etc/profile.d/zz-e2e.sh
     rm -rf /etc/systemd/system/cron.service.d/zz-e2e.conf /etc/systemd/system/crond.service.d/zz-e2e.conf
     systemctl unset-environment LD_PRELOAD 2>/dev/null
     [ -n "${SLP:-}" ] && kill "$SLP" 2>/dev/null
+    [ -n "${SLP2:-}" ] && kill "$SLP2" 2>/dev/null
     [ -n "${PY:-}" ] && kill "$PY" 2>/dev/null
 }
 trap cleanup EXIT
@@ -37,9 +38,16 @@ check "clean system: audit passes the loader checks" '[ "$($C audit 2>/dev/null 
 
 # A process that preloads a library from /dev/shm (tmpfs, a typical drop spot), and one that
 # maps executable anonymous memory (memfd_create plus PROT_EXEC), which detection should
-# report for review. Both just sleep.
-cp "$LIBZ" /dev/shm/libz-e2e.so
-LD_PRELOAD=/dev/shm/libz-e2e.so sleep 600 & SLP=$!
+# report for review. Both just sleep. Docker mounts /dev/shm noexec, where ld.so refuses the
+# preload: there the library goes to /var/tmp instead, and a second process tries /dev/shm,
+# which must be reported as tried but not loaded.
+DROP=/dev/shm; findmnt -no OPTIONS /dev/shm 2>/dev/null | grep -qw noexec && DROP=/var/tmp
+cp "$LIBZ" $DROP/libz-e2e.so
+LD_PRELOAD=$DROP/libz-e2e.so sleep 600 & SLP=$!
+if [ $DROP != /dev/shm ]; then
+    cp "$LIBZ" /dev/shm/libz-e2e.so
+    LD_PRELOAD=/dev/shm/libz-e2e.so sleep 600 2>/dev/null & SLP2=$!
+fi
 python3 -c "import os,mmap,time; fd=os.memfd_create('e2e'); os.write(fd, b'\x90'*4096); m=mmap.mmap(fd,4096,prot=mmap.PROT_READ|mmap.PROT_EXEC); time.sleep(600)" & PY=$!
 # Debian calls the service cron, RHEL crond: give whichever exists a drop-in that sets
 # LD_PRELOAD, plus a login script and a sudo rule that pass loader variables on.
@@ -59,8 +67,12 @@ check "unit drop-in Environment= found" 'echo "$out" | grep -q "ALERT.*zz-e2e.co
 check "profile.d LD_AUDIT found" 'echo "$out" | grep -q "ALERT.*zz-e2e.sh:1"'
 check "systemd manager environment found" 'echo "$out" | grep -q "ALERT.*systemd manager environment.*e2e-manager"'
 [ $sudo = 1 ] && check "sudo env_keep found" 'echo "$out" | grep -q "ALERT.*sudo.*zz-e2e:1"'
-check "running process with LD_PRELOAD, loaded" 'echo "$out" | grep -A1 "LD_PRELOAD=/dev/shm/libz-e2e.so" | grep -q "loaded"'
-check "mapping from /dev/shm" 'echo "$out" | grep -q "ALERT.*mapping.*/dev/shm/libz-e2e.so"'
+check "running process with LD_PRELOAD, loaded" 'echo "$out" | grep -A1 "LD_PRELOAD=$DROP/libz-e2e.so" | grep -q "loaded"'
+check "mapping from $DROP" 'echo "$out" | grep -q "ALERT.*mapping.*$DROP/libz-e2e.so"'
+if [ $DROP != /dev/shm ]; then
+    check "noexec /dev/shm: the attempt is an alert, reported as not loaded" 'echo "$out" | grep -A1 "ALERT.*LD_PRELOAD=/dev/shm/libz-e2e.so" | grep -q "not loaded: ld.so mapped the file but couldn.t map its code"'
+    check "noexec /dev/shm: no code mapping reported for it" '! echo "$out" | grep -q "mapping.*/dev/shm/libz-e2e.so"'
+fi
 check "executable memfd mapping" 'echo "$out" | grep -q "review.*mapping.*/memfd:e2e"'
 check "json parses" '$C preload --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"processes\"] > 0 and d[\"hits\"]"'
 aud=$($C audit 2>/dev/null)
@@ -86,7 +98,7 @@ check "rollback restores it" '[ "$(cat /etc/ld.so.preload)" = "$LIBZ" ]'
 out=$(python3 -c 'import os, sys; os.setgroups([]); os.setgid(65534); os.setuid(65534); os.execv(sys.argv[1], sys.argv[1:])' $C preload 2>&1 >/dev/null)
 check "as nobody: says what it couldn't read" 'echo "$out" | grep -q "run as root to see them all"'
 
-cleanup; SLP= PY=
+cleanup; SLP= SLP2= PY=
 sleep 1
 # a service that started while the manager environment held the test value keeps it: that is a
 # true finding, not a leftover, so only the test's own files and settings must be gone

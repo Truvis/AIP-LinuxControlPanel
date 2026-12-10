@@ -247,8 +247,10 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
 | `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules idle` | What uses each loaded module (references, modules that need it, devices it drives, mounts, the boot file that loads it); the idle ones by default, every loaded module with `--all` | `--all`, `--json` | no |
-| `modules block MODULE` / `unblock MODULE` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`; blocks in other files are named, not changed | `--yes`, `--dry-run` | yes |
-| `modules load MODULE` / `unload MODULE` | Load or unload a module now with `modprobe` (the rollback does the opposite); not kept across a reboot; a module in use isn't unloaded | `--yes`, `--dry-run` | yes |
+| `modules block MODULE...` / `unblock MODULE...` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`, several in one edit; blocks in other files are named, not changed; the preview names the modules that need them and so can't load either, loaded ones first | `--yes`, `--dry-run` | yes |
+| `modules load MODULE...` / `unload MODULE...` | Load or unload modules now with `modprobe` (the rollback does the opposite); not kept across a reboot. Unloading also unloads the modules holding them, holders first, and refuses when a device, a mount or a program holds one, or when one has network interfaces of its link kind (unloading would delete them) | `--yes`, `--dry-run` | yes |
+| `modules tree MODULE` | What a module requires (modinfo depends, recursively; soft dependencies) and what uses it (holders, recursively; network interfaces), as trees | `--json` | no |
+| `modules add MODULE [KEY=VALUE...]` | Load a module now and/or at every boot with parameters it takes: `/etc/modules-load.d/ctrlpanel-MODULE.conf`, and the parameters in `/etc/modprobe.d/zz-ctrlpanel-MODULE.conf`, read after every other modprobe.d file so its values win | `--now`, `--boot` (neither: both), `--yes`, `--dry-run` | yes |
 
 ### Shell integration
 
@@ -277,7 +279,8 @@ root or systemd).
 |---|---|---|---|
 | `--dry-run` | `-n` | the panel, every change | show previews, change nothing |
 | `--yes` | `-y` | every change | don't ask before applying. Firewall changes, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
-| `--now` | | `startup enable`, `startup disable` | also start or stop the unit now |
+| `--now` | | `startup enable`, `startup disable`, `modules add` | also start or stop the unit now; load the module now |
+| `--boot` | | `modules add` | load the module at every boot |
 | `--all` | | `startup` | list every unit file, not only those that start at boot |
 | `--json` | | `audit`, `history`, `cleanup`, `startup`, `startup boot`, `startup entries`, `startup guests` | machine-readable output |
 | `--fail-only` | | `audit` | only failing checks |

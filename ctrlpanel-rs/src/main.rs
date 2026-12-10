@@ -115,9 +115,17 @@ USAGE
                                               on an alert)
   ctrlpanel modules idle [--all] [--json]     what uses each loaded module (references, modules that need
                                               it, devices it drives, mounts); the idle ones by default
-  ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that (ctrlpanel's own
-                                              modprobe.d file only)
-  ctrlpanel modules load|unload MODULE        load or unload a module now (modprobe; not one in use)
+  ctrlpanel modules block|unblock MODULE...   stop modules from loading, or undo that (ctrlpanel's own
+                                              modprobe.d file only); the preview names the modules
+                                              that need them and so can't load either
+  ctrlpanel modules load|unload MODULE...     load or unload modules now (modprobe); unloading also
+                                              unloads the modules that hold them, holders first, and
+                                              refuses one held by anything else (a device, a mount)
+  ctrlpanel modules tree MODULE               what a module requires and what uses it, as trees
+  ctrlpanel modules add MODULE [KEY=VALUE...] [--now] [--boot]
+                                              load a module now (--now) and/or at every boot (--boot,
+                                              /etc/modules-load.d, parameters in /etc/modprobe.d);
+                                              neither flag means both
 
   ctrlpanel apps [--json]                     installed server software found from running and enabled
                                               services, with where its configuration lives
@@ -345,6 +353,8 @@ struct Opts {
     now: bool,
     /// --all: startup lists every unit file, modules lists every module.
     all: bool,
+    /// --boot: modules add makes the module load at every boot.
+    boot: bool,
 }
 
 /// Parse the options, refuse control characters in arguments, detect the distribution, and
@@ -360,7 +370,7 @@ fn main() -> ExitCode {
     if util::is_root() {
         let _ = unsafe { util::harden_root_env() };
     }
-    let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false };
+    let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false, boot: false };
     let mut pos: Vec<String> = Vec::new();
     // env::args() panics on an argument that isn't valid Unicode: such an argument ends the
     // program with a panic message rather than a usage error.
@@ -380,6 +390,7 @@ fn main() -> ExitCode {
             "--markdown" => o.markdown = true,
             "--now" => o.now = true,
             "--all" => o.all = true,
+            "--boot" => o.boot = true,
             "-h" | "--help" => {
                 print!("{HELP}\nABOUT\n");
                 for (k, v) in ABOUT {
@@ -2019,30 +2030,96 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(verb @ ("block" | "unblock")) => {
-            let Some(name) = rest.get(1) else {
-                eprintln!("usage: ctrlpanel modules {verb} MODULE");
+            let names: Vec<&str> = rest[1..].iter().map(String::as_str).collect();
+            if names.is_empty() {
+                eprintln!("usage: ctrlpanel modules {verb} MODULE...");
                 return ExitCode::from(1);
-            };
+            }
             if !util::is_root() && !o.dry {
                 eprintln!("changing modprobe.d needs root (try --dry-run to preview)");
                 return ExitCode::from(1);
             }
             let ctx = security::Ctx::system(d.family);
-            plan_or_fail(if verb == "block" { security::block_modules_plan(&ctx, &[name.as_str()]) } else { security::unblock_module_plan(&ctx, name) }, o)
+            plan_or_fail(if verb == "block" { security::block_modules_plan(&ctx, &names) } else { security::unblock_modules_plan(&ctx, &names) }, o)
         }
         Some(verb @ ("load" | "unload")) => {
-            let Some(name) = rest.get(1) else {
-                eprintln!("usage: ctrlpanel modules {verb} MODULE");
+            let names: Vec<String> = rest[1..].to_vec();
+            if names.is_empty() {
+                eprintln!("usage: ctrlpanel modules {verb} MODULE...");
                 return ExitCode::from(1);
-            };
+            }
             if !util::is_root() && !o.dry {
                 eprintln!("loading or unloading a module needs root (try --dry-run to preview)");
                 return ExitCode::from(1);
             }
-            plan_or_fail(sys::modules::load_plan(name, verb == "load"), o)
+            let plan = if verb == "load" {
+                sys::modules::load_many_plan(&names)
+            } else {
+                let dir = sys::modules::module_dir(&root, &sys::modules::release(&root)).unwrap_or_default();
+                let ifs = sys::modules::system_ifaces(&root, &dir);
+                sys::modules::unload_tree_plan(&names, &|m| sys::modules::holders(&root, m), &|m| sys::modules::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default())
+            };
+            plan_or_fail(plan, o)
+        }
+        Some("tree") => {
+            let Some(name) = rest.get(1).filter(|n| sys::modules::valid_name(n)) else {
+                eprintln!("usage: ctrlpanel modules tree MODULE");
+                return ExitCode::from(1);
+            };
+            let loaded = sys::modules::proc_modules(&root);
+            let state = |m: &str| if loaded.contains(m) { "loaded".to_string() } else { String::new() };
+            let req = sys::modules::dep_tree(name, &sys::modules::requires, 6);
+            let users = sys::modules::dep_tree(name, &|m| sys::modules::holders(&root, m), 6);
+            if o.json {
+                println!("{}", serde_json::json!({ "module": sys::modules::norm(name), "loaded": loaded.contains(&sys::modules::norm(name)), "requires": req, "used_by": users }));
+                return ExitCode::SUCCESS;
+            }
+            println!("{}{}", paint(&sys::modules::norm(name), "1"), if loaded.contains(&sys::modules::norm(name)) { "  (loaded)" } else { "" });
+            println!("requires:");
+            if req.is_empty() {
+                println!("  nothing");
+            }
+            for l in sys::modules::tree_lines(&req, &state) {
+                println!("  {l}");
+            }
+            let (pre, post) = sys::modules::softdeps(name);
+            if !pre.is_empty() || !post.is_empty() {
+                println!("soft dependencies: before {}; after {}", if pre.is_empty() { "-".to_string() } else { pre.join(", ") }, if post.is_empty() { "-".to_string() } else { post.join(", ") });
+            }
+            println!("used by:");
+            if users.is_empty() {
+                println!("  no module");
+            }
+            for l in sys::modules::tree_lines(&users, &state) {
+                println!("  {l}");
+            }
+            let dir = sys::modules::module_dir(&root, &sys::modules::release(&root)).unwrap_or_default();
+            if let Some(v) = sys::modules::system_ifaces(&root, &dir).get(&sys::modules::norm(name)) {
+                println!("network interfaces (unloading the module deletes them): {}", v.join(", "));
+            }
+            ExitCode::SUCCESS
+        }
+        Some("add") => {
+            let Some(name) = rest.get(1) else {
+                eprintln!("usage: ctrlpanel modules add MODULE [KEY=VALUE...] [--now] [--boot]");
+                return ExitCode::from(1);
+            };
+            if !util::is_root() && !o.dry {
+                eprintln!("adding a module needs root (try --dry-run to preview)");
+                return ExitCode::from(1);
+            }
+            let n = sys::modules::norm(name);
+            let (now, boot) = if !o.now && !o.boot { (true, true) } else { (o.now, o.boot) };
+            let a = sys::modules::Add { name: n.clone(), params: rest[2..].to_vec(), now, boot };
+            let inv = sys::modules::inventory(&root);
+            let known = sys::modules::valid_name(&n) && util::run(&["modinfo", "--", &n]).ok();
+            let builtin = inv.dir.as_deref().is_some_and(|dir| sys::modules::builtin(&root, dir).contains(&n));
+            let at_boot = inv.modules.iter().find(|m| m.name == n).map(|m| m.at_boot.clone()).unwrap_or_default();
+            let loaded = sys::modules::proc_modules(&root).contains(&n);
+            plan_or_fail(sys::modules::add_plan(&root, &a, known, builtin, &sys::modules::params(&n), loaded, &at_boot), o)
         }
         Some(other) => {
-            eprintln!("unknown modules command {}; try `ctrlpanel modules`, `modules block|unblock MODULE` or `modules load|unload MODULE`", util::sanitize(other));
+            eprintln!("unknown modules command {}; try `ctrlpanel modules`, `modules block|unblock|load|unload MODULE...`, `modules tree MODULE` or `modules add MODULE`", util::sanitize(other));
             ExitCode::from(1)
         }
     }

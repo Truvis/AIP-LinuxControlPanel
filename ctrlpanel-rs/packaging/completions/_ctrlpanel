@@ -290,7 +290,7 @@ _ctrlpanel() {
             local -a mods=(${(f)"$(awk '$1 == "blacklist" { print $2 }' /etc/modprobe.d/60-ctrlpanel-hardening.conf 2>/dev/null)"})
             _wanted modules expl 'blocked module' compadd -a mods && ret=0
           else
-            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((idle\:"what uses each loaded module" block\:"stop a module from loading" unblock\:"let a blocked module load again" load\:"load a module now" unload\:"unload a module now"))' && ret=0
+            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((idle\:"what uses each loaded module" block\:"stop a module from loading" unblock\:"let a blocked module load again" load\:"load a module now" unload\:"unload a module now" tree\:"what a module requires and what uses it" add\:"load a module now and/or at every boot"))' '--now[load it now]' '--boot[load it at every boot]' && ret=0
           fi
           ;;
       esac

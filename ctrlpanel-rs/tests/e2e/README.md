@@ -22,6 +22,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 24.04 + netplan.io, network-manager (`netnoble`) | `e2e-net.sh` (netplan → systemd-networkd, systemd-networkd, NetworkManager) | 47 |
 | Ubuntu 24.04 + ifupdown (`ifnoble`) | `e2e-net.sh` (classic ifupdown, Proxmox VE's interfaces.new) | 14 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with nginx, haproxy and the OpenSSH server) | `e2e-apps.sh` (discovery, checks, edits with nginx -t, sshd's guard) | 31; 31; 30; 30; 31 |
+| Debian 12; Ubuntu 22.04 (booted Docker containers, python3-pyte) | `ui_click_test.py` (every section; the first run found the Dashboard's time sync popup freezing the panel for 15 to 25 s where systemd-timesyncd is stopped) | 653 each |
 | Fedora 41; AlmaLinux 9.9 (booted Docker containers, pyte from pip) | `ui_click_test.py` (every section; on Fedora the sections it first missed re-run with the fix for the sidebar's app marks: 323 actions) | 662 (re-run: 323), 653 |
 | AlmaLinux 9.9 (dnf 4); Fedora 41 (dnf5) (booted Docker containers, with their mirrors) | `e2e-rpm.sh` (search, previews, install and remove with rollbacks, versionlock, updates and advisories, the pending-security and automatic-updates fixes) | 20; 22 |
 | Arch Linux, systemd 262 (a booted Docker container with its own cgroup2 hierarchy, below; the mirrors, archive.archlinux.org, security.archlinux.org) | `e2e-arch.sh` (Startup, hardening fixes, SSH logins for the umask and root-login fixes, the SSH checks without host keys, pacman installs, holds and updates with arch-audit; root logins turned off only once sudoers grants wheel), `ui_click_test.py` (every section) | 81, 653 |
@@ -31,9 +32,11 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with the OpenSSH server and client, and sudo) | `e2e.sh` (the hardening fixes: SSH with a real reload or, behind Debian 12's listening ssh.socket, a restart; the root-login guard with sudoers granting the admin group; login.defs, sudo, journald, TMOUT, core dumps, accounts, permissions put back to each distribution's own modes, /dev/shm, bulk previews that leave out what can't be fixed) | 97; 97; 93; 93; 94 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with the OpenSSH server and client; chkconfig on Fedora and AlmaLinux) | `e2e-hooks.sh` (SysV scripts through update-rc.d or chkconfig, or listed as not run on systemd 262; motd scripts on Debian only; ld.so.preload with ldd on bash; network hooks without the program that runs them; the test removes only the files and folders it made) | 74; 74; 68; 68; 63 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with a cron daemon and the OpenSSH server) | `e2e-startup.sh` (Debian's ssh.socket handoff; Ubuntu 22.04's ssh.socket that conflicts with ssh.service; rc.local at `/etc/rc.d/rc.local` on Fedora and RHEL, and a lone `/etc/rc.local` there refused; lingering with systemd-logind masked, as the AlmaLinux image has it; crontabs in `/var/spool/cron` on Fedora, RHEL and Arch) | 120; 120; 84; 88; 76 |
+| Debian 12 in QEMU (the nocloud image, kernel 6.1.0-58, TCG without KVM, driven by `qemu_vm.py`) | `e2e-modules.sh` (kernel modules on a real kernel: dependency trees, unloading with the modules that hold one, a wireguard interface and a program holding /dev/net/tun refusing it, several at once, blocking with what needs it, adding dummy with numdummies=3 now and at every boot, checked across a reboot), `modules_ui.py` (the same in the panel: the popup tree, Space marks, the add form) | 44 + 5 after the reboot, 9 |
+| Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers; pyte from the distribution or pip) | `e2e-preload.sh` (loader hijacks; Docker's /dev/shm is noexec, so the library is planted in /var/tmp and a /dev/shm attempt must read as tried but not loaded), `e2e-interrupt.py` (kill -9, Ctrl-C and a second change during a slow step) | 26, 28 each |
 | AlmaLinux 9.9; Fedora 41 (booted Docker containers, with their mirrors) | `e2e-rhel-checks.sh` (crypto policy fix, also without update-crypto-policies; auditd not applicable in a container; grubby on synthetic boot entries: kernel parameters with exact and out-of-order rollbacks, repeated `console=`, the default entry, a menu timeout failing cleanly) | 26; 30 |
 | seven Docker containers with NET_ADMIN: Debian 12 (nothing; nftables default; hand-written nftables), Arch, Ubuntu 22.04 (iptables; ufw), Fedora 41 (firewalld, no systemd) | `firewall_matrix.py BINARY` (from ctrlpanel-rs/; `EXTRA_CA=` for a TLS proxy in front of the mirrors), rule sets included | 63 |
-| Debian 12 + autofs 5.1.8; Fedora 41 + autofs 5.1.9 (booted Docker containers) | `e2e-autofs.sh` (master map, indirect and direct maps, rollbacks, warnings; on a kernel without autofs the two mount-on-use checks are skipped) | 27 each |
+| Debian 12 + autofs 5.1.8; Fedora 41 + autofs 5.1.9; AlmaLinux 9.9 + autofs 5.1.7; Ubuntu 22.04 + autofs 5.1.8 (booted Docker containers; Arch has autofs only in the AUR) | `e2e-autofs.sh` (master map, indirect and direct maps, rollbacks, warnings; on a kernel without autofs the two mount-on-use checks are skipped) | 27 each |
 | Fedora 41 + flatpak 1.16.1, ostree (booted Docker container) | `e2e-flatpak.sh` (remotes, apps, runtimes, rollbacks, against a local repository it builds) | 24 |
 | Fedora 44 Cloud in QEMU (SELinux enforcing, kernel 6.19.10; TCG, `qemu_vm.py` with a cloud-init seed); Debian 12 nocloud in QEMU (AppArmor 3.0.8, kernel 6.1.0-58) | `e2e-selinux.sh` (file-context rules added, changed and removed with the files relabelled, each rolled back in order; a directory-only rule; permissive domains; disabling a policy module; installing a CIL module, removing it and the rollback that installs the saved copy; port labels; an LSM order without selinux refused), `e2e-apparmor.sh` (disable and enable a packaged profile, the rollback restoring complain mode; a new complain-mode profile confining a program; a broken edit undone by apparmor_parser -Q, a good one loaded; local/ overrides; lsm= without tomoyo across a reboot, then removed across another), `mac_ui.py` (every page in the panel) | Fedora 52, 13; Debian 41 + 6 + 2 after the reboots, 10 |
 | Fedora 41 + NetworkManager 1.50; Ubuntu 22.04 + netplan.io, network-manager 1.36; Debian 12 + ifupdown; Debian 12 + ifupdown2 (booted Docker containers) | `e2e-net6.sh` (IPv6: auto, static, off, through each tool) | 14; 14, 15, 12; 16; 16 (on a kernel without IPv6: 10 address checks skipped) |
@@ -418,4 +421,25 @@ docker exec archb sh -c 'pacman -Sy --noconfirm && pacman -S --noconfirm --neede
 ```bash
 docker exec archb bash /work/e2e-arch.sh
 ```
+
+## Kernel modules in QEMU
+
+Containers share their host's kernel, which may have no module support, so the module tests run
+in a VM. TCG emulation is enough (no KVM needed):
+
+```bash
+sudo apt-get install -y qemu-system-x86 qemu-utils
+curl -LO https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.qcow2
+mkdir -p work && cp target/x86_64-unknown-linux-gnu/release/ctrlpanel tests/e2e/e2e-modules.sh tests/e2e/modules_ui.py work/
+```
+
+```bash
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py boot deb12 debian-12-nocloud-amd64.qcow2 3072
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-modules.sh /work/ctrlpanel 1' 900
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py reboot deb12
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-modules.sh /work/ctrlpanel 2' 600
+```
+
+`modules_ui.py` needs pyte in the guest (`apt-get install python3-pyte`; behind a TLS-inspecting
+proxy, install its CA in the guest first).
 
