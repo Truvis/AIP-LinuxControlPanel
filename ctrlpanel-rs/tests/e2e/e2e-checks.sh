@@ -22,7 +22,8 @@ st() { $CP audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c[
 expect() { s=$(st "$1"); if [ "$s" = "$2" ]; then ok "$1: $2 $3"; else bad "$1: $s, expected $2 $3"; fi; }
 . /etc/os-release
 echo "$PRETTY_NAME, $(systemd-detect-virt 2>/dev/null)"
-in_ct=0; systemd-detect-virt -cq 2>/dev/null && in_ct=1
+# a container: systemd-detect-virt where there is one, else the engines' own marker files
+in_ct=0; { systemd-detect-virt -cq 2>/dev/null || [ -f /.dockerenv ] || [ -f /run/.containerenv ]; } && in_ct=1
 
 section "package signatures"
 expect upd-pkg-signatures pass "(as shipped)"
@@ -57,8 +58,32 @@ ApIiAQJjTQ8=
 =NYZi
 -----END PGP PUBLIC KEY BLOCK-----
 KEY
+# a key that only certifies, whose one signing subkey expired in 2020
+# (tests/fixtures/keys/subkey-expired-2020.asc): gpgv reports its signatures as EXPKEYSIG
+cat > $O/subkey.asc <<'KEY'
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEXgvhABYJKwYBBAHaRw8BAQdAw5RXKGqvWbp7VDjOv4uzBqVDGGv8wGbaOqJF
+bNl7jZi0JFN1YmtleSBUZXN0IDxzdWJrZXlAZXhhbXBsZS5pbnZhbGlkPoiTBBMW
+CgA7FiEEkQk5PnMlFUK/nhJzVonin3mV1bMFAl4L4QACGwEFCwkIBwICIgIGFQoJ
+CAsCBBYCAwECHgcCF4AACgkQVonin3mV1bM1EwEA4AQKug6An3bWToMQtYADv2ue
+UGsa93zig9KNUS0sEZ8A/3rdJXnimKnyxYEowBKW+GeLZJTycxf4n62rP1LjjmQJ
+uDMEXgvhABYJKwYBBAHaRw8BAQdA6RNniYu5WSE0JiKfgGfrW6Jq1RR/d3exDflf
+RUSH1PuI9QQYFgoAJhYhBJEJOT5zJRVCv54Sc1aJ4p95ldWzBQJeC+EAAhsCBQkA
+KN6AAIEJEFaJ4p95ldWzdiAEGRYKAB0WIQSWIVukRYZ/aR/yG5GbKLCfH9MBBAUC
+XgvhAAAKCRCbKLCfH9MBBKveAPwMnggWd8N8+T1PSTpFpj65kbwZtFg60tSsNGtG
+TllfFAEA5ics2k2pAzyVjDSvhllvaO4Q1zuWCI0ZpZhKNTIQWw6XCgD/aem0EJPL
+tNgQ7iqRRuWFymLl/ps3NVIYRBxBqp4DDisA/1dkOd1Fyd/hXTGyxwaEis+3A/J+
+XcSd8WABg85AgngJ
+=hww4
+-----END PGP PUBLIC KEY BLOCK-----
+KEY
 if [ -d /etc/apt ]; then
     expect upd-repo-keys pass "(as shipped)"
+    mkdir -p /etc/apt/keyrings && cp $O/subkey.asc /etc/apt/keyrings/cpck-subkey.asc
+    echo 'deb [signed-by=/etc/apt/keyrings/cpck-subkey.asc] https://example.invalid/apt stable main' > /etc/apt/sources.list.d/cpck.list
+    expect upd-repo-keys fail "(a key whose only signing subkey has expired, the primary still valid)"
+    rm -f /etc/apt/sources.list.d/cpck.list /etc/apt/keyrings/cpck-subkey.asc
     mkdir -p /etc/apt/keyrings && cp $O/expired.asc /etc/apt/keyrings/cpck-expired.asc
     echo 'deb [signed-by=/etc/apt/keyrings/cpck-expired.asc] https://example.invalid/apt stable main' > /etc/apt/sources.list.d/cpck.list
     expect upd-repo-keys fail "(a repository whose only key has expired)"
@@ -69,8 +94,21 @@ if [ -d /etc/apt ]; then
     expect upd-repo-keys warn "(a key in trusted.gpg.d that no package installed)"
     rm -f /etc/apt/trusted.gpg.d/cpck.asc
     expect upd-repo-keys pass "(put back)"
+    # Kubernetes' key, set up through the catalog, has a short life: the finding names the refresh
+    if "$CP" pkg repo on kubernetes --yes >/dev/null 2>&1; then
+        items=$($CP audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c for c in json.load(sys.stdin)['checks'] if c['id']=='upd-repo-keys').get('items'))")
+        case "$items" in
+        *"ctrlpanel pkg repo refresh kubernetes"*) ok "upd-repo-keys: Kubernetes' expiring key names \`ctrlpanel pkg repo refresh kubernetes\`" ;;
+        *) bad "upd-repo-keys: no refresh hint for Kubernetes ($items)" ;;
+        esac
+        "$CP" pkg repo off kubernetes --yes >/dev/null 2>&1
+    fi
 elif [ -d /etc/yum.repos.d ]; then
     expect upd-repo-keys pass "(as shipped)"
+    cp $O/subkey.asc /etc/pki/rpm-gpg/cpck-subkey.asc
+    printf '[cpck]\nname=cpck\nbaseurl=https://example.invalid/\nenabled=1\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/cpck-subkey.asc\n' > /etc/yum.repos.d/cpck.repo
+    expect upd-repo-keys fail "(a key whose only signing subkey has expired, the primary still valid)"
+    rm -f /etc/yum.repos.d/cpck.repo /etc/pki/rpm-gpg/cpck-subkey.asc
     cp $O/expired.asc /etc/pki/rpm-gpg/cpck-expired.asc
     printf '[cpck]\nname=cpck\nbaseurl=https://example.invalid/\nenabled=1\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/cpck-expired.asc\n' > /etc/yum.repos.d/cpck.repo
     expect upd-repo-keys fail "(a repository whose only key has expired)"
