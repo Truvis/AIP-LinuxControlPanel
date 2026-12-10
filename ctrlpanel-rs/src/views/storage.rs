@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Storage: mounts with usage and options, block devices, and a "what uses the space"
-//! browser that stays on one filesystem; fstab, volumes, disks, autofs's automounts, and
-//! software RAID.
+//! browser that stays on one filesystem; fstab, volumes, disks, autofs's automounts, software
+//! RAID, and btrfs.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -22,7 +22,7 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 8] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID"];
+const SUBS: [&str; 9] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
 /// The disk map and partitioning.
@@ -31,6 +31,8 @@ const DISKS: usize = 5;
 const AUTOMOUNT: usize = 6;
 /// Software RAID: md arrays and their members.
 const RAID: usize = 7;
+/// Btrfs: space, devices and their errors, scrub, snapshots.
+const BTRFS: usize = 8;
 
 /// The Storage section.
 pub struct Storage {
@@ -66,12 +68,16 @@ pub struct Storage {
     raid: crate::sys::mdraid::State,
     /// The array the add-a-disk form is for.
     raid_for: Option<String>,
+    /// Btrfs, read when Btrfs is shown.
+    btr: crate::sys::btrfs::State,
+    /// The btrfs file system (UUID) and the snapshot a form is for.
+    btr_for: Option<(String, String)>,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None }
     }
 }
 
@@ -93,6 +99,7 @@ impl Storage {
         let rows = match self.sub {
             AUTOMOUNT => self.automount_rows(),
             RAID => self.raid_rows(),
+            BTRFS => self.btrfs_rows(),
             VOLUMES => {
                 let (vgs, lvs, swaps, pvs) = &self.vols;
                 let mut v: Vec<TRow> = Vec::new();
@@ -305,6 +312,131 @@ impl Storage {
         })
     }
 
+    /// The Btrfs rows: each file system, then its devices, then its snapshots and subvolumes.
+    fn btrfs_rows(&self) -> Vec<TRow> {
+        let st = &self.btr;
+        if st.filesystems.is_empty() {
+            return vec![TRow::new("none", vec![String::new(), "no mounted btrfs file system".into()]).color(1, DIM)];
+        }
+        let now = crate::util::now_epoch();
+        let mut rows = Vec::new();
+        for f in &st.filesystems {
+            let errs = f.errors();
+            let space = f.space_trouble();
+            let (word, color) = match (errs.is_empty(), &space) {
+                (false, _) => ("errors", RED),
+                (true, Some((true, _))) => ("full", RED),
+                (true, Some((false, _))) => ("check space", YELLOW),
+                _ if f.scrub.status == "running" => ("scrubbing", CYAN),
+                _ => ("ok", GREEN),
+            };
+            let scrub = match f.scrub.status.as_str() {
+                "" => if st.installed { "scrub unknown (root)".to_string() } else { "btrfs-progs missing".to_string() },
+                "never" => "never scrubbed (c)".to_string(),
+                "running" => format!("scrubbing {:.0}%", f.scrub.percent.unwrap_or(0.0)),
+                s => format!("{s} {}{}", f.scrub_age_days(now).map(|d| format!("{d}d ago")).unwrap_or_default(), if f.scrub.uncorrectable > 0 { format!(", {} uncorrectable", f.scrub.uncorrectable) } else if f.scrub.corrected > 0 { format!(", {} repaired", f.scrub.corrected) } else { String::new() }),
+            };
+            let space_text = format!("data {:.0}% · meta {:.0}% · {} unallocated", f.data.fill() * 100.0, f.metadata.fill() * 100.0, fmt_bytes(f.unallocated));
+            let old = f.scrub.status == "never" || f.scrub_age_days(now).is_some_and(|d| d > 35);
+            rows.push(
+                TRow::new(format!("fs:{}", f.uuid), vec![word.into(), f.name(), f.mounts.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join(" "), fmt_bytes(f.size), space_text, scrub])
+                    .color(0, color)
+                    .color(1, ACCENT)
+                    .color(4, match &space {
+                        Some((true, _)) => RED,
+                        Some(_) => YELLOW,
+                        None => MUTED,
+                    })
+                    .color(5, if old { YELLOW } else { MUTED }),
+            );
+            for d in &f.devices {
+                let bad: Vec<String> = d.errors.iter().filter(|e| e.1 > 0).map(|(k, n)| format!("{k} {n}")).collect();
+                let what = if d.missing { "MISSING".to_string() } else if bad.is_empty() { "no errors".to_string() } else { bad.join(", ") };
+                rows.push(TRow::new(format!("dev:{}:{}", f.uuid, d.devid), vec![String::new(), format!("  {}", if d.path.is_empty() { "?" } else { &d.path }), format!("device {}", d.devid), fmt_bytes(d.size), what, if d.error_count() > 0 { "z resets".into() } else { String::new() }]).color(4, if d.missing || !bad.is_empty() { RED } else { MUTED }).color(5, DIM));
+            }
+            for sv in &f.subvols {
+                let kind = match (sv.snapshot, sv.readonly) {
+                    (true, true) => "snapshot, read-only",
+                    (true, false) => "snapshot",
+                    (false, true) => "subvolume, read-only",
+                    (false, false) => "subvolume",
+                };
+                rows.push(TRow::new(format!("sub:{}:{}", f.uuid, sv.id), vec![String::new(), format!("  {}", if sv.at.is_empty() { &sv.path } else { &sv.at }), kind.into(), String::new(), sv.created.clone(), String::new()]).color(2, if sv.snapshot { PURPLE } else { MUTED }).color(4, MUTED));
+            }
+        }
+        rows
+    }
+
+    /// The selected Btrfs row's file system, and its subvolume when it is one.
+    fn btrfs_selected(&self) -> (Option<crate::sys::btrfs::Fs>, Option<crate::sys::btrfs::Subvol>) {
+        let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return (None, None) };
+        let mut parts = key.splitn(3, ':');
+        let (kind, uuid, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let Some(f) = self.btr.filesystems.iter().find(|f| f.uuid == uuid).cloned() else { return (None, None) };
+        let sub = if kind == "sub" { f.subvols.iter().find(|s| s.id.to_string() == id).cloned() } else { None };
+        (Some(f), sub)
+    }
+
+    /// Keys of the Btrfs tab; None for keys it leaves to the section.
+    fn btrfs_key(&mut self, k: KeyCode) -> Option<Act> {
+        use crate::sys::btrfs;
+        let (fs, sub) = self.btrfs_selected();
+        let none = || Act::info(if self.btr.filesystems.is_empty() { "there is no mounted btrfs file system" } else { "select a btrfs file system (or one of its rows) first" });
+        Some(match k {
+            KeyCode::Char('c' | 's') => match fs {
+                Some(f) => Act::plan(btrfs::scrub_plan(&f, k == KeyCode::Char('c'))),
+                None => none(),
+            },
+            KeyCode::Char('b') => match fs {
+                Some(f) => {
+                    self.btr_for = Some((f.uuid.clone(), String::new()));
+                    Act::Form {
+                        title: format!(" Balance {} ", f.name()),
+                        tag: "btrfs-balance",
+                        fields: vec![Field::choice("Data chunks used up to", "50", &["50", "0", "10", "85"], &format!("% used: these are emptied into others and given back as unallocated ({} now); 0 frees only empty ones and needs no work space", fmt_bytes(f.unallocated)))],
+                    }
+                }
+                None => none(),
+            },
+            KeyCode::Char('n') => match fs {
+                Some(f) => {
+                    let (y, mo, d, h, mi, _) = crate::util::civil(crate::util::now_epoch());
+                    let name = format!("snap-{y:04}{mo:02}{d:02}-{h:02}{mi:02}");
+                    let sources: Vec<&str> = f.mounts.iter().map(|m| m.0.as_str()).collect();
+                    self.btr_for = Some((f.uuid.clone(), String::new()));
+                    Act::Form {
+                        title: format!(" New snapshot of {} ", f.name()),
+                        tag: "btrfs-snapshot",
+                        fields: vec![Field::choice("Of", sources[0], &sources, "the subvolume mounted there; the snapshot goes in its .snapshots folder"), Field::new("Name", &name, "letters, digits and . _ -")],
+                    }
+                }
+                None => none(),
+            },
+            KeyCode::Char('x') => match (fs, sub) {
+                (Some(f), Some(sv)) if sv.snapshot => {
+                    let short = sv.path.rsplit('/').next().unwrap_or(&sv.path).to_string();
+                    self.btr_for = Some((f.uuid.clone(), sv.at.clone()));
+                    Act::Form { title: format!(" Delete the snapshot {} ", if sv.at.is_empty() { &sv.path } else { &sv.at }), tag: "btrfs-delete", fields: vec![Field::new("Type to confirm", "", &format!("type {short} to delete it: what only it holds is gone"))] }
+                }
+                (Some(_), Some(sv)) => Act::info(format!("{} is a subvolume, not a snapshot: ctrlpanel deletes snapshots only", sv.path)),
+                _ => Act::info("select a snapshot (the rows under its file system) first"),
+            },
+            KeyCode::Char('z') => match fs {
+                Some(f) if f.devices.iter().any(|d| d.error_count() > 0) => {
+                    self.btr_for = Some((f.uuid.clone(), String::new()));
+                    Act::Form { title: format!(" Reset the error counters of {} ", f.name()), tag: "btrfs-reset", fields: vec![Field::new("Type to confirm", "", &format!("type {} to reset them: {}", f.name(), f.errors().join("; ")))] }
+                }
+                Some(f) => Act::info(format!("{}'s error counters are all zero", f.name())),
+                None => none(),
+            },
+            KeyCode::Char('i') | KeyCode::Enter => match fs {
+                Some(f) => Act::Detail(f.name(), btrfs_detail(&f, sub.as_ref())),
+                None => none(),
+            },
+            _ => return None,
+        })
+    }
+
     /// The selected Automount row: its mount point, and its entry when it is one.
     fn af_selected(&self) -> (Option<crate::sys::autofs::Point>, Option<crate::sys::autofs::Entry>) {
         let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return (None, None) };
@@ -456,6 +588,18 @@ impl View for Storage {
                     true,
                 )
             }
+            BTRFS => {
+                let st = &self.btr;
+                let title = if st.filesystems.is_empty() { "Btrfs".to_string() } else if st.installed { format!("Btrfs: {} file system{} (c scrub · b balance · n snapshot · x delete · z reset counters)", st.filesystems.len(), if st.filesystems.len() == 1 { "" } else { "s" }) } else { "Btrfs (btrfs-progs isn't installed: scrub, balance and snapshots need it)".to_string() };
+                self.table.render(
+                    f,
+                    body,
+                    &title,
+                    &["STATE", "FILE SYSTEM / DEVICE / SUBVOLUME", "MOUNTED / KIND", "SIZE", "SPACE / ERRORS / MADE", "SCRUB"],
+                    &[Constraint::Length(12), Constraint::Length(34), Constraint::Length(22), Constraint::Length(11), Constraint::Min(30), Constraint::Length(24)],
+                    true,
+                )
+            }
             RAID => {
                 let st = &self.raid;
                 let mon = if st.monitor.is_some() { "monitored" } else { "not monitored (m)" };
@@ -509,6 +653,11 @@ impl View for Storage {
         }
         if self.sub == RAID
             && let Some(a) = self.raid_key(k.code, sh)
+        {
+            return a;
+        }
+        if self.sub == BTRFS
+            && let Some(a) = self.btrfs_key(k.code)
         {
             return a;
         }
@@ -683,6 +832,9 @@ impl View for Storage {
         if i == RAID {
             self.raid = crate::sys::mdraid::read(&Ctx::system(_sh.distro.family));
         }
+        if i == BTRFS {
+            self.btr = crate::sys::btrfs::read(&Ctx::system(_sh.distro.family));
+        }
         if i == DISKS {
             self.disks.activate();
             return Act::None;
@@ -712,6 +864,10 @@ impl View for Storage {
             self.raid = crate::sys::mdraid::read(&Ctx::system(sh.distro.family));
             self.rebuild();
         }
+        if self.sub == BTRFS {
+            self.btr = crate::sys::btrfs::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
         self.activate(sh);
     }
 
@@ -725,6 +881,7 @@ impl View for Storage {
             VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
+            BTRFS => vec![("c", "scrub"), ("s", "cancel the scrub"), ("b", "balance"), ("n", "new snapshot"), ("x", "delete a snapshot"), ("z", "reset error counters"), ("i", "details")],
             RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
             _ => vec![],
         }
@@ -760,6 +917,31 @@ impl View for Storage {
         }
         if tag.starts_with("disk-") {
             return self.disks.form(tag, &v, &Ctx::system(sh.distro.family));
+        }
+        if tag.starts_with("btrfs-") {
+            use crate::sys::btrfs;
+            let (uuid, target) = self.btr_for.clone().ok_or("the file system is no longer selected")?;
+            let f = self.btr.filesystems.iter().find(|f| f.uuid == uuid).cloned().ok_or("the file system is no longer mounted")?;
+            let get = |n: usize| v.get(n).map(|x| x.trim().to_string()).unwrap_or_default();
+            return match tag {
+                "btrfs-balance" => btrfs::balance_plan(&f, get(0).parse().map_err(|_| "a percentage".to_string())?),
+                "btrfs-snapshot" => btrfs::snapshot_plan(&f, &get(0), &get(1)),
+                "btrfs-delete" => {
+                    let short = target.rsplit('/').next().unwrap_or("").to_string();
+                    if get(0) != short {
+                        return Err(format!("type {short} exactly to confirm"));
+                    }
+                    btrfs::delete_plan(&f, &target)
+                }
+                "btrfs-reset" => {
+                    if get(0) != f.name() {
+                        return Err(format!("type {} exactly to confirm", f.name()));
+                    }
+                    btrfs::reset_plan(&f)
+                }
+                _ => return Ok(Act::None),
+            }
+            .map(Act::Confirm);
         }
         if tag == "raid-add" {
             use crate::sys::mdraid;
@@ -870,5 +1052,44 @@ fn raid_detail(a: &crate::sys::mdraid::Array, member: Option<&str>, st: &crate::
     v.push(Line::from(format!("Scheduled check: {}", st.scrub.as_deref().unwrap_or("none (S sets one up)"))));
     v.push(Line::from(""));
     v.push(Line::from("Every change is previewed and can be rolled back: a member taken out is added back, a disk added is taken out again, a check is stopped."));
+    v
+}
+
+/// The Btrfs tab's detail pane: space in full, each device with its counters, the last scrub,
+/// and the selected subvolume.
+fn btrfs_detail(f: &crate::sys::btrfs::Fs, sub: Option<&crate::sys::btrfs::Subvol>) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::Line;
+    let sp = |n: &str, s: &crate::sys::btrfs::Space| format!("{n:<9} {} used of {} allocated ({:.0}%), {} on disk", fmt_bytes(s.used), fmt_bytes(s.total), s.fill() * 100.0, fmt_bytes(s.disk_total));
+    let mut v = vec![
+        Line::from(format!("{} · UUID {}", f.name(), f.uuid)),
+        Line::from(format!("Mounted: {}", f.mounts.iter().map(|(m, s)| format!("{m} (subvolume {s})")).collect::<Vec<_>>().join(", "))),
+        Line::from(""),
+        Line::from(format!("Size {} · allocated {} · unallocated {} · global reserve {}", fmt_bytes(f.size), fmt_bytes(f.allocated), fmt_bytes(f.unallocated), fmt_bytes(f.global_rsv))),
+        Line::from(sp("Data", &f.data)),
+        Line::from(sp("Metadata", &f.metadata)),
+        Line::from(sp("System", &f.system)),
+    ];
+    if let Some((_, what)) = f.space_trouble() {
+        v.push(Line::from(format!("! {what}")));
+    }
+    v.push(Line::from(""));
+    for d in &f.devices {
+        let errs: Vec<String> = d.errors.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        v.push(Line::from(format!("Device {} {} {}{}: {}", d.devid, if d.path.is_empty() { "?" } else { &d.path }, fmt_bytes(d.size), if d.missing { " MISSING" } else { "" }, errs.join(", "))));
+    }
+    v.push(Line::from(""));
+    v.push(Line::from(match f.scrub.status.as_str() {
+        "" => "Scrub: unknown (btrfs scrub status needs root)".to_string(),
+        "never" => "Scrub: never (c starts one; btrfs-scrub(8) recommends a month between scrubs)".to_string(),
+        s => format!("Scrub: {s}, started {}: {}{}", f.scrub.started, f.scrub.summary, if f.scrub.corrected + f.scrub.uncorrectable > 0 { format!(" (corrected {}, uncorrectable {})", f.scrub.corrected, f.scrub.uncorrectable) } else { String::new() }),
+    }));
+    if !f.balance.is_empty() {
+        v.push(Line::from(f.balance.clone()));
+    }
+    if let Some(s) = sub {
+        v.push(Line::from(""));
+        v.push(Line::from(format!("{} {} (id {}){}{}", if s.snapshot { "Snapshot" } else { "Subvolume" }, s.path, s.id, if s.readonly { ", read-only" } else { "" }, if s.created.is_empty() { String::new() } else { format!(", made {}", s.created) })));
+        v.push(Line::from(if s.at.is_empty() { "not reachable through what is mounted".to_string() } else { format!("at {}", s.at) }));
+    }
     v
 }

@@ -168,6 +168,7 @@ _ctrlpanel() {
         'flatpak:Flatpak remotes, apps and runtimes'
         'autofs:autofs mount points, maps and shares'
         'raid:software RAID arrays, their members, checks and monitoring'
+        'btrfs:btrfs space, device errors, scrub, balance and snapshots'
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
         'troubleshoot:what is wrong right now, worst first'
@@ -255,6 +256,7 @@ _ctrlpanel() {
           ;;
         autofs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"mount points, maps and shares" add-dir\:"a new automount directory" add\:"a share under a mount point" add-direct\:"a direct mount" remove\:"remove a share or a mount point" start\:"start autofs and at boot"))' && ret=0 ;;
         raid) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"md arrays and their members" check\:"start a check of an array" repair\:"start a repair of an array" idle\:"stop a check or repair" remove\:"take a member out" add\:"add a disk" conf\:"record the arrays in mdadm.conf" monitor\:"start mdadm'"'"'s monitor" schedule\:"check the arrays on a schedule"))' '2:array:_files -W /dev -g "md*"' '3:device:_files -W /dev' && ret=0 ;;
+        btrfs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"btrfs file systems, space, errors, scrub, snapshots" scrub\:"start a scrub" scrub-cancel\:"cancel the scrub running" balance\:"relocate partly used data chunks" snapshot\:"a read-only snapshot" delete\:"delete a snapshot" reset\:"reset the device error counters"))' '2:mount point:_files -/' '3:name or usage:' && ret=0 ;;
         flatpak) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"remotes, apps and runtimes" available\:"the apps a remote offers" remote-add\:"add a remote" remote-delete\:"delete a remote" install\:"install an app" remove\:"remove an app or runtime" update\:"update every app and runtime" unused\:"remove runtimes no app uses"))' && ret=0 ;;
         pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" repos\:"the distribution'"'"'s repositories and common third-party ones" repo\:"turn a repository on or off" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, or the security updates"))' '2:security:(security)' && ret=0 ;;
         fw)

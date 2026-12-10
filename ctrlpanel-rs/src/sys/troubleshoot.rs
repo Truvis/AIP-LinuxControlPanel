@@ -17,6 +17,7 @@
 //! | Network | /proc/net/dev errs, drop; /proc/net/snmp Tcp RetransSegs, Udp RcvbufErrors; /proc/net/netstat ListenOverflows; conntrack count/max | errors rising; retransmits > 1% of segments sent; listen queue overflows; conntrack > 80% | Gregg's Linux USE checklist; snmp_counter.rst; nf_conntrack-sysctl.rst |
 //! | Processes | /proc/sys/fs/file-nr; /proc/PID/fd against "Max open files"; threads against pid_max and threads-max; zombies | > 80% of a limit | Gregg's checklist; sysctl/kernel.rst |
 //! | Services | `systemctl --failed`, Result=; cgroup v2 memory.events oom_kill, pids.events max, cpu.stat nr_throttled | a failed unit; a unit's OOM kill; fork refused by TasksMax=; CPU throttled > 10% of periods | org.freedesktop.systemd1(5); cgroup-v2.rst |
+//! | Btrfs | /sys/fs/btrfs/UUID (allocation, devinfo/*/error_stats, missing) | a device missing or failing (read, write, flush errors), corrupted blocks, uncorrectable scrub errors; metadata or data nearly full with little unallocated | btrfs-device(8); btrfs-progs troubleshooting index (ENOSPC) |
 //! | Software RAID | /proc/mdstat and /sys/block/md*/md (degraded, sync_action, dev-*/state) | an array degraded, inactive or with a failed member; one rebuilding | md.rst |
 //! | Kernel, hardware | /sys/kernel/oops_count, taint D L M W, EDAC ce_count/ue_count, HardwareCorrupted, /sys/fs/pstore, soft/hard lockup messages | any | tainted-kernels.rst; sysfs-devices-edac; pstore ABI |
 //! | Time | adjtimex(2): TIME_ERROR means not synchronized | after 15 minutes up | adjtimex(2) |
@@ -78,6 +79,7 @@ pub mod goto {
     pub const DISK_USAGE: Goto = Goto { section: 6, tab: 2, label: "Storage › Disk usage" };
     pub const DISKS: Goto = Goto { section: 6, tab: 5, label: "Storage › Disks (SMART)" };
     pub const RAID: Goto = Goto { section: 6, tab: 7, label: "Storage › RAID" };
+    pub const BTRFS: Goto = Goto { section: 6, tab: 8, label: "Storage › Btrfs" };
     pub const KERNEL: Goto = Goto { section: 10, tab: 0, label: "Kernel › Overview" };
     pub const HARDWARE: Goto = Goto { section: 10, tab: 7, label: "Kernel › Hardware" };
     pub const SUGGESTIONS: Goto = Goto { section: 12, tab: 1, label: "Tuning › Suggestions" };
@@ -529,6 +531,31 @@ pub fn raid(ctx: &Ctx) -> Vec<Finding> {
     v
 }
 
+/// Btrfs: a missing device, a device failing (read, write, flush errors) or scrub errors it
+/// couldn't repair are critical; corrupted blocks recorded (perhaps repaired) a warning; space
+/// btrfs can't allocate as `Fs::space_trouble` says.
+pub fn btrfs(ctx: &Ctx) -> Vec<Finding> {
+    let mut v = Vec::new();
+    for fs in crate::sys::btrfs::read(ctx).filesystems {
+        let name = format!("{} ({})", fs.name(), fs.mount());
+        let io = fs.devices.iter().any(|d| d.missing || d.errors.iter().any(|(k, n)| *n > 0 && (k.starts_with("write") || k.starts_with("read") || k.starts_with("flush"))));
+        let errs = fs.errors();
+        if io || fs.scrub.uncorrectable > 0 {
+            let mut what = errs.clone();
+            if fs.scrub.uncorrectable > 0 {
+                what.push(format!("the last scrub couldn't repair {}", fs.scrub.uncorrectable));
+            }
+            v.push(f(Sev::Critical, "Disks", format!("btrfs {name}: {}", what.join("; ")), "A device failing or missing, or blocks no copy could repair: data is at risk. Check the disk's SMART data, then replace it (btrfs replace).", goto::BTRFS));
+        } else if !errs.is_empty() {
+            v.push(f(Sev::Warn, "Disks", format!("btrfs {name}: {}", errs.join("; ")), "Corrupted blocks were found by checksum; a scrub repairs them where another copy exists. The counts stay until reset (z), so that new ones show.", goto::BTRFS));
+        }
+        if let Some((critical, what)) = fs.space_trouble() {
+            v.push(f(if critical { Sev::Critical } else { Sev::Warn }, "Filesystems", format!("btrfs {name}: {what}"), "Btrfs allocates space in chunks: with nothing left unallocated, new metadata can't be stored, and writes fail while df shows space. Free space, then a balance (b) gives half-empty chunks back.", goto::BTRFS));
+        }
+    }
+    v
+}
+
 /// statvfs(3): (f_blocks, f_bavail, f_files, f_ffree).
 fn statvfs(p: &std::path::Path) -> Option<(u64, u64, u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
@@ -730,7 +757,7 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
     r.findings.extend(limits(ctx));
     r.findings.extend(services(ctx));
     if ctx.in_container {
-        r.skipped.push("kernel log, oopses, taint, EDAC, pstore, software RAID, conntrack and time belong to the container host; memory, CPU and pressure figures may be the host's too".into());
+        r.skipped.push("kernel log, oopses, taint, EDAC, pstore, software RAID, btrfs, conntrack and time belong to the container host; memory, CPU and pressure figures may be the host's too".into());
     } else {
         if log.is_empty() {
             r.skipped.push("the kernel log couldn't be read (needs root, or journald)".into());
@@ -738,6 +765,7 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
         r.findings.extend(kernel_log(&log));
         r.findings.extend(kernel_state(ctx));
         r.findings.extend(raid(ctx));
+        r.findings.extend(btrfs(ctx));
         r.findings.extend(conntrack(ctx));
         r.findings.extend(time_sync(ctx));
     }

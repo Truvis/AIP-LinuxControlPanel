@@ -587,6 +587,31 @@ RHEL family /etc/mdadm.conf, on Debian and Ubuntu MAILADDR when nothing says whe
 Check the arrays on a schedule: Debian's checkarray cron job (AUTOCHECK=true) or mdcheck
 timers, the RHEL family's raid\-check.timer.
 .TP
+.BR btrfs " [" list "] [" \-\-json ]
+The mounted btrfs file systems: space as btrfs allocates it (data and metadata used of what is
+allocated, and what is left unallocated: df can show space btrfs can't use), each device's error
+counters (read, write, flush, corruption, generation; kept across mounts) and whether it is
+missing, the last scrub and what it found, a balance running, and the snapshots.
+.TP
+\fBbtrfs scrub\fP|\fBscrub\-cancel\fP \fIMOUNT\fP
+Start a scrub in the background (every block read and checked; a bad copy rewritten from a good
+one), or with scrub\-cancel cancel the one running; a rollback cancels it, or resumes it.
+.TP
+\fBbtrfs balance\fP \fIMOUNT\fP [\fIUSAGE\fP]
+Relocate the data chunks up to \fIUSAGE\fP percent used (default 50; 0 frees only empty
+chunks and needs no work space), giving their space back as unallocated. One\-way.
+.TP
+\fBbtrfs snapshot\fP \fIMOUNT\fP \fINAME\fP
+A read\-only snapshot of the subvolume mounted at \fIMOUNT\fP, as
+\fIMOUNT\fP/.snapshots/\fINAME\fP; a rollback deletes it.
+.TP
+\fBbtrfs delete\fP \fISNAPSHOT\fP
+Delete a snapshot (one\-way). Subvolumes that aren't snapshots are refused.
+.TP
+\fBbtrfs reset\fP \fIMOUNT\fP
+Reset the device error counters once their cause is dealt with (one\-way; the preview lists
+them).
+.TP
 .BR "fw status" " [" \-\-json ]
 Whether there is a firewall, judged from the loaded rules rather than from what is installed:
 incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed

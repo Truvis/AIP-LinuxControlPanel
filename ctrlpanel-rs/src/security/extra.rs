@@ -1388,6 +1388,108 @@ pub fn md_scrub_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine::
     crate::sys::mdraid::scrub_plan(ctx, &crate::sys::mdraid::read(ctx))
 }
 
+// ---------------------------------------------------------------- btrfs
+
+/// The mounted btrfs file systems, or the finding for a system without any.
+fn btrfs_state(ctx: &Ctx) -> Result<crate::sys::btrfs::State, Finding> {
+    let st = crate::sys::btrfs::read(ctx);
+    if st.filesystems.is_empty() {
+        return Err(Finding::na("no mounted btrfs file system"));
+    }
+    Ok(st)
+}
+
+/// No btrfs device has recorded errors, none is missing, and no scrub left errors it couldn't
+/// repair. The counters are a persistent record (btrfs-device(8)): they stay until reset.
+pub fn btrfs_errors_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = match btrfs_state(ctx) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    for f in &st.filesystems {
+        let name = format!("{} ({})", f.name(), f.mount());
+        for d in &f.devices {
+            if d.missing {
+                bad.push(format!("{name}: device {} is missing", if d.path.is_empty() { d.devid.to_string() } else { d.path.clone() }));
+            }
+        }
+        if f.scrub.uncorrectable > 0 {
+            bad.push(format!("{name}: its last scrub found {} errors it couldn't repair ({})", f.scrub.uncorrectable, f.scrub.summary));
+        }
+        let counts: Vec<String> = f.errors().into_iter().filter(|e| !e.ends_with(" is missing")).collect();
+        if !counts.is_empty() {
+            // read, write and flush errors are the disk failing; corruption and generation
+            // errors may have been repaired from another copy
+            let io = f.devices.iter().any(|d| d.errors.iter().any(|(k, n)| *n > 0 && (k.starts_with("write") || k.starts_with("read") || k.starts_with("flush"))));
+            let line = format!("{name}: {}", counts.join("; "));
+            if io { bad.push(line) } else { warn.push(line) }
+        }
+    }
+    let ok = format!("{} btrfs file system{}, no device errors recorded", st.filesystems.len(), if st.filesystems.len() == 1 { "" } else { "s" });
+    verdict(bad, warn, "a btrfs device fails or is missing: check its SMART data and replace it (btrfs replace)", "btrfs found corrupted blocks; a scrub repairs them where there is another copy, then reset the counters (Storage › Btrfs: z)", &ok)
+}
+
+/// No btrfs file system is about to fail writes for lack of space btrfs can allocate:
+/// metadata or data nearly full with little unallocated (a rule of thumb, see
+/// sys::btrfs::Fs::space_trouble).
+pub fn btrfs_space_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = match btrfs_state(ctx) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    for f in &st.filesystems {
+        if let Some((critical, what)) = f.space_trouble() {
+            let line = format!("{} ({}): {what}", f.name(), f.mount());
+            if critical { bad.push(line) } else { warn.push(line) }
+        }
+    }
+    verdict(bad, warn, "a btrfs file system is out of space it can allocate: free space (delete files or old snapshots), then a balance (Storage › Btrfs: b) gives half-empty chunks back", "btrfs chunks are allocated but half empty", "every btrfs file system has room for new chunks")
+}
+
+/// Each btrfs file system was scrubbed within the last 35 days (btrfs-scrub(8): "the
+/// recommended period is a month").
+pub fn btrfs_scrub_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = match btrfs_state(ctx) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let now = crate::util::now_epoch();
+    let mut warn = Vec::new();
+    let mut unknown = 0;
+    for f in &st.filesystems {
+        let name = format!("{} ({})", f.name(), f.mount());
+        match (f.scrub.status.as_str(), f.scrub_age_days(now)) {
+            ("running", _) => {}
+            ("never", _) => warn.push(format!("{name}: never scrubbed")),
+            ("", _) => unknown += 1,
+            (_, Some(d)) if d > 35 => warn.push(format!("{name}: last scrubbed {d} days ago ({})", f.scrub.started)),
+            _ => {}
+        }
+    }
+    if unknown == st.filesystems.len() {
+        return Finding::info("the scrub status couldn't be read (it needs btrfs-progs and root)");
+    }
+    verdict(Vec::new(), warn, "", "a btrfs file system hasn't been scrubbed for over a month: bad blocks are found only when read", "every btrfs file system was scrubbed within the last 35 days")
+}
+
+/// Scrub, now, each btrfs file system that is due.
+pub fn btrfs_scrub_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine::Plan, String> {
+    let st = crate::sys::btrfs::read(ctx);
+    let now = crate::util::now_epoch();
+    let mut plan = crate::engine::Plan::new("Scrub the btrfs file systems that are due", "security");
+    for f in st.filesystems.iter().filter(|f| f.scrub.status == "never" || f.scrub_age_days(now).is_some_and(|d| d > 35)) {
+        let p = crate::sys::btrfs::scrub_plan(f, true)?;
+        plan.steps.extend(p.steps);
+    }
+    if plan.steps.is_empty() {
+        return Err("no btrfs file system is due for a scrub".into());
+    }
+    plan.notes.push("scrubs run in the background at low I/O priority; for a monthly scrub, btrfsmaintenance's btrfs-scrub.timer (where the distribution packages it) or a scheduled job (Services › Scheduled) running btrfs scrub start -B".into());
+    Ok(plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
