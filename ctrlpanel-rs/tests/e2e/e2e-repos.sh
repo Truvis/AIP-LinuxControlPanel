@@ -83,30 +83,30 @@ written() { grep -o "\(create\|edit\) /etc/[^ ]*\.\(sources\|repo\)" "$1" | cut 
 # series $3 and read again (a file named after the old series gone), removed, then every step
 # rolled back: the move's rollback gives $2 again, and the sources end byte for byte as before
 series_cycle() {
-    r=$1 a=$2 b=$3 reads=$4 pkg=$5
-    is "$r" off || { echo "  skip  $r is set up already"; return 0; }
-    "$CP" pkg repo on "$r" "$a" --yes >/tmp/s.out 2>&1
-    check "$r $a added" grep -q "Add .* $a" /tmp/s.out
-    check "$r: the catalog says series $a here" series_is "$r" "$a"
-    check "$r $a: the package manager reads it" $reads $(written /tmp/s.out)
-    check "$r $a: $(echo "$pkg" | sed "s/@/$a/") comes from $a" series_ver "$(echo "$pkg" | sed "s/@/$a/")" "${a%x}"
-    "$CP" pkg repo on "$r" "$b" --yes >/tmp/s2.out 2>&1
-    check "$r moved from $a to $b" grep -q "Switch .* from $a to $b" /tmp/s2.out
-    check "$r: the catalog says series $b here" series_is "$r" "$b"
-    check "$r $b: the package manager reads it" $reads $(written /tmp/s2.out)
-    check "$r $b: $(echo "$pkg" | sed "s/@/$b/") comes from $b" series_ver "$(echo "$pkg" | sed "s/@/$b/")" "${b%x}"
-    for f in $(written /tmp/s.out); do
-        written /tmp/s2.out | grep -qx "$f" || check "$r: $f, $a's file, is gone" test ! -e "$f"
+    sr=$1 sa=$2 sb=$3 sreads=$4 spkg=$5
+    is "$sr" off || { echo "  skip  $sr is set up already"; return 0; }
+    "$CP" pkg repo on "$sr" "$sa" --yes >/tmp/s.out 2>&1
+    check "$sr $sa added" grep -q "Add .* $sa" /tmp/s.out
+    check "$sr: the catalog says series $sa here" series_is "$sr" "$sa"
+    check "$sr $sa: the package manager reads it" $sreads $(written /tmp/s.out)
+    check "$sr $sa: $(echo "$spkg" | sed "s/@/$sa/") comes from $sa" series_ver "$(echo "$spkg" | sed "s/@/$sa/")" "${sa%x}"
+    "$CP" pkg repo on "$sr" "$sb" --yes >/tmp/s2.out 2>&1
+    check "$sr moved from $sa to $sb" grep -q "Switch .* from $sa to $sb" /tmp/s2.out
+    check "$sr: the catalog says series $sb here" series_is "$sr" "$sb"
+    check "$sr $sb: the package manager reads it" $sreads $(written /tmp/s2.out)
+    check "$sr $sb: $(echo "$spkg" | sed "s/@/$sb/") comes from $sb" series_ver "$(echo "$spkg" | sed "s/@/$sb/")" "${sb%x}"
+    for sf in $(written /tmp/s.out); do
+        written /tmp/s2.out | grep -qx "$sf" || check "$sr: $sf, $sa's file, is gone" test ! -e "$sf"
     done
-    check "$r: moving to $b again is refused" sh -c "! '$CP' pkg repo on $r $b --yes >/tmp/s3.out 2>&1 && grep -q 'already on' /tmp/s3.out"
-    off "$r"
-    check "$r removed: the catalog says off" is "$r" off
+    check "$sr: moving to $sb again is refused" sh -c "! '$CP' pkg repo on $sr $sb --yes >/tmp/s3.out 2>&1 && grep -q 'already on' /tmp/s3.out"
+    off "$sr"
+    check "$sr removed: the catalog says off" is "$sr" off
     back
-    check "$r: rolling the removal back gives $b again" series_is "$r" "$b"
+    check "$sr: rolling the removal back gives $sb again" series_is "$sr" "$sb"
     back
-    check "$r: rolling the move back gives $a again" series_is "$r" "$a"
+    check "$sr: rolling the move back gives $sa again" series_is "$sr" "$sa"
     back
-    check "$r: rolling the addition back leaves nothing (byte for byte)" same
+    check "$sr: rolling the addition back leaves nothing (byte for byte)" same
 }
 . /etc/os-release
 section "setup ($PRETTY_NAME)"
