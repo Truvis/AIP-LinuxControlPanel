@@ -7,10 +7,14 @@
 # mirrors and the vendors' sites (curl and the CA certificates installed). The distribution's
 # own repositories are turned on and off and the package manager itself reads the result
 # (apt-get update and apt-cache policy, dnf makecache and repolist, pacman-conf); every rollback
-# must put the files back byte for byte. Third-party repositories are added with their vendor's
-# key, which ctrlpanel downloads and checks against the published fingerprint: apt and dnf then
-# verify the repository's signed metadata (apt's InRelease, dnf's repomd with repo_gpgcheck) or a
-# package's signature with that key, so a wrong key fails here.
+# must put the files back byte for byte. Every third-party repository the catalog offers on the
+# release is added with its vendor's key, which ctrlpanel downloads and checks against the pinned
+# fingerprint: apt verifies the repository's signed Release with that key (and lists it), dnf
+# reads every section and a package of it verifies against that key, so a wrong key fails here.
+# Each one's key is then refreshed (the vendor's is the same), it is removed, the removal rolled
+# back, then the addition, and the files must be byte for byte as before. Then: a key file another
+# entry names is kept on removal, MariaDB and MySQL can't be on together, a stale stored key is
+# written again by a refresh, and on the 8 releases the module streams are turned off and reset.
 #   sh e2e-repos.sh [path to ctrlpanel]
 
 set -u
@@ -23,6 +27,8 @@ section() { echo; echo "== $1"; }
 state() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; print(next((r['state'] for r in json.load(sys.stdin) if r['id']=='$1'), 'missing'))" 2>/dev/null || "$CP" pkg repos 2>/dev/null | awk -v id="$1" '$2==id{print $1; f=1} END{if(!f) print "missing"}'; }
 is() { s=$(state "$1"); [ "$s" = "$2" ]; }
 sum() { cat "$@" 2>/dev/null | sha256sum; }
+# the sources (and keys) as they were when ORIG was taken, byte for byte
+same() { [ "$(snap)" = "$ORIG" ]; }
 on() {
     "$CP" pkg repo on "$1" --yes --dry-run >/tmp/r.plan 2>&1
     : >/tmp/r.out.new
@@ -37,9 +43,10 @@ offered() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; pr
 wrote() { grep -o "/etc/[^ ]*\.\(sources\|repo\)" "$1" | sort -u; }
 # add, check, refresh, remove, then roll back the removal and the addition: every step's result
 # read by the package manager, and the sources byte for byte as before at the end. $1: the id,
-# $2: the command that checks the package manager reads what was written (given the files).
+# $2: the command that checks the package manager reads what was written (given the files), $3:
+# what it checks.
 cycle() {
-    r=$1 reads=$2
+    r=$1 reads=$2 what=$3
     on "$r"
     if ! grep -q 'reads it at its next refresh\|epel-release' /tmp/r.out; then bad "$r added: $(tail -3 /tmp/r.out | tr '\n' ' ')"; return; fi
     # the files it wrote that weren't there (not those of what it turned on first, like CRB)
@@ -49,16 +56,16 @@ cycle() {
         check "$r added, its key checked against the pinned fingerprint ($(grep -o 'published at\|recorded from' /tmp/r.out | head -1))" grep -q 'checked against the fingerprint' /tmp/r.out
         check "$r: refreshing its key finds the vendor's the same" sh -c "! '$CP' pkg repo refresh $r --yes >/tmp/k.out 2>&1 && grep -q 'same key' /tmp/k.out"
     fi
-    check "$r: $reads" $reads $files
+    check "$r: $what" $reads $files
     check "$r: the catalog says on" is "$r" on
     off "$r"
-    gone=$(grep -o 'remove /etc/[^ ]*' /tmp/r.out | cut -d' ' -f2)
+    gone=$(grep -o 'remove /etc/[^ ]*' /tmp/r.out | cut -d' ' -f2 | sort -u | tr '\n' ' ')
     check "$r removed: the catalog says off" is "$r" off
     check "$r removed: what it set up is gone ($(echo $gone | wc -w) files)" sh -c "[ -n '$gone' ] || grep -q 'dnf -y remove' /tmp/r.out || exit 1; for f in $gone; do [ ! -e \$f ] || exit 1; done"
     back
     check "$r: rolling the removal back puts it back" is "$r" on
     back
-    check "$r: rolling the addition back leaves nothing (byte for byte)" sh -c "[ \"\$(snap)\" = \"$ORIG\" ]"
+    check "$r: rolling the addition back leaves nothing (byte for byte)" same
 }
 . /etc/os-release
 section "setup ($PRETTY_NAME)"
@@ -67,7 +74,7 @@ case "$ID" in
 debian | ubuntu)
     export DEBIAN_FRONTEND=noninteractive
     SRC="/etc/apt/sources.list /etc/apt/sources.list.d"
-    snap() { find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum; }
+    snap() { find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/preferences.d -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum; }
     # apt-get update's exit code isn't the test: a mirror caught mid-sync serves an index of
     # another size than its signed InRelease says ("File has unexpected size"), which fails the
     # whole run with nothing of ctrlpanel's at fault. What is tested: no signature error, and no
@@ -91,7 +98,7 @@ debian | ubuntu)
         check "and apt-cache policy lists $VERSION_CODENAME/contrib" policy "$VERSION_CODENAME/contrib"
         check "the catalog says on" is contrib on
         back
-        check "rollback: the sources byte for byte as before" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+        check "rollback: the sources byte for byte as before" same
         on backports
         check "backports on: apt reads $VERSION_CODENAME-backports" sh -c "apt-get update >/dev/null 2>&1; apt-cache policy | grep -q '$VERSION_CODENAME-backports'"
         check "at priority 100 (installed only when asked for)" sh -c "apt-cache policy | grep -B0 '$VERSION_CODENAME-backports/main' | grep -q '^ *100 '"
@@ -100,7 +107,7 @@ debian | ubuntu)
         check "security off: apt no longer reads $VERSION_CODENAME-security" sh -c "apt-get update >/dev/null 2>&1; ! apt-cache policy | grep -q '$VERSION_CODENAME-security'"
         check "the catalog says off" is security off
         on security
-        check "security on again: the stanza is back as it was" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+        check "security on again: the stanza is back as it was" same
         rm -f /var/lib/apt/lists/*_source_Sources*   # none left from an earlier run
         on deb-src
         check "source packages on: apt fetches the Sources indexes" sh -c "apt-get update >/dev/null 2>&1; ls /var/lib/apt/lists/ | grep -q '_source_Sources'"
@@ -113,7 +120,7 @@ debian | ubuntu)
         check "multiverse off: apt no longer reads it" sh -c "apt-get update >/dev/null 2>&1; ! apt-cache policy | grep -q '/multiverse'"
         check "the catalog says off" is multiverse off
         back
-        check "rollback: byte for byte" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+        check "rollback: byte for byte" same
         on proposed
         check "proposed on: apt reads $VERSION_CODENAME-proposed" sh -c "apt-get update >/dev/null 2>&1; apt-cache policy | grep -q '$VERSION_CODENAME-proposed'"
         back
@@ -121,7 +128,7 @@ debian | ubuntu)
         on deb-src
         check "source packages on: apt fetches the Sources indexes" sh -c "apt-get update >/dev/null 2>&1; ls /var/lib/apt/lists/ | grep -q '_source_Sources'"
         back
-        check "rollback: byte for byte" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+        check "rollback: byte for byte" same
     fi
     section "third party: every entry offered here added, read by apt, refreshed, removed and rolled back"
     # apt verifies the InRelease (or Release.gpg) with the key the entry names, and lists the
@@ -135,7 +142,7 @@ debian | ubuntu)
         done
     }
     for r in $(offered); do
-        cycle "$r" apt_reads
+        cycle "$r" apt_reads "apt verifies its Release with that key and lists it"
     done
     section "third party: what removing and adding must respect"
     if is microsoft off; then
@@ -144,9 +151,11 @@ debian | ubuntu)
         printf 'Types: deb\nURIs: https://packages.microsoft.com/repos/code\nSuites: stable\nComponents: main\nSigned-By: %s\n' "$key" >/etc/apt/sources.list.d/vscode.sources
         off microsoft
         check "removing Microsoft's prod repository keeps its key while VS Code's entry names it" sh -c "[ -e $key ] && grep -q 'keeps $key' /tmp/r.out"
-        check "and apt still verifies VS Code's repository with it" apt_reads /etc/apt/sources.list.d/vscode.sources
+        # VS Code's repository is signed with Microsoft's original key, prod's on newer releases
+        # with its 2025 key
+        [ "$key" = /etc/apt/keyrings/microsoft.asc ] && check "and apt still verifies VS Code's repository with it" apt_reads /etc/apt/sources.list.d/vscode.sources
         rm -f /etc/apt/sources.list.d/vscode.sources "$key"
-        check "byte for byte once both are gone" sh -c "[ \"\$(snap)\" = \"$ORIG\" ]"
+        check "byte for byte once both are gone" same
     fi
     if is mariadb off && is mysql off; then
         on mariadb
@@ -161,19 +170,21 @@ debian | ubuntu)
         check "a stored key that differs from the vendor's is written again by a refresh" sh -c "! grep -q 'stale copy' $k && grep -q 'expires' /tmp/k.out"
         check "and the expiry is shown in the catalog" sh -c "'$CP' pkg repos | grep -q 'key /etc/apt/keyrings/kubernetes.asc expire'"
         off kubernetes
-        check "byte for byte after" sh -c "[ \"\$(snap)\" = \"$ORIG\" ]"
+        check "byte for byte after" same
     fi
     update
     ;;
-fedora | almalinux | rocky)
+fedora | almalinux | rocky | centos | rhel)
     snap() { find /etc/yum.repos.d /etc/dnf/repos.override.d /etc/pki/rpm-gpg -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum; }
     enabled() { dnf repolist --enabled 2>/dev/null | awk '{print $1}' | grep -qx "$1"; }
     # the smallest package of repository $1, downloaded, and its signature checked against only
     # the keys that repository's gpgkey= names, imported into a database of their own
     signed_by() {
         rm -rf /tmp/sig && mkdir -p /tmp/sig/db && cd /tmp/sig || return 1
-        pkg=$(dnf -q --repo="$1" --disableexcludes=all repoquery --qf '%{size} %{name}\n' 2>/dev/null | sort -n | awk 'NF==2{print $2; exit}')
-        [ -n "$pkg" ] && dnf -q -y download --repo="$1" --disableexcludes=all "$pkg" >/dev/null 2>&1 || return 1
+        # Kubernetes' packages are excluded unless asked for: dnf5 and dnf4 spell that differently
+        if dnf --version 2>/dev/null | grep -q dnf5; then all='--setopt=disable_excludes=*' size='%{download_size}'; else all='--disableexcludes=all' size='%{size}'; fi
+        pkg=$(dnf -q --repo="$1" "$all" repoquery --qf "$size %{name}\n" 2>/dev/null | sort -n | awk 'NF==2{print $2; exit}')
+        [ -n "$pkg" ] && dnf -q -y download --repo="$1" "$all" "$pkg" >/dev/null 2>&1 || return 1
         for k in $(sed -n "/^\[$1\]/,/^\[/p" /etc/yum.repos.d/*.repo | grep '^gpgkey' | grep -o 'file://[^ ]*' | sed 's,file://,,'); do
             rpmkeys --dbpath /tmp/sig/db --import "$k" || return 1
         done
@@ -189,22 +200,26 @@ fedora | almalinux | rocky)
         check "updates-testing on: dnf lists it enabled" enabled updates-testing
         check "and reads it" dnf -q makecache --repo=updates-testing
         back
-        check "rollback: byte for byte" sh -c "[ \"\$(find /etc/yum.repos.d /etc/dnf/repos.override.d /etc/pki/rpm-gpg -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+        check "rollback: byte for byte" same
         check "updates can't be turned off" sh -c "! '$CP' pkg repo off updates --yes >/tmp/m.out 2>&1 && grep -q 'needed by the system' /tmp/m.out"
-        THIRD="rpmfusion-free"
-    else
+    elif [ "$ID" = almalinux ] || [ "$ID" = rocky ]; then
         section "$NAME's own"
         check "baseos and appstream are on" sh -c "'$CP' pkg repos | grep -q '^on .*baseos ' && '$CP' pkg repos | grep -q '^on .*appstream '"
-        check "crb is off" is crb off
-        on crb
-        check "crb on: dnf lists it enabled" enabled crb
-        back
-        check "rollback: byte for byte" sh -c "[ \"\$(find /etc/yum.repos.d /etc/dnf/repos.override.d /etc/pki/rpm-gpg -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
-        on epel
-        check "EPEL: CRB turned on first, then the distribution's epel-release installed" sh -c "enabled() { dnf repolist --enabled 2>/dev/null | awk '{print \$1}' | grep -qx \"\$1\"; }; enabled crb && enabled epel && rpm -q epel-release"
-        back
-        check "rollback: epel-release removed and CRB off again" sh -c "! rpm -q epel-release && [ \"\$(find /etc/yum.repos.d /etc/dnf/repos.override.d /etc/pki/rpm-gpg -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
-        THIRD="microsoft hashicorp elrepo rpmfusion-free"
+        # CRB is PowerTools on the 8 releases, and on by default in AlmaLinux 10
+        cr=crb
+        [ "${VERSION_ID%%.*}" = 8 ] && cr=powertools
+        if is $cr off; then
+            on $cr
+            check "$cr on: dnf lists it enabled" enabled $cr
+            back
+            check "rollback: byte for byte" same
+            on epel
+            check "EPEL: $cr turned on first, then the distribution's epel-release installed" sh -c "enabled() { dnf repolist --enabled 2>/dev/null | awk '{print \$1}' | grep -qx \"\$1\"; }; enabled $cr && enabled epel && rpm -q epel-release"
+            back
+            check "rollback: epel-release removed and $cr off again" sh -c "! rpm -q epel-release && [ \"\$(find /etc/yum.repos.d /etc/dnf/repos.override.d /etc/pki/rpm-gpg -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+        else
+            check "$cr is on by default here" is $cr on
+        fi
     fi
     section "third party: every entry offered here added, read by dnf, refreshed, removed and rolled back"
     # dnf reads each section it wrote (repo_gpgcheck=1 ones verify their signed repomd), and the
@@ -220,8 +235,8 @@ fedora | almalinux | rocky)
     }
     for r in $(offered); do
         case "$r" in
-        epel) cycle "$r" "true" ;;   # the distribution's epel-release: dnf checks its signature
-        *) cycle "$r" dnf_reads ;;
+        epel) cycle "$r" "true" "the distribution's epel-release, signature-checked by dnf" ;;
+        *) cycle "$r" dnf_reads "dnf reads every section, and a package of it is signed by that key" ;;
         esac
     done
     if [ "$VERSION_ID" != "${VERSION_ID#8}" ] && is pgdg off; then
@@ -231,7 +246,7 @@ fedora | almalinux | rocky)
         check "so dnf offers PGDG's server" sh -c "dnf -q repoquery postgresql18-server 2>/dev/null | grep -q postgresql18-server"
         off pgdg
         check "removing it resets the module" sh -c "! dnf -q module list --disabled postgresql 2>/dev/null | grep -q postgresql"
-        check "byte for byte after" sh -c "[ \"\$(snap)\" = \"$ORIG\" ]"
+        check "byte for byte after" same
     fi
     ;;
 arch)

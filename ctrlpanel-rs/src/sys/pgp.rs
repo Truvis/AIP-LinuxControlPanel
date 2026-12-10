@@ -43,7 +43,8 @@ pub fn primary_fingerprints(data: &[u8]) -> Result<Vec<String>, String> {
 pub fn expiries(data: &[u8]) -> Result<Vec<(String, Option<u64>)>, String> {
     let bin = if armored(data) { dearmor(data)? } else { data.to_vec() };
     // (fingerprint, created, the newest self-signature: (made, its expiry offset))
-    let mut keys: Vec<(String, u64, Option<(u64, u64)>)> = Vec::new();
+    type Key = (String, u64, Option<(u64, u64)>);
+    let mut keys: Vec<Key> = Vec::new();
     let mut i = 0;
     let mut in_subkey = false;
     while i < bin.len() {

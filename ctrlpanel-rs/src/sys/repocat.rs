@@ -410,7 +410,12 @@ fn armor(key: &[u8]) -> String {
     if key.iter().position(|b| !b.is_ascii_whitespace()).is_some_and(|i| key[i..].starts_with(b"-----BEGIN PGP")) {
         return String::from_utf8_lossy(key).into_owned();
     }
-    let b64 = crate::sys::sshkeys::b64_encode(key);
+    // base64 with its "=" padding (RFC 4648 4), which armor requires: Debian 13's sqv refuses a
+    // block without it ("Invalid ASCII Armor footer"); the SSH encoder leaves it out
+    let mut b64 = crate::sys::sshkeys::b64_encode(key);
+    while b64.len() % 4 != 0 {
+        b64.push('=');
+    }
     let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
     format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n", lines.join("\n"))
 }
@@ -890,7 +895,7 @@ pub static KNOWN: &[Known] = &[
     k("resilientstorage", "Resilient Storage", &["rhel"], Origin::Optional, "The Resilient Storage add-on (RHEL 9; discontinued in RHEL 10)", "", Ctl::SubMan("rhel-{m}-for-{arch}-resilientstorage-rpms"), "https://access.redhat.com/solutions/45930"),
     k("rt", "Real Time", &["rhel"], Origin::Optional, "RHEL for Real Time", "", Ctl::SubMan("rhel-{m}-for-{arch}-rt-rpms"), "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux_for_real_time/9/html-single/installing_rhel_9_for_real_time/index"),
     // ---- Third party, RPM
-    k("epel", "EPEL (Extra Packages for Enterprise Linux)", EL, Origin::ThirdParty, "Fedora-built extra packages for RHEL's family, which never replace its own; from the distribution's epel-release package", "needs CRB (PowerTools on the 8 releases), which is turned on with it", Ctl::Third(&third("repo=epel-|/epel/", &["crb", "powertools"], How::Package { pkg: "epel-release" })), "https://docs.fedoraproject.org/en-US/epel/getting-started/"),
+    k("epel", "EPEL (Extra Packages for Enterprise Linux)", EL, Origin::ThirdParty, "Fedora-built extra packages for RHEL's family, which never replace its own; from the distribution's epel-release package", "needs CRB (PowerTools on the 8 releases), which is turned on with it", Ctl::Third(&third("repo=epel-|/epel/|epel.repo.almalinux.org|epel.mirrors.almalinux.org", &["crb", "powertools"], How::Package { pkg: "epel-release" })), "https://docs.fedoraproject.org/en-US/epel/getting-started/"),
     k("epel", "EPEL (Extra Packages for Enterprise Linux)", &["rhel"], Origin::ThirdParty, "Fedora-built extra packages for RHEL, which never replace its own", "needs CodeReady Linux Builder, which is turned on with it", Ctl::Third(&third("repo=epel-|/epel/", &["crb"], How::Keyed { fingerprints: &["94E2 79EB 8D8F 25B2 1810 ADF1 21EA 45AB 2F86 D6A1", "FF8A D134 4597 106E CE81 3B91 8A38 72BF 3228 467C", "7D8D 15CB FC4E 6268 8591 FB26 33D9 8517 E37E D158"], published: true, setup: v::epel_rhel })), "https://fedoraproject.org/security/"),
     k("rpmfusion-free", "RPM Fusion free", &["fedora"], Origin::ThirdParty, "Free software Fedora can't ship (patent-encumbered codecs and the like)", "", Ctl::Third(&third("rpmfusion.org/metalink?repo=free", &[], How::Keyed { fingerprints: &["E9A4 91A3 DE24 7814 E7E0 67EA E06F 8ECD D651 FF2E"], published: true, setup: v::rpmfusion_free })), "https://rpmfusion.org/keys"),
     k("rpmfusion-nonfree", "RPM Fusion nonfree", &["fedora"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware, Steam)", "", Ctl::Third(&third("rpmfusion.org/metalink?repo=nonfree", &[], How::Keyed { fingerprints: &["79BD B88F 9BBF 7391 0FD4 095B 6A2A F961 9484 3C65"], published: true, setup: v::rpmfusion_nonfree })), "https://rpmfusion.org/keys"),
@@ -1761,6 +1766,23 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         assert!(set_plan(&ctx, "main", false, &no_fetch).unwrap_err().contains("needed by the system"));
     }
 
+    /// A binary key (Zabbix's, deb.sury.org's, Tailscale's) is stored armored with its base64
+    /// padded, whatever its length, and reads back as the same bytes and the same key.
+    #[test]
+    fn armor_pads_base64() {
+        for n in 1..=7usize {
+            let data: Vec<u8> = (0..n as u8).map(|b| b.wrapping_mul(37).wrapping_add(200)).collect();
+            let a = armor(&data);
+            let body: String = a.lines().filter(|l| !l.starts_with("-----") && !l.is_empty()).collect();
+            assert_eq!(body.len() % 4, 0, "{n} bytes: {a}");
+            assert_eq!(crate::sys::sshkeys::b64_decode(&body).as_deref(), Some(&data[..]), "{n} bytes");
+        }
+        let text = crate::sys::pgp::tests_key();
+        let body: String = text.lines().filter(|l| !l.starts_with("-----") && !l.is_empty() && !l.starts_with('=')).collect();
+        let bin = crate::sys::sshkeys::b64_decode(&body).unwrap();
+        assert_eq!(crate::sys::pgp::primary_fingerprints(armor(&bin).as_bytes()).unwrap(), crate::sys::pgp::primary_fingerprints(text.as_bytes()).unwrap());
+    }
+
     /// `Third::base` patterns: text in order, `*` for anything, `|` between alternatives; the
     /// Microsoft prod pattern doesn't match Microsoft's other repositories.
     #[test]
@@ -1774,6 +1796,12 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         assert!(base_match("https://rpm.grafana.com", "apt.grafana.com|rpm.grafana.com"));
         assert!(base_match("https://mirrors.fedoraproject.org/metalink?repo=epel-9&arch=$basearch", "repo=epel-|/epel/"));
         assert!(!base_match("https://mirrors.rpmfusion.org/metalink?repo=free-el-updates-released-9", "repo=epel-|/epel/"));
+        // AlmaLinux 10's epel-release can be its own x86-64-v2 rebuild (epel-release-almalinux-altarch)
+        let alma = KNOWN.iter().find_map(|k| match k.ctl {
+            Ctl::Third(t) if k.id == "epel" && k.distros == EL => Some(t.base),
+            _ => None,
+        });
+        assert!(alma.is_some_and(|b| base_match("https://epel.repo.almalinux.org/$releasever${stream:+s}/x86_64_v2/", b)));
     }
 
     /// Releases to try every vendor's definition on: (os-release ID, ID_LIKE, VERSION_ID,
