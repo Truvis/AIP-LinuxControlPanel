@@ -24,7 +24,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 
 | Objective | Where | Status |
 |---|---|---|
-| Repository access | Packages › Sources: each repository on or off, its file edited; Packages › Catalog and `pkg repos` / `pkg repo on\|off\|refresh`: the distribution's repositories by name (default or not, what each holds) and 28 third-party ones added and removed with fingerprint-pinned keys, their expiry shown and refreshed | panel, cli |
+| Repository access | Packages › Sources: each repository on or off, its file edited; Packages › Catalog and `pkg repos` / `pkg repo on\|off\|refresh`: the distribution's repositories by name (default or not, what each holds) and 28 third-party ones added and removed with fingerprint-pinned keys, their expiry shown and refreshed, and a release series chosen or changed for MariaDB, MySQL, PostgreSQL, Elastic and Kubernetes | panel, cli |
 | Install and remove packages | Packages: `f` find, `i` install, `x` remove, `l` install a package file, `h` hold | panel, cli |
 | Flatpak remotes and applications | Packages › Flatpak: add and delete remotes (Flathub filled in), browse what a remote offers, install, remove, update; `ctrlpanel flatpak` | panel, cli |
 | Updates | Packages › Updates: `U` all, `S` security only; the Dashboard shows what is pending | panel, cli |

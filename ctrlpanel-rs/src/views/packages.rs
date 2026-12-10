@@ -61,6 +61,11 @@ pub struct Packages {
     /// The keys ctrlpanel stored for the catalog's third-party entries: entry id, key file, when it
     /// expires.
     cat_keys: Vec<(&'static str, String, Option<u64>)>,
+    /// The release series of the catalog's entries that have several here: entry id, the series
+    /// offered for this release (the default first), the one ctrlpanel set up.
+    cat_series: Vec<Series>,
+    /// The entry whose release series form is open.
+    series_for: Option<&'static str>,
     /// Packages held at their version, read with the installed list.
     holds: Vec<String>,
     /// The recommended tools for this family: the tool, its package, whether it is here.
@@ -78,6 +83,9 @@ pub struct Packages {
 /// What a remote offers, or why it couldn't be read.
 type Offer = Result<Vec<Ref>, String>;
 
+/// A catalog entry's release series: its id, those offered here, the one set up here.
+type Series = (&'static str, Vec<&'static str>, Option<&'static str>);
+
 impl Packages {
     /// The catalog and the keys ctrlpanel stored for it.
     fn load_catalog(&mut self, sh: &Shared) {
@@ -85,6 +93,14 @@ impl Packages {
         self.cat = crate::sys::repocat::catalog(&ctx);
         let e = crate::sys::repocat::env(&ctx);
         self.cat_keys = self.cat.iter().flat_map(|(k, _, _)| crate::sys::repocat::keys_here(&ctx, &e, k).into_iter().map(move |(p, x)| (k.id, p, x))).collect();
+        self.cat_series = self
+            .cat
+            .iter()
+            .filter_map(|(k, _, _)| {
+                let offered = crate::sys::repocat::series_offered(&e, k);
+                (offered.len() > 1).then(|| (k.id, offered, crate::sys::repocat::series_here(&ctx, &e, k)))
+            })
+            .collect();
     }
 
     /// Refill the table: updates with security ones first, installed packages, or search results
@@ -146,8 +162,16 @@ impl Packages {
                     if let Some(x) = exp {
                         about = format!("{} {}{}; {about}", if x < now { "key expired" } else { "key expires" }, crate::sys::repocat::day(x), if soon { " (K: refresh)" } else { "" });
                     }
+                    // the series set up here after its name; those offered (V chooses) before the description
+                    let mut name = k.name.to_string();
+                    if let Some((_, offered, here)) = self.cat_series.iter().find(|(id, _, _)| *id == k.id) {
+                        if let Some(h) = here {
+                            name = format!("{name} {h}");
+                        }
+                        about = format!("series {} (V); {about}", offered.join(", "));
+                    }
                     // the description last: a flexible last column may be cut short rather than scroll
-                    TRow::new(k.id.to_string(), vec![st.word().to_string(), k.name.to_string(), origin.to_string(), if k.warn.is_empty() { String::new() } else { "!".into() }, about])
+                    TRow::new(k.id.to_string(), vec![st.word().to_string(), name, origin.to_string(), if k.warn.is_empty() { String::new() } else { "!".into() }, about])
                         .color(0, match st {
                             State::On if soon => YELLOW,
                             State::On => GREEN,
@@ -418,7 +442,7 @@ impl View for Packages {
             self.table.render(
                 f,
                 body,
-                "Catalog: this distribution's repositories and common third-party ones (t: on/off · i: about · !: read first)",
+                "Catalog: this distribution's repositories and common third-party ones (t: on/off · V: release series · i: about · !: read first)",
                 &["", "REPOSITORY", "ORIGIN", "", "WHAT IT HOLDS"],
                 &[Constraint::Length(7), Constraint::Length(30), Constraint::Length(10), Constraint::Length(1), Constraint::Min(30)],
                 true,
@@ -490,7 +514,24 @@ impl View for Packages {
                 None => Act::None,
             },
             KeyCode::Char('i') | KeyCode::Enter if self.sub == CATALOG => match self.table.selected().and_then(|r| self.cat.iter().find(|(k, _, _)| k.id == r.key)) {
-                Some((k, st, _)) => Act::Detail(k.name.to_string(), catalog_detail(k, st, &self.cat_keys)),
+                Some((k, st, _)) => Act::Detail(k.name.to_string(), catalog_detail(k, st, &self.cat_keys, self.cat_series.iter().find(|(id, _, _)| *id == k.id))),
+                None => Act::None,
+            },
+            // the release series to add it with, or to move it to
+            KeyCode::Char('V') if self.sub == CATALOG => match self.table.selected().and_then(|r| self.cat.iter().find(|(k, _, _)| k.id == r.key)) {
+                Some((k, st, _)) => match self.cat_series.iter().find(|(id, _, _)| *id == k.id) {
+                    Some((id, offered, here)) => {
+                        self.series_for = Some(id);
+                        let on = matches!(st, crate::sys::repocat::State::On);
+                        let hint = if on {
+                            "moves it to this series: its repository file is rewritten; installed packages stay as they are until an upgrade"
+                        } else {
+                            "the series it is added with (the first is the default)"
+                        };
+                        Act::Form { title: format!(" {} release series ", k.name), tag: "repo-series", fields: vec![Field::choice("Series", here.unwrap_or(offered[0]), offered, hint)] }
+                    }
+                    None => Act::info(format!("{} has one release series here", k.name)),
+                },
                 None => Act::None,
             },
             // a third-party key fetched again (its vendor extended it), checked against the same pin
@@ -547,8 +588,14 @@ impl View for Packages {
     }
 
     /// The Flatpak forms: a remote to add, an app to install.
-    fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+    fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "repo-series" {
+            let id = self.series_for.take().ok_or("no catalog entry chosen")?;
+            let (family, series) = (sh.distro.family, get(0).to_string());
+            let name = self.cat.iter().find(|(k, _, _)| k.id == id).map_or(id, |(k, _, _)| k.name);
+            return Ok(Act::Prepare { title: format!("{name} {series}"), job: Box::new(move || crate::sys::repocat::set_series_plan(&Ctx::system(family), id, true, Some(&series), &crate::sys::repocat::fetch)) });
+        }
         let state = self.fp_data.clone().flatten().unwrap_or_default();
         match tag {
             "fp-remote" => flatpak::remote_add_plan(&state, get(0), get(1), get(2) == "not checked").map(Act::Confirm),
@@ -642,7 +689,7 @@ impl View for Packages {
             0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find"), ("l", "install a file")],
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
-            CATALOG => vec![("t", "on / off (add / remove)"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
+            CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
             FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],
             FLATPAK => vec![("n", "add a remote"), ("Enter", "what a remote offers"), ("i", "install"), ("x", "remove"), ("u", "update all"), ("c", "remove unused runtimes")],
@@ -668,13 +715,13 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_series: Vec::new(), series_for: None, holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
 }
 
 /// The Catalog tab's detail pane for one repository: what it is, its state here, what to know,
 /// how ctrlpanel changes it, and where the facts come from.
-fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::State, keys: &[(&'static str, String, Option<u64>)]) -> Vec<Line<'static>> {
+fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::State, keys: &[(&'static str, String, Option<u64>)], series: Option<&Series>) -> Vec<Line<'static>> {
     use crate::sys::repocat::{Ctl, How, State};
     let mut v = vec![Line::from(k.about.to_string()), Line::from("")];
     let state = match st {
@@ -685,6 +732,12 @@ fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::Stat
         State::Shown => "shown only".to_string(),
     };
     v.push(Line::from(format!("State here: {state}")));
+    if let Some((_, offered, here)) = series {
+        v.push(Line::from(match here {
+            Some(h) => format!("Release series here: {h}, of {} (V moves it to another)", offered.join(", ")),
+            None => format!("Release series: {} (the first by default; V chooses)", offered.join(", ")),
+        }));
+    }
     if k.required {
         v.push(Line::from("The system needs it: it can be turned back on, not off."));
     }

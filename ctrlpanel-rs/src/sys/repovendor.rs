@@ -80,6 +80,11 @@ fn fedora(e: &Env, majors: &[&str]) -> bool {
     e.id == "fedora" && (majors.is_empty() || majors.contains(&e.major.as_str()))
 }
 
+/// The release series chosen for the entry, or `default`.
+fn series<'a>(e: &'a Env, default: &'a str) -> &'a str {
+    if e.series.is_empty() { default } else { &e.series }
+}
+
 /// The CPU names rpm vendors build for.
 fn rpm_arch(e: &Env) -> bool {
     matches!(e.arch.as_str(), "x86_64" | "aarch64")
@@ -256,8 +261,8 @@ pub fn elrepo(e: &Env) -> Option<Setup> {
 
 // ---- Databases
 
-/// PostgreSQL 18 from the PostgreSQL project's dnf repository, as its repository package
-/// writes it (the common tools and one server version). The key is per CPU; RHEL 8's
+/// PostgreSQL from the PostgreSQL project's dnf repository, as its repository package writes it
+/// (the common tools and one server version: 18 unless another series is chosen). The key is per CPU; RHEL 8's
 /// postgresql module is turned off first, as the download page says.
 pub fn pgdg_rpm(e: &Env) -> Option<Setup> {
     let (key, url): (&'static str, &'static str) = match e.arch.as_str() {
@@ -274,34 +279,38 @@ pub fn pgdg_rpm(e: &Env) -> Option<Setup> {
         return None;
     };
     let section = |id: &str, what: &str, dir: &str| format!("[{id}]\nname=PostgreSQL {what} for {label} - $basearch (set up by ctrlpanel)\nbaseurl=https://download.postgresql.org/pub/repos/yum/{dir}/{os}\nenabled=1\ngpgcheck=1\ngpgkey=file://{key}\nrepo_gpgcheck=1\n");
-    let repo = format!("{}\n{}", section("pgdg-common", "common RPMs", "common"), section("pgdg18", "18", "18"));
+    let v = series(e, "18");
+    let repo = format!("{}\n{}", section("pgdg-common", "common RPMs", "common"), section(&format!("pgdg{v}"), v, v));
     Some(Setup { keys: vec![(url.into(), key)], files: vec![("/etc/yum.repos.d/pgdg-redhat-all.repo", repo)], modules: if e.id == "fedora" { vec![] } else { vec!["postgresql"] } })
 }
 
-/// MariaDB Community Server 11.8 (LTS) from MariaDB's repository, as its repository set-up
+/// MariaDB Community Server (11.8 LTS unless another series is chosen) from MariaDB's repository, as its repository set-up
 /// script writes it, with the server key alone (the script's keyring file also holds MaxScale's
 /// and the Enterprise keys).
 pub fn mariadb(e: &Env) -> Option<Setup> {
+    let v = series(e, "11.8");
     if e.family == Family::Debian {
-        let dist = apt_dist(e, DEBIAN, &["jammy", "noble", "resolute"], &["amd64", "arm64"])?;
-        return Some(apt("MariaDB Server 11.8", "/etc/apt/sources.list.d/mariadb.sources", "/etc/apt/keyrings/mariadb.asc", "https://supplychain.mariadb.com/MariaDB-Server-GPG-KEY".into(), &format!("https://dlm.mariadb.com/repo/mariadb-server/11.8/repo/{dist}"), &e.codename, "main", &e.arch));
+        // the older series aren't built for the newest releases (404 for trixie and resolute)
+        let dist = if matches!(v, "10.11" | "11.4") { apt_dist(e, &["bookworm"], &["jammy", "noble"], &["amd64", "arm64"])? } else { apt_dist(e, DEBIAN, &["jammy", "noble", "resolute"], &["amd64", "arm64"])? };
+        return Some(apt(&format!("MariaDB Server {v}"), "/etc/apt/sources.list.d/mariadb.sources", "/etc/apt/keyrings/mariadb.asc", "https://supplychain.mariadb.com/MariaDB-Server-GPG-KEY".into(), &format!("https://dlm.mariadb.com/repo/mariadb-server/{v}/repo/{dist}"), &e.codename, "main", &e.arch));
     }
     if !el(e, &["8", "9", "10"]) || !rpm_arch(e) {
         return None;
     }
     let key = "/etc/pki/rpm-gpg/MariaDB-Server-GPG-KEY";
-    let repo = format!("[mariadb-main]\nname=MariaDB Server 11.8 (set up by ctrlpanel)\nbaseurl=https://dlm.mariadb.com/repo/mariadb-server/11.8/yum/rhel/{}/$basearch\ngpgkey=file://{key}\ngpgcheck=1\nenabled=1\nmodule_hotfixes=1\n", e.major);
+    let repo = format!("[mariadb-main]\nname=MariaDB Server {v} (set up by ctrlpanel)\nbaseurl=https://dlm.mariadb.com/repo/mariadb-server/{v}/yum/rhel/{}/$basearch\ngpgkey=file://{key}\ngpgcheck=1\nenabled=1\nmodule_hotfixes=1\n", e.major);
     Some(Setup { keys: vec![("https://supplychain.mariadb.com/MariaDB-Server-GPG-KEY".into(), key)], files: vec![("/etc/yum.repos.d/mariadb.repo", repo)], ..Default::default() })
 }
 
-/// MySQL 8.4 (LTS) from Oracle's repository: the server and its tools, as the repository's
+/// MySQL (8.4 LTS unless another series is chosen) from Oracle's repository: the server and its tools, as the repository's
 /// quick guides write them. RHEL 8's mysql module is turned off first (the guide's step).
 pub fn mysql(e: &Env) -> Option<Setup> {
     let url = "https://repo.mysql.com/RPM-GPG-KEY-mysql-2025";
+    let v = series(e, "8.4");
     if e.family == Family::Debian {
         // amd64 only: the Release files list no other CPU
         let dist = apt_dist(e, DEBIAN, &["jammy", "noble", "resolute"], &["amd64"])?;
-        return Some(apt("MySQL 8.4 LTS", "/etc/apt/sources.list.d/mysql.sources", "/etc/apt/keyrings/mysql.asc", url.into(), &format!("https://repo.mysql.com/apt/{dist}"), &e.codename, "mysql-8.4-lts mysql-tools", &e.arch));
+        return Some(apt(&format!("MySQL {v} LTS"), "/etc/apt/sources.list.d/mysql.sources", "/etc/apt/keyrings/mysql.asc", url.into(), &format!("https://repo.mysql.com/apt/{dist}"), &e.codename, &format!("mysql-{v}-lts mysql-tools"), &e.arch));
     }
     if !el(e, &["8", "9", "10"]) || !rpm_arch(e) {
         return None;
@@ -309,7 +318,7 @@ pub fn mysql(e: &Env) -> Option<Setup> {
     let key = "/etc/pki/rpm-gpg/RPM-GPG-KEY-mysql-2025";
     let m = &e.major;
     let repo = format!(
-        "[mysql-8.4-lts-community]\nname=MySQL 8.4 LTS Community Server (set up by ctrlpanel)\nbaseurl=https://repo.mysql.com/yum/mysql-8.4-community/el/{m}/$basearch/\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file://{key}\n\n[mysql-tools-8.4-lts-community]\nname=MySQL Tools 8.4 LTS Community (set up by ctrlpanel)\nbaseurl=https://repo.mysql.com/yum/mysql-tools-8.4-community/el/{m}/$basearch/\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file://{key}\n"
+        "[mysql-{v}-lts-community]\nname=MySQL {v} LTS Community Server (set up by ctrlpanel)\nbaseurl=https://repo.mysql.com/yum/mysql-{v}-community/el/{m}/$basearch/\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file://{key}\n\n[mysql-tools-{v}-lts-community]\nname=MySQL Tools {v} LTS Community (set up by ctrlpanel)\nbaseurl=https://repo.mysql.com/yum/mysql-tools-{v}-community/el/{m}/$basearch/\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file://{key}\n"
     );
     Some(Setup { keys: vec![(url.into(), key)], files: vec![("/etc/yum.repos.d/mysql-community.repo", repo)], modules: vec!["mysql"] })
 }
@@ -454,18 +463,22 @@ pub fn grafana(e: &Env) -> Option<Setup> {
     Some(Setup { keys: vec![("https://rpm.grafana.com/gpg.key".into(), key)], files: vec![("/etc/yum.repos.d/grafana.repo", repo)], ..Default::default() })
 }
 
-/// Elasticsearch, Kibana, Logstash and the Beats 9.x from Elastic's repository.
+/// Elasticsearch, Kibana, Logstash and the Beats from Elastic's repository (9.x unless another
+/// series is chosen).
 pub fn elastic(e: &Env) -> Option<Setup> {
     let url = "https://artifacts.elastic.co/GPG-KEY-elasticsearch";
+    let v = series(e, "9.x");
     if e.family == Family::Debian {
         apt_dist(e, &[], &[], &["amd64", "arm64"])?;
-        return Some(apt("Elastic 9.x", "/etc/apt/sources.list.d/elastic-9.x.sources", "/etc/apt/keyrings/elasticsearch.asc", url.into(), "https://artifacts.elastic.co/packages/9.x/apt", "stable", "main", &e.arch));
+        // the file is named after the series, as Elastic's instructions name theirs (elastic-9.x.list)
+        let file = if v == "8.x" { "/etc/apt/sources.list.d/elastic-8.x.sources" } else { "/etc/apt/sources.list.d/elastic-9.x.sources" };
+        return Some(apt(&format!("Elastic {v}"), file, "/etc/apt/keyrings/elasticsearch.asc", url.into(), &format!("https://artifacts.elastic.co/packages/{v}/apt"), "stable", "main", &e.arch));
     }
     if !(fedora(e, &[]) || el(e, &["8", "9", "10"])) || !rpm_arch(e) {
         return None;
     }
     let key = "/etc/pki/rpm-gpg/GPG-KEY-elasticsearch";
-    let repo = format!("[elastic-9.x]\nname=Elastic repository for 9.x packages (set up by ctrlpanel)\nbaseurl=https://artifacts.elastic.co/packages/9.x/yum\ngpgcheck=1\ngpgkey=file://{key}\nenabled=1\ntype=rpm-md\n");
+    let repo = format!("[elastic-{v}]\nname=Elastic repository for {v} packages (set up by ctrlpanel)\nbaseurl=https://artifacts.elastic.co/packages/{v}/yum\ngpgcheck=1\ngpgkey=file://{key}\nenabled=1\ntype=rpm-md\n");
     Some(Setup { keys: vec![(url.into(), key)], files: vec![("/etc/yum.repos.d/elastic.repo", repo)], ..Default::default() })
 }
 
@@ -574,21 +587,23 @@ pub fn tailscale(e: &Env) -> Option<Setup> {
 
 // ---- Build, CI and containers
 
-/// Kubernetes v1.37 (kubeadm, kubelet, kubectl) from the community's pkgs.k8s.io, as kubeadm's
+/// Kubernetes (kubeadm, kubelet, kubectl; v1.37 unless another minor version is chosen) from the
+/// community's pkgs.k8s.io, as kubeadm's
 /// install page writes it: one repository per minor version, flat on apt; on dnf the packages
 /// are excluded unless asked for (`--disableexcludes=kubernetes`), so updates don't move a
 /// cluster's version.
 pub fn kubernetes(e: &Env) -> Option<Setup> {
-    let base = "https://pkgs.k8s.io/core:/stable:/v1.37";
+    let v = series(e, "1.37");
+    let base = format!("https://pkgs.k8s.io/core:/stable:/v{v}");
     if e.family == Family::Debian {
         apt_dist(e, &[], &[], &["amd64", "arm64", "ppc64el", "s390x"])?;
-        return Some(apt("Kubernetes v1.37", "/etc/apt/sources.list.d/kubernetes.sources", "/etc/apt/keyrings/kubernetes.asc", format!("{base}/deb/Release.key"), &format!("{base}/deb/"), "/", "", ""));
+        return Some(apt(&format!("Kubernetes v{v}"), "/etc/apt/sources.list.d/kubernetes.sources", "/etc/apt/keyrings/kubernetes.asc", format!("{base}/deb/Release.key"), &format!("{base}/deb/"), "/", "", ""));
     }
     if !(fedora(e, &[]) || el(e, &["8", "9", "10"])) {
         return None;
     }
     let key = "/etc/pki/rpm-gpg/kubernetes.asc";
-    let repo = format!("[kubernetes]\nname=Kubernetes v1.37 (set up by ctrlpanel)\nbaseurl={base}/rpm/\nenabled=1\ngpgcheck=1\ngpgkey=file://{key}\nexclude=kubelet kubeadm kubectl cri-tools kubernetes-cni\n");
+    let repo = format!("[kubernetes]\nname=Kubernetes v{v} (set up by ctrlpanel)\nbaseurl={base}/rpm/\nenabled=1\ngpgcheck=1\ngpgkey=file://{key}\nexclude=kubelet kubeadm kubectl cri-tools kubernetes-cni\n");
     Some(Setup { keys: vec![(format!("{base}/rpm/repodata/repomd.xml.key"), key)], files: vec![("/etc/yum.repos.d/kubernetes.repo", repo)], ..Default::default() })
 }
 

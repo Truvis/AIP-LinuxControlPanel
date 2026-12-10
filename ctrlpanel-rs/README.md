@@ -221,6 +221,7 @@ ctrlpanel pkg repos [--json]                the distribution's repositories and 
                                             ones: on by default or not, what each holds, state here
 ctrlpanel pkg repo on|off ID                turn one on or off; a third-party one is added with its
                                             signing key, refused unless it has the pinned fingerprint
+ctrlpanel pkg repo on ID SERIES             add one with a release series, or move it to that series
 ctrlpanel pkg repo refresh ID               fetch a third-party key again when its vendor extends it
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
 ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
@@ -561,16 +562,18 @@ Packages › Catalog lists the repositories this distribution ships, which of th
 install turns on, what each holds and what to know before turning it on, with its state here,
 then common third-party repositories (`ctrlpanel pkg repos` prints the same). `t` turns one on
 or off by the smallest edit its format allows, `i` shows the details and the page the facts come
-from, `K` fetches a third-party repository's key again. Every change is previewed and rolled
-back byte for byte.
+from, `K` fetches a third-party repository's key again, and `v` chooses the release series of one
+that has several (MariaDB 11.8, 11.4, 10.11 or 12.3; MySQL 8.4 or 9.7; PostgreSQL 18 to 14 on
+dnf; Elastic 9.x or 8.x; Kubernetes 1.37, 1.36 or 1.35), before it is added or to move one
+already added. Every change is previewed and rolled back byte for byte.
 
 | Distribution | Its own (default on in bold) | Changed by | Third party |
 |---|---|---|---|
-| Debian | components **main**, contrib, non-free, **non-free-firmware**; pockets **-updates**, **-security**, -backports (priority 100), -proposed-updates (priority 500); **source packages**; debug symbols (shown) | the component or suite in every archive entry (one-line or deb822, any mirror); a pocket's own entries commented out or `Enabled: no`, never deleted | Docker CE, Microsoft, HashiCorp, Google Chrome, PostgreSQL (PGDG), Node.js 24 and 26 (NodeSource), nginx.org, MariaDB 11.8, MySQL 8.4, Redis, MongoDB 9.0 (trixie), PHP (deb.sury.org), Grafana, Elastic 9.x, Zabbix 7.0, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes v1.37, GitLab Runner, Jenkins |
+| Debian | components **main**, contrib, non-free, **non-free-firmware**; pockets **-updates**, **-security**, -backports (priority 100), -proposed-updates (priority 500); **source packages**; debug symbols (shown) | the component or suite in every archive entry (one-line or deb822, any mirror); a pocket's own entries commented out or `Enabled: no`, never deleted | Docker CE, Microsoft, HashiCorp, Google Chrome, PostgreSQL (PGDG), Node.js 24 and 26 (NodeSource), nginx.org, MariaDB (11.8, 11.4, 10.11, 12.3), MySQL (8.4, 9.7), Redis, MongoDB 9.0 (trixie), PHP (deb.sury.org), Grafana, Elastic (9.x, 8.x), Zabbix 7.0, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes (1.37, 1.36, 1.35), GitLab Runner, Jenkins |
 | Ubuntu (and ID_LIKE=ubuntu) | **main**, **restricted**, **universe**, **multiverse**; **-updates**, **-security**, **-backports**, -proposed; source packages; Ubuntu Pro ESM, ddebs and the retired Partner archive (shown) | the same; components spread over lines of their own (22.04's sources.list) are read and changed per suite | the same, with PHP from the ondrej/php PPA |
-| Fedora | **fedora**, **updates**, updates-testing, **fedora-cisco-openh264**, updates-archive; Fedora's third-party set (google-chrome, PyCharm, NVIDIA driver, Steam) | `enabled=` in the `.repo` file, or in dnf5's override where `dnf config-manager setopt` set it | RPM Fusion free and nonfree, Docker CE, Microsoft, HashiCorp, PostgreSQL 18 (PGDG), Node.js, Grafana, Elastic, Falco, Tailscale, Kubernetes, Jenkins |
+| Fedora | **fedora**, **updates**, updates-testing, **fedora-cisco-openh264**, updates-archive; Fedora's third-party set (google-chrome, PyCharm, NVIDIA driver, Steam) | `enabled=` in the `.repo` file, or in dnf5's override where `dnf config-manager setopt` set it | RPM Fusion free and nonfree, Docker CE, Microsoft, HashiCorp, PostgreSQL 18 to 14 (PGDG), Node.js, Grafana, Elastic, Falco, Tailscale, Kubernetes, Jenkins |
 | AlmaLinux, Rocky | **baseos**, **appstream**, **extras**, crb (**on in AlmaLinux 10**; powertools in the 8 releases), highavailability, resilientstorage (9), rt, nfv, sap, saphana, plus; Rocky's security and devel | `enabled=` | EPEL (the distribution's epel-release, CRB or PowerTools first), RPM Fusion (EPEL first), ELRepo, Microsoft, HashiCorp, and the databases, servers and tools listed for RHEL |
-| RHEL | **BaseOS**, **AppStream**, CodeReady Linux Builder, High Availability, Resilient Storage (9), Real Time | `subscription-manager repos` (it rewrites redhat.repo) | EPEL (CodeReady Linux Builder first), RPM Fusion, ELRepo, Docker CE, Microsoft, HashiCorp, PostgreSQL 18, Node.js, nginx.org, MariaDB, MySQL, Redis, MongoDB, PHP (Remi's safe repository, EPEL first), Grafana, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner, Jenkins |
+| RHEL | **BaseOS**, **AppStream**, CodeReady Linux Builder, High Availability, Resilient Storage (9), Real Time | `subscription-manager repos` (it rewrites redhat.repo) | EPEL (CodeReady Linux Builder first), RPM Fusion, ELRepo, Docker CE, Microsoft, HashiCorp, PostgreSQL 18 to 14, Node.js, nginx.org, MariaDB, MySQL, Redis, MongoDB, PHP (Remi's safe repository, EPEL first), Grafana, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner, Jenkins |
 | Arch, CachyOS | **core**, **extra**, multilib, core-testing and extra-testing (together), multilib-testing, gnome-unstable, kde-unstable; staging (never turned on); CachyOS's tiers (shown) | the section and its directives commented in or out, added above the repositories it tests when missing; then `pacman -Syu` | Chaotic-AUR shown only |
 
 A third-party repository is added with its vendor's signing key, downloaded when the change is

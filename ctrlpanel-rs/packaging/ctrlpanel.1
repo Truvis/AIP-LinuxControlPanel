@@ -463,6 +463,14 @@ key in it has the pinned fingerprint (the vendor's published one, or where a ven
 none, the one recorded from its key); removing it keeps a key file another repository still
 names. Repositories the system needs are only turned back on.
 .TP
+.BR "pkg repo on" " \fIID SERIES\fP"
+Add a catalog repository that has release series (MariaDB, MySQL, PostgreSQL on dnf, Elastic,
+Kubernetes) with the series named, or move one ctrlpanel added to it: its repository files are
+rewritten for that series and its key is fetched from the series' address and checked against
+the same pin.
+.B pkg repos
+lists the series offered for the release. Installed packages stay as they are until an upgrade.
+.TP
 .BR "pkg repo refresh" " \fIID\fP"
 Download a third\-party repository's signing key again, check it against the same pin, and
 write it if it changed: vendors extend an expiring key with a new self\-signature, which apt
