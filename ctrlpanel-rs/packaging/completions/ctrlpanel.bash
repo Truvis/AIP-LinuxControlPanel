@@ -388,7 +388,14 @@ _ctrlpanel() {
                 ;;
             net)
                 if ((n == 1)); then
-                    cand=(list show set add edit remove up down)
+                    cand=(list show set add edit remove up down bridge bond)
+                elif ((n == 2)) && [[ $sub == bridge || $sub == bond ]]; then
+                    # the new device's name: free-form
+                    cand=()
+                elif ((n >= 3)) && [[ $sub == bridge || $sub == bond ]]; then
+                    # members (interface names), then the bond's mode and the addressing
+                    cand=(/sys/class/net/*)
+                    cand=("${cand[@]##*/}" mode active-backup balance-rr balance-xor broadcast 802.3ad balance-tlb balance-alb dhcp static none gw dns)
                 elif ((n == 2)) && [[ $sub != list ]]; then
                     # interface names: the entries of /sys/class/net without the path
                     cand=(/sys/class/net/*)

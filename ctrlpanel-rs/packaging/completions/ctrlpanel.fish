@@ -234,6 +234,10 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a edit -d 'Edit the file behind
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a remove -d 'Remove its configuration'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a up -d 'Bring it up'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a down -d 'Bring it down'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a bridge -d 'Make a bridge of interfaces'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a bond -d 'Make a bond of interfaces'
+# after the new device's name: the members, then a bond's mode and the addressing
+complete -c ctrlpanel -n '__ctrlpanel_at 3 net bridge; or __ctrlpanel_at 3 net bond' -a '(path basename /sys/class/net/*) mode active-backup balance-rr balance-xor broadcast 802.3ad balance-tlb balance-alb dhcp static none gw dns'
 # interface names: the last part of each entry of /sys/class/net (path is a builtin since fish
 # 3.5)
 complete -c ctrlpanel -n '__ctrlpanel_at 2 net show; or __ctrlpanel_at 2 net set; or __ctrlpanel_at 2 net add; or __ctrlpanel_at 2 net edit; or __ctrlpanel_at 2 net remove; or __ctrlpanel_at 2 net up; or __ctrlpanel_at 2 net down' -a '(path basename /sys/class/net/*)'

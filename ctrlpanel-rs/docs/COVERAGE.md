@@ -127,7 +127,7 @@ asks for some things the RHCSA list doesn't. Most of the rest are above.
 | User resource limits; environment profiles | Users › Login: /etc/security/limits.d and /etc/profile.d files, new and edited | panel |
 | Filesystem automounters; remote filesystems | Storage › Automount (autofs), Storage › fstab (NFS, CIFS) | panel, cli |
 | Monitor storage performance | Dashboard Disk I/O, Processes › Disk I/O | panel |
-| Configure bridge and bonding devices | | open |
+| Configure bridge and bonding devices | Network › Interfaces `b`: a bridge (STP off) or a bond (its mode, MII monitoring) of the selected interfaces through NetworkManager, netplan, systemd-networkd, ifupdown (bridge-utils, ifenslave) or ifupdown2, behind the keep timer; the members and a bond's mode in the table and details; `x` removes one; `net bridge`, `net bond`, `net remove` | panel, cli |
 | Packet filtering, port redirection and NAT | Network › Firewall and Rules; Network › Forwarding: port forwards (to a port here or another machine), masquerading and IPv4 forwarding through firewalld, ufw, nftables or iptables, behind the keep timer; `fw forward`, `fw masquerade`, `fw ipforward` | panel, cli |
 | Reverse proxies and load balancers | an app's Config view edits nginx's or HAProxy's files | terminal |
 | LDAP user and group accounts | | open |

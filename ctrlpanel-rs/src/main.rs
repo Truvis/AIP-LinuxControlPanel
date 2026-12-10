@@ -158,7 +158,15 @@ USAGE
                                               seconds or it is undone
   ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
   ctrlpanel net edit IFACE                    edit the file behind it in $EDITOR, then check and apply it
-  ctrlpanel net remove IFACE                  remove its configuration
+  ctrlpanel net remove IFACE                  remove its configuration (a bridge or bond: the device
+                                              and its members' place in it too)
+  ctrlpanel net bridge NAME [MEMBER...] dhcp|static ADDR/PREFIX [gw IP] [dns IP]|none
+                                              make a bridge of the members (STP off) with the host's
+                                              usual tool; they lose their own addresses
+  ctrlpanel net bond NAME MEMBER... [mode MODE] dhcp|static ...|none
+                                              make a bond (MODE: active-backup, the default,
+                                              balance-rr, balance-xor, broadcast, 802.3ad,
+                                              balance-tlb or balance-alb; link monitoring every 100 ms)
   ctrlpanel net up|down IFACE                 bring it up or down the way its tool does
 
   ctrlpanel user add NAME [shell PATH] [groups G,...] [name FULL-NAME] [admin]
@@ -1695,7 +1703,30 @@ fn net_args(args: &[String], cur: &sys::ifaces::Cfg) -> Result<sys::ifaces::Cfg,
     Ok(c)
 }
 
-/// The net subcommands: list, show, set, add, edit, remove, up and down.
+/// `net bridge|bond NAME [MEMBER...] [mode MODE] dhcp|static ...|none`: the members run up to the
+/// mode or the addressing; the addressing takes `net set`'s words.
+fn group_args(kind: &str, args: &[String], net: &sys::ifaces::Net) -> Result<sys::ifaces::bridge::NewGroup, String> {
+    let name = args.first().ok_or_else(|| format!("name the {kind}: br0, bond0..."))?;
+    let rest = &args[1..];
+    let stop = |w: &str| matches!(w, "dhcp" | "auto" | "static" | "manual" | "none" | "mode");
+    let n = rest.iter().position(|w| stop(w)).unwrap_or(rest.len());
+    let members = rest[..n].join(" ");
+    let mut rest = &rest[n..];
+    let mut mode = String::new();
+    if rest.first().map(String::as_str) == Some("mode") {
+        mode = rest.get(1).cloned().ok_or("mode needs a value")?;
+        rest = &rest[2..];
+    }
+    let cfg = match rest.first().map(String::as_str) {
+        None => return Err(format!("give the {kind}'s own addressing: dhcp, static ADDR/PREFIX [gw IP] [dns IP], or none")),
+        Some("none") if rest.len() == 1 => sys::ifaces::Cfg::default(),
+        Some("none") => return Err(format!("nothing goes after none: {}", util::sanitize(&rest[1..].join(" ")))),
+        Some(_) => net_args(rest, &sys::ifaces::Cfg::default())?,
+    };
+    sys::ifaces::bridge::new_group(net, kind, name, &members, &mode, cfg)
+}
+
+/// The net subcommands: list, show, set, add, edit, remove, up and down; bridge and bond.
 fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     use sys::ifaces;
     let fail = |e: String| {
@@ -1714,7 +1745,7 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     };
     let engine = || Engine::new(fsys::Root::default(), o.dry);
     let verb = rest.first().map(String::as_str);
-    if matches!(verb, Some("set" | "add" | "edit" | "remove" | "up" | "down")) && !util::is_root() && !o.dry {
+    if matches!(verb, Some("set" | "add" | "edit" | "remove" | "up" | "down" | "bridge" | "bond")) && !util::is_root() && !o.dry {
         return fail("changing interfaces needs root (try --dry-run to preview)".into());
     }
     match verb {
@@ -1731,8 +1762,8 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             for (l, i) in links.iter().zip(&net.ifaces) {
                 let owner = if i.via.is_empty() { i.owner.label().to_string() } else { format!("{} → {}", i.owner.label(), i.via) };
-                let cfg = i.cfg.as_ref().map(|c| c.summary()).unwrap_or("-");
-                println!("{:<14} {:<8} {:<26} {:<10} {:<36} {}", paint(&i.name, "36"), l.state, owner, cfg, l.addrs.join(" "), i.file);
+                let cfg = ifaces::bridge::config_text(i);
+                println!("{:<14} {:<8} {:<26} {:<13} {:<36} {}", paint(&i.name, "36"), l.state, owner, cfg, l.addrs.join(" "), i.file);
             }
             ExitCode::SUCCESS
         }
@@ -1758,6 +1789,9 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     None => println!("  routes   set in the file, with settings the panel doesn't model"),
                     _ => {}
                 }
+            }
+            for (k, v) in ifaces::bridge::group_rows(&i) {
+                println!("  {k:<8} {v}");
             }
             for n in &i.notes {
                 println!("  · {n}");
@@ -1825,6 +1859,10 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
         }
         Some("remove") => match find(rest.get(1)).and_then(|i| ifaces::remove_plan(&ctx, &net, &i, session.as_deref())) {
+            Ok(p) => apply(&engine(), &p, o),
+            Err(e) => fail(e),
+        },
+        Some(kind @ ("bridge" | "bond")) => match group_args(kind, rest.get(1..).unwrap_or(&[]), &net).and_then(|g| ifaces::bridge::add_plan(&ctx, &net, &g, session.as_deref())) {
             Ok(p) => apply(&engine(), &p, o),
             Err(e) => fail(e),
         },

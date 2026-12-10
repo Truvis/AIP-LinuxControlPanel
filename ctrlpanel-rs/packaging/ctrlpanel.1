@@ -353,6 +353,24 @@ first.
 .TP
 .BI "net remove" " IFACE"
 Remove its configuration (its profile, definition, file or stanza).
+For a bridge or bond, the device goes too, and so does its members' place in it; the members
+are left without a configuration of their own.
+.TP
+\fBnet bridge\fP \fINAME\fP [\fIMEMBER\fP...] \fBdhcp\fP|\fBstatic\fP \fIADDR/PREFIX\fP [\fBgw\fP \fIIP\fP] [\fBdns\fP \fIIP\fP]|\fBnone\fP
+Make a bridge of the members with the host's usual tool, with STP off (the kernel's default:
+a bridge for VMs or containers forwards at once): a NetworkManager bridge profile and a port
+profile for each member, a netplan bridges definition, a systemd\-networkd .netdev with a
+.network for the bridge and for each member, or an interfaces stanza with bridge ports
+(bridge\-utils' hooks on ifupdown). The members lose their own addresses; none makes a
+bridge without an address, for VMs and containers, and with no members. The change has the
+keep timer, like every interface change.
+.TP
+\fBnet bond\fP \fINAME\fP \fIMEMBER\fP... [\fBmode\fP \fIMODE\fP] \fBdhcp\fP|\fBstatic\fP ...|\fBnone\fP
+Make a bond of the members the same way (ifenslave's hooks on ifupdown), with link monitoring
+every 100 ms. The bond mode is one of active\-backup (the default: one member carries the
+traffic, another takes over; nothing to set up on the switch), balance\-rr, balance\-xor,
+broadcast, 802.3ad (LACP: the switch ports must be set up for it), balance\-tlb or
+balance\-alb.
 .TP
 .BI "net up" " IFACE\fR, \fPnet down" " IFACE"
 Bring it up or down the way its tool does.

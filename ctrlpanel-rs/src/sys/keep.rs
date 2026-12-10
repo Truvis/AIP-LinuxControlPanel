@@ -53,6 +53,12 @@ pub fn slug(s: &str) -> String {
 /// change (so it does nothing once the change was rolled back or changed again), and then runs
 /// the `reapply` shell commands. The steps go in front of the plan's own steps.
 pub fn files(plan: &mut Plan, name: &str, files: &[Touched], reapply: &[String], what: &str, systemd: bool) {
+    files_with(plan, name, files, &[], reapply, what, systemd)
+}
+
+/// The same, with shell commands run before the files are put back (while they still hold the
+/// change): ifupdown takes an interface down with the stanza it was brought up with.
+pub fn files_with(plan: &mut Plan, name: &str, files: &[Touched], before: &[String], reapply: &[String], what: &str, systemd: bool) {
     // A unit name unique to this change: the name's slug and the time.
     let unit = format!("ctrlpanel-keep-{}-{}", slug(name), now_epoch());
     let mut steps = Vec::new();
@@ -83,7 +89,8 @@ pub fn files(plan: &mut Plan, name: &str, files: &[Touched], reapply: &[String],
     // The script: the still-checks joined with &&, then, only if they all hold, the restores and
     // the reapply commands in one { ...; } group.
     let mut script = if still.is_empty() { "true".to_string() } else { still.join(" && ") };
-    let mut tail: Vec<String> = restore;
+    let mut tail: Vec<String> = before.to_vec();
+    tail.extend(restore);
     tail.extend(reapply.iter().cloned());
     if !tail.is_empty() {
         script = format!("{script} && {{ {}; }}", tail.join("; "));

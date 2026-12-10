@@ -366,6 +366,16 @@ pub struct Iface {
     pub block: String,
     /// Things worth knowing before changing it.
     pub notes: Vec<String>,
+    /// "bridge" or "bond" when the interface is one (from /sys/class/net), else empty.
+    pub group: String,
+    /// A bridge's ports or a bond's members, as the kernel has them.
+    pub ports: Vec<String>,
+    /// A bond's mode (active-backup, 802.3ad...).
+    pub bond_mode: String,
+    /// The bond member carrying the traffic now (active-backup), when there is one.
+    pub bond_active: String,
+    /// The bridge or bond this interface is a port or member of.
+    pub port_of: String,
     /// NetworkManager properties as read, to undo a change exactly
     #[serde(skip)]
     raw: BTreeMap<String, String>,
@@ -470,6 +480,7 @@ pub fn discover(ctx: &Ctx, names: &[String]) -> Net {
         }
         net.ifaces.push(i);
     }
+    bridge::fill(ctx, &mut net);
     net
 }
 
@@ -556,6 +567,16 @@ fn nm_routes(v4: &str, v6: &str) -> Option<Vec<Route>> {
         out.push(route_words(&w, "")?);
     }
     Some(out)
+}
+
+/// The names NetworkManager's profiles have.
+fn nm_names(ctx: &Ctx) -> BTreeSet<String> {
+    ctx.cmd(&["nmcli", "-t", "-f", "NAME", "connection", "show"]).out.lines().map(|l| terse(l).join(":")).collect()
+}
+
+/// `base`, or base-2, base-3... the first name no profile in `taken` has.
+fn nm_free_name(taken: &BTreeSet<String>, base: &str) -> String {
+    std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base}-{n}"))).find(|n| !taken.contains(n)).unwrap_or_default()
 }
 
 /// nmcli's version as (major, minor); (0, 0) when it can't be read.
@@ -1813,9 +1834,14 @@ fn ifup_v6(text: &str, name: &str, new: &Cfg, two: bool) -> Result<String, Strin
 
 /// The file without the interface's stanzas and auto/allow-* mentions.
 pub fn ifup_remove(text: &str, stanzas: &[Stanza], name: &str) -> String {
+    ifup_remove_names(text, stanzas, &[name])
+}
+
+/// The same for several interfaces at once (line numbers count in the text as it is).
+fn ifup_remove_names(text: &str, stanzas: &[Stanza], names: &[&str]) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut skip = vec![false; lines.len()];
-    for s in stanzas.iter().filter(|s| s.name == name) {
+    for s in stanzas.iter().filter(|s| names.contains(&s.name.as_str())) {
         for k in skip.iter_mut().take(s.end).skip(s.start) {
             *k = true;
         }
@@ -1829,7 +1855,7 @@ pub fn ifup_remove(text: &str, stanzas: &[Stanza], name: &str) -> String {
         let first = w.next().unwrap_or("");
         // auto and allow-* lines lose the name, and go when nothing is left on them.
         if first == "auto" || first.starts_with("allow-") {
-            let rest: Vec<&str> = w.filter(|x| *x != name).collect();
+            let rest: Vec<&str> = w.filter(|x| !names.contains(x)).collect();
             if rest.is_empty() {
                 continue;
             }
@@ -1892,6 +1918,7 @@ fn note_session(plan: &mut Plan, i: &Iface, session: Option<&str>) {
 /// Set the IPv4 method, addresses, gateway, DNS servers and MTU.
 pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str>) -> Result<Plan, String> {
     check_block(net, i)?;
+    bridge::not_a_port(i)?;
     let old = i.cfg.clone().ok_or_else(|| format!("{}'s current settings can't be read ({}); edit its configuration (e) instead", i.name, i.notes.join("; ")))?;
     if &old == new {
         return Err("nothing changes".into());
@@ -2356,7 +2383,7 @@ fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<
     }
     // Parse check: ifup -a -s (ifupdown2's syntax check) or ifquery --list, which reads every
     // file; either fails on a broken file before anything is applied.
-    plan.steps.push(if two { Step::check(&["ifup", "-a", "-s"]) } else { Step::check(&["ifquery", "--list"]) });
+    plan.steps.push(if two { ifup2_check() } else { Step::check(&["ifquery", "--list"]) });
     if two && i.active {
         let sh = |r: &Route, verb: &str| vec!["sh".to_string(), "-c".into(), format!("{}; exit 0", quiet(r, verb))];
         // the routes taken away go now; a rollback puts them back
@@ -2382,6 +2409,19 @@ fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<
         (false, Mode::Add) => plan.steps.push(Step::run_undo(&["ifup", &i.name], &["ifdown", "--force", &i.name])),
         (false, Mode::Remove) if v6 => plan.after.push(vec!["sh".into(), "-c".into(), ifup_v6_on(&i.name)]),
         (false, Mode::Remove) => {}
+    }
+}
+
+/// ifupdown2's syntax check, `ifup -a -s`. It fails with "no ifaces found matching given allow
+/// lists" when no interface is `auto` (the last stanza was just removed, and the main file has
+/// no `auto lo`): that is no error in the files, so it passes.
+pub(super) fn ifup2_check() -> Step {
+    Step::Check {
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            "out=$(ifup -a -s 2>&1) && exit 0; rc=$?; case $out in *'no ifaces found matching given allow lists'*) exit 0 ;; esac; printf '%s\\n' \"$out\" >&2; exit $rc".into(),
+        ],
     }
 }
 
@@ -2468,6 +2508,7 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
     if i.owner != Owner::None {
         return Err(format!("{} already has a configuration ({}): set it (s) or edit it (e)", i.name, i.owner.label()));
     }
+    bridge::not_a_port(i)?;
     if !i.block.is_empty() {
         return Err(i.block.clone());
     }
@@ -2506,9 +2547,10 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
             netplan_write(ctx, net, &i2, &mut plan, changed, false);
         }
         Owner::NetworkManager => {
-            // The UUID is chosen here, so the undo and the keep timer can name the new profile.
-            let uuid = ctx.file("/proc/sys/kernel/random/uuid").map(|u| u.trim().to_string()).filter(|u| u.len() == 36).ok_or("can't make a profile UUID")?;
-            let mut argv = owned(&["nmcli", "connection", "add", "type", "ethernet", "ifname", &i.name, "con-name", &i.name, "connection.uuid", &uuid]);
+            // A profile name no other profile has, so the undo and the keep timer can name the new
+            // profile (nmcli before 1.40 or so won't take connection.uuid in `connection add`).
+            let name = nm_free_name(&nm_names(ctx), &i.name);
+            let mut argv = owned(&["nmcli", "connection", "add", "type", "ethernet", "ifname", &i.name, "con-name", &name]);
             let probe = Iface { kind: "802-3-ethernet".into(), ..Default::default() };
             for (k, v) in nm_props_for(&probe, new, nm_version(ctx) >= (1, 20))? {
                 if !v.is_empty() {
@@ -2516,9 +2558,9 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
                     argv.push(v);
                 }
             }
-            keep::commands(&mut plan, &i.name, &[format!("nmcli connection delete uuid {}", sq(&uuid))], &format!("the new configuration of {}", i.name), net.systemd);
-            plan.steps.push(Step::Run { argv, undo: Some(owned(&["nmcli", "connection", "delete", "uuid", &uuid])) });
-            plan.steps.push(Step::run_undo(&["nmcli", "--wait", "30", "connection", "up", "uuid", &uuid], &["nmcli", "connection", "down", "uuid", &uuid]));
+            keep::commands(&mut plan, &i.name, &[format!("nmcli connection delete id {}", sq(&name))], &format!("the new configuration of {}", i.name), net.systemd);
+            plan.steps.push(Step::Run { argv, undo: Some(owned(&["nmcli", "connection", "delete", "id", &name])) });
+            plan.steps.push(Step::run_undo(&["nmcli", "--wait", "30", "connection", "up", "id", &name], &["nmcli", "connection", "down", "id", &name]));
         }
         Owner::Networkd => {
             let path = format!("/etc/systemd/network/50-ctrlpanel-{}.network", keep::slug(&i.name));
@@ -2579,6 +2621,14 @@ fn add_auto(text: &str, name: &str) -> String {
 /// Remove an interface's configuration.
 pub fn remove_plan(ctx: &Ctx, net: &Net, i: &Iface, session: Option<&str>) -> Result<Plan, String> {
     check_block(net, i)?;
+    if !i.group.is_empty() {
+        return bridge::remove_plan(ctx, net, i, session);
+    }
+    // A port's own configuration only says which bridge or bond it is in, except where the
+    // group's definition names it (netplan, ifupdown): there the group goes first.
+    if !i.port_of.is_empty() && matches!(i.owner, Owner::Netplan | Owner::Ifupdown | Owner::Ifupdown2 | Owner::None) {
+        return Err(format!("{} is in {}: remove {} (x on it) to free it", i.name, i.port_of, i.port_of));
+    }
     let mut plan = base(format!("Remove the configuration of {}", i.name), i);
     match i.owner {
         Owner::NetworkManager => {
@@ -2694,6 +2744,9 @@ pub fn details(ctx: &Ctx, i: &Iface) -> Vec<String> {
     };
     crate::util::sanitize_lines(if o.ok() { &o.out } else { &o.err })
 }
+
+// Bridges and bonds (bridge.rs next to this file).
+pub mod bridge;
 
 // The tests: discovery and plans for each tool (tests.rs next to this file).
 #[cfg(test)]
