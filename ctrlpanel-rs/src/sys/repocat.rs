@@ -11,6 +11,7 @@ use crate::distro::Family;
 use crate::engine::{Plan, Step};
 use crate::security::Ctx;
 use crate::sys::repos::{self, Repo};
+use crate::sys::repovendor as v;
 
 /// The release, from /etc/os-release.
 #[derive(Clone, Debug)]
@@ -84,12 +85,34 @@ pub enum Ctl {
 /// A third-party repository and how it is set up.
 #[derive(Debug)]
 pub struct Third {
-    /// Text every entry of it has in its URL, to recognise it however it was set up.
+    /// What every entry of it has in its URL, to recognise it however it was set up: text, `*`
+    /// for any run of characters, `|` between alternatives ("packages.microsoft.com/*/prod").
     pub base: &'static str,
     /// Catalog entries turned on first, which it needs (EPEL needs CRB).
     pub first: &'static [&'static str],
+    /// Catalog entries it can't be on with (two vendors' builds of the same packages).
+    pub instead: &'static [&'static str],
     /// How it is added.
     pub how: How,
+}
+
+/// A third-party repository with nothing it can't be on with.
+const fn third(base: &'static str, first: &'static [&'static str], how: How) -> Third {
+    Third { base, first, instead: &[], how }
+}
+
+/// Whether `uri` matches a `Third::base` pattern.
+pub fn base_match(uri: &str, pattern: &str) -> bool {
+    pattern.split('|').any(|alt| {
+        let mut rest = uri;
+        alt.split('*').all(|part| match rest.find(part) {
+            Some(i) => {
+                rest = &rest[i + part.len()..];
+                true
+            }
+            None => false,
+        })
+    })
 }
 
 /// How a third-party repository is added.
@@ -99,17 +122,26 @@ pub enum How {
     /// AlmaLinux and Rocky).
     Package { pkg: &'static str },
     /// The vendor's keys, fetched when the change is previewed and refused unless every primary
-    /// key in them is one of `fingerprints` (as the vendor publishes them), then its repository
-    /// files. `setup` gives both for a release, or None where the vendor doesn't support it.
-    Keyed { fingerprints: &'static [&'static str], setup: fn(&Env) -> Option<Setup> },
+    /// key in them is one of `fingerprints`, then its repository files. `published`: the vendor
+    /// publishes those fingerprints (at the entry's source); otherwise ctrlpanel recorded them from
+    /// the key the vendor's own site served over HTTPS, checked to sign the repository's
+    /// metadata, which is what the vendor's instructions trust anyway, and the pin keeps a later
+    /// substitution out. `setup` gives the keys and files for a release, or None where the vendor
+    /// doesn't support it.
+    Keyed { fingerprints: &'static [&'static str], published: bool, setup: fn(&Env) -> Option<Setup> },
 }
 
 /// What a keyed third-party repository writes on one release.
+#[derive(Default)]
 pub struct Setup {
     /// Each key: where it is downloaded from, and the file it is written to.
     pub keys: Vec<(String, &'static str)>,
     /// The repository files (path, content); the first is how ctrlpanel knows it set it up.
+    /// apt pinning files (/etc/apt/preferences.d) the vendor's instructions add go here too.
     pub files: Vec<(&'static str, String)>,
+    /// dnf modules turned off first on RHEL 8's family, whose module streams would otherwise
+    /// hide the vendor's packages of the same name (`dnf module disable`; reset on removal).
+    pub modules: Vec<&'static str>,
 }
 
 /// One repository the catalog knows.
@@ -127,6 +159,8 @@ pub struct Known {
     pub default_in: &'static [&'static str],
     /// The system needs it: it can be turned back on, not off.
     pub required: bool,
+    /// Whether it is for this release at all (PowerTools: AlmaLinux and Rocky 8 only).
+    pub only: fn(&Env) -> bool,
     /// What it holds, in a sentence.
     pub about: &'static str,
     /// What to know before turning it on (or why ctrlpanel doesn't); empty when nothing.
@@ -174,7 +208,22 @@ impl Known {
 
 /// Whether entry `k` is for this release.
 pub fn applies(k: &Known, e: &Env) -> bool {
-    k.distros.contains(&e.id.as_str()) || (k.distros.contains(&"ubuntu") && e.like.iter().any(|l| l == "ubuntu"))
+    (k.distros.contains(&e.id.as_str()) || (k.distros.contains(&"ubuntu") && e.like.iter().any(|l| l == "ubuntu"))) && (k.only)(e)
+}
+
+/// Every release.
+fn always(_: &Env) -> bool {
+    true
+}
+
+/// Releases of major version 8 (PowerTools is CRB's name there).
+fn el8(e: &Env) -> bool {
+    e.major == "8"
+}
+
+/// Releases after 8.
+fn after_el8(e: &Env) -> bool {
+    e.major != "8"
 }
 
 /// The apt entries the package manager reads, with whether each file is deb822.
@@ -302,9 +351,9 @@ pub fn state(ctx: &Ctx, e: &Env, k: &Known) -> State {
         },
         Ctl::Third(t) => {
             let here = match e.family {
-                Family::Rhel => dnf_repos(ctx).iter().any(|r| r.enabled && r.uri.contains(t.base)),
-                Family::Arch => ctx.file("/etc/pacman.conf").is_some_and(|c| c.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(t.base))),
-                _ => apt_entries(ctx).iter().any(|r| r.enabled && r.uri.contains(t.base)),
+                Family::Rhel => dnf_repos(ctx).iter().any(|r| r.enabled && base_match(&r.uri, t.base)),
+                Family::Arch => ctx.file("/etc/pacman.conf").is_some_and(|c| c.lines().any(|l| !l.trim_start().starts_with('#') && base_match(l, t.base))),
+                _ => apt_entries(ctx).iter().any(|r| r.enabled && base_match(&r.uri, t.base)),
             };
             let pkg = matches!(t.how, How::Package { pkg } if ctx.installed().contains(pkg));
             if here || pkg {
@@ -544,6 +593,13 @@ fn apt_pocket(ctx: &Ctx, e: &Env, plan: &mut Plan, suite: &str, uri: Option<&str
 /// Add or remove a third-party repository.
 fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Plan, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<(), String> {
     if on {
+        for id in t.instead {
+            if let Some(o) = find(ctx, id)
+                && matches!(state(ctx, e, o), State::On)
+            {
+                return Err(format!("{} is set up, and {} can't be on with it (both have the same packages): remove it first", o.name, k.name));
+            }
+        }
         for id in t.first {
             if let Some(f) = find(ctx, id)
                 && !matches!(state(ctx, e, f), State::On)
@@ -560,8 +616,10 @@ fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Pla
             plan.steps.push(Step::run_undo(&["dnf", "-y", "remove", pkg], &["dnf", "-y", "install", pkg]));
             plan.notes.push("packages already installed from it stay installed".into());
         }
-        How::Keyed { fingerprints, setup } => {
+        How::Keyed { fingerprints, published, setup } => {
             let s = setup(e).ok_or_else(|| format!("{} isn't offered for {} {}", k.name, e.id, if e.codename.is_empty() { &e.version } else { &e.codename }))?;
+            // RHEL 8's module streams hide packages of the same name from other repositories
+            let modules: Vec<&str> = if e.family == Family::Rhel && e.major == "8" { s.modules.clone() } else { Vec::new() };
             if on {
                 let mut seen = Vec::new();
                 for (url, path) in &s.keys {
@@ -569,20 +627,46 @@ fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Pla
                     let got = crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?;
                     seen.extend(got.iter().map(|f| crate::sys::pgp::spaced(f)));
                     plan.steps.push(Step::Write { path: path.to_string(), content: armor(&key), mode: 0o644 });
+                    if let Some(when) = key_expiry(&key) {
+                        plan.notes.push(format!("the key from {url} expires {}", day(when)));
+                    }
+                }
+                for m in &modules {
+                    plan.steps.push(Step::run_undo(&["dnf", "-y", "-q", "module", "disable", m], &["dnf", "-y", "-q", "module", "reset", m]));
+                    plan.notes.push(format!("turns off the distribution's {m} module first, whose packages would hide the vendor's"));
                 }
                 for (path, content) in s.files {
                     plan.steps.push(Step::Write { path: path.to_string(), content, mode: 0o644 });
                 }
-                plan.notes.push(format!("signing key {} checked against the fingerprint published at {}", seen.join(", "), k.source));
+                plan.notes.push(if *published {
+                    format!("signing key {} checked against the fingerprint published at {}", seen.join(", "), k.source)
+                } else {
+                    format!("signing key {} checked against the fingerprint ctrlpanel recorded from the vendor's own key (the vendor doesn't publish it)", seen.join(", "))
+                });
                 plan.notes.push(format!("{} reads it at its next refresh (Packages › refresh)", if e.family == Family::Rhel { "dnf" } else { "apt" }));
             } else {
                 if !s.files.first().is_some_and(|(f, _)| ctx.exists(f)) {
                     return Err(format!("{} was set up outside ctrlpanel: turn its entry off in Sources", k.name));
                 }
-                for path in s.files.iter().map(|(f, _)| *f).chain(s.keys.iter().map(|(_, p)| *p)) {
+                let removing: Vec<&str> = s.files.iter().map(|(f, _)| *f).collect();
+                for path in &removing {
                     if ctx.exists(path) {
                         plan.steps.push(Step::Remove { path: path.to_string() });
                     }
+                }
+                for (_, key) in &s.keys {
+                    if !ctx.exists(key) {
+                        continue;
+                    }
+                    // another repository's entry trusting the same key file keeps it
+                    match key_user(ctx, key, &removing) {
+                        Some(other) => plan.notes.push(format!("keeps {key}: {other} uses it too")),
+                        None => plan.steps.push(Step::Remove { path: key.to_string() }),
+                    }
+                }
+                for m in &modules {
+                    plan.steps.push(Step::run_undo(&["dnf", "-y", "-q", "module", "reset", m], &["dnf", "-y", "-q", "module", "disable", m]));
+                    plan.notes.push(format!("resets the distribution's {m} module, turned off when it was added"));
                 }
                 plan.notes.push("packages already installed from it stay installed".into());
             }
@@ -591,196 +675,76 @@ fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Pla
     Ok(())
 }
 
-
-// ---- Third-party repositories. Each file follows the vendor's own definition (cited at its
-// entry), with its key in a file of its own.
-
-/// A deb822 entry for a third-party apt repository.
-fn deb822(name: &str, uri: &str, suite: &str, comps: &str, arch: &str, key: &str) -> String {
-    format!("# {name}, set up by ctrlpanel\nTypes: deb\nURIs: {uri}\nSuites: {suite}\nComponents: {comps}\nArchitectures: {arch}\nSigned-By: {key}\n")
-}
-
-/// Ubuntu's version for a codename (vendors name their directories by version).
-fn ubuntu_version(codename: &str) -> Option<&'static str> {
-    Some(match codename {
-        "jammy" => "22.04",
-        "noble" => "24.04",
-        "questing" => "25.10",
-        "resolute" => "26.04",
-        _ => return None,
-    })
-}
-
-/// Whether a release is Ubuntu or one of its derivatives.
-fn ubuntuish(e: &Env) -> bool {
-    e.id == "ubuntu" || e.like.iter().any(|l| l == "ubuntu")
-}
-
-/// Microsoft's repositories for Debian, Ubuntu, Fedora and RHEL's family: those created after
-/// April 2025 use the 2025 key, older ones the original key.
-fn microsoft(e: &Env) -> Option<Setup> {
-    let (dist, ver, new) = match e.family {
-        Family::Debian if ubuntuish(e) => ("ubuntu", ubuntu_version(&e.codename)?, matches!(e.codename.as_str(), "questing" | "resolute")),
-        Family::Debian if e.id == "debian" => match e.codename.as_str() {
-            "bookworm" => ("debian", "12", false),
-            "trixie" => ("debian", "13", true),
-            _ => return None,
-        },
-        Family::Rhel if e.id == "fedora" && matches!(e.major.as_str(), "43" | "44") => ("fedora", e.major.as_str(), true),
-        Family::Rhel if e.id != "fedora" && matches!(e.major.as_str(), "9" | "10") => ("rhel", e.major.as_str(), e.major == "10"),
-        _ => return None,
-    };
-    let url = if new { "https://packages.microsoft.com/keys/microsoft-2025.asc" } else { "https://packages.microsoft.com/keys/microsoft.asc" };
-    if e.family == Family::Debian {
-        if !["amd64", "arm64", "armhf"].contains(&e.arch.as_str()) {
-            return None;
+/// A repository file other than `except` that names key file `key` (Signed-By=, signed-by=,
+/// gpgkey=file://), if any.
+fn key_user(ctx: &Ctx, key: &str, except: &[&str]) -> Option<String> {
+    let mut files: Vec<(String, String)> = apt_files(ctx).into_iter().map(|(p, t, _)| (p, t)).collect();
+    for dir in ["/etc/yum.repos.d", "/etc/zypp/repos.d"] {
+        for n in ctx.list(dir) {
+            let p = format!("{dir}/{n}");
+            if let Some(t) = ctx.file(&p) {
+                files.push((p, t));
+            }
         }
-        let key = if new { "/etc/apt/keyrings/microsoft-2025.asc" } else { "/etc/apt/keyrings/microsoft.asc" };
-        let repo = deb822("Microsoft packages", &format!("https://packages.microsoft.com/{dist}/{ver}/prod"), &e.codename, "main", &e.arch, key);
-        return Some(Setup { keys: vec![(url.into(), key)], files: vec![("/etc/apt/sources.list.d/microsoft-prod.sources", repo)] });
     }
-    let key = if new { "/etc/pki/rpm-gpg/microsoft-2025.asc" } else { "/etc/pki/rpm-gpg/microsoft.asc" };
-    let repo = format!("[packages-microsoft-com-prod]\nname=Microsoft packages (set up by ctrlpanel)\nbaseurl=https://packages.microsoft.com/{dist}/{ver}/prod/\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://{key}\n");
-    Some(Setup { keys: vec![(url.into(), key)], files: vec![("/etc/yum.repos.d/microsoft-prod.repo", repo)] })
+    files.into_iter().find(|(p, t)| !except.contains(&p.as_str()) && t.lines().any(|l| !l.trim_start().starts_with('#') && l.split(|c: char| c.is_whitespace() || c == '=' || c == ',' || c == ']').any(|w| w == key || w.strip_prefix("file://") == Some(key)))).map(|(p, _)| p)
 }
 
-/// Docker CE for Fedora, RHEL and CentOS Stream (the releases Docker lists).
-fn docker_rpm(e: &Env) -> Option<Setup> {
-    let ok = match e.id.as_str() {
-        "fedora" => matches!(e.major.as_str(), "43" | "44" | "45"),
-        "rhel" => matches!(e.major.as_str(), "8" | "9" | "10"),
-        "centos" => matches!(e.major.as_str(), "9" | "10"),
-        _ => false,
-    };
-    if !ok {
-        return None;
-    }
-    let key = "/etc/pki/rpm-gpg/docker-ce.asc";
-    let repo = format!("[docker-ce-stable]\nname=Docker CE Stable - $basearch (set up by ctrlpanel)\nbaseurl=https://download.docker.com/linux/{}/$releasever/$basearch/stable\nenabled=1\ngpgcheck=1\ngpgkey=file://{key}\n", e.id);
-    Some(Setup { keys: vec![(format!("https://download.docker.com/linux/{}/gpg", e.id), key)], files: vec![("/etc/yum.repos.d/docker-ce.repo", repo)] })
+/// When a key file's primary key expires (the earliest, if it holds several that do).
+fn key_expiry(key: &[u8]) -> Option<u64> {
+    crate::sys::pgp::expiries(key).ok()?.into_iter().filter_map(|(_, x)| x).min()
 }
 
-/// Google Chrome for Debian and Ubuntu (64-bit x86 only), as Chrome's own package writes it.
-fn chrome(e: &Env) -> Option<Setup> {
-    if e.arch != "amd64" {
-        return None;
-    }
-    let key = "/etc/apt/keyrings/google-chrome.asc";
-    let repo = deb822("Google Chrome", "https://dl.google.com/linux/chrome-stable/deb/", "stable", "main", "amd64", key);
-    Some(Setup { keys: vec![("https://dl.google.com/linux/linux_signing_key.pub".into(), key)], files: vec![("/etc/apt/sources.list.d/google-chrome.sources", repo)] })
+/// A time (seconds since 1970) as a UTC date (2026-12-29).
+pub fn day(secs: u64) -> String {
+    let (y, m, d, ..) = crate::util::civil(secs);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// HashiCorp's tools for the releases its packaging guide lists.
-fn hashicorp(e: &Env) -> Option<Setup> {
-    if e.family == Family::Debian {
-        let ok = if ubuntuish(e) { matches!(e.codename.as_str(), "jammy" | "noble" | "questing" | "resolute") } else { e.id == "debian" && e.codename == "trixie" };
-        if !ok {
-            return None;
+/// The keys a keyed third-party entry set up by ctrlpanel has here: each key file with when its
+/// key expires (None: never), for entries that are on and whose file ctrlpanel wrote.
+pub fn keys_here(ctx: &Ctx, e: &Env, k: &Known) -> Vec<(String, Option<u64>)> {
+    let Ctl::Third(t) = k.ctl else { return Vec::new() };
+    let How::Keyed { setup, .. } = t.how else { return Vec::new() };
+    let Some(s) = setup(e) else { return Vec::new() };
+    if !s.files.first().is_some_and(|(f, _)| ctx.exists(f)) {
+        return Vec::new();
+    }
+    s.keys.iter().filter_map(|(_, path)| ctx.file(path).map(|text| (path.to_string(), key_expiry(text.as_bytes())))).collect()
+}
+
+/// The plan that fetches a keyed third-party entry's keys again, checks them against the same
+/// pins, and writes those that changed: a vendor that extends its key's life (Kubernetes,
+/// MySQL, Grafana) publishes a new self-signature, and apt and dnf refuse the repository once
+/// the stored copy's date passes.
+pub fn refresh_plan(ctx: &Ctx, id: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Plan, String> {
+    let e = env(ctx);
+    let k = find(ctx, id).ok_or_else(|| format!("{id} isn't in the repository catalog here (ctrlpanel pkg repos lists it)"))?;
+    let Ctl::Third(t) = k.ctl else { return Err(format!("{} is the distribution's own: its keys come with the distribution", k.name)) };
+    let How::Keyed { fingerprints, setup, .. } = t.how else { return Err(format!("{}'s key comes with its package", k.name)) };
+    let s = setup(&e).ok_or_else(|| format!("{} isn't offered for this release", k.name))?;
+    if !s.files.first().is_some_and(|(f, _)| ctx.exists(f)) {
+        return Err(format!("{} wasn't set up by ctrlpanel here, so there's no key of ctrlpanel's to refresh", k.name));
+    }
+    let mut plan = Plan::new(format!("Refresh {}'s signing key", k.name), "packages");
+    for (url, path) in &s.keys {
+        let key = fetch(url)?;
+        crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?;
+        let new = armor(&key);
+        let old = ctx.file(path).unwrap_or_default();
+        let when = |b: &[u8]| key_expiry(b).map_or("never expires".to_string(), |x| format!("expires {}", day(x)));
+        if old.trim() == new.trim() {
+            plan.notes.push(format!("{path}: the vendor serves the same key ({})", when(new.as_bytes())));
+            continue;
         }
-        let key = "/etc/apt/keyrings/hashicorp.asc";
-        let repo = deb822("HashiCorp", "https://apt.releases.hashicorp.com", &e.codename, "main", &e.arch, key);
-        return Some(Setup { keys: vec![("https://apt.releases.hashicorp.com/gpg".into(), key)], files: vec![("/etc/apt/sources.list.d/hashicorp.sources", repo)] });
+        plan.notes.push(format!("{path}: was {}, now {}", if old.is_empty() { "missing".to_string() } else { when(old.as_bytes()) }, when(new.as_bytes())));
+        plan.steps.push(Step::Write { path: path.to_string(), content: new, mode: 0o644 });
     }
-    let dir = match e.id.as_str() {
-        "fedora" if matches!(e.major.as_str(), "43" | "44" | "45") => "fedora",
-        "rhel" | "centos" | "almalinux" | "rocky" if matches!(e.major.as_str(), "8" | "9" | "10") => "RHEL",
-        _ => return None,
-    };
-    let key = "/etc/pki/rpm-gpg/RPM-GPG-KEY-hashicorp";
-    let repo = format!("[hashicorp]\nname=HashiCorp Stable - $basearch (set up by ctrlpanel)\nbaseurl=https://rpm.releases.hashicorp.com/{dir}/$releasever/$basearch/stable\nenabled=1\ngpgcheck=1\ngpgkey=file://{key}\n");
-    Some(Setup { keys: vec![("https://rpm.releases.hashicorp.com/gpg".into(), key)], files: vec![("/etc/yum.repos.d/hashicorp.repo", repo)] })
-}
-
-/// The PostgreSQL project's apt repository (PGDG), for the releases its wiki lists.
-fn pgdg(e: &Env) -> Option<Setup> {
-    let ok = if ubuntuish(e) { matches!(e.codename.as_str(), "jammy" | "noble" | "resolute") } else { e.id == "debian" && matches!(e.codename.as_str(), "bookworm" | "trixie") };
-    if !ok || !["amd64", "arm64", "ppc64el"].contains(&e.arch.as_str()) {
-        return None;
+    if plan.steps.is_empty() {
+        return Err(format!("{}: the vendor serves the same key{} as the one here", k.name, if s.keys.len() > 1 { "s" } else { "" }));
     }
-    let key = "/etc/apt/keyrings/postgresql.asc";
-    let repo = deb822("PostgreSQL (PGDG)", "https://apt.postgresql.org/pub/repos/apt", &format!("{}-pgdg", e.codename), "main", &e.arch, key);
-    Some(Setup { keys: vec![("https://www.postgresql.org/media/keys/ACCC4CF8.asc".into(), key)], files: vec![("/etc/apt/sources.list.d/pgdg.sources", repo)] })
-}
-
-/// RPM Fusion's free or nonfree repositories, as its release packages define them (the EL
-/// metalink over HTTPS, which the same host serves for Fedora).
-fn rpmfusion(e: &Env, part: &'static str) -> Option<Setup> {
-    let kind = if part == "free" { "Free" } else { "Nonfree" };
-    if e.id == "fedora" {
-        let v: u32 = e.major.parse().ok()?;
-        if !(33..=46).contains(&v) {
-            return None;
-        }
-        let (key, url) = if part == "free" {
-            ("/etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-free-fedora-2020", "https://rpmfusion.org/keys?action=AttachFile&do=get&target=RPM-GPG-KEY-rpmfusion-free-fedora-2020")
-        } else {
-            ("/etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-nonfree-fedora-2020", "https://rpmfusion.org/keys?action=AttachFile&do=get&target=RPM-GPG-KEY-rpmfusion-nonfree-fedora-2020")
-        };
-        let section = |id: &str, name: &str, repo: &str| format!("[{id}]\nname=RPM Fusion for Fedora $releasever - {name}\nmetalink=https://mirrors.rpmfusion.org/metalink?repo={repo}&arch=$basearch\nenabled=1\nmetadata_expire=14d\ntype=rpm-md\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file://{key}\n");
-        let (main, upd): (&'static str, &'static str) = if part == "free" { ("/etc/yum.repos.d/rpmfusion-free.repo", "/etc/yum.repos.d/rpmfusion-free-updates.repo") } else { ("/etc/yum.repos.d/rpmfusion-nonfree.repo", "/etc/yum.repos.d/rpmfusion-nonfree-updates.repo") };
-        return Some(Setup {
-            keys: vec![(url.into(), key)],
-            files: vec![(main, section(&format!("rpmfusion-{part}"), kind, &format!("{part}-fedora-$releasever"))), (upd, section(&format!("rpmfusion-{part}-updates"), &format!("{kind} - Updates"), &format!("{part}-fedora-updates-released-$releasever")))],
-        });
-    }
-    let m = e.major.as_str();
-    if !matches!(m, "9" | "10") {
-        return None;
-    }
-    let (key, url): (&'static str, &'static str) = match (part, m) {
-        ("free", "9") => ("/etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-free-el-9", "https://rpmfusion.org/keys?action=AttachFile&do=get&target=RPM-GPG-KEY-rpmfusion-free-el-9"),
-        ("free", _) => ("/etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-free-el-10", "https://rpmfusion.org/keys?action=AttachFile&do=get&target=RPM-GPG-KEY-rpmfusion-free-el-10"),
-        (_, "9") => ("/etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-nonfree-el-9", "https://rpmfusion.org/keys?action=AttachFile&do=get&target=RPM-GPG-KEY-rpmfusion-nonfree-el-9"),
-        _ => ("/etc/pki/rpm-gpg/RPM-GPG-KEY-rpmfusion-nonfree-el-10", "https://rpmfusion.org/keys?action=AttachFile&do=get&target=RPM-GPG-KEY-rpmfusion-nonfree-el-10"),
-    };
-    let file: &'static str = if part == "free" { "/etc/yum.repos.d/rpmfusion-free-updates.repo" } else { "/etc/yum.repos.d/rpmfusion-nonfree-updates.repo" };
-    let repo = format!("[rpmfusion-{part}-updates]\nname=RPM Fusion for EL {m} - {kind} - Updates\nmetalink=https://mirrors.rpmfusion.org/metalink?repo={part}-el-updates-released-{m}&arch=$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file://{key}\n");
-    Some(Setup { keys: vec![(url.into(), key)], files: vec![(file, repo)] })
-}
-
-fn rpmfusion_free(e: &Env) -> Option<Setup> {
-    rpmfusion(e, "free")
-}
-
-fn rpmfusion_nonfree(e: &Env) -> Option<Setup> {
-    rpmfusion(e, "nonfree")
-}
-
-/// EPEL on RHEL itself, as the epel-release package defines it (on AlmaLinux and Rocky the
-/// distribution's own epel-release package is used instead).
-fn epel_rhel(e: &Env) -> Option<Setup> {
-    let (repo, key, url) = match e.major.as_str() {
-        "9" => (
-            "[epel]\nname=Extra Packages for Enterprise Linux 9 - $basearch\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=epel-9&arch=$basearch&infra=$infra&content=$contentdir\nenabled=1\ngpgcheck=1\ncountme=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-9\n",
-            "/etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-9",
-            "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9",
-        ),
-        "10" => (
-            "[epel]\nname=Extra Packages for Enterprise Linux $releasever - $basearch\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=epel-$releasever${stream:+s}&arch=$basearch\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-$releasever_major\ngpgcheck=1\nrepo_gpgcheck=0\nmetadata_expire=24h\ncountme=1\nenabled=1\n",
-            "/etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-10",
-            "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-10",
-        ),
-        _ => return None,
-    };
-    Some(Setup { keys: vec![(url.into(), key)], files: vec![("/etc/yum.repos.d/epel.repo", repo.into())] })
-}
-
-/// ELRepo, exactly as its elrepo-release package defines it (http mirrors; every package is
-/// signature-checked). EL9 also needs the 2009 key for packages released before 2025.
-fn elrepo(e: &Env) -> Option<Setup> {
-    let m = e.major.as_str();
-    let (keys, gpgkey): (Vec<(String, &'static str)>, &str) = match m {
-        "9" => (
-            vec![("https://www.elrepo.org/RPM-GPG-KEY-elrepo.org".into(), "/etc/pki/rpm-gpg/RPM-GPG-KEY-elrepo.org"), ("https://www.elrepo.org/RPM-GPG-KEY-v2-elrepo.org".into(), "/etc/pki/rpm-gpg/RPM-GPG-KEY-v2-elrepo.org")],
-            "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-elrepo.org file:///etc/pki/rpm-gpg/RPM-GPG-KEY-v2-elrepo.org",
-        ),
-        "10" => (vec![("https://www.elrepo.org/RPM-GPG-KEY-v2-elrepo.org".into(), "/etc/pki/rpm-gpg/RPM-GPG-KEY-v2-elrepo.org")], "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-v2-elrepo.org"),
-        _ => return None,
-    };
-    let repo = format!(
-        "### Name: ELRepo.org Community Enterprise Linux Repository for el{m}\n### URL: https://elrepo.org/\n\n[elrepo]\nname=ELRepo.org Community Enterprise Linux Repository - el{m}\nbaseurl=http://elrepo.org/linux/elrepo/el{m}/$basearch/\n\thttp://mirrors.coreix.net/elrepo/elrepo/el{m}/$basearch/\n\thttp://mirror.rackspace.com/elrepo/elrepo/el{m}/$basearch/\n\thttp://linux-mirrors.fnal.gov/linux/elrepo/elrepo/el{m}/$basearch/\nmirrorlist=http://mirrors.elrepo.org/mirrors-elrepo.el{m}\nenabled=1\ncountme=1\ngpgcheck=1\ngpgkey={gpgkey}\n"
-    );
-    Some(Setup { keys, files: vec![("/etc/yum.repos.d/elrepo.repo", repo)] })
+    plan.notes.push("checked against the same pinned fingerprints as when it was added".into());
+    Ok(plan)
 }
 
 /// `text` with source packages (deb-src) turned on or off for the archive of `codename`, and how
@@ -853,7 +817,7 @@ pub fn apt_src_edit(text: &str, deb822: bool, on: bool, codename: &str) -> (Stri
 /// A catalog entry, optional by default; `Known { required: true, ..k(..) }` and the like for more.
 #[allow(clippy::too_many_arguments)]
 const fn k(id: &'static str, name: &'static str, distros: &'static [&'static str], origin: Origin, about: &'static str, warn: &'static str, ctl: Ctl, source: &'static str) -> Known {
-    Known { id, name, distros, origin, default_in: &[], required: false, about, warn, ctl, source }
+    Known { id, name, distros, origin, default_in: &[], required: false, only: always, about, warn, ctl, source }
 }
 
 const EL: &[&str] = &["almalinux", "rocky"];
@@ -906,8 +870,9 @@ pub static KNOWN: &[Known] = &[
     Known { required: true, ..k("baseos", "BaseOS", EL, Origin::Default, "The core operating system", "", Ctl::Dnf("baseos"), ALMA_REPOS) },
     Known { required: true, ..k("appstream", "AppStream", EL, Origin::Default, "Applications, language runtimes and databases", "", Ctl::Dnf("appstream"), ALMA_REPOS) },
     k("extras", "Extras", EL, Origin::Default, "Packages that aren't in RHEL, mostly release packages for EPEL, ELRepo and the SIGs", "", Ctl::Dnf("extras"), ALMA_REPOS),
-    Known { default_in: &["10"], ..k("crb", "CRB (CodeReady Linux Builder)", &["almalinux"], Origin::Optional, "Libraries and tools for building software; many EPEL packages need it. On by default in AlmaLinux 10", "", Ctl::Dnf("crb"), ALMA_REPOS) },
-    k("crb", "CRB (CodeReady Linux Builder)", &["rocky"], Origin::Optional, "Libraries and tools for building software; many EPEL packages need it", "", Ctl::Dnf("crb"), ROCKY_REPOS),
+    Known { default_in: &["10"], only: after_el8, ..k("crb", "CRB (CodeReady Linux Builder)", &["almalinux"], Origin::Optional, "Libraries and tools for building software; many EPEL packages need it. On by default in AlmaLinux 10", "", Ctl::Dnf("crb"), ALMA_REPOS) },
+    Known { only: after_el8, ..k("crb", "CRB (CodeReady Linux Builder)", &["rocky"], Origin::Optional, "Libraries and tools for building software; many EPEL packages need it", "", Ctl::Dnf("crb"), ROCKY_REPOS) },
+    Known { only: el8, ..k("powertools", "PowerTools", EL, Origin::Optional, "Libraries and tools for building software (CRB's name in the 8 releases); many EPEL packages need it", "", Ctl::Dnf("powertools"), ALMA_REPOS) },
     k("highavailability", "HighAvailability", EL, Origin::Optional, "Cluster failover (pacemaker, corosync)", "", Ctl::Dnf("highavailability"), ALMA_REPOS),
     k("resilientstorage", "ResilientStorage", EL, Origin::Optional, "Shared and clustered storage (GFS2); gone in the 10 releases", "", Ctl::Dnf("resilientstorage"), ALMA_REPOS),
     k("rt", "RT", EL, Origin::Optional, "The real-time kernel (x86-64)", "", Ctl::Dnf("rt"), ALMA_REPOS),
@@ -925,20 +890,43 @@ pub static KNOWN: &[Known] = &[
     k("resilientstorage", "Resilient Storage", &["rhel"], Origin::Optional, "The Resilient Storage add-on (RHEL 9; discontinued in RHEL 10)", "", Ctl::SubMan("rhel-{m}-for-{arch}-resilientstorage-rpms"), "https://access.redhat.com/solutions/45930"),
     k("rt", "Real Time", &["rhel"], Origin::Optional, "RHEL for Real Time", "", Ctl::SubMan("rhel-{m}-for-{arch}-rt-rpms"), "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux_for_real_time/9/html-single/installing_rhel_9_for_real_time/index"),
     // ---- Third party, RPM
-    k("epel", "EPEL (Extra Packages for Enterprise Linux)", EL, Origin::ThirdParty, "Fedora-built extra packages for RHEL's family, which never replace its own; from the distribution's epel-release package", "needs CRB, which is turned on with it", Ctl::Third(&Third { base: "epel", first: &["crb"], how: How::Package { pkg: "epel-release" } }), "https://docs.fedoraproject.org/en-US/epel/getting-started/"),
-    k("epel", "EPEL (Extra Packages for Enterprise Linux)", &["rhel"], Origin::ThirdParty, "Fedora-built extra packages for RHEL, which never replace its own", "needs CodeReady Linux Builder, which is turned on with it", Ctl::Third(&Third { base: "epel", first: &["crb"], how: How::Keyed { fingerprints: &["FF8A D134 4597 106E CE81 3B91 8A38 72BF 3228 467C", "7D8D 15CB FC4E 6268 8591 FB26 33D9 8517 E37E D158"], setup: epel_rhel } }), "https://fedoraproject.org/security/"),
-    k("rpmfusion-free", "RPM Fusion free", &["fedora"], Origin::ThirdParty, "Free software Fedora can't ship (patent-encumbered codecs and the like)", "", Ctl::Third(&Third { base: "rpmfusion.org/metalink?repo=free", first: &[], how: How::Keyed { fingerprints: &["E9A4 91A3 DE24 7814 E7E0 67EA E06F 8ECD D651 FF2E"], setup: rpmfusion_free } }), "https://rpmfusion.org/keys"),
-    k("rpmfusion-nonfree", "RPM Fusion nonfree", &["fedora"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware, Steam)", "", Ctl::Third(&Third { base: "rpmfusion.org/metalink?repo=nonfree", first: &[], how: How::Keyed { fingerprints: &["79BD B88F 9BBF 7391 0FD4 095B 6A2A F961 9484 3C65"], setup: rpmfusion_nonfree } }), "https://rpmfusion.org/keys"),
-    k("rpmfusion-free", "RPM Fusion free", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Free software RHEL's family can't ship (patent-encumbered codecs and the like)", "needs EPEL, which is set up with it", Ctl::Third(&Third { base: "rpmfusion.org/metalink?repo=free", first: &["epel"], how: How::Keyed { fingerprints: &["EDC0 0FE7 418C 9DF7 EF49 91A4 7403 EA33 2964 58F3", "5FC4 AE73 FC2B 08B9 DFE7 EB99 0C84 89D8 DB85 DDD7"], setup: rpmfusion_free } }), "https://rpmfusion.org/keys"),
-    k("rpmfusion-nonfree", "RPM Fusion nonfree", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware)", "needs EPEL, which is set up with it", Ctl::Third(&Third { base: "rpmfusion.org/metalink?repo=nonfree", first: &["epel"], how: How::Keyed { fingerprints: &["BB24 128A 4BB3 C335 2C0B 75A2 E417 4E6B AAB2 12EA", "06DE E60A C32C 1F08 1BD5 47DB F447 105D 1BC7 B804"], setup: rpmfusion_nonfree } }), "https://rpmfusion.org/keys"),
-    k("elrepo", "ELRepo", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Hardware drivers as kernel modules (storage, network, graphics) and newer kernels (kernel-lt, kernel-ml)", "", Ctl::Third(&Third { base: "elrepo.org", first: &[], how: How::Keyed { fingerprints: &["B8A7 5587 4DA2 40C9 DAC4 E715 5160 0989 EAA3 1D4A", "96C0 104F 6315 4731 1E0B B1AE 309B C305 BAAD AE52"], setup: elrepo } }), "https://elrepo.org/wiki/doku.php?id=key"),
-    k("docker", "Docker CE", &["fedora", "rhel", "centos"], Origin::ThirdParty, "Docker Engine, its CLI, containerd and the buildx and compose plugins", "", Ctl::Third(&Third { base: "download.docker.com", first: &[], how: How::Keyed { fingerprints: &["060A 61C5 1B55 8A7F 742B 77AA C52F EB6B 621E 9F35"], setup: docker_rpm } }), "https://docs.docker.com/engine/install/fedora/"),
-    k("microsoft", "Microsoft packages", &["debian", "ubuntu", "fedora", "rhel", "almalinux", "rocky"], Origin::ThirdParty, "Microsoft's packages: .NET, PowerShell, SQL Server tools, Defender for Endpoint and more", "", Ctl::Third(&Third { base: "packages.microsoft.com", first: &[], how: How::Keyed { fingerprints: &["BC52 8686 B50D 79E3 39D3 721C EB3E 94AD BE12 29CF", "AA86 F75E 427A 19DD 3334 6403 EE4D 7792 F748 182B"], setup: microsoft } }), "https://learn.microsoft.com/en-us/linux/packages"),
-    k("hashicorp", "HashiCorp", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Terraform, Vault, Consul, Nomad, Packer and HashiCorp's other tools", "", Ctl::Third(&Third { base: "releases.hashicorp.com", first: &[], how: How::Keyed { fingerprints: &["D55C 0D1A C78A 8D81 26CB 631C FC9C A96A CA02 6560"], setup: hashicorp } }), "https://www.hashicorp.com/trust/security"),
+    k("epel", "EPEL (Extra Packages for Enterprise Linux)", EL, Origin::ThirdParty, "Fedora-built extra packages for RHEL's family, which never replace its own; from the distribution's epel-release package", "needs CRB (PowerTools on the 8 releases), which is turned on with it", Ctl::Third(&third("repo=epel-|/epel/", &["crb", "powertools"], How::Package { pkg: "epel-release" })), "https://docs.fedoraproject.org/en-US/epel/getting-started/"),
+    k("epel", "EPEL (Extra Packages for Enterprise Linux)", &["rhel"], Origin::ThirdParty, "Fedora-built extra packages for RHEL, which never replace its own", "needs CodeReady Linux Builder, which is turned on with it", Ctl::Third(&third("repo=epel-|/epel/", &["crb"], How::Keyed { fingerprints: &["94E2 79EB 8D8F 25B2 1810 ADF1 21EA 45AB 2F86 D6A1", "FF8A D134 4597 106E CE81 3B91 8A38 72BF 3228 467C", "7D8D 15CB FC4E 6268 8591 FB26 33D9 8517 E37E D158"], published: true, setup: v::epel_rhel })), "https://fedoraproject.org/security/"),
+    k("rpmfusion-free", "RPM Fusion free", &["fedora"], Origin::ThirdParty, "Free software Fedora can't ship (patent-encumbered codecs and the like)", "", Ctl::Third(&third("rpmfusion.org/metalink?repo=free", &[], How::Keyed { fingerprints: &["E9A4 91A3 DE24 7814 E7E0 67EA E06F 8ECD D651 FF2E"], published: true, setup: v::rpmfusion_free })), "https://rpmfusion.org/keys"),
+    k("rpmfusion-nonfree", "RPM Fusion nonfree", &["fedora"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware, Steam)", "", Ctl::Third(&third("rpmfusion.org/metalink?repo=nonfree", &[], How::Keyed { fingerprints: &["79BD B88F 9BBF 7391 0FD4 095B 6A2A F961 9484 3C65"], published: true, setup: v::rpmfusion_nonfree })), "https://rpmfusion.org/keys"),
+    k("rpmfusion-free", "RPM Fusion free", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Free software RHEL's family can't ship (patent-encumbered codecs and the like)", "needs EPEL, which is set up with it", Ctl::Third(&third("rpmfusion.org/metalink?repo=free", &["epel"], How::Keyed { fingerprints: &["8379 35CD 19E1 23AA 7F8A 8E69 979F 0C69 158B 3811", "EDC0 0FE7 418C 9DF7 EF49 91A4 7403 EA33 2964 58F3", "5FC4 AE73 FC2B 08B9 DFE7 EB99 0C84 89D8 DB85 DDD7"], published: true, setup: v::rpmfusion_free })), "https://rpmfusion.org/keys"),
+    k("rpmfusion-nonfree", "RPM Fusion nonfree", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware)", "needs EPEL, which is set up with it", Ctl::Third(&third("rpmfusion.org/metalink?repo=nonfree", &["epel"], How::Keyed { fingerprints: &["CF9F D59F 61D6 6121 46CD AC8E 14B6 792D BDDA 8475", "BB24 128A 4BB3 C335 2C0B 75A2 E417 4E6B AAB2 12EA", "06DE E60A C32C 1F08 1BD5 47DB F447 105D 1BC7 B804"], published: true, setup: v::rpmfusion_nonfree })), "https://rpmfusion.org/keys"),
+    k("elrepo", "ELRepo", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Hardware drivers as kernel modules (storage, network, graphics) and newer kernels (kernel-lt, kernel-ml)", "", Ctl::Third(&third("elrepo.org", &[], How::Keyed { fingerprints: &["B8A7 5587 4DA2 40C9 DAC4 E715 5160 0989 EAA3 1D4A", "96C0 104F 6315 4731 1E0B B1AE 309B C305 BAAD AE52"], published: true, setup: v::elrepo })), "https://elrepo.org/wiki/doku.php?id=key"),
+    k("docker", "Docker CE", &["fedora", "rhel", "centos"], Origin::ThirdParty, "Docker Engine, its CLI, containerd and the buildx and compose plugins", "", Ctl::Third(&third("download.docker.com", &[], How::Keyed { fingerprints: &["060A 61C5 1B55 8A7F 742B 77AA C52F EB6B 621E 9F35"], published: true, setup: v::docker_rpm })), "https://docs.docker.com/engine/install/fedora/"),
+    k("microsoft", "Microsoft packages", &["debian", "ubuntu", "fedora", "rhel", "almalinux", "rocky"], Origin::ThirdParty, "Microsoft's packages: .NET, PowerShell, SQL Server tools, Defender for Endpoint and more", "", Ctl::Third(&third("packages.microsoft.com/*/prod", &[], How::Keyed { fingerprints: &["BC52 8686 B50D 79E3 39D3 721C EB3E 94AD BE12 29CF", "AA86 F75E 427A 19DD 3334 6403 EE4D 7792 F748 182B"], published: true, setup: v::microsoft })), "https://learn.microsoft.com/en-us/linux/packages"),
+    k("hashicorp", "HashiCorp", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Terraform, Vault, Consul, Nomad, Packer and HashiCorp's other tools", "", Ctl::Third(&third("releases.hashicorp.com", &[], How::Keyed { fingerprints: &["D55C 0D1A C78A 8D81 26CB 631C FC9C A96A CA02 6560"], published: true, setup: v::hashicorp })), "https://www.hashicorp.com/trust/security"),
     // ---- Third party, apt
-    k("chrome", "Google Chrome", &["debian", "ubuntu"], Origin::ThirdParty, "Google Chrome (64-bit x86); Chrome's package keeps this entry up to date once installed", "", Ctl::Third(&Third { base: "dl.google.com/linux/chrome", first: &[], how: How::Keyed { fingerprints: &["EB4C 1BFD 4F04 2F6D DDCC EC91 7721 F63B D38B 4796"], setup: chrome } }), "https://www.google.com/linuxrepositories/"),
-    k("pgdg", "PostgreSQL (PGDG)", &["debian", "ubuntu"], Origin::ThirdParty, "Every supported PostgreSQL version and its extensions, from the PostgreSQL project", "", Ctl::Third(&Third { base: "apt.postgresql.org", first: &[], how: How::Keyed { fingerprints: &["B97B 0AFC AA1A 47F0 44F2 44A0 7FCC 7D46 ACCC 4CF8"], setup: pgdg } }), "https://www.postgresql.org/download/linux/debian/"),
-    k("docker", "Docker CE", &["debian", "ubuntu"], Origin::ThirdParty, "Docker Engine, its CLI, containerd and the buildx and compose plugins", "Docker doesn't publish the fingerprint of its apt signing key, so ctrlpanel can't check the key: follow https://docs.docker.com/engine/install/", Ctl::Info, "https://docs.docker.com/engine/install/debian/"),
+    k("chrome", "Google Chrome", &["debian", "ubuntu"], Origin::ThirdParty, "Google Chrome (64-bit x86); Chrome's package keeps this entry up to date once installed", "", Ctl::Third(&third("dl.google.com/linux/chrome", &[], How::Keyed { fingerprints: &["EB4C 1BFD 4F04 2F6D DDCC EC91 7721 F63B D38B 4796"], published: true, setup: v::chrome })), "https://www.google.com/linuxrepositories/"),
+    k("pgdg", "PostgreSQL (PGDG)", &["debian", "ubuntu"], Origin::ThirdParty, "Every supported PostgreSQL version and its extensions, from the PostgreSQL project", "", Ctl::Third(&third("apt.postgresql.org", &[], How::Keyed { fingerprints: &["B97B 0AFC AA1A 47F0 44F2 44A0 7FCC 7D46 ACCC 4CF8"], published: true, setup: v::pgdg })), "https://www.postgresql.org/download/linux/debian/"),
+    k("docker", "Docker CE", &["debian", "ubuntu"], Origin::ThirdParty, "Docker Engine, its CLI, containerd and the buildx and compose plugins", "replaces the distribution's docker.io, containerd and runc (Docker's guide removes them first)", Ctl::Third(&third("download.docker.com", &[], How::Keyed { fingerprints: &["9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88"], published: false, setup: v::docker_apt })), "https://docs.docker.com/engine/install/debian/"),
+    // ---- Third party, more vendors (each fingerprint re-checked against the vendor's served key on 2026-12-10)
+    k("nodejs-24", "Node.js 24 LTS (NodeSource)", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Node.js 24 and npm, built by NodeSource", "replaces the distribution's nodejs and npm (pinned to priority 600 on apt); one NodeSource version at a time", Ctl::Third(&Third { base: "nodesource.com/*_24.x", first: &[], instead: &["nodejs-26"], how: How::Keyed { fingerprints: &["6F71 F525 2828 41EE DAF8 51B4 2F59 B5F9 9B1B E0B4", "242B 8138 31AF 0956 2B6C 46F7 6B88 DA4E 3AF2 8A14"], published: false, setup: v::nodesource_24 } }), "https://github.com/nodesource/distributions"),
+    k("nodejs-26", "Node.js 26 LTS (NodeSource)", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Node.js 26 and npm, built by NodeSource", "replaces the distribution's nodejs and npm (pinned to priority 600 on apt); one NodeSource version at a time", Ctl::Third(&Third { base: "nodesource.com/*_26.x", first: &[], instead: &["nodejs-24"], how: How::Keyed { fingerprints: &["6F71 F525 2828 41EE DAF8 51B4 2F59 B5F9 9B1B E0B4", "242B 8138 31AF 0956 2B6C 46F7 6B88 DA4E 3AF2 8A14"], published: false, setup: v::nodesource_26 } }), "https://github.com/nodesource/distributions"),
+    k("pgdg", "PostgreSQL 18 (PGDG)", &["fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "PostgreSQL 18 (postgresql18-server) and its extensions, from the PostgreSQL project", "on the 8 releases the distribution's postgresql module is turned off first (and reset when it is removed)", Ctl::Third(&Third { base: "download.postgresql.org/pub/repos/yum", first: &[], instead: &[], how: How::Keyed { fingerprints: &["D4BF 08AE 67A0 B4C7 A1DB CCD2 40BC A2B4 08B4 0D20", "B031 F89F C983 E982 6290 6B6E 177B 343B B973 8825"], published: false, setup: v::pgdg_rpm } }), "https://www.postgresql.org/download/linux/redhat/"),
+    k("mariadb", "MariaDB 11.8 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MariaDB Community Server 11.8 and its tools, from MariaDB", "replaces the distribution's mariadb and mysql packages; can't be on with MySQL's repository", Ctl::Third(&Third { base: "mariadb.com/repo|mariadb.org", first: &[], instead: &["mysql"], how: How::Keyed { fingerprints: &["177F 4010 FE56 CA33 3630 0305 F165 6F24 C74C D1D8"], published: true, setup: v::mariadb } }), "https://mariadb.com/kb/en/gpg/"),
+    k("mysql", "MySQL 8.4 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MySQL Community Server 8.4 and MySQL's tools (Shell, Router), from Oracle", "the dnf repository's metadata isn't signed (each package is); on the 8 releases the mysql module is turned off first; can't be on with MariaDB's repository", Ctl::Third(&Third { base: "repo.mysql.com", first: &[], instead: &["mariadb"], how: How::Keyed { fingerprints: &["BCA4 3417 C3B4 85DD 128E C6D4 B7B3 B788 A8D3 785C"], published: true, setup: v::mysql } }), "https://dev.mysql.com/doc/refman/8.4/en/checking-gpg-signature.html"),
+    k("redis", "Redis", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Redis Open Source, from Redis", "the dnf repository's metadata isn't signed (each package is); replaces the distribution's redis or valkey-compat-redis", Ctl::Third(&Third { base: "packages.redis.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["5431 8FA4 052D 1E61 A6B6 F7BB 5F43 49D6 BF53 AA0C"], published: false, setup: v::redis } }), "https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/"),
+    k("mongodb", "MongoDB 9.0", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MongoDB Community Server 9.0 and its tools, from MongoDB", "each major version has its own key and repository; MongoDB's licence is the SSPL", Ctl::Third(&Third { base: "repo.mongodb.org", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B3B4 2B6C 39E5 CDDE C0A2 7E3C F366 D55B 602E 502D"], published: false, setup: v::mongodb } }), "https://www.mongodb.com/docs/manual/administration/install-community-linux/"),
+    k("nginx", "nginx (nginx.org)", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "nginx's own stable builds, newer than the distribution's, with its modules", "replaces the distribution's nginx (pinned to priority 900 on apt)", Ctl::Third(&Third { base: "nginx.org/packages", first: &[], instead: &[], how: How::Keyed { fingerprints: &["573B FD6B 3D8F BC64 1079 A6AB ABF5 BD82 7BD9 BF62", "8540 A6F1 8833 A80E 9C16 53A4 2FD2 1310 B49F 6B46", "9E9B E90E ACBC DE69 FE9B 204C BCDC D8A3 8D88 A2B3"], published: true, setup: v::nginx } }), "https://nginx.org/en/linux_packages.html"),
+    k("php", "PHP (Remi's safe repository)", &["rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Current PHP versions (php84, php85 and their extensions) installed beside the distribution's, from Remi Collet", "needs EPEL, which is set up with it", Ctl::Third(&Third { base: "remirepo.net", first: &["epel"], instead: &[], how: How::Keyed { fingerprints: &["6B38 FEA7 231F 87F5 2B9C A9D8 5550 9759 5F11 735A", "B1AB F71E 14C9 D748 97E1 98A8 B195 27F1 478F 8947", "CF1D F005 7CE8 5DFF 5B2F 2A37 C2FD 3B2C 2A09 48E4"], published: true, setup: v::remi } }), "https://rpms.remirepo.net/KEYS.txt"),
+    k("php", "PHP (deb.sury.org)", &["debian"], Origin::ThirdParty, "Every supported PHP version and its extensions, built by Ondřej Surý (Debian's PHP maintainer)", "replaces Debian's PHP packages of the same names", Ctl::Third(&Third { base: "packages.sury.org/php", first: &[], instead: &[], how: How::Keyed { fingerprints: &["1505 8500 A023 5D97 F5D1 0063 B188 E2B6 95BD 4743"], published: false, setup: v::sury } }), "https://packages.sury.org/php/README.txt"),
+    k("php", "PHP (ondrej/php PPA)", &["ubuntu"], Origin::ThirdParty, "Every supported PHP version and its extensions, built by Ondřej Surý", "a PPA: one person's builds; replaces Ubuntu's PHP packages of the same names", Ctl::Third(&Third { base: "launchpadcontent.net/ondrej/php|launchpad.net/ondrej/php", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B8DC 7E53 9466 56EF BCE4 C1DD 71DA EAAB 4AD4 CAB6"], published: false, setup: v::ondrej } }), "https://launchpad.net/~ondrej/+archive/ubuntu/php"),
+    k("grafana", "Grafana", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Grafana (OSS and Enterprise), Loki, Alloy and Grafana's other agents", "", Ctl::Third(&Third { base: "apt.grafana.com|rpm.grafana.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B53A E77B ADB6 30A6 8304 6005 963F A277 1045 8545"], published: false, setup: v::grafana } }), "https://grafana.com/docs/grafana/latest/setup-grafana/installation/debian/"),
+    k("elastic", "Elastic 9.x", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Elasticsearch, Kibana, Logstash and the Beats 9.x, from Elastic", "Elastic ships its .repo turned off, so upgrades happen only when asked: turn it off in Sources after installing for the same", Ctl::Third(&Third { base: "artifacts.elastic.co/packages", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4609 5ACC 8548 582C 1A26 99A9 D27D 666C D88E 42B4"], published: true, setup: v::elastic } }), "https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-with-debian-package"),
+    k("zabbix", "Zabbix 7.0 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Zabbix server, proxy, web front end and agents (7.0 LTS), from Zabbix", "on RHEL's family EPEL has zabbix packages too: Zabbix's docs add excludepkgs=zabbix* to EPEL's [epel] section", Ctl::Third(&Third { base: "repo.zabbix.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4C3D 6F2C C75F 5146 754F C374 D913 219A B533 3005"], published: false, setup: v::zabbix } }), "https://www.zabbix.com/documentation/7.0/en/manual/installation/install_from_packages"),
+    k("netdata", "Netdata", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Netdata monitoring agent, from Netdata", "needs EPEL on RHEL's family, which is set up with it", Ctl::Third(&Third { base: "repository.netdata.cloud/repos/stable", first: &["epel"], instead: &[], how: How::Keyed { fingerprints: &["6E15 5DC1 5390 6B73 765A 74A9 9DD4 A74C ECFA 8F4F"], published: true, setup: v::netdata } }), "https://learn.netdata.cloud/docs/netdata-agent/installation/linux/native-linux-distribution-packages"),
+    k("wazuh", "Wazuh 4.x", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Wazuh agent, manager, indexer and dashboard (4.x), from Wazuh", "Wazuh advises turning it off once the agent is installed, so an upgrade can't move the agent past the manager's version", Ctl::Third(&Third { base: "packages.wazuh.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["0DCF CA55 47B1 9D2A 6099 5060 96B3 EE5F 2911 1145"], published: false, setup: v::wazuh } }), "https://documentation.wazuh.com/current/installation-guide/wazuh-agent/wazuh-agent-package-linux.html"),
+    k("falco", "Falco", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Falco, the CNCF runtime security engine (syscall rules), from the Falco project", "the dnf repository's metadata isn't signed (each package is); its kernel-module driver needs the kernel headers, the modern eBPF one doesn't", Ctl::Third(&Third { base: "download.falco.org", first: &[], instead: &[], how: How::Keyed { fingerprints: &["478B 2FBB C75F 4237 B731 DA43 6510 6822 B35B 1B1F"], published: true, setup: v::falco } }), "https://falco.org/docs/setup/packages/"),
+    k("trivy", "Trivy", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Trivy, Aqua Security's scanner for vulnerabilities, misconfigurations and secrets", "the dnf repository's metadata isn't signed (each package is)", Ctl::Third(&Third { base: "aquasecurity.github.io/trivy-repo|get.trivy.dev", first: &[], instead: &[], how: How::Keyed { fingerprints: &["825A D903 6F7C 850E 6A6F ED49 35B8 ACA4 4FD9 CA9F"], published: false, setup: v::trivy } }), "https://trivy.dev/docs/latest/getting-started/installation/"),
+    k("tailscale", "Tailscale", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Tailscale client and daemon (WireGuard mesh VPN), from Tailscale", "", Ctl::Third(&Third { base: "pkgs.tailscale.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["2596 A99E AAB3 3821 893C 0A79 458C A832 957F 5868"], published: false, setup: v::tailscale } }), "https://tailscale.com/kb/1031/install-linux"),
+    k("kubernetes", "Kubernetes v1.37 (pkgs.k8s.io)", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "kubeadm, kubelet, kubectl and cri-tools for Kubernetes v1.37, from the Kubernetes project", "one repository per minor version; dnf installs them only with --disableexcludes=kubernetes, and on apt hold them (apt-mark hold kubelet kubeadm kubectl). The project renews its short-lived key: refresh it (ctrlpanel pkg repo refresh kubernetes)", Ctl::Third(&Third { base: "pkgs.k8s.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["DE15 B144 86CD 377B 9E87 6E1A 2346 54DA 9A29 6436"], published: false, setup: v::kubernetes } }), "https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/"),
+    k("gitlab-runner", "GitLab Runner", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "GitLab Runner, which runs GitLab CI/CD jobs, from GitLab", "", Ctl::Third(&Third { base: "packages.gitlab.com/runner/gitlab-runner", first: &[], instead: &[], how: How::Keyed { fingerprints: &["F640 3F65 44A3 8863 DAA0 B6E0 3F01 618A 5131 2F3F", "931D A69C FA3A FEBB C97D AA8C 6C57 C29C 6BA7 5A4E"], published: true, setup: v::gitlab_runner } }), "https://docs.gitlab.com/omnibus/update/package_signatures/"),
+    k("jenkins", "Jenkins LTS", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Jenkins automation server (LTS), from the Jenkins project", "needs Java 21 (openjdk-21-jre, java-21-openjdk), which its package doesn't pull in", Ctl::Third(&Third { base: "pkg.jenkins.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["5E38 6EAD B55F 0150 4CAE 8BCF 7198 F4B7 14AB FC68"], published: true, setup: v::jenkins } }), "https://pkg.jenkins.io/debian-stable/"),
     // ---- Third party, Arch
     k("chaotic-aur", "Chaotic-AUR", &["arch", "cachyos"], Origin::ThirdParty, "Automatically built, signed packages from the AUR", "only a 64-bit key ID is published (3056513887B78AEB), not the full fingerprint, so ctrlpanel can't check the key: follow https://aur.chaotic.cx/docs", Ctl::Info, "https://aur.chaotic.cx/docs"),
 
@@ -951,6 +939,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Default,
         default_in: &[],
         required: true,
+        only: always,
         about: "Packages for booting, networking, building packages, file systems and setup; the base system",
         warn: "",
         ctl: Ctl::Pacman { section: "core", include: "/etc/pacman.d/mirrorlist", before: &["extra-testing", "extra"], needs: &[] },
@@ -963,6 +952,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Default,
         default_in: &[],
         required: true,
+        only: always,
         about: "Everything that isn't in core (holds the former community repository since 2023)",
         warn: "",
         ctl: Ctl::Pacman { section: "extra", include: "/etc/pacman.d/mirrorlist", before: &["multilib-testing", "multilib"], needs: &[] },
@@ -975,6 +965,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "32-bit software and libraries for 64-bit systems (Steam, Wine), installed in /usr/lib32",
         warn: "before turning it off, remove the packages installed from it",
         ctl: Ctl::Pacman { section: "multilib", include: "/etc/pacman.d/mirrorlist", before: &[], needs: &[] },
@@ -987,6 +978,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "Candidates for core, before they move there (pre-release versions)",
         warn: "testing: the system may break after an update; only for experienced users. Turned on and off together with extra-testing",
         ctl: Ctl::Pacman { section: "core-testing", include: "/etc/pacman.d/mirrorlist", before: &["core"], needs: &["extra-testing"] },
@@ -999,6 +991,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "Candidates for extra, before they move there (pre-release versions)",
         warn: "testing: the system may break after an update; only for experienced users. Turned on and off together with core-testing",
         ctl: Ctl::Pacman { section: "extra-testing", include: "/etc/pacman.d/mirrorlist", before: &["extra"], needs: &["core-testing"] },
@@ -1011,6 +1004,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "Candidates for multilib, before they move there",
         warn: "testing: the system may break after an update. Needs core-testing and extra-testing, which are turned on with it",
         ctl: Ctl::Pacman { section: "multilib-testing", include: "/etc/pacman.d/mirrorlist", before: &["multilib"], needs: &["core-testing", "extra-testing"] },
@@ -1023,6 +1017,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "GNOME pre-releases (alpha, beta, release candidates), before they move to extra-testing",
         warn: "unstable: needs core-testing and extra-testing, which are turned on with it; it goes above them",
         ctl: Ctl::Pacman { section: "gnome-unstable", include: "/etc/pacman.d/mirrorlist", before: &["kde-unstable", "core-testing", "core"], needs: &["core-testing", "extra-testing"] },
@@ -1035,6 +1030,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "The latest beta or release candidate of KDE Plasma and its applications",
         warn: "unstable: needs core-testing and extra-testing, which are turned on with it; it goes above them",
         ctl: Ctl::Pacman { section: "kde-unstable", include: "/etc/pacman.d/mirrorlist", before: &["gnome-unstable", "core-testing", "core"], needs: &["core-testing", "extra-testing"] },
@@ -1047,6 +1043,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "Packages in the middle of a rebuild, for Arch's developers",
         warn: "the Arch wiki: \"Do not enable the staging repositories for any reason. Your system will unquestionably break.\" ctrlpanel won't",
         ctl: Ctl::Info,
@@ -1060,6 +1057,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Default,
         default_in: &[],
         required: false,
+        only: always,
         about: "CachyOS's own packages for any x86-64 CPU, including its fork of pacman; above Arch's repositories",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1072,6 +1070,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Default,
         default_in: &[],
         required: false,
+        only: always,
         about: "Packages rebuilt for x86-64-v3 CPUs (AVX2), set up by the installer when the CPU has it",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1084,6 +1083,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "Packages rebuilt for x86-64-v4 CPUs (AVX-512); Intel 12th generation and later report v4 but can't run it",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1096,6 +1096,7 @@ pub static KNOWN: &[Known] = &[
         origin: Origin::Optional,
         default_in: &[],
         required: false,
+        only: always,
         about: "Packages rebuilt for AMD Zen 4 and Zen 5 CPUs, set up by the installer on those",
         warn: "CachyOS's tiers are switched with its own tool (cachyos-repo.sh), which reinstalls the packages; ctrlpanel only shows them",
         ctl: Ctl::Info,
@@ -1758,6 +1759,298 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         let bp = written(&set_plan(&ctx, "backports", true, &no_fetch).unwrap(), "/etc/apt/sources.list").unwrap().to_string();
         assert!(bp.contains("deb http://deb.debian.org/debian/ bookworm main non-free-firmware\ndeb http://deb.debian.org/debian/ bookworm-backports main non-free-firmware\n"));
         assert!(set_plan(&ctx, "main", false, &no_fetch).unwrap_err().contains("needed by the system"));
+    }
+
+    /// `Third::base` patterns: text in order, `*` for anything, `|` between alternatives; the
+    /// Microsoft prod pattern doesn't match Microsoft's other repositories.
+    #[test]
+    fn base_patterns() {
+        assert!(base_match("https://packages.microsoft.com/ubuntu/24.04/prod", "packages.microsoft.com/*/prod"));
+        assert!(base_match("https://packages.microsoft.com/rhel/9/prod/", "packages.microsoft.com/*/prod"));
+        assert!(!base_match("https://packages.microsoft.com/repos/code", "packages.microsoft.com/*/prod"));
+        assert!(base_match("https://deb.nodesource.com/node_24.x", "nodesource.com/*_24.x"));
+        assert!(base_match("https://rpm.nodesource.com/pub_24.x/nodistro/nodejs/$basearch", "nodesource.com/*_24.x"));
+        assert!(!base_match("https://deb.nodesource.com/node_26.x", "nodesource.com/*_24.x"));
+        assert!(base_match("https://rpm.grafana.com", "apt.grafana.com|rpm.grafana.com"));
+        assert!(base_match("https://mirrors.fedoraproject.org/metalink?repo=epel-9&arch=$basearch", "repo=epel-|/epel/"));
+        assert!(!base_match("https://mirrors.rpmfusion.org/metalink?repo=free-el-updates-released-9", "repo=epel-|/epel/"));
+    }
+
+    /// Releases to try every vendor's definition on: (os-release ID, ID_LIKE, VERSION_ID,
+    /// codename, family, architecture).
+    const RELEASES: &[(&str, &str, &str, &str, Family, &str)] = &[
+        ("debian", "", "12", "bookworm", Family::Debian, "amd64"),
+        ("debian", "", "13", "trixie", Family::Debian, "amd64"),
+        ("debian", "", "13", "trixie", Family::Debian, "arm64"),
+        ("ubuntu", "debian", "22.04", "jammy", Family::Debian, "amd64"),
+        ("ubuntu", "debian", "24.04", "noble", Family::Debian, "amd64"),
+        ("ubuntu", "debian", "26.04", "resolute", Family::Debian, "arm64"),
+        ("ubuntu", "debian", "26.10", "stonking", Family::Debian, "amd64"),
+        ("linuxmint", "ubuntu debian", "22", "noble", Family::Debian, "amd64"),
+        ("fedora", "", "43", "", Family::Rhel, "x86_64"),
+        ("fedora", "", "45", "", Family::Rhel, "aarch64"),
+        ("rhel", "fedora", "8.10", "", Family::Rhel, "x86_64"),
+        ("almalinux", "rhel centos fedora", "8.10", "", Family::Rhel, "x86_64"),
+        ("rocky", "rhel centos fedora", "9.7", "", Family::Rhel, "x86_64"),
+        ("almalinux", "rhel centos fedora", "10.1", "", Family::Rhel, "aarch64"),
+        ("centos", "rhel fedora", "10", "", Family::Rhel, "x86_64"),
+    ];
+
+    /// Every keyed third-party entry on every release it applies to: what it writes is what the
+    /// catalog then recognises as on (its URL matches the entry's pattern), every key is fetched
+    /// over HTTPS into a file of its own that the repository names and nothing else does, every
+    /// dnf section checks package signatures, every apt entry has a Signed-By, and RHEL 8's
+    /// releases get the module step only where the vendor says so. The releases each vendor
+    /// builds for are checked against its servers by tests/e2e/repo-urls.sh.
+    #[test]
+    fn every_vendor_definition_is_consistent() {
+        let mut checked = 0;
+        for (id, like, ver, code, family, arch) in RELEASES {
+            let e = Env { id: id.to_string(), like: like.split_whitespace().map(String::from).collect(), version: ver.to_string(), major: ver.split('.').next().unwrap().to_string(), codename: code.to_string(), family: *family, arch: arch.to_string() };
+            for k in KNOWN.iter().filter(|k| applies(k, &e)) {
+                let Ctl::Third(t) = k.ctl else { continue };
+                let How::Keyed { fingerprints, setup, .. } = t.how else { continue };
+                assert!(!fingerprints.is_empty(), "{}", k.id);
+                let Some(s) = setup(&e) else { continue };
+                let what = format!("{} on {id} {ver} {arch}", k.id);
+                assert!(!s.keys.is_empty() && !s.files.is_empty(), "{what}");
+                for (url, path) in &s.keys {
+                    assert!(url.starts_with("https://"), "{what}: {url}");
+                    assert!(path.starts_with(if *family == Family::Debian { "/etc/apt/keyrings/" } else { "/etc/pki/rpm-gpg/" }), "{what}: {path}");
+                }
+                let mut entries = Vec::new();
+                for (path, text) in &s.files {
+                    assert!(!text.contains("{") && !text.contains("\n\n\n"), "{what}: {path}:\n{text}");
+                    if path.starts_with("/etc/apt/preferences.d/") {
+                        assert!(text.contains("Pin-Priority: "), "{what}");
+                        continue;
+                    }
+                    let got = if path.ends_with(".sources") { repos::parse_deb822(path, text) } else { repos::parse_repo(path, text) };
+                    assert!(!got.is_empty(), "{what}: nothing parsed from {path}:\n{text}");
+                    if path.ends_with(".repo") {
+                        let sections = text.matches("\n[").count() + usize::from(text.starts_with('['));
+                        assert_eq!(text.matches("gpgcheck=1").count() - text.matches("repo_gpgcheck=1").count(), sections, "{what}: every section checks packages:\n{text}");
+                    } else {
+                        assert!(text.contains("Signed-By: /etc/apt/keyrings/"), "{what}");
+                        let suite = got[0].suites.clone();
+                        assert_eq!(suite.ends_with('/'), !text.contains("Components:"), "{what}: a flat suite has no components:\n{text}");
+                    }
+                    entries.extend(got);
+                }
+                for r in &entries {
+                    assert!(r.enabled, "{what}: {r:?}");
+                    assert!(base_match(&r.uri, t.base), "{what}: {} isn't recognised by {}", r.uri, t.base);
+                    // the key it names is one of the entry's own
+                    let named: Vec<&str> = r.key.split_whitespace().map(|x| x.trim_start_matches("file://")).collect();
+                    assert!(named.iter().all(|n| s.keys.iter().any(|(_, p)| p == n)), "{what}: names {:?}, has {:?}", r.key, s.keys);
+                }
+                assert!(s.modules.is_empty() || *family == Family::Rhel, "{what}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 150, "{checked} definitions checked");
+    }
+
+    /// Not a test of its own: prints, for every keyed third-party entry on every release and
+    /// CPU the catalog offers it for, each key's URL with its pins and each repository's
+    /// metadata URL with what it must list, for tests/e2e/repo-urls.sh to fetch and check
+    /// against the vendors' servers (`cargo test vendor_urls -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn vendor_urls() {
+        let mut rel: Vec<(&str, &str, &str, &str, Family, &str)> = Vec::new();
+        for a in ["amd64", "arm64"] {
+            for (v, c) in [("12", "bookworm"), ("13", "trixie")] {
+                rel.push(("debian", "", v, c, Family::Debian, a));
+            }
+            for (v, c) in [("22.04", "jammy"), ("24.04", "noble"), ("25.10", "questing"), ("26.04", "resolute"), ("26.10", "stonking")] {
+                rel.push(("ubuntu", "debian", v, c, Family::Debian, a));
+            }
+        }
+        for a in ["x86_64", "aarch64"] {
+            for v in ["43", "44", "45"] {
+                rel.push(("fedora", "", v, "", Family::Rhel, a));
+            }
+            for id in ["rhel", "almalinux", "rocky", "centos"] {
+                for v in ["8", "9", "10"] {
+                    rel.push((id, "rhel fedora", v, "", Family::Rhel, a));
+                }
+            }
+        }
+        for (id, like, ver, code, family, arch) in rel {
+            let e = Env { id: id.into(), like: like.split_whitespace().map(String::from).collect(), version: ver.into(), major: ver.split('.').next().unwrap().into(), codename: code.into(), family, arch: arch.into() };
+            for k in KNOWN.iter().filter(|k| applies(k, &e)) {
+                let Ctl::Third(t) = k.ctl else { continue };
+                let How::Keyed { fingerprints, setup, .. } = t.how else { continue };
+                let Some(s) = setup(&e) else { continue };
+                let what = format!("{} {id} {ver} {arch}", k.id);
+                for (url, _) in &s.keys {
+                    println!("key\t{what}\t{url}\t{}", fingerprints.iter().map(|f| crate::sys::pgp::normalize(f)).collect::<Vec<_>>().join(","));
+                }
+                for (path, text) in &s.files {
+                    if path.ends_with(".sources") {
+                        for r in repos::parse_deb822(path, text) {
+                            let u = r.uri.trim_end_matches('/');
+                            let flat = r.suites.ends_with('/');
+                            let rel = if flat { format!("{u}/{}Release", r.suites.trim_start_matches('/')) } else { format!("{u}/dists/{}/Release", r.suites) };
+                            println!("apt\t{what}\t{rel}\t{}|{}", r.components, if flat { "" } else { arch });
+                        }
+                    } else if path.ends_with(".repo") {
+                        for r in repos::parse_repo(path, text) {
+                            let sub = |x: &str| x.replace("$basearch", arch).replace("$releasever_major", &e.major).replace("$releasever", &e.major).replace("${stream:+s}", "").replace("&infra=$infra&content=$contentdir", "");
+                            let first = sub(r.uri.split_whitespace().next().unwrap_or(""));
+                            if text.contains(&format!("baseurl={}", r.uri.split_whitespace().next().unwrap_or(""))) {
+                                println!("dnf\t{what}\t{}/repodata/repomd.xml\t", first.trim_end_matches('/'));
+                            } else {
+                                println!("list\t{what}\t{first}\t");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A flat apt repository (Kubernetes, Jenkins) is written without Components, as
+    /// sources.list(5) requires; Netdata's adds By-Hash.
+    #[test]
+    fn flat_apt_repositories() {
+        let e = Env { id: "debian".into(), like: vec![], version: "13".into(), major: "13".into(), codename: "trixie".into(), family: Family::Debian, arch: "amd64".into() };
+        let k8s = v::kubernetes(&e).unwrap();
+        assert_eq!(k8s.files[0].1, "# Kubernetes v1.37, set up by ctrlpanel\nTypes: deb\nURIs: https://pkgs.k8s.io/core:/stable:/v1.37/deb/\nSuites: /\nSigned-By: /etc/apt/keyrings/kubernetes.asc\n");
+        assert!(v::jenkins(&e).unwrap().files[0].1.contains("Suites: binary/\nSigned-By:"));
+        assert!(v::netdata(&e).unwrap().files[0].1.contains("Suites: trixie/\nBy-Hash: Yes\nSigned-By: /etc/apt/keyrings/netdata.asc\n"));
+    }
+
+    /// Rocky 8: CRB is called PowerTools there, so EPEL turns PowerTools on first; CRB isn't
+    /// listed. The 9 and 10 releases list CRB and not PowerTools.
+    #[test]
+    fn el8_powertools() {
+        let files = [
+            ("/etc/os-release", "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"8.10\"\n"),
+            ("/etc/yum.repos.d/Rocky-PowerTools.repo", "[powertools]\nname=Rocky Linux $releasever - PowerTools\nmirrorlist=https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=PowerTools-$releasever\nenabled=0\ngpgcheck=1\n"),
+        ];
+        let ctx = system("rocky8", Family::Rhel, &files, &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
+        let ids: Vec<&str> = catalog(&ctx).iter().map(|(k, _, _)| k.id).collect();
+        assert!(ids.contains(&"powertools") && !ids.contains(&"crb"), "{ids:?}");
+        let p = set_plan(&ctx, "epel", true, &no_fetch).unwrap();
+        assert!(written(&p, "/etc/yum.repos.d/Rocky-PowerTools.repo").is_some_and(|t| t.contains("enabled=1")), "{:?}", p.steps);
+        assert_eq!(p.steps.last(), Some(&Step::run_undo(&["dnf", "-y", "install", "epel-release"], &["dnf", "-y", "remove", "epel-release"])));
+        let nine = Env { major: "9".into(), ..env(&ctx) };
+        assert!(KNOWN.iter().any(|k| k.id == "crb" && applies(k, &nine)) && !KNOWN.iter().any(|k| k.id == "powertools" && applies(k, &nine)));
+    }
+
+    /// Docker's apt key: its fingerprint isn't published, so the pin is the one recorded from the
+    /// key Docker serves, and the preview says so.
+    #[test]
+    fn recorded_pin_is_labelled() {
+        const KEY: &str = include_str!("../../tests/fixtures/keys/docker-ce-deb.asc");
+        let osr = "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n";
+        let ctx = system("dockerdeb", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/debian.sources", "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n")], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        let fetch = |url: &str| -> Result<Vec<u8>, String> {
+            assert_eq!(url, "https://download.docker.com/linux/debian/gpg");
+            Ok(KEY.as_bytes().to_vec())
+        };
+        let p = set_plan(&ctx, "docker", true, &fetch).unwrap();
+        assert_eq!(written(&p, "/etc/apt/sources.list.d/docker.sources"), Some("# Docker CE, set up by ctrlpanel\nTypes: deb\nURIs: https://download.docker.com/linux/debian\nSuites: trixie\nComponents: stable\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/docker.asc\n"));
+        assert!(p.notes.iter().any(|n| n.contains("9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88") && n.contains("recorded") && n.contains("doesn't publish")), "{:?}", p.notes);
+    }
+
+    /// Microsoft's key file is shared: removing the prod repository keeps it while VS Code's
+    /// entry still names it, and removes it once nothing does.
+    #[test]
+    fn shared_key_is_kept() {
+        const KEY: &str = include_str!("../../tests/fixtures/keys/microsoft.asc");
+        let osr = "ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n";
+        let e = Env { id: "debian".into(), like: vec![], version: "12".into(), major: "12".into(), codename: "bookworm".into(), family: Family::Debian, arch: "amd64".into() };
+        let prod = v::microsoft(&e).unwrap().files[0].1.clone();
+        let vscode = "Types: deb\nURIs: https://packages.microsoft.com/repos/code\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/microsoft.asc\n";
+        let base = [("/etc/os-release", osr), ("/etc/apt/sources.list.d/microsoft-prod.sources", prod.as_str()), ("/etc/apt/keyrings/microsoft.asc", KEY)];
+        let mut with = base.to_vec();
+        with.push(("/etc/apt/sources.list.d/vscode.sources", vscode));
+        let ctx = system("mskeep", Family::Debian, &with, &[("dpkg --print-architecture", 0, "amd64\n")]);
+        let p = set_plan(&ctx, "microsoft", false, &no_fetch).unwrap();
+        assert_eq!(p.steps, vec![Step::Remove { path: "/etc/apt/sources.list.d/microsoft-prod.sources".into() }]);
+        assert!(p.notes.iter().any(|n| n.contains("keeps /etc/apt/keyrings/microsoft.asc") && n.contains("vscode.sources")), "{:?}", p.notes);
+        // a commented-out mention doesn't count
+        let mut commented = base.to_vec();
+        commented.push(("/etc/apt/sources.list", "# deb [signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/code stable main\n"));
+        let ctx = system("msgone", Family::Debian, &commented, &[("dpkg --print-architecture", 0, "amd64\n")]);
+        let p = set_plan(&ctx, "microsoft", false, &no_fetch).unwrap();
+        assert!(p.steps.contains(&Step::Remove { path: "/etc/apt/keyrings/microsoft.asc".into() }), "{:?}", p.steps);
+        // on dnf, a gpgkey=file:// line names it the same way
+        assert_eq!(key_user(&system("msdnf", Family::Rhel, &[("/etc/yum.repos.d/code.repo", "[code]\nbaseurl=https://packages.microsoft.com/yumrepos/vscode\ngpgkey=file:///etc/pki/rpm-gpg/microsoft.asc\n")], &[]), "/etc/pki/rpm-gpg/microsoft.asc", &[]).as_deref(), Some("/etc/yum.repos.d/code.repo"));
+    }
+
+    /// MariaDB's and MySQL's repositories hold packages of the same names: one at a time.
+    #[test]
+    fn conflicting_entries() {
+        let osr = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n";
+        let maria = "Types: deb\nURIs: https://dlm.mariadb.com/repo/mariadb-server/11.8/repo/ubuntu\nSuites: noble\nComponents: main\nSigned-By: /etc/apt/keyrings/mariadb.asc\n";
+        let ctx = system("conflict", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/mariadb.sources", maria)], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        assert!(states(&ctx).contains(&("mariadb", "on".into())));
+        let err = set_plan(&ctx, "mysql", true, &no_fetch).unwrap_err();
+        assert!(err.contains("MariaDB 11.8 LTS is set up") && err.contains("remove it first"), "{err}");
+    }
+
+    /// PostgreSQL's dnf repository on AlmaLinux 8: the distribution's postgresql module is
+    /// turned off before the repository is written (undone by a reset), and reset again when
+    /// it is removed. On 9 there's no module step.
+    #[test]
+    fn el8_module_steps() {
+        const KEY: &str = include_str!("../../tests/fixtures/keys/pgdg-rhel.asc");
+        let osr = |v: &str| format!("ID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"{v}\"\n");
+        let fetch = |url: &str| -> Result<Vec<u8>, String> {
+            assert_eq!(url, "https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL");
+            Ok(KEY.as_bytes().to_vec())
+        };
+        let o8 = osr("8.10");
+        let ctx = system("pgdg8", Family::Rhel, &[("/etc/os-release", o8.as_str())], &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
+        let p = set_plan(&ctx, "pgdg", true, &fetch).unwrap();
+        let disable = Step::run_undo(&["dnf", "-y", "-q", "module", "disable", "postgresql"], &["dnf", "-y", "-q", "module", "reset", "postgresql"]);
+        let at = p.steps.iter().position(|s| *s == disable).expect("module step");
+        let repo_at = p.steps.iter().position(|s| matches!(s, Step::Write { path, .. } if path == "/etc/yum.repos.d/pgdg-redhat-all.repo")).unwrap();
+        assert!(at < repo_at);
+        let repo = written(&p, "/etc/yum.repos.d/pgdg-redhat-all.repo").unwrap().to_string();
+        assert!(repo.contains("baseurl=https://download.postgresql.org/pub/repos/yum/18/redhat/rhel-8-$basearch\n"), "{repo}");
+        let ctx = system("pgdg8b", Family::Rhel, &[("/etc/os-release", o8.as_str()), ("/etc/yum.repos.d/pgdg-redhat-all.repo", repo.as_str()), ("/etc/pki/rpm-gpg/PGDG-RPM-GPG-KEY-RHEL", KEY)], &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
+        let p = set_plan(&ctx, "pgdg", false, &no_fetch).unwrap();
+        assert!(p.steps.contains(&Step::run_undo(&["dnf", "-y", "-q", "module", "reset", "postgresql"], &["dnf", "-y", "-q", "module", "disable", "postgresql"])), "{:?}", p.steps);
+        let o9 = osr("9.7");
+        let ctx = system("pgdg9", Family::Rhel, &[("/etc/os-release", o9.as_str())], &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
+        assert!(!set_plan(&ctx, "pgdg", true, &fetch).unwrap().steps.iter().any(|s| matches!(s, Step::Run { .. })));
+    }
+
+    /// Kubernetes' key carries an expiry date: the catalog reports it; a refresh writes the
+    /// vendor's copy when it differs from the stored one, says so when it doesn't, and refuses a
+    /// key that isn't pinned.
+    #[test]
+    fn key_expiry_and_refresh() {
+        const KEY: &str = include_str!("../../tests/fixtures/keys/kubernetes-v1.37.asc");
+        let osr = "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n";
+        let e = Env { id: "debian".into(), like: vec![], version: "13".into(), major: "13".into(), codename: "trixie".into(), family: Family::Debian, arch: "amd64".into() };
+        let src = v::kubernetes(&e).unwrap().files[0].1.clone();
+        let stale = KEY.replace("Version: GnuPG", "Comment: an older copy\nVersion: GnuPG");
+        let ctx = system("k8s", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/kubernetes.sources", src.as_str()), ("/etc/apt/keyrings/kubernetes.asc", stale.as_str())], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        let k = find(&ctx, "kubernetes").unwrap();
+        let keys = keys_here(&ctx, &e, k);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].1.map(day).as_deref(), Some("2026-12-29"));
+        let fetch = |url: &str| -> Result<Vec<u8>, String> {
+            assert_eq!(url, "https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key");
+            Ok(KEY.as_bytes().to_vec())
+        };
+        let p = refresh_plan(&ctx, "kubernetes", &fetch).unwrap();
+        assert_eq!(written(&p, "/etc/apt/keyrings/kubernetes.asc"), Some(KEY));
+        assert!(p.notes.iter().any(|n| n.contains("was expires 2026-12-29, now expires 2026-12-29")), "{:?}", p.notes);
+        let other = |_: &str| -> Result<Vec<u8>, String> { Ok(crate::sys::pgp::tests_key().as_bytes().to_vec()) };
+        assert!(refresh_plan(&ctx, "kubernetes", &other).unwrap_err().contains("refused the signing key"));
+        let ctx = system("k8s2", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/kubernetes.sources", src.as_str()), ("/etc/apt/keyrings/kubernetes.asc", KEY)], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        assert!(refresh_plan(&ctx, "kubernetes", &fetch).unwrap_err().contains("same key"));
+        assert!(refresh_plan(&ctx, "main", &no_fetch).unwrap_err().contains("distribution's own"));
+        // not set up by ctrlpanel: nothing of ctrlpanel's to refresh
+        let ctx = system("k8s3", Family::Debian, &[("/etc/os-release", osr)], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        assert!(refresh_plan(&ctx, "kubernetes", &no_fetch).unwrap_err().contains("wasn't set up by ctrlpanel"));
     }
 
     /// os-release values go into repository files: a codename with a line break in it can't add

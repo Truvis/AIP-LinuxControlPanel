@@ -58,6 +58,8 @@ pub mod repos;
 pub mod pgp;
 /// The repositories each distribution ships, and common third-party ones, by name.
 pub mod repocat;
+/// What each third-party repository in the catalog writes, per release.
+pub mod repovendor;
 // Flatpak remotes, apps and runtimes.
 pub mod flatpak;
 // autofs: the master map, mount points and their maps.
