@@ -83,12 +83,19 @@ pub fn timesync() -> Vec<String> {
         }
         return v;
     }
-    let o = run(&["timedatectl", "timesync-status"]);
-    if o.ok() {
-        v.push("systemd-timesyncd".to_string());
-        v.extend(o.out.lines().map(|l| format!("  {}", sanitize(l))));
+    // `timedatectl timesync-status` asks systemd-timesyncd over D-Bus, and with the daemon
+    // stopped it waits for the bus call to time out (15 s on Debian 12, 25 s on Ubuntu 22.04),
+    // which would freeze the panel: it is asked only while the daemon runs.
+    if run(&["systemctl", "is-active", "--quiet", "systemd-timesyncd.service"]).ok() {
+        let o = run(&["timedatectl", "timesync-status"]);
+        if o.ok() {
+            v.push("systemd-timesyncd".to_string());
+            v.extend(o.out.lines().map(|l| format!("  {}", sanitize(l))));
+        } else {
+            v.push(format!("systemd-timesyncd didn't answer: {}", o.reason()));
+        }
     } else {
-        v.push(format!("no time sync daemon answered: {}", o.reason()));
+        v.push("no time sync daemon is running: neither chrony nor systemd-timesyncd (NTP on/off starts whichever is installed)".to_string());
     }
     v.push(String::new());
     v.push("Configuration: /etc/systemd/timesyncd.conf (NTP= lists the servers)".into());

@@ -1164,7 +1164,12 @@ interfaces come from sysfs and getifaddrs.
     really loaded, exits 2, and the audit fails the right checks. With libz in
     /etc/ld.so.preload, ctrlpanel also finds it in its own memory map (the name is a symlink to
     the mapped file). `preload off` and its rollback work, and as nobody it says what it couldn't
-    read. AlmaLinux 9 and 10: 22 (no sudo in those images).
+    read. AlmaLinux 9 and 10: 22 (no sudo in those images). It also ran on Debian 12, Ubuntu
+    22.04, Fedora 41, AlmaLinux 9.9 (with sudo installed) and Arch, 26 checks each. Docker mounts
+    /dev/shm noexec, where ld.so refuses a preload ("cannot be preloaded (failed to map segment
+    from shared object): ignored") but leaves the file's first segment mapped read-only: ctrlpanel
+    called that "loaded", and now counts only a mapping of the library's code, reporting such an
+    attempt as an alert that wasn't loaded. `e2e-interrupt.py` passed 28 on the same five.
   - `tests/e2e/e2e-apps.sh`: 31 checks with nginx and HAProxy installed. Discovery (nginx's files
     come from nginx-common; socket-activated sshd is "on demand"; a oneshot unit an administrator
     wrote is an app of its own; plumbing is left out), ports from the units' cgroups, the
