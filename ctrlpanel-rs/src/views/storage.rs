@@ -4,7 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Storage: mounts with usage and options, block devices, and a "what uses the space"
-//! browser that stays on one filesystem; fstab, volumes, disks, and autofs's automounts.
+//! browser that stays on one filesystem; fstab, volumes, disks, autofs's automounts, and
+//! software RAID.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -21,13 +22,15 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 7] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount"];
+const SUBS: [&str; 8] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
 /// The disk map and partitioning.
 const DISKS: usize = 5;
 /// autofs: mount points and their maps.
 const AUTOMOUNT: usize = 6;
+/// Software RAID: md arrays and their members.
+const RAID: usize = 7;
 
 /// The Storage section.
 pub struct Storage {
@@ -59,12 +62,16 @@ pub struct Storage {
     autofs: crate::sys::autofs::State,
     /// The mount point a share form is for (None: a direct mount).
     af_point: Option<crate::sys::autofs::Point>,
+    /// Software RAID, read when RAID is shown.
+    raid: crate::sys::mdraid::State,
+    /// The array the add-a-disk form is for.
+    raid_for: Option<String>,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None }
     }
 }
 
@@ -85,6 +92,7 @@ impl Storage {
     fn rebuild(&mut self) {
         let rows = match self.sub {
             AUTOMOUNT => self.automount_rows(),
+            RAID => self.raid_rows(),
             VOLUMES => {
                 let (vgs, lvs, swaps, pvs) = &self.vols;
                 let mut v: Vec<TRow> = Vec::new();
@@ -195,6 +203,106 @@ impl Storage {
             rows.push(TRow::new("none", vec![String::new(), "no automount points: n adds a directory whose shares mount when first used".into()]));
         }
         rows
+    }
+
+    /// The RAID rows: each array, then its members.
+    fn raid_rows(&self) -> Vec<TRow> {
+        let st = &self.raid;
+        if st.arrays.is_empty() {
+            let why = if st.installed { "no software RAID (md) arrays" } else { "no software RAID (md) arrays; mdadm isn't installed (Enter installs it)" };
+            return vec![TRow::new("none", vec![String::new(), why.into()]).color(1, DIM)];
+        }
+        let mut rows = Vec::new();
+        for a in &st.arrays {
+            let h = a.health();
+            let color = if a.trouble() { RED } else if h == "ok" { GREEN } else { YELLOW };
+            let mut detail = Vec::new();
+            if !a.label.is_empty() {
+                detail.push(a.label.clone());
+            }
+            if let Some(k) = a.speed_kib {
+                detail.push(format!("{k} KiB/s"));
+            }
+            if !a.finish.is_empty() {
+                detail.push(format!("done in {}", a.finish));
+            }
+            if a.mismatch > 0 {
+                detail.push(format!("{} sectors mismatched", a.mismatch));
+            }
+            detail.push(if a.in_conf { "in mdadm.conf".into() } else { "not in mdadm.conf (w)".into() });
+            rows.push(TRow::new(format!("md:{}", a.name), vec![h.clone(), a.dev.clone(), a.level.clone(), format!("{}/{} members", a.raid_disks.saturating_sub(a.degraded), a.raid_disks), fmt_bytes(a.size), detail.join(" · ")]).color(0, color).color(1, ACCENT).color(5, if a.in_conf { MUTED } else { YELLOW }));
+            for m in &a.members {
+                let r = m.role();
+                let c = match r.as_str() {
+                    "faulty" => RED,
+                    "active" => GREEN,
+                    _ => YELLOW,
+                };
+                rows.push(TRow::new(format!("mem:{}:{}", a.name, m.name), vec![String::new(), format!("  {}", m.dev), r, m.slot.map(|s| format!("slot {s}")).unwrap_or_default(), String::new(), if m.errors > 0 { format!("{} read errors corrected", m.errors) } else { m.state.clone() }]).color(2, c).color(5, MUTED));
+            }
+        }
+        rows
+    }
+
+    /// The selected RAID row's array, and its member when it is one.
+    fn raid_selected(&self) -> (Option<crate::sys::mdraid::Array>, Option<String>) {
+        let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return (None, None) };
+        let find = |n: &str| self.raid.arrays.iter().find(|a| a.name == n).cloned();
+        if let Some(n) = key.strip_prefix("md:") {
+            return (find(n), None);
+        }
+        if let Some((n, m)) = key.strip_prefix("mem:").and_then(|r| r.split_once(':')) {
+            return (find(n), Some(m.to_string()));
+        }
+        (None, None)
+    }
+
+    /// Keys of the RAID tab; None for keys it leaves to the section.
+    fn raid_key(&mut self, k: KeyCode, sh: &Shared) -> Option<Act> {
+        use crate::sys::mdraid;
+        let family = sh.distro.family;
+        let ctx = Ctx::system(family);
+        let (arr, member) = self.raid_selected();
+        Some(match k {
+            KeyCode::Char('c' | 'p' | 's') => match arr {
+                Some(a) => Act::plan(mdraid::action_plan(&a, match k {
+                    KeyCode::Char('c') => "check",
+                    KeyCode::Char('p') => "repair",
+                    _ => "idle",
+                })),
+                None => Act::info("select an array first"),
+            },
+            KeyCode::Char('x') => match (arr, member) {
+                (Some(a), Some(m)) => Act::plan(mdraid::remove_plan(&a, &m)),
+                _ => Act::info("select a member of an array (the rows under it) to take it out"),
+            },
+            KeyCode::Char('a') => match arr {
+                Some(a) => {
+                    let cands = mdraid::candidates(&ctx, &self.raid, &a);
+                    let labels: Vec<String> = cands.iter().map(|(d, size)| format!("{d} ({})", fmt_bytes(*size))).collect();
+                    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    let disk = if refs.is_empty() {
+                        Field::new("Disk", "", "no blank disk big enough was found: a device path, such as a former member coming back")
+                    } else {
+                        Field::choice("Disk", refs[0], &refs, &format!("blank disks and partitions of at least {} (each member's share)", fmt_bytes(a.component_kib * 1024)))
+                    };
+                    self.raid_for = Some(a.name.clone());
+                    Act::Form { title: format!(" Add a disk to {} ", a.dev), tag: "raid-add", fields: vec![disk, Field::new("Type to confirm", "", "type the disk's name (such as sdc) to go ahead: whatever is on it is overwritten")] }
+                }
+                None => Act::info("select an array first"),
+            },
+            KeyCode::Char('w') => Act::plan(mdraid::conf_plan(&ctx, &self.raid)),
+            KeyCode::Char('m') => Act::plan(mdraid::monitor_plan(&ctx, &self.raid)),
+            KeyCode::Char('S') => Act::plan(mdraid::scrub_plan(&ctx, &self.raid)),
+            KeyCode::Char('e') => Act::Edit { path: self.raid.conf.clone(), initial: None },
+            KeyCode::Enter if !self.raid.installed && self.raid.arrays.is_empty() => Act::Prepare { title: "Install mdadm".into(), job: Box::new(move || manage::install(&Ctx::system(family), "mdadm")) },
+            KeyCode::Char('i') | KeyCode::Enter => match arr {
+                Some(a) => Act::Detail(a.dev.clone(), raid_detail(&a, member.as_deref(), &self.raid)),
+                None if self.raid.arrays.is_empty() => Act::info("there are no software RAID (md) arrays here: mdadm --create makes one, and this tab then shows it"),
+                None => Act::info("select an array or one of its members"),
+            },
+            _ => return None,
+        })
     }
 
     /// The selected Automount row: its mount point, and its entry when it is one.
@@ -348,6 +456,20 @@ impl View for Storage {
                     true,
                 )
             }
+            RAID => {
+                let st = &self.raid;
+                let mon = if st.monitor.is_some() { "monitored" } else { "not monitored (m)" };
+                let chk = if st.scrub.is_some() { "checked on a schedule" } else { "not checked on a schedule (S)" };
+                let title = if st.arrays.is_empty() { "RAID: software RAID (md) arrays".to_string() } else { format!("RAID: {mon} · {chk} · {}", st.conf) };
+                self.table.render(
+                    f,
+                    body,
+                    &title,
+                    &["STATE", "ARRAY / MEMBER", "LEVEL / ROLE", "MEMBERS / SLOT", "SIZE", "DETAIL"],
+                    &[Constraint::Length(22), Constraint::Length(22), Constraint::Length(12), Constraint::Length(14), Constraint::Length(11), Constraint::Min(20)],
+                    true,
+                )
+            }
             VOLUMES => self.table.render(
                 f,
                 body,
@@ -382,6 +504,11 @@ impl View for Storage {
         }
         if self.sub == AUTOMOUNT
             && let Some(a) = self.af_key(k.code, sh)
+        {
+            return a;
+        }
+        if self.sub == RAID
+            && let Some(a) = self.raid_key(k.code, sh)
         {
             return a;
         }
@@ -553,6 +680,9 @@ impl View for Storage {
         if i == AUTOMOUNT {
             self.autofs = crate::sys::autofs::read(&Ctx::system(_sh.distro.family));
         }
+        if i == RAID {
+            self.raid = crate::sys::mdraid::read(&Ctx::system(_sh.distro.family));
+        }
         if i == DISKS {
             self.disks.activate();
             return Act::None;
@@ -578,6 +708,10 @@ impl View for Storage {
             self.autofs = crate::sys::autofs::read(&Ctx::system(sh.distro.family));
             self.rebuild();
         }
+        if self.sub == RAID {
+            self.raid = crate::sys::mdraid::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
         self.activate(sh);
     }
 
@@ -591,6 +725,7 @@ impl View for Storage {
             VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
+            RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
             _ => vec![],
         }
     }
@@ -625,6 +760,19 @@ impl View for Storage {
         }
         if tag.starts_with("disk-") {
             return self.disks.form(tag, &v, &Ctx::system(sh.distro.family));
+        }
+        if tag == "raid-add" {
+            use crate::sys::mdraid;
+            let ctx = Ctx::system(sh.distro.family);
+            let name = self.raid_for.clone().ok_or("the array is no longer selected")?;
+            let a = mdraid::find(&self.raid, &name)?.clone();
+            let dev = v.first().map(|d| d.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
+            let typed = v.get(1).map(|t| t.trim().to_string()).unwrap_or_default();
+            let short = dev.rsplit('/').next().unwrap_or("").to_string();
+            if typed != short && typed != dev {
+                return Err(format!("type {short} exactly to confirm"));
+            }
+            return mdraid::add_plan(&ctx, &self.raid, &a, &dev).map(Act::Confirm);
         }
         let get = |i: usize| v.get(i).cloned().unwrap_or_default();
         use crate::sys::volumes;
@@ -697,4 +845,30 @@ impl View for Storage {
         }
         Act::Confirm(manage::fstab_edit(&Ctx::system(sh.distro.family), &content))
     }
+}
+
+/// The RAID tab's detail pane for an array (and the member selected): its state in full, what
+/// it is doing, each member, and what watches and checks it.
+fn raid_detail(a: &crate::sys::mdraid::Array, member: Option<&str>, st: &crate::sys::mdraid::State) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::Line;
+    let mut v = vec![
+        Line::from(format!("{} ({}), {}: {}", a.dev, a.level, fmt_bytes(a.size), a.health())),
+        Line::from(format!("Name {} · UUID {} · metadata {}", if a.label.is_empty() { "-" } else { &a.label }, if a.uuid.is_empty() { "-" } else { &a.uuid }, if a.metadata.is_empty() { "-" } else { &a.metadata })),
+        Line::from(format!("Kernel state {} · {} of {} members · can lose {} · action {}", a.state, a.raid_disks.saturating_sub(a.degraded), a.raid_disks, a.tolerates(), if a.action.is_empty() { "-" } else { &a.action })),
+    ];
+    if a.mismatch > 0 {
+        v.push(Line::from(format!("The last check found {} sectors whose copies differ (p repairs them: one copy wins)", a.mismatch)));
+    }
+    v.push(Line::from(""));
+    for m in &a.members {
+        let mark = if Some(m.name.as_str()) == member { "▸" } else { " " };
+        v.push(Line::from(format!("{mark} {:<14} {:<11} {:<8} {}{}", m.dev, m.role(), m.slot.map(|s| format!("slot {s}")).unwrap_or_default(), m.state, if m.errors > 0 { format!(" · {} read errors corrected", m.errors) } else { String::new() })));
+    }
+    v.push(Line::from(""));
+    v.push(Line::from(format!("{} {}", st.conf, if a.in_conf { "names it" } else if st.conf_exists { "doesn't name it (w records it)" } else { "doesn't exist (w writes it)" })));
+    v.push(Line::from(format!("Monitor: {}", st.monitor.as_deref().unwrap_or("none runs (m starts mdadm's monitor)"))));
+    v.push(Line::from(format!("Scheduled check: {}", st.scrub.as_deref().unwrap_or("none (S sets one up)"))));
+    v.push(Line::from(""));
+    v.push(Line::from("Every change is previewed and can be rolled back: a member taken out is added back, a disk added is taken out again, a check is stopped."));
+    v
 }

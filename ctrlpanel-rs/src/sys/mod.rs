@@ -22,6 +22,8 @@ pub mod keep;
 pub mod fileperm;
 pub mod firewall;
 pub mod manage;
+/// Software RAID (md arrays, mdadm).
+pub mod mdraid;
 // Kernel internals: version, command line, taint, security modules, lockdown.
 pub mod kernel;
 // Editing a configuration file the panel shows: write, check, reload.

@@ -31,7 +31,7 @@ terminal escape sequences before it is drawn.
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
 | 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets | edit /etc/hosts (`h`); set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
-| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
+| 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps; RAID: md arrays, their members, rebuilds and checks, and what watches them | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition; start or stop an array's check, take a member out, add a disk, record the arrays in mdadm.conf, start mdadm's monitor. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
 | 0 | Security | 146 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
@@ -263,6 +263,8 @@ ctrlpanel flatpak install REMOTE APP-ID [BRANCH] | remove APP-ID [BRANCH] | upda
 ctrlpanel autofs [--json]                   autofs mount points, their maps and shares
 ctrlpanel autofs add-dir MOUNT NAME [SECONDS] | add MOUNT KEY LOCATION [OPTIONS]
 ctrlpanel autofs add-direct PATH LOCATION [OPTIONS] | remove MOUNT [KEY] | start
+ctrlpanel raid [--json]                     software RAID: md arrays, members, rebuilds, checks
+ctrlpanel raid check|repair|idle MD | remove MD DEV | add MD DEV | conf | monitor | schedule
 ctrlpanel fw [--json]                       firewall rules added to ufw or firewalld, numbered
 ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]   wait to be kept, like every firewall change
 ctrlpanel fw delete N
@@ -644,6 +646,28 @@ twice (autofs ignores the second), and about NFS shares without mount.nfs. `auto
 even when it drops a line it can't read, so values are checked first and every addition is
 verified against what `automount -m` reports, or rolled back. A running autofs is reloaded
 after each change (direct maps and the master map need it).
+
+Storage › RAID lists the software RAID (md) arrays from /proc/mdstat and the kernel's
+/sys/block/md*/md files: each array's level, health (degraded, rebuilding, resyncing, checking,
+with how far and how fast), the sectors a check found whose copies differ, whether mdadm.conf
+names it, and under it each member with its role as the kernel gives it (active, spare,
+rebuilding: a spare given a slot, faulty). The title says whether mdadm's monitor runs and
+whether the arrays are checked on a schedule. `c` starts a check (`mdadm --action=check`: every
+block read, the copies that differ counted), `p` a repair (they are rewritten to agree; on raid1
+one copy wins), `s` stops either. `x` takes the selected member out, failing an active one first,
+and refuses when the array can't lose it (raid0, or a redundant array that has lost all it can);
+its rollback adds it back (`--re-add`). `a` adds a disk, chosen from the blank, unmounted, unused
+disks and partitions at least as big as each member, with its name typed to confirm: it is
+rebuilt into a degraded array at once, or waits as a spare; a disk holding anything is refused,
+unless it is a former member of the same array coming back. `w` records the arrays mdadm.conf
+doesn't name (`mdadm --detail --scan`'s lines), so they keep their names at boot; on Debian and
+Ubuntu the initramfs carries a copy of the file and is rebuilt after the change and after a
+rollback. `m` starts mdadm's monitor with what its unit needs first: Fedora's and the RHEL
+family's mdmonitor.service starts only once /etc/mdadm.conf exists (its package creates none),
+and Debian's runs without `--syslog`, so it needs MAILADDR or PROGRAM (mdadm refuses to monitor
+otherwise). `S` schedules a periodic check: Debian's checkarray cron job (AUTOCHECK) or the
+mdcheck timers, the RHEL family's raid-check.timer. The checks `stor-md-health`,
+`stor-md-monitor`, `stor-md-conf` and `stor-md-scrub` report the same in the audit.
 
 Network › Rules lists the rules added to ufw (`ufw show added`) or firewalld's default zone
 (ports, services, rich rules); `n` adds one (allow, deny, reject or limit; a port, a range or a
@@ -1083,7 +1107,7 @@ Details that matter:
 | `acct-tmout` | Idle shells time out after 15 minutes | medium | auto, single | 5.4.3.2 | UBTU-24-200060 | 5.4.3.2 | 5.4.3.2 | RHEL-09-412035 |  |
 | `acct-system-shells` | System accounts can't log in | medium | auto, single | 5.4.2.7 |  | 5.4.2.7 | 5.4.2.7 | RHEL-09-411035 |  |
 
-#### Mounts
+#### Mounts and storage
 
 | ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
 |---|---|---|---|---|---|---|---|---|---|
@@ -1092,6 +1116,10 @@ Details that matter:
 | `mnt-var-tmp` | /var/tmp mounted nodev,nosuid,noexec | medium | auto, single | 1.1.2.5.1-1.1.2.5.4 |  | 1.1.2.5.1-1.1.2.5.4 | 1.1.2.5.1-1.1.2.5.4 | RHEL-09-231045-RHEL-09-231185 |  |
 | `mnt-home` | /home mounted nodev,nosuid | medium | auto | 1.1.2.3 |  |  |  | RHEL-09-231045-RHEL-09-231185 |  |
 | `mnt-var-log` | /var, /var/log and /var/log/audit with restrictive options | low | auto | 1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4 |  | 1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4 | 1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4 | RHEL-09-231045-RHEL-09-231185 |  |
+| `stor-md-health` | Software RAID arrays have all their members | high | guidance |  |  |  |  |  | md(4) and the kernel's Documentation/admin-guide/md.rst (degraded, sync_action, mismatch_cnt, dev-*/state); mdadm(8) --detail --test |
+| `stor-md-monitor` | Something watches the RAID arrays | medium | auto, single |  |  |  |  |  | mdadm(8) MONITOR MODE (no mail address or alert command: not monitoring); mdadm.conf(5) MAILADDR, PROGRAM; mdmonitor.service ConditionPathExists=/etc/mdadm.conf (Fedora, RHEL family) |
+| `stor-md-conf` | mdadm.conf names every RAID array | low | auto, single |  |  |  |  |  | mdadm.conf(5) ARRAY; Debian's mdadm initramfs-tools hook copies mdadm.conf into the initramfs |
+| `stor-md-scrub` | RAID arrays are checked on a schedule | low | auto, single |  |  |  |  |  | md.rst sync_action check; Debian /etc/cron.d/mdadm (checkarray), mdcheck_start.timer; RHEL family raid-check.timer |
 
 #### Boot
 
@@ -1166,7 +1194,7 @@ Details that matter:
 | `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
 | `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 
-146 checks.
+150 checks.
 
 ## Clean-up tasks
 

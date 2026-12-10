@@ -55,6 +55,8 @@ struct Info {
     recent_logins: Vec<String>,
     /// A reboot or power off that is scheduled: what, and when (epoch seconds).
     scheduled: Option<(String, u64)>,
+    /// Software RAID arrays: name, level, health, whether it needs attention.
+    raid: Vec<(String, String, String, bool)>,
 }
 
 /// The slowest facts, loaded on the first visit and every 30 minutes: SMART (smartctl opens
@@ -228,6 +230,13 @@ impl Dashboard {
             let t = d.celsius.map(|t| format!("  {t:.0}°C")).unwrap_or_default();
             lines.push(Line::from(vec![Span::styled(format!("{:<14}", d.dev.trim_start_matches("/dev/")), fg(FG)), Span::styled(v, fg(c)), Span::styled(format!("{t}  {}", d.model), fg(MUTED))]));
         }
+        // software RAID: a degraded array next to the drives (Storage › RAID has the rest)
+        let raid: &[(String, String, String, bool)] = self.info.as_ref().map_or(&[], |i| &i.raid);
+        for (name, level, health, trouble) in raid {
+            let c = if *trouble { RED } else if health == "ok" { GREEN } else { YELLOW };
+            lines.push(Line::from(vec![Span::styled(format!("{name:<14}"), fg(FG)), Span::styled(format!("{level} "), fg(MUTED)), Span::styled(health.clone(), fg(c))]));
+        }
+        let raid_bad = raid.iter().filter(|r| r.3).count();
         let w = area.width.saturating_sub(30).clamp(6, 20) as usize;
         for t in &self.temps {
             let c = [GREEN, YELLOW, RED][t.level() as usize];
@@ -251,7 +260,12 @@ impl Dashboard {
             lines.push(Line::from(Span::styled("drivetemp) or install", fg(DIM))));
             lines.push(Line::from(Span::styled("smartmontools.", fg(DIM))));
         }
-        let title = if smart_bad > 0 { format!("Temperatures · {smart_bad} drive(s) FAILING") } else { "Temperatures and drives".to_string() };
+        let title = match (smart_bad, raid_bad) {
+            (0, 0) => "Temperatures and drives".to_string(),
+            (s, 0) => format!("Temperatures · {s} drive(s) FAILING"),
+            (0, r) => format!("Temperatures · {r} RAID array(s) DEGRADED"),
+            (s, r) => format!("{s} drive(s) FAILING · {r} RAID array(s) DEGRADED"),
+        };
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(RED);
         f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
@@ -394,6 +408,7 @@ impl View for Dashboard {
             // last's own lines, without the reboot pseudo-user and the closing "wtmp begins" line
             recent_logins: crate::sys::users::last_logins().into_iter().filter(|l| !l.starts_with("reboot") && !l.contains("wtmp begins") && !l.trim().is_empty()).take(20).collect(),
             scheduled: crate::sys::power::scheduled(),
+            raid: crate::sys::mdraid::read(&crate::security::Ctx::system(fam)).arrays.into_iter().map(|a| (a.name.clone(), a.level.clone(), a.health(), a.trouble())).collect(),
         });
         if (self.needs.is_none() || self.ticks.is_multiple_of(300)) && !self.needs_loader.busy() {
             self.needs_loader.start(move || crate::sys::power::needs(fam));

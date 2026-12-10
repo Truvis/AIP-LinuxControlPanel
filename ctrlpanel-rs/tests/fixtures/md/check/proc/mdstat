@@ -1,0 +1,6 @@
+Personalities : [raid1] [raid6] [raid5] [raid4] 
+md0 : active raid1 vdc[3](S) vdd[2] vdb[0]
+      261120 blocks super 1.2 [2/2] [UU]
+      [>....................]  check =  1.1% (3200/261120) finish=4.0min speed=1066K/sec
+      
+unused devices: <none>

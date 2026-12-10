@@ -137,7 +137,7 @@ pub enum Category {
     Logging,
     /// Accounts and login: passwords and their aging, umask, shell timeout, sudo.
     Accounts,
-    /// Mount options of /tmp and /dev/shm.
+    /// Mount options of /tmp and /dev/shm; software RAID's health and monitoring.
     Mounts,
     /// The boot loader: its password and its configuration's permissions.
     Boot,
@@ -159,7 +159,7 @@ impl Category {
             Category::Services => "Services",
             Category::Logging => "Logging",
             Category::Accounts => "Accounts",
-            Category::Mounts => "Mounts",
+            Category::Mounts => "Storage",
             Category::Boot => "Boot",
             Category::Updates => "Updates",
             Category::Integrity => "Integrity",
@@ -177,7 +177,7 @@ impl Category {
             Category::Services => "Services",
             Category::Logging => "Logging and audit",
             Category::Accounts => "Accounts and login",
-            Category::Mounts => "Mounts",
+            Category::Mounts => "Mounts and storage",
             Category::Boot => "Boot",
             Category::Updates => "Updates",
             Category::Integrity => "File integrity, loader and rootkit indicators",

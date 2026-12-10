@@ -1,0 +1,11 @@
+MD_LEVEL=raid1
+MD_DEVICES=2
+MD_METADATA=1.2
+MD_UUID=8d9747a0:576f81e7:7b6e9a78:a74458f4
+MD_NAME=localhost:0
+MD_DEVICE_dev_vdc_ROLE=spare
+MD_DEVICE_dev_vdc_DEV=/dev/vdc
+MD_DEVICE_dev_vdd_ROLE=1
+MD_DEVICE_dev_vdd_DEV=/dev/vdd
+MD_DEVICE_dev_vdb_ROLE=0
+MD_DEVICE_dev_vdb_DEV=/dev/vdb

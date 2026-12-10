@@ -609,6 +609,26 @@ pub fn all() -> Vec<Check> {
             Custom { detect: crate::security::pro::var_log_detect, fix: Some(crate::security::pro::var_log_fix) },
             "Separate log file systems keep a log flood from filling the root disk, and nodev,nosuid (noexec for logs) stop them being used to run code.")
             .refs(r("mount_option_var_nodev, mount_option_var_nosuid, mount_option_var_log_*, mount_option_var_log_audit_*", "1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4", "", "1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4", "1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4", "RHEL-09-231045-RHEL-09-231185")),
+        // ------------------------------------------------------------------ software RAID
+        Check::new("stor-md-health", "Software RAID arrays have all their members", C::Mounts, High,
+            Custom { detect: crate::security::extra::md_health_detect, fix: None },
+            "A degraded md array keeps running on what is left: one more failed disk and its data is gone. A rebuild or resync has no redundancy until it finishes; a check that finds copies that differ means one of them is wrong. Storage › RAID shows each array and member, takes a failed disk out and adds a new one.")
+            .refs(r("", "", "", "", "", "").also("md(4) and the kernel's Documentation/admin-guide/md.rst (degraded, sync_action, mismatch_cnt, dev-*/state); mdadm(8) --detail --test")),
+        Check::new("stor-md-monitor", "Something watches the RAID arrays", C::Mounts, Medium,
+            Custom { detect: crate::security::extra::md_monitor_detect, fix: Some(crate::security::extra::md_monitor_fix) },
+            "mdadm's monitor (mdmonitor.service) reports a failed disk, a degraded array and a finished rebuild. Without it a disk can fail unnoticed until the next one does. On the RHEL family its unit starts only once /etc/mdadm.conf exists, which the package doesn't create; Debian's runs without --syslog and needs MAILADDR or PROGRAM. The fix writes what the unit needs and starts it.")
+            .single()
+            .refs(r("", "", "", "", "", "").also("mdadm(8) MONITOR MODE (no mail address or alert command: not monitoring); mdadm.conf(5) MAILADDR, PROGRAM; mdmonitor.service ConditionPathExists=/etc/mdadm.conf (Fedora, RHEL family)")),
+        Check::new("stor-md-conf", "mdadm.conf names every RAID array", C::Mounts, Low,
+            Custom { detect: crate::security::extra::md_conf_detect, fix: Some(crate::security::extra::md_conf_fix) },
+            "An array mdadm.conf doesn't name is assembled at boot under whatever name is free (often md127), which breaks what refers to it by name. mdadm --create doesn't add it. The fix appends its ARRAY line (from mdadm --detail --scan); on Debian's family the initramfs carries a copy of the file, so it is rebuilt too.")
+            .single()
+            .refs(r("", "", "", "", "", "").also("mdadm.conf(5) ARRAY; Debian's mdadm initramfs-tools hook copies mdadm.conf into the initramfs")),
+        Check::new("stor-md-scrub", "RAID arrays are checked on a schedule", C::Mounts, Low,
+            Custom { detect: crate::security::extra::md_scrub_detect, fix: Some(crate::security::extra::md_scrub_fix) },
+            "A periodic check reads every copy of every block, finding a disk's unreadable blocks while the other copies can still rewrite them. Debian's mdadm runs checkarray the first Sunday of the month (unless AUTOCHECK=false), Debian 13 mdcheck timers, the RHEL family raid-check.timer each Sunday (ENABLED=yes in /etc/sysconfig/raid-check).")
+            .single()
+            .refs(r("", "", "", "", "", "").also("md.rst sync_action check; Debian /etc/cron.d/mdadm (checkarray), mdcheck_start.timer; RHEL family raid-check.timer")),
         // ------------------------------------------------------------------ boot
         Check::new("boot-grub-password", "Boot loader password", C::Boot, High,
             Custom { detect: grub_pw_detect, fix: None },
