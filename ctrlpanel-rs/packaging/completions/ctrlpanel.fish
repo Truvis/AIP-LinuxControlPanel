@@ -133,6 +133,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a autofs -d 'autofs mount points, m
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a raid -d 'software RAID arrays, their members, checks and monitoring'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a btrfs -d 'btrfs space, device errors, scrub, balance and snapshots'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a backups -d 'backup jobs: last success, schedule, where to'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a ldap -d 'Where accounts come from; join or leave an LDAP directory'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a fw -d 'Firewall rules'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 user' -a 'add del groups shell lock unlock reset'
 # accounts with regular-user ids, 1000 up to 60000 (login.defs' default UID_MIN and UID_MAX);
@@ -156,6 +157,9 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 autofs; or __ctrlpanel_at 2 autofs li
 complete -c ctrlpanel -n '__ctrlpanel_at 2 autofs add; or __ctrlpanel_at 2 autofs remove' -a '(cat /etc/auto.master /etc/auto.master.d/*.autofs 2>/dev/null | awk \'$1 ~ /^\\// { print $1 }\')'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 btrfs' -a 'list scrub scrub-cancel balance snapshot delete reset'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 backups' -a 'list run enable disable'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 ldap' -a 'show join leave lookup flush'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 ldap; or __ctrlpanel_at 2 ldap show' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__ctrlpanel_at 4 ldap join' -a 'tls starttls ldaps none ca name nohome nocache'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 backups; or __ctrlpanel_at 2 backups list' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 btrfs; or __ctrlpanel_at 2 btrfs list' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 btrfs scrub; or __ctrlpanel_at 2 btrfs scrub-cancel; or __ctrlpanel_at 2 btrfs balance; or __ctrlpanel_at 2 btrfs snapshot; or __ctrlpanel_at 2 btrfs reset' -a '(awk \'$3 == "btrfs" { print $2 }\' /proc/self/mounts 2>/dev/null)' -d 'btrfs mount point'

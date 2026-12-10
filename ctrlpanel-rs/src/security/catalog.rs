@@ -521,6 +521,10 @@ pub fn all() -> Vec<Check> {
             Custom { detect: empty_pw_detect, fix: Some(empty_pw_fix) },
             "An empty password lets anyone log in on the console, and over any service that allows it.")
             .refs(r("no_empty_passwords_etc_shadow", "7.2.2", "UBTU-24-300027", "7.2.2", "7.2.2", "RHEL-09-611155")),
+        Check::new("acct-ldap-tls", "Directory lookups and logins use verified TLS", C::Accounts, High,
+            Custom { detect: crate::security::extra::ldap_tls_detect, fix: None },
+            "An LDAP client that talks to its server in the clear shows every user and group to anyone on the path, and nslcd sends passwords that way; one that doesn't check the server's certificate (ldap_tls_reqcert never or allow, nslcd's tls_reqcert never or allow) lets anyone on the path answer as the directory and grant logins. SSSD domains (id_provider ldap) need StartTLS (ldap_id_use_start_tls, true by default only from SSSD 2.10) or ldaps:// URIs; SSSD refuses password logins without TLS (sssd-ldap(5)).")
+            .refs(r("", "", "", "", "", "").also("DISA STIG RHEL 7 RHEL-07-040180 (V-72227): ldap_id_use_start_tls = true; NIST SP 800-53 Rev. 5 AC-17(2); sssd-ldap(5)")),
         Check::new("acct-uid0", "Only root has UID 0", C::Accounts, High,
             Custom { detect: uid0_detect, fix: None },
             "Any account with UID 0 is root under another name, a common way to hide a backdoor.")

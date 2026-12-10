@@ -654,6 +654,36 @@ command runs as its user in a transient service (systemd\-run), its output in th
 \fBbackups enable\fP|\fBdisable\fP \fIJOB\fP
 Turn a job's timer on (enable \-\-now) or off; a rollback turns it back.
 .TP
+.BR ldap " [" show "] [" \-\-json ]
+Where accounts come from: the sources nsswitch.conf names for passwd, group and shadow; SSSD,
+its version and state, and its domains with their server, search base, how they reach the
+server (StartTLS, ldaps or no encryption) and whether its certificate is checked; the PAM
+wiring (an authselect profile, pam_sss, home directories made at first login); nslcd's server
+where nss\-pam\-ldapd is used. A domain reached without verified TLS is flagged, as the
+acct\-ldap\-tls check does.
+.TP
+\fBldap join\fP \fISERVER\fP \fIBASE\fP [\fBtls\fP starttls|ldaps|none] [\fBca\fP \fIFILE\fP] [\fBname\fP \fINAME\fP] [\fBnohome\fP] [\fBnocache\fP]
+Join an LDAP directory through SSSD: install sssd\-ldap and sssd\-tools (on RHEL also
+oddjob\-mkhomedir for home directories) where missing, add the domain to /etc/sssd/sssd.conf
+(root's only, mode 0600) with the TLS choice written out and the server's certificate checked
+against the CA file (or the system's trust store), check it with sssctl config\-check, wire NSS
+and PAM (authselect select sssd with\-mkhomedir on RHEL, keeping a backup; on Debian and Ubuntu
+libnss\-sss and libpam\-sss do it, and pam\-auth\-update turns home directories on), and start
+or restart sssd. SSSD sends passwords only over TLS, so none makes a domain that looks users up
+but can't log them in. PAM decides who can log in: keep the change within 180 seconds, after a
+directory user logs in from another session, or it is undone.
+.TP
+\fBldap leave\fP \fINAME\fP
+Remove an SSSD domain from sssd.conf and restart sssd; with no domain left, sssd stops and is
+disabled and the file goes. NSS and PAM keep sss.
+.TP
+\fBldap lookup\fP \fIUSER\fP
+Look a user up the way logins do (getent passwd, id) and say whether the account is local or
+from the directory.
+.TP
+.B ldap flush
+Clear SSSD's cache (sss_cache \-E), so the next lookup asks the server.
+.TP
 .BR "fw status" " [" \-\-json ]
 Whether there is a firewall, judged from the loaded rules rather than from what is installed:
 incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed

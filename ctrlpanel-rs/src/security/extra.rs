@@ -1565,6 +1565,20 @@ pub fn backup_health_detect(ctx: &Ctx, _: &Check) -> Finding {
     verdict(bad, warn, "backup jobs failed their last run", "backup jobs are overdue or do nothing", "every scheduled backup job's last run succeeded, on time")
 }
 
+/// acct-ldap-tls: SSSD's LDAP domains and nslcd reach their server over TLS and check its
+/// certificate.
+pub fn ldap_tls_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = crate::sys::directory::read(ctx);
+    if st.conf_exists && !st.conf_readable {
+        return Finding::info("sssd.conf is root's only: run as root");
+    }
+    if !st.domains.iter().any(|d| d.enabled && d.id_provider == "ldap") && st.nslcd.is_none() {
+        return Finding::na("no LDAP directory is configured (SSSD or nslcd)");
+    }
+    let (bad, warn) = crate::sys::directory::tls_problems(&st);
+    verdict(bad, warn, "the directory is reached without verified TLS", "the directory's certificate is checked only when offered", "every LDAP directory is reached over TLS with its certificate checked")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
