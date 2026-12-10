@@ -1531,6 +1531,100 @@ pub fn hidden_procs_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
 }
 
+// ------------------------------------------------------------------------------- rootkit scan (sys::rootscan)
+
+/// A rootkit-scan check's finding from its hits: an alert fails; a review warns (`warn`) or is
+/// listed as information (inventories such as eBPF programs, which security agents load too).
+fn rk_finding(hits: &[Hit], pass: &str, warn: bool) -> Finding {
+    let alerts: Vec<&Hit> = hits.iter().filter(|h| h.level == HitLevel::Alert).collect();
+    if let Some(a) = alerts.first() {
+        return Finding::fail(format!("{}: {} ({} alert{})", a.place, a.what, alerts.len(), if alerts.len() == 1 { "" } else { "s" })).items(hit_items(hits));
+    }
+    let reviews = hits.iter().filter(|h| h.level == HitLevel::Review).count();
+    if reviews > 0 {
+        let msg = format!("{reviews} item(s) to review; nothing that only a rootkit explains");
+        return if warn { Finding::warn(msg) } else { Finding::info(msg) }.items(hit_items(hits));
+    }
+    Finding::pass(pass)
+}
+
+/// The kernel-wide checks belong to the host when this runs in a container, and need root.
+fn rk_kernel_na(ctx: &Ctx) -> Option<Finding> {
+    if ctx.in_container {
+        return Some(Finding::na("the kernel belongs to the container host: check it there"));
+    }
+    if !ctx.is_root && !ctx.is_fake() {
+        return Some(Finding::na("needs root"));
+    }
+    None
+}
+
+/// Mounts over /proc/PID.
+pub fn rk_proc_mounts_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, _) = crate::sys::rootscan::proc_mount_hits(ctx);
+    rk_finding(&hits, "nothing is mounted over a process's /proc directory", true)
+}
+
+/// Sockets netlink reports and /proc/net doesn't.
+pub fn rk_sockets_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.have("ss") {
+        return Finding::na("ss (iproute2) isn't installed");
+    }
+    let (hits, _) = crate::sys::rootscan::hidden_sockets(ctx);
+    rk_finding(&hits, "/proc/net and netlink list the same TCP and UDP sockets", true)
+}
+
+/// Packet sockets with BPFDoor's filter constants, or filters held by unusual programs.
+pub fn rk_packet_filters_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.have("ss") {
+        return Finding::na("ss (iproute2) isn't installed");
+    }
+    let (hits, summary) = crate::sys::rootscan::packet_filters(ctx);
+    rk_finding(&hits, &format!("no packet filter carries BPFDoor's constants ({summary})"), true)
+}
+
+/// eBPF programs hidden from the kernel's list, LinkPro's maps, bpf_probe_write_user.
+pub fn rk_ebpf_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    let log = if ctx.have("dmesg") { ctx.cmd(&["dmesg"]).out } else { String::new() };
+    let (hits, summary) = crate::sys::rootscan::ebpf(ctx, &log);
+    rk_finding(&hits, &format!("no hidden eBPF program or rootkit map ({summary})"), false)
+}
+
+/// ftrace callbacks that can redirect sensitive kernel functions.
+pub fn rk_ftrace_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    let (hits, summary) = crate::sys::rootscan::ftrace(ctx);
+    rk_finding(&hits, &format!("no ftrace hook on a system call, directory or /proc function ({summary})"), false)
+}
+
+/// Known rootkit files, and directories whose link count says their listing hides something.
+pub fn rk_files_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (mut hits, _) = crate::sys::rootscan::known_files(ctx);
+    hits.extend(crate::sys::rootscan::dir_links(ctx).0);
+    rk_finding(&hits, "no file from the public reports, and every directory's link count matches its listing", true)
+}
+
+/// Force-loaded modules, and modules a taint message named that are gone or hiding.
+pub fn rk_taint_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    let log = if ctx.have("dmesg") { ctx.cmd(&["dmesg"]).out } else { String::new() };
+    let (hits, summary) = crate::sys::rootscan::taint(ctx, &log);
+    rk_finding(&hits, &summary, true)
+}
+
+/// Immutable or append-only persistence files.
+pub fn rk_immutable_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::rootscan::immutable(ctx);
+    rk_finding(&hits, &format!("none of the {summary} is locked with chattr"), true)
+}
+
 /// N/A for the module checks: in a container, or on a kernel without loadable modules.
 fn no_modules(ctx: &Ctx) -> Option<Finding> {
     if ctx.in_container {

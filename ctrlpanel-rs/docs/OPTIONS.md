@@ -34,7 +34,7 @@ clean-up tasks work without it.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `audit` | Run the 125 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `audit` | Run the 133 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
 | `fix --failed` | The same for every failing check that is safe to fix in bulk; one that can't be fixed on this system (no separate /home, a PAM stack to edit by hand) is left out and named in the preview instead of stopping the rest | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |
@@ -245,6 +245,8 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 |---|---|---|---|
 | `preload` | `/etc/ld.so.preload` (read through libc and with direct system calls), LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH in login, shell, systemd and sudo settings and users' dotfiles, systemd's manager environment, every running program's starting environment, executable code from temporary directories, memfd or deleted files, the library search path, and processes hidden from libc's /proc listing; exits 2 on an alert | `--json` | to read every process |
 | `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
+| `scan` | The rootkit scan's quick checks: mounts over /proc/PID, sockets hidden from /proc/net, packet filters (BPFDoor), eBPF programs hidden from the kernel's list, ftrace hooks, known rootkit files, hidden directory entries (link counts), taint, immutable files, processes under kthreadd; exits 2 on an alert | `--json` | yes, for most checks |
+| `scan deep` | The quick checks, every PID and every TCP and UDP port probed, and the system's tools, libraries and PAM modules checked against their packages | `--json` | yes |
 | `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules idle` | What uses each loaded module (references, modules that need it, devices it drives, mounts, the boot file that loads it); the idle ones by default, every loaded module with `--all` | `--all`, `--json` | no |
 | `modules block MODULE...` / `unblock MODULE...` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`, several in one edit; blocks in other files are named, not changed; the preview names the modules that need them and so can't load either, loaded ones first | `--yes`, `--dry-run` | yes |
@@ -309,7 +311,7 @@ unknown option or command exits 1 with a pointer to `--help`.
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins, Login environment | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell, `p` password, `e` aging and expiry, `F` reset failed logins; SSH keys: `n` add, `x` remove, `f` fix permissions; Failed logins: `b` fail2ban's bans, `u` unban the selected address; Login environment: Enter show, `e` edit, `n` a new limits.d or profile.d file |
 | `9` | Packages | Updates, Installed, Search, Sources, Recommended | Recommended: Enter installs the selected tool, `a` every missing one; `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove, `l` install a package file (.deb, .rpm, .pkg.tar.zst: a full path; the rollback removes it by the name inside it) |
 | `0` | Security | Checks, Change history, Certificates, Access control | Certificates: `n` trust a CA, `x` stop trusting one; Access control: Enter flip a boolean, `m` SELinux mode, `P` the port labels (`n` label a port: a new one, or a relabel of one the policy labels; `x` remove a local label), `c`/`e` AppArmor complain or enforce; Checks: `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` the other tab, `u` undo last, `J`/`K` scroll details; Change history: Enter rolls back |
-| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict and what uses it, `a` `n` `t` `k` `i` the groups (All, Check, Third-party, With Linux, Idle), `f` the next group, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
+| `-` | Kernel | Overview, Modules, Could load, Rootkit scan, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict and what uses it, `a` `n` `t` `k` `i` the groups (All, Check, Third-party, With Linux, Idle), `f` the next group, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Rootkit scan: `S` the deep scan (every PID and port, the packages), `c` what was checked, `o` turn `/etc/ld.so.preload` off, Enter details |
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
 | `+` | Tuning | Settings, Suggestions, Profiles | Settings: Enter or `e` change (a disk setting per disk; Keep after reboot writes sysctl.d, tmpfiles.d or a udev rule), `i` details, `c` changed only; Suggestions: Enter preview, `a` apply all, `i` why; Profiles: Enter apply, `n` save current, `e` edit, `x` delete, `i` values |
 | `*` | Containers | | `s` start, `x` stop, `r` restart, `l` logs, `p` restart policy, `D` delete a stopped one |
@@ -416,7 +418,7 @@ Shipping these to a SIEM, and watching the state directory with auditd, is in
 |---|---|
 | 0 | done |
 | 1 | refused, failed, cancelled, rolled back, or a question the system can't answer |
-| 2 | the audit found failing checks; `preload` or `modules` found an alert |
+| 2 | the audit found failing checks; `preload`, `scan` or `modules` found an alert |
 
 While a change is applied or rolled back, a hang-up (SSH dropping) or SIGTERM lets it finish and
 be recorded, then ends the program; Ctrl-C stops it before the next step and undoes what was

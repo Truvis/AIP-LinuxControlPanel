@@ -771,6 +771,28 @@ off by renaming it to
 rollback renames it back.
 Programs already running keep what they loaded.
 .TP
+.BR scan " [" deep "] [" \-\-json ]
+The rootkit scan: cross-views that a kernel or eBPF rootkit filtering one view shows up in.
+Mounts over
+.IR /proc/ PID,
+sockets netlink reports and
+.I /proc/net
+doesn't, packet-socket filters (BPFDoor's constants), eBPF programs missing from the kernel's
+list but held by a process, LinkPro's map names, the kernel's bpf_probe_write_user warning,
+ftrace callbacks that can redirect system call, directory or
+.I /proc
+functions, files named in public reports on Linux rootkits, directories whose link count says
+their listing hides an entry, kernel taint, immutable persistence files and user processes
+whose parent is kthreadd.
+.B deep
+also probes every PID with kill(0) and getpriority against the
+.I /proc
+listing, every TCP and UDP port with bind() against
+.IR /proc/net ,
+and checks the system's tools, core libraries and PAM modules against their packages
+(dpkg \-\-verify, rpm \-V or pacman \-Qkk).
+Run as root. Exits 2 when anything is an alert.
+.TP
 .BR modules " [" \-\-all "] [" \-\-json ]
 The autoload helper (kernel.modprobe), kernel.modules_disabled, signature enforcement,
 lockdown and command line blocks; modprobe.d install and remove lines and what they run;

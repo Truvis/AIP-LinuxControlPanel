@@ -99,6 +99,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | Restore default file contexts | Disk usage `r` | panel |
 | SELinux port labels | Security › Access control `P`, `ctrlpanel mac port` | panel, cli |
 | SELinux booleans | Security › Access control, `ctrlpanel mac bool` | panel, cli |
+| Rootkit detection (hidden processes, sockets, eBPF, ftrace hooks, trojaned binaries) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
 | SELinux file-context rules (semanage fcontext) | Security › Access control `F`, `ctrlpanel mac fcontext` | panel, cli |
 | SELinux permissive domains | Security › Access control `D`, `ctrlpanel mac permissive` | panel, cli |
 | SELinux policy modules | Security › Access control `M`, `ctrlpanel mac module` | panel, cli |

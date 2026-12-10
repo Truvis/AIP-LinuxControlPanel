@@ -667,6 +667,39 @@ pub fn all() -> Vec<Check> {
             Custom { detect: hidden_procs_detect, fix: None },
             "A preloaded library that hooks readdir() hides processes from ps and top. This reads /proc twice, through libc and with direct system calls, and also checks for a preloaded library in this program itself.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1574.006 (libprocesshider used by TeamTNT)")),
+        // ------------------------------------------------------------------ rootkit scan (sys::rootscan)
+        Check::new("rk-proc-mounts", "Nothing is mounted over a process's /proc directory", C::Integrity, High,
+            Custom { detect: rk_proc_mounts_detect, fix: None },
+            "Mounting an empty directory over /proc/PID hides that process from ps, top and every tool that reads /proc: a hiding trick that needs no kernel module.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1564.013; proc(5)")),
+        Check::new("rk-hidden-sockets", "/proc/net and netlink agree on the open sockets", C::Integrity, High,
+            Custom { detect: rk_sockets_detect, fix: None },
+            "netstat and /proc/net read the kernel's seq_show functions; ss asks over netlink. Reptile, Syslogk and LinkPro hook tcp4_seq_show to hide their port, which then shows in ss and not in /proc/net.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; AhnLab ASEC (Reptile); Avast (Syslogk); Synacktiv (LinkPro)")),
+        Check::new("rk-packet-filters", "No packet socket waits for a magic packet", C::Integrity, High,
+            Custom { detect: rk_packet_filters_detect, fix: None },
+            "BPFDoor opens a raw packet socket and attaches a classic BPF filter that wakes it on a packet carrying a magic value: no listening port, nothing in netstat. ss -0pb shows the filter's instructions.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1205.002; Trend Micro (BPFDoor filters, 2023); Sandfly; Elastic Security Labs")),
+        Check::new("rk-ebpf", "No eBPF program hides from the kernel's list", C::Integrity, High,
+            Custom { detect: rk_ebpf_detect, fix: None },
+            "LinkPro hooks the bpf system call so its programs drop out of bpftool's list, while the process holding them still shows them in /proc/PID/fdinfo. Also flags its map names and the kernel's warning about bpf_probe_write_user, and lists the programs that trace or steer (security agents load these too).")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; Synacktiv (LinkPro); Elastic Security Labs; include/uapi/linux/bpf.h")),
+        Check::new("rk-ftrace", "No ftrace hook can redirect a system call or listing function", C::Integrity, High,
+            Custom { detect: rk_ftrace_detect, fix: None },
+            "PUMAKIT, KoviD and Caraxes hook system calls and directory listing through ftrace with IPMODIFY, which the kernel lists in enabled_functions with an I flag. Tracers that only watch are listed for review.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; Documentation/trace/ftrace.rst; Elastic Security Labs (PUMAKIT)")),
+        Check::new("rk-known-files", "No files of known Linux rootkits, no hidden directory entries", C::Integrity, High,
+            Custom { detect: rk_files_detect, fix: None },
+            "Looks for the paths public reports tie to Reptile, Symbiote, BPFDoor, Syslogk, Mélofée, PUMAKIT, LinkPro, Skidmap and Diamorphine, and compares each system directory's link count with the subdirectories its listing shows: a filldir hook hides names from listings, not from the count.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1564.001; the vendors' reports cited in sys::rootscan")),
+        Check::new("rk-taint", "No module was forced into the kernel, none left only a taint message", C::Integrity, Medium,
+            Custom { detect: rk_taint_detect, fix: None },
+            "A force-loaded module (taint F) skipped its version and signature checks. A module named in the kernel's taint messages that is no longer loaded was removed, or is hiding from both module lists.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c")),
+        Check::new("rk-immutable", "Persistence files aren't locked with chattr", C::Integrity, Low,
+            Custom { detect: rk_immutable_detect, fix: None },
+            "An immutable or append-only cron job, key file or startup script can't be changed or removed, by root either, until the flag is cleared: miners and TeamTNT lock their persistence this way.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1222.002; chattr(1)")),
     ]
 }
 

@@ -169,6 +169,7 @@ _ctrlpanel() {
         'autofs:autofs mount points, maps and shares'
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
+        'scan:rootkit scan (deep: every PID and port, packages verified)'
         'modules:kernel modules: settings, problems, what could load'
         'completions:print a shell completion script'
         'manpage:print the manual page'
@@ -280,6 +281,7 @@ _ctrlpanel() {
           fi
           ;;
         preload) _arguments $common '--json[JSON output]' '1:subcommand:((off\:"turn /etc/ld.so.preload off"))' && ret=0 ;;
+        scan) _arguments $common '--json[JSON output]' '1:subcommand:((deep\:"every PID and port probed, packages verified"))' && ret=0 ;;
         modules)
           if (( CURRENT == 3 )) && [[ $words[2] == block ]]; then
             # modules from the full list whose state column says loaded, can (load) or blacklisted

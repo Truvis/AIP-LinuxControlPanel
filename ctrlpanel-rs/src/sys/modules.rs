@@ -688,7 +688,7 @@ pub fn visibility(root: &Root) -> Vec<Hit> {
             "hidden",
             format!("module {n}"),
             "in /sys/module, missing from /proc/modules",
-            "The module took itself off the kernel's module list, which /proc/modules and lsmod read, but left its sysfs entry. That is how LKM rootkits hide (ATT&CK T1014); some, like Diamorphine, remove both, which only the taint check below can notice.",
+            "The module took itself off the kernel's module list, which /proc/modules and lsmod read, but left its sysfs entry. That is how LKM rootkits hide (ATT&CK T1014): Diamorphine does exactly this (list_del only, its source shows). Some, like KoviD, leave sysfs too, which only the taint check below can notice.",
         ));
     }
     for n in p1.difference(&s1).filter(|n| p2.contains(*n) && !s2.contains(*n)) {
@@ -1875,7 +1875,7 @@ mod tests {
         let root = kernel_tree("hidden", &[("/sys/module/reptile_mod/initstate", "live\n"), ("/sys/module/reptile_mod/taint", "OE\n"), ("/proc/sys/kernel/tainted", "12288\n")]);
         let v = visibility(&root);
         assert!(v.iter().any(|h| h.level == Level::Alert && h.place == "module reptile_mod"), "{v:#?}");
-        // Diamorphine-style: gone from both, only the taint is left
+        // KoviD-style: gone from both lists, only the taint is left
         let root = kernel_tree("taint", &[("/proc/modules", "zfs 6463488 6 - Live 0x0 (PO)\n"), ("/proc/sys/kernel/tainted", "8193\n")]);
         std::fs::remove_dir_all(root.p("/sys/module/ghost")).unwrap();
         std::fs::remove_dir_all(root.p("/sys/module/sysfs_only_ok")).unwrap();

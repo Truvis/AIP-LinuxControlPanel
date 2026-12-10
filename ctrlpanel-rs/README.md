@@ -34,7 +34,7 @@ terminal escape sequences before it is drawn.
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
-| 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
+| 0 | Security | 133 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
@@ -266,6 +266,8 @@ ctrlpanel fw delete N
 ctrlpanel preload [--json]                  preload libraries and LD_PRELOAD/LD_AUDIT in settings and
                                             running programs; hidden processes (exit 2 on an alert)
 ctrlpanel preload off                       turn /etc/ld.so.preload off
+ctrlpanel scan [deep] [--json]              the rootkit scan (deep: every PID and port probed, the system's
+                                            tools, libraries and PAM modules verified; exit 2 on an alert)
 ctrlpanel modules [--all] [--json]          autoload helper, modprobe.d commands, hidden modules, files
                                             depmod doesn't know, what could load (exit 2 on an alert)
 ctrlpanel modules block|unblock MODULE...   stop modules from loading, or undo that
@@ -388,8 +390,8 @@ a device plugged in later may need the module; the KIND column says what a modul
 driver, filesystem, graphics, storage, firewall...); `b`/`u` block or unblock, `x` unloads. A
 module ships with Linux when the kernel did not taint it out-of-tree (`O`: the loader sets it
 on any module without the intree mark that kbuild gives everything built inside the kernel
-tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
-`/etc/ld.so.preload` off. In an app's Processes view: its process tree (every process in its units'
+tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Rootkit scan: `o` turns
+`/etc/ld.so.preload` off, `S` runs the deep scan, `c` shows what was checked. In an app's Processes view: its process tree (every process in its units'
 cgroups) with CPU, memory, threads, storage reads and writes per second, open files and sockets,
 live; Enter opens the process popup (as in Processes); `x` `K` `H` `z` signal it, `p` its priority. Kernel › Modules also shows when each module's file
 arrived on disk (its change time) and when its package was installed, and flags a packaged file
@@ -628,7 +630,7 @@ says the rules change nothing until the firewall is on (`s` in Firewall).
 
 ## Loader hijacks and kernel modules
 
-Kernel › Preload, and `ctrlpanel preload`, list everything that makes the dynamic linker load
+Kernel › Rootkit scan, and `ctrlpanel preload`, list everything that makes the dynamic linker load
 extra code: `/etc/ld.so.preload` (read the way glibc reads it: `#` comments, colons or whitespace
 between names), `LD_PRELOAD`, `LD_AUDIT` and `LD_LIBRARY_PATH` in `/etc/environment`, pam_env,
 shell startup files, systemd units, drop-ins, `EnvironmentFile=` files, systemd's manager
@@ -642,6 +644,31 @@ A library that hooks libc can hide itself from any program that reads through li
 included. So `/etc/ld.so.preload`, ctrlpanel's own memory map and the `/proc` listing are also
 read with direct system calls (inline `syscall` on x86-64 and arm64) and compared: a process
 missing from libc's listing, or a preloaded library in ctrlpanel itself, is reported.
+
+A kernel or eBPF rootkit filters what the kernel reports through one path and usually not
+another, so the same tab, and `ctrlpanel scan`, compare two views of each thing and report the
+difference. Each check follows a family seen in the wild:
+
+| Check | The two views | Shows | Reference |
+|---|---|---|---|
+| Mounts over /proc/PID | mountinfo | a process hidden by a bind mount | ATT&CK T1564.013 |
+| Hidden sockets | `/proc/net` (read directly) vs netlink (`ss`) | tcp4_seq_show hooks: Reptile, Syslogk, LinkPro | AhnLab, Avast, Synacktiv |
+| Packet filters | `ss -0pb` | BPFDoor's magic-packet filter (0x7255, 0x5293, 0x39393939) | Trend Micro; ATT&CK T1205.002 |
+| eBPF | `bpf(BPF_PROG_GET_NEXT_ID)` vs each process's bpf-prog descriptors in fdinfo; map names; pins; the bpf_probe_write_user warning | LinkPro hiding its programs | Synacktiv; Elastic |
+| ftrace hooks | `enabled_functions`: an IPMODIFY callback on a system call, filldir, seq_show or vfs function | PUMAKIT, KoviD, Caraxes | ftrace.rst; Elastic |
+| Known files | stat() vs the directory's listing, for paths the reports name | Reptile, Symbiote, BPFDoor, Syslogk, Mélofée, PUMAKIT, LinkPro, Skidmap, Diamorphine | the vendors' reports |
+| Directory link counts | st_nlink − 2 vs the subdirectories getdents64 shows (ext4, XFS, tmpfs) | names hidden by filldir hooks | ATT&CK T1564.001 |
+| Kernel taint | `/proc/sys/kernel/tainted`; modules named in taint messages, missing now | force-loaded and hidden modules | tainted-kernels.rst |
+| Immutable files | FS_IOC_GETFLAGS on cron, keys, startup files | locked persistence | ATT&CK T1222.002 |
+| Under kthreadd | a user process whose parent is PID 2 | PUMAKIT's commands | Elastic |
+| Hidden processes (deep) | kill(0) and getpriority over every PID vs the /proc listing, threads mapped to their process | Diamorphine, PUMAKIT, KoviD | unhide(8) |
+| Hidden ports (deep) | bind() on every TCP and UDP port vs `/proc/net` | sockets hidden from both | unhide-tcp(8) |
+| Packages (deep) | ls, ps, ss, sshd, login, sudo, kmod and 40 more, libc, ld.so, libkeyutils, liblzma and other core libraries, every PAM module, against dpkg --verify, rpm -V or pacman -Qkk | trojaned tools (Skidmap), libraries (Ebury), PAM modules | ATT&CK T1554, T1556.003 |
+
+`S` in the tab runs the deep scan. The quick checks are also Security checks (`rk-*`). A clean
+scan is evidence, not proof: a rootkit that hooks both views agrees with itself, and KoviD resets
+the taint flags. Nothing in the scan runs or loads anything; the bind probe holds each port for
+an instant.
 
 Kernel › Could load, and `ctrlpanel modules`, show what decides module loading: the autoload
 helper the kernel runs as root (`kernel.modprobe`; anything but modprobe is an alert),
@@ -835,8 +862,8 @@ Details that matter:
   hide itself from any program that reads through libc, this one included, so
   `/etc/ld.so.preload`, this program's own memory map and the `/proc` listing are also read
   with direct system calls and compared. A kernel rootkit that removes itself from both
-  `/proc/modules` and `/sys/module` (Diamorphine does) is only visible through the taint flag it
-  leaves; one that hooks system calls can hide from all of this, which is why the checks say
+  `/proc/modules` and `/sys/module` (KoviD does; Diamorphine leaves its sysfs entry, which the
+  module check catches) is only visible through the taint flag it leaves; one that hooks system calls can hide from all of this, which is why the checks say
   what they compare rather than "clean".
 
 
@@ -1025,8 +1052,16 @@ Details that matter:
 | `sudo-ld-env` | sudo doesn't pass LD_PRELOAD to the commands it runs | high | guidance |  |  |  |  |  | sudoers(5) env_keep, setenv, SETENV; ATT&CK T1574.006, T1548.003 |
 | `ld-search-path` | Only root can add libraries to the search path | medium | guidance |  |  |  |  |  | ldconfig(8); ATT&CK T1574.006; Elastic rule Dynamic Linker Modification (ld.so.conf) |
 | `hidden-processes` | No processes hidden from /proc listings | high | guidance |  |  |  |  |  | ATT&CK T1014, T1574.006 (libprocesshider used by TeamTNT) |
+| `rk-proc-mounts` | Nothing is mounted over a process's /proc directory | high | guidance |  |  |  |  |  | ATT&CK T1564.013; proc(5) |
+| `rk-hidden-sockets` | /proc/net and netlink agree on the open sockets | high | guidance |  |  |  |  |  | ATT&CK T1014; AhnLab ASEC (Reptile); Avast (Syslogk); Synacktiv (LinkPro) |
+| `rk-packet-filters` | No packet socket waits for a magic packet | high | guidance |  |  |  |  |  | ATT&CK T1205.002; Trend Micro (BPFDoor filters, 2023); Sandfly; Elastic Security Labs |
+| `rk-ebpf` | No eBPF program hides from the kernel's list | high | guidance |  |  |  |  |  | ATT&CK T1014; Synacktiv (LinkPro); Elastic Security Labs; include/uapi/linux/bpf.h |
+| `rk-ftrace` | No ftrace hook can redirect a system call or listing function | high | guidance |  |  |  |  |  | ATT&CK T1014; Documentation/trace/ftrace.rst; Elastic Security Labs (PUMAKIT) |
+| `rk-known-files` | No files of known Linux rootkits, no hidden directory entries | high | guidance |  |  |  |  |  | ATT&CK T1014, T1564.001; the vendors' reports cited in sys::rootscan |
+| `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
+| `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 
-125 checks.
+133 checks.
 
 ## Clean-up tasks
 

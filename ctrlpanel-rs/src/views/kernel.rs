@@ -19,19 +19,21 @@ use crate::security::{self, Ctx};
 use crate::sys::kernel::{self, Cgroup, Module};
 use crate::sys::modules::{self as kmods, Inventory, Prov, Trust, UseState, Verdict};
 use crate::sys::preload::{self, Hit, Level, Scan};
+use crate::sys::rootscan;
 use crate::sys::systemd;
 use crate::ui::*;
 use crate::util::{ellipsize, fmt_bytes, run, which};
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 8] = ["Overview", "Modules", "Could load", "Preload", "sysctl", "cgroups", "Boot", "Hardware"];
+const SUBS: [&str; 8] = ["Overview", "Modules", "Could load", "Rootkit scan", "sysctl", "cgroups", "Boot", "Hardware"];
 /// What the machine is: maker, firmware, CPU, memory, PCI and USB devices.
 const HARDWARE: usize = 7;
 /// Modules: the loaded modules. This and the constants below are SUBS indexes.
 const LOADED: usize = 1;
 /// Could load: every module that is loaded or could load, and what decides it.
 const COULD: usize = 2;
-/// Preload: preload libraries and other loader hijacks.
+/// Rootkit scan: preload libraries and other loader hijacks, and the kernel-level cross-views
+/// (sys::rootscan).
 const PRELOAD: usize = 3;
 /// sysctl: every kernel parameter under /proc/sys.
 const SYSCTL: usize = 4;
@@ -105,6 +107,8 @@ struct Integ {
     inv: Inventory,
     /// Preload libraries and other loader hijacks found in files and processes.
     scan: Scan,
+    /// The rootkit scan's quick checks.
+    rk: rootscan::Report,
     /// Every loaded module with where it came from and a verdict, worst first.
     prov: Vec<Prov>,
 }
@@ -130,6 +134,10 @@ pub struct Kernel {
     group: usize,
     /// sysctl: the parameter the open form sets.
     sysctl_key: String,
+    /// Rootkit scan: the deep scan (every PID and port, the packages), once run with S.
+    deep: Option<rootscan::Report>,
+    /// Runs the deep scan in the background.
+    dloader: Loader<rootscan::Report>,
 }
 
 impl Kernel {
@@ -391,8 +399,13 @@ impl Kernel {
         let Some(g) = &self.integ else { return };
         let mut rows = Vec::new();
         if self.sub == PRELOAD {
-            for (i, h) in g.scan.hits.iter().enumerate() {
-                rows.push(hit_row(format!("p{i}"), h));
+            // the deep scan's results replace the quick ones once it has run
+            let rk = self.deep.as_ref().unwrap_or(&g.rk);
+            let mut all: Vec<(String, &Hit)> = g.scan.hits.iter().enumerate().map(|(i, h)| (format!("p{i}"), h)).collect();
+            all.extend(rk.hits.iter().enumerate().map(|(i, h)| (format!("r{i}"), h)));
+            all.sort_by_key(|(_, h)| h.level);
+            for (k, h) in all {
+                rows.push(hit_row(k, h));
             }
         } else {
             let inv = &g.inv;
@@ -589,6 +602,7 @@ impl Kernel {
         let Ok(i) = idx.parse::<usize>() else { return Act::None };
         match kind {
             "p" => g.scan.hits.get(i).map_or(Act::None, hit_detail),
+            "r" => self.deep.as_ref().unwrap_or(&g.rk).hits.get(i).map_or(Act::None, hit_detail),
             "f" => g.inv.findings.get(i).map_or(Act::None, hit_detail),
             "s" => g.inv.settings.get(i).map_or(Act::None, hit_detail),
             "c" => {
@@ -674,7 +688,8 @@ impl View for Kernel {
             let env = if which("systemctl") { Some(run(&["systemctl", "show-environment"])).filter(|o| o.ok()).map(|o| o.out) } else { None };
             let mut inv = kmods::with_provenance(&root, family, kmods::inventory(&root));
             let prov = std::mem::take(&mut inv.loaded);
-            Integ { inv, scan: preload::scan(&root, env.as_deref()), prov }
+            let rk = rootscan::quick(&crate::security::Ctx::system(family));
+            Integ { inv, scan: preload::scan(&root, env.as_deref()), rk, prov }
         });
     }
 
@@ -683,6 +698,12 @@ impl View for Kernel {
         if let Some(d) = self.loader.poll() {
             self.data = Some(d);
             self.rebuild();
+        }
+        if let Some(r) = self.dloader.poll() {
+            self.deep = Some(r);
+            if self.sub == PRELOAD {
+                self.rebuild();
+            }
         }
         if let Some(g) = self.iloader.poll() {
             self.integ = Some(g);
@@ -715,10 +736,11 @@ impl View for Kernel {
                 self.table.render(f, body, &t, &["", "KIND", "WHERE / NAME", "DETAIL"], &integ_cols, true)
             }
             PRELOAD => {
+                let depth = if self.dloader.busy() { format!(" · deep scan running{}", busy(true)) } else if self.deep.is_some() { " · deep scan done".into() } else { " · S: deep scan".into() };
                 let t = match &self.integ {
-                    Some(g) if g.scan.unreadable > 0 => format!("Preload libraries and loader hijacks: {} processes, {} not readable (run as root to see them)", g.scan.processes, g.scan.unreadable),
-                    Some(g) => format!("Preload libraries and loader hijacks: {} processes read (Enter: details)", g.scan.processes),
-                    None => format!("Preload libraries and loader hijacks{}", busy(true)),
+                    Some(g) if g.scan.unreadable > 0 => format!("Rootkit scan: {} processes, {} not readable (run as root to see them){depth}", g.scan.processes, g.scan.unreadable),
+                    Some(g) => format!("Rootkit scan: loader hijacks in {} processes, and the kernel's views compared (Enter: details · c: what was checked){depth}", g.scan.processes),
+                    None => format!("Rootkit scan{}", busy(true)),
                 };
                 self.table.render(f, body, &t, &["", "KIND", "WHERE", "WHAT"], &integ_cols, true)
             }
@@ -763,6 +785,22 @@ impl View for Kernel {
             KeyCode::Char(c @ ('b' | 'u' | 'x')) if self.sub == LOADED => self.act_on_picked(c, sh),
             KeyCode::Char('m') if matches!(self.sub, LOADED | COULD) => self.add_form(),
             KeyCode::Char('o') if self.sub == PRELOAD => Act::plan(preload::off_plan(&Root::default())),
+            // the deep scan: every PID and port probed, the system's files against their packages
+            KeyCode::Char('S') if self.sub == PRELOAD => {
+                if !self.dloader.busy() {
+                    let family = sh.distro.family;
+                    self.dloader.start(move || rootscan::deep(&crate::security::Ctx::system(family)));
+                }
+                Act::info("deep scan started: every PID and port, and the system's files against their packages (a minute or so)")
+            }
+            KeyCode::Char('c') if self.sub == PRELOAD => {
+                let Some(g) = &self.integ else { return Act::None };
+                let rk = self.deep.as_ref().unwrap_or(&g.rk);
+                let mut lines: Vec<Line<'static>> = rk.ran.iter().map(|r| kv(r.check, r.summary.clone(), FG)).collect();
+                lines.push(Line::from(""));
+                lines.push(Line::from("Each check compares two views of the same thing; a rootkit that filters one shows as the difference. A clean scan is evidence, not proof: a rootkit that hooks both views agrees with itself."));
+                Act::Detail("What the rootkit scan checked".into(), lines)
+            }
             // sysctl: a form for the selected parameter's new value, and whether it lasts
             KeyCode::Enter | KeyCode::Char('e') if self.sub == SYSCTL => {
                 let Some(row) = self.table.selected() else { return Act::info("select a parameter to change it") };
@@ -825,7 +863,7 @@ impl View for Kernel {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             COULD => vec![("Enter", "details"), ("space", "mark"), ("l", "load now"), ("b", "block"), ("u", "unblock"), ("m", "add module")],
-            PRELOAD => vec![("Enter", "details"), ("o", "turn ld.so.preload off")],
+            PRELOAD => vec![("Enter", "details"), ("S", "deep scan"), ("c", "what was checked"), ("o", "turn ld.so.preload off")],
             LOADED => vec![("Enter", "why and tree"), ("space", "mark"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now"), ("m", "add module")],
             SYSCTL => vec![("Enter", "change value")],
             _ => vec![],
