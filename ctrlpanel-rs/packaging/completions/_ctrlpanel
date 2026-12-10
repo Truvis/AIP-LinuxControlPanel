@@ -265,12 +265,18 @@ _ctrlpanel() {
           # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one
           # word late: at the action itself only the options are offered. From 5 on, a protocol or the
           # from keyword.
-          if (( CURRENT == 4 )) && [[ $words[2] == add ]]; then
+          if (( CURRENT == 4 )) && [[ $words[2] == (forward|masquerade) ]]; then
+            _values 'what' add remove && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == ipforward ]]; then
+            _values 'IPv4 forwarding' on off && ret=0
+          elif (( CURRENT == 5 )) && [[ $words[2] == forward ]]; then
+            _values 'protocol' tcp udp && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == add ]]; then
             _values 'action' allow deny reject limit && ret=0
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
             _values 'option' tcp udp any from && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"fail2ban's bans" unban\:"lift a fail2ban ban"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"fail2ban's bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
           fi
           ;;
         net)

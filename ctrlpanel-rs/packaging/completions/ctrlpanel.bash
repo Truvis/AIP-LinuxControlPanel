@@ -77,7 +77,7 @@ _ctrlpanel() {
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
-            fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status ]] && cand+=(--json) ;;
+            fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
             autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
@@ -365,7 +365,16 @@ _ctrlpanel() {
                 ;;
             fw)
                 if ((n == 1)); then
-                    cand=(status setup list add delete preset bans unban)
+                    cand=(status setup list add delete preset nat forward masquerade ipforward bans unban)
+                elif ((n == 2)) && [[ $sub == forward || $sub == masquerade ]]; then
+                    cand=(add remove)
+                elif ((n == 2)) && [[ $sub == ipforward ]]; then
+                    cand=(on off)
+                elif ((n == 3)) && [[ $sub == forward ]]; then
+                    cand=(tcp udp)
+                elif ((n == 3)) && [[ $sub == masquerade ]]; then
+                    cand=(/sys/class/net/*)
+                    cand=("${cand[@]##*/}")
                 elif ((n == 2)) && [[ $sub == preset ]]; then
                     cand=(listening ssh web mail dns ntp dhcp files postgres mysql redis mongodb desktop)
                 elif ((n >= 3)) && [[ $sub == preset ]]; then

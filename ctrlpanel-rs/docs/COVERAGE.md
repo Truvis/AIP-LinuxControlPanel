@@ -128,7 +128,7 @@ asks for some things the RHCSA list doesn't. Most of the rest are above.
 | Filesystem automounters; remote filesystems | Storage › Automount (autofs), Storage › fstab (NFS, CIFS) | panel, cli |
 | Monitor storage performance | Dashboard Disk I/O, Processes › Disk I/O | panel |
 | Configure bridge and bonding devices | | open |
-| Port redirection and NAT | (packet filtering: Network › Firewall and Rules) | open |
+| Packet filtering, port redirection and NAT | Network › Firewall and Rules; Network › Forwarding: port forwards (to a port here or another machine), masquerading and IPv4 forwarding through firewalld, ufw, nftables or iptables, behind the keep timer; `fw forward`, `fw masquerade`, `fw ipforward` | panel, cli |
 | Reverse proxies and load balancers | an app's Config view edits nginx's or HAProxy's files | terminal |
 | LDAP user and group accounts | | open |
 | Network block devices | | open |

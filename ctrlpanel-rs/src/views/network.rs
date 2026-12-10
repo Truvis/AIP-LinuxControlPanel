@@ -22,13 +22,15 @@ use crate::ui::*;
 use crate::util::fmt_bytes;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 9] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes"];
+const SUBS: [&str; 10] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding"];
 /// Traffic: which processes use the network and how much, with a drill-down to one's connections.
 const TRAFFIC: usize = 6;
 /// Tools: ping, the route, DNS, a TCP port.
 const TOOLS: usize = 7;
 /// Processes: the tree of processes with sockets (see views::ptree).
 const PROCS: usize = 8;
+/// Forwarding: port forwards, masquerading and IP forwarding (see sys::nat).
+const FORWARDING: usize = 9;
 
 /// Everything but interface ownership, loaded together in the background.
 struct Data {
@@ -49,12 +51,14 @@ struct Data {
     /// The tool (ufw or firewalld) and the rules added to it. Err("") means not loaded this time:
     /// the previous rules are kept.
     rules: Result<(String, Vec<Rule>), String>,
+    /// Port forwards, masquerading and IP forwarding.
+    nat: crate::sys::nat::State,
 }
 
 impl Default for Data {
     /// Nothing loaded yet; the rules start as an empty Ok (Result has no Default to derive).
     fn default() -> Self {
-        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), fw_detail: Default::default(), rules: Ok(Default::default()) }
+        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), fw_detail: Default::default(), rules: Ok(Default::default()), nat: Default::default() }
     }
 }
 
@@ -108,7 +112,7 @@ fn ctx(sh: &Shared) -> Ctx {
 impl Network {
     /// Whether the current sub-view is a table (else a text pane).
     fn is_table(&self) -> bool {
-        matches!(self.sub, 0 | 1 | 2 | 5 | TRAFFIC)
+        matches!(self.sub, 0 | 1 | 2 | 5 | TRAFFIC | FORWARDING)
     }
 
     /// Start a Traffic sample unless one is running.
@@ -201,6 +205,20 @@ impl Network {
                         })
                         .collect(),
                 )
+            }
+            FORWARDING => {
+                let n = &d.nat;
+                let mut rows = vec![TRow::new("ipfwd", vec!["IPv4 forwarding".into(), if n.ip_forward { "on".into() } else { "off (f turns it on; forwards to other machines and masquerading need it)".into() }]).color(0, MUTED).color(1, if n.ip_forward { GREEN } else { DIM })];
+                if let Some(b) = &n.blocked {
+                    rows.push(TRow::new("blocked", vec![String::new(), b.clone()]).color(1, YELLOW));
+                }
+                for (i, e) in n.entries.iter().enumerate() {
+                    rows.push(TRow::new(format!("e{i}"), vec![if matches!(e, crate::sys::nat::Nat::Masquerade { .. }) { "masquerade".into() } else { "port forward".into() }, e.text()]).color(0, CYAN));
+                }
+                for (i, o) in n.others.iter().enumerate() {
+                    rows.push(TRow::new(format!("o{i}"), vec!["not ctrlpanel's".into(), o.clone()]).color(0, DIM).color(1, DIM));
+                }
+                self.table.set_rows(rows);
             }
             5 => self.table.set_rows(match &d.rules {
                 Ok((_, v)) => v.iter().enumerate().map(|(n, r)| TRow::new(n.to_string(), vec![r.text.clone()]).color(0, if r.text.starts_with("deny") || r.text.starts_with("reject") || r.text.contains(" drop") { YELLOW } else { FG })).collect(),
@@ -390,6 +408,7 @@ impl View for Network {
                 dns: net::dns(),
                 fw_detail: if rules { crate::sys::firewall::detail(&c, &fw) } else { Default::default() },
                 rules: if rules { crate::sys::firewall::rules(&c, &fw) } else { Err(String::new()) },
+                nat: if rules { crate::sys::nat::read(&c, &fw) } else { Default::default() },
                 fw,
             }
         });
@@ -517,6 +536,11 @@ impl View for Network {
                 let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
                 let title = if tool.is_empty() { "Rules".to_string() } else { format!("Rules added to {tool}  (n adds, x deletes; every change waits to be kept)") };
                 self.table.render(f, body, &title, &["RULE"], &[Constraint::Min(20)], true)
+            }
+            FORWARDING => {
+                let n = &self.data.nat;
+                let title = if n.tool.is_empty() || n.tool == "none" { "Forwarding (port forwards and masquerading need a firewall in charge)".to_string() } else { format!("Forwarding through {}  (n port forward · m masquerade · x take away · f IP forwarding; every change waits to be kept)", n.tool) };
+                self.table.render(f, body, &title, &["KIND", "WHAT"], &[Constraint::Length(18), Constraint::Min(30)], true)
             }
             _ => self.text.render(f, body, &title, true),
         }
@@ -679,6 +703,11 @@ impl View for Network {
                 None => Act::info("ufw and firewalld rules are changed in Rules (n, e, x), or with their own commands"),
             };
         }
+        if self.sub == FORWARDING
+            && let Some(a) = self.nat_key(k.code, sh)
+        {
+            return a;
+        }
         if self.sub == 5 {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             if tool.is_empty() && matches!(k.code, KeyCode::Char('n' | 'e' | 'x' | 'p')) {
@@ -747,6 +776,17 @@ impl View for Network {
 
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        if tag == "nat-forward" || tag == "nat-masq" {
+            use crate::sys::nat;
+            let e = if tag == "nat-forward" { nat::forward(get(0), get(1), get(2), get(3))? } else { nat::masquerade(get(0))? };
+            let d = &self.data;
+            if d.nat.entries.contains(&e) {
+                return Err(format!("{} is there already", e.text()));
+            }
+            let mut new = d.nat.entries.clone();
+            new.push(e);
+            return nat::plan(&ctx(sh), &d.fw, &d.nat, &new, crate::util::systemd_timer()).map(Act::Confirm);
+        }
         if tag == "tool" {
             let (t, target) = (get(0).to_string(), get(1).trim().to_string());
             let host = if t == "TCP port" { target.rsplit_once(':').map_or(target.as_str(), |x| x.0).trim_matches(['[', ']']) } else { target.as_str() };
@@ -882,6 +922,7 @@ impl View for Network {
             ],
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
             5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x')), Chip::button("☰ Rule set… (p)", KeyCode::Char('p'))],
+            FORWARDING => vec![Chip::button("+ Port forward… (n)", KeyCode::Char('n')), Chip::button("⇄ Masquerade… (m)", KeyCode::Char('m')), Chip::button("✕ Take away (x)", KeyCode::Char('x')), Chip::button("↻ IP forwarding (f)", KeyCode::Char('f'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
             TRAFFIC => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
             _ => Vec::new(),
@@ -916,6 +957,7 @@ impl View for Network {
                 h
             }
             5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete"), ("p", "rule set: by task, or what listens")],
+            FORWARDING => vec![("n", "new port forward"), ("m", "masquerade out of an interface"), ("x", "take away"), ("f", "IP forwarding on/off"), ("i", "what is left alone")],
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
             TRAFFIC => {
                 let mut h = vec![("Enter", "everything about it"), ("o", "its connections")];
@@ -943,5 +985,60 @@ fn routes_field(c: &Cfg) -> String {
     match &c.routes {
         Some(r) => ifaces::routes_text(r),
         None => "(kept: set in the file)".into(),
+    }
+}
+
+impl Network {
+    /// Keys of the Forwarding tab; None for keys it leaves to the table.
+    fn nat_key(&mut self, k: KeyCode, sh: &Shared) -> Option<Act> {
+        use crate::sys::nat;
+        let d = &self.data;
+        let n = &d.nat;
+        let blocked = || Act::info(n.blocked.clone().unwrap_or_else(|| "the firewall's state is still loading".into()));
+        Some(match k {
+            KeyCode::Char('n') if n.blocked.is_some() || n.tool.is_empty() => blocked(),
+            KeyCode::Char('n') => Act::Form {
+                title: format!(" New port forward ({}) ", n.tool),
+                tag: "nat-forward",
+                fields: vec![
+                    Field::choice("Protocol", "tcp", &["tcp", "udp"], "the connections' protocol"),
+                    Field::new("Port", "", "the port connections arrive for, on this machine: 8080"),
+                    Field::new("To", "", "ADDRESS:PORT of another machine (10.0.0.5:80), or :PORT on this one (:8000)"),
+                    Field::new("Arriving on", "", if n.tool == "firewalld" { "leave empty: firewalld forwards for the zone" } else { "the interface they arrive on (eth0); empty for any" }),
+                ],
+            },
+            KeyCode::Char('m') if n.blocked.is_some() || n.tool.is_empty() => blocked(),
+            KeyCode::Char('m') => {
+                // the default route's interface: the usual way out
+                let out = d.routes.iter().find(|l| l.starts_with("default")).and_then(|l| l.split(" dev ").nth(1)).and_then(|r| r.split_whitespace().next()).unwrap_or("").to_string();
+                Act::Form {
+                    title: format!(" Masquerade ({}) ", n.tool),
+                    tag: "nat-masq",
+                    fields: vec![Field::new("Leaving through", if n.tool == "firewalld" { String::new() } else { out }, if n.tool == "firewalld" { "leave empty: firewalld masquerades the zone" } else { "the interface toward the Internet (the default route's)" })],
+                }
+            }
+            KeyCode::Char('x') => {
+                let i = self.table.selected().and_then(|r| r.key.strip_prefix('e').and_then(|x| x.parse::<usize>().ok()));
+                match i.and_then(|i| n.entries.get(i).cloned()) {
+                    Some(e) => {
+                        let new: Vec<nat::Nat> = n.entries.iter().filter(|x| **x != e).cloned().collect();
+                        Act::plan(nat::plan(&ctx(sh), &d.fw, n, &new, crate::util::systemd_timer()))
+                    }
+                    None => Act::info("select a port forward or a masquerade (rules not ctrlpanel's are left alone)"),
+                }
+            }
+            KeyCode::Char('f') => Act::plan(nat::ip_forward_plan(&ctx(sh), n, !n.ip_forward)),
+            KeyCode::Char('i') | KeyCode::Enter => {
+                let mut lines = vec![heading("Forwarding"), Line::from(format!("  tool: {}{}", n.tool, if n.zone.is_empty() { String::new() } else { format!(" (zone {})", n.zone) })), Line::from(format!("  IPv4 forwarding: {}", if n.ip_forward { "on" } else { "off" }))];
+                lines.extend(n.notes.iter().map(|x| Line::from(format!("  · {x}"))));
+                if !n.others.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(heading("NAT rules that aren't ctrlpanel's (left alone)"));
+                    lines.extend(crate::views::plain(&n.others, MUTED));
+                }
+                Act::Detail("Forwarding".into(), lines)
+            }
+            _ => return None,
+        })
     }
 }
