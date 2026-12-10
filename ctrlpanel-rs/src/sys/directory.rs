@@ -412,7 +412,8 @@ pub fn domain_text(j: &Join) -> String {
 /// added to [sssd] domains.
 pub fn conf_with(text: Option<&str>, j: &Join, services: bool) -> String {
     match text {
-        None => format!("[sssd]\nconfig_file_version = 2\n{}domains = {}\n\n{}", if services { "services = nss, pam\n" } else { "" }, j.name, domain_text(j)),
+        // no config_file_version: SSSD 2 doesn't need it, and 2.11's validator rejects it
+        None => format!("[sssd]\n{}domains = {}\n\n{}", if services { "services = nss, pam\n" } else { "" }, j.name, domain_text(j)),
         Some(t) => {
             let mut out: Vec<String> = Vec::new();
             let mut sec = String::new();
@@ -442,7 +443,7 @@ pub fn conf_with(text: Option<&str>, j: &Join, services: bool) -> String {
                 }
             }
             if !done {
-                out.insert(0, format!("[sssd]\nconfig_file_version = 2\ndomains = {}\n", j.name));
+                out.insert(0, format!("[sssd]\ndomains = {}\n", j.name));
             }
             let mut s = out.join("\n");
             while s.ends_with('\n') {
@@ -780,7 +781,7 @@ mod tests {
     fn conf_edits() {
         let j = join(&st(), "h", "dc=example,dc=test", "", "", "", false, false).unwrap();
         let new = conf_with(None, &j, true);
-        assert!(new.starts_with("[sssd]\nconfig_file_version = 2\nservices = nss, pam\ndomains = example.test\n\n[domain/example.test]\n"), "{new}");
+        assert!(new.starts_with("[sssd]\nservices = nss, pam\ndomains = example.test\n\n[domain/example.test]\n"), "{new}");
         assert!(!conf_with(None, &j, false).contains("services"));
         let old = "[sssd]\nconfig_file_version = 2\nservices = nss, pam\ndomains = corp\n\n[domain/corp]\nid_provider = files\n";
         let both = conf_with(Some(old), &j, true);
