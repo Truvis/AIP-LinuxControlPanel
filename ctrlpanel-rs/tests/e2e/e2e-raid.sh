@@ -137,7 +137,11 @@ check "stopped: the check fails" is stor-md-monitor fail
 check "raid monitor starts it" systemctl is-active --quiet mdmonitor.service
 if [ ! -e /tmp/mdadm.conf.orig ]; then
     check "  writing $CONF first, which its unit waits for" grep -q "UUID=$U" "$CONF"
-    command -v getenforce >/dev/null && echo "  note  $(ls -Z $CONF 2>/dev/null) ($(getenforce))"
+    if [ -e /sys/fs/selinux/enforce ] && command -v matchpathcon >/dev/null; then
+        # a new file under SELinux: labelled as the policy says (mdadm_conf_t), not etc_t
+        want=$(matchpathcon -n "$CONF" | cut -d: -f3)
+        check "  labelled $want, as the policy wants ($(getenforce))" sh -c "ls -Z $CONF | grep -q ':$want:'"
+    fi
 fi
 check "the check no longer fails" isnt stor-md-monitor fail
 back

@@ -635,12 +635,21 @@ pub fn conf_with(text: &str, scan: &str, arrays: &[&Array], family: Family) -> S
 /// rollback, before it (a no-op forward whose undo runs once the file is back): the initramfs
 /// carries a copy of mdadm.conf (Debian's initramfs-tools hook). Steps rather than `Plan::after`,
 /// for their longer timeout: a rebuild takes minutes on slow machines.
+/// A new file under SELinux gets its directory's label (etc_t), where the policy has one of its
+/// own for mdadm.conf (mdadm_conf_t, `matchpathcon /etc/mdadm.conf`): restorecon gives it that.
+/// A file being replaced keeps its label (the engine copies it). A rollback removes a new file.
 fn with_initramfs(ctx: &Ctx, write: Step) -> Vec<Step> {
+    let new_labeled = match &write {
+        Step::Write { path, .. } if !ctx.exists(path) && ctx.exists("/sys/fs/selinux/enforce") && ctx.have("restorecon") => Some(Step::Run { argv: crate::engine::owned(&["restorecon", "--", path]), undo: Some(crate::engine::owned(&["true"])) }),
+        _ => None,
+    };
+    let mut v = vec![write];
+    v.extend(new_labeled);
     if ctx.family == Family::Debian && (ctx.have("update-initramfs") || ctx.exists("/usr/sbin/update-initramfs")) {
-        vec![Step::run_undo(&["true"], &["update-initramfs", "-u"]), write, Step::run_undo(&["update-initramfs", "-u"], &["true"])]
-    } else {
-        vec![write]
+        v.insert(0, Step::run_undo(&["true"], &["update-initramfs", "-u"]));
+        v.push(Step::run_undo(&["update-initramfs", "-u"], &["true"]));
     }
+    v
 }
 
 /// The plan that records in mdadm.conf the arrays it doesn't name, so they keep their names at
@@ -1031,13 +1040,14 @@ mod tests {
         let named = fixture("check", Family::Debian, &[("/etc/mdadm/mdadm.conf", &format!("MAILADDR root\n{scan}"))], &[("mdadm --detail --scan", 0, scan)]);
         assert!(conf_plan(&named, &read(&named)).unwrap_err().contains("names every array"));
 
-        let rhel = fixture("check", Family::Rhel, &[], &[("mdadm --detail --scan", 0, scan), ("systemctl is-enabled mdmonitor.service", 0, "enabled\n")]);
+        let rhel = fixture("check", Family::Rhel, &[("/sys/fs/selinux/enforce", "1")], &[("mdadm --detail --scan", 0, scan), ("systemctl is-enabled mdmonitor.service", 0, "enabled\n"), ("restorecon -- /etc/mdadm.conf", 0, "")]);
         let st = read(&rhel);
         assert_eq!((st.conf.as_str(), st.conf_exists), ("/etc/mdadm.conf", false));
         let p = monitor_plan(&rhel, &st).unwrap();
         assert_eq!(p.steps[0], Step::Write { path: "/etc/mdadm.conf".into(), content: format!("# mdadm.conf, written by ctrlpanel (mdadm.conf(5))\n\n# arrays recorded by ctrlpanel (mdadm --detail --scan)\n{scan}"), mode: 0o644 });
-        assert_eq!(p.steps[1], Step::run_undo(&["systemctl", "start", "mdmonitor.service"], &["systemctl", "stop", "mdmonitor.service"]));
-        assert!(matches!(p.steps[2], Step::Check { .. }));
+        assert_eq!(p.steps[1], Step::Run { argv: crate::engine::owned(&["restorecon", "--", "/etc/mdadm.conf"]), undo: Some(crate::engine::owned(&["true"])) }, "a new file gets mdadm_conf_t");
+        assert_eq!(p.steps[2], Step::run_undo(&["systemctl", "start", "mdmonitor.service"], &["systemctl", "stop", "mdmonitor.service"]));
+        assert!(matches!(p.steps[3], Step::Check { .. }));
         assert!(p.after.is_empty());
 
         // Debian without MAILADDR: the monitor would refuse to run
