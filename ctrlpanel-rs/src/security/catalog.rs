@@ -319,19 +319,19 @@ pub fn all() -> Vec<Check> {
             "Port, agent, X11 and socket forwarding turn an SSH login into a tunnel past the firewall; one keyword turns all of them off.")
             .risk("ssh -L/-R/-D tunnels, agent forwarding (ssh -A) and jump-host use (ProxyJump through this host) stop working")
             .single()
-            .refs(r("", "5.1.8", "", "", "", "")),
+            .refs(r("sshd_disable_forwarding", "5.1.8", "", "5.1.8", "5.1.10", "")),
         Check::new("ssh-use-pam", "sshd uses PAM", C::Ssh, High,
             Sshd { key: "UsePAM", want: Eq("yes"), set: "yes" },
             "Without PAM, SSH logins skip account lockout, password expiry, login limits and session logging.")
-            .refs(r("sshd_enable_pam", "5.1.22", "", "", "", "")),
+            .refs(r("sshd_enable_pam", "5.1.22", "UBTU-24-500050", "5.1.22", "5.1.22", "RHEL-09-255050")),
         Check::new("ssh-access-list", "SSH limited to listed users or groups", C::Ssh, Medium,
             Custom { detect: crate::security::pro::ssh_access_detect, fix: None },
             "An allow list means a service or forgotten account with a weak password still can't log in over the network.")
-            .refs(r("sshd_limit_user_access", "5.1.4", "", "", "", "")),
+            .refs(r("sshd_limit_user_access", "5.1.4", "", "5.1.4", "5.1.7", "")),
         Check::new("ssh-banner", "SSH shows a warning banner", C::Ssh, Low,
             Custom { detect: crate::security::pro::ssh_banner_detect, fix: Some(crate::security::pro::ssh_banner_fix) },
             "A notice before login that access is authorized and monitored; many jurisdictions and policies need it to act on misuse.")
-            .refs(r("sshd_enable_warning_banner_net", "5.1.5", "", "", "", "RHEL-09-255025")),
+            .refs(r("sshd_enable_warning_banner_net", "5.1.5", "", "5.1.5", "5.1.8", "RHEL-09-255025")),
         Check::new("ssh-config-perms", "sshd configuration readable by root only", C::Ssh, Medium,
             Files { paths: &["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*.conf"], max: 0o600, groups: &["root"] },
             "The config reveals which users and methods are allowed; only root needs to read or change it.")
@@ -374,7 +374,7 @@ pub fn all() -> Vec<Check> {
             "Scheduled jobs are a common way to keep a foothold; allow files make every user who may schedule one a deliberate choice.")
             .risk("users not in /etc/cron.allow can no longer edit their crontab (the fix lists everyone who has one now)")
             .single()
-            .refs(r("", "2.4.1.8, 2.4.2.1", "", "", "", "")),
+            .refs(r("file_cron_allow_exists, file_at_allow_exists", "2.4.1.8, 2.4.2.1", "", "2.4.1.8, 2.4.2.1", "2.4.1.8", "")),
         Check::new("files-world-writable", "No world-writable files", C::Files, Medium,
             Custom { detect: ww_files_detect, fix: Some(ww_files_fix) },
             "Any user can change a world-writable file; if root ever reads or runs it, that is a privilege escalation.")
@@ -412,7 +412,7 @@ pub fn all() -> Vec<Check> {
             "The Bluetooth stack parses radio traffic from anyone in range (BlueBorne, BleedingTooth); a machine with no controller gains nothing from it being able to start.")
             .risk("a Bluetooth adapter plugged in later won't work until the module is unblocked and bluetooth.service unmasked")
             .single()
-            .refs(r("kernel_module_bluetooth_disabled, service_bluetooth_disabled", "3.1.3", "", "", "", "RHEL-09-291035")),
+            .refs(r("kernel_module_bluetooth_disabled, service_bluetooth_disabled", "3.1.3", "", "3.1.3", "3.1.3", "RHEL-09-291035")),
         Check::new("dev-usbguard", "USB devices allow-listed (USBGuard)", C::Modules, Medium,
             Custom { detect: crate::security::pro::usbguard_detect, fix: Some(crate::security::pro::usbguard_fix) },
             "A USB device can pose as a keyboard and type commands, or as a network card and take over traffic; USBGuard admits only known devices.")
@@ -561,11 +561,11 @@ pub fn all() -> Vec<Check> {
         Check::new("sudo-auth-required", "sudo always asks for a password", C::Accounts, High,
             Custom { detect: crate::security::pro::sudo_auth_detect, fix: None },
             "A NOPASSWD rule makes the account's session as good as root: malware running as that user escalates with no prompt.")
-            .refs(r("sudo_remove_nopasswd, sudo_remove_no_authenticate", "5.2.4, 5.2.5", "UBTU-24-300020, UBTU-24-300021", "", "", "")),
+            .refs(r("sudo_require_authentication (CIS Ubuntu, Debian), sudo_remove_nopasswd (CIS RHEL 9), sudo_remove_no_authenticate", "5.2.4, 5.2.5", "UBTU-24-300020, UBTU-24-300021", "5.2.4, 5.2.5", "5.2.4, 5.2.5", "RHEL-09-611085")),
         Check::new("sudo-timeout", "sudo asks again after 15 minutes", C::Accounts, Low,
             Custom { detect: crate::security::pro::sudo_timeout_detect, fix: Some(crate::security::pro::sudo_timeout_fix) },
             "A long or endless sudo timestamp lets anything that reaches the terminal later run commands as root without a password.")
-            .refs(r("sudo_require_reauthentication", "5.2.6", "", "", "", "")),
+            .refs(r("sudo_require_reauthentication", "5.2.6", "", "5.2.6", "5.2.6", "")),
         Check::new("su-restricted", "su only for root (pam_wheel and an empty group)", C::Accounts, Medium,
             Custom { detect: crate::security::pro::su_detect, fix: Some(crate::security::pro::su_fix) },
             "su with someone else's password leaves no record of who did what; limited to an empty group, people use sudo, which logs each command.")
@@ -600,7 +600,7 @@ pub fn all() -> Vec<Check> {
             "/var/tmp is world-writable and survives reboots: a place to stage tools and setuid binaries unless its mount forbids them.")
             .risk("installers and build tools that run scripts from /var/tmp fail with noexec")
             .single()
-            .refs(r("partition_for_var_tmp, mount_option_var_tmp_nodev, mount_option_var_tmp_nosuid, mount_option_var_tmp_noexec", "1.1.2.7", "", "", "", "RHEL-09-231045-RHEL-09-231185")),
+            .refs(r("partition_for_var_tmp, mount_option_var_tmp_nodev, mount_option_var_tmp_nosuid, mount_option_var_tmp_noexec", "1.1.2.5.1-1.1.2.5.4", "", "1.1.2.5.1-1.1.2.5.4", "1.1.2.5.1-1.1.2.5.4", "RHEL-09-231045-RHEL-09-231185")),
         Check::new("mnt-home", "/home mounted nodev,nosuid", C::Mounts, Medium,
             Custom { detect: crate::security::pro::home_detect, fix: Some(crate::security::pro::home_fix) },
             "Users can write to /home, so device files and setuid programs there must be ignored.")
@@ -608,7 +608,7 @@ pub fn all() -> Vec<Check> {
         Check::new("mnt-var-log", "/var, /var/log and /var/log/audit with restrictive options", C::Mounts, Low,
             Custom { detect: crate::security::pro::var_log_detect, fix: Some(crate::security::pro::var_log_fix) },
             "Separate log file systems keep a log flood from filling the root disk, and nodev,nosuid (noexec for logs) stop them being used to run code.")
-            .refs(r("mount_option_var_nodev, mount_option_var_nosuid, mount_option_var_log_*, mount_option_var_log_audit_*", "1.1.2.4-1.1.2.6", "", "", "", "RHEL-09-231045-RHEL-09-231185")),
+            .refs(r("mount_option_var_nodev, mount_option_var_nosuid, mount_option_var_log_*, mount_option_var_log_audit_*", "1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4", "", "1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4", "1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4", "RHEL-09-231045-RHEL-09-231185")),
         // ------------------------------------------------------------------ boot
         Check::new("boot-grub-password", "Boot loader password", C::Boot, High,
             Custom { detect: grub_pw_detect, fix: None },
@@ -634,6 +634,55 @@ pub fn all() -> Vec<Check> {
             .risk("old clients and servers that only speak SHA-1 or small keys can no longer connect")
             .only(RHEL)
             .refs(r("configure_custom_crypto_policy_cis", "", "", "", "1.6.1", "")),
+        // ------------------------------------------------------------------ from the CIS and STIG gap analysis (security::extra)
+        Check::new("upd-pkg-signatures", "Packages are checked against their signing keys", C::Updates, High,
+            Custom { detect: crate::security::extra::pkg_signatures_detect, fix: None },
+            "A repository or setting that accepts unsigned packages (dnf gpgcheck=0, apt [trusted=yes] or AllowUnauthenticated, pacman SigLevel Never or Optional) lets anyone on the path, or a compromised mirror, install code as root.")
+            .refs(r("ensure_gpgcheck_globally_activated, ensure_gpgcheck_never_disabled, enable_gpgcheck_for_all_repositories, ensure_gpgcheck_local_packages, apt_conf_disallow_unauthenticated", "", "UBTU-24-300001", "", "1.2.1.2", "RHEL-09-214015, RHEL-09-214020, RHEL-09-214025").also("ATT&CK T1195.002; dnf.conf(5); sources.list(5); apt.conf(5); pacman.conf(5)")),
+        Check::new("ssh-keys-audit", "No SSH keys on system or no-login accounts", C::Ssh, High,
+            Custom { detect: crate::security::extra::ssh_keys_detect, fix: None },
+            "A key on a system account or one with nologin still opens tunnels (ssh -N) unless restrict or a forced command limits it; intruders plant keys where nobody looks (Outlaw/Dota3 adds its own). Also flags authorized_keys2, environment= options, and an AuthorizedKeysCommand others can replace.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand; sshd(8) AUTHORIZED_KEYS FILE FORMAT")),
+        Check::new("acct-root-path", "root's PATH holds only root's directories", C::Accounts, High,
+            Custom { detect: crate::security::extra::root_path_detect, fix: None },
+            "A directory in root's PATH that another user can write (or the current directory, an empty entry) lets them plant a program root runs by name.")
+            .refs(r("accounts_root_path_dirs_no_write, root_path_no_dot, root_path_all_dirs", "5.4.2.5", "", "5.4.2.5", "5.4.2.5", "").also("ATT&CK T1574.007")),
+        Check::new("acct-password-hashes", "Password hashes strong and only in /etc/shadow", C::Accounts, High,
+            Custom { detect: crate::security::extra::password_hashes_detect, fix: None },
+            "A hash in /etc/passwd is readable by every user; MD5 and DES crypt hashes fall to a GPU quickly. New passwords should get yescrypt or SHA-512 (ENCRYPT_METHOD).")
+            .refs(r("accounts_password_all_shadowed, set_password_hashing_algorithm_logindefs, accounts_password_all_shadowed_sha512", "7.2.1, 5.4.1.4", "UBTU-24-400400", "7.2.1, 5.4.1.4", "7.2.1, 5.4.1.4", "RHEL-09-671015, RHEL-09-611140").also("ATT&CK T1003.008, T1110.002; crypt(5)")),
+        Check::new("acct-trust-files", "No .rhosts, .shosts, hosts.equiv or piped .forward", C::Accounts, Medium,
+            Custom { detect: crate::security::extra::trust_files_detect, fix: None },
+            "The rsh-era trust files let hosts in without a password wherever rsh or host-based SSH is on; a .netrc keeps passwords in a file; a .forward with a pipe runs a program on every mail.")
+            .refs(r("no_rsh_trust_files, no_forward_files, no_netrc_files, no_host_based_files, no_user_host_based_files", "7.2.10", "", "7.2.10", "7.2.9", "RHEL-09-252070, RHEL-09-252075").also("ATT&CK T1552.001")),
+        Check::new("acct-unique-ids", "Every UID, GID and name used once; GID 0 only root's", C::Accounts, Medium,
+            Custom { detect: crate::security::extra::unique_ids_detect, fix: None },
+            "Two accounts with one UID are the same user to the kernel (a second UID 0 is a second root); a group with GID 0 or an account whose primary group is 0 shares root's group files.")
+            .refs(r("account_unique_id, group_unique_id, account_unique_name, group_unique_name, accounts_root_gid_zero, groups_no_zero_gid_except_root", "5.4.2.2-5.4.2.3, 7.2.5-7.2.8", "", "5.4.2.2-5.4.2.3, 7.2.5-7.2.8", "5.4.2.2-5.4.2.3, 7.2.4-7.2.7", "RHEL-09-411030, RHEL-09-411110").also("ATT&CK T1136.001")),
+        Check::new("ctr-api-exposed", "Container engine APIs are root's only", C::Services, High,
+            Custom { detect: crate::security::extra::container_api_detect, fix: None },
+            "Docker's API on TCP without TLS verification is root on the host for anyone who reaches the port: Kinsing, TeamTNT, WatchDog and Commando Cat scan for it. A Docker, containerd or Podman socket others can write is the same for local users.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1610, T1611, T1133; dockerd(8) --tlsverify; CrowdStrike, Trend Micro (Commando Cat), Akamai")),
+        Check::new("kernel-userns", "Unprivileged user namespaces restricted", C::Kernel, Medium,
+            Custom { detect: crate::security::extra::userns_detect, fix: None },
+            "User namespaces give any user CAP_NET_ADMIN and friends inside them, which opens kernel code such as nf_tables: CVE-2024-1086 (in CISA's KEV, used by ransomware) needs exactly that. Restricting them breaks rootless containers, Flatpak and browser sandboxes, so it is a warning to decide on.")
+            .refs(r("sysctl_user_max_user_namespaces_no_remediation", "", "", "", "", "RHEL-09-213105").also("KSPP; ATT&CK T1068; Ubuntu apparmor_restrict_unprivileged_userns")),
+        Check::new("kernel-cpu-mitigations", "CPU vulnerabilities mitigated, none turned off", C::Kernel, Medium,
+            Custom { detect: crate::security::extra::cpu_mitigations_detect, fix: None },
+            "The kernel lists every CPU flaw it knows in /sys/devices/system/cpu/vulnerabilities with its state; \"Vulnerable\" means no mitigation is active, and mitigations=off or nopti on the command line turn them off on purpose.")
+            .refs(r("grub2_pti_argument", "", "", "", "", "RHEL-09-212050").also("KSPP; Documentation/admin-guide/hw-vuln")),
+        Check::new("kernel-usermode-helpers", "The programs the kernel runs as root are root's", C::Kernel, High,
+            Custom { detect: crate::security::extra::usermode_helpers_detect, fix: None },
+            "The kernel runs core_pattern's pipe target on every crash, the hotplug helper on every device event and poweroff_cmd at shutdown, as root. One that another user can replace, or that doesn't exist where they could create it, is root for them; a hotplug helper is a leftover where systemd-udevd handles events.")
+            .refs(r("sysctl_kernel_core_pattern", "", "", "", "", "RHEL-09-213040").also("ATT&CK T1611; core(5); Documentation/admin-guide/sysctl/kernel.rst")),
+        Check::new("boot-secure-boot", "Secure Boot on (UEFI)", C::Boot, Medium,
+            Custom { detect: crate::security::extra::secure_boot_detect, fix: None },
+            "With Secure Boot off, code that runs before the kernel (a bootkit such as ESET's Bootkitty, a patched kernel or initramfs) is never checked; shim's --disable-validation turns the check off while the firmware still says on.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1542.003; UEFI spec (SecureBoot variable); mokutil(1)")),
+        Check::new("boot-rescue-auth", "Rescue modes ask for root's password; no debug shell", C::Boot, Medium,
+            Custom { detect: crate::security::extra::rescue_auth_detect, fix: None },
+            "Emergency and rescue modes are a root shell: they must go through sulogin. debug-shell.service, systemd.debug_shell or init=/bin/sh give one with no password at all; Ctrl-Alt-Del on a server's console reboots it.")
+            .refs(r("require_emergency_target_auth, require_singleuser_auth, service_debug-shell_disabled, disable_ctrlaltdel_reboot", "", "UBTU-24-300026", "", "", "RHEL-09-611195, RHEL-09-611200, RHEL-09-211055, RHEL-09-211050").also("systemd-sulogin-shell(8); systemd-debug-generator(8)")),
         // ------------------------------------------------------------------ integrity
         Check::new("int-aide", "File integrity checking (AIDE)", C::Integrity, High,
             Custom { detect: crate::security::pro::aide_detect, fix: Some(crate::security::pro::aide_fix) },

@@ -22,6 +22,8 @@ pub mod checks;
 /// The checks added from the professional-practice research: PAM lockout and password
 /// quality, file integrity, auditd settings, more mounts, cron access, sudo and su, USBGuard.
 pub mod pro;
+// Checks from the CIS and STIG gap analysis, and from how intruders persist on Linux.
+pub mod extra;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

@@ -34,7 +34,7 @@ terminal escape sequences before it is drawn.
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
-| 0 | Security | 133 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
+| 0 | Security | 145 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
@@ -961,10 +961,10 @@ Details that matter:
 | `ssh-max-sessions` | At most 10 sessions per connection | medium | auto | 5.1.17 |  | 5.1.17 | 5.1.18 |  |  |
 | `ssh-gssapi` | GSSAPI authentication off | medium | auto | 5.1.9 |  | 5.1.9 | 5.1.11 | RHEL-09-255135 |  |
 | `ssh-user-env` | Users can't set environment variables for sshd | medium | auto | 5.1.21 | UBTU-24-300031 | 5.1.21 | 5.1.21 | RHEL-09-255085 |  |
-| `ssh-disable-forwarding` | SSH forwarding off (DisableForwarding) | medium | auto, single | 5.1.8 |  |  |  |  |  |
-| `ssh-use-pam` | sshd uses PAM | high | auto | 5.1.22 |  |  |  |  |  |
-| `ssh-access-list` | SSH limited to listed users or groups | medium | guidance | 5.1.4 |  |  |  |  |  |
-| `ssh-banner` | SSH shows a warning banner | low | auto | 5.1.5 |  |  |  | RHEL-09-255025 |  |
+| `ssh-disable-forwarding` | SSH forwarding off (DisableForwarding) | medium | auto, single | 5.1.8 |  | 5.1.8 | 5.1.10 |  |  |
+| `ssh-use-pam` | sshd uses PAM | high | auto | 5.1.22 | UBTU-24-500050 | 5.1.22 | 5.1.22 | RHEL-09-255050 |  |
+| `ssh-access-list` | SSH limited to listed users or groups | medium | guidance | 5.1.4 |  | 5.1.4 | 5.1.7 |  |  |
+| `ssh-banner` | SSH shows a warning banner | low | auto | 5.1.5 |  | 5.1.5 | 5.1.8 | RHEL-09-255025 |  |
 | `ssh-config-perms` | sshd configuration readable by root only | medium | auto | 5.1.1 |  | 5.1.1 | 5.1.1 | RHEL-09-255115 |  |
 | `ssh-hostkey-private` | SSH host private keys readable by root only | medium | auto | 5.1.2 |  | 5.1.2 | 5.1.2 | RHEL-09-255120 |  |
 | `ssh-hostkey-public` | SSH host public keys not writable by others | medium | auto | 5.1.3 |  | 5.1.3 | 5.1.3 | RHEL-09-255125 |  |
@@ -979,7 +979,7 @@ Details that matter:
 | `files-gshadow` | /etc/gshadow permissions | medium | auto | 7.1.7 |  | 7.1.7 | 7.1.7 | RHEL-09-232065 |  |
 | `files-crontab` | /etc/crontab readable by root only | medium | auto | 2.4.1.2 |  | 2.4.1.2 | 2.4.1.2 |  |  |
 | `files-cron-dirs` | cron directories accessible by root only | medium | auto | 2.4.1.3-2.4.1.7 |  | 2.4.1.3-2.4.1.7 | 2.4.1.3-2.4.1.7 |  |  |
-| `files-cron-allow` | cron and at limited to listed users | medium | auto, single | 2.4.1.8, 2.4.2.1 |  |  |  |  |  |
+| `files-cron-allow` | cron and at limited to listed users | medium | auto, single | 2.4.1.8, 2.4.2.1 |  | 2.4.1.8, 2.4.2.1 | 2.4.1.8 |  |  |
 | `files-world-writable` | No world-writable files | medium | auto, single | 7.1.11 |  | 7.1.11 | 7.1.11 |  |  |
 | `files-sticky` | World-writable directories have the sticky bit | medium | auto |  | UBTU-24-600150 |  | 7.1.11 | RHEL-09-232245 |  |
 | `files-suid` | Setuid and setgid programs (inventory) | low | guidance |  |  |  |  |  |  |
@@ -991,7 +991,7 @@ Details that matter:
 | `mod-legacy-fs` | Block unneeded filesystem modules | low | auto | 1.1.1.1-1.1.1.5 |  | 1.1.1.1-1.1.1.5 | 1.1.1.1-1.1.1.5 | RHEL-09-231195 |  |
 | `mod-udf` | Block the udf filesystem module | low | auto | 1.1.1.8 |  | 1.1.1.8 | 1.1.1.7 |  |  |
 | `mod-usb-storage` | Block USB storage | medium | auto, single | 1.1.1.9 | UBTU-24-300039 | 1.1.1.9 | 1.1.1.8 | RHEL-09-291010 |  |
-| `dev-bluetooth` | Bluetooth off where there is no controller | medium | auto, single | 3.1.3 |  |  |  | RHEL-09-291035 |  |
+| `dev-bluetooth` | Bluetooth off where there is no controller | medium | auto, single | 3.1.3 |  | 3.1.3 | 3.1.3 | RHEL-09-291035 |  |
 | `dev-usbguard` | USB devices allow-listed (USBGuard) | medium | auto, single |  |  |  |  | RHEL-09-291015, RHEL-09-291020, RHEL-09-291025, RHEL-09-291030 |  |
 | `mod-net-protocols` | Block rare network protocols (DCCP, SCTP, RDS, TIPC) | medium | auto | 3.2.1-3.2.4 |  | 3.2.1-3.2.4 | 3.2.1-3.2.4 | RHEL-09-213060, RHEL-09-213065 |  |
 | `mod-autoload-helper` | Module autoloading runs the real modprobe | high | guidance |  |  |  |  |  | Documentation/admin-guide/sysctl/kernel.rst (modprobe); ATT&CK T1547.006 |
@@ -1038,8 +1038,8 @@ Details that matter:
 | `acct-umask` | Default umask 027 | medium | auto | 5.4.3.3 | UBTU-24-300030 | 5.4.3.3 | 5.4.3.3 | RHEL-09-412065 |  |
 | `acct-faillock` | Failed logins lock the account (pam_faillock) | high | auto, single | 5.3.2.2, 5.3.3.1.1-5.3.3.1.3 | UBTU-24-200610 |  |  | RHEL-09-411075, RHEL-09-411080, RHEL-09-411085, RHEL-09-411090 |  |
 | `acct-pwquality` | Password quality, history, no empty passwords | high | auto | 5.3.3.2.x, 5.3.3.3.x, 5.3.3.4.1 |  |  |  | RHEL-09-611010-RHEL-09-611130 |  |
-| `sudo-auth-required` | sudo always asks for a password | high | guidance | 5.2.4, 5.2.5 | UBTU-24-300020, UBTU-24-300021 |  |  |  |  |
-| `sudo-timeout` | sudo asks again after 15 minutes | low | auto | 5.2.6 |  |  |  |  |  |
+| `sudo-auth-required` | sudo always asks for a password | high | guidance | 5.2.4, 5.2.5 | UBTU-24-300020, UBTU-24-300021 | 5.2.4, 5.2.5 | 5.2.4, 5.2.5 | RHEL-09-611085 |  |
+| `sudo-timeout` | sudo asks again after 15 minutes | low | auto | 5.2.6 |  | 5.2.6 | 5.2.6 |  |  |
 | `su-restricted` | su only for root (pam_wheel and an empty group) | medium | auto, single | 5.2.7 |  |  |  |  |  |
 | `acct-tmout` | Idle shells time out after 15 minutes | medium | auto, single | 5.4.3.2 | UBTU-24-200060 | 5.4.3.2 | 5.4.3.2 | RHEL-09-412035 |  |
 | `acct-system-shells` | System accounts can't log in | medium | auto, single | 5.4.2.7 |  | 5.4.2.7 | 5.4.2.7 | RHEL-09-411035 |  |
@@ -1050,9 +1050,9 @@ Details that matter:
 |---|---|---|---|---|---|---|---|---|---|
 | `mnt-tmp` | /tmp is a separate nodev,nosuid,noexec mount | medium | guidance | 1.1.2.1.1-1.1.2.1.4 |  | 1.1.2.1.1-1.1.2.1.4 | 1.1.2.1.1-1.1.2.1.4 | RHEL-09-231015, RHEL-09-231125, RHEL-09-231135, RHEL-09-231130 |  |
 | `mnt-dev-shm` | /dev/shm mounted nodev,nosuid,noexec | medium | auto, single | 1.1.2.2.2-1.1.2.2.4 |  | 1.1.2.2.2-1.1.2.2.4 | 1.1.2.2.2-1.1.2.2.4 | RHEL-09-231110, RHEL-09-231120, RHEL-09-231115 |  |
-| `mnt-var-tmp` | /var/tmp mounted nodev,nosuid,noexec | medium | auto, single | 1.1.2.7 |  |  |  | RHEL-09-231045-RHEL-09-231185 |  |
+| `mnt-var-tmp` | /var/tmp mounted nodev,nosuid,noexec | medium | auto, single | 1.1.2.5.1-1.1.2.5.4 |  | 1.1.2.5.1-1.1.2.5.4 | 1.1.2.5.1-1.1.2.5.4 | RHEL-09-231045-RHEL-09-231185 |  |
 | `mnt-home` | /home mounted nodev,nosuid | medium | auto | 1.1.2.3 |  |  |  | RHEL-09-231045-RHEL-09-231185 |  |
-| `mnt-var-log` | /var, /var/log and /var/log/audit with restrictive options | low | auto | 1.1.2.4-1.1.2.6 |  |  |  | RHEL-09-231045-RHEL-09-231185 |  |
+| `mnt-var-log` | /var, /var/log and /var/log/audit with restrictive options | low | auto | 1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4 |  | 1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4 | 1.1.2.4.2-1.1.2.4.3, 1.1.2.6.2-1.1.2.6.4, 1.1.2.7.2-1.1.2.7.4 | RHEL-09-231045-RHEL-09-231185 |  |
 
 #### Boot
 
@@ -1068,6 +1068,43 @@ Details that matter:
 | `upd-auto` | Security updates install automatically | medium | auto |  |  |  |  |  |  |
 | `upd-pending-security` | No pending security updates | high | auto |  |  |  |  |  |  |
 | `upd-crypto-policy` | System-wide crypto policy isn't LEGACY | medium | auto |  |  |  | 1.6.1 |  |  |
+| `upd-pkg-signatures` | Packages are checked against their signing keys | high | guidance |  | UBTU-24-300001 |  | 1.2.1.2 | RHEL-09-214015, RHEL-09-214020, RHEL-09-214025 | ATT&CK T1195.002; dnf.conf(5); sources.list(5); apt.conf(5); pacman.conf(5) |
+
+#### SSH server
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `ssh-keys-audit` | No SSH keys on system or no-login accounts | high | guidance |  |  |  |  |  | ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand; sshd(8) AUTHORIZED_KEYS FILE FORMAT |
+
+#### Accounts and login
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `acct-root-path` | root's PATH holds only root's directories | high | guidance | 5.4.2.5 |  | 5.4.2.5 | 5.4.2.5 |  | ATT&CK T1574.007 |
+| `acct-password-hashes` | Password hashes strong and only in /etc/shadow | high | guidance | 7.2.1, 5.4.1.4 | UBTU-24-400400 | 7.2.1, 5.4.1.4 | 7.2.1, 5.4.1.4 | RHEL-09-671015, RHEL-09-611140 | ATT&CK T1003.008, T1110.002; crypt(5) |
+| `acct-trust-files` | No .rhosts, .shosts, hosts.equiv or piped .forward | medium | guidance | 7.2.10 |  | 7.2.10 | 7.2.9 | RHEL-09-252070, RHEL-09-252075 | ATT&CK T1552.001 |
+| `acct-unique-ids` | Every UID, GID and name used once; GID 0 only root's | medium | guidance | 5.4.2.2-5.4.2.3, 7.2.5-7.2.8 |  | 5.4.2.2-5.4.2.3, 7.2.5-7.2.8 | 5.4.2.2-5.4.2.3, 7.2.4-7.2.7 | RHEL-09-411030, RHEL-09-411110 | ATT&CK T1136.001 |
+
+#### Services
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `ctr-api-exposed` | Container engine APIs are root's only | high | guidance |  |  |  |  |  | ATT&CK T1610, T1611, T1133; dockerd(8) --tlsverify; CrowdStrike, Trend Micro (Commando Cat), Akamai |
+
+#### Kernel
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `kernel-userns` | Unprivileged user namespaces restricted | medium | guidance |  |  |  |  | RHEL-09-213105 | KSPP; ATT&CK T1068; Ubuntu apparmor_restrict_unprivileged_userns |
+| `kernel-cpu-mitigations` | CPU vulnerabilities mitigated, none turned off | medium | guidance |  |  |  |  | RHEL-09-212050 | KSPP; Documentation/admin-guide/hw-vuln |
+| `kernel-usermode-helpers` | The programs the kernel runs as root are root's | high | guidance |  |  |  |  | RHEL-09-213040 | ATT&CK T1611; core(5); Documentation/admin-guide/sysctl/kernel.rst |
+
+#### Boot
+
+| ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
+|---|---|---|---|---|---|---|---|---|---|
+| `boot-secure-boot` | Secure Boot on (UEFI) | medium | guidance |  |  |  |  |  | ATT&CK T1542.003; UEFI spec (SecureBoot variable); mokutil(1) |
+| `boot-rescue-auth` | Rescue modes ask for root's password; no debug shell | medium | guidance |  | UBTU-24-300026 |  |  | RHEL-09-611195, RHEL-09-611200, RHEL-09-211055, RHEL-09-211050 | systemd-sulogin-shell(8); systemd-debug-generator(8) |
 
 #### File integrity, loader and rootkit indicators
 
@@ -1089,7 +1126,7 @@ Details that matter:
 | `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
 | `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 
-133 checks.
+145 checks.
 
 ## Clean-up tasks
 
