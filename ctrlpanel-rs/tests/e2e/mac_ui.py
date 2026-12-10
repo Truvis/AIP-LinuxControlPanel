@@ -85,7 +85,8 @@ if selinux:
     key("x", 1.5)
     check("  x on one of the policy's is refused", "ctrlpanel takes back only its own" in text())
     key("M", 1)
-    check("M: the policy modules (semodule takes a while)", wait_for("SELinux policy modules", "games", t=180))
+    # sorted by priority, then name: the local (400) ones first, games further down
+    check("M: the policy modules (semodule takes a while)", wait_for("SELinux policy modules", "PRIORITY", "enabled", t=180))
     filt("games")
     key("\r", 2)
     check("  Enter on games previews disabling it", "SELinux: disable module games" in text() and "semodule -d games" in text())
@@ -99,7 +100,7 @@ if selinux:
     check("  Enter: the lsm= form, prefilled with the active order", "LSM order (lsm=)" in text() and "selinux" in text())
     key("\x1b", 0.8)
     key("P", 1)
-    check("P: the port labels", wait_for("SELinux port labels", "http_port_t", t=120))
+    check("P: the port labels", wait_for("SELinux port labels", "PROTO", "tcp", t=120))
     key("P", 1)
     check("P again: back to the booleans", wait_for("booleans", "Enter or space"))
 else:
