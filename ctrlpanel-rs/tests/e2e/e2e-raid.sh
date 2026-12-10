@@ -46,9 +46,13 @@ for md in /sys/block/md*; do
     for d in $D; do [ -d "$md/md/dev-$d" ] && mdadm --stop /dev/$(basename "$md") >/dev/null 2>&1; done
 done
 for d in $D; do mdadm --zero-superblock /dev/$d >/dev/null 2>&1; wipefs -qa /dev/$d; done
-CONF=/etc/mdadm/mdadm.conf
-[ -e /etc/mdadm.conf ] && CONF=/etc/mdadm.conf
-cp "$CONF" /tmp/mdadm.conf.orig 2>/dev/null || : >/tmp/mdadm.conf.orig
+# the file mdadm reads: /etc/mdadm.conf, else /etc/mdadm/mdadm.conf; where neither exists (the
+# RHEL family ships none), the one the family's package uses
+if [ -e /etc/mdadm.conf ]; then CONF=/etc/mdadm.conf; elif [ -e /etc/mdadm/mdadm.conf ] || [ -e /etc/debian_version ]; then CONF=/etc/mdadm/mdadm.conf; else CONF=/etc/mdadm.conf; fi
+rm -f /tmp/mdadm.conf.orig
+[ -e "$CONF" ] && cp "$CONF" /tmp/mdadm.conf.orig
+# the configuration is as it was: the same bytes, or still absent
+conf_same() { if [ -e /tmp/mdadm.conf.orig ]; then cmp -s "$CONF" /tmp/mdadm.conf.orig; else [ ! -e "$CONF" ]; fi; }
 echo "  test disks: $D1 $D2 $D3 $D4; $CONF"
 check "no array: ctrlpanel raid says so" sh -c "'$CP' raid | grep -q 'no software RAID'"
 check "no array: stor-md-health doesn't apply" is stor-md-health na
@@ -77,7 +81,7 @@ if [ -x /usr/sbin/update-initramfs ]; then
 fi
 check "a second run has nothing to add" sh -c "! '$CP' raid conf --yes >/tmp/c2.out 2>&1 && grep -q 'names every array' /tmp/c2.out"
 back
-check "rollback: $CONF as it was" cmp -s "$CONF" /tmp/mdadm.conf.orig
+check "rollback: $CONF as it was" conf_same
 check "stor-md-conf warns again" is stor-md-conf warn
 
 section "a check started, stopped, and both rolled back"
@@ -131,9 +135,14 @@ sleep 1
 check "stopped: the check fails" is stor-md-monitor fail
 "$CP" raid monitor --yes >/tmp/m.out 2>&1
 check "raid monitor starts it" systemctl is-active --quiet mdmonitor.service
+if [ ! -e /tmp/mdadm.conf.orig ]; then
+    check "  writing $CONF first, which its unit waits for" grep -q "UUID=$U" "$CONF"
+    command -v getenforce >/dev/null && echo "  note  $(ls -Z $CONF 2>/dev/null) ($(getenforce))"
+fi
 check "the check no longer fails" isnt stor-md-monitor fail
 back
 check "rolling it back stops it again" sh -c "! systemctl is-active --quiet mdmonitor.service"
+check "  and $CONF is as it was" conf_same
 if [ "$CONF" = /etc/mdadm/mdadm.conf ]; then
     # Debian's monitor runs without --syslog: without MAILADDR or PROGRAM mdadm won't monitor
     cp "$CONF" /tmp/conf.keep
@@ -172,7 +181,7 @@ fi
 section "clean up"
 mdadm --stop /dev/md0 >/dev/null 2>&1
 for d in $D; do mdadm --zero-superblock /dev/$d >/dev/null 2>&1; wipefs -qa /dev/$d; done
-cp /tmp/mdadm.conf.orig "$CONF" 2>/dev/null
+if [ -e /tmp/mdadm.conf.orig ]; then cp /tmp/mdadm.conf.orig "$CONF"; else rm -f "$CONF"; fi
 check "no md array left on the test disks" sh -c "! grep -q '^md0 ' /proc/mdstat"
 
 echo
