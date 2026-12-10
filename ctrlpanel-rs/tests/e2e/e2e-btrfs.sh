@@ -90,10 +90,10 @@ check "the scrub finished and repaired from the good copy" sh -c "btrfs scrub st
 check "corruption errors recorded on $D2" sh -c "btrfs device stats /mnt/b | grep -E '\\[/dev/$D2\\].corruption_errs +[1-9]'"
 check "stor-btrfs-errors warns (repaired corruption, no failing disk)" is stor-btrfs-errors warn
 check "Troubleshooting names it" sh -c "'$CP' troubleshoot 1 --json 2>/dev/null | grep -q 'btrfs e2e (/mnt/b): /dev/$D2: corruption_errs'"
-check "scrubbed now: /mnt/b drops out of stor-btrfs-scrub" sh -c "! '$CP' audit --json | python3 -c \"import json,sys; c=next(c for c in json.load(sys.stdin)['checks'] if c['id']=='stor-btrfs-scrub'); sys.exit(any('/mnt/b' in i for i in c.get('items', [])))\""
+check "scrubbed now: /mnt/b drops out of stor-btrfs-scrub" sh -c "'$CP' audit --json | python3 -c \"import json,sys; c=next(c for c in json.load(sys.stdin)['checks'] if c['id']=='stor-btrfs-scrub'); sys.exit(any('/mnt/b' in i for i in c.get('items', [])))\""
 "$CP" btrfs reset /mnt/b --yes >/tmp/r.out 2>&1
 check "the reset's preview listed the counts" grep -q 'corruption_errs' /tmp/r.out
-check "btrfs reset zeroes the counters" sh -c "[ \"\$(counters /mnt/b)\" = 0 ]"
+check "btrfs reset zeroes the counters" test "$(counters /mnt/b)" = 0
 check "stor-btrfs-errors passes" is stor-btrfs-errors pass
 check "a second reset is refused (all zero)" sh -c "! '$CP' btrfs reset /mnt/b --yes >/tmp/r2.out 2>&1 && grep -q 'all zero' /tmp/r2.out"
 
