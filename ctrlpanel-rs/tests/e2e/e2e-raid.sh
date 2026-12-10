@@ -63,12 +63,17 @@ check "stor-md-health passes" is stor-md-health pass
 check "stor-md-conf warns: mdadm.conf doesn't name md0" is stor-md-conf warn
 
 section "mdadm.conf (raid conf)"
+INITRD=/boot/initrd.img-$(uname -r)
+t0=$(stat -c %Y "$INITRD" 2>/dev/null || echo 0)
+sleep 1
 "$CP" raid conf --yes >/tmp/c.out 2>&1
 U=$(mdadm --detail --export /dev/md0 | sed -n 's/^MD_UUID=//p')
 check "its ARRAY line is in $CONF" grep -q "UUID=$U" "$CONF"
 check "stor-md-conf passes" is stor-md-conf pass
 if [ -x /usr/sbin/update-initramfs ]; then
-    check "the initramfs was rebuilt after it" grep -q 'update-initramfs' /tmp/c.out
+    check "the initramfs was rebuilt after it" sh -c "[ \"\$(stat -c %Y $INITRD)\" -gt $t0 ]"
+    check "  and carries the new mdadm.conf" sh -c "lsinitramfs $INITRD 2>/dev/null | grep -q 'etc/mdadm/mdadm.conf' && unmkinitramfs $INITRD /tmp/ird >/dev/null 2>&1; grep -rqs 'UUID=$U' /tmp/ird/etc/mdadm/mdadm.conf /tmp/ird/main/etc/mdadm/mdadm.conf"
+    rm -rf /tmp/ird
 fi
 check "a second run has nothing to add" sh -c "! '$CP' raid conf --yes >/tmp/c2.out 2>&1 && grep -q 'names every array' /tmp/c2.out"
 back

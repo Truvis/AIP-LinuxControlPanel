@@ -631,6 +631,18 @@ pub fn conf_with(text: &str, scan: &str, arrays: &[&Array], family: Family) -> S
     out
 }
 
+/// `write` (mdadm.conf), wrapped on Debian's family in `update-initramfs -u` after it and, for a
+/// rollback, before it (a no-op forward whose undo runs once the file is back): the initramfs
+/// carries a copy of mdadm.conf (Debian's initramfs-tools hook). Steps rather than `Plan::after`,
+/// for their longer timeout: a rebuild takes minutes on slow machines.
+fn with_initramfs(ctx: &Ctx, write: Step) -> Vec<Step> {
+    if ctx.family == Family::Debian && (ctx.have("update-initramfs") || ctx.exists("/usr/sbin/update-initramfs")) {
+        vec![Step::run_undo(&["true"], &["update-initramfs", "-u"]), write, Step::run_undo(&["update-initramfs", "-u"], &["true"])]
+    } else {
+        vec![write]
+    }
+}
+
 /// The plan that records in mdadm.conf the arrays it doesn't name, so they keep their names at
 /// boot and the monitor knows them. Debian's initramfs carries a copy of the file: it is
 /// regenerated after the change, and again after a rollback.
@@ -649,10 +661,9 @@ pub fn conf_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
         return Err("mdadm --detail --scan doesn't list them".into());
     }
     let mut p = Plan::new(format!("Record {} in {}", missing.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "), st.conf), "storage");
-    p.steps.push(Step::Write { path: st.conf.clone(), content: new, mode: 0o644 });
-    if ctx.family == Family::Debian && (ctx.have("update-initramfs") || ctx.exists("/usr/sbin/update-initramfs")) {
-        p.after.push(vec!["update-initramfs".into(), "-u".into()]);
-        p.notes.push("then update-initramfs -u: the initramfs carries a copy of mdadm.conf (Debian's mdadm hook)".into());
+    p.steps.extend(with_initramfs(ctx, Step::Write { path: st.conf.clone(), content: new, mode: 0o644 }));
+    if p.steps.len() > 1 {
+        p.notes.push("then update-initramfs -u: the initramfs carries a copy of mdadm.conf (Debian's mdadm hook); a rollback rebuilds it again".into());
     } else if ctx.family == Family::Rhel {
         p.notes.push("dracut copies /etc/mdadm.conf into the initramfs when it is next built (dracut -f, or a kernel update); that matters when the system boots from an array".into());
     }
@@ -679,10 +690,7 @@ pub fn monitor_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
         if ctx.family == Family::Debian && st.mailaddr.is_empty() && st.program.is_empty() && !new.lines().any(|l| l.trim_start().starts_with("MAILADDR")) {
             new.push_str("MAILADDR root\n");
         }
-        p.steps.push(Step::Write { path: st.conf.clone(), content: new, mode: 0o644 });
-        if ctx.family == Family::Debian {
-            p.after.push(vec!["update-initramfs".into(), "-u".into()]);
-        }
+        p.steps.extend(with_initramfs(ctx, Step::Write { path: st.conf.clone(), content: new, mode: 0o644 }));
     }
     if st.monitor.is_none() {
         // Debian's unit is static (udev starts it); the RHEL family's is enabled by its preset
@@ -1010,8 +1018,16 @@ mod tests {
         let ctx = fixture("check", Family::Debian, &[("/etc/mdadm/mdadm.conf", "HOMEHOST <system>\nMAILADDR root\n")], &[("mdadm --detail --scan", 0, scan), ("update-initramfs -u", 0, "")]);
         let st = read(&ctx);
         let p = conf_plan(&ctx, &st).unwrap();
-        assert_eq!(p.steps, vec![Step::Write { path: "/etc/mdadm/mdadm.conf".into(), content: format!("HOMEHOST <system>\nMAILADDR root\n\n# arrays recorded by ctrlpanel (mdadm --detail --scan)\n{scan}"), mode: 0o644 }]);
-        assert_eq!(p.after, vec![vec!["update-initramfs".to_string(), "-u".to_string()]]);
+        assert_eq!(
+            p.steps,
+            vec![
+                Step::run_undo(&["true"], &["update-initramfs", "-u"]),
+                Step::Write { path: "/etc/mdadm/mdadm.conf".into(), content: format!("HOMEHOST <system>\nMAILADDR root\n\n# arrays recorded by ctrlpanel (mdadm --detail --scan)\n{scan}"), mode: 0o644 },
+                Step::run_undo(&["update-initramfs", "-u"], &["true"]),
+            ],
+            "the rebuild after the file, and on rollback after the file is back"
+        );
+        assert!(p.after.is_empty());
         let named = fixture("check", Family::Debian, &[("/etc/mdadm/mdadm.conf", &format!("MAILADDR root\n{scan}"))], &[("mdadm --detail --scan", 0, scan)]);
         assert!(conf_plan(&named, &read(&named)).unwrap_err().contains("names every array"));
 
@@ -1025,9 +1041,10 @@ mod tests {
         assert!(p.after.is_empty());
 
         // Debian without MAILADDR: the monitor would refuse to run
-        let deb = fixture("check", Family::Debian, &[("/etc/mdadm/mdadm.conf", &format!("HOMEHOST <system>\n{scan}"))], &[("mdadm --detail --scan", 0, scan), ("systemctl is-enabled mdmonitor.service", 0, "static\n")]);
+        let deb = fixture("check", Family::Debian, &[("/etc/mdadm/mdadm.conf", &format!("HOMEHOST <system>\n{scan}"))], &[("mdadm --detail --scan", 0, scan), ("systemctl is-enabled mdmonitor.service", 0, "static\n"), ("update-initramfs -u", 0, "")]);
         let p = monitor_plan(&deb, &read(&deb)).unwrap();
-        match &p.steps[0] {
+        assert_eq!(p.steps[0], Step::run_undo(&["true"], &["update-initramfs", "-u"]));
+        match &p.steps[1] {
             Step::Write { content, .. } => assert!(content.ends_with("MAILADDR root\n") && content.matches("ARRAY").count() == 1, "{content}"),
             s => panic!("{s:?}"),
         }
