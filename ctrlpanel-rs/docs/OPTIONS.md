@@ -245,6 +245,13 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `backups` (`backups list`) | The backup jobs found (systemd services and timers, cron entries) for restic, borg, borgmatic, rsnapshot, duplicity, rclone sync and others, snapper and timeshift snapshots, and backup agents: schedule, last success and failure, next run, where they write, and whether failing, overdue or off | `--json` | no |
 | `backups run JOB` | Run a job now in the background (its service, or a cron line's command in a transient service) | `--yes`, `--dry-run` | yes |
 | `backups enable\|disable JOB` | Turn a job's timer on or off (a rollback turns it back) | `--yes`, `--dry-run` | yes |
+| `netdisk` (`netdisk list`) | Network block devices: NBD devices (nbdtab, connected or not, size, at boot, mounts) and iSCSI targets (node records and sessions, portal, disks, node.startup, mounts), the initiator name | `--json` | no |
+| `netdisk nbd connect HOST EXPORT [port N] [device nbdN] [noboot]` | Connect an NBD export as /dev/nbdN: nbd-client where missing, the module (also at boot), /etc/nbdtab, `nbd-client nbdN`, nbd@nbdN.service wanted by remote-fs-pre.target unless noboot | `--yes`, `--dry-run` | yes |
+| `netdisk nbd disconnect DEVICE` | Disconnect it (not while mounted), its nbdtab line and boot unit taken away | `--yes`, `--dry-run` | yes |
+| `netdisk iscsi discover PORTAL` | The targets a portal offers (sendtargets, nothing saved) | | yes |
+| `netdisk iscsi login PORTAL TARGET [noboot]` | Log in: open-iscsi where missing, the node record, node.startup automatic unless noboot, the login (its disk appears as /dev/sdX) | `--yes`, `--dry-run` | yes |
+| `netdisk iscsi logout TARGET` | Log out (not while its disk is mounted) and delete the node record | `--yes`, `--dry-run` | yes |
+| `netdisk boot DEVICE\|TARGET on\|off` | Connect or log in at boot, or not | `--yes`, `--dry-run` | yes |
 | `ldap` (`ldap show`) | Where accounts come from (nsswitch.conf), SSSD's domains with their server, base, TLS and certificate checking, the PAM wiring (authselect, pam_sss, home directories), nslcd; a domain without verified TLS is flagged | `--json` | for sssd.conf (root's only) |
 | `ldap join SERVER BASE [tls starttls\|ldaps\|none] [ca FILE] [name NAME] [nohome] [nocache]` | Join an LDAP directory through SSSD: packages, the domain in sssd.conf (0600), sssctl config-check, NSS and PAM (authselect on RHEL with a backup, pam-auth-update on Debian and Ubuntu), home directories at first login, sssd started; waits to be kept after a directory user logs in | `--yes`, `--dry-run` | yes |
 | `ldap leave NAME` | Remove an SSSD domain; with none left, sssd stops and the file goes | `--yes`, `--dry-run` | yes |
