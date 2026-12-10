@@ -6,8 +6,8 @@
 //! Interface configuration: which tool owns each network interface (NetworkManager,
 //! systemd-networkd, netplan in front of either, ifupdown or ifupdown2), the IPv4 settings it
 //! gives the interface, and plans that change them: set the method, addresses, gateway, DNS
-//! servers and MTU; edit the file behind it; add a configuration; remove one; bring it up or
-//! down. A change to an interface can cut off the session making it, so every plan that can
+//! servers, MTU and static routes; edit the file behind it; add a configuration; remove one;
+//! bring it up or down. A change to an interface can cut off the session making it, so every plan that can
 //! take an interface down carries a keep timer ([`crate::sys::keep`]).
 //!
 //! Each tool is driven the way its documentation says to: NetworkManager through `nmcli`
@@ -78,6 +78,147 @@ pub struct Cfg {
     pub addrs6: Vec<String>,
     /// The IPv6 default gateway, for static, or empty.
     pub gateway6: String,
+    /// Static routes other than the default ones, IPv4 and IPv6. Read: None when the tool has
+    /// routes with settings the panel doesn't model (a table, on-link, a source...), which are
+    /// then left as they are. New settings: None leaves the routes as they are.
+    pub routes: Option<Vec<Route>>,
+}
+
+/// A static route through an interface: a network (not the default one: that is the gateway),
+/// the router it goes through, and an optional metric (lower wins).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Route {
+    /// The network with its prefix length: 10.0.0.0/8, 2001:db8:5::/48.
+    pub to: String,
+    /// The next hop, of the same family.
+    pub via: String,
+    /// The metric, when set.
+    pub metric: Option<u32>,
+}
+
+impl Route {
+    /// An IPv6 route.
+    pub fn v6(&self) -> bool {
+        self.to.contains(':')
+    }
+
+    /// As the panel shows and takes it: 10.0.0.0/8 via 192.0.2.1 metric 100.
+    pub fn text(&self) -> String {
+        format!("{} via {}{}", self.to, self.via, self.metric.map(|m| format!(" metric {m}")).unwrap_or_default())
+    }
+
+    /// nmcli's form: DEST NEXT-HOP [METRIC] (nm-settings-nmcli(5), ipv4.routes).
+    fn nm(&self) -> String {
+        format!("{} {}{}", self.to, self.via, self.metric.map(|m| format!(" {m}")).unwrap_or_default())
+    }
+
+    /// `ip route` with `verb` (replace, del) for this route: ip [-6] route VERB DEST via GW
+    /// [metric N].
+    fn ip(&self, verb: &str) -> Vec<String> {
+        let mut v = vec!["ip".to_string()];
+        if self.v6() {
+            v.push("-6".into());
+        }
+        v.extend(["route".to_string(), verb.to_string(), self.to.clone(), "via".into(), self.via.clone()]);
+        if let Some(m) = self.metric {
+            v.extend(["metric".to_string(), m.to_string()]);
+        }
+        v
+    }
+}
+
+/// Routes as the form shows them: comma-separated.
+pub fn routes_text(r: &[Route]) -> String {
+    r.iter().map(Route::text).collect::<Vec<_>>().join(", ")
+}
+
+/// A route from words, as the tools write one: DEST [via] GW [metric] N (nmcli and ip route
+/// both), with `dev NAME` allowed when NAME is `dev`. None when the words say anything else (a
+/// table, a source, on-link...): such a route isn't one the panel models.
+fn route_words(w: &[&str], dev: &str) -> Option<Route> {
+    let (to, rest) = w.split_first()?;
+    let mut r = Route { to: if to.contains('/') { to.to_string() } else if to.contains(':') { format!("{to}/128") } else { format!("{to}/32") }, ..Default::default() };
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            "via" if r.via.is_empty() => {
+                r.via = rest.get(i + 1)?.to_string();
+                i += 2;
+            }
+            "metric" | "preference" if r.metric.is_none() => {
+                r.metric = Some(rest.get(i + 1)?.parse().ok()?);
+                i += 2;
+            }
+            "dev" if rest.get(i + 1) == Some(&dev) => i += 2,
+            ip if r.via.is_empty() && i == 0 && ip.parse::<IpAddr>().is_ok() => {
+                r.via = ip.to_string();
+                i += 1;
+            }
+            n if !r.via.is_empty() && r.metric.is_none() && i == rest.len() - 1 && n.parse::<u32>().is_ok() => {
+                r.metric = n.parse().ok();
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    (!r.via.is_empty() && r.via.parse::<IpAddr>().is_ok()).then_some(r)
+}
+
+/// Whether `ip/p` is a network address (no host bits set).
+fn is_network(ip: IpAddr, p: u8) -> bool {
+    match ip {
+        IpAddr::V4(a) => p >= 32 || u32::from(a) & (u32::MAX >> p) == 0,
+        IpAddr::V6(a) => p >= 128 || u128::from(a) & (u128::MAX >> p) == 0,
+    }
+}
+
+/// Static routes as typed: `DEST via GW [metric N]` (or nmcli's `DEST GW [N]`), separated by
+/// commas, semicolons or new lines; empty or "none" for none. Checked: a network address with
+/// a prefix length (not the default route: that is the gateway), a next hop of the same
+/// family, no network twice with the same metric.
+pub fn parse_routes(s: &str) -> Result<Vec<Route>, String> {
+    let s = s.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+        return Ok(vec![]);
+    }
+    let mut out: Vec<Route> = Vec::new();
+    for item in s.split([',', ';', '\n']).map(str::trim).filter(|x| !x.is_empty()) {
+        let w: Vec<&str> = item.split_whitespace().collect();
+        let r = route_words(&w, "").filter(|r| r.to.contains('/') && w[0].contains('/')).ok_or_else(|| format!("{item:?}: write a route as NETWORK/PREFIX via ROUTER [metric N], like 10.20.0.0/16 via 192.0.2.1"))?;
+        let (net, p) = r.to.split_once('/').unwrap_or_default();
+        let ip: IpAddr = net.parse().map_err(|_| format!("{net} isn't an IP address"))?;
+        let p: u8 = p.parse().map_err(|_| format!("{} has no valid prefix length", r.to))?;
+        if p > if ip.is_ipv4() { 32 } else { 128 } {
+            return Err(format!("{} has no valid prefix length", r.to));
+        }
+        if p == 0 {
+            return Err(format!("{}: the default route is the gateway, set above", r.to));
+        }
+        if !is_network(ip, p) {
+            return Err(format!("{}: the address has bits set past the prefix length (write the network address)", r.to));
+        }
+        let via: IpAddr = r.via.parse().map_err(|_| format!("{} isn't an IP address", r.via))?;
+        if via.is_ipv4() != ip.is_ipv4() {
+            return Err(format!("{}: the router {} is of the other IP family", r.to, r.via));
+        }
+        if via.is_unspecified() || via.is_multicast() || via.is_loopback() {
+            return Err(format!("{}: {} can't be a router", r.to, r.via));
+        }
+        if out.iter().any(|o| o.to == r.to && o.metric == r.metric) {
+            return Err(format!("{} is there twice (give them different metrics to keep both)", r.to));
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// The routes to write: the new ones when they differ from what the tool has (`old`; nothing
+/// configured counts as no routes), else None.
+fn routes_changed<'a>(old: Option<&Cfg>, new: &'a Cfg) -> Option<&'a Vec<Route>> {
+    let r = new.routes.as_ref()?;
+    let empty = Vec::new();
+    let before = old.map(|c| c.routes.as_ref()).unwrap_or(Some(&empty));
+    (before != Some(r)).then_some(r)
 }
 
 impl Cfg {
@@ -405,6 +546,18 @@ fn nm_props(ctx: &Ctx, uuid: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// NetworkManager's ipv4.routes and ipv6.routes as nmcli prints them (DEST NEXT-HOP [METRIC]
+/// [ATTRIBUTE=VALUE...], comma-separated); None when a route has attributes (a table, on-link,
+/// a source...) or no next hop.
+fn nm_routes(v4: &str, v6: &str) -> Option<Vec<Route>> {
+    let mut out = Vec::new();
+    for item in v4.split(',').chain(v6.split(',')).map(str::trim).filter(|x| !x.is_empty()) {
+        let w: Vec<&str> = item.split_whitespace().collect();
+        out.push(route_words(&w, "")?);
+    }
+    Some(out)
+}
+
 /// nmcli's version as (major, minor); (0, 0) when it can't be read.
 fn nm_version(ctx: &Ctx) -> (u32, u32) {
     let v = ctx.cmd(&["nmcli", "--version"]).out;
@@ -465,8 +618,12 @@ fn nm_iface(ctx: &Ctx, nm: &NmState, i: &mut Iface, netplan: &[(String, String)]
         gateway: props.get("ipv4.gateway").cloned().unwrap_or_default(),
         dns,
         mtu: if mtu == "auto" || mtu == "0" { String::new() } else { mtu },
+        routes: nm_routes(props.get("ipv4.routes").map(String::as_str).unwrap_or(""), props.get("ipv6.routes").map(String::as_str).unwrap_or("")),
         ..Default::default()
     });
+    if props.get("ipv4.routes").or(props.get("ipv6.routes")).is_some_and(|r| !r.is_empty()) && i.cfg.as_ref().is_some_and(|c| c.routes.is_none()) {
+        i.notes.push("its routes have settings the panel doesn't model (a table, on-link...): change them with nmcli".into());
+    }
     if !matches!(method.as_str(), "auto" | "manual" | "") {
         i.notes.push(format!("IPv4 is set to {method}"));
     }
@@ -600,6 +757,38 @@ fn netplan_node(y: &Y, id: &str) -> Option<(String, Y)> {
     NETPLAN_SECTIONS.iter().find_map(|s| net.get(s)?.get(id).map(|n| (s.to_string(), n.clone())))
 }
 
+/// A netplan node's routes other than the default ones; None when one isn't a plain
+/// to/via/metric map (a table, on-link, a type, a source...).
+fn netplan_routes(n: &Y) -> Option<Vec<Route>> {
+    let mut out = Vec::new();
+    for r in n.get("routes").map(Y::items).unwrap_or_default() {
+        let Y::M(m) = &r else { return None };
+        let to = r.get("to").and_then(Y::str).unwrap_or_default();
+        if matches!(to.as_str(), "default" | "0.0.0.0/0" | "::/0") {
+            continue;
+        }
+        if m.iter().any(|(k, _)| !matches!(k.as_str(), "to" | "via" | "metric")) {
+            return None;
+        }
+        let via = r.get("via").and_then(Y::str)?;
+        let metric = match r.get("metric").and_then(Y::str) {
+            Some(m) => Some(m.parse().ok()?),
+            None => None,
+        };
+        out.push(Route { to, via, metric });
+    }
+    Some(out)
+}
+
+/// A route as a netplan map.
+fn netplan_route(r: &Route) -> Y {
+    let mut m = vec![("to".to_string(), q(&r.to)), ("via".into(), q(&r.via))];
+    if let Some(x) = r.metric {
+        m.push(("metric".into(), Y::S(x.to_string(), false)));
+    }
+    Y::M(m)
+}
+
 /// The IPv4 settings of a netplan node. An address can be a map with options (- 10.0.0.1/24:
 /// {lifetime: 0}); the gateway is gateway4 (deprecated) or a default route's via.
 fn netplan_cfg(n: &Y) -> Cfg {
@@ -617,6 +806,7 @@ fn netplan_cfg(n: &Y) -> Cfg {
         gateway,
         dns: n.get("nameservers").and_then(|x| x.get("addresses")).map(|a| a.items().iter().filter_map(Y::str).collect()).unwrap_or_default(),
         mtu: n.get("mtu").and_then(Y::str).unwrap_or_default(),
+        routes: netplan_routes(n),
         ..Default::default()
     }
 }
@@ -794,10 +984,125 @@ fn ifup_iface(ctx: &Ctx, u: &Ifup, i: &mut Iface) -> bool {
         Some(s) => i.notes.push(format!("its IPv4 method is {}", s.method)),
         None => i.cfg = Some(Cfg::default()),
     }
+    if let Some(c) = i.cfg.as_mut() {
+        c.routes = ifup_routes(&mine, &i.name);
+        if c.routes.is_none() {
+            i.notes.push("an up command adds a route the panel doesn't model (a table, a source...): change routes in the file (e)".into());
+        }
+    }
     if mine.iter().any(|s| s.opts.iter().any(|(k, _)| k == "inherits")) {
         i.block = "it inherits from another stanza: edit the file (e)".into();
     }
     true
+}
+
+/// An `up` command that adds a route: `ip [-4|-6] route add|replace|append DEST via GW [metric
+/// N] [dev IFACE]`. Some(None) for one the panel doesn't model (a table, a source, net-tools'
+/// `route add`...); None for any other command.
+fn ifup_route_cmd(v: &str, dev: &str) -> Option<Option<Route>> {
+    let w: Vec<&str> = v.split_whitespace().collect();
+    if matches!(w.first().map(|x| base_name(x)), Some("route")) && w.get(1) == Some(&"add") {
+        return Some(None);
+    }
+    if !matches!(w.first().map(|x| base_name(x)), Some("ip")) {
+        return None;
+    }
+    let mut i = 1;
+    if matches!(w.get(i), Some(&"-4") | Some(&"-6")) {
+        i += 1;
+    }
+    if !matches!(w.get(i), Some(&"route") | Some(&"ro") | Some(&"r")) || !matches!(w.get(i + 1), Some(&"add") | Some(&"replace") | Some(&"append")) {
+        return None;
+    }
+    Some(route_words(&w[i + 2..], dev).filter(|r| r.to.contains('/') && !matches!(r.to.as_str(), "0.0.0.0/0" | "::/0")))
+}
+
+/// A `down` command that deletes a route (ip [-4|-6] route del|delete ...): the pair of an `up`
+/// one, removed with it.
+fn ifup_route_del(v: &str) -> bool {
+    let w: Vec<&str> = v.split_whitespace().collect();
+    let i = if matches!(w.get(1), Some(&"-4") | Some(&"-6")) { 2 } else { 1 };
+    matches!(w.first().map(|x| base_name(x)), Some("ip")) && matches!(w.get(i), Some(&"route") | Some(&"ro") | Some(&"r")) && matches!(w.get(i + 1), Some(&"del") | Some(&"delete"))
+}
+
+/// The last component of a path.
+fn base_name(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+/// The routes an interface's stanzas add with `up` (or `post-up`) commands; None when one isn't
+/// a route the panel models.
+fn ifup_routes(stanzas: &[&Stanza], dev: &str) -> Option<Vec<Route>> {
+    let mut out = Vec::new();
+    for st in stanzas {
+        for (k, v) in &st.opts {
+            if matches!(k.as_str(), "up" | "post-up") && let Some(r) = ifup_route_cmd(v, dev) {
+                out.push(r?);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The file's text with the interface's route commands replaced by `routes`: `up ip route
+/// replace ...` lines (replace, so that an ifup over a route already there doesn't fail) at the
+/// end of the inet stanza, IPv6 ones in the first inet6 stanza when there is one (its address
+/// is up by then); the `up` route commands there before, and the `down` deletions paired with
+/// them, go.
+pub fn ifup_set_routes(text: &str, name: &str, routes: &[Route], two: bool) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    // the interface's stanzas: (iface line, the line after its last option, family)
+    let mut st: Vec<(usize, usize, String)> = Vec::new();
+    let mut cur: Option<(usize, usize, String, String)> = None;
+    for (n, raw) in lines.iter().enumerate() {
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut w = l.split_whitespace();
+        let first = w.next().unwrap_or("");
+        if first == "iface" || IFUP_HEADS.contains(&first) || first.starts_with("allow-") {
+            if let Some((a, b, nm, f)) = cur.take()
+                && nm == name
+            {
+                st.push((a, b, f));
+            }
+            if first == "iface" {
+                let nm = w.next().unwrap_or("").to_string();
+                cur = Some((n, n + 1, nm, w.next().unwrap_or("").to_string()));
+            }
+        } else if let Some(c) = cur.as_mut() {
+            c.1 = n + 1;
+        }
+    }
+    if let Some((a, b, nm, f)) = cur.take()
+        && nm == name
+    {
+        st.push((a, b, f));
+    }
+    let inet = st.iter().find(|s| s.2 == "inet" || (two && s.2.is_empty())).ok_or_else(|| format!("{name} has no inet stanza for the routes to go in"))?;
+    let inet6 = st.iter().find(|s| s.2 == "inet6").unwrap_or(inet);
+    let ind = |s: &(usize, usize, String)| lines[s.0 + 1..s.1].iter().find(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).map(|l| l[..l.len() - l.trim_start().len()].to_string()).unwrap_or_else(|| "    ".into());
+    let line = |r: &Route, ind: &str| format!("{ind}up {}", r.ip("replace").join(" "));
+    let add4: Vec<String> = routes.iter().filter(|r| !r.v6()).map(|r| line(r, &ind(inet))).collect();
+    let add6: Vec<String> = routes.iter().filter(|r| r.v6()).map(|r| line(r, &ind(inet6))).collect();
+    let mut out: Vec<String> = Vec::new();
+    for (n, l) in lines.iter().enumerate() {
+        let inside = st.iter().any(|s| n > s.0 && n < s.1);
+        let mut w = l.split_whitespace();
+        let (k, v) = (w.next().unwrap_or(""), w.collect::<Vec<_>>().join(" "));
+        let ours = inside && ((matches!(k, "up" | "post-up") && matches!(ifup_route_cmd(&v, name), Some(Some(_)))) || (matches!(k, "down" | "pre-down" | "post-down") && ifup_route_del(&v)));
+        if !ours {
+            out.push(l.to_string());
+        }
+        if n + 1 == inet.1 {
+            out.extend(add4.iter().cloned());
+        }
+        if n + 1 == inet6.1 {
+            out.extend(add6.iter().cloned());
+        }
+    }
+    Ok(out.join("\n") + "\n")
 }
 
 // ------------------------------------------------------------------------------- netplan YAML
@@ -1039,6 +1344,70 @@ fn nd_key(l: &str) -> Option<(String, String)> {
     Some((k.trim().to_string(), v.trim().to_string()))
 }
 
+/// A `[Route]` section of a .network file: its header's line, the line after its last, its keys.
+struct NdRoute {
+    start: usize,
+    end: usize,
+    keys: Vec<(String, String)>,
+}
+
+/// What a `[Route]` section is, to the panel.
+enum NdRouteKind {
+    /// The IPv4 default route through a gateway (only Gateway=, and Destination= 0.0.0.0/0 or
+    /// none): the same as Gateway= in [Network].
+    Default4(String),
+    /// The IPv6 default route through a gateway.
+    Default6,
+    /// A static route: Destination=, Gateway= and Metric= only.
+    Static(Route),
+    /// Anything else (a table, on-link, a scope, a type, a gateway from DHCP...): left alone. The
+    /// flag: it is a default route.
+    Other(bool),
+}
+
+/// The `[Route]` sections of a .network file.
+fn nd_routes(lines: &[&str]) -> Vec<NdRoute> {
+    let mut out: Vec<NdRoute> = Vec::new();
+    let mut cur: Option<NdRoute> = None;
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            out.extend(cur.take());
+            if t == "[Route]" {
+                cur = Some(NdRoute { start: i, end: i + 1, keys: vec![] });
+            }
+            continue;
+        }
+        if let Some(c) = cur.as_mut() {
+            c.end = i + 1;
+            if let Some(kv) = nd_key(l) {
+                c.keys.push(kv);
+            }
+        }
+    }
+    out.extend(cur);
+    out
+}
+
+/// What a `[Route]` section is.
+fn nd_route_kind(r: &NdRoute) -> NdRouteKind {
+    let get = |k: &str| r.keys.iter().rfind(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (dest, gw, metric) = (get("Destination"), get("Gateway"), get("Metric"));
+    let default = matches!(dest.as_str(), "" | "0.0.0.0/0" | "::/0");
+    let plain = r.keys.iter().all(|(k, _)| matches!(k.as_str(), "Destination" | "Gateway" | "Metric"));
+    let Ok(via) = gw.parse::<IpAddr>() else { return NdRouteKind::Other(default) };
+    match (default, plain) {
+        (true, true) if metric.is_empty() && via.is_ipv4() && dest != "::/0" => NdRouteKind::Default4(gw),
+        (true, true) if metric.is_empty() && via.is_ipv6() && dest != "0.0.0.0/0" => NdRouteKind::Default6,
+        (false, true) => match (metric.is_empty(), metric.parse::<u32>()) {
+            (true, _) => route_words(&[dest.as_str(), "via", gw.as_str()], "").map_or(NdRouteKind::Other(false), NdRouteKind::Static),
+            (false, Ok(m)) => route_words(&[dest.as_str(), "via", gw.as_str(), "metric", &m.to_string()], "").map_or(NdRouteKind::Other(false), NdRouteKind::Static),
+            (false, Err(_)) => NdRouteKind::Other(false),
+        },
+        _ => NdRouteKind::Other(default),
+    }
+}
+
 /// Section of each line ("" before the first header).
 fn nd_sections(lines: &[&str]) -> Vec<String> {
     let mut cur = String::new();
@@ -1065,7 +1434,8 @@ fn dhcp_v6(v: &str) -> bool {
 }
 
 /// The IPv4 settings of a .network file: DHCP=, Address= (in `[Network]` or `[Address]`), the
-/// first IPv4 Gateway= (in `[Network]` or `[Route]`), DNS=, and MTUBytes= in `[Link]`.
+/// first IPv4 Gateway= (in `[Network]`, or a default `[Route]`), DNS=, MTUBytes= in `[Link]`,
+/// and the static routes (`[Route]` sections with a Destination=).
 pub fn nd_cfg(text: &str) -> Cfg {
     let lines: Vec<&str> = text.lines().collect();
     let secs = nd_sections(&lines);
@@ -1075,12 +1445,30 @@ pub fn nd_cfg(text: &str) -> Cfg {
         match (s.as_str(), k.as_str()) {
             ("Network", "DHCP") => c.dhcp = dhcp_v4(&v),
             ("Network" | "Address", "Address") if is_v4(&v) => c.addrs.push(v),
-            ("Network" | "Route", "Gateway") if is_v4(&v) && c.gateway.is_empty() => c.gateway = v,
+            ("Network", "Gateway") if is_v4(&v) && c.gateway.is_empty() => c.gateway = v,
             ("Network", "DNS") => c.dns.extend(v.split_whitespace().map(str::to_string)),
             ("Link", "MTUBytes") => c.mtu = v,
             _ => {}
         }
     }
+    let mut routes = Some(Vec::new());
+    for r in nd_routes(&lines) {
+        match nd_route_kind(&r) {
+            NdRouteKind::Default4(gw) if c.gateway.is_empty() => c.gateway = gw,
+            NdRouteKind::Static(x) => routes.iter_mut().for_each(|v| v.push(x.clone())),
+            NdRouteKind::Other(true) => {
+                // shown as the gateway (as before), though the rewrite won't touch it
+                if let Some((_, gw)) = r.keys.iter().find(|(k, v)| k == "Gateway" && is_v4(v))
+                    && c.gateway.is_empty()
+                {
+                    c.gateway = gw.clone();
+                }
+            }
+            NdRouteKind::Other(false) => routes = None,
+            _ => {}
+        }
+    }
+    c.routes = routes;
     c
 }
 
@@ -1095,13 +1483,32 @@ pub fn nd_cfg(text: &str) -> Cfg {
 ///   link gets no IPv6 address; the kernel's disable_ipv6 isn't set.
 ///
 /// The IPv6 link-local address comes back for auto and static where the file had turned it off.
+///
+/// `[Route]` sections: a plain IPv4 default route becomes Gateway= in [Network] (an IPv6 one too
+/// when IPv6 changes); plain static routes are replaced by `new.routes` when it is set, and
+/// stay otherwise. Sections with more settings (a table, on-link...) stay as they are, and stop
+/// the rewrite where it would have to change them.
 pub fn nd_rewrite(text: &str, new: &Cfg) -> Result<String, String> {
     let lines: Vec<&str> = text.lines().collect();
     let secs = nd_sections(&lines);
-    // Separate [Address] and [Route] sections hold settings this rewrite doesn't model, so
-    // editing the file by hand is the safe way.
-    if secs.iter().any(|s| s == "Address" || s == "Route") {
-        return Err("the file has [Address] or [Route] sections: edit it (e) instead".into());
+    // Separate [Address] sections hold settings this rewrite doesn't model, so editing the file
+    // by hand is the safe way.
+    if secs.iter().any(|s| s == "Address") {
+        return Err("the file has [Address] sections: edit it (e) instead".into());
+    }
+    let mut gone = vec![false; lines.len()];
+    for r in nd_routes(&lines) {
+        let drop = match nd_route_kind(&r) {
+            NdRouteKind::Default4(_) => true,
+            NdRouteKind::Default6 => !new.v6.is_empty(),
+            NdRouteKind::Static(_) => new.routes.is_some(),
+            NdRouteKind::Other(true) => return Err("the file has a default [Route] with settings the panel doesn't model: edit it (e) instead".into()),
+            NdRouteKind::Other(false) if new.routes.is_some() => return Err("the file has [Route] sections with settings the panel doesn't model (a table, on-link...): edit it (e) instead".into()),
+            NdRouteKind::Other(false) => false,
+        };
+        if drop {
+            gone[r.start..r.end].iter_mut().for_each(|g| *g = true);
+        }
     }
     let net_key = |key: &str| lines.iter().zip(&secs).filter(|(_, s)| *s == "Network").filter_map(|(l, _)| nd_key(l)).find(|(k, _)| k == key).map(|(_, v)| v);
     let old_dhcp = net_key("DHCP").unwrap_or_default();
@@ -1159,6 +1566,9 @@ pub fn nd_rewrite(text: &str, new: &Cfg) -> Result<String, String> {
     let n = lines.len();
     for idx in 0..n {
         let (l, s) = (lines[idx], &secs[idx]);
+        if gone[idx] {
+            continue;
+        }
         if let Some((k, v)) = nd_key(l)
             && drop(s, &k, &v)
         {
@@ -1192,6 +1602,15 @@ pub fn nd_rewrite(text: &str, new: &Cfg) -> Result<String, String> {
         out.push(String::new());
         out.push("[Link]".into());
         out.extend(add_link);
+    }
+    for r in new.routes.iter().flatten() {
+        out.push(String::new());
+        out.push("[Route]".into());
+        out.push(format!("Destination={}", r.to));
+        out.push(format!("Gateway={}", r.via));
+        if let Some(m) = r.metric {
+            out.push(format!("Metric={m}"));
+        }
     }
     Ok(out.join("\n") + "\n")
 }
@@ -1477,7 +1896,11 @@ pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
     if &old == new {
         return Err("nothing changes".into());
     }
+    if new.routes.is_some() && old.routes.is_none() {
+        return Err(format!("{}'s routes have settings the panel doesn't model (a table, on-link...): change them in its configuration (e)", i.name));
+    }
     let mut plan = base(format!("Set {} to {}", i.name, describe(new)), i);
+    note_routes(&mut plan, new);
     match i.owner {
         Owner::NetworkManager => nm_set(ctx, net, i, new, &mut plan)?,
         Owner::Netplan => netplan_set(ctx, net, i, new, &old, &mut plan)?,
@@ -1491,8 +1914,14 @@ pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
             let text = ctx.file(&i.file).ok_or_else(|| format!("can't read {}", i.file))?;
             // line numbers count in the stanza's own file
             let mine: Vec<Stanza> = u.stanzas.iter().filter(|s| s.file == i.file).cloned().collect();
-            let content = ifup_rewrite(&text, &mine, &i.name, new, u.two)?;
-            ifup_write(net, i, &mut plan, vec![(i.file.clone(), Some(content), true)], Mode::Change, !new.v6.is_empty());
+            let mut content = ifup_rewrite(&text, &mine, &i.name, new, u.two)?;
+            let mut live = (Vec::new(), Vec::new());
+            if let Some(r) = routes_changed(Some(&old), new) {
+                content = ifup_set_routes(&content, &i.name, r, u.two)?;
+                let before = old.routes.clone().unwrap_or_default();
+                live = (before.iter().filter(|x| !r.contains(x)).cloned().collect(), r.iter().filter(|x| !before.contains(x)).cloned().collect());
+            }
+            ifup_write(net, i, &mut plan, vec![(i.file.clone(), Some(content), true)], Mode::Change, !new.v6.is_empty(), &live);
             if !new.dns.is_empty() && !ctx.have("resolvconf") {
                 plan.notes.push("dns-nameservers takes effect only with the resolvconf package (or systemd-resolved's resolvconf)".into());
             }
@@ -1504,6 +1933,20 @@ pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
     }
     note_session(&mut plan, i, session);
     Ok(plan)
+}
+
+/// A note for each new IPv4 route whose router isn't in the networks of the addresses: the
+/// tools refuse it, or the kernel can't reach it (unless the router is reached another way).
+fn note_routes(plan: &mut Plan, new: &Cfg) {
+    let nets: Vec<(Ipv4Addr, u8)> = new.addrs.iter().filter_map(|a| cidr4(a)).collect();
+    for r in new.routes.iter().flatten().filter(|r| !r.v6()) {
+        if let Ok(via) = r.via.parse::<Ipv4Addr>()
+            && !new.dhcp
+            && !nets.iter().any(|(a, p)| same_net(*a, via, *p))
+        {
+            plan.notes.push(format!("the route to {} goes through {}, which isn't in the networks of the addresses: the kernel refuses it unless {} is reachable another way", r.to, r.via, r.via));
+        }
+    }
 }
 
 /// The settings in a few words, for the plan's title.
@@ -1520,6 +1963,11 @@ fn describe(c: &Cfg) -> String {
         "off" => s.push_str(", IPv6 off"),
         "static" => s.push_str(&format!(", IPv6 {}{}", c.addrs6.join(", "), if c.gateway6.is_empty() { String::new() } else { format!(" via {}", c.gateway6) })),
         _ => {}
+    }
+    match c.routes.as_deref() {
+        Some([]) | None => {}
+        Some([r]) => s.push_str(&format!(", route {}", r.text())),
+        Some(r) => s.push_str(&format!(", {} static routes", r.len())),
     }
     s
 }
@@ -1556,6 +2004,15 @@ fn nm_props_for(i: &Iface, new: &Cfg, disabled_ok: bool) -> Result<Vec<(String, 
         p.push(("ipv6.method".into(), m.into()));
         p.push(("ipv6.addresses".into(), new.addrs6.join(",")));
         p.push(("ipv6.gateway".into(), new.gateway6.clone()));
+    }
+    if let Some(r) = routes_changed(i.cfg.as_ref(), new) {
+        let (r6, r4): (Vec<&Route>, Vec<&Route>) = r.iter().partition(|x| x.v6());
+        let off6 = matches!(new.v6.as_str(), "off") || (new.v6.is_empty() && i.raw.get("ipv6.method").is_some_and(|m| matches!(m.as_str(), "disabled" | "ignore")));
+        if !r6.is_empty() && off6 {
+            return Err("IPv6 routes need IPv6 on the interface: turn it on (auto or static), or leave them out".into());
+        }
+        p.push(("ipv4.routes".into(), r4.iter().map(|x| x.nm()).collect::<Vec<_>>().join(", ")));
+        p.push(("ipv6.routes".into(), r6.iter().map(|x| x.nm()).collect::<Vec<_>>().join(", ")));
     }
     let old_mtu = i.cfg.as_ref().map(|c| c.mtu.clone()).unwrap_or_default();
     if new.mtu != old_mtu {
@@ -1672,7 +2129,8 @@ fn netplan_stage(ctx: &Ctx, sets: &[(Option<String>, String)]) -> Result<Vec<(St
 /// The addresses and routes to set: the new IPv4 addresses plus the IPv6 ones (those already
 /// there when IPv6 is kept, else the new static ones), and the existing routes except the IPv4
 /// default (and the IPv6 default when IPv6 changes), with the new gateways as the first routes.
-/// `to: default` with an IPv6 `via` is the IPv6 default route (netplan renders ::/0).
+/// `to: default` with an IPv6 `via` is the IPv6 default route (netplan renders ::/0). New
+/// static routes (`new.routes`) take the place of the other routes.
 fn netplan_values(new: &Cfg, node: Option<&Y>) -> Result<(Y, Y), String> {
     let keep6 = new.v6.is_empty();
     let mut addrs: Vec<Y> = new.addrs.iter().map(|a| q(a)).collect();
@@ -1689,11 +2147,13 @@ fn netplan_values(new: &Cfg, node: Option<&Y>) -> Result<(Y, Y), String> {
             let via = r.get("via").and_then(Y::str).unwrap_or_default();
             let v4_default = (to == "default" || to == "0.0.0.0/0") && is_v4(&via);
             let v6_default = to == "::/0" || (to == "default" && via.contains(':'));
-            if !v4_default && (keep6 || !v6_default) {
+            let other = !v4_default && !v6_default;
+            if (other && new.routes.is_none()) || (v6_default && keep6) {
                 routes.push(r);
             }
         }
     }
+    routes.extend(new.routes.iter().flatten().map(netplan_route));
     if !keep6 {
         addrs.extend(new.addrs6.iter().map(|a| q(a)));
     }
@@ -1853,16 +2313,24 @@ enum Mode {
 /// `v6`: IPv6 changes, so IPv6 is turned back on before the interface comes up again (and before
 /// the keep timer's reapply): ifupdown leaves disable_ipv6 as IFUP_V6_OFF set it, and the hook
 /// sets it again where the configuration still turns IPv6 off.
-fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<String>, bool)>, mode: Mode, v6: bool) {
+///
+/// `routes`: the static routes the change takes away and adds. ifupdown2's `ifreload` runs the
+/// new `up` commands but doesn't undo the old ones, nor does a reload with the old file take the
+/// new routes away: so on ifupdown2 the routes taken away are deleted by steps (a rollback adds
+/// them back), the routes added are added by steps (a rollback deletes them), and the keep timer
+/// deletes the routes added before it reloads. ifupdown's ifdown and ifup clear and add them all.
+fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<String>, bool)>, mode: Mode, v6: bool, routes: &(Vec<Route>, Vec<Route>)) {
     let two = i.owner == Owner::Ifupdown2;
     let n = sq(&i.name);
+    let quiet = |r: &Route, verb: &str| format!("{} 2>/dev/null", r.ip(verb).iter().map(|w| sq(w)).collect::<Vec<_>>().join(" "));
+    let drop_added: String = if two { routes.1.iter().map(|r| format!("{}; ", quiet(r, "del"))).collect() } else { String::new() };
     let on = if v6 { format!("{}; ", ifup_v6_on(&i.name)) } else { String::new() };
     let cycle = format!("{on}ifdown --force {n} >/dev/null 2>&1; ifup {n}");
     // What the keep timer runs after putting the files back: ifupdown2 reloads everything; for
     // ifupdown, a changed interface is cycled, an added one loses the addresses it got, and a
     // removed one comes back up.
     let reapply: Vec<String> = match (two, mode) {
-        (true, _) => vec![format!("{on}ifreload -a")],
+        (true, _) => vec![format!("{drop_added}{on}ifreload -a")],
         (false, Mode::Change) if i.active => vec![cycle.clone()],
         (false, Mode::Change) if v6 => vec![ifup_v6_on(&i.name)],
         (false, Mode::Change) => vec![],
@@ -1889,6 +2357,17 @@ fn ifup_write(net: &Net, i: &Iface, plan: &mut Plan, files: Vec<(String, Option<
     // Parse check: ifup -a -s (ifupdown2's syntax check) or ifquery --list, which reads every
     // file; either fails on a broken file before anything is applied.
     plan.steps.push(if two { Step::check(&["ifup", "-a", "-s"]) } else { Step::check(&["ifquery", "--list"]) });
+    if two && i.active {
+        let sh = |r: &Route, verb: &str| vec!["sh".to_string(), "-c".into(), format!("{}; exit 0", quiet(r, verb))];
+        // the routes taken away go now; a rollback puts them back
+        for r in &routes.0 {
+            plan.steps.push(Step::Run { argv: sh(r, "del"), undo: Some(sh(r, "replace")) });
+        }
+        // the routes added: ifreload adds them too, but only a step's undo takes them away again
+        for r in &routes.1 {
+            plan.steps.push(Step::Run { argv: sh(r, "replace"), undo: Some(sh(r, "del")) });
+        }
+    }
     match (two, mode) {
         (true, _) if v6 => plan.after.push(vec!["sh".into(), "-c".into(), format!("{on}ifreload -a")]),
         (true, _) => plan.after.push(owned(&["ifreload", "-a"])),
@@ -1947,7 +2426,7 @@ pub fn edit_plan(ctx: &Ctx, net: &Net, i: &Iface, path: &str, content: &str, exi
         Owner::Ifupdown | Owner::Ifupdown2 => {
             // a hand edit that turns IPv6 off or on through the hook
             let v6 = content.contains("disable_ipv6") || ctx.file(path).is_some_and(|t| t.contains("disable_ipv6"));
-            ifup_write(net, i, &mut plan, vec![(path.to_string(), Some(content.to_string()), existed)], Mode::Change, v6);
+            ifup_write(net, i, &mut plan, vec![(path.to_string(), Some(content.to_string()), existed)], Mode::Change, v6, &(vec![], vec![]));
         }
         Owner::None => return Err(format!("nothing configures {} yet: add a configuration (a)", i.name)),
     }
@@ -1996,6 +2475,7 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
         return Err(format!("{} is a Wi-Fi interface: connect it with nmcli or nmtui, which handle the network name and password", i.name));
     }
     let mut plan = base(format!("Configure {} with {}", i.name, describe(new)), i);
+    note_routes(&mut plan, new);
     let mut i2 = i.clone();
     i2.owner = net.default;
     match net.default {
@@ -2065,10 +2545,13 @@ pub fn add_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
                 }
                 None => ("/etc/network/interfaces".to_string(), ctx.file("/etc/network/interfaces").unwrap_or_default(), true),
             };
-            let content = add_auto(&ifup_rewrite(&text, &[], &i.name, new, u.two)?, &i.name);
+            let mut content = add_auto(&ifup_rewrite(&text, &[], &i.name, new, u.two)?, &i.name);
+            if let Some(r) = routes_changed(None, new) {
+                content = ifup_set_routes(&content, &i.name, r, u.two)?;
+            }
             i2.file = path.clone();
             i2.owner = if u.two { Owner::Ifupdown2 } else { Owner::Ifupdown };
-            ifup_write(net, &i2, &mut plan, vec![(path, Some(content), existed)], Mode::Add, false);
+            ifup_write(net, &i2, &mut plan, vec![(path, Some(content), existed)], Mode::Add, false, &(vec![], vec![]));
         }
         Owner::None => return Err("no network configuration tool found (netplan, NetworkManager, systemd-networkd or ifupdown)".into()),
     }
@@ -2153,7 +2636,7 @@ pub fn remove_plan(ctx: &Ctx, net: &Net, i: &Iface, session: Option<&str>) -> Re
                 let removable = f != "/etc/network/interfaces" && !has_content(&left);
                 changes.push((f, if removable { None } else { Some(left) }, true));
             }
-            ifup_write(net, i, &mut plan, changes, Mode::Remove, v6);
+            ifup_write(net, i, &mut plan, changes, Mode::Remove, v6, &(vec![], vec![]));
         }
         Owner::None => return Err(format!("nothing configures {}", i.name)),
     }

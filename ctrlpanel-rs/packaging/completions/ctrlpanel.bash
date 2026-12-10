@@ -387,8 +387,9 @@ _ctrlpanel() {
                 elif ((n == 3)) && [[ $sub == set || $sub == add ]]; then
                     cand=(dhcp static)
                 elif ((n >= 4)) && [[ $sub == set || $sub == add ]]; then
-                    # after the method and address: the keywords for gateway, DNS servers and MTU
-                    cand=(gw dns mtu)
+                    # after the method and address: the keywords for gateway, DNS servers, MTU,
+                    # IPv6 and static routes
+                    cand=(gw dns mtu ipv6 addr6 gw6 routes)
                 fi
                 ;;
             modules)

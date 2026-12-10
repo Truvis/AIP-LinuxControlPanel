@@ -235,6 +235,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a down -d 'Bring it down'
 # 3.5)
 complete -c ctrlpanel -n '__ctrlpanel_at 2 net show; or __ctrlpanel_at 2 net set; or __ctrlpanel_at 2 net add; or __ctrlpanel_at 2 net edit; or __ctrlpanel_at 2 net remove; or __ctrlpanel_at 2 net up; or __ctrlpanel_at 2 net down' -a '(path basename /sys/class/net/*)'
 complete -c ctrlpanel -n '__ctrlpanel_at 3 net set; or __ctrlpanel_at 3 net add' -a 'dhcp static'
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from set add; and __fish_seen_subcommand_from dhcp static' -a 'gw dns mtu ipv6 addr6 gw6 routes' -d 'setting'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a show -d 'One app: units, ports, configuration files'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a check -d 'Run its configuration check'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 apps' -a edit -d 'Edit a configuration file, check, reload'

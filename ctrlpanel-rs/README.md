@@ -240,6 +240,7 @@ ctrlpanel net [--json]                      interfaces, the tool that configures
 ctrlpanel net show IFACE [--json]           one interface, with its tool's own view
 ctrlpanel net set IFACE dhcp|static [ADDR/PREFIX,...] [gw IP|none] [dns IP,...|none] [mtu N|default]
                   [ipv6 keep|auto|static|off] [addr6 ADDR6/PREFIX] [gw6 IP6]
+                  [routes 'NET/PREFIX via IP [metric N], ...'|none]
                                             change it through its tool; what isn't given stays
 ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
 ctrlpanel net edit IFACE                    edit the file behind it, check, apply
@@ -411,7 +412,13 @@ check and `r` reloads it from any of its views. In Network › Interfaces: Enter
 settings window for any interface, also one nothing configures yet (filled in from what it
 has now), `i` shows the details; the IPv4 settings form (Tab or arrows move between fields; DHCP or static are options to click or
 step with ← and →, and the address fields show only for static; Ctrl-U clears a field; Enter or
-the Preview button previews; F2 or the Edit file button opens the file behind it instead), `e`
+the Preview button previews; F2 or the Edit file button opens the file behind it instead; its
+Static routes field takes `NETWORK/PREFIX via ROUTER [metric N]`, IPv4 or IPv6, comma-separated,
+and replaces the interface's static routes through its tool: NetworkManager's ipv4.routes and
+ipv6.routes, netplan's routes, systemd-networkd's [Route] sections, or ifupdown's `up ip route
+replace` lines, IPv6 ones in the inet6 stanza; ifupdown2's ifreload doesn't delete a route whose
+line is gone, so the change deletes it, and a rollback puts it back; routes with a table,
+on-link or a source are left as they are), `e`
 edits the file behind the interface, `a` configures an unconfigured one, `x` removes a
 configuration, `u`/`d` bring it up or down; in Rules, `n` adds a
 firewall rule, `e` edits the selected one (the same form, filled in from the rule; the old rule

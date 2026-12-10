@@ -114,3 +114,21 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 
 Nothing in the list: every objective has a screen, a command, or (for work that is typing by
 nature: shell syntax, archives, scripts) the F12 terminal.
+
+## Beyond the RHCSA list: LFCS
+
+The Linux Foundation's LFCS exam
+([domains and competencies](https://training.linuxfoundation.org/certification/linux-foundation-certified-sysadmin-lfcs/))
+asks for some things the RHCSA list doesn't. Most of the rest are above.
+
+| Competency | Where | Status |
+|---|---|---|
+| Configure static routing | Network › Interfaces: the Static routes field, for NetworkManager, netplan, systemd-networkd, ifupdown and ifupdown2, behind the keep timer; `net set ... routes` | panel, cli |
+| User resource limits; environment profiles | Users › Login: /etc/security/limits.d and /etc/profile.d files, new and edited | panel |
+| Filesystem automounters; remote filesystems | Storage › Automount (autofs), Storage › fstab (NFS, CIFS) | panel, cli |
+| Monitor storage performance | Dashboard Disk I/O, Processes › Disk I/O | panel |
+| Configure bridge and bonding devices | | open |
+| Port redirection and NAT | (packet filtering: Network › Firewall and Rules) | open |
+| Reverse proxies and load balancers | an app's Config view edits nginx's or HAProxy's files | terminal |
+| LDAP user and group accounts | | open |
+| Network block devices | | open |

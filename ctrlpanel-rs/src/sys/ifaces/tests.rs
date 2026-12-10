@@ -82,7 +82,7 @@ fn netplan_yaml_subset() {
     let (kind, node) = netplan_node(&y, "tnp0").unwrap();
     assert_eq!(kind, "ethernets");
     let c = netplan_cfg(&node);
-    assert_eq!(c, Cfg { dhcp: false, addrs: vec!["10.10.1.2/24".into(), "10.10.1.3/24".into()], gateway: "10.10.1.1".into(), dns: vec!["10.10.1.1".into()], mtu: "1400".into(), ..Default::default() });
+    assert_eq!(c, Cfg { dhcp: false, addrs: vec!["10.10.1.2/24".into(), "10.10.1.3/24".into()], gateway: "10.10.1.1".into(), dns: vec!["10.10.1.1".into()], mtu: "1400".into(), routes: Some(vec![Route { to: "10.20.0.0/16".into(), via: "10.10.1.9".into(), metric: Some(50) }]), ..Default::default() });
     assert_eq!(netplan_node(&y, "vlan10").unwrap().0, "vlans");
     assert_eq!(node.get("nameservers").unwrap().get("search"), Some(&Y::L(vec![Y::S("lan".into(), false)])));
     // what goes back to netplan set: IPv6 addresses and other routes survive, the default route is replaced
@@ -98,18 +98,21 @@ fn netplan_yaml_subset() {
 }
 
 /// A .network file read and rewritten: DHCPv6, the IPv6 address and Domains= stay; a missing
-/// section is added; `[Route]` sections are refused.
+/// section is added; a plain default `[Route]` becomes Gateway=, one with more settings is
+/// refused.
 #[test]
 fn networkd_files() {
     let text = "# lab\n[Match]\nName=tnd0\n\n[Network]\nDHCP=yes\nAddress=10.10.2.2/24\nAddress=2001:db8::2/64\nGateway=10.10.2.1\nDNS=10.10.2.1 10.10.2.2\nDomains=lan\n\n[Link]\nMTUBytes=1400\n";
     let c = nd_cfg(text);
-    assert_eq!(c, Cfg { dhcp: true, addrs: vec!["10.10.2.2/24".into()], gateway: "10.10.2.1".into(), dns: vec!["10.10.2.1".into(), "10.10.2.2".into()], mtu: "1400".into(), ..Default::default() });
+    assert_eq!(c, Cfg { dhcp: true, addrs: vec!["10.10.2.2/24".into()], gateway: "10.10.2.1".into(), dns: vec!["10.10.2.1".into(), "10.10.2.2".into()], mtu: "1400".into(), routes: Some(vec![]), ..Default::default() });
     let out = nd_rewrite(text, &Cfg { dhcp: false, addrs: vec!["10.10.2.7/24".into()], gateway: "10.10.2.254".into(), dns: vec![], mtu: String::new(), ..Default::default() }).unwrap();
     assert_eq!(out, "# lab\n[Match]\nName=tnd0\n\n[Network]\nAddress=2001:db8::2/64\nDomains=lan\nDHCP=ipv6\nAddress=10.10.2.7/24\nGateway=10.10.2.254\n\n[Link]\n", "DHCP for IPv6 stays; the IPv6 address and Domains stay");
     assert_eq!(nd_cfg(&out).addrs, ["10.10.2.7/24"]);
     let fresh = nd_rewrite("[Match]\nName=eth1\n", &Cfg { dhcp: true, mtu: "9000".into(), ..Default::default() }).unwrap();
     assert_eq!(fresh, "[Match]\nName=eth1\n\n[Network]\nDHCP=ipv4\n\n[Link]\nMTUBytes=9000\n");
-    assert!(nd_rewrite("[Match]\nName=x\n[Network]\n[Route]\nGateway=1.2.3.4\n", &Cfg::default()).is_err());
+    let gw = nd_rewrite("[Match]\nName=x\n[Network]\n[Route]\nGateway=1.2.3.4\n", &Cfg { addrs: vec!["1.2.3.5/24".into()], gateway: "1.2.3.4".into(), ..Default::default() }).unwrap();
+    assert_eq!(gw, "[Match]\nName=x\n[Network]\nAddress=1.2.3.5/24\nGateway=1.2.3.4\n", "a plain default [Route] becomes Gateway=");
+    assert!(nd_rewrite("[Match]\nName=x\n[Network]\n[Route]\nGateway=1.2.3.4\nGatewayOnLink=yes\n", &Cfg::default()).is_err(), "an on-link default route stays the admin's");
 }
 
 /// An interfaces(5) file with a sourced directory, a static stanza with comments and a post-up
@@ -174,7 +177,7 @@ fn networkmanager_interfaces_and_plans() {
     assert_eq!(e1.cfg.as_ref().unwrap().addrs, ["192.0.2.10/24", "192.0.2.11/24"]);
     let e2 = net.get("enp2s0").unwrap();
     assert_eq!((e2.profile.as_str(), e2.file.as_str(), e2.active), ("lab", "/etc/netplan/90-NM-2222-bbbb.yaml", false), "an inactive profile is found by its interface name; its storage is netplan");
-    assert_eq!(e2.cfg.as_ref().unwrap(), &Cfg { dhcp: true, mtu: "1400".into(), ..Default::default() });
+    assert_eq!(e2.cfg.as_ref().unwrap(), &Cfg { dhcp: true, mtu: "1400".into(), routes: Some(vec![]), ..Default::default() });
     assert_eq!(net.get("veth9").unwrap().owner, Owner::None, "unmanaged by NetworkManager and nothing else");
     assert!(!net.get("lo").unwrap().block.is_empty());
 
@@ -377,4 +380,139 @@ fn ifupdown_ipv6_plan() {
     assert_eq!(plan.after, [vec!["sh".to_string(), "-c".into(), format!("{on}ifdown --force 'eth0' >/dev/null 2>&1; ifup 'eth0'")]]);
     assert!(script(&plan).contains(on), "{}", script(&plan));
     assert!(plan.title.ends_with(", IPv6 off"), "{}", plan.title);
+}
+
+/// A route as the tests write one.
+fn rt(to: &str, via: &str, metric: Option<u32>) -> Route {
+    Route { to: to.into(), via: via.into(), metric }
+}
+
+/// Routes as typed: the panel's and nmcli's forms, IPv6, and what is refused.
+#[test]
+fn routes_typed() {
+    assert_eq!(parse_routes("10.20.0.0/16 via 192.0.2.1, 198.51.100.0/24 via 192.0.2.254 metric 50").unwrap(), vec![rt("10.20.0.0/16", "192.0.2.1", None), rt("198.51.100.0/24", "192.0.2.254", Some(50))]);
+    assert_eq!(parse_routes("10.20.0.0/16 192.0.2.1 100; 2001:db8:5::/48 via 2001:db8::1").unwrap(), vec![rt("10.20.0.0/16", "192.0.2.1", Some(100)), rt("2001:db8:5::/48", "2001:db8::1", None)]);
+    assert_eq!(parse_routes("").unwrap(), vec![]);
+    assert_eq!(parse_routes("none").unwrap(), vec![]);
+    for (bad, why) in [
+        ("10.20.0.1/16 via 192.0.2.1", "bits set"),
+        ("0.0.0.0/0 via 192.0.2.1", "default route"),
+        ("10.20.0.0 via 192.0.2.1", "NETWORK/PREFIX"),
+        ("10.20.0.0/16 via 2001:db8::1", "other IP family"),
+        ("10.20.0.0/16 via 192.0.2.1 table 5", "NETWORK/PREFIX"),
+        ("10.20.0.0/16 via 192.0.2.1, 10.20.0.0/16 via 192.0.2.2", "twice"),
+        ("10.20.0.0/33 via 192.0.2.1", "prefix"),
+        ("10.20.0.0/16 via 224.0.0.1", "can't be a router"),
+    ] {
+        let e = parse_routes(bad).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+    assert_eq!(routes_text(&[rt("10.20.0.0/16", "192.0.2.1", Some(5)), rt("2001:db8:5::/48", "2001:db8::1", None)]), "10.20.0.0/16 via 192.0.2.1 metric 5, 2001:db8:5::/48 via 2001:db8::1");
+    assert_eq!(rt("2001:db8:5::/48", "2001:db8::1", Some(5)).ip("replace").join(" "), "ip -6 route replace 2001:db8:5::/48 via 2001:db8::1 metric 5");
+}
+
+/// NetworkManager: routes read from ipv4.routes and ipv6.routes (attributes make them the
+/// admin's), written only when they change, put back by the undo, and IPv6 routes refused with
+/// IPv6 off.
+#[test]
+fn networkmanager_routes() {
+    assert_eq!(nm_routes("10.30.0.0/16 10.20.0.1 100, 192.168.77.0/24 10.20.0.254", "2001:db8:99::/48 2001:db8:20::1"), Some(vec![rt("10.30.0.0/16", "10.20.0.1", Some(100)), rt("192.168.77.0/24", "10.20.0.254", None), rt("2001:db8:99::/48", "2001:db8:20::1", None)]));
+    assert_eq!(nm_routes("10.31.0.0/16 10.20.0.1 table=200", ""), None, "nmcli 1.50's output for a route in another table");
+    assert_eq!(nm_routes("", ""), Some(vec![]));
+    let old = Cfg { addrs: vec!["10.20.0.2/24".into()], routes: Some(vec![rt("10.30.0.0/16", "10.20.0.1", Some(100))]), ..Default::default() };
+    let raw: BTreeMap<String, String> = [("ipv4.routes", "10.30.0.0/16 10.20.0.1 100"), ("ipv6.routes", ""), ("ipv6.method", "auto")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let i = Iface { kind: "802-3-ethernet".into(), cfg: Some(old.clone()), raw, ..Default::default() };
+    let p = nm_props_for(&i, &old, true).unwrap();
+    assert!(!p.iter().any(|(k, _)| k.ends_with(".routes")), "unchanged routes aren't touched");
+    let new = Cfg { routes: Some(vec![rt("10.40.0.0/16", "10.20.0.9", None), rt("2001:db8:7::/48", "2001:db8:20::1", Some(5))]), ..old.clone() };
+    let p = nm_props_for(&i, &new, true).unwrap();
+    assert!(p.contains(&("ipv4.routes".into(), "10.40.0.0/16 10.20.0.9".into())) && p.contains(&("ipv6.routes".into(), "2001:db8:7::/48 2001:db8:20::1 5".into())), "{p:?}");
+    let off = Cfg { v6: "off".into(), ..new.clone() };
+    assert!(nm_props_for(&i, &off, true).unwrap_err().contains("IPv6 routes need IPv6"));
+    let gone = Cfg { routes: Some(vec![]), ..old.clone() };
+    assert!(nm_props_for(&i, &gone, true).unwrap().contains(&("ipv4.routes".into(), String::new())), "taking them all away empties the property");
+}
+
+/// netplan: routes other than the default read as static routes (a table makes them the
+/// admin's); new ones take the place of the old, the default route stays first.
+#[test]
+fn netplan_routes_values() {
+    let node = yaml("routes:\n  - to: default\n    via: 10.10.1.1\n  - to: 10.20.0.0/16\n    via: 10.10.1.9\n    metric: 50\naddresses: [10.10.1.2/24]\n");
+    assert_eq!(netplan_routes(&node), Some(vec![rt("10.20.0.0/16", "10.10.1.9", Some(50))]));
+    assert_eq!(netplan_routes(&yaml("routes:\n  - to: 10.20.0.0/16\n    via: 10.10.1.9\n    table: 100\n")), None);
+    let mut new = netplan_cfg(&node);
+    new.routes = Some(vec![rt("10.40.0.0/16", "10.10.1.8", None), rt("2001:db8:7::/48", "2001:db8::1", Some(3))]);
+    let (_, routes) = netplan_values(&new, Some(&node)).unwrap();
+    assert_eq!(routes.flow(), r#"[{to: "default", via: "10.10.1.1"}, {to: "10.40.0.0/16", via: "10.10.1.8"}, {to: "2001:db8:7::/48", via: "2001:db8::1", metric: 3}]"#);
+    new.routes = None;
+    let (_, routes) = netplan_values(&new, Some(&node)).unwrap();
+    assert!(routes.flow().contains("10.20.0.0/16"), "routes left alone stay");
+}
+
+/// systemd-networkd: [Route] sections read (the default one as the gateway), replaced when new
+/// routes are set and kept when not; one with a table is kept, and stops a change of routes.
+#[test]
+fn networkd_routes() {
+    let text = "[Match]\nName=tnd0\n\n[Network]\nAddress=10.10.2.2/24\n\n[Route]\nGateway=10.10.2.1\n\n[Route]\nDestination=10.30.0.0/16\nGateway=10.10.2.9\nMetric=20\n\n[Route]\nDestination=2001:db8:9::/48\nGateway=2001:db8::1\n";
+    let c = nd_cfg(text);
+    assert_eq!((c.gateway.as_str(), c.routes.clone()), ("10.10.2.1", Some(vec![rt("10.30.0.0/16", "10.10.2.9", Some(20)), rt("2001:db8:9::/48", "2001:db8::1", None)])));
+    let same = nd_rewrite(text, &Cfg { routes: None, ..c.clone() }).unwrap();
+    assert_eq!(same, "[Match]\nName=tnd0\n\n[Network]\nAddress=10.10.2.2/24\nGateway=10.10.2.1\n\n[Route]\nDestination=10.30.0.0/16\nGateway=10.10.2.9\nMetric=20\n\n[Route]\nDestination=2001:db8:9::/48\nGateway=2001:db8::1\n", "routes left alone stay; the default [Route] becomes Gateway=");
+    assert_eq!(nd_cfg(&same), c, "read back the same");
+    let out = nd_rewrite(text, &Cfg { routes: Some(vec![rt("10.40.0.0/16", "10.10.2.8", None)]), ..c.clone() }).unwrap();
+    assert_eq!(out, "[Match]\nName=tnd0\n\n[Network]\nAddress=10.10.2.2/24\nGateway=10.10.2.1\n\n[Route]\nDestination=10.40.0.0/16\nGateway=10.10.2.8\n");
+    let table = "[Match]\nName=tnd0\n[Network]\nAddress=10.10.2.2/24\n[Route]\nDestination=10.50.0.0/16\nGateway=10.10.2.7\nTable=100\n";
+    assert_eq!(nd_cfg(table).routes, None);
+    assert!(nd_rewrite(table, &Cfg { addrs: vec!["10.10.2.3/24".into()], ..Default::default() }).unwrap().contains("Table=100"), "kept when routes aren't changed");
+    assert!(nd_rewrite(table, &Cfg { routes: Some(vec![]), ..Default::default() }).unwrap_err().contains("table"));
+}
+
+/// ifupdown: `up ip route` commands read as routes (net-tools' route and a table make them the
+/// admin's), rewritten in the inet stanza (IPv6 ones in inet6) with their `down` deletions
+/// gone; ifupdown2's plan deletes the routes taken away (ifreload doesn't), and its keep timer
+/// the routes added.
+#[test]
+fn ifupdown_routes() {
+    let text = "auto eth0\niface eth0 inet static\n    address 192.0.2.10/24\n    up ip route add 10.30.0.0/16 via 192.0.2.9 metric 20\n    down ip route del 10.30.0.0/16 via 192.0.2.9\n    post-up echo hi\n\niface eth0 inet6 static\n    address 2001:db8::10/64\n    post-up ip -6 route replace 2001:db8:9::/48 via 2001:db8::1 dev eth0\n";
+    assert_eq!(ifup_route_cmd("ip route add 10.30.0.0/16 via 192.0.2.9 metric 20", "eth0"), Some(Some(rt("10.30.0.0/16", "192.0.2.9", Some(20)))));
+    assert_eq!(ifup_route_cmd("/sbin/ip route add 10.30.0.0/16 via 192.0.2.9 table 5", "eth0"), Some(None));
+    assert_eq!(ifup_route_cmd("route add -net 10.30.0.0/16 gw 192.0.2.9", "eth0"), Some(None));
+    assert_eq!(ifup_route_cmd("echo hi", "eth0"), None);
+    let root = tree("ifroutes", &[("/etc/network/interfaces", text)]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("ifquery --state", 0, "eth0=eth0\n"), ("ifup", 0, ""), ("ifquery", 0, ""), ("systemd-run", 0, "")]);
+    let net = discover(&ctx, &names(&["eth0"]));
+    let eth0 = net.get("eth0").unwrap();
+    let cur = eth0.cfg.clone().unwrap();
+    assert_eq!(cur.routes, Some(vec![rt("10.30.0.0/16", "192.0.2.9", Some(20)), rt("2001:db8:9::/48", "2001:db8::1", None)]));
+    let new = Cfg { routes: Some(vec![rt("10.40.0.0/16", "192.0.2.8", None), rt("2001:db8:7::/48", "2001:db8::1", Some(3))]), ..cur.clone() };
+    let out = ifup_set_routes(text, "eth0", new.routes.as_ref().unwrap(), false).unwrap();
+    assert_eq!(out, "auto eth0\niface eth0 inet static\n    address 192.0.2.10/24\n    post-up echo hi\n    up ip route replace 10.40.0.0/16 via 192.0.2.8\n\niface eth0 inet6 static\n    address 2001:db8::10/64\n    up ip -6 route replace 2001:db8:7::/48 via 2001:db8::1 metric 3\n");
+    let plan = set_plan(&ctx, &net, eth0, &new, None).unwrap();
+    assert!(plan.steps.iter().any(|s| matches!(s, Step::Write { content, .. } if content.contains("up ip route replace 10.40.0.0/16 via 192.0.2.8"))));
+    assert!(!plan.steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ").contains("route del"))), "ifupdown's ifdown and ifup clear the old routes");
+    assert!(plan.title.ends_with(", 2 static routes"), "{}", plan.title);
+    // ifupdown2
+    let ctx2 = Ctx::fake(root, Family::Debian, &[("ifup", 0, ""), ("ifquery", 0, ""), ("ifreload", 0, ""), ("ip -br link show dev eth0", 0, "eth0             UP             192.0.2.10/24 \n"), ("systemd-run", 0, "")]);
+    let net2 = discover(&ctx2, &names(&["eth0"]));
+    let e2 = net2.get("eth0").unwrap();
+    assert_eq!(e2.owner, Owner::Ifupdown2);
+    let plan = set_plan(&ctx2, &net2, e2, &new, None).unwrap();
+    let dels: Vec<String> = plan.steps.iter().filter_map(|s| match s { Step::Run { argv, undo: Some(u) } if argv[0] == "sh" => Some(format!("{} | {}", argv[2], u[2])), _ => None }).collect();
+    assert_eq!(
+        dels,
+        [
+            "'ip' 'route' 'del' '10.30.0.0/16' 'via' '192.0.2.9' 'metric' '20' 2>/dev/null; exit 0 | 'ip' 'route' 'replace' '10.30.0.0/16' 'via' '192.0.2.9' 'metric' '20' 2>/dev/null; exit 0",
+            "'ip' '-6' 'route' 'del' '2001:db8:9::/48' 'via' '2001:db8::1' 2>/dev/null; exit 0 | 'ip' '-6' 'route' 'replace' '2001:db8:9::/48' 'via' '2001:db8::1' 2>/dev/null; exit 0",
+            "'ip' 'route' 'replace' '10.40.0.0/16' 'via' '192.0.2.8' 2>/dev/null; exit 0 | 'ip' 'route' 'del' '10.40.0.0/16' 'via' '192.0.2.8' 2>/dev/null; exit 0",
+            "'ip' '-6' 'route' 'replace' '2001:db8:7::/48' 'via' '2001:db8::1' 'metric' '3' 2>/dev/null; exit 0 | 'ip' '-6' 'route' 'del' '2001:db8:7::/48' 'via' '2001:db8::1' 'metric' '3' 2>/dev/null; exit 0",
+        ],
+        "the routes taken away deleted, the new ones added, each undone by a rollback"
+    );
+    assert!(script(&plan).contains("'ip' 'route' 'del' '10.40.0.0/16' 'via' '192.0.2.8' 2>/dev/null; 'ip' '-6' 'route' 'del' '2001:db8:7::/48'"), "{}", script(&plan));
+    // a route the panel doesn't model: kept, and a change of routes refused
+    let mut t = Cfg { routes: None, ..cur.clone() };
+    t.addrs = vec!["192.0.2.11/24".into()];
+    let i_unmodeled = Iface { cfg: Some(Cfg { routes: None, ..cur.clone() }), ..eth0.clone() };
+    assert!(set_plan(&ctx, &net, &i_unmodeled, &Cfg { routes: Some(vec![]), ..cur.clone() }, None).unwrap_err().contains("doesn't model"));
+    assert!(set_plan(&ctx, &net, &i_unmodeled, &t, None).is_ok());
 }

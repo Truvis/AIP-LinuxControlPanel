@@ -309,7 +309,7 @@ One interface, with its tool's own view of it
 .BR "networkctl status" ,
 .BR ifquery ).
 .TP
-\fBnet set\fP \fIIFACE\fP \fBdhcp\fP|\fBstatic\fP [\fIADDR/PREFIX\fP[,...]] [\fBgw\fP \fIIP\fP|\fBnone\fP] [\fBdns\fP \fIIP\fP[,...]|\fBnone\fP] [\fBmtu\fP \fIN\fP|\fBdefault\fP] [\fBipv6\fP \fBkeep\fP|\fBauto\fP|\fBstatic\fP|\fBoff\fP] [\fBaddr6\fP \fIADDR6/PREFIX\fP] [\fBgw6\fP \fIIP6\fP]
+\fBnet set\fP \fIIFACE\fP \fBdhcp\fP|\fBstatic\fP [\fIADDR/PREFIX\fP[,...]] [\fBgw\fP \fIIP\fP|\fBnone\fP] [\fBdns\fP \fIIP\fP[,...]|\fBnone\fP] [\fBmtu\fP \fIN\fP|\fBdefault\fP] [\fBipv6\fP \fBkeep\fP|\fBauto\fP|\fBstatic\fP|\fBoff\fP] [\fBaddr6\fP \fIADDR6/PREFIX\fP] [\fBgw6\fP \fIIP6\fP] [\fBroutes\fP \fI'NET/PREFIX via IP [metric N], ...'\fP|\fBnone\fP]
 Change the IPv4 method, addresses, gateway, name servers and MTU; what isn't given stays.
 IPv6 is left as it is unless
 .B ipv6
@@ -324,6 +324,13 @@ addresses (an IPv6 address with a prefix length is taken as one too) and the
 gateway,
 .B off
 leaves the link without IPv6.
+The static routes (IPv4 and IPv6, other than the default) are replaced by the
+.B routes
+list (none for none): NetworkManager's ipv4.routes and ipv6.routes, netplan's routes,
+systemd\-networkd's [Route] sections, or ifupdown's \fBup ip route replace\fP lines (on
+ifupdown2, the routes taken away are also deleted, since ifreload doesn't). Routes with
+settings the panel doesn't model (a table, on\-link, a source) are left as they are, and the
+routes of such an interface are changed in its file.
 Other options are left as they are.
 .TP
 \fBnet add\fP \fIIFACE\fP \fBdhcp\fP|\fBstatic\fP ...
@@ -1432,6 +1439,7 @@ sudo ctrlpanel fix \-\-failed \-\-dry\-run  # what a bulk fix would do
 sudo ctrlpanel startup disable cups.service \-\-now
 sudo ctrlpanel net set eth0 static 192.0.2.10/24 gw 192.0.2.1 dns 192.0.2.53
 sudo ctrlpanel net set eth0 static ipv6 static 2001:db8::10/64 gw6 fe80::1
+sudo ctrlpanel net set eth0 static routes '10.20.0.0/16 via 192.0.2.254'
 sudo ctrlpanel rollback latest
 journalctl \-t ctrlpanel CTRLPANEL_EVENT=applied \-o json
 .EE
