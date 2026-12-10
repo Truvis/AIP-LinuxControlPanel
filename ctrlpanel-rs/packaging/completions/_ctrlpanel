@@ -169,6 +169,7 @@ _ctrlpanel() {
         'autofs:autofs mount points, maps and shares'
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
+        'troubleshoot:what is wrong right now, worst first'
         'modules:kernel modules: settings, problems, what could load'
         'completions:print a shell completion script'
         'manpage:print the manual page'
@@ -279,6 +280,7 @@ _ctrlpanel() {
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down"))' && ret=0
           fi
           ;;
+        troubleshoot) _arguments $common '--json[JSON output]' '1:seconds to sample:' && ret=0 ;;
         preload) _arguments $common '--json[JSON output]' '1:subcommand:((off\:"turn /etc/ld.so.preload off"))' && ret=0 ;;
         modules)
           if (( CURRENT == 3 )) && [[ $words[2] == block ]]; then

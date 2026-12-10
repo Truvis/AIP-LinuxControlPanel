@@ -110,6 +110,9 @@ USAGE
   ctrlpanel preload [--json]                  preload libraries, LD_PRELOAD and LD_AUDIT in settings and
                                               running programs, hidden processes (exit 2 on an alert)
   ctrlpanel preload off                       turn /etc/ld.so.preload off (rename it; rollback restores it)
+  ctrlpanel troubleshoot [SECONDS] [--json]   what is wrong right now, worst first, with where to look next:
+                                              errors, then saturation, then utilization, from a SECONDS-long
+                                              sample (default 3; exit 2 on a critical finding)
   ctrlpanel modules [--all] [--json]          module settings, problems, modprobe.d commands, modules that
                                               aren't from the kernel package (--all: every module; exit 2
                                               on an alert)
@@ -439,6 +442,7 @@ fn main() -> ExitCode {
         Some("profile") => profile_cmd(&d, rest, &o),
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
+        Some("troubleshoot") => troubleshoot_cmd(&d, rest, &o),
         Some("modules") => modules_cmd(&d, rest, &o),
         Some("apps") => apps_cmd(&d, rest, &o),
         Some("net") => net_cmd(&d, rest, &o),
@@ -1865,6 +1869,49 @@ fn print_hits(hits: &[sys::preload::Hit]) {
 /// Exit status 2 when any finding is an alert, so a monitoring job can act on it.
 fn alert_code(hits: &[&sys::preload::Hit]) -> ExitCode {
     if hits.iter().any(|h| h.level == sys::preload::Level::Alert) { ExitCode::from(2) } else { ExitCode::SUCCESS }
+}
+
+/// Troubleshoot (sys::troubleshoot): findings worst first, and the USE grid.
+fn troubleshoot_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    let secs = match rest.first().map(|s| s.parse::<f64>()) {
+        None => 3.0,
+        Some(Ok(s)) if (0.0..=60.0).contains(&s) => s,
+        _ => {
+            eprintln!("usage: ctrlpanel troubleshoot [SECONDS] [--json]  (SECONDS: 0 to 60, how long to sample the counters)");
+            return ExitCode::from(1);
+        }
+    };
+    let r = sys::troubleshoot::run(&security::Ctx::system(d.family), secs);
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+    } else {
+        if r.findings.is_empty() {
+            println!("nothing wrong found ({:.1} s sampled)", r.sampled);
+        }
+        for x in &r.findings {
+            let color = match x.sev {
+                sys::troubleshoot::Sev::Critical => "1;31",
+                sys::troubleshoot::Sev::Warn => "33",
+                sys::troubleshoot::Sev::Info => "36",
+            };
+            let lv = paint(&format!("{:<8}", x.sev.label()), color);
+            println!("{lv}  {:<11} {}", x.resource, x.what);
+            println!("{:22}{}", "", paint(&x.why, "2"));
+            println!("{:22}{}", "", paint(&format!("look next: {}", x.next.label), "2"));
+        }
+        if !r.grid.is_empty() {
+            println!();
+            let head = ["RESOURCE", "UTILIZATION", "SATURATION", "ERRORS"];
+            println!("{:<10} {:<32} {:<40} {}", head[0], head[1], head[2], head[3]);
+            for g in &r.grid {
+                println!("{:<10} {:<32} {:<40} {}", g.resource, g.utilization.0, g.saturation.0, g.errors.0);
+            }
+        }
+        for s in &r.skipped {
+            eprintln!("not checked: {s}");
+        }
+    }
+    if r.findings.iter().any(|x| x.sev == sys::troubleshoot::Sev::Critical) { ExitCode::from(2) } else { ExitCode::SUCCESS }
 }
 
 /// List preload libraries, loader variables and hidden processes; `off` renames

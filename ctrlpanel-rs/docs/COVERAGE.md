@@ -99,6 +99,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | Restore default file contexts | Disk usage `r` | panel |
 | SELinux port labels | Security › Access control `P` | panel |
 | SELinux booleans | Security › Access control, `ctrlpanel mac bool` | panel, cli |
+| Troubleshooting resource problems (USE method: errors, saturation, utilization) | Troubleshoot (`!`), `ctrlpanel troubleshoot` | panel, cli |
 
 ## Still open
 

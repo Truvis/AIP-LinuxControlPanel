@@ -71,6 +71,7 @@ _ctrlpanel() {
             mac | container) [[ -z $sub ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
+            troubleshoot) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
@@ -92,7 +93,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs fw preload modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs fw preload troubleshoot modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else

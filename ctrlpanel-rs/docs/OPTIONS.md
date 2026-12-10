@@ -234,6 +234,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 |---|---|---|---|
 | `preload` | `/etc/ld.so.preload` (read through libc and with direct system calls), LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH in login, shell, systemd and sudo settings and users' dotfiles, systemd's manager environment, every running program's starting environment, executable code from temporary directories, memfd or deleted files, the library search path, and processes hidden from libc's /proc listing; exits 2 on an alert | `--json` | to read every process |
 | `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
+| `troubleshoot [SECONDS]` | What is wrong right now, worst first (errors, then saturation, then utilization), each with why and where to look next, and the USE grid, from a SECONDS-long sample (default 3); exits 2 on a critical finding | `--json` | to read every process and the kernel log |
 | `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules idle` | What uses each loaded module (references, modules that need it, devices it drives, mounts, the boot file that loads it); the idle ones by default, every loaded module with `--all` | `--all`, `--json` | no |
 | `modules block MODULE` / `unblock MODULE` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`; blocks in other files are named, not changed | `--yes`, `--dry-run` | yes |
@@ -299,6 +300,7 @@ unknown option or command exits 1 with a pointer to `--help`.
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
 | `+` | Tuning | Settings, Suggestions, Profiles | Settings: Enter or `e` change (a disk setting per disk; Keep after reboot writes sysctl.d, tmpfiles.d or a udev rule), `i` details, `c` changed only; Suggestions: Enter preview, `a` apply all, `i` why; Profiles: Enter apply, `n` save current, `e` edit, `x` delete, `i` values |
 | `*` | Containers | | `s` start, `x` stop, `r` restart, `l` logs, `p` restart policy, `D` delete a stopped one |
+| `!` | Troubleshoot | Health, Right now (USE) | Enter go to the view that narrows it down, `i` why, `r` check again |
 | (below) | each discovered app | Overview, Config, Effective, Logs, Processes | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; Processes: the app's process tree, Enter the process popup (as in Processes; `c` stays check here, so resume is the popup's button); everywhere: `c` check, `r` reload |
 
 Startup:
@@ -402,7 +404,7 @@ Shipping these to a SIEM, and watching the state directory with auditd, is in
 |---|---|
 | 0 | done |
 | 1 | refused, failed, cancelled, rolled back, or a question the system can't answer |
-| 2 | the audit found failing checks; `preload` or `modules` found an alert |
+| 2 | the audit found failing checks; `preload` or `modules` found an alert; `troubleshoot` found something critical |
 
 While a change is applied or rolled back, a hang-up (SSH dropping) or SIGTERM lets it finish and
 be recorded, then ends the program; Ctrl-C stops it before the next step and undoes what was

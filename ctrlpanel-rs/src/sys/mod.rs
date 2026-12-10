@@ -82,6 +82,8 @@ pub mod diag;
 pub mod diskio;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
+// What is wrong right now, worst first: errors, saturation, utilization.
+pub mod troubleshoot;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
 pub mod tuning;
 // Kernel modules: loaded, loadable, and the configuration that decides it.
