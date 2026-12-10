@@ -267,7 +267,13 @@ ctrlpanel preload [--json]                  preload libraries and LD_PRELOAD/LD_
 ctrlpanel preload off                       turn /etc/ld.so.preload off
 ctrlpanel modules [--all] [--json]          autoload helper, modprobe.d commands, hidden modules, files
                                             depmod doesn't know, what could load (exit 2 on an alert)
-ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that
+ctrlpanel modules block|unblock MODULE...   stop modules from loading, or undo that
+ctrlpanel modules load|unload MODULE...     load or unload now; unloading takes the modules that hold
+                                            them first, and refuses one held by a device, a mount or a
+                                            program, or with network interfaces of its kind
+ctrlpanel modules tree MODULE [--json]      what a module requires and what uses it, as trees
+ctrlpanel modules add MODULE [K=V...] [--now] [--boot]
+                                            load a module now and/or at every boot, with parameters
 ctrlpanel completions bash|zsh|fish         print the shell completion script
 ctrlpanel manpage                           print the manual page (ctrlpanel manpage | man -l -)
 
@@ -1139,6 +1145,19 @@ interfaces come from sysfs and getifaddrs.
     the file. Desktop entries (including a planted symlink in a home directory), cron.daily via
     `run-parts --test`, modules-load.d, lingering, `--global` user units, the default target and
     GRUB files with a stand-in `update-grub` are checked the same way.
+  - `tests/e2e/e2e-modules.sh`: kernel modules on a real kernel (Debian 12 in QEMU, since the
+    containers share a kernel without modules): 44 checks, then 5 after a reboot. The trees come
+    from modinfo and sysfs; unloading udp_tunnel unloads vxlan and wireguard first and the
+    rollback loads all three again; a program holding /dev/net/tun refuses unloading tun. It
+    found that a wireguard interface holds no reference to its module (refcnt stays 0), so
+    unloading wireguard would have deleted the interface for good: a module with network
+    interfaces of its link kind (resolved through modules.alias's rtnl-link- aliases) is now
+    refused, and counts as in use rather than idle. It also found that systemd's own
+    /usr/lib/modprobe.d/systemd.conf sets `options dummy numdummies=0`, which beat ctrlpanel's
+    options at boot (modprobe passes every options line and the kernel keeps the last value):
+    ctrlpanel's options file is now named to be read last, and the preview says which file it
+    overrides; after the reboot dummy came up with its three interfaces. `modules_ui.py` drives
+    the same in the panel (9 checks).
   - `tests/e2e/e2e-preload.sh`: 24 checks. With inert artifacts planted (a copy of libz preloaded
     into a sleeping process from /dev/shm, an executable memfd mapping, settings that name
     libraries that don't exist), `ctrlpanel preload` finds each one, says the preloaded copy was

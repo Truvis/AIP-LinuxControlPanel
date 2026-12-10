@@ -32,6 +32,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with the OpenSSH server and client, and sudo) | `e2e.sh` (the hardening fixes: SSH with a real reload or, behind Debian 12's listening ssh.socket, a restart; the root-login guard with sudoers granting the admin group; login.defs, sudo, journald, TMOUT, core dumps, accounts, permissions put back to each distribution's own modes, /dev/shm, bulk previews that leave out what can't be fixed) | 97; 97; 93; 93; 94 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with the OpenSSH server and client; chkconfig on Fedora and AlmaLinux) | `e2e-hooks.sh` (SysV scripts through update-rc.d or chkconfig, or listed as not run on systemd 262; motd scripts on Debian only; ld.so.preload with ldd on bash; network hooks without the program that runs them; the test removes only the files and folders it made) | 74; 74; 68; 68; 63 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers with a cron daemon and the OpenSSH server) | `e2e-startup.sh` (Debian's ssh.socket handoff; Ubuntu 22.04's ssh.socket that conflicts with ssh.service; rc.local at `/etc/rc.d/rc.local` on Fedora and RHEL, and a lone `/etc/rc.local` there refused; lingering with systemd-logind masked, as the AlmaLinux image has it; crontabs in `/var/spool/cron` on Fedora, RHEL and Arch) | 120; 120; 84; 88; 76 |
+| Debian 12 in QEMU (the nocloud image, kernel 6.1.0-58, TCG without KVM, driven by `qemu_vm.py`) | `e2e-modules.sh` (kernel modules on a real kernel: dependency trees, unloading with the modules that hold one, a wireguard interface and a program holding /dev/net/tun refusing it, several at once, blocking with what needs it, adding dummy with numdummies=3 now and at every boot, checked across a reboot), `modules_ui.py` (the same in the panel: the popup tree, Space marks, the add form) | 44 + 5 after the reboot, 9 |
 | Debian 12; Ubuntu 22.04; Fedora 41; AlmaLinux 9.9; Arch (booted Docker containers; pyte from the distribution or pip) | `e2e-preload.sh` (loader hijacks; Docker's /dev/shm is noexec, so the library is planted in /var/tmp and a /dev/shm attempt must read as tried but not loaded), `e2e-interrupt.py` (kill -9, Ctrl-C and a second change during a slow step) | 26, 28 each |
 | AlmaLinux 9.9; Fedora 41 (booted Docker containers, with their mirrors) | `e2e-rhel-checks.sh` (crypto policy fix, also without update-crypto-policies; auditd not applicable in a container; grubby on synthetic boot entries: kernel parameters with exact and out-of-order rollbacks, repeated `console=`, the default entry, a menu timeout failing cleanly) | 26; 30 |
 | seven Docker containers with NET_ADMIN: Debian 12 (nothing; nftables default; hand-written nftables), Arch, Ubuntu 22.04 (iptables; ufw), Fedora 41 (firewalld, no systemd) | `firewall_matrix.py BINARY` (from ctrlpanel-rs/; `EXTRA_CA=` for a TLS proxy in front of the mirrors), rule sets included | 63 |
@@ -383,4 +384,25 @@ docker exec archb sh -c 'pacman -Sy --noconfirm && pacman -S --noconfirm --neede
 ```bash
 docker exec archb bash /work/e2e-arch.sh
 ```
+
+## Kernel modules in QEMU
+
+Containers share their host's kernel, which may have no module support, so the module tests run
+in a VM. TCG emulation is enough (no KVM needed):
+
+```bash
+sudo apt-get install -y qemu-system-x86 qemu-utils
+curl -LO https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.qcow2
+mkdir -p work && cp target/x86_64-unknown-linux-gnu/release/ctrlpanel tests/e2e/e2e-modules.sh tests/e2e/modules_ui.py work/
+```
+
+```bash
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py boot deb12 debian-12-nocloud-amd64.qcow2 3072
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-modules.sh /work/ctrlpanel 1' 900
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py reboot deb12
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-modules.sh /work/ctrlpanel 2' 600
+```
+
+`modules_ui.py` needs pyte in the guest (`apt-get install python3-pyte`; behind a TLS-inspecting
+proxy, install its CA in the guest first).
 
