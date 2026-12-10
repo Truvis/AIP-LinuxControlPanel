@@ -1,0 +1,17 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: vendor.invalid
+Label: vendor
+Suite: stable
+Codename: stable
+Date: Thu, 10 Dec 2026 00:00:00 UTC
+Architectures: amd64
+Components: main
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQRckt+SmURqYRSIPjvk5dJUkiVCeAUCaxpfWAAKCRDk5dJUkiVC
+eE+wAP92H+k/DCrbALSzlreTIeEuuux3++HVdOZFLgWUK3z08QD+N1dgdy1uc9dO
+/U/diprKNpHTwVDZIJofTwb/J98+uAs=
+=UjrV
+-----END PGP SIGNATURE-----

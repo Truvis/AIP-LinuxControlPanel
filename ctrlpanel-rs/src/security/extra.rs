@@ -265,7 +265,7 @@ pub fn embedded_keys(text: &str) -> Vec<String> {
 /// globally trusted key when it names none) judged at `now`; third-party entries that name no
 /// key; and key files in the global keyring that aren't the distribution's. `global` is each
 /// global key file with the package it came from and its keys; `file_keys` reads a key file.
-pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_keys: KeyReader, codename: &str, now: u64) -> (Vec<String>, Vec<String>) {
+pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_keys: KeyReader, codename: &str, foreign: &[String], now: u64) -> (Vec<String>, Vec<String>) {
     let (mut bad, mut warn) = (Vec::new(), Vec::new());
     let day = crate::sys::repocat::day;
     let all_global: Vec<(String, Option<u64>)> = global.iter().flat_map(|(_, _, k)| k.clone()).collect();
@@ -284,7 +284,7 @@ pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_ke
                 "any trusted key" => {
                     let sv: Vec<&str> = r.suites.split_whitespace().collect();
                     let cv: Vec<&str> = r.components.split_whitespace().collect();
-                    if !r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename)) {
+                    if !r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename) && !foreign.iter().any(|f| f == u.trim_end_matches('/'))) {
                         warn.push(format!("{what}: names no key (Signed-By), so any key apt trusts can sign it"));
                     }
                     all_global.clone()
@@ -319,6 +319,257 @@ pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_ke
         warn.push(format!("{path} ({from}): {} key{} trusted for every repository, the distribution's included", keys.len(), if keys.len() == 1 { "" } else { "s" }));
     }
     (bad, warn)
+}
+
+pub use crate::sys::repocat::apt_list_base;
+
+/// What moving apt's global keys changes: keyring and source files to write, global key files
+/// to remove, what each step is for, and the entries left as they are (and why).
+#[derive(Debug, Default, PartialEq)]
+pub struct KeyMoves {
+    pub writes: Vec<(String, String)>,
+    pub removes: Vec<String>,
+    pub notes: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// A one-line apt source with `signed-by=path` added to the entries of `uri` and `suite` (deb and
+/// deb-src lines), and how many lines changed.
+pub fn one_line_signed_by(text: &str, uri: &str, suite: &str, path: &str) -> (String, usize) {
+    let mut n = 0;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let t = l.trim_start();
+            let Some((kind, rest)) = t.split_once(char::is_whitespace) else { return l.to_string() };
+            if kind != "deb" && kind != "deb-src" {
+                return l.to_string();
+            }
+            let rest = rest.trim_start();
+            let (opts, after) = match rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+                Some((o, a)) => (Some(o.trim()), a.trim_start()),
+                None => (None, rest),
+            };
+            let mut w = after.split_whitespace();
+            let (Some(u), Some(su)) = (w.next(), w.next()) else { return l.to_string() };
+            if u.trim_end_matches('/') != uri.trim_end_matches('/') || su != suite || opts.is_some_and(|o| o.contains("signed-by=")) {
+                return l.to_string();
+            }
+            n += 1;
+            let indent = &l[..l.len() - t.len()];
+            let opts = match opts {
+                Some(o) if !o.is_empty() => format!("{o} signed-by={path}"),
+                _ => format!("signed-by={path}"),
+            };
+            format!("{indent}{kind} [{opts}] {after}")
+        })
+        .collect();
+    let end = if text.ends_with('\n') { "\n" } else { "" };
+    (format!("{}{end}", lines.join("\n")), n)
+}
+
+/// A deb822 source with a Signed-By line added to the stanza listing `uri` and `suite` that has
+/// none, and how many stanzas changed.
+pub fn deb822_signed_by(text: &str, uri: &str, suite: &str, path: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut n = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim().is_empty() {
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < lines.len() && !lines[i].trim().is_empty() {
+            i += 1;
+        }
+        let stanza = &lines[start..i];
+        let field = |k: &str| stanza.iter().find_map(|l| l.split_once(':').filter(|(a, _)| a.trim().eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string()));
+        let ours = field("URIs").is_some_and(|v| v.split_whitespace().any(|u| u.trim_end_matches('/') == uri.trim_end_matches('/'))) && field("Suites").is_some_and(|v| v.split_whitespace().any(|x| x == suite)) && field("Signed-By").is_none();
+        out.extend(stanza.iter().map(|l| l.to_string()));
+        if ours {
+            // after the last field line (comments may close a stanza)
+            let at = out.iter().rposition(|l| !l.trim_start().starts_with('#')).unwrap_or(out.len() - 1) + 1;
+            out.insert(at, format!("Signed-By: {path}"));
+            n += 1;
+        }
+    }
+    let end = if text.ends_with('\n') { "\n" } else { "" };
+    (format!("{}{end}", out.join("\n")), n)
+}
+
+/// Move apt's global keys to keyrings of their own: each enabled third-party entry that names
+/// no key gets Signed-By to the certificate that signs its repository (found from the issuer of
+/// the signed index apt keeps of it), copied to /etc/apt/keyrings/HOST.asc; one a package put in
+/// the global keyring is named where it is (the package keeps it up to date). A global key file
+/// no package installed is removed once every certificate in it moved and no entry was left
+/// unmatched (it could be the one that needs it). `global`: each global key file, the package it
+/// came from, its bytes; `lists` reads a file of /var/lib/apt/lists; `exists`, any other path.
+pub fn apt_key_moves(sources: &[(String, String)], global: &[(String, Option<String>, Vec<u8>)], lists: &dyn Fn(&str) -> Option<Vec<u8>>, exists: &dyn Fn(&str) -> bool, codename: &str, foreign: &[String]) -> KeyMoves {
+    use crate::sys::pgp::{certificates, enarmor, signers, spaced, Cert};
+    let mut m = KeyMoves::default();
+    let distro = |o: &Option<String>| o.as_deref().is_some_and(|o| DISTRO_KEYRINGS.contains(&o));
+    let certs: Vec<(usize, Cert)> = global.iter().enumerate().flat_map(|(i, (_, _, b))| certificates(b).unwrap_or_default().into_iter().map(move |c| (i, c))).collect();
+    let mut edited: Vec<(String, String)> = Vec::new();
+    // keyring path -> content, so entries signed by the same keys share one
+    let mut keyrings: Vec<(String, String)> = Vec::new();
+    let mut moved: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // an entry left unmatched may need any global key: none is removed then
+    let mut unmatched = false;
+    for (file, text) in sources {
+        let deb822 = file.ends_with(".sources");
+        let entries = if deb822 { crate::sys::repos::parse_deb822(file, text) } else { crate::sys::repos::parse_list(file, text) };
+        for r in entries.iter().filter(|r| r.enabled && r.key == "any trusted key" && r.kind.split_whitespace().any(|k| k == "deb")) {
+            let sv: Vec<&str> = r.suites.split_whitespace().collect();
+            let cv: Vec<&str> = r.components.split_whitespace().collect();
+            if r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename) && !foreign.iter().any(|f| f == u.trim_end_matches('/'))) {
+                continue;
+            }
+            let what = format!("{file}: {} {}", r.uri, r.suites);
+            // every URI and suite of the entry, matched to the certificates that sign it
+            let mut found: Vec<usize> = Vec::new();
+            let mut why = None;
+            'pairs: for u in r.uri.split_whitespace() {
+                for su in &sv {
+                    let base = apt_list_base(u, su);
+                    // apt keeps an index it refused (no key it reads signs it) in partial/
+                    let partial = base.replacen("/var/lib/apt/lists/", "/var/lib/apt/lists/partial/", 1);
+                    let Some(sig) = [format!("{base}_InRelease"), format!("{base}_Release.gpg"), format!("{partial}_InRelease"), format!("{partial}_Release.gpg")].iter().find_map(|p| lists(p)) else {
+                        why = Some("apt has no signed index of it yet: refresh the package lists (Packages › refresh), then fix again".to_string());
+                        break 'pairs;
+                    };
+                    let who = signers(&sig);
+                    let hits: Vec<usize> = certs.iter().enumerate().filter(|(_, (_, c))| who.iter().any(|w| c.issued(w))).map(|(k, _)| k).collect();
+                    if hits.is_empty() {
+                        why = Some(format!("its index is signed by {}, which isn't in the global keyring", if who.is_empty() { "nothing ctrlpanel can read".to_string() } else { who.join(", ") }));
+                        break 'pairs;
+                    }
+                    found.extend(hits);
+                }
+            }
+            if let Some(w) = why {
+                m.skipped.push(format!("{what}: {w}"));
+                unmatched = true;
+                continue;
+            }
+            found.sort_unstable();
+            found.dedup();
+            if found.iter().all(|&k| distro(&global[certs[k].0].1)) {
+                m.skipped.push(format!("{what}: signed by the distribution's own key"));
+                continue;
+            }
+            let fprs: Vec<String> = found.iter().map(|&k| spaced(&certs[k].1.fpr)).collect();
+            // the package's own file where a package put every one of its keys there
+            let owned: Vec<&str> = found.iter().map(|&k| global[certs[k].0].0.as_str()).collect();
+            let path = if found.iter().all(|&k| global[certs[k].0].1.is_some()) {
+                let mut o = owned.clone();
+                o.dedup();
+                m.notes.push(format!("{what}: signed by {}; Signed-By names {} where its package keeps it (that package also keeps it in the global keyring)", fprs.join(", "), o.join(", ")));
+                o.join(if deb822 { " " } else { "," })
+            } else {
+                let content = enarmor(&found.iter().flat_map(|&k| certs[k].1.bytes.clone()).collect::<Vec<u8>>());
+                let host = r.uri.split_whitespace().next().unwrap_or("").split("://").nth(1).unwrap_or("repository").split(['/', '@', ':']).next().unwrap_or("repository");
+                let slug: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+                let mut n = 1;
+                let path = loop {
+                    let p = if n == 1 { format!("/etc/apt/keyrings/{slug}.asc") } else { format!("/etc/apt/keyrings/{slug}-{n}.asc") };
+                    match keyrings.iter().find(|(kp, _)| *kp == p) {
+                        Some((_, c)) if *c == content => break p,
+                        None if !exists(&p) => {
+                            keyrings.push((p.clone(), content.clone()));
+                            break p;
+                        }
+                        _ => n += 1,
+                    }
+                };
+                for &k in &found {
+                    moved.insert(certs[k].1.fpr.clone());
+                }
+                m.notes.push(format!("{what}: signed by {}; Signed-By {path}", fprs.join(", ")));
+                path
+            };
+            let cur = edited.iter().find(|(p, _)| p == file).map_or_else(|| text.clone(), |(_, t)| t.clone());
+            let mut new = cur.clone();
+            for u in r.uri.split_whitespace() {
+                for su in &sv {
+                    new = if deb822 { deb822_signed_by(&new, u, su, &path).0 } else { one_line_signed_by(&new, u, su, &path).0 };
+                }
+            }
+            if new != cur {
+                match edited.iter_mut().find(|(p, _)| p == file) {
+                    Some(e) => e.1 = new,
+                    None => edited.push((file.clone(), new)),
+                }
+            }
+        }
+    }
+    m.writes = keyrings.into_iter().chain(edited).collect();
+    for (i, (path, owner, _)) in global.iter().enumerate() {
+        let mine: Vec<&Cert> = certs.iter().filter(|(j, _)| *j == i).map(|(_, c)| c).collect();
+        if owner.is_some() || mine.is_empty() || !mine.iter().any(|c| moved.contains(&c.fpr)) {
+            continue;
+        }
+        let left: Vec<String> = mine.iter().filter(|c| !moved.contains(&c.fpr)).map(|c| spaced(&c.fpr)).collect();
+        if unmatched {
+            m.notes.push(format!("keeps {path}: an entry left as it is may need it"));
+        } else if !left.is_empty() {
+            m.notes.push(format!("keeps {path}: it also holds {}, which signs none of the repositories here (remove it by hand if nothing needs it)", left.join(", ")));
+        } else {
+            m.removes.push(path.clone());
+        }
+    }
+    m
+}
+
+/// The fix: apt's global third-party keys moved to keyrings of their own, each entry limited to
+/// its own with Signed-By (only apt: dnf names each repository's key already).
+pub fn repo_keys_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if ctx.family != Family::Debian {
+        return Err("the fix moves apt's global keys; here there are none to move: follow the details".into());
+    }
+    let mut src = Vec::new();
+    if let Some(t) = ctx.file("/etc/apt/sources.list") {
+        src.push(("/etc/apt/sources.list".to_string(), t));
+    }
+    let mut names = ctx.list("/etc/apt/sources.list.d");
+    names.sort();
+    src.extend(names.into_iter().filter(|n| n.ends_with(".list") || n.ends_with(".sources")).filter_map(|n| ctx.file(&format!("/etc/apt/sources.list.d/{n}")).map(|t| (format!("/etc/apt/sources.list.d/{n}"), t))));
+    let mut paths = vec!["/etc/apt/trusted.gpg".to_string()];
+    let mut d = ctx.list("/etc/apt/trusted.gpg.d");
+    d.sort();
+    paths.extend(d.into_iter().filter(|n| n.ends_with(".gpg") || n.ends_with(".asc")).map(|n| format!("/etc/apt/trusted.gpg.d/{n}")));
+    let global: Vec<(String, Option<String>, Vec<u8>)> = paths
+        .into_iter()
+        .filter_map(|p| {
+            let bytes = ctx.root.read(&p).ok()?;
+            let o = ctx.cmd(&["dpkg-query", "-S", &p]);
+            let owner = if o.ok() { o.out.split(':').next().map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.contains(' ')) } else { None };
+            Some((p, owner, bytes))
+        })
+        .collect();
+    let codename = crate::sys::repocat::env(ctx).codename;
+    let foreign = crate::sys::repocat::foreign_uris(ctx);
+    let m = apt_key_moves(&src, &global, &|p| ctx.root.read(p).ok(), &|p| ctx.exists(p), &codename, &foreign);
+    if m.writes.is_empty() && m.removes.is_empty() {
+        return Err(if m.skipped.is_empty() { "no third-party repository relies on the global keyring here".into() } else { format!("nothing it can move: {}", m.skipped.join("; ")) });
+    }
+    let mut plan = Plan::default();
+    for (path, content) in m.writes {
+        plan.steps.push(Step::Write { path, content, mode: 0o644 });
+    }
+    for path in m.removes {
+        plan.steps.push(Step::Remove { path });
+    }
+    for n in m.notes {
+        plan = plan.note(n);
+    }
+    for s in m.skipped {
+        plan = plan.note(format!("left as it is: {s}"));
+    }
+    Ok(plan.note("apt reads the keyrings at its next refresh (Packages › refresh); a vendor that rotates its key later needs the new one in the keyring named here"))
 }
 
 /// A .repo file's sections: id, enabled, gpgcheck off, and its gpgkey= values (several on one
@@ -418,7 +669,14 @@ pub fn repo_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
                 })
                 .collect();
             let codename = crate::sys::repocat::env(ctx).codename;
-            apt_repo_keys(&src, &global, &file_keys, &codename, now)
+            let foreign = crate::sys::repocat::foreign_uris(ctx);
+            let (mut bad, warn) = apt_repo_keys(&src, &global, &file_keys, &codename, &foreign, now);
+            // apt 3 (Debian 13, Ubuntu 25.04 and later) no longer reads the legacy keyring
+            let apt_major = ctx.cmd(&["apt", "--version"]).out.split_whitespace().nth(1).and_then(|v| v.split('.').next()).and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+            if apt_major >= 3 && global.iter().any(|(p, _, k)| p == "/etc/apt/trusted.gpg" && !k.is_empty()) {
+                bad.push(format!("/etc/apt/trusted.gpg: apt {apt_major} doesn't read this legacy keyring any more, so repositories signed by its keys fail to refresh (the fix moves them)"));
+            }
+            (bad, warn)
         }
         Family::Rhel => {
             let e = crate::sys::repocat::env(ctx);
@@ -956,7 +1214,7 @@ mod tests {
             ("/etc/apt/trusted.gpg.d/google-chrome.gpg".to_string(), Some("google-chrome-stable".to_string()), vec![("CHROME".to_string(), None)]),
             ("/etc/apt/trusted.gpg.d/empty.gpg".to_string(), None, vec![]),
         ];
-        let (bad, warn) = apt_repo_keys(&srcs, &global, &keys, "bookworm", NOW);
+        let (bad, warn) = apt_repo_keys(&srcs, &global, &keys, "bookworm", &[], NOW);
         assert_eq!(bad, ["/etc/apt/sources.list.d/old.sources: https://old.invalid/deb stable: every key it accepts has expired (the last on 2026-11-10), so apt refuses its updates"]);
         assert_eq!(warn.len(), 4, "{warn:#?}");
         assert!(warn[0].starts_with("/etc/apt/sources.list: https://vendor.invalid/apt stable: names no key"));
@@ -967,7 +1225,7 @@ mod tests {
         // a fingerprint in Signed-By selects from the global keys
         let fp = vec![("/etc/apt/sources.list.d/fp.list".to_string(), "deb [signed-by=legacy] https://fp.invalid/apt stable main\n".to_string())];
         let g2 = vec![("/etc/apt/trusted.gpg".to_string(), Some("x-archive-keyring".to_string()), vec![("LEGACY".to_string(), Some(NOW - DAY))])];
-        assert_eq!(apt_repo_keys(&fp, &g2, &keys, "bookworm", NOW).0.len(), 1);
+        assert_eq!(apt_repo_keys(&fp, &g2, &keys, "bookworm", &[], NOW).0.len(), 1);
     }
 
     /// An expiry finding about a file the catalog wrote names the refresh command; others don't.
@@ -986,6 +1244,102 @@ mod tests {
         assert!(got[0].ends_with("`ctrlpanel pkg repo refresh kubernetes` (Packages › Catalog, K) fetches the vendor's renewed key"));
         assert!(got[1].contains("`ctrlpanel pkg repo refresh grafana`"));
         assert!(!got[2].contains("refresh") && !got[3].contains("ctrlpanel pkg"));
+    }
+
+    /// apt's names for the signed indexes it keeps, as apt 2.7 (Ubuntu 24.04) wrote them for
+    /// Docker's, Kubernetes' (flat, "/"), Jenkins' (flat, "binary/") and NodeSource's
+    /// repositories (an underscore in the path is quoted).
+    #[test]
+    fn apt_list_names() {
+        assert_eq!(apt_list_base("https://download.docker.com/linux/ubuntu", "noble"), "/var/lib/apt/lists/download.docker.com_linux_ubuntu_dists_noble");
+        assert_eq!(apt_list_base("https://pkgs.k8s.io/core:/stable:/v1.37/deb/", "/"), "/var/lib/apt/lists/pkgs.k8s.io_core:_stable:_v1.37_deb");
+        assert_eq!(apt_list_base("https://pkg.jenkins.io/debian-stable", "binary/"), "/var/lib/apt/lists/pkg.jenkins.io_debian-stable_binary");
+        assert_eq!(apt_list_base("https://deb.nodesource.com/node_24.x", "nodistro"), "/var/lib/apt/lists/deb.nodesource.com_node%5f24.x_dists_nodistro");
+        assert_eq!(apt_list_base("https://user:secret@vendor.invalid/apt/", "stable"), "/var/lib/apt/lists/vendor.invalid_apt_dists_stable");
+    }
+
+    /// Signed-By added to one-line entries (with options or without, deb and deb-src, other
+    /// lines untouched) and to the right deb822 stanza.
+    #[test]
+    fn signed_by_edits() {
+        let t = "# comment\ndeb https://v.invalid/apt stable main\ndeb-src https://v.invalid/apt stable main\ndeb [arch=amd64] https://v.invalid/apt/ stable main\ndeb https://v.invalid/apt other main\ndeb [signed-by=/x.asc] https://v.invalid/apt stable main\n";
+        let (new, n) = one_line_signed_by(t, "https://v.invalid/apt", "stable", "/etc/apt/keyrings/v.asc");
+        assert_eq!(n, 3);
+        assert_eq!(new, "# comment\ndeb [signed-by=/etc/apt/keyrings/v.asc] https://v.invalid/apt stable main\ndeb-src [signed-by=/etc/apt/keyrings/v.asc] https://v.invalid/apt stable main\ndeb [arch=amd64 signed-by=/etc/apt/keyrings/v.asc] https://v.invalid/apt/ stable main\ndeb https://v.invalid/apt other main\ndeb [signed-by=/x.asc] https://v.invalid/apt stable main\n");
+        let d = "Types: deb\nURIs: https://a.invalid\nSuites: stable\nComponents: main\n\nTypes: deb\nURIs: https://v.invalid/apt\nSuites: stable\nComponents: main\n# a note\n";
+        let (new, n) = deb822_signed_by(d, "https://v.invalid/apt/", "stable", "/etc/apt/keyrings/v.asc");
+        assert_eq!(n, 1);
+        assert_eq!(new, "Types: deb\nURIs: https://a.invalid\nSuites: stable\nComponents: main\n\nTypes: deb\nURIs: https://v.invalid/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/v.asc\n# a note\n");
+        assert_eq!(deb822_signed_by(&new, "https://v.invalid/apt", "stable", "/y").1, 0, "once");
+    }
+
+    /// The signer of a real signed index found and its certificate moved: a test vendor whose
+    /// key only certifies and signs with a subkey (tests/fixtures/apt: a Release clear-signed and
+    /// detached-signed by GnuPG 2.4.4, both GOODSIG with gpgv), installed in trusted.gpg.d by
+    /// hand. The entry gets Signed-By to a keyring of the vendor's certificate alone, the global
+    /// file goes; another certificate in the same file keeps it; a package's file stays and is
+    /// named; an entry apt has no index of keeps every global file.
+    #[test]
+    fn apt_keys_moved() {
+        let key = include_bytes!("../../tests/fixtures/keys/subkey-renewed-2030.asc").to_vec();
+        let inrelease = include_bytes!("../../tests/fixtures/apt/vendor-InRelease").to_vec();
+        let detached = include_bytes!("../../tests/fixtures/apt/vendor-Release.gpg").to_vec();
+        let signers = crate::sys::pgp::signers(&inrelease);
+        assert_eq!(signers, ["5C92DF9299446A6114883E3BE4E5D25492254278"], "the signing subkey");
+        assert_eq!(crate::sys::pgp::signers(&detached), signers);
+        let lists = |p: &str| -> Option<Vec<u8>> {
+            match p {
+                "/var/lib/apt/lists/vendor.invalid_apt_dists_stable_InRelease" => Some(inrelease.clone()),
+                "/var/lib/apt/lists/flat.invalid_repo_binary_Release.gpg" => Some(detached.clone()),
+                _ => None,
+            }
+        };
+        let none = |_: &str| false;
+        let src = vec![
+            ("/etc/apt/sources.list".to_string(), "deb http://deb.debian.org/debian bookworm main\n".to_string()),
+            ("/etc/apt/sources.list.d/vendor.list".to_string(), "deb [arch=amd64] https://vendor.invalid/apt stable main\n".to_string()),
+            ("/etc/apt/sources.list.d/flat.sources".to_string(), "Types: deb\nURIs: https://flat.invalid/repo\nSuites: binary/\n".to_string()),
+        ];
+        let global = vec![("/etc/apt/trusted.gpg.d/vendor.asc".to_string(), None, key.clone())];
+        let m = apt_key_moves(&src, &global, &lists, &none, "bookworm", &[]);
+        assert!(m.skipped.is_empty(), "{:?}", m.skipped);
+        assert_eq!(m.removes, ["/etc/apt/trusted.gpg.d/vendor.asc"]);
+        assert_eq!(m.writes.len(), 4, "two keyrings, two sources: {:#?}", m.writes);
+        let (kpath, kring) = &m.writes[0];
+        assert_eq!(kpath, "/etc/apt/keyrings/vendor-invalid.asc");
+        assert_eq!(crate::sys::pgp::certificates(kring.as_bytes()).unwrap(), crate::sys::pgp::certificates(&key).unwrap(), "the same certificate, re-armored");
+        assert_eq!((m.writes[1].0.as_str(), &m.writes[1].1), ("/etc/apt/keyrings/flat-invalid.asc", kring), "a keyring per host, here with the same key");
+        assert_eq!(m.writes[2], ("/etc/apt/sources.list.d/vendor.list".to_string(), "deb [arch=amd64 signed-by=/etc/apt/keyrings/vendor-invalid.asc] https://vendor.invalid/apt stable main\n".to_string()));
+        assert_eq!(m.writes[3], ("/etc/apt/sources.list.d/flat.sources".to_string(), "Types: deb\nURIs: https://flat.invalid/repo\nSuites: binary/\nSigned-By: /etc/apt/keyrings/flat-invalid.asc\n".to_string()), "the flat repository's detached Release.gpg");
+        assert!(m.notes.iter().any(|n| n.contains("signed by 9109 393E 7325 1542 BF9E  1273 5689 E29F 7995 D5B3") || n.contains("9109 393E 7325 1542 BF9E 1273 5689 E29F 7995 D5B3")), "{:?}", m.notes);
+        // the global file also holds another certificate: kept
+        let mut both = key.clone();
+        both.extend_from_slice(b"\n");
+        both.extend_from_slice(crate::sys::pgp::tests_key().as_bytes());
+        let m = apt_key_moves(&src[..2], &[("/etc/apt/trusted.gpg".to_string(), None, both)], &lists, &none, "bookworm", &[]);
+        assert!(m.removes.is_empty() && m.notes.iter().any(|n| n.starts_with("keeps /etc/apt/trusted.gpg: it also holds")), "{:?}", m.notes);
+        // a package's file: named in place, not removed
+        let m = apt_key_moves(&src[..2], &[("/etc/apt/trusted.gpg.d/vendor.gpg".to_string(), Some("vendor-keyring".to_string()), key.clone())], &lists, &none, "bookworm", &[]);
+        assert!(m.removes.is_empty());
+        assert_eq!(m.writes, [("/etc/apt/sources.list.d/vendor.list".to_string(), "deb [arch=amd64 signed-by=/etc/apt/trusted.gpg.d/vendor.gpg] https://vendor.invalid/apt stable main\n".to_string())]);
+        // an entry apt has no index of: left as it is, and every global file kept
+        let mut more = src[..2].to_vec();
+        more.push(("/etc/apt/sources.list.d/new.list".to_string(), "deb https://new.invalid/apt stable main\n".to_string()));
+        let m = apt_key_moves(&more, &global, &lists, &none, "bookworm", &[]);
+        assert!(m.removes.is_empty() && m.skipped.len() == 1 && m.skipped[0].contains("refresh the package lists"), "{m:?}");
+        assert_eq!(m.writes.len(), 2, "the vendor's entry still moves");
+        // an entry shaped like the archive (Tailscale's): moved once it is known to be foreign;
+        // an index apt refused (apt 3 doesn't read /etc/apt/trusted.gpg) is read from partial/
+        let shaped = vec![("/etc/apt/sources.list.d/ts.list".to_string(), "deb https://pkgs.tailscale.com/stable/debian bookworm main\n".to_string())];
+        let legacy = vec![("/etc/apt/trusted.gpg".to_string(), None, key.clone())];
+        let refused = |p: &str| (p == "/var/lib/apt/lists/partial/pkgs.tailscale.com_stable_debian_dists_bookworm_InRelease").then(|| inrelease.clone());
+        assert!(apt_key_moves(&shaped, &legacy, &refused, &none, "bookworm", &[]).writes.is_empty(), "taken for the archive");
+        let m = apt_key_moves(&shaped, &legacy, &refused, &none, "bookworm", &["https://pkgs.tailscale.com/stable/debian".to_string()]);
+        assert_eq!(m.removes, ["/etc/apt/trusted.gpg"]);
+        assert_eq!(m.writes[1].1, "deb [signed-by=/etc/apt/keyrings/pkgs-tailscale-com.asc] https://pkgs.tailscale.com/stable/debian bookworm main\n");
+        // a keyring name taken by another file gets a number
+        let taken = |p: &str| p == "/etc/apt/keyrings/vendor-invalid.asc";
+        assert_eq!(apt_key_moves(&src[..2], &global, &lists, &taken, "bookworm", &[]).writes[0].0, "/etc/apt/keyrings/vendor-invalid-2.asc");
     }
 
     /// .repo gpgkey values on one line, several, or on indented lines after it; dnf keys judged

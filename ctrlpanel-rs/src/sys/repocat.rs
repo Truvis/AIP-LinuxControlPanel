@@ -251,11 +251,77 @@ fn apt_entries(ctx: &Ctx) -> Vec<Repo> {
     apt_files(ctx).into_iter().flat_map(|(f, t, d)| if d { repos::parse_deb822(&f, &t) } else { repos::parse_list(&f, &t) }).collect()
 }
 
-/// Whether a parsed entry is the archive of release `codename`.
-fn is_archive(r: &Repo, codename: &str) -> bool {
+/// Whether a parsed entry is the archive of release `codename` (not one of `foreign`).
+fn is_archive(r: &Repo, codename: &str, foreign: &[String]) -> bool {
     let sv: Vec<&str> = r.suites.split_whitespace().collect();
     let cv: Vec<&str> = r.components.split_whitespace().collect();
-    r.kind.split_whitespace().any(|k| k == "deb") && r.uri.split_whitespace().any(|u| apt_archive(u, &sv, &cv, codename))
+    r.kind.split_whitespace().any(|k| k == "deb") && r.uri.split_whitespace().any(|u| archive_in(u, &sv, &cv, codename, foreign))
+}
+
+/// `apt_archive`, for a URI that isn't one of `foreign`.
+fn archive_in(uri: &str, suites: &[&str], comps: &[&str], codename: &str, foreign: &[String]) -> bool {
+    apt_archive(uri, suites, comps, codename) && !foreign.iter().any(|f| f == uri.trim_end_matches('/'))
+}
+
+/// The keyrings the distributions' own archives are signed with (Signed-By of debian.sources and
+/// ubuntu.sources, and their ports and cloud images).
+const ARCHIVE_KEYRINGS: [&str; 5] = ["/usr/share/keyrings/debian-archive-", "/usr/share/keyrings/debian-ports-archive-", "/usr/share/keyrings/ubuntu-archive-", "/usr/share/keyrings/ubuntu-keyring", "/usr/share/keyrings/ubuntu-cloudimage-"];
+
+/// The URIs of apt entries that aren't the distribution's archive, however their address looks
+/// (a vendor's https://pkgs.tailscale.com/stable/ubuntu noble main has the archive's shape): those
+/// whose Signed-By names a keyring that isn't the distribution's, and those whose signed index,
+/// as apt keeps it, has an Origin other than Debian or Ubuntu.
+pub fn foreign_uris(ctx: &Ctx) -> Vec<String> {
+    use std::io::Read;
+    let origin = |path: &str| -> Option<String> {
+        let mut head = vec![0u8; 4096];
+        let n = std::fs::File::open(ctx.root.p(path)).ok()?.read(&mut head).ok()?;
+        String::from_utf8_lossy(&head[..n]).lines().find_map(|l| l.strip_prefix("Origin:")).map(|o| o.trim().to_string())
+    };
+    let mut out: Vec<String> = Vec::new();
+    for r in apt_entries(ctx) {
+        let other_key = r.key.split([' ', ',']).any(|t| t.starts_with('/') && !ARCHIVE_KEYRINGS.iter().any(|k| t.starts_with(k)));
+        for u in r.uri.split_whitespace() {
+            let other_origin = r.suites.split_whitespace().any(|su| {
+                let b = apt_list_base(u, su);
+                // or the one apt refused, in partial/ (apt 3 no longer reads /etc/apt/trusted.gpg)
+                let p = b.replacen("/var/lib/apt/lists/", "/var/lib/apt/lists/partial/", 1);
+                [format!("{b}_InRelease"), format!("{b}_Release"), format!("{p}_InRelease"), format!("{p}_Release")].iter().find_map(|f| origin(f)).is_some_and(|o| o != "Debian" && o != "Ubuntu")
+            });
+            let u = u.trim_end_matches('/').to_string();
+            if (other_key || other_origin) && !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// Where apt keeps the signed index of a repository it has read: /var/lib/apt/lists/ and the URI
+/// without its scheme or credentials, then dists/SUITE (a flat repository's suite is a path),
+/// each character apt quotes written %xx, '/' as '_' (apt's URItoFileName). Append "_InRelease",
+/// or "_Release" and "_Release.gpg". apt keeps one it refused in lists/partial/.
+pub fn apt_list_base(uri: &str, suite: &str) -> String {
+    let u = uri.split_once("://").map_or(uri, |x| x.1);
+    let (auth, path) = u.split_once('/').map_or((u, ""), |(a, p)| (a, p));
+    let auth = auth.rsplit_once('@').map_or(auth, |x| x.1);
+    let base = format!("{auth}/{path}");
+    let base = base.trim_end_matches('/');
+    let full = if suite.ends_with('/') {
+        let s = suite.trim_matches('/');
+        if s.is_empty() { base.to_string() } else { format!("{base}/{s}") }
+    } else {
+        format!("{base}/dists/{suite}")
+    };
+    let mut q = String::new();
+    for b in full.bytes() {
+        if b <= b' ' || b >= 0x7f || b"\\|{}[]<>\"^~_=!@#$%^&*".contains(&b) {
+            q.push_str(&format!("%{b:02x}"));
+        } else {
+            q.push(if b == b'/' { '_' } else { char::from(b) });
+        }
+    }
+    format!("/var/lib/apt/lists/{q}")
 }
 
 /// The dnf repositories, with dnf5's overrides (/etc/dnf/repos.override.d, written by
@@ -304,7 +370,8 @@ pub fn state(ctx: &Ctx, e: &Env, k: &Known) -> State {
         Ctl::Info => State::Shown,
         Ctl::AptComponent(c) => {
             // by suite: on for a suite when any of its entries has it (a component can have a line of its own)
-            let arch: Vec<Repo> = apt_entries(ctx).into_iter().filter(|r| r.enabled && is_archive(r, &e.codename)).collect();
+            let foreign = foreign_uris(ctx);
+            let arch: Vec<Repo> = apt_entries(ctx).into_iter().filter(|r| r.enabled && is_archive(r, &e.codename, &foreign)).collect();
             let mut suites: Vec<(String, bool)> = Vec::new();
             for r in &arch {
                 let has = r.components.split_whitespace().any(|x| x == c);
@@ -325,15 +392,17 @@ pub fn state(ctx: &Ctx, e: &Env, k: &Known) -> State {
         }
         Ctl::AptSource => {
             let all = apt_entries(ctx);
-            if !all.iter().any(|r| r.enabled && is_archive(r, &e.codename)) {
+            let foreign = foreign_uris(ctx);
+            if !all.iter().any(|r| r.enabled && is_archive(r, &e.codename, &foreign)) {
                 return State::Unavailable("no entry for the distribution's archive in the apt sources".into());
             }
-            let src = |r: &Repo| r.enabled && r.kind.split_whitespace().any(|k| k == "deb-src") && r.uri.split_whitespace().any(|u| apt_archive(u, &r.suites.split_whitespace().collect::<Vec<_>>(), &r.components.split_whitespace().collect::<Vec<_>>(), &e.codename));
+            let src = |r: &Repo| r.enabled && r.kind.split_whitespace().any(|k| k == "deb-src") && r.uri.split_whitespace().any(|u| archive_in(u, &r.suites.split_whitespace().collect::<Vec<_>>(), &r.components.split_whitespace().collect::<Vec<_>>(), &e.codename, &foreign));
             if all.iter().any(src) { State::On } else { State::Off }
         }
         Ctl::AptPocket { suffix, .. } => {
             let suite = format!("{}-{suffix}", e.codename);
-            if apt_entries(ctx).iter().any(|r| r.enabled && is_archive(r, &e.codename) && r.suites.split_whitespace().any(|s| s == suite)) { State::On } else { State::Off }
+            let foreign = foreign_uris(ctx);
+            if apt_entries(ctx).iter().any(|r| r.enabled && is_archive(r, &e.codename, &foreign) && r.suites.split_whitespace().any(|s| s == suite)) { State::On } else { State::Off }
         }
         Ctl::Dnf(id) => match dnf_repos(ctx).into_iter().find(|r| r.at == id) {
             Some(r) if r.enabled => State::On,
@@ -411,13 +480,8 @@ fn armor(key: &[u8]) -> String {
         return String::from_utf8_lossy(key).into_owned();
     }
     // base64 with its "=" padding (RFC 4648 4), which armor requires: Debian 13's sqv refuses a
-    // block without it ("Invalid ASCII Armor footer"); the SSH encoder leaves it out
-    let mut b64 = crate::sys::sshkeys::b64_encode(key);
-    while !b64.len().is_multiple_of(4) {
-        b64.push('=');
-    }
-    let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
-    format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n", lines.join("\n"))
+    // block without it ("Invalid ASCII Armor footer")
+    crate::sys::pgp::enarmor(key)
 }
 
 /// The plan that turns catalog entry `id` on or off (adds or removes a third-party one).
@@ -445,8 +509,9 @@ pub fn set_plan(ctx: &Ctx, id: &str, on: bool, fetch: &dyn Fn(&str) -> Result<Ve
     match k.ctl {
         Ctl::Info => unreachable!("handled above"),
         Ctl::AptComponent(c) => {
+            let foreign = foreign_uris(ctx);
             for (path, text, deb822) in apt_files(ctx) {
-                let (new, n) = apt_edit(&text, deb822, AptPart::Component(c), on, &e.codename);
+                let (new, n) = apt_edit_skip(&text, deb822, AptPart::Component(c), on, &e.codename, &foreign);
                 if n > 0 {
                     plan.steps.push(Step::Write { mode: mode_of(ctx, &path), path, content: new });
                 }
@@ -457,8 +522,9 @@ pub fn set_plan(ctx: &Ctx, id: &str, on: bool, fetch: &dyn Fn(&str) -> Result<Ve
         }
         Ctl::AptPocket { suffix, uri } => apt_pocket(ctx, &e, &mut plan, &format!("{}-{suffix}", e.codename), uri, on)?,
         Ctl::AptSource => {
+            let foreign = foreign_uris(ctx);
             for (path, text, deb822) in apt_files(ctx) {
-                let (new, n) = apt_src_edit(&text, deb822, on, &e.codename);
+                let (new, n) = apt_src_edit_skip(&text, deb822, on, &e.codename, &foreign);
                 if n > 0 {
                     plan.steps.push(Step::Write { mode: mode_of(ctx, &path), path, content: new });
                 }
@@ -532,8 +598,9 @@ pub fn set_plan(ctx: &Ctx, id: &str, on: bool, fetch: &dyn Fn(&str) -> Result<Ve
 /// (commented out, `Enabled: no`); nothing is deleted.
 fn apt_pocket(ctx: &Ctx, e: &Env, plan: &mut Plan, suite: &str, uri: Option<&str>, on: bool) -> Result<(), String> {
     let files = apt_files(ctx);
+    let foreign = foreign_uris(ctx);
     let only = |r: &Repo| r.suites.split_whitespace().eq([suite]);
-    let ours = |r: &Repo| r.uri.split_whitespace().any(|u| apt_archive(u, &[suite], &r.components.split_whitespace().collect::<Vec<_>>(), &e.codename));
+    let ours = |r: &Repo| r.uri.split_whitespace().any(|u| archive_in(u, &[suite], &r.components.split_whitespace().collect::<Vec<_>>(), &e.codename, &foreign));
     let mut news: Vec<(String, String, String, bool)> = files.iter().map(|(p, t, d)| (p.clone(), t.clone(), t.clone(), *d)).collect();
     for (path, _, new, deb822) in news.iter_mut() {
         let entries = if *deb822 { repos::parse_deb822(path, new) } else { repos::parse_list(path, new) };
@@ -542,7 +609,7 @@ fn apt_pocket(ctx: &Ctx, e: &Env, plan: &mut Plan, suite: &str, uri: Option<&str
                 *new = repos::toggled(new, r, true)?;
             }
         } else {
-            *new = apt_edit(new, *deb822, AptPart::Suite(suite), false, &e.codename).0;
+            *new = apt_edit_skip(new, *deb822, AptPart::Suite(suite), false, &e.codename, &foreign).0;
             if *deb822 {
                 for r in repos::parse_deb822(path, new).iter().filter(|r| only(r) && r.enabled && ours(r)) {
                     *new = repos::toggled(new, r, false)?;
@@ -555,19 +622,19 @@ fn apt_pocket(ctx: &Ctx, e: &Env, plan: &mut Plan, suite: &str, uri: Option<&str
         match uri {
             None => {
                 for (_, _, new, deb822) in news.iter_mut() {
-                    *new = apt_edit(new, *deb822, AptPart::Suite(suite), true, &e.codename).0;
+                    *new = apt_edit_skip(new, *deb822, AptPart::Suite(suite), true, &e.codename, &foreign).0;
                 }
             }
             Some(u) => {
                 // an entry of its own, after the release's: its types, components and key
                 let base = news.iter().position(|(path, _, text, deb822)| {
                     let entries = if *deb822 { repos::parse_deb822(path, text) } else { repos::parse_list(path, text) };
-                    entries.iter().any(|r| r.enabled && is_archive(r, &e.codename) && r.suites.split_whitespace().any(|s| s == e.codename))
+                    entries.iter().any(|r| r.enabled && is_archive(r, &e.codename, &foreign) && r.suites.split_whitespace().any(|s| s == e.codename))
                 });
                 let i = base.ok_or_else(|| format!("there's no entry for {} itself to model {suite} on", e.codename))?;
                 let (path, _, text, deb822) = &news[i];
                 let entries = if *deb822 { repos::parse_deb822(path, text) } else { repos::parse_list(path, text) };
-                let r = entries.into_iter().find(|r| r.enabled && is_archive(r, &e.codename) && r.suites.split_whitespace().any(|s| s == e.codename)).expect("found above");
+                let r = entries.into_iter().find(|r| r.enabled && is_archive(r, &e.codename, &foreign) && r.suites.split_whitespace().any(|s| s == e.codename)).expect("found above");
                 // ports.ubuntu.com carries every pocket of the architectures it serves, security included
                 let u = r.uri.split_whitespace().find(|x| x.contains("/ubuntu-ports")).unwrap_or(u);
                 let sep = if text.ends_with('\n') || text.is_empty() { "" } else { "\n" };
@@ -754,7 +821,10 @@ pub fn refresh_plan(ctx: &Ctx, id: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>,
         let new = armor(&key);
         let old = ctx.file(path).unwrap_or_default();
         let when = |b: &[u8]| key_expiry(b).map_or("never expires".to_string(), |x| format!("expires {}", day(x)));
-        if old.trim() == new.trim() {
+        // the same keys (fingerprints, subkeys) lasting as long: the same key, however its file is
+        // laid out (a keyserver may serve it with other armor or certifications)
+        let certs = |d: &[u8]| crate::sys::pgp::certificates(d).ok().map(|cs| cs.into_iter().map(|c| (c.fpr, c.subkeys)).collect::<Vec<_>>());
+        if certs(old.as_bytes()).is_some() && certs(old.as_bytes()) == certs(new.as_bytes()) && crate::sys::pgp::expiries(old.as_bytes()).ok() == crate::sys::pgp::expiries(new.as_bytes()).ok() {
             plan.notes.push(format!("{path}: the vendor serves the same key ({})", when(new.as_bytes())));
             continue;
         }
@@ -772,7 +842,8 @@ pub fn refresh_plan(ctx: &Ctx, id: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>,
 /// many entries changed. deb822: deb-src in the Types of each archive stanza. One-line: the
 /// archive's deb-src lines commented out, or back in; where there are none, a deb-src twin added
 /// after each deb line.
-pub fn apt_src_edit(text: &str, deb822: bool, on: bool, codename: &str) -> (String, usize) {
+/// (The entries of `foreign` are left out: see `foreign_uris`.)
+pub fn apt_src_edit_skip(text: &str, deb822: bool, on: bool, codename: &str, foreign: &[String]) -> (String, usize) {
     let end = if text.ends_with('\n') || text.is_empty() { "\n" } else { "" };
     let mut n = 0;
     let mut out: Vec<String> = Vec::new();
@@ -793,7 +864,7 @@ pub fn apt_src_edit(text: &str, deb822: bool, on: bool, codename: &str) -> (Stri
                 in_stanza = true;
             }
             let r = entries.get(stanza);
-            let archive = r.is_some_and(|r| r.enabled && r.uri.split_whitespace().any(|u| apt_archive(u, &r.suites.split_whitespace().collect::<Vec<_>>(), &r.components.split_whitespace().collect::<Vec<_>>(), codename)));
+            let archive = r.is_some_and(|r| r.enabled && r.uri.split_whitespace().any(|u| archive_in(u, &r.suites.split_whitespace().collect::<Vec<_>>(), &r.components.split_whitespace().collect::<Vec<_>>(), codename, foreign)));
             match l.split_once(':') {
                 Some((k, v)) if in_stanza && archive && k.trim().eq_ignore_ascii_case("Types") => {
                     let mut t: Vec<&str> = v.split_whitespace().collect();
@@ -816,7 +887,7 @@ pub fn apt_src_edit(text: &str, deb822: bool, on: bool, codename: &str) -> (Stri
     }
     let parsed = repos::parse_list("", text);
     let at = |i: usize| parsed.iter().find(|r| r.at == i.to_string());
-    let archive = |r: &Repo| apt_archive(&r.uri, &r.suites.split_whitespace().collect::<Vec<_>>(), &r.components.split_whitespace().collect::<Vec<_>>(), codename);
+    let archive = |r: &Repo| archive_in(&r.uri, &r.suites.split_whitespace().collect::<Vec<_>>(), &r.components.split_whitespace().collect::<Vec<_>>(), codename, foreign);
     let have_src = parsed.iter().any(|r| r.kind == "deb-src" && archive(r));
     for (i, l) in text.lines().enumerate() {
         match at(i) {
@@ -1238,7 +1309,13 @@ pub enum AptPart<'a> {
 /// end of each matching line; a suite as a copy of the release's line with the suite changed
 /// (added after it), or the lines of that suite taken out. Commented-out entries are left alone;
 /// a component isn't removed where it is the entry's last.
+#[cfg(test)]
 pub fn apt_edit(text: &str, deb822: bool, part: AptPart, add: bool, codename: &str) -> (String, usize) {
+    apt_edit_skip(text, deb822, part, add, codename, &[])
+}
+
+/// `apt_edit`, leaving out the entries of `foreign` (see `foreign_uris`).
+pub fn apt_edit_skip(text: &str, deb822: bool, part: AptPart, add: bool, codename: &str, foreign: &[String]) -> (String, usize) {
     let mut out: Vec<String> = Vec::new();
     let mut n = 0;
     if deb822 {
@@ -1268,7 +1345,7 @@ pub fn apt_edit(text: &str, deb822: bool, part: AptPart, add: bool, codename: &s
                 AptPart::Component(_) => field("Components"),
                 AptPart::Suite(_) => field("Suites").filter(|_| sv.contains(&codename)),
             };
-            let matching = enabled && uris.split_whitespace().any(|u| apt_archive(u, &sv, &cv, codename));
+            let matching = enabled && uris.split_whitespace().any(|u| archive_in(u, &sv, &cv, codename, foreign));
             let mut st: Vec<String> = st.iter().map(|s| s.to_string()).collect();
             if let (true, Some(j)) = (matching, target)
                 && !continued(j)
@@ -1309,7 +1386,7 @@ pub fn apt_edit(text: &str, deb822: bool, part: AptPart, add: bool, codename: &s
     let lines: Vec<&str> = text.lines().collect();
     for l in &lines {
         let active = !l.trim_start().starts_with('#');
-        let p = parse(l).filter(|(_, uri, suite, comps)| active && apt_archive(uri, &[suite.as_str()], &comps.iter().map(String::as_str).collect::<Vec<_>>(), codename));
+        let p = parse(l).filter(|(_, uri, suite, comps)| active && archive_in(uri, &[suite.as_str()], &comps.iter().map(String::as_str).collect::<Vec<_>>(), codename, foreign));
         match (part, p) {
             (AptPart::Component(w), Some((head, uri, suite, mut comps))) => {
                 // components can be spread over several lines of one suite (Ubuntu 22.04's
@@ -2074,27 +2151,58 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         let osr = "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n";
         let e = Env { id: "debian".into(), like: vec![], version: "13".into(), major: "13".into(), codename: "trixie".into(), family: Family::Debian, arch: "amd64".into() };
         let src = v::kubernetes(&e).unwrap().files[0].1.clone();
-        let stale = KEY.replace("Version: GnuPG", "Comment: an older copy\nVersion: GnuPG");
+        // a stored key that isn't the vendor's (here another key altogether) is replaced
+        let stale = crate::sys::pgp::tests_key().to_string();
         let ctx = system("k8s", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/kubernetes.sources", src.as_str()), ("/etc/apt/keyrings/kubernetes.asc", stale.as_str())], &[("dpkg --print-architecture", 0, "amd64\n")]);
         let k = find(&ctx, "kubernetes").unwrap();
         let keys = keys_here(&ctx, &e, k);
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].1.map(day).as_deref(), Some("2026-12-29"));
+        assert_eq!(keys[0].1, None, "the test key in its place never expires");
         let fetch = |url: &str| -> Result<Vec<u8>, String> {
             assert_eq!(url, "https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key");
             Ok(KEY.as_bytes().to_vec())
         };
         let p = refresh_plan(&ctx, "kubernetes", &fetch).unwrap();
         assert_eq!(written(&p, "/etc/apt/keyrings/kubernetes.asc"), Some(KEY));
-        assert!(p.notes.iter().any(|n| n.contains("was expires 2026-12-29, now expires 2026-12-29")), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.contains("was never expires, now expires 2026-12-29")), "{:?}", p.notes);
         let other = |_: &str| -> Result<Vec<u8>, String> { Ok(crate::sys::pgp::tests_key().as_bytes().to_vec()) };
         assert!(refresh_plan(&ctx, "kubernetes", &other).unwrap_err().contains("refused the signing key"));
         let ctx = system("k8s2", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/kubernetes.sources", src.as_str()), ("/etc/apt/keyrings/kubernetes.asc", KEY)], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        assert!(refresh_plan(&ctx, "kubernetes", &fetch).unwrap_err().contains("same key"));
+        // the same key laid out otherwise (an armor comment): the same key
+        let commented = KEY.replace("Version: GnuPG", "Comment: another copy\nVersion: GnuPG");
+        let ctx = system("k8s4", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/kubernetes.sources", src.as_str()), ("/etc/apt/keyrings/kubernetes.asc", commented.as_str())], &[("dpkg --print-architecture", 0, "amd64\n")]);
         assert!(refresh_plan(&ctx, "kubernetes", &fetch).unwrap_err().contains("same key"));
         assert!(refresh_plan(&ctx, "main", &no_fetch).unwrap_err().contains("distribution's own"));
         // not set up by ctrlpanel: nothing of ctrlpanel's to refresh
         let ctx = system("k8s3", Family::Debian, &[("/etc/os-release", osr)], &[("dpkg --print-architecture", 0, "amd64\n")]);
         assert!(refresh_plan(&ctx, "kubernetes", &no_fetch).unwrap_err().contains("wasn't set up by ctrlpanel"));
+    }
+
+    /// A vendor's entry shaped like the archive (Tailscale's ".../stable/ubuntu noble main") isn't
+    /// the archive: known by the Origin of the index apt keeps of it, or by a Signed-By keyring
+    /// that isn't the distribution's; turning universe on leaves it alone.
+    #[test]
+    fn archive_shaped_vendor_entries() {
+        let list = "deb http://archive.ubuntu.com/ubuntu noble main\ndeb https://pkgs.tailscale.com/stable/ubuntu noble main\ndeb [signed-by=/usr/share/keyrings/zabbix.gpg] https://repo.zabbix.com/zabbix/7.0/ubuntu noble main\n";
+        let osr = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n";
+        let files = [
+            ("/etc/os-release", osr),
+            ("/etc/apt/sources.list", list),
+            ("/var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_noble_InRelease", "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nOrigin: Ubuntu\nLabel: Ubuntu\n"),
+            ("/var/lib/apt/lists/pkgs.tailscale.com_stable_ubuntu_dists_noble_InRelease", "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nOrigin: Tailscale\nLabel: Tailscale\n"),
+        ];
+        let ctx = system("shaped", Family::Debian, &files, &[("dpkg --print-architecture", 0, "amd64\n")]);
+        assert_eq!(foreign_uris(&ctx), ["https://pkgs.tailscale.com/stable/ubuntu", "https://repo.zabbix.com/zabbix/7.0/ubuntu"]);
+        // an index apt refused, in partial/, says so too
+        let mut refused = files.to_vec();
+        refused.retain(|(p, _)| !p.contains("tailscale"));
+        refused.push(("/var/lib/apt/lists/partial/pkgs.tailscale.com_stable_ubuntu_dists_noble_InRelease", "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nDate: Sun, 06 Dec 2026 21:20:21 UTC\nOrigin: Tailscale\n"));
+        let ctx2 = system("shaped2", Family::Debian, &refused, &[("dpkg --print-architecture", 0, "amd64\n")]);
+        assert!(foreign_uris(&ctx2).contains(&"https://pkgs.tailscale.com/stable/ubuntu".to_string()));
+        assert!(apt_archive("https://pkgs.tailscale.com/stable/ubuntu", &["noble"], &["main"], "noble"), "the shape alone says archive");
+        let p = set_plan(&ctx, "universe", true, &no_fetch).unwrap();
+        assert_eq!(written(&p, "/etc/apt/sources.list"), Some("deb http://archive.ubuntu.com/ubuntu noble main universe\ndeb https://pkgs.tailscale.com/stable/ubuntu noble main\ndeb [signed-by=/usr/share/keyrings/zabbix.gpg] https://repo.zabbix.com/zabbix/7.0/ubuntu noble main\n"));
     }
 
     /// os-release values go into repository files: a codename with a line break in it can't add

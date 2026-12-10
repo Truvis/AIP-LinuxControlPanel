@@ -178,6 +178,118 @@ fn signature(b: &[u8], fpr: &str, types: &[u8]) -> Option<(u64, u64, Option<u8>)
     (issuer_ok != Some(false)).then_some((made, expiry, flags))
 }
 
+/// One certificate of a keyring: its primary key's fingerprint, its subkeys' and its packets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cert {
+    /// The primary key's fingerprint.
+    pub fpr: String,
+    /// Its subkeys' fingerprints.
+    pub subkeys: Vec<String>,
+    /// Its packets as they are in the keyring, from the primary key to the next one.
+    pub bytes: Vec<u8>,
+}
+
+impl Cert {
+    /// Whether a signature's issuer (a fingerprint, or a 16-digit key ID: the low 64 bits of a v4
+    /// fingerprint, the high 64 of a v6 one) is this certificate's primary key or a subkey.
+    pub fn issued(&self, issuer: &str) -> bool {
+        std::iter::once(&self.fpr).chain(&self.subkeys).any(|f| f == issuer || (issuer.len() == 16 && (f.ends_with(issuer) || (f.len() == 64 && f.starts_with(issuer)))))
+    }
+}
+
+/// The certificates in a keyring file (armored or binary), in file order.
+pub fn certificates(data: &[u8]) -> Result<Vec<Cert>, String> {
+    let bin = if armored(data) { dearmor(data)? } else { data.to_vec() };
+    let mut out: Vec<Cert> = Vec::new();
+    let mut i = 0;
+    while i < bin.len() {
+        let (tag, body, next) = packet(&bin, i)?;
+        match tag {
+            6 => out.push(Cert { fpr: fingerprint(body)?, subkeys: Vec::new(), bytes: Vec::new() }),
+            14 => {
+                if let Some(c) = out.last_mut() {
+                    c.subkeys.push(fingerprint(body)?);
+                }
+            }
+            _ => {}
+        }
+        if let Some(c) = out.last_mut() {
+            c.bytes.extend_from_slice(&bin[i..next]);
+        }
+        i = next;
+    }
+    if out.is_empty() {
+        return Err("there is no OpenPGP public key in it".into());
+    }
+    Ok(out)
+}
+
+/// Who made the signatures in `data`: an apt InRelease (clear-signed), a Release.gpg (armored or
+/// binary) or any armored signature. Each is the issuer's fingerprint (subpacket 33) where the
+/// signature names it, else its 16-digit key ID (subpacket 16), upper case.
+pub fn signers(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let bin = if text.contains("-----BEGIN PGP SIGNATURE-----") { dearmor_kind(data, "SIGNATURE").unwrap_or_default() } else { data.to_vec() };
+    let hex = |d: &[u8]| d.iter().map(|x| format!("{x:02X}")).collect::<String>();
+    let be = |s: &[u8]| s.iter().fold(0usize, |a, x| (a << 8) | usize::from(*x));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bin.len() {
+        let Ok((tag, b, next)) = packet(&bin, i) else { break };
+        i = next;
+        if tag != 2 {
+            continue;
+        }
+        let n = match b.first() {
+            Some(4) => 2,
+            Some(6) => 4,
+            _ => continue,
+        };
+        let (mut fpr, mut id) = (None, None);
+        let Some(hl) = b.get(4..4 + n).map(be) else { continue };
+        let ul_at = 4 + n + hl;
+        let Some(ul) = b.get(ul_at..ul_at + n).map(be) else { continue };
+        for area in [b.get(4 + n..4 + n + hl), b.get(ul_at + n..ul_at + n + ul)].into_iter().flatten() {
+            let mut j = 0;
+            while j < area.len() {
+                let o1 = usize::from(area[j]);
+                let (len, start) = match o1 {
+                    0..=191 => (o1, j + 1),
+                    192..=254 => match area.get(j + 1) {
+                        Some(o2) => (((o1 - 192) << 8) + usize::from(*o2) + 192, j + 2),
+                        None => break,
+                    },
+                    _ => match area.get(j + 1..j + 5) {
+                        Some(x) => (be(x), j + 5),
+                        None => break,
+                    },
+                };
+                let Some(sub) = area.get(start..start + len) else { break };
+                match (sub.first().map(|t| t & 0x7f), sub.len()) {
+                    (Some(33), l) if l > 2 => fpr = Some(hex(&sub[2..])),
+                    (Some(16), 9) => id = Some(hex(&sub[1..])),
+                    _ => {}
+                }
+                j = start + len;
+            }
+        }
+        if let Some(who) = fpr.or(id) {
+            out.push(who);
+        }
+    }
+    out
+}
+
+/// An ASCII-armored public key block of binary packets (RFC 9580 6; base64 padded, no CRC line).
+pub fn enarmor(bin: &[u8]) -> String {
+    let mut b64 = crate::sys::sshkeys::b64_encode(bin);
+    while !b64.len().is_multiple_of(4) {
+        b64.push('=');
+    }
+    let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
+    format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n", lines.join("\n"))
+}
+
 /// The fingerprints in `data` if every primary key there is one of `pinned` (spaces and case
 /// ignored), else why not.
 pub fn check_pinned(data: &[u8], pinned: &[&str]) -> Result<Vec<String>, String> {
@@ -206,13 +318,19 @@ fn armored(data: &[u8]) -> bool {
 /// The binary packets of every public key block in an armored file. Armor headers ("Key:
 /// value" lines) and the optional CRC-24 line ("=" and four characters) are skipped.
 fn dearmor(data: &[u8]) -> Result<Vec<u8>, String> {
-    let text = std::str::from_utf8(data).map_err(|_| "the armored key isn't text".to_string())?;
+    dearmor_kind(data, "PUBLIC KEY BLOCK")
+}
+
+/// The binary packets of every armored block of one kind ("PUBLIC KEY BLOCK", "SIGNATURE").
+fn dearmor_kind(data: &[u8], kind: &str) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(data).map_err(|_| "the armored data isn't text".to_string())?;
+    let (begin, end) = (format!("-----BEGIN PGP {kind}-----"), format!("-----END PGP {kind}-----"));
     let mut out = Vec::new();
     let mut b64: Option<String> = None;
     for line in text.lines().map(str::trim) {
-        if line == "-----BEGIN PGP PUBLIC KEY BLOCK-----" {
+        if line == begin {
             b64 = Some(String::new());
-        } else if line == "-----END PGP PUBLIC KEY BLOCK-----" {
+        } else if line == end {
             let s = b64.take().ok_or("an armor end line without its start")?;
             out.extend(crate::sys::sshkeys::b64_decode(&s).ok_or("the armored key isn't valid base64")?);
         } else if let Some(s) = b64.as_mut()

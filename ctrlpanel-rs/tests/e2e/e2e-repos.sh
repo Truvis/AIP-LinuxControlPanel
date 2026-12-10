@@ -55,6 +55,8 @@ cycle() {
     if grep -q 'signing key' /tmp/r.out; then
         check "$r added, its key checked against the pinned fingerprint ($(grep -o 'published at\|recorded from' /tmp/r.out | head -1))" grep -q 'checked against the fingerprint' /tmp/r.out
         check "$r: refreshing its key finds the vendor's the same" sh -c "! '$CP' pkg repo refresh $r --yes >/tmp/k.out 2>&1 && grep -q 'same key' /tmp/k.out"
+        # a refresh that applied anyway is rolled back, so the rollbacks below undo what they should
+        grep -q '^applied' /tmp/k.out && back
     fi
     check "$r: $what" $reads $files
     check "$r: the catalog says on" is "$r" on
@@ -165,13 +167,61 @@ debian | ubuntu)
     if is kubernetes off; then
         on kubernetes
         k=/etc/apt/keyrings/kubernetes.asc
-        sed -i '1a Comment: a stale copy' $k
+        rm -f $k
         "$CP" pkg repo refresh kubernetes --yes >/tmp/k.out 2>&1
-        check "a stored key that differs from the vendor's is written again by a refresh" sh -c "! grep -q 'stale copy' $k && grep -q 'expires' /tmp/k.out"
+        check "a missing stored key is written again by a refresh" sh -c "[ -s $k ] && grep -q 'was missing' /tmp/k.out"
         check "and the expiry is shown in the catalog" sh -c "'$CP' pkg repos | grep -q 'key /etc/apt/keyrings/kubernetes.asc expire'"
         off kubernetes
         check "byte for byte after" same
     fi
+    section "global keys moved to keyrings of their own (the upd-repo-keys fix)"
+    # the sources and every key apt reads, the global keyring included
+    ksnap() { find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum; }
+    kstat() { [ "$("$CP" audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c['status'] for c in json.load(sys.stdin)['checks'] if c['id']=='upd-repo-keys'))")" = "$1" ]; }
+    listed() { apt-get update >/dev/null 2>&1; apt-cache policy | grep -qF "$1"; }
+    unlisted() { ! listed "$1"; }
+    # roll back the fix only when it applied (else the newest earlier change would go)
+    fixed_back() { grep -q '^applied' /tmp/f.out && back; }
+    apt3=0
+    [ "$(apt --version 2>/dev/null | awk '{print $2}' | cut -d. -f1)" -ge 3 ] 2>/dev/null && apt3=1
+    dist=debian
+    [ "$ID" = debian ] || dist=ubuntu
+    KORIG=$(ksnap)
+    # Docker's key put in trusted.gpg.d by hand, its entry naming no key, as older guides did
+    if is docker off && curl -fsSL "https://download.docker.com/linux/$dist/gpg" -o /etc/apt/trusted.gpg.d/cpck-docker.asc; then
+        echo "deb [arch=$(dpkg --print-architecture)] https://download.docker.com/linux/$dist $VERSION_CODENAME stable" >/etc/apt/sources.list.d/cpck-docker.list
+        rm -f /var/lib/apt/lists/download.docker.com_*
+        check "the fix refuses while apt has no signed index of Docker's repository" sh -c "! '$CP' fix upd-repo-keys --yes >/tmp/f.out 2>&1 && grep -q 'refresh the package lists' /tmp/f.out"
+        check "with the global key, apt reads Docker's repository" listed download.docker.com
+        check "the check warns (a third-party key in trusted.gpg.d, an entry without Signed-By)" kstat warn
+        "$CP" fix upd-repo-keys --yes >/tmp/f.out 2>&1
+        check "the fix moved Docker's key to /etc/apt/keyrings/download-docker-com.asc and named it in the entry" sh -c "[ -f /etc/apt/keyrings/download-docker-com.asc ] && [ ! -e /etc/apt/trusted.gpg.d/cpck-docker.asc ] && grep -q '^deb \[arch=[a-z0-9]* signed-by=/etc/apt/keyrings/download-docker-com.asc\] ' /etc/apt/sources.list.d/cpck-docker.list"
+        check "apt verifies Docker's InRelease with that keyring alone" listed download.docker.com
+        check "the check passes" kstat pass
+        fixed_back
+        check "rollback: the global key and the entry back, byte for byte" sh -c "[ -f /etc/apt/trusted.gpg.d/cpck-docker.asc ] && ! grep -q signed-by /etc/apt/sources.list.d/cpck-docker.list && [ ! -e /etc/apt/keyrings/download-docker-com.asc ]"
+        rm -f /etc/apt/sources.list.d/cpck-docker.list /etc/apt/trusted.gpg.d/cpck-docker.asc
+    fi
+    # Tailscale's binary key in the legacy keyring /etc/apt/trusted.gpg, as apt-key add left it
+    if is tailscale off && [ ! -e /etc/apt/trusted.gpg ] && curl -fsSL "https://pkgs.tailscale.com/stable/$dist/$VERSION_CODENAME.noarmor.gpg" -o /etc/apt/trusted.gpg; then
+        echo "deb https://pkgs.tailscale.com/stable/$dist $VERSION_CODENAME main" >/etc/apt/sources.list.d/cpck-ts.list
+        if [ $apt3 = 1 ]; then
+            # apt 3 no longer reads the legacy keyring: the repository breaks, as after an upgrade
+            check "apt $(apt --version | awk '{print $2}') doesn't read /etc/apt/trusted.gpg: Tailscale's repository fails" unlisted pkgs.tailscale.com
+            check "the check fails, naming the legacy keyring" kstat fail
+        else
+            check "with the legacy keyring, apt reads Tailscale's repository" listed pkgs.tailscale.com
+            check "the check warns (its entry looks like the archive's; the index apt keeps says Tailscale)" kstat warn
+        fi
+        "$CP" fix upd-repo-keys --yes >/tmp/f.out 2>&1
+        check "the fix moved the key out of /etc/apt/trusted.gpg into /etc/apt/keyrings/pkgs-tailscale-com.asc" sh -c "[ -f /etc/apt/keyrings/pkgs-tailscale-com.asc ] && [ ! -e /etc/apt/trusted.gpg ] && grep -q 'signed-by=/etc/apt/keyrings/pkgs-tailscale-com.asc' /etc/apt/sources.list.d/cpck-ts.list"
+        check "apt verifies Tailscale's InRelease with that keyring alone" listed pkgs.tailscale.com
+        check "the check passes" kstat pass
+        fixed_back
+        check "rollback: /etc/apt/trusted.gpg back" sh -c "[ -s /etc/apt/trusted.gpg ] && [ ! -e /etc/apt/keyrings/pkgs-tailscale-com.asc ]"
+        rm -f /etc/apt/sources.list.d/cpck-ts.list /etc/apt/trusted.gpg
+    fi
+    check "the sources and keys as they were before these" sh -c "[ \"\$(find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$KORIG\" ]"
     update
     ;;
 fedora | almalinux | rocky | centos | rhel)
