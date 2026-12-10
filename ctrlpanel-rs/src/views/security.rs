@@ -75,7 +75,7 @@ impl Security {
             audited: None,
             certs: Default::default(),
             cert_mode: false,
-            mac: Default::default(),
+            mac: crate::views::mac::MacView::new(sh.distro.family),
             mac_mode: false,
         }
     }
@@ -442,9 +442,16 @@ impl View for Security {
         }
     }
 
-    /// Access control: the SELinux mode chosen.
+    /// Access control: its forms (the SELinux mode, a port label, a file context, a new AppArmor
+    /// profile, the LSM order...).
     fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
         self.mac.form(tag, &values)
+    }
+
+    /// Access control: an AppArmor profile or its local overrides, edited (checked with
+    /// apparmor_parser, then loaded: see confedit).
+    fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
+        Act::Confirm(crate::sys::confedit::plan(path, &content, existed))
     }
 
     /// Certificates: the CA path typed for n.
@@ -501,7 +508,10 @@ impl View for Security {
 
     /// Problems only (o), on the checks.
     fn chips(&self) -> Vec<Chip> {
-        if self.history_mode || self.cert_mode || self.mac_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
+        if self.mac_mode {
+            return self.mac.chips();
+        }
+        if self.history_mode || self.cert_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
     }
 
     /// The table shown, for the / filter.

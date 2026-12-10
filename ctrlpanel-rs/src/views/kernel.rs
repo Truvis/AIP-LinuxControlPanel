@@ -19,19 +19,21 @@ use crate::security::{self, Ctx};
 use crate::sys::kernel::{self, Cgroup, Module};
 use crate::sys::modules::{self as kmods, Inventory, Prov, Trust, UseState, Verdict};
 use crate::sys::preload::{self, Hit, Level, Scan};
+use crate::sys::rootscan;
 use crate::sys::systemd;
 use crate::ui::*;
 use crate::util::{ellipsize, fmt_bytes, run, which};
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 8] = ["Overview", "Modules", "Could load", "Preload", "sysctl", "cgroups", "Boot", "Hardware"];
+const SUBS: [&str; 8] = ["Overview", "Modules", "Could load", "Rootkit scan", "sysctl", "cgroups", "Boot", "Hardware"];
 /// What the machine is: maker, firmware, CPU, memory, PCI and USB devices.
 const HARDWARE: usize = 7;
 /// Modules: the loaded modules. This and the constants below are SUBS indexes.
 const LOADED: usize = 1;
 /// Could load: every module that is loaded or could load, and what decides it.
 const COULD: usize = 2;
-/// Preload: preload libraries and other loader hijacks.
+/// Rootkit scan: preload libraries and other loader hijacks, and the kernel-level cross-views
+/// (sys::rootscan).
 const PRELOAD: usize = 3;
 /// sysctl: every kernel parameter under /proc/sys.
 const SYSCTL: usize = 4;
@@ -105,6 +107,8 @@ struct Integ {
     inv: Inventory,
     /// Preload libraries and other loader hijacks found in files and processes.
     scan: Scan,
+    /// The rootkit scan's quick checks.
+    rk: rootscan::Report,
     /// Every loaded module with where it came from and a verdict, worst first.
     prov: Vec<Prov>,
 }
@@ -130,6 +134,10 @@ pub struct Kernel {
     group: usize,
     /// sysctl: the parameter the open form sets.
     sysctl_key: String,
+    /// Rootkit scan: the deep scan (every PID and port, the packages), once run with S.
+    deep: Option<rootscan::Report>,
+    /// Runs the deep scan in the background.
+    dloader: Loader<rootscan::Report>,
 }
 
 impl Kernel {
@@ -232,7 +240,7 @@ impl Kernel {
         // chmod or chown, or a replacement
         let u = &p.usage;
         lines.push(kv("Use", format!("{}{}", u.state.label(), match u.state {
-            UseState::InUse => ": something holds it",
+            UseState::InUse => ": something holds it (a module, a mount, an open device, or network interfaces of its kind)",
             UseState::Device => ": bound to a device, so its hardware needs it",
             UseState::OnDemand => ": nothing uses it now, but the kernel loads this kind itself when a rule, cipher, file system or socket asks for it",
             UseState::Idle => ": nothing references it and it drives no device; unloading (x) is undone by modprobe, blocking (b) by unblocking. A device plugged in later may need it",
@@ -250,12 +258,16 @@ impl Kernel {
         if !u.mounts.is_empty() {
             lines.push(kv("Mounted at", u.mounts.join(", "), FG));
         }
+        if !u.ifaces.is_empty() {
+            lines.push(kv("Interfaces", format!("{} (its link kind: unloading the module deletes them)", u.ifaces.join(", ")), FG));
+        }
         if !u.at_boot.is_empty() {
             lines.push(kv("Loaded at boot by", u.at_boot.clone(), FG));
         }
         if p.pkg_installed > 0 && p.on_disk > p.pkg_installed + 86_400 {
             lines.push(kv("Note", "the file changed after its package was installed: a reinstall, a permission change, or a replaced file (compare with the package: dpkg -V / rpm -V)", YELLOW));
         }
+        lines.extend(self.tree_lines(&p.name, true));
         lines.extend([
             Line::from(""),
             Line::from("A rootkit-name match is weak on its own: those names are chosen at build time. Hiding, a file no package"),
@@ -266,6 +278,8 @@ impl Kernel {
 
     /// Refill the current sub-view.
     fn rebuild(&mut self) {
+        // Space marks modules for one action on all of them, in the two module tabs
+        self.table.multi = matches!(self.sub, LOADED | COULD);
         // Hardware is read when the tab opens
         if self.sub == HARDWARE {
             return;
@@ -385,8 +399,13 @@ impl Kernel {
         let Some(g) = &self.integ else { return };
         let mut rows = Vec::new();
         if self.sub == PRELOAD {
-            for (i, h) in g.scan.hits.iter().enumerate() {
-                rows.push(hit_row(format!("p{i}"), h));
+            // the deep scan's results replace the quick ones once it has run
+            let rk = self.deep.as_ref().unwrap_or(&g.rk);
+            let mut all: Vec<(String, &Hit)> = g.scan.hits.iter().enumerate().map(|(i, h)| (format!("p{i}"), h)).collect();
+            all.extend(rk.hits.iter().enumerate().map(|(i, h)| (format!("r{i}"), h)));
+            all.sort_by_key(|(_, h)| h.level);
+            for (k, h) in all {
+                rows.push(hit_row(k, h));
             }
         } else {
             let inv = &g.inv;
@@ -439,6 +458,142 @@ impl Kernel {
         self.integ.as_ref()?.inv.modules.get(i)
     }
 
+    /// The modules an action applies to: the marked rows, or the selected one. In Loaded the
+    /// rows are keyed by name; in Could load only the module rows (m0, m1...) count.
+    fn picked_modules(&self) -> Vec<kmods::Avail> {
+        let Some(g) = &self.integ else { return Vec::new() };
+        self.table
+            .picked()
+            .iter()
+            .filter_map(|k| match self.sub {
+                LOADED => g.inv.modules.iter().find(|m| m.name == *k).cloned().or_else(|| Some(kmods::Avail { name: k.clone(), state: "loaded", origin: "", path: String::new(), indexed: false, by: String::new(), at_boot: String::new() })),
+                _ => k.strip_prefix('m').and_then(|i| i.parse::<usize>().ok()).and_then(|i| g.inv.modules.get(i)).cloned(),
+            })
+            .collect()
+    }
+
+    /// A module's state for the tree lines: loaded, built in, blocked...; empty when unknown.
+    fn mod_state(&self, name: &str) -> String {
+        self.integ.as_ref().and_then(|g| g.inv.modules.iter().find(|m| m.name == name)).map(|m| m.state.to_string()).unwrap_or_default()
+    }
+
+    /// The Requires and Used by trees of a module, as popup lines.
+    fn tree_lines(&self, name: &str, with_users: bool) -> Vec<Line<'static>> {
+        let root = Root::default();
+        let mut out = vec![Line::from(""), heading("Requires (modinfo depends; loaded first)")];
+        let req = kmods::dep_tree(name, &kmods::requires, 6);
+        if req.is_empty() {
+            out.push(Line::from("  nothing"));
+        }
+        out.extend(kmods::tree_lines(&req, &|m| self.mod_state(m)).into_iter().map(|l| Line::from(format!("  {l}"))));
+        let (pre, post) = kmods::softdeps(name);
+        if !pre.is_empty() || !post.is_empty() {
+            out.push(kv("Soft dependencies", format!("{}{}", if pre.is_empty() { String::new() } else { format!("before: {}  ", pre.join(", ")) }, if post.is_empty() { String::new() } else { format!("after: {}", post.join(", ")) }), MUTED));
+        }
+        if with_users {
+            out.push(Line::from(""));
+            out.push(heading("Used by (modules holding it: unloading it unloads these first)"));
+            let users = kmods::dep_tree(name, &|m| kmods::holders(&root, m), 6);
+            if users.is_empty() {
+                out.push(Line::from("  no module"));
+            }
+            out.extend(kmods::tree_lines(&users, &|m| self.mod_state(m)).into_iter().map(|l| Line::from(format!("  {l}"))));
+            let ifs = kmods::system_ifaces(&root, self.integ.as_ref().and_then(|g| g.inv.dir.as_deref()).unwrap_or(""));
+            if let Some(v) = ifs.get(&kmods::norm(name)) {
+                out.push(kv("Network interfaces", format!("{} (unloading the module deletes them)", v.join(", ")), YELLOW));
+            }
+        } else if let Some(dir) = self.integ.as_ref().and_then(|g| g.inv.dir.clone()) {
+            let need = kmods::needed_by(&root, &dir, name);
+            out.push(Line::from(""));
+            out.push(heading("Needed by (modules.dep: these can't load while it is blocked)"));
+            out.push(Line::from(if need.is_empty() { "  no module".to_string() } else { format!("  {}{}", need.iter().take(24).cloned().collect::<Vec<_>>().join(", "), if need.len() > 24 { format!(" and {} more", need.len() - 24) } else { String::new() }) }));
+        }
+        out
+    }
+
+    /// The form that adds a module: name (the selected one to start with), parameters, now, at
+    /// every boot. Its help lists the parameters the module takes.
+    fn add_form(&self) -> Act {
+        let name = match self.sub {
+            LOADED => self.table.selected().map(|r| r.key.clone()).unwrap_or_default(),
+            _ => self.selected_module().map(|m| m.name.clone()).unwrap_or_default(),
+        };
+        let parms = kmods::params(&name);
+        let help = if name.is_empty() {
+            "KEY=VALUE words, separated by spaces".to_string()
+        } else if parms.is_empty() {
+            format!("{name} takes no parameters")
+        } else {
+            format!("KEY=VALUE, separated by spaces. {name} takes: {}", parms.iter().map(|(k, d)| format!("{k} ({d})")).collect::<Vec<_>>().join("; "))
+        };
+        Act::Form {
+            title: " Add a kernel module ".into(),
+            tag: "addmod",
+            fields: vec![
+                Field::new("Module", name, "a module of this kernel (modinfo NAME must find it)"),
+                Field::new("Parameters", String::new(), &help),
+                Field::check("Load now", true, "modprobe it now"),
+                Field::check("Load at every boot", false, "/etc/modules-load.d, with the parameters kept in /etc/modprobe.d"),
+            ],
+        }
+    }
+
+    /// The add form was submitted: the plan.
+    fn add_submit(&self, v: &[String]) -> Result<Act, String> {
+        let name = kmods::norm(v.first().map(|s| s.trim()).unwrap_or(""));
+        let a = kmods::Add { name: name.clone(), params: v.get(1).map(|s| s.split_whitespace().map(str::to_string).collect()).unwrap_or_default(), now: v.get(2).is_some_and(|x| x == "yes"), boot: v.get(3).is_some_and(|x| x == "yes") };
+        let root = Root::default();
+        let known = kmods::valid_name(&name) && run(&["modinfo", "--", &name]).ok();
+        let dir = self.integ.as_ref().and_then(|g| g.inv.dir.clone()).unwrap_or_default();
+        let builtin = !dir.is_empty() && kmods::builtin(&root, &dir).contains(&name);
+        let loaded = kmods::proc_modules(&root).contains(&name);
+        let at_boot = self.integ.as_ref().and_then(|g| g.inv.modules.iter().find(|m| m.name == name)).map(|m| m.at_boot.clone()).unwrap_or_default();
+        kmods::add_plan(&root, &a, known, builtin, &kmods::params(&name), loaded, &at_boot).map(Act::Confirm)
+    }
+
+    /// Block, unblock, load or unload the picked modules (marks cleared: the action took them).
+    fn act_on_picked(&mut self, what: char, sh: &Shared) -> Act {
+        let picked = self.picked_modules();
+        if picked.is_empty() {
+            return Act::info("select a module row (Space marks several)");
+        }
+        let ctx = Ctx::system(sh.distro.family);
+        let root = Root::default();
+        let builtin: Vec<&str> = picked.iter().filter(|m| m.state == "built in").map(|m| m.name.as_str()).collect();
+        let names: Vec<String> = picked.iter().filter(|m| m.state != "built in").map(|m| m.name.clone()).collect();
+        if names.is_empty() {
+            return Act::warn(format!("{} built into the kernel: modprobe can't load, unload or block {}", builtin.join(", "), if builtin.len() == 1 { "it" } else { "them" }));
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let plan = match what {
+            'b' => security::block_modules_plan(&ctx, &refs),
+            'u' => security::unblock_modules_plan(&ctx, &refs),
+            'x' => {
+                let ifs = kmods::system_ifaces(&root, self.integ.as_ref().and_then(|g| g.inv.dir.as_deref()).unwrap_or(""));
+                kmods::unload_tree_plan(&names, &|m| kmods::holders(&root, m), &|m| kmods::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default())
+            }
+            _ => {
+                let blocked: Vec<String> = picked.iter().filter(|m| m.state == "blocked" || m.state == "blacklisted").map(|m| format!("{} ({})", m.name, m.by)).collect();
+                if !blocked.is_empty() {
+                    return Act::warn(format!("blocked, unblock first: {}", blocked.join(", ")));
+                }
+                let todo: Vec<String> = picked.iter().filter(|m| m.state != "built in" && m.state != "loaded").map(|m| m.name.clone()).collect();
+                if todo.is_empty() {
+                    return Act::info("loaded already");
+                }
+                kmods::load_many_plan(&todo)
+            }
+        };
+        self.table.marked.clear();
+        let mut plan = plan;
+        if let Ok(p) = &mut plan
+            && !builtin.is_empty()
+        {
+            p.notes.push(format!("left out, built into the kernel: {}", builtin.join(", ")));
+        }
+        Act::plan(plan)
+    }
+
     /// The detail dialog for the selected row of Could load or Preload; for a module also what
     /// modinfo says, its signature included.
     fn detail(&self) -> Act {
@@ -447,6 +602,7 @@ impl Kernel {
         let Ok(i) = idx.parse::<usize>() else { return Act::None };
         match kind {
             "p" => g.scan.hits.get(i).map_or(Act::None, hit_detail),
+            "r" => self.deep.as_ref().unwrap_or(&g.rk).hits.get(i).map_or(Act::None, hit_detail),
             "f" => g.inv.findings.get(i).map_or(Act::None, hit_detail),
             "s" => g.inv.settings.get(i).map_or(Act::None, hit_detail),
             "c" => {
@@ -501,6 +657,9 @@ impl Kernel {
                             lines.push(kv("signer", "none: unsigned (loading it taints the kernel with E)", YELLOW));
                         }
                     }
+                    if m.state != "built in" {
+                        lines.extend(self.tree_lines(&m.name, m.state == "loaded"));
+                    }
                 }
                 Act::Detail(m.name.clone(), lines)
             }
@@ -529,7 +688,8 @@ impl View for Kernel {
             let env = if which("systemctl") { Some(run(&["systemctl", "show-environment"])).filter(|o| o.ok()).map(|o| o.out) } else { None };
             let mut inv = kmods::with_provenance(&root, family, kmods::inventory(&root));
             let prov = std::mem::take(&mut inv.loaded);
-            Integ { inv, scan: preload::scan(&root, env.as_deref()), prov }
+            let rk = rootscan::quick(&crate::security::Ctx::system(family));
+            Integ { inv, scan: preload::scan(&root, env.as_deref()), rk, prov }
         });
     }
 
@@ -538,6 +698,12 @@ impl View for Kernel {
         if let Some(d) = self.loader.poll() {
             self.data = Some(d);
             self.rebuild();
+        }
+        if let Some(r) = self.dloader.poll() {
+            self.deep = Some(r);
+            if self.sub == PRELOAD {
+                self.rebuild();
+            }
         }
         if let Some(g) = self.iloader.poll() {
             self.integ = Some(g);
@@ -570,10 +736,11 @@ impl View for Kernel {
                 self.table.render(f, body, &t, &["", "KIND", "WHERE / NAME", "DETAIL"], &integ_cols, true)
             }
             PRELOAD => {
+                let depth = if self.dloader.busy() { format!(" · deep scan running{}", busy(true)) } else if self.deep.is_some() { " · deep scan done".into() } else { " · S: deep scan".into() };
                 let t = match &self.integ {
-                    Some(g) if g.scan.unreadable > 0 => format!("Preload libraries and loader hijacks: {} processes, {} not readable (run as root to see them)", g.scan.processes, g.scan.unreadable),
-                    Some(g) => format!("Preload libraries and loader hijacks: {} processes read (Enter: details)", g.scan.processes),
-                    None => format!("Preload libraries and loader hijacks{}", busy(true)),
+                    Some(g) if g.scan.unreadable > 0 => format!("Rootkit scan: {} processes, {} not readable (run as root to see them){depth}", g.scan.processes, g.scan.unreadable),
+                    Some(g) => format!("Rootkit scan: loader hijacks in {} processes, and the kernel's views compared (Enter: details · c: what was checked){depth}", g.scan.processes),
+                    None => format!("Rootkit scan{}", busy(true)),
                 };
                 self.table.render(f, body, &t, &["", "KIND", "WHERE", "WHAT"], &integ_cols, true)
             }
@@ -605,26 +772,35 @@ impl View for Kernel {
                 Act::None
             }
             KeyCode::Enter if matches!(self.sub, COULD | PRELOAD) => self.detail(),
-            KeyCode::Char('b') if self.sub == COULD => match self.selected_module() {
-                // a built-in module never goes through the module loader, so modprobe.d (and the
-                // module_blacklist= parameter, which works in that loader) can't block it; the
-                // kernel's documented switch for built-in code is initcall_blacklist=, which takes
-                // init function names (kernel-parameters.txt)
-                Some(m) if m.state == "built in" => Act::warn(format!("{} is built into the kernel: modprobe.d can't block it; initcall_blacklist= on the kernel command line can skip its init function (by function name, not module name)", m.name)),
-                Some(m) => {
-                    let name = m.name.clone();
-                    Act::plan(security::block_modules_plan(&Ctx::system(sh.distro.family), &[name.as_str()]))
-                }
-                None => Act::info("select a module row to block it"),
-            },
-            KeyCode::Char('u') if self.sub == COULD => match self.selected_module() {
-                Some(m) => {
-                    let name = m.name.clone();
-                    Act::plan(security::unblock_module_plan(&Ctx::system(sh.distro.family), &name))
-                }
-                None => Act::info("select a module row to unblock it"),
-            },
+            // a built-in module never goes through the module loader, so modprobe.d (and the
+            // module_blacklist= parameter, which works in that loader) can't block it; the kernel's
+            // documented switch for built-in code is initcall_blacklist=, which takes init function
+            // names (kernel-parameters.txt)
+            KeyCode::Char('b') if self.sub == COULD && self.table.marked.is_empty() && self.selected_module().is_some_and(|m| m.state == "built in") => {
+                let n = self.selected_module().map(|m| m.name.clone()).unwrap_or_default();
+                Act::warn(format!("{n} is built into the kernel: modprobe.d can't block it; initcall_blacklist= on the kernel command line can skip its init function (by function name, not module name)"))
+            }
+            // Space marks several; these act on the marked rows, or the selected one
+            KeyCode::Char(c @ ('b' | 'u' | 'l')) if self.sub == COULD => self.act_on_picked(c, sh),
+            KeyCode::Char(c @ ('b' | 'u' | 'x')) if self.sub == LOADED => self.act_on_picked(c, sh),
+            KeyCode::Char('m') if matches!(self.sub, LOADED | COULD) => self.add_form(),
             KeyCode::Char('o') if self.sub == PRELOAD => Act::plan(preload::off_plan(&Root::default())),
+            // the deep scan: every PID and port probed, the system's files against their packages
+            KeyCode::Char('S') if self.sub == PRELOAD => {
+                if !self.dloader.busy() {
+                    let family = sh.distro.family;
+                    self.dloader.start(move || rootscan::deep(&crate::security::Ctx::system(family)));
+                }
+                Act::info("deep scan started: every PID and port, and the system's files against their packages (a minute or so)")
+            }
+            KeyCode::Char('c') if self.sub == PRELOAD => {
+                let Some(g) = &self.integ else { return Act::None };
+                let rk = self.deep.as_ref().unwrap_or(&g.rk);
+                let mut lines: Vec<Line<'static>> = rk.ran.iter().map(|r| kv(r.check, r.summary.clone(), FG)).collect();
+                lines.push(Line::from(""));
+                lines.push(Line::from("Each check compares two views of the same thing; a rootkit that filters one shows as the difference. A clean scan is evidence, not proof: a rootkit that hooks both views agrees with itself."));
+                Act::Detail("What the rootkit scan checked".into(), lines)
+            }
             // sysctl: a form for the selected parameter's new value, and whether it lasts
             KeyCode::Enter | KeyCode::Char('e') if self.sub == SYSCTL => {
                 let Some(row) = self.table.selected() else { return Act::info("select a parameter to change it") };
@@ -647,31 +823,8 @@ impl View for Kernel {
                     ],
                 }
             }
-            // Modules: block or unblock the selected one (modprobe.d), unload it now; Could load:
-            // load the selected one now. Each is previewed and recorded, with its opposite as undo.
-            KeyCode::Char('b') if self.sub == LOADED => match self.table.selected().map(|r| r.key.clone()) {
-                Some(name) => Act::plan(security::block_modules_plan(&Ctx::system(sh.distro.family), &[name.as_str()])),
-                None => Act::info("select a module to block it"),
-            },
-            KeyCode::Char('u') if self.sub == LOADED => match self.table.selected().map(|r| r.key.clone()) {
-                Some(name) => Act::plan(security::unblock_module_plan(&Ctx::system(sh.distro.family), &name)),
-                None => Act::info("select a module to unblock it"),
-            },
-            KeyCode::Char('x') if self.sub == LOADED => {
-                let Some(name) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("select a module to unload it") };
-                let used = self.data.as_ref().and_then(|d| d.modules.iter().find(|m| m.name == name)).map_or(0, |m| m.used);
-                if used > 0 {
-                    return Act::warn(format!("{name} is in use ({used} references): unload what uses it first"));
-                }
-                Act::plan(crate::sys::modules::load_plan(&name, false))
-            }
-            KeyCode::Char('l') if self.sub == COULD => match self.selected_module() {
-                Some(m) if m.state == "built in" => Act::info(format!("{} is built into the kernel: always there", m.name)),
-                Some(m) if m.state == "loaded" => Act::info(format!("{} is loaded already", m.name)),
-                Some(m) if m.state == "blocked" || m.state == "blacklisted" => Act::warn(format!("{} is {} ({}): unblock it first", m.name, m.state, m.by)),
-                Some(m) => Act::plan(crate::sys::modules::load_plan(&m.name.clone(), true)),
-                None => Act::info("select a module row to load it"),
-            },
+            // (Modules and Could load: b, u, x and l are handled above, for the marked rows or the
+            // selected one; each is previewed and recorded, with its opposite as undo.)
             code => {
                 if self.is_table() {
                     self.table.nav(code);
@@ -709,9 +862,9 @@ impl View for Kernel {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            COULD => vec![("Enter", "details"), ("l", "load now"), ("b", "block module"), ("u", "unblock")],
-            PRELOAD => vec![("Enter", "details"), ("o", "turn ld.so.preload off")],
-            LOADED => vec![("Enter", "why"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now")],
+            COULD => vec![("Enter", "details"), ("space", "mark"), ("l", "load now"), ("b", "block"), ("u", "unblock"), ("m", "add module")],
+            PRELOAD => vec![("Enter", "details"), ("S", "deep scan"), ("c", "what was checked"), ("o", "turn ld.so.preload off")],
+            LOADED => vec![("Enter", "why and tree"), ("space", "mark"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now"), ("m", "add module")],
             SYSCTL => vec![("Enter", "change value")],
             _ => vec![],
         }
@@ -719,7 +872,11 @@ impl View for Kernel {
 
     /// The sysctl form was submitted.
     fn form(&mut self, tag: &str, values: Vec<String>, sh: &Shared) -> Result<Act, String> {
-        if tag == "sysctl" { self.sysctl_form(&values, sh) } else { Ok(Act::None) }
+        match tag {
+            "sysctl" => self.sysctl_form(&values, sh),
+            "addmod" => self.add_submit(&values),
+            _ => Ok(Act::None),
+        }
     }
 
     /// Modules: a chip for each group (f steps through them), then the actions.
@@ -735,10 +892,10 @@ impl View for Kernel {
                         Chip::new(&match n { Some(n) => format!("{label} {n}"), None => label.to_string() }, KeyCode::Char(*key), self.group == i)
                     })
                     .collect();
-                chips.extend([Chip::button("⊘ Block", KeyCode::Char('b')), Chip::button("✓ Unblock", KeyCode::Char('u')), Chip::button("⏏ Unload", KeyCode::Char('x'))]);
+                chips.extend([Chip::button("⊘ Block", KeyCode::Char('b')), Chip::button("✓ Unblock", KeyCode::Char('u')), Chip::button("⏏ Unload", KeyCode::Char('x')), Chip::button("＋ Add", KeyCode::Char('m'))]);
                 chips
             }
-            COULD => vec![Chip::button("▶ Load now (l)", KeyCode::Char('l')), Chip::button("⊘ Block (b)", KeyCode::Char('b')), Chip::button("✓ Unblock (u)", KeyCode::Char('u'))],
+            COULD => vec![Chip::button("▶ Load now (l)", KeyCode::Char('l')), Chip::button("⊘ Block (b)", KeyCode::Char('b')), Chip::button("✓ Unblock (u)", KeyCode::Char('u')), Chip::button("＋ Add module (m)", KeyCode::Char('m'))],
             SYSCTL => vec![Chip::button("✎ Change value (e)", KeyCode::Char('e'))],
             _ => Vec::new(),
         }

@@ -52,6 +52,11 @@ const RAW_OK: [&str; 22] = [
     "dhclient", "dhcpcd", "systemd-network", "NetworkManager", "wpa_supplicant", "hostapd", "lldpd", "keepalived", "tcpdump", "dumpcap", "tshark", "zeek", "suricata", "snort", "arping", "ping", "ping6", "fping", "udhcpc", "dnsmasq", "cilium-agent", "ladvd",
 ];
 
+/// Whether a program (its comm) holds packet or raw sockets for a living (RAW_OK).
+pub fn raw_ok(comm: &str) -> bool {
+    RAW_OK.iter().any(|n| comm.starts_with(n))
+}
+
 /// The directories a program shouldn't run from.
 const TEMP: [&str; 4] = ["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
 
@@ -167,7 +172,7 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
             }
         }
         if !kinds.is_empty() {
-            let known = RAW_OK.iter().any(|n| comm.starts_with(n));
+            let known = raw_ok(&comm);
             let level = if exe_bad { Level::Alert } else if known { Level::Info } else { Level::Review };
             v.push(Sign {
                 level,

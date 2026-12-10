@@ -94,8 +94,12 @@ pub mod net;
 pub mod packages;
 // What the dynamic linker loads besides a program's own libraries.
 pub mod preload;
+// The system's tools, core libraries and PAM modules checked against their packages.
+pub mod pkgverify;
 // /proc readers: CPU, memory, load, processes.
 pub mod proc;
+// The rootkit scan: cross-views of processes, sockets, eBPF, ftrace, files and taint.
+pub mod rootscan;
 // Everything that starts automatically, and how to change it.
 pub mod startup;
 // Block devices, mounts and disk usage.
