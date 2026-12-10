@@ -34,7 +34,7 @@ clean-up tasks work without it.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `audit` | Run the 145 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `audit` | Run the 146 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
 | `fix --failed` | The same for every failing check that is safe to fix in bulk; one that can't be fixed on this system (no separate /home, a PAM stack to edit by hand) is left out and named in the preview instead of stopping the rest | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |

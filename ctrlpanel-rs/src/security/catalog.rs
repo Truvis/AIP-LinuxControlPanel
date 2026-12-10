@@ -639,6 +639,10 @@ pub fn all() -> Vec<Check> {
             Custom { detect: crate::security::extra::pkg_signatures_detect, fix: None },
             "A repository or setting that accepts unsigned packages (dnf gpgcheck=0, apt [trusted=yes] or AllowUnauthenticated, pacman SigLevel Never or Optional) lets anyone on the path, or a compromised mirror, install code as root.")
             .refs(r("ensure_gpgcheck_globally_activated, ensure_gpgcheck_never_disabled, enable_gpgcheck_for_all_repositories, ensure_gpgcheck_local_packages, apt_conf_disallow_unauthenticated", "", "UBTU-24-300001", "", "1.2.1.2", "RHEL-09-214015, RHEL-09-214020, RHEL-09-214025").also("ATT&CK T1195.002; dnf.conf(5); sources.list(5); apt.conf(5); pacman.conf(5)")),
+        Check::new("upd-repo-keys", "Repository signing keys are current and limited to their repository", C::Updates, Medium,
+            Custom { detect: crate::security::extra::repo_keys_detect, fix: None },
+            "A repository whose keys have all expired stops getting updates, security fixes included, and apt or dnf only says so on refresh. On apt, a third-party key in the global keyring (trusted.gpg, trusted.gpg.d, apt-key) or an entry without Signed-By lets that key sign for any repository, the distribution's archive included. Also flags dnf keys fetched over plain HTTP. Packages › Catalog refreshes the keys of the repositories it set up.")
+            .refs(r("ensure_redhat_gpgkey_installed", "1.2.1.1", "", "1.2.1.1", "1.2.1.1", "RHEL-09-214010").also("ATT&CK T1195.002; sources.list(5) Signed-By; apt-key(8) (deprecated; /etc/apt/keyrings since APT 2.4); dnf.conf(5) gpgkey")),
         Check::new("ssh-keys-audit", "No SSH keys on system or no-login accounts", C::Ssh, High,
             Custom { detect: crate::security::extra::ssh_keys_detect, fix: None },
             "A key on a system account or one with nologin still opens tunnels (ssh -N) unless restrict or a forced command limits it; intruders plant keys where nobody looks (Outlaw/Dota3 adds its own). Also flags authorized_keys2, environment= options, and an AuthorizedKeysCommand others can replace.")
