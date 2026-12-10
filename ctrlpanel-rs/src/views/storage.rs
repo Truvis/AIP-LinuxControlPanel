@@ -640,7 +640,10 @@ impl View for Storage {
             BACKUPS => self.bak.jobs.iter().any(|j| j.running),
             _ => return,
         };
-        if (busy || now < self.watch_until) && now.is_multiple_of(3) {
+        // a backup can run for hours and a read of the jobs asks the journal (tens of ms on
+        // this thread): every 10 seconds once the change's first seconds have passed
+        let every = if self.sub == BACKUPS && now >= self.watch_until { 10 } else { 3 };
+        if (busy || now < self.watch_until) && now.is_multiple_of(every) {
             let ctx = Ctx::system(sh.distro.family);
             match self.sub {
                 RAID => self.raid = crate::sys::mdraid::read(&ctx),
