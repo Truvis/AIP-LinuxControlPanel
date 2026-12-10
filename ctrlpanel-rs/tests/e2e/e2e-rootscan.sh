@@ -6,7 +6,7 @@
 # The rootkit scan on a real kernel (Debian 12 or Fedora 44 in QEMU: a container shares its
 # host's kernel), with inert reproductions of what the reports describe and no malware: a
 # bind mount over /proc/PID, packet sockets whose filters carry BPFDoor's constants, a kprobe
-# (a tracer, not a hook), a file at a reported path, an immutable cron file, a tool changed
+# (a tracer, not a hook), a file at a reported path, an immutable startup file, a tool changed
 # after its package installed it, and a PAM module no package owns. Each is checked to be
 # found, then removed and checked to be gone; the clean system is checked for false alarms,
 # deep scan included.
@@ -33,12 +33,20 @@ check "exit 0" test "$(cat $O/scan.rc)" = 0
 
 section "a bind mount over /proc/PID"
 sleep 300 & SP=$!
-mkdir -p $O/empty && mount --bind $O/empty /proc/$SP
-check "ps no longer sees it" sh -c "! ps -p $SP -o pid= | grep -q $SP"
-scan
-check "alert: proc mount /proc/$SP" has alert "proc mount" "/proc/$SP"
-check "exit 2 on an alert" test "$(cat $O/scan.rc)" = 2
-umount /proc/$SP; kill $SP 2>/dev/null
+mkdir -p $O/empty
+if mount --bind $O/empty /proc/$SP 2>$O/mount.err; then
+    check "ps no longer sees it" sh -c "! ps -p $SP -o pid= | grep -q $SP"
+    scan
+    check "alert: proc mount /proc/$SP" has alert "proc mount" "/proc/$SP"
+    check "exit 2 on an alert" test "$(cat $O/scan.rc)" = 2
+    umount /proc/$SP
+elif [ "$(getenforce 2>/dev/null)" = Enforcing ]; then
+    # Fedora's policy denies mounton on proc, even to unconfined root: the trick fails here
+    ok "SELinux refuses the mount over /proc/$SP (mounton denied): nothing to find"
+else
+    bad "the bind mount failed: $(cat $O/mount.err)"
+fi
+kill $SP 2>/dev/null
 
 section "packet filters with BPFDoor's constants (inert: the filter drops every packet)"
 for k in 0x7255 0x5293 0x39393939; do
@@ -63,13 +71,13 @@ check "a review for vfs_read" has review ftrace vfs_read
 check "  not an alert" sh -c "! python3 -c \"import json,sys; d=json.load(open('$O/scan.json')); sys.exit(0 if any(h['kind']=='ftrace' and h['level']=='alert' for h in d['hits']) else 1)\""
 echo 0 > $T/events/kprobes/cprk/enable; echo "-:cprk" >> $T/kprobe_events
 
-section "a file at a path the reports name; an immutable cron file"
+section "a file at a path the reports name; an immutable startup file"
 touch /usr/include/certbot.h
-printf '# test\n' > /etc/cron.d/cprk-test && chattr +i /etc/cron.d/cprk-test
+printf '# test\n' > /etc/profile.d/cprk-test.sh && chattr +i /etc/profile.d/cprk-test.sh
 scan
 check "alert: Symbiote's /usr/include/certbot.h" has alert "known file" "/usr/include/certbot.h"
-check "review: the immutable cron file" has review immutable "/etc/cron.d/cprk-test"
-rm -f /usr/include/certbot.h; chattr -i /etc/cron.d/cprk-test; rm -f /etc/cron.d/cprk-test
+check "review: the immutable startup file" has review immutable "/etc/profile.d/cprk-test.sh"
+rm -f /usr/include/certbot.h; chattr -i /etc/profile.d/cprk-test.sh; rm -f /etc/profile.d/cprk-test.sh
 scan
 check "both gone after removing them" sh -c "! grep -q 'certbot.h\|cprk-test' $O/scan.json"
 
