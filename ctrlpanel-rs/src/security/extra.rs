@@ -265,7 +265,7 @@ pub fn embedded_keys(text: &str) -> Vec<String> {
 /// globally trusted key when it names none) judged at `now`; third-party entries that name no
 /// key; and key files in the global keyring that aren't the distribution's. `global` is each
 /// global key file with the package it came from and its keys; `file_keys` reads a key file.
-pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_keys: KeyReader, codename: &str, now: u64) -> (Vec<String>, Vec<String>) {
+pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_keys: KeyReader, codename: &str, foreign: &[String], now: u64) -> (Vec<String>, Vec<String>) {
     let (mut bad, mut warn) = (Vec::new(), Vec::new());
     let day = crate::sys::repocat::day;
     let all_global: Vec<(String, Option<u64>)> = global.iter().flat_map(|(_, _, k)| k.clone()).collect();
@@ -284,7 +284,7 @@ pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_ke
                 "any trusted key" => {
                     let sv: Vec<&str> = r.suites.split_whitespace().collect();
                     let cv: Vec<&str> = r.components.split_whitespace().collect();
-                    if !r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename)) {
+                    if !r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename) && !foreign.iter().any(|f| f == u.trim_end_matches('/'))) {
                         warn.push(format!("{what}: names no key (Signed-By), so any key apt trusts can sign it"));
                     }
                     all_global.clone()
@@ -321,32 +321,7 @@ pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_ke
     (bad, warn)
 }
 
-/// Where apt keeps the signed index of a repository it has read: /var/lib/apt/lists/ and the URI
-/// without its scheme or credentials, then dists/SUITE (a flat repository's suite is a path),
-/// each character apt quotes written %xx, '/' as '_' (apt's URItoFileName). Append "_InRelease",
-/// or "_Release" and "_Release.gpg".
-pub fn apt_list_base(uri: &str, suite: &str) -> String {
-    let u = uri.split_once("://").map_or(uri, |x| x.1);
-    let (auth, path) = u.split_once('/').map_or((u, ""), |(a, p)| (a, p));
-    let auth = auth.rsplit_once('@').map_or(auth, |x| x.1);
-    let base = format!("{auth}/{path}");
-    let base = base.trim_end_matches('/');
-    let full = if suite.ends_with('/') {
-        let s = suite.trim_matches('/');
-        if s.is_empty() { base.to_string() } else { format!("{base}/{s}") }
-    } else {
-        format!("{base}/dists/{suite}")
-    };
-    let mut q = String::new();
-    for b in full.bytes() {
-        if b <= b' ' || b >= 0x7f || b"\\|{}[]<>\"^~_=!@#$%^&*".contains(&b) {
-            q.push_str(&format!("%{b:02x}"));
-        } else {
-            q.push(if b == b'/' { '_' } else { char::from(b) });
-        }
-    }
-    format!("/var/lib/apt/lists/{q}")
-}
+pub use crate::sys::repocat::apt_list_base;
 
 /// What moving apt's global keys changes: keyring and source files to write, global key files
 /// to remove, what each step is for, and the entries left as they are (and why).
@@ -432,7 +407,7 @@ pub fn deb822_signed_by(text: &str, uri: &str, suite: &str, path: &str) -> (Stri
 /// no package installed is removed once every certificate in it moved and no entry was left
 /// unmatched (it could be the one that needs it). `global`: each global key file, the package it
 /// came from, its bytes; `lists` reads a file of /var/lib/apt/lists; `exists`, any other path.
-pub fn apt_key_moves(sources: &[(String, String)], global: &[(String, Option<String>, Vec<u8>)], lists: &dyn Fn(&str) -> Option<Vec<u8>>, exists: &dyn Fn(&str) -> bool, codename: &str) -> KeyMoves {
+pub fn apt_key_moves(sources: &[(String, String)], global: &[(String, Option<String>, Vec<u8>)], lists: &dyn Fn(&str) -> Option<Vec<u8>>, exists: &dyn Fn(&str) -> bool, codename: &str, foreign: &[String]) -> KeyMoves {
     use crate::sys::pgp::{certificates, enarmor, signers, spaced, Cert};
     let mut m = KeyMoves::default();
     let distro = |o: &Option<String>| o.as_deref().is_some_and(|o| DISTRO_KEYRINGS.contains(&o));
@@ -449,7 +424,7 @@ pub fn apt_key_moves(sources: &[(String, String)], global: &[(String, Option<Str
         for r in entries.iter().filter(|r| r.enabled && r.key == "any trusted key" && r.kind.split_whitespace().any(|k| k == "deb")) {
             let sv: Vec<&str> = r.suites.split_whitespace().collect();
             let cv: Vec<&str> = r.components.split_whitespace().collect();
-            if r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename)) {
+            if r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename) && !foreign.iter().any(|f| f == u.trim_end_matches('/'))) {
                 continue;
             }
             let what = format!("{file}: {} {}", r.uri, r.suites);
@@ -459,7 +434,9 @@ pub fn apt_key_moves(sources: &[(String, String)], global: &[(String, Option<Str
             'pairs: for u in r.uri.split_whitespace() {
                 for su in &sv {
                     let base = apt_list_base(u, su);
-                    let Some(sig) = lists(&format!("{base}_InRelease")).or_else(|| lists(&format!("{base}_Release.gpg"))) else {
+                    // apt keeps an index it refused (no key it reads signs it) in partial/
+                    let partial = base.replacen("/var/lib/apt/lists/", "/var/lib/apt/lists/partial/", 1);
+                    let Some(sig) = [format!("{base}_InRelease"), format!("{base}_Release.gpg"), format!("{partial}_InRelease"), format!("{partial}_Release.gpg")].iter().find_map(|p| lists(p)) else {
                         why = Some("apt has no signed index of it yet: refresh the package lists (Packages › refresh), then fix again".to_string());
                         break 'pairs;
                     };
@@ -574,7 +551,8 @@ pub fn repo_keys_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine:
         })
         .collect();
     let codename = crate::sys::repocat::env(ctx).codename;
-    let m = apt_key_moves(&src, &global, &|p| ctx.root.read(p).ok(), &|p| ctx.exists(p), &codename);
+    let foreign = crate::sys::repocat::foreign_uris(ctx);
+    let m = apt_key_moves(&src, &global, &|p| ctx.root.read(p).ok(), &|p| ctx.exists(p), &codename, &foreign);
     if m.writes.is_empty() && m.removes.is_empty() {
         return Err(if m.skipped.is_empty() { "no third-party repository relies on the global keyring here".into() } else { format!("nothing it can move: {}", m.skipped.join("; ")) });
     }
@@ -691,7 +669,14 @@ pub fn repo_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
                 })
                 .collect();
             let codename = crate::sys::repocat::env(ctx).codename;
-            apt_repo_keys(&src, &global, &file_keys, &codename, now)
+            let foreign = crate::sys::repocat::foreign_uris(ctx);
+            let (mut bad, warn) = apt_repo_keys(&src, &global, &file_keys, &codename, &foreign, now);
+            // apt 3 (Debian 13, Ubuntu 25.04 and later) no longer reads the legacy keyring
+            let apt_major = ctx.cmd(&["apt", "--version"]).out.split_whitespace().nth(1).and_then(|v| v.split('.').next()).and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+            if apt_major >= 3 && global.iter().any(|(p, _, k)| p == "/etc/apt/trusted.gpg" && !k.is_empty()) {
+                bad.push(format!("/etc/apt/trusted.gpg: apt {apt_major} doesn't read this legacy keyring any more, so repositories signed by its keys fail to refresh (the fix moves them)"));
+            }
+            (bad, warn)
         }
         Family::Rhel => {
             let e = crate::sys::repocat::env(ctx);
@@ -1229,7 +1214,7 @@ mod tests {
             ("/etc/apt/trusted.gpg.d/google-chrome.gpg".to_string(), Some("google-chrome-stable".to_string()), vec![("CHROME".to_string(), None)]),
             ("/etc/apt/trusted.gpg.d/empty.gpg".to_string(), None, vec![]),
         ];
-        let (bad, warn) = apt_repo_keys(&srcs, &global, &keys, "bookworm", NOW);
+        let (bad, warn) = apt_repo_keys(&srcs, &global, &keys, "bookworm", &[], NOW);
         assert_eq!(bad, ["/etc/apt/sources.list.d/old.sources: https://old.invalid/deb stable: every key it accepts has expired (the last on 2026-11-10), so apt refuses its updates"]);
         assert_eq!(warn.len(), 4, "{warn:#?}");
         assert!(warn[0].starts_with("/etc/apt/sources.list: https://vendor.invalid/apt stable: names no key"));
@@ -1240,7 +1225,7 @@ mod tests {
         // a fingerprint in Signed-By selects from the global keys
         let fp = vec![("/etc/apt/sources.list.d/fp.list".to_string(), "deb [signed-by=legacy] https://fp.invalid/apt stable main\n".to_string())];
         let g2 = vec![("/etc/apt/trusted.gpg".to_string(), Some("x-archive-keyring".to_string()), vec![("LEGACY".to_string(), Some(NOW - DAY))])];
-        assert_eq!(apt_repo_keys(&fp, &g2, &keys, "bookworm", NOW).0.len(), 1);
+        assert_eq!(apt_repo_keys(&fp, &g2, &keys, "bookworm", &[], NOW).0.len(), 1);
     }
 
     /// An expiry finding about a file the catalog wrote names the refresh command; others don't.
@@ -1316,7 +1301,7 @@ mod tests {
             ("/etc/apt/sources.list.d/flat.sources".to_string(), "Types: deb\nURIs: https://flat.invalid/repo\nSuites: binary/\n".to_string()),
         ];
         let global = vec![("/etc/apt/trusted.gpg.d/vendor.asc".to_string(), None, key.clone())];
-        let m = apt_key_moves(&src, &global, &lists, &none, "bookworm");
+        let m = apt_key_moves(&src, &global, &lists, &none, "bookworm", &[]);
         assert!(m.skipped.is_empty(), "{:?}", m.skipped);
         assert_eq!(m.removes, ["/etc/apt/trusted.gpg.d/vendor.asc"]);
         assert_eq!(m.writes.len(), 4, "two keyrings, two sources: {:#?}", m.writes);
@@ -1331,21 +1316,30 @@ mod tests {
         let mut both = key.clone();
         both.extend_from_slice(b"\n");
         both.extend_from_slice(crate::sys::pgp::tests_key().as_bytes());
-        let m = apt_key_moves(&src[..2], &[("/etc/apt/trusted.gpg".to_string(), None, both)], &lists, &none, "bookworm");
+        let m = apt_key_moves(&src[..2], &[("/etc/apt/trusted.gpg".to_string(), None, both)], &lists, &none, "bookworm", &[]);
         assert!(m.removes.is_empty() && m.notes.iter().any(|n| n.starts_with("keeps /etc/apt/trusted.gpg: it also holds")), "{:?}", m.notes);
         // a package's file: named in place, not removed
-        let m = apt_key_moves(&src[..2], &[("/etc/apt/trusted.gpg.d/vendor.gpg".to_string(), Some("vendor-keyring".to_string()), key.clone())], &lists, &none, "bookworm");
+        let m = apt_key_moves(&src[..2], &[("/etc/apt/trusted.gpg.d/vendor.gpg".to_string(), Some("vendor-keyring".to_string()), key.clone())], &lists, &none, "bookworm", &[]);
         assert!(m.removes.is_empty());
         assert_eq!(m.writes, [("/etc/apt/sources.list.d/vendor.list".to_string(), "deb [arch=amd64 signed-by=/etc/apt/trusted.gpg.d/vendor.gpg] https://vendor.invalid/apt stable main\n".to_string())]);
         // an entry apt has no index of: left as it is, and every global file kept
         let mut more = src[..2].to_vec();
         more.push(("/etc/apt/sources.list.d/new.list".to_string(), "deb https://new.invalid/apt stable main\n".to_string()));
-        let m = apt_key_moves(&more, &global, &lists, &none, "bookworm");
+        let m = apt_key_moves(&more, &global, &lists, &none, "bookworm", &[]);
         assert!(m.removes.is_empty() && m.skipped.len() == 1 && m.skipped[0].contains("refresh the package lists"), "{m:?}");
         assert_eq!(m.writes.len(), 2, "the vendor's entry still moves");
+        // an entry shaped like the archive (Tailscale's): moved once it is known to be foreign;
+        // an index apt refused (apt 3 doesn't read /etc/apt/trusted.gpg) is read from partial/
+        let shaped = vec![("/etc/apt/sources.list.d/ts.list".to_string(), "deb https://pkgs.tailscale.com/stable/debian bookworm main\n".to_string())];
+        let legacy = vec![("/etc/apt/trusted.gpg".to_string(), None, key.clone())];
+        let refused = |p: &str| (p == "/var/lib/apt/lists/partial/pkgs.tailscale.com_stable_debian_dists_bookworm_InRelease").then(|| inrelease.clone());
+        assert!(apt_key_moves(&shaped, &legacy, &refused, &none, "bookworm", &[]).writes.is_empty(), "taken for the archive");
+        let m = apt_key_moves(&shaped, &legacy, &refused, &none, "bookworm", &["https://pkgs.tailscale.com/stable/debian".to_string()]);
+        assert_eq!(m.removes, ["/etc/apt/trusted.gpg"]);
+        assert_eq!(m.writes[1].1, "deb [signed-by=/etc/apt/keyrings/pkgs-tailscale-com.asc] https://pkgs.tailscale.com/stable/debian bookworm main\n");
         // a keyring name taken by another file gets a number
         let taken = |p: &str| p == "/etc/apt/keyrings/vendor-invalid.asc";
-        assert_eq!(apt_key_moves(&src[..2], &global, &lists, &taken, "bookworm").writes[0].0, "/etc/apt/keyrings/vendor-invalid-2.asc");
+        assert_eq!(apt_key_moves(&src[..2], &global, &lists, &taken, "bookworm", &[]).writes[0].0, "/etc/apt/keyrings/vendor-invalid-2.asc");
     }
 
     /// .repo gpgkey values on one line, several, or on indented lines after it; dnf keys judged

@@ -5,8 +5,8 @@
 # SPDX-License-Identifier: MIT
 # Packages > Catalog in the panel (run as root in a Debian or Ubuntu container with network
 # access, with pyte): Kubernetes' repository is added from the command line with its stored key
-# made stale; the Catalog row shows when the key expires, i shows the key and how its pin was
-# made, K previews fetching the vendor's key again and y applies it, and t removes the entry.
+# replaced by one that expired in 2020; the Catalog row shows that, i shows the key and how its
+# pin was made, K previews fetching the vendor's key again and y applies it, and t removes the entry.
 #   python3 repos_ui.py [path to ctrlpanel]
 import os, pty, select, subprocess, sys, time, fcntl, termios, struct, pyte
 
@@ -14,9 +14,18 @@ CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
 KEY = "/etc/apt/keyrings/kubernetes.asc"
 ROWS, COLS = 50, 220
 subprocess.run([CP, "pkg", "repo", "on", "kubernetes", "--yes"], check=True, capture_output=True)
-# a stale copy: the same key with an armor comment the vendor's doesn't have
-lines = open(KEY).read().split("\n")
-open(KEY, "w").write("\n".join(lines[:1] + ["Comment: a stale copy"] + lines[1:]))
+# a stale copy: a key that expired in 2020 in place of the vendor's (tests/fixtures/keys/expired-2020.asc)
+open(KEY, "w").write("""-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEXgvhABYJKwYBBAHaRw8BAQdA6rWpq+sUqBu/AWdrFiV1IHuy+ZVxUlwyoh4a
+R3aNLlq0JkV4cGlyZWQgVGVzdCA8ZXhwaXJlZEBleGFtcGxlLmludmFsaWQ+iJkE
+ExYKAEEWIQSCkUuUqKghjr2C9ULZJxRiaTs2UQUCXgvhAAIbAwUJACjegAULCQgH
+AgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRDZJxRiaTs2UZ5wAQCiH7TJSTwBacFr
+IHxPH7BZZLZrLSXIA417Jbjvnvf4NAD/XePcWT6PpIRKIhK16ixVQBh4LiZINr3x
+ApIiAQJjTQ8=
+=NYZi
+-----END PGP PUBLIC KEY BLOCK-----
+""")
 os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
 pid, fd = pty.fork()
 if pid == 0:
@@ -81,16 +90,16 @@ try:
         key("v", 0.8)
     check("Packages > Catalog lists the third-party repositories", wait_for("Catalog", "3rd party", t=20))
     filt("kubernetes")
-    check("  Kubernetes is on, with when its stored key expires and K to refresh it", wait_for("key expires 2026-12-29", t=10) and "on" in text())
+    check("  Kubernetes is on, with its stored key expired and K to refresh it", wait_for("key expired 2020-02-01 (K: refresh)", t=10) and "on" in text())
     key("i", 1.5)
-    check("i shows the key file and its expiry", wait_for("Key here: /etc/apt/keyrings/kubernetes.asc, expires 2026-12-29", t=10))
+    check("i shows the key file and its expiry", wait_for("Key here: /etc/apt/keyrings/kubernetes.asc, expires 2020-02-01", t=10))
     check("  and that the pin was recorded (Kubernetes publishes no fingerprint)", "recorded from the key its site serves" in text())
     key("\x1b", 0.8)
     key("K", 1)
-    check("K previews fetching the vendor's key again", wait_for("Refresh Kubernetes", "was expires 2026-12-29, now expires 2026-12-29", t=60))
+    check("K previews fetching the vendor's key again (the diff first, the dates in the notes below)", wait_for("Refresh Kubernetes", "edit /etc/apt/keyrings/kubernetes.asc", t=60))
     check("  writing only the key file", f"write {KEY}" in text() or KEY in text())
     key("y", 4)
-    check("y applies it: the stale copy is replaced", wait_for("done: Refresh", t=30) and "stale copy" not in open(KEY).read())
+    check("y applies it: the vendor's key replaces the expired one", wait_for("done: Refresh", t=30) and "mDMEXgvhABYJKwYBBAHaRw8BAQdA6rWpq" not in open(KEY).read())
     key("t", 1)
     check("t previews removing it", wait_for("Remove Kubernetes", t=30))
     key("y", 4)

@@ -595,6 +595,18 @@ A replacement key with a new fingerprint is refused until ctrlpanel's pin is upd
 offered. Repositories the system needs (Debian's and Ubuntu's main, Fedora's fedora and updates,
 BaseOS, AppStream, core, extra) can be turned back on, never off.
 
+Keys added the old way (apt-key, a file dropped in /etc/apt/trusted.gpg.d) are trusted for every
+repository, and apt 3 (Debian 13, Ubuntu 25.04 and later) no longer reads /etc/apt/trusted.gpg
+at all, so repositories that need its keys stop refreshing after an upgrade. The Security check
+`upd-repo-keys` reports both, and its fix (`ctrlpanel fix upd-repo-keys`, or from Security) moves
+them: for each third-party entry that names no key, it reads who signed the index apt keeps of it
+(the InRelease or Release.gpg in /var/lib/apt/lists, or the one apt refused in partial/), copies
+that certificate to /etc/apt/keyrings/HOST.asc, adds Signed-By to the entry, and removes the
+global key file once nothing else needs it and no package owns it. An entry is only taken for the
+distribution's archive if its keyring is the distribution's and the index apt keeps of it says
+Debian or Ubuntu: a vendor's `https://pkgs.tailscale.com/stable/ubuntu noble main` has the
+archive's shape, and turning a component on no longer edits it.
+
 Packages › Flatpak lists the remotes (with their installation, and whether they are unsigned or
 disabled), then the installed apps and runtimes. `n` adds a remote to the system-wide
 installation, with Flathub's own `.flatpakrepo` filled in; signatures stay checked unless the
@@ -1427,6 +1439,19 @@ interfaces come from sysfs and getifaddrs.
     checks in the booted containers and 18 each in plain Debian 13 and Ubuntu 24.04 containers,
     where Kubernetes' repository added through the catalog got a finding naming
     `ctrlpanel pkg repo refresh kubernetes`.
+  - The `upd-repo-keys` fix (2026-12-10), with `e2e-repos.sh` in containers of Debian 12 (219
+    checks) and 13 (226) and Ubuntu 22.04 (221), 24.04 (221) and 26.04 (204): Docker's key put in
+    trusted.gpg.d by hand and Tailscale's in /etc/apt/trusted.gpg, with entries naming no key, were
+    moved to /etc/apt/keyrings and named with Signed-By; apt then verified each repository with
+    that keyring alone and the check passed; every rollback was byte for byte. On apt 3 (Debian 13,
+    Ubuntu 26.04), which no longer reads /etc/apt/trusted.gpg, Tailscale's repository failed, the
+    check failed, and the fix found the signer in the index apt had refused (lists/partial) and
+    repaired it. The runs found that Tailscale's entry (`.../stable/debian trixie main`) had been
+    taken for Debian's own archive by its shape, so turning a component on would have edited it;
+    entries are now judged by their keyring and the Origin apt recorded. They also found Ubuntu's
+    keyserver serving the same PPA key laid out differently between two requests: a refresh now
+    compares the keys, not the files. `repos_ui.py` (9 checks) drove the Catalog with an expired
+    stored key.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
