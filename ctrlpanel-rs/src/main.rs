@@ -1942,7 +1942,7 @@ fn ldap_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
             let has = |f: &str| flags.iter().any(|x| x == f);
-            match directory::join(&st, server, base, &get("tls"), &get("ca"), &get("name"), !has("nohome"), !has("nocache")).and_then(|j| directory::join_plan(&ctx, &st, &j, util::systemd_timer())) {
+            match directory::join(&st, server, base, &get("tls"), &get("ca"), &get("name"), directory::JoinOpts { mkhomedir: !has("nohome"), cache_credentials: !has("nocache") }).and_then(|j| directory::join_plan(&ctx, &st, &j, util::systemd_timer())) {
                 Ok(p) => apply(&engine(), &p, o),
                 Err(e) => fail(e),
             }

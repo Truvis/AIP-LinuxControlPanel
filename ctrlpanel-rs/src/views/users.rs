@@ -313,7 +313,7 @@ impl View for Users {
             }
             "ldap-join" => {
                 use crate::sys::directory;
-                let j = directory::join(&self.data.dir, &get(0), &get(1), &get(2), &get(3), &get(4), get(5) == "yes", get(6) == "yes")?;
+                let j = directory::join(&self.data.dir, &get(0), &get(1), &get(2), &get(3), &get(4), directory::JoinOpts { mkhomedir: get(5) == "yes", cache_credentials: get(6) == "yes" })?;
                 directory::join_plan(&ctx, &self.data.dir, &j, crate::util::systemd_timer())
             }
             "ldap-leave" => crate::sys::directory::leave_plan(&ctx, &self.data.dir, &get(0), crate::util::systemd_timer()),

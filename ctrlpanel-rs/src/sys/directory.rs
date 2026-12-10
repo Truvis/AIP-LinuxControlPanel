@@ -41,24 +41,13 @@ const NSLCD_CONF: &str = "/etc/nslcd.conf";
 
 /// How an LDAP domain reaches its server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum Tls {
+pub enum Transport {
     /// ldap:// with StartTLS.
     StartTls,
     /// ldaps://, TLS from the start.
     Ldaps,
     /// No encryption: lookups in the clear, and no logins (SSSD refuses passwords without TLS).
     None,
-}
-
-impl Tls {
-    /// The word the form and the command line use.
-    pub fn word(self) -> &'static str {
-        match self {
-            Tls::StartTls => "starttls",
-            Tls::Ldaps => "ldaps",
-            Tls::None => "none",
-        }
-    }
 }
 
 /// One SSSD domain, as its sections and keys say.
@@ -88,13 +77,13 @@ pub struct Domain {
 
 impl Domain {
     /// How it reaches the server, given whether this SSSD starts TLS by default (2.10 and later).
-    pub fn tls(&self, starttls_default: bool) -> Tls {
+    pub fn tls(&self, starttls_default: bool) -> Transport {
         if self.uri.split([',', ' ']).filter(|u| !u.is_empty()).all(|u| u.trim().starts_with("ldaps://")) && !self.uri.trim().is_empty() {
-            Tls::Ldaps
+            Transport::Ldaps
         } else if self.start_tls.unwrap_or(starttls_default) {
-            Tls::StartTls
+            Transport::StartTls
         } else {
-            Tls::None
+            Transport::None
         }
     }
 
@@ -107,9 +96,6 @@ impl Domain {
 /// Where accounts come from and how the directory client is set up.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct State {
-    /// The family, for the packages and the PAM tool.
-    #[serde(skip)]
-    pub family: Option<Family>,
     /// nsswitch.conf's sources for passwd, group and shadow.
     pub passwd: Vec<String>,
     /// For group.
@@ -236,7 +222,7 @@ fn authselect(ctx: &Ctx) -> Option<(String, Vec<String>)> {
 
 /// Read where accounts come from and the directory client's setup.
 pub fn read(ctx: &Ctx) -> State {
-    let mut st = State { family: Some(ctx.family), ..Default::default() };
+    let mut st = State::default();
     let ns = nsswitch(&ctx.file(NSSWITCH).unwrap_or_default());
     st.passwd = ns.get("passwd").cloned().unwrap_or_default();
     st.group = ns.get("group").cloned().unwrap_or_default();
@@ -288,9 +274,9 @@ pub fn describe(st: &State) -> Vec<String> {
             v.push(format!("  domain {}{}: {}", d.name, if d.enabled { "" } else { " (not enabled)" }, if d.id_provider.is_empty() { "-" } else { &d.id_provider }));
             if d.id_provider == "ldap" {
                 let tls = match d.tls(st.starttls_default()) {
-                    Tls::Ldaps => "ldaps",
-                    Tls::StartTls => "StartTLS",
-                    Tls::None => "no encryption: lookups in the clear, logins refused",
+                    Transport::Ldaps => "ldaps",
+                    Transport::StartTls => "StartTLS",
+                    Transport::None => "no encryption: lookups in the clear, logins refused",
                 };
                 v.push(format!("    server {}  ({tls})", if d.uri.is_empty() { "found by DNS" } else { &d.uri }));
                 v.push(format!("    base {}", if d.base.is_empty() { "the server's default" } else { &d.base }));
@@ -325,7 +311,7 @@ pub struct Join {
     /// ldap_search_base.
     pub base: String,
     /// How it reaches the server.
-    pub tls: Tls,
+    pub tls: Transport,
     /// The CA certificate file; empty for the system's trust store.
     pub cacert: String,
     /// Make home directories at first login.
@@ -344,14 +330,24 @@ fn valid_host(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
 }
 
+/// The yes-or-no choices of a join.
+#[derive(Clone, Copy, Debug)]
+pub struct JoinOpts {
+    /// Make home directories at first login.
+    pub mkhomedir: bool,
+    /// Cache credentials for offline logins.
+    pub cache_credentials: bool,
+}
+
 /// Check what the form or the command line gives: the server (a host, host:port, or an
 /// ldap:// or ldaps:// URI), the search base, the TLS choice, the CA file, the domain name (empty:
 /// made from the base, example.org for dc=example,dc=org).
-pub fn join(st: &State, server: &str, base: &str, tls: &str, cacert: &str, name: &str, mkhomedir: bool, cache_credentials: bool) -> Result<Join, String> {
+pub fn join(st: &State, server: &str, base: &str, tls: &str, cacert: &str, name: &str, opts: JoinOpts) -> Result<Join, String> {
+    let JoinOpts { mkhomedir, cache_credentials } = opts;
     let tls = match tls.trim().to_ascii_lowercase().as_str() {
-        "" | "starttls" | "start_tls" => Tls::StartTls,
-        "ldaps" | "ssl" => Tls::Ldaps,
-        "none" | "no" | "off" => Tls::None,
+        "" | "starttls" | "start_tls" => Transport::StartTls,
+        "ldaps" | "ssl" => Transport::Ldaps,
+        "none" | "no" | "off" => Transport::None,
         t => return Err(format!("TLS is starttls, ldaps or none, not {}", crate::util::sanitize(t))),
     };
     let server = server.trim();
@@ -362,13 +358,13 @@ pub fn join(st: &State, server: &str, base: &str, tls: &str, cacert: &str, name:
                 return Err(format!("{}: a host name or address", crate::util::sanitize(server)));
             }
             match (scheme, tls) {
-                ("ldaps", Tls::Ldaps) | ("ldap", Tls::StartTls | Tls::None) => format!("{scheme}://{host}"),
+                ("ldaps", Transport::Ldaps) | ("ldap", Transport::StartTls | Transport::None) => format!("{scheme}://{host}"),
                 ("ldaps", _) => return Err("an ldaps:// server goes with TLS ldaps".into()),
                 ("ldap", _) => return Err("an ldap:// server goes with StartTLS or none; ldaps needs ldaps://".into()),
                 _ => return Err(format!("{scheme}:// isn't LDAP: ldap:// or ldaps://")),
             }
         }
-        None if valid_host(server) => format!("{}://{server}", if tls == Tls::Ldaps { "ldaps" } else { "ldap" }),
+        None if valid_host(server) => format!("{}://{server}", if tls == Transport::Ldaps { "ldaps" } else { "ldap" }),
         None => return Err(format!("{}: the server's host name or address, or an ldap:// URI", crate::util::sanitize(server))),
     };
     let base = base.trim().to_string();
@@ -399,7 +395,7 @@ pub fn join(st: &State, server: &str, base: &str, tls: &str, cacert: &str, name:
 pub fn domain_text(j: &Join) -> String {
     let mut s = format!("[domain/{}]\nid_provider = ldap\nauth_provider = ldap\nldap_uri = {}\nldap_search_base = {}\n", j.name, j.uri, j.base);
     // written out either way: the default changed in SSSD 2.10
-    s.push_str(&format!("ldap_id_use_start_tls = {}\n", j.tls == Tls::StartTls));
+    s.push_str(&format!("ldap_id_use_start_tls = {}\n", j.tls == Transport::StartTls));
     s.push_str("ldap_tls_reqcert = demand\n");
     if !j.cacert.is_empty() {
         s.push_str(&format!("ldap_tls_cacert = {}\n", j.cacert));
@@ -635,10 +631,10 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
     }
     plan.after.push(vec!["sh".into(), "-c".into(), "sss_cache -E >/dev/null 2>&1; exit 0".into()]);
     keep::files(&mut plan, &format!("ldap-{}", j.name), &touched, &revert, &format!("joining {}", j.uri), systemd);
-    if j.tls == Tls::None {
+    if j.tls == Transport::None {
         plan.notes.insert(0, "no TLS: users and groups are looked up in the clear, and SSSD refuses logins (it sends passwords only over TLS)".into());
     }
-    if j.cacert.is_empty() && j.tls != Tls::None {
+    if j.cacert.is_empty() && j.tls != Transport::None {
         plan.notes.push("the server's certificate is checked against the system's trust store: give the CA file if a private CA signed it".into());
     }
     plan.notes.push("PAM changes decide who can log in: before you keep it, log in as a directory user in a new session (or check with getent passwd USER)".into());
@@ -719,7 +715,7 @@ pub fn tls_problems(st: &State) -> (Vec<String>, Vec<String>) {
     let (mut bad, mut warn) = (Vec::new(), Vec::new());
     for d in st.domains.iter().filter(|d| d.enabled && d.id_provider == "ldap") {
         match d.tls(st.starttls_default()) {
-            Tls::None => bad.push(format!("SSSD domain {}: {} without StartTLS or ldaps (users and groups in the clear)", d.name, d.uri)),
+            Transport::None => bad.push(format!("SSSD domain {}: {} without StartTLS or ldaps (users and groups in the clear)", d.name, d.uri)),
             _ if !d.verifies() => bad.push(format!("SSSD domain {}: ldap_tls_reqcert = {} (the server isn't verified: anyone in the path can answer for it)", d.name, d.reqcert)),
             _ => {}
         }
@@ -742,6 +738,10 @@ pub fn tls_problems(st: &State) -> (Vec<String>, Vec<String>) {
 mod tests {
     use super::*;
 
+    fn o(mkhomedir: bool, cache_credentials: bool) -> JoinOpts {
+        JoinOpts { mkhomedir, cache_credentials }
+    }
+
     fn st() -> State {
         State { sssd_version: (2, 8), ..Default::default() }
     }
@@ -750,27 +750,27 @@ mod tests {
     /// the base must be a DN, the name comes from the base's dc parts.
     #[test]
     fn join_values() {
-        let j = join(&st(), "172.30.0.10", "dc=example,dc=test", "starttls", "/etc/ssl/ca.crt", "", true, true).unwrap();
-        assert_eq!((j.uri.as_str(), j.name.as_str(), j.tls), ("ldap://172.30.0.10", "example.test", Tls::StartTls));
-        let j = join(&st(), "ldap.example.org:636", "ou=x,dc=example,dc=org", "ldaps", "", "corp", false, false).unwrap();
+        let j = join(&st(), "172.30.0.10", "dc=example,dc=test", "starttls", "/etc/ssl/ca.crt", "", o(true, true)).unwrap();
+        assert_eq!((j.uri.as_str(), j.name.as_str(), j.tls), ("ldap://172.30.0.10", "example.test", Transport::StartTls));
+        let j = join(&st(), "ldap.example.org:636", "ou=x,dc=example,dc=org", "ldaps", "", "corp", o(false, false)).unwrap();
         assert_eq!((j.uri.as_str(), j.name.as_str()), ("ldaps://ldap.example.org:636", "corp"));
-        assert_eq!(join(&st(), "ldaps://h", "dc=a", "ldaps", "", "", false, false).unwrap().uri, "ldaps://h");
+        assert_eq!(join(&st(), "ldaps://h", "dc=a", "ldaps", "", "", o(false, false)).unwrap().uri, "ldaps://h");
         for (s, b, t, c, n) in [("ldaps://h", "dc=a", "starttls", "", ""), ("ldap://h", "dc=a", "ldaps", "", ""), ("http://h", "dc=a", "starttls", "", ""), ("h; rm", "dc=a", "", "", ""), ("h", "example", "", "", ""), ("h", "dc=a\n[sssd]", "", "", ""), ("h", "dc=a", "tls1.3", "", ""), ("h", "dc=a", "", "ca.crt", ""), ("h", "dc=a", "", "", "bad name")] {
-            assert!(join(&st(), s, b, t, c, n, false, false).is_err(), "{s} {b} {t} {c} {n}");
+            assert!(join(&st(), s, b, t, c, n, o(false, false)).is_err(), "{s} {b} {t} {c} {n}");
         }
         let mut s = st();
         s.domains.push(Domain { name: "example.test".into(), ..Default::default() });
-        assert!(join(&s, "h", "dc=example,dc=test", "", "", "", false, false).unwrap_err().contains("already"));
+        assert!(join(&s, "h", "dc=example,dc=test", "", "", "", o(false, false)).unwrap_err().contains("already"));
     }
 
     /// The domain section writes the TLS choice out (its default changed in SSSD 2.10), checks the
     /// certificate, and names the CA file when given.
     #[test]
     fn domain_section() {
-        let j = join(&st(), "h", "dc=example,dc=test", "starttls", "/ldap/ca.crt", "", false, true).unwrap();
+        let j = join(&st(), "h", "dc=example,dc=test", "starttls", "/ldap/ca.crt", "", o(false, true)).unwrap();
         let t = domain_text(&j);
         assert_eq!(t, "[domain/example.test]\nid_provider = ldap\nauth_provider = ldap\nldap_uri = ldap://h\nldap_search_base = dc=example,dc=test\nldap_id_use_start_tls = true\nldap_tls_reqcert = demand\nldap_tls_cacert = /ldap/ca.crt\ncache_credentials = true\n");
-        let j = join(&st(), "h", "dc=a", "none", "", "", false, false).unwrap();
+        let j = join(&st(), "h", "dc=a", "none", "", "", o(false, false)).unwrap();
         assert!(domain_text(&j).contains("ldap_id_use_start_tls = false") && !domain_text(&j).contains("cacert"));
     }
 
@@ -779,14 +779,14 @@ mod tests {
     /// leaving takes both away again, and says whether a domain is left.
     #[test]
     fn conf_edits() {
-        let j = join(&st(), "h", "dc=example,dc=test", "", "", "", false, false).unwrap();
+        let j = join(&st(), "h", "dc=example,dc=test", "", "", "", o(false, false)).unwrap();
         let new = conf_with(None, &j, true);
         assert!(new.starts_with("[sssd]\nservices = nss, pam\ndomains = example.test\n\n[domain/example.test]\n"), "{new}");
         assert!(!conf_with(None, &j, false).contains("services"));
         let old = "[sssd]\nconfig_file_version = 2\nservices = nss, pam\ndomains = corp\n\n[domain/corp]\nid_provider = files\n";
         let both = conf_with(Some(old), &j, true);
         assert!(both.contains("domains = corp, example.test\n") && both.contains("[domain/corp]\nid_provider = files\n\n[domain/example.test]\n"), "{both}");
-        let parsed = domains(&[both.clone()]);
+        let parsed = domains(std::slice::from_ref(&both));
         assert_eq!(parsed.iter().map(|d| (d.name.as_str(), d.enabled)).collect::<Vec<_>>(), vec![("corp", true), ("example.test", true)]);
         let (back, left) = conf_without(&both, "example.test");
         assert!(left);
@@ -805,11 +805,11 @@ mod tests {
         let snip = "[domain/a]\nldap_id_use_start_tls = false\n".to_string();
         let d = domains(&[main.to_string(), snip]);
         assert_eq!(d.iter().map(|x| (x.name.as_str(), x.enabled)).collect::<Vec<_>>(), vec![("a", true), ("b", true), ("c", false)]);
-        assert_eq!(d[0].tls(true), Tls::None);
-        assert_eq!(d[1].tls(false), Tls::Ldaps);
+        assert_eq!(d[0].tls(true), Transport::None);
+        assert_eq!(d[1].tls(false), Transport::Ldaps);
         assert!(!d[1].verifies() && d[0].verifies());
         let only = domains(&["[domain/x]\nid_provider = ldap\nldap_uri = ldap://h\n".to_string()]);
-        assert_eq!((only[0].tls(false), only[0].tls(true)), (Tls::None, Tls::StartTls));
+        assert_eq!((only[0].tls(false), only[0].tls(true)), (Transport::None, Transport::StartTls));
         let s = State { domains: d, sssd_version: (2, 8), ..Default::default() };
         let (bad, _) = tls_problems(&s);
         assert_eq!(bad.len(), 2, "{bad:?}");
