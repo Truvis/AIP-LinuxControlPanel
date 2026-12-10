@@ -25,6 +25,9 @@ back() { "$CP" rollback latest --yes >/tmp/rb.out 2>&1; }
 status() { "$CP" audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c['status'] for c in json.load(sys.stdin)['checks'] if c['id']=='$1'))"; }
 is() { [ "$(status "$1")" = "$2" ]; }
 scrub_is() { [ "$(btrfs scrub status "$1" 2>/dev/null | sed -n 's/^Status: *//p')" = "$2" ]; }
+# the status file a running scrub rewrites every few seconds (/var/lib/btrfs): up to $3 s (30)
+# for $2
+scrub_becomes() { i=0; while ! scrub_is "$1" "$2" && [ $i -lt "${3:-30}" ]; do sleep 1; i=$((i + 1)); done; scrub_is "$1" "$2"; }
 counters() { btrfs device stats "$1" | awk '{s += $2} END {print s + 0}'; }
 
 section "setup"
@@ -66,17 +69,14 @@ check "two devices, no errors" sh -c "'$CP' btrfs | grep -A4 '^ok *e2e' | grep -
 check "never scrubbed: stor-btrfs-scrub warns" is stor-btrfs-scrub warn
 for f in /sys/fs/btrfs/$U/devinfo/*/scrub_speed_max; do echo 2097152 > "$f"; done
 "$CP" btrfs scrub /mnt/b --yes >/tmp/s.out 2>&1
-sleep 2
-check "btrfs scrub status: running" scrub_is /mnt/b running
+check "btrfs scrub status: running" scrub_becomes /mnt/b running
 check "a second scrub is refused while it runs" sh -c "! '$CP' btrfs scrub /mnt/b --yes >/tmp/s2.out 2>&1 && grep -q 'being scrubbed already' /tmp/s2.out"
 "$CP" btrfs scrub-cancel /mnt/b --yes >/tmp/s.out 2>&1
-check "scrub-cancel: aborted" scrub_is /mnt/b aborted
+check "scrub-cancel: aborted" scrub_becomes /mnt/b aborted
 back
-sleep 2
-check "rolling the cancel back resumes it" scrub_is /mnt/b running
+check "rolling the cancel back resumes it" scrub_becomes /mnt/b running
 back
-sleep 1
-check "rolling the scrub back cancels it" scrub_is /mnt/b aborted
+check "rolling the scrub back cancels it" scrub_becomes /mnt/b aborted
 for f in /sys/fs/btrfs/$U/devinfo/*/scrub_speed_max; do echo 0 > "$f"; done
 
 section "a copy damaged and repaired; the counters it leaves found, then reset"
@@ -85,7 +85,7 @@ dd if=/dev/zero of=/dev/$D2 bs=1M seek=100 count=150 conv=notrunc status=none
 sync
 mount /dev/$D1 /mnt/b
 "$CP" btrfs scrub /mnt/b --yes >/tmp/s.out 2>&1
-while scrub_is /mnt/b running; do sleep 2; done
+scrub_becomes /mnt/b finished 300
 check "the scrub finished and repaired from the good copy" sh -c "btrfs scrub status /mnt/b | grep -Eq 'Corrected: +[1-9]' && btrfs scrub status /mnt/b | grep -Eq 'Uncorrectable: +0'"
 check "corruption errors recorded on $D2" sh -c "btrfs device stats /mnt/b | grep -E '\\[/dev/$D2\\].corruption_errs +[1-9]'"
 check "stor-btrfs-errors warns (repaired corruption, no failing disk)" is stor-btrfs-errors warn

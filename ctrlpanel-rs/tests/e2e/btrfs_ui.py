@@ -89,6 +89,14 @@ def scrub():
     return sh("btrfs scrub status /mnt/b | sed -n 's/^Status: *//p'").stdout.strip()
 
 
+def scrub_becomes(want, t=30):
+    # the status file a running scrub rewrites every few seconds
+    end = time.time() + t
+    while time.time() < end and scrub() != want:
+        time.sleep(1)
+    return scrub() == want
+
+
 snap = ""
 try:
     pump(5)
@@ -100,11 +108,11 @@ try:
     key("c", 2)
     check("c previews a scrub of uitest", wait_for("Scrub uitest (/mnt/b)", "btrfs scrub start /mnt/b", t=30))
     key("y", 4)
-    check("y starts it: btrfs says running, the row says scrubbing", wait_for("done: Scrub", t=30) and scrub() == "running" and wait_for("scrubbing", t=20))
+    check("y starts it: btrfs says running, the row says scrubbing", wait_for("done: Scrub", t=30) and scrub_becomes("running") and wait_for("scrubbing", t=20))
     key("s", 2)
     check("s previews cancelling it", wait_for("Cancel the scrub of uitest", t=30))
     key("y", 4)
-    check("y cancels it", wait_for("done: Cancel", t=30) and scrub() == "aborted")
+    check("y cancels it", wait_for("done: Cancel", t=30) and scrub_becomes("aborted"))
     sh(f"for f in /sys/fs/btrfs/{U}/devinfo/*/scrub_speed_max; do echo 0 > $f; done")
     key("n", 2)
     check("n opens the snapshot form for /mnt/b with a dated name", wait_for("New snapshot of uitest", "/mnt/b", "snap-", t=20))
