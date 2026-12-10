@@ -23,10 +23,10 @@ sh("umount /mnt/b /mnt/f")
 for d in disks:
     sh(f"wipefs -qa /dev/{d}")
 sh(f"mkdir -p /mnt/b && mkfs.btrfs -q -f -L uitest -d raid1 -m raid1 /dev/{D1} /dev/{D2} && mount /dev/{D1} /mnt/b")
-sh("dd if=/dev/urandom of=/mnt/b/data bs=1M count=200 status=none; sync")
+sh("dd if=/dev/urandom of=/mnt/b/data bs=1M count=300 status=none; sync")
 U = sh("findmnt -n -o UUID /mnt/b").stdout.strip()
-# slow, so that the scrub still runs when the panel looks
-sh(f"for f in /sys/fs/btrfs/{U}/devinfo/*/scrub_speed_max; do echo 2097152 > $f; done")
+# slow, so that the scrub still runs when the panel looks (the limit is loose: about a minute)
+sh(f"for f in /sys/fs/btrfs/{U}/devinfo/*/scrub_speed_max; do echo 1048576 > $f; done")
 
 os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
 pid, fd = pty.fork()
@@ -108,7 +108,8 @@ try:
     key("c", 2)
     check("c previews a scrub of uitest", wait_for("Scrub uitest (/mnt/b)", "btrfs scrub start /mnt/b", t=30))
     key("y", 4)
-    check("y starts it: btrfs says running, the row says scrubbing", wait_for("done: Scrub", t=30) and scrub_becomes("running") and wait_for("scrubbing", t=20))
+    # the row follows by itself: the tab reads btrfs again every few seconds after a change
+    check("y starts it: the row says scrubbing, btrfs says running", wait_for("done: Scrub", t=30) and wait_for("scrubbing", t=20) and scrub_becomes("running", 5))
     key("s", 2)
     check("s previews cancelling it", wait_for("Cancel the scrub of uitest", t=30))
     key("y", 4)

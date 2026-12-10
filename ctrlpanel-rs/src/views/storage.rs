@@ -72,12 +72,15 @@ pub struct Storage {
     btr: crate::sys::btrfs::State,
     /// The btrfs file system (UUID) and the snapshot a form is for.
     btr_for: Option<(String, String)>,
+    /// RAID and Btrfs are read again every few seconds until then (seconds since 1970): a
+    /// change was just made, and what it started may show a moment later.
+    watch_until: u64,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, watch_until: 0 }
     }
 }
 
@@ -534,6 +537,27 @@ impl View for Storage {
     }
 
     /// Take in finished loads and scans.
+    /// RAID and Btrfs: read again every 3 seconds while a resync, check, scrub or balance runs,
+    /// and for a while after a change (`btrfs scrub start` returns before the scrub's status
+    /// file says running).
+    fn tick(&mut self, sh: &Shared) {
+        let now = crate::util::now_epoch();
+        let busy = match self.sub {
+            RAID => self.raid.arrays.iter().any(|a| !matches!(a.action.as_str(), "" | "idle" | "frozen")),
+            BTRFS => self.btr.filesystems.iter().any(|f| f.scrub.status == "running" || !f.balance.is_empty()),
+            _ => return,
+        };
+        if (busy || now < self.watch_until) && now.is_multiple_of(3) {
+            let ctx = Ctx::system(sh.distro.family);
+            if self.sub == RAID {
+                self.raid = crate::sys::mdraid::read(&ctx);
+            } else {
+                self.btr = crate::sys::btrfs::read(&ctx);
+            }
+            self.rebuild();
+        }
+    }
+
     fn poll(&mut self, _sh: &Shared) {
         self.disks.poll();
         if let Some((m, d, e)) = self.loader.poll() {
@@ -849,6 +873,7 @@ impl View for Storage {
 
     /// A change finished: read everything again, the volumes too when shown.
     fn applied(&mut self, sh: &Shared) {
+        self.watch_until = crate::util::now_epoch() + 15;
         if self.sub == DISKS {
             self.disks.activate();
         }
