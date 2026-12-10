@@ -421,9 +421,10 @@ pub fn sury(e: &Env) -> Option<Setup> {
 }
 
 /// PHP from the ondrej/php PPA, for Ubuntu (the same maintainer's builds); its key comes from
-/// Ubuntu's keyserver by full fingerprint, as add-apt-repository fetches it.
+/// Ubuntu's keyserver by full fingerprint, as add-apt-repository fetches it. 26.04's suite is
+/// signed but held no packages on 2026-12-10, so it isn't offered there yet.
 pub fn ondrej(e: &Env) -> Option<Setup> {
-    apt_dist(e, &[], &["jammy", "noble", "resolute"], &["amd64", "arm64", "armhf", "i386"]).filter(|d| *d == "ubuntu")?;
+    apt_dist(e, &[], &["jammy", "noble"], &["amd64", "arm64", "armhf", "i386"]).filter(|d| *d == "ubuntu")?;
     Some(apt(
         "PHP (ondrej/php PPA)",
         "/etc/apt/sources.list.d/ondrej-php.sources",

@@ -10,7 +10,8 @@ For every keyed third-party entry on every release and CPU the catalog offers it
 metadata URL. This fetches each one once (curl) and checks that:
 
   key   every primary key in the file is pinned (gpg --show-keys), as ctrlpanel requires;
-  apt   the Release file exists and lists the entry's components and CPU;
+  apt   the Release file exists, lists the entry's components and CPU, and a package index it
+        names lists at least one package (a suite can be signed and empty);
   dnf   repodata/repomd.xml exists;
   list  a metalink names repomd.xml, a mirror list names at least one mirror.
 
@@ -21,6 +22,8 @@ dnf does. Needs network access to the vendors, curl and gpg:
 """
 
 import concurrent.futures
+import gzip
+import lzma
 import os
 import re
 import subprocess
@@ -80,7 +83,22 @@ def check(kind, url, extra, got):
             return f"{arch} not in {arches}"
         if not re.search(r"^(Origin|Label|Suite|Codename|Date):", text, re.M):
             return "not a Release file"
-        return None
+        # a signed suite can still hold nothing for this CPU: its package index must list a package
+        names = sorted({l.split()[-1] for l in text.splitlines() if re.search(r"(^|/)Packages(\.gz|\.xz)?$", l.strip()) and (not arch or f"binary-{arch}/" in l or "binary-all/" in l or "/" not in l.split()[-1])})
+        if not names:
+            return None if not arch else f"no package index for {arch} listed"
+        base = url.rsplit("/", 1)[0]
+        for name in sorted(names, key=lambda n: (not n.endswith(".gz"), n)):
+            body, code = fetch(f"{base}/{name}")
+            if code != "200":
+                continue
+            try:
+                data = gzip.decompress(body) if name.endswith(".gz") else lzma.decompress(body) if name.endswith(".xz") else body
+            except Exception:
+                continue
+            if re.search(rb"^Package:", data, re.M):
+                return None
+        return f"its package index ({', '.join(names[:2])}) lists no package"
     if kind == "dnf":
         return None if "<repomd" in text else "not repomd.xml"
     if kind == "list":

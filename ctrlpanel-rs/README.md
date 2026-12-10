@@ -1393,6 +1393,24 @@ interfaces come from sysfs and getifaddrs.
     size"), failing `apt-get update` with nothing of ctrlpanel's at fault: the test reads apt's
     errors for what each step proves (no signature error, the pocket or the Sources indexes there)
     and prints them when it fails.
+  - The repository catalog again after adding 21 vendors (2026-12-10), with `e2e-repos.sh` in
+    containers of Debian 12 (205 checks) and 13 (212), Ubuntu 22.04 (207), 24.04 (207) and 26.04
+    (190), Fedora 41 (86) and 44 (118), AlmaLinux 8 (215), 9 (211) and 10 (200), Rocky 8 (215),
+    CentOS Stream 9 (176) and Arch (11): every third-party repository offered on each release was
+    added, read by apt (its signed Release, then listed by `apt-cache policy`) or by dnf (every
+    section, and its smallest package verified by `rpmkeys -K` against only the key ctrlpanel
+    wrote), its key refreshed, removed, and the removal and the addition rolled back, the files
+    byte for byte as before. `repo_urls.py` fetched the 334 URLs (keys, Release files, repomd,
+    metalinks, mirror lists) the catalog would use on every release and CPU it offers: 1959 checks.
+    The runs found: Debian 13's sqv refused the armored copy of a binary vendor key (Zabbix,
+    deb.sury.org, Tailscale) because its base64 had no padding; MySQL's apt repository has no
+    arm64 build, PGDG has none for Fedora 43 or aarch64, ELRepo none for el8 aarch64; AlmaLinux
+    10's `epel-release` can be its own x86-64-v2 rebuild at epel.repo.almalinux.org, which the
+    catalog didn't recognise as EPEL; the ondrej/php PPA's 26.04 suite is signed but empty. All
+    fixed. On AlmaLinux 8 and Rocky 8, PostgreSQL's repository turned the postgresql module off
+    and dnf then offered postgresql18-server; removing it reset the module. `repos_ui.py` (9
+    checks) drove Packages › Catalog: the key's expiry in the row and in `i`, `K` refreshing a
+    stale key, `t` removing the entry.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on

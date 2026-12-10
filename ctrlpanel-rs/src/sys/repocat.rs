@@ -413,7 +413,7 @@ fn armor(key: &[u8]) -> String {
     // base64 with its "=" padding (RFC 4648 4), which armor requires: Debian 13's sqv refuses a
     // block without it ("Invalid ASCII Armor footer"); the SSH encoder leaves it out
     let mut b64 = crate::sys::sshkeys::b64_encode(key);
-    while b64.len() % 4 != 0 {
+    while !b64.len().is_multiple_of(4) {
         b64.push('=');
     }
     let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
