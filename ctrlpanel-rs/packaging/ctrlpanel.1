@@ -679,6 +679,28 @@ of
 .BR "ctrlpanel fw" ,
 with the same keep timer.
 .TP
+.BR "fw nat" " [" \-\-json ]
+The port forwards and masquerading ctrlpanel manages through the firewall in charge, the NAT
+rules that aren't ctrlpanel's (Docker's, libvirt's, the administrator's own: left alone), and
+whether IPv4 forwarding is on. firewalld: the default zone's forward ports and masquerading;
+ufw: chains of ctrlpanel's own, made by /etc/ufw/after.init (ufw loads a *nat section of
+before.rules again at every reload, so its rules pile up); raw nftables: the table
+ip ctrlpanel_nat in /etc/nftables.d/ctrlpanel\-nat.nft; iptables: nat table rules tagged
+"ctrlpanel:".
+.TP
+\fBfw forward add\fP|\fBremove\fP \fBtcp\fP|\fBudp\fP \fIPORT\fP \fITO\fP [\fBin\fP \fIIFACE\fP]
+Forward connections that arrive for \fIPORT\fP (on \fIIFACE\fP, or any) to \fITO\fP: ADDRESS:PORT
+of another machine (DNAT; the forwarded traffic let through, IPv4 forwarding turned on), or :PORT
+of this one (REDIRECT); the protocol is tcp or udp. Behind the keep prompt, as a rule change.
+.TP
+\fBfw masquerade add\fP|\fBremove\fP [\fIIFACE\fP]
+Connections leaving through \fIIFACE\fP take its address (firewalld: the zone's, with no
+\fIIFACE\fP).
+.TP
+\fBfw ipforward on\fP|\fBoff\fP
+Turn IPv4 forwarding on or off, live and at boot (/etc/sysctl.d, or /etc/ufw/sysctl.conf
+under ufw).
+.TP
 .BR "fw bans" " [" \-\-json ]
 The addresses fail2ban has banned, by jail.
 .TP

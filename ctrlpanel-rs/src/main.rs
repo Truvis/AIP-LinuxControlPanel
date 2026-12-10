@@ -266,6 +266,15 @@ USAGE
                                               listening now (client and ephemeral ports skipped);
                                               SSH is always allowed; only: remove the other allow
                                               rules, so everything else incoming is denied
+  ctrlpanel fw nat [--json]                   port forwards and masquerading through the firewall in
+                                              charge, other NAT rules (left alone), IPv4 forwarding
+  ctrlpanel fw forward add|remove tcp|udp PORT TO [in IFACE]
+                                              forward connections for PORT to TO: ADDRESS:PORT of
+                                              another machine, or :PORT of this one; with the same keep
+                                              prompt as rules
+  ctrlpanel fw masquerade add|remove [IFACE]  connections leaving through IFACE take its address
+                                              (firewalld: the zone's, no IFACE)
+  ctrlpanel fw ipforward on|off               IPv4 forwarding, kept across reboots
   ctrlpanel fw bans [--json]                  addresses fail2ban has banned, by jail
   ctrlpanel fw unban JAIL ADDRESS             lift a fail2ban ban (rollback bans it again)
   ctrlpanel service start|stop|restart UNIT   start, stop or restart a unit now (start and stop roll back)
@@ -1856,7 +1865,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -2035,6 +2044,68 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             Some("security") => sys::packages::upgrade_plan(d.family, true, None),
             Some(x) => Err(format!("unexpected argument {}: ctrlpanel pkg upgrade [security]", util::sanitize(x))),
         },
+        ("fw", Some(v @ ("nat" | "forward" | "masquerade" | "ipforward"))) => {
+            use sys::nat;
+            let fw = sys::firewall::state(&ctx);
+            let st = nat::read(&ctx, &fw);
+            if v == "nat" {
+                if o.json {
+                    println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    return ExitCode::SUCCESS;
+                }
+                println!("NAT through {}{}; IPv4 forwarding {}", st.tool, if st.zone.is_empty() { String::new() } else { format!(" (zone {})", st.zone) }, if st.ip_forward { "on" } else { "off" });
+                if let Some(b) = &st.blocked {
+                    println!("  {}", paint(b, "33"));
+                }
+                for e in &st.entries {
+                    println!("  {}", e.text());
+                }
+                if st.entries.is_empty() && st.blocked.is_none() {
+                    println!("  no port forward or masquerading of ctrlpanel's");
+                }
+                for x in &st.others {
+                    println!("  {}", paint(&format!("not ctrlpanel's: {x}"), "2"));
+                }
+                for n in &st.notes {
+                    println!("  · {n}");
+                }
+                return ExitCode::SUCCESS;
+            }
+            let verb = arg(1);
+            let entry = |rest: &[String]| -> Result<nat::Nat, String> {
+                match v {
+                    "forward" => {
+                        let iface = match rest.get(3..) {
+                            None | Some([]) => String::new(),
+                            Some([w, i]) if w == "in" => i.clone(),
+                            _ => return Err("forward add|remove tcp|udp PORT TO [in IFACE]".into()),
+                        };
+                        nat::forward(rest.first().map(String::as_str).unwrap_or(""), rest.get(1).map(String::as_str).unwrap_or(""), rest.get(2).map(String::as_str).unwrap_or(""), &iface)
+                    }
+                    _ => nat::masquerade(rest.first().map(String::as_str).unwrap_or("")),
+                }
+            };
+            match (v, verb.as_str()) {
+                ("ipforward", "on" | "off") => nat::ip_forward_plan(&ctx, &st, verb == "on"),
+                ("ipforward", _) => Err("fw ipforward on|off".into()),
+                (_, "add" | "remove") => entry(rest.get(2..).unwrap_or(&[])).and_then(|e| {
+                    let mut new = st.entries.clone();
+                    if verb == "add" {
+                        if new.contains(&e) {
+                            return Err(format!("{} is there already", e.text()));
+                        }
+                        new.push(e);
+                    } else {
+                        if !new.contains(&e) {
+                            return Err(format!("{} isn't one of ctrlpanel's (`ctrlpanel fw nat` lists them)", e.text()));
+                        }
+                        new.retain(|x| *x != e);
+                    }
+                    nat::plan(&ctx, &fw, &st, &new, util::systemd_timer())
+                }),
+                _ => Err(format!("fw {v} add|remove ...; see `ctrlpanel --help`")),
+            }
+        }
         ("fw", Some("status")) => {
             let st = sys::firewall::state(&ctx);
             if o.json {

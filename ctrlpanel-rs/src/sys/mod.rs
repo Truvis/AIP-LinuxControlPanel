@@ -24,6 +24,8 @@ pub mod firewall;
 pub mod manage;
 /// Software RAID (md arrays, mdadm).
 pub mod mdraid;
+/// Port forwarding and masquerading through the firewall in charge.
+pub mod nat;
 /// Backups: the jobs found, their last success, whether they are due.
 pub mod backups;
 /// Btrfs: space, device errors, scrub, balance, snapshots.

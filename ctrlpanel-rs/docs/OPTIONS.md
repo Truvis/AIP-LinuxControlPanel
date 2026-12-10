@@ -252,6 +252,10 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `fw delete N` | Delete rule N of `fw`, with the same keep | `--yes`, `--dry-run` | yes |
 | `fw preset` | The rule sets: presets by task (ssh, web, mail, dns, ntp, dhcp, files, postgres, mysql, redis, mongodb, desktop) and `listening` | | no |
 | `fw preset NAME\|listening [from ADDRESS] [only]` | Allow a preset's ports, or one per port the services listening now can be reached on (client and ephemeral ports skipped), as one change with the keep timer; SSH is always allowed (sshd's ports and this session's); `from` limits the rest to a network; `only` removes the other allow rules, so everything else incoming is denied (the DHCP client ports stay) | `--yes`, `--dry-run` | yes |
+| `fw nat` | Port forwards and masquerading through the firewall in charge (firewalld's forward ports and masquerade, ufw through /etc/ufw/after.init, raw nftables' `ip ctrlpanel_nat` table, iptables nat rules tagged `ctrlpanel:`), other NAT rules (left alone), IPv4 forwarding | `--json` | no |
+| `fw forward add\|remove tcp\|udp PORT TO [in IFACE]` | Forward connections for PORT to TO: ADDRESS:PORT of another machine (DNAT, forwarded traffic let through, IPv4 forwarding on) or :PORT of this one (REDIRECT); keep prompt | `--yes`, `--dry-run` | yes |
+| `fw masquerade add\|remove [IFACE]` | Connections leaving through IFACE take its address (firewalld: the zone's); keep prompt | `--yes`, `--dry-run` | yes |
+| `fw ipforward on\|off` | IPv4 forwarding, live and at boot | `--yes`, `--dry-run` | yes |
 | `fw bans` | The addresses fail2ban has banned, by jail | `--json` | yes |
 | `fw unban JAIL ADDRESS` | Lift a fail2ban ban (a rollback bans it again) | `--yes`, `--dry-run` | yes |
 | `service limits UNIT [memory SIZE] [cpu PERCENT] [tasks N] [nice N] [nofile N]` | Resource limits as ctrlpanel's drop-in, starting from the ones already set; `none` removes one; they apply at the next start | `--yes`, `--dry-run` | yes |
