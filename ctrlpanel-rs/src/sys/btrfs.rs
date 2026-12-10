@@ -13,8 +13,8 @@
 //! | space | /sys/fs/btrfs/UUID/allocation/{data,metadata,system}/{total_bytes,bytes_used,disk_total,disk_used}; the devices' sizes from /sys/class/block/NODE/size | | btrfs-progs' sysfs chapter (since 3.14) |
 //! | devices and their errors | /sys/fs/btrfs/UUID/devices/, devinfo/DEVID/{error_stats,missing}; `btrfs filesystem show --raw UUID` for each devid's path and size | `btrfs device stats -z` (reset, one-way) | btrfs-device(8) DEVICE STATS: "a persistent record"; error_stats since 5.14 |
 //! | scrub | `btrfs scrub status MOUNT` (no stats available: never) | `btrfs scrub start` (in the background; undone by `cancel`), `btrfs scrub cancel` (undone by `resume`) | btrfs-scrub(8): "the recommended period is a month" |
-//! | balance | `btrfs balance status MOUNT` | `btrfs balance start --bg -dusage=N` (one-way: chunks relocated) | btrfs-balance(8): usage filters, ENOSPC |
-//! | subvolumes, snapshots | `btrfs subvolume list` (all), `-s` (snapshots, with their time), `-r` (read-only) | `btrfs subvolume snapshot -r` (undone by `delete`), `btrfs subvolume delete` (one-way) | btrfs-subvolume(8) |
+//! | balance | `btrfs balance status MOUNT` | `btrfs balance start -dusage=N`, waited for so that a failure shows (--bg reports success whatever happens next) (one-way: chunks relocated) | btrfs-balance(8): usage filters, ENOSPC |
+//! | subvolumes, snapshots | `btrfs subvolume list -a` (all, each path from the top: without -a, one below the mounted subvolume is printed relative to it), `-s` (snapshots, with their time), `-r` (read-only) | `btrfs subvolume snapshot -r` (undone by `delete`), `btrfs subvolume delete` (one-way) | btrfs-subvolume(8) |
 //!
 //! Space: running out of metadata space fails writes ("cannot track new data extents") while df
 //! shows room, and a balance needs unallocated space to work in (btrfs-progs' troubleshooting
@@ -289,12 +289,15 @@ pub fn parse_scrub(text: &str) -> Scrub {
     s
 }
 
-/// `btrfs subvolume list` lines: id, path, and (with -s) the time it was made.
+/// `btrfs subvolume list` lines: id, path, and (with -s) the time it was made. With -a, the
+/// paths outside the subvolume listed from carry `<FS_TREE>/`, which is dropped: every path is
+/// then from the top of the file system.
 pub fn parse_subvols(text: &str) -> Vec<(u64, String, String)> {
     text.lines()
         .filter_map(|l| {
             let id = l.strip_prefix("ID ")?.split_whitespace().next()?.parse().ok()?;
-            let path = l.split(" path ").nth(1)?.to_string();
+            let path = l.split(" path ").nth(1)?;
+            let path = path.strip_prefix("<FS_TREE>/").unwrap_or(path).to_string();
             let created = l.split(" otime ").nth(1).and_then(|r| r.split(" path ").next()).unwrap_or("").to_string();
             Some((id, path, created))
         })
@@ -361,7 +364,7 @@ pub fn read(ctx: &Ctx) -> State {
             if b.contains("is running") || b.contains("is paused") {
                 balance = b.lines().next().unwrap_or("").trim().to_string();
             }
-            let all = ctx.cmd(&["btrfs", "subvolume", "list", &mount]);
+            let all = ctx.cmd(&["btrfs", "subvolume", "list", "-a", &mount]);
             if all.code == 0 {
                 let snaps = parse_subvols(&ctx.cmd(&["btrfs", "subvolume", "list", "-s", &mount]).out);
                 let ro: Vec<u64> = parse_subvols(&ctx.cmd(&["btrfs", "subvolume", "list", "-r", &mount]).out).into_iter().map(|x| x.0).collect();
@@ -439,8 +442,9 @@ pub fn scrub_plan(fs: &Fs, start: bool) -> Result<Plan, String> {
 }
 
 /// The plan that relocates the data chunks of `fs` at most `usage` percent full, giving their
-/// space back as unallocated (`balance start --bg -dusage=N`); 0 frees only empty chunks and
-/// needs no work space. One-way: chunks moved stay moved (no data changes).
+/// space back as unallocated (`balance start -dusage=N`), waited for: with --bg it reports
+/// success and fails later unseen (it did, on a full file system in the Fedora VM). One-way:
+/// chunks moved stay moved (no data changes).
 pub fn balance_plan(fs: &Fs, usage: u32) -> Result<Plan, String> {
     let m = fs.mount();
     if m.is_empty() {
@@ -453,10 +457,10 @@ pub fn balance_plan(fs: &Fs, usage: u32) -> Result<Plan, String> {
         return Err("Usage: a percentage, 0 to 100".into());
     }
     let filter = format!("-dusage={usage}");
-    let mut p = Plan::new(format!("Balance {} ({m}): data chunks up to {usage}% used", fs.name()), "storage").step(Step::Run { argv: detached(&["btrfs", "balance", "start", "--bg", &filter, m]), undo: None });
-    p.notes.push(if usage == 0 { "frees the data chunks with nothing in them; needs no work space (btrfs-balance(8))".to_string() } else { format!("moves what the data chunks up to {usage}% used hold into others, giving their space back as unallocated: room for new metadata chunks, and for later balances") });
-    p.notes.push(format!("needs unallocated space to work in ({} here); if it fails for ENOSPC, try 0 first", crate::util::fmt_bytes(fs.unallocated)));
-    p.notes.push("one-way: relocated chunks aren't moved back (no data changes); it runs in the background and can take long on a big file system".into());
+    let mut p = Plan::new(format!("Balance {} ({m}): data chunks up to {usage}% used", fs.name()), "storage").step(Step::run(&["btrfs", "balance", "start", &filter, m]));
+    p.notes.push(if usage == 0 { "frees the data chunks with nothing in them (btrfs also removes empty chunks by itself, within a minute or so of the files going)".to_string() } else { format!("moves what the data chunks up to {usage}% used hold into others, giving their space back as unallocated: room for new metadata chunks, and for later balances") });
+    p.notes.push(format!("needs unallocated space to work in ({} here): with none at all it fails with \"No space left on device\", even at 0; delete files first", crate::util::fmt_bytes(fs.unallocated)));
+    p.notes.push("one-way: relocated chunks aren't moved back (no data changes); ctrlpanel waits for it to finish, which takes longer the higher the percentage and the bigger the file system".into());
     Ok(p)
 }
 
@@ -555,8 +559,9 @@ mod tests {
         for (p, c) in files {
             root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
         }
-        let mut c: Vec<(&str, i32, &str)> = cmds.to_vec();
-        c.extend(outs.iter().map(|(k, v)| (k.as_str(), 0, v.as_str())));
+        // the fixture's outputs first, so that a test's own commands override them
+        let mut c: Vec<(&str, i32, &str)> = outs.iter().map(|(k, v)| (k.as_str(), 0, v.as_str())).collect();
+        c.extend_from_slice(cmds);
         Ctx::fake(root, Family::Rhel, &c)
     }
 
@@ -640,8 +645,8 @@ mod tests {
     fn plans() {
         let st = read(&fixture("snapshots", &[], &[]));
         let b = st.filesystems.iter().find(|f| f.label == "ctrltest").unwrap();
-        assert_eq!(balance_plan(b, 50).unwrap().steps, vec![Step::Run { argv: detached(&["btrfs", "balance", "start", "--bg", "-dusage=50", "/mnt/b"]), undo: None }]);
-        assert!(balance_plan(b, 0).unwrap().notes[0].contains("needs no work space"));
+        assert_eq!(balance_plan(b, 50).unwrap().steps, vec![Step::run(&["btrfs", "balance", "start", "-dusage=50", "/mnt/b"])], "waited for, so that a failure shows");
+        assert!(balance_plan(b, 0).unwrap().notes[1].contains("even at 0"));
         assert!(balance_plan(b, 101).is_err());
         let mut busy = b.clone();
         busy.balance = "Balance on '/mnt/b' is running".into();
@@ -696,6 +701,24 @@ mod tests {
         assert_eq!(extra::btrfs_space_detect(&ctx, &c("stor-btrfs-space")).status, Status::Pass);
         let none = Ctx::fake(Root(std::env::temp_dir().join(format!("ctrlpanel-btrfs-none-{}", std::process::id()))), Family::Rhel, &[]);
         assert_eq!(extra::btrfs_errors_detect(&none, &c("stor-btrfs-errors")).status, Status::Na);
+    }
+
+    /// A snapshot nested in a mounted subvolume (Fedora's /, subvolume root): `list -a` gives
+    /// root/.snapshots/x (without -a it would be .snapshots/x, relative to the mount), reached
+    /// at /.snapshots/x, and deleted there.
+    #[test]
+    fn nested_snapshot() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/btrfs/nested");
+        let read_f = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+        let (a, s, r) = (read_f("list-a"), read_f("list-s"), read_f("list-r"));
+        let ctx = fixture("errors", &[], &[("btrfs subvolume list -a /", 0, &a), ("btrfs subvolume list -s /", 0, &s), ("btrfs subvolume list -r /", 0, &r)]);
+        let st = read(&ctx);
+        let root = &st.filesystems[0];
+        let snap = root.subvols.iter().find(|x| x.snapshot).unwrap();
+        assert_eq!((snap.path.as_str(), snap.at.as_str(), snap.readonly, snap.created.as_str()), ("root/.snapshots/nested", "/.snapshots/nested", true, "2026-12-10 14:49:45"));
+        assert_eq!(root.subvols.iter().find(|x| x.id == 259).unwrap().at, "/var", "<FS_TREE>/var");
+        assert_eq!(delete_plan(root, "/.snapshots/nested").unwrap().steps, vec![Step::run(&["btrfs", "subvolume", "delete", "/.snapshots/nested"])]);
+        assert!(snapshot_plan(root, "/", "nested").unwrap_err().contains("exists already"));
     }
 
     /// The scrub's date read as btrfs-progs prints it.

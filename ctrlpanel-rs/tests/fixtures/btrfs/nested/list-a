@@ -1,0 +1,5 @@
+ID 256 gen 67 top level 5 path <FS_TREE>/root
+ID 257 gen 46 top level 5 path <FS_TREE>/boot
+ID 258 gen 46 top level 5 path <FS_TREE>/home
+ID 259 gen 67 top level 5 path <FS_TREE>/var
+ID 263 gen 67 top level 256 path root/.snapshots/nested

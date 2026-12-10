@@ -121,14 +121,25 @@ sync
 check "full: stor-btrfs-space fails" is stor-btrfs-space fail
 check "ctrlpanel calls it full" sh -c "'$CP' btrfs | grep -E '^full +e2efull'"
 check "Troubleshooting: critical" sh -c "'$CP' troubleshoot 1 --json 2>/dev/null | grep -q 'btrfs e2efull (/mnt/f): full'"
+unalloc() { btrfs filesystem usage -b /mnt/f | awk '/Device unallocated/ {print $3}'; }
 rm -f /mnt/f/big
 sync
 btrfs filesystem sync /mnt/f
+# right away, before btrfs drops the emptied chunk itself: with nothing unallocated the
+# balance fails (seen: ENOSPC even at 0), unless the chunk went first; either way, no silent
+# success
 "$CP" btrfs balance /mnt/f 0 --yes >/tmp/b.out 2>&1
-check "btrfs balance 0 runs (empty chunks given back)" sh -c "grep -q 'applied' /tmp/b.out"
-sleep 3
-check "  and unallocated space is back" sh -c "[ \"\$(btrfs filesystem usage -b /mnt/f | awk '/Device unallocated/ {print \$3}')\" -gt 104857600 ]"
+if grep -q '^applied' /tmp/b.out; then
+    check "balance 0 applied: and unallocated space is back" test "$(unalloc)" -gt 104857600
+else
+    check "balance 0 with nothing unallocated failed, and says why (not a silent success)" grep -q 'No space left on device' /tmp/b.out
+fi
+i=0
+while [ "$(unalloc)" -lt 104857600 ] && [ $i -lt 24 ]; do sync; btrfs filesystem sync /mnt/f; sleep 5; i=$((i + 1)); done
+check "the file gone, btrfs gives the empty data chunk back by itself ($((i * 5))s)" test "$(unalloc)" -gt 104857600
 check "the space check passes again" is stor-btrfs-space pass
+"$CP" btrfs balance /mnt/f 50 --yes >/tmp/b.out 2>&1
+check "btrfs balance 50 runs and is waited for" sh -c "grep -q '^applied' /tmp/b.out && btrfs balance status /mnt/f | grep -q 'No balance found'"
 
 section "a device gone: the file system mounted degraded"
 umount /mnt/b
