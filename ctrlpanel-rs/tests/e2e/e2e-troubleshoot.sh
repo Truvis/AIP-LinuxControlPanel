@@ -100,12 +100,14 @@ kill $PP 2>/dev/null; wait $PP 2>/dev/null
 
 section "CPU: saturation"
 N=$(( $(nproc) * 3 ))
-i=0; while [ $i -lt $N ]; do (while :; do :; done) & i=$((i + 1)); done
+# the loops' PIDs, kept: dash's jobs -p prints nothing in a script
+BUSY=""
+i=0; while [ $i -lt $N ]; do (while :; do :; done) & BUSY="$BUSY $!"; i=$((i + 1)); done
 sleep 2
 run
 check "warn: tasks waiting to run on $(nproc) CPUs" has warn "tasks waiting to run on $(nproc) CPUs"
 check "  the grid shows the run queue over the CPUs" python3 -c "import json; d=json.load(open('$O/t.json')); g=d['grid'][0]; assert g['saturation'][1] == 'warn', g"
-kill $(jobs -p) 2>/dev/null; wait 2>/dev/null
+kill $BUSY 2>/dev/null; wait $BUSY 2>/dev/null
 
 section "after cleaning up: nothing critical again"
 sleep 2
