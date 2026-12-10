@@ -153,6 +153,65 @@ pub fn nodes(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The drop-in that makes nbd@DEV.service fit for boot.
+fn dropin_path(dev: &str) -> String {
+    format!("/etc/systemd/system/nbd@{dev}.service.d/ctrlpanel.conf")
+}
+
+/// nbd@.service is only ordered after network-online.target, which nothing pulls in, and gives up
+/// at the first refusal: this pulls the network in and retries a few times (a server still coming
+/// up), with a limit so a server that is gone doesn't hold the boot up for long.
+const DROPIN: &str = "# written by ctrlpanel: connect once the network is up, and retry while the server comes up
+[Unit]
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=6
+
+[Service]
+Restart=on-failure
+RestartSec=5
+";
+
+/// The steps that connect DEV at boot: the drop-in and the link from remote-fs-pre.target.
+fn boot_on_steps(ctx: &Ctx, dev: &str, plan: &mut Plan) {
+    if !ctx.exists(NBD_MODULES) {
+        plan.steps.push(Step::Write { path: NBD_MODULES.into(), content: "# loaded at boot for nbd@.service, which doesn't load it (written by ctrlpanel)\nnbd\n".into(), mode: 0o644 });
+    }
+    plan.steps.push(Step::Mkdir { path: format!("/etc/systemd/system/nbd@{dev}.service.d"), mode: 0o755 });
+    plan.steps.push(Step::Write { path: dropin_path(dev), content: DROPIN.into(), mode: 0o644 });
+    if !nbd_wanted(ctx, dev) {
+        plan.steps.push(Step::Run { argv: want(dev), undo: Some(unwant(dev)) });
+    }
+    plan.after.push(vec!["systemctl".into(), "daemon-reload".into()]);
+}
+
+/// The steps that stop DEV connecting at boot.
+fn boot_off_steps(ctx: &Ctx, dev: &str, plan: &mut Plan) {
+    let unit = format!("nbd@{dev}.service");
+    if nbd_wanted(ctx, dev) {
+        plan.steps.push(Step::Run { argv: unwant(dev), undo: Some(want(dev)) });
+    }
+    if nbd_enabled(ctx, dev) {
+        plan.steps.push(Step::run_undo(&["systemctl", "disable", &unit], &["systemctl", "enable", &unit]));
+    }
+    if ctx.exists(&dropin_path(dev)) {
+        plan.steps.push(Step::Remove { path: dropin_path(dev) });
+        plan.after.push(vec!["systemctl".into(), "daemon-reload".into()]);
+    }
+}
+
+/// Undo `systemctl add-wants remote-fs-pre.target nbd@DEV.service`: its link goes (systemd before
+/// 256 has no remove-wants verb).
+fn unwant(dev: &str) -> Vec<String> {
+    vec!["sh".into(), "-c".into(), format!("rm -f /etc/systemd/system/remote-fs-pre.target.wants/nbd@{dev}.service && systemctl daemon-reload")]
+}
+
+/// `systemctl add-wants remote-fs-pre.target nbd@DEV.service`.
+fn want(dev: &str) -> Vec<String> {
+    vec!["systemctl".into(), "add-wants".into(), "remote-fs-pre.target".into(), format!("nbd@{dev}.service")]
+}
+
 /// nbd@nbdN.service is wanted by remote-fs-pre.target (how the panel connects it at boot).
 fn nbd_wanted(ctx: &Ctx, dev: &str) -> bool {
     ctx.exists(&format!("/etc/systemd/system/remote-fs-pre.target.wants/nbd@{dev}.service"))
@@ -283,9 +342,6 @@ pub fn nbd_connect_plan(ctx: &Ctx, st: &State, host: &str, export: &str, port: &
     if !st.nbd_module {
         plan.steps.push(Step::Run { argv: vec!["modprobe".into(), "nbd".into()], undo: Some(vec!["true".into()]) });
     }
-    if boot && !ctx.exists(NBD_MODULES) {
-        plan.steps.push(Step::Write { path: NBD_MODULES.into(), content: "# loaded at boot for nbd@.service, which doesn't load it (written by ctrlpanel)\nnbd\n".into(), mode: 0o644 });
-    }
     let old = ctx.file(NBDTAB).unwrap_or_default();
     let mut text = old.clone();
     if !text.is_empty() && !text.ends_with('\n') {
@@ -299,10 +355,9 @@ pub fn nbd_connect_plan(ctx: &Ctx, st: &State, host: &str, export: &str, port: &
     plan.steps.push(Step::Write { path: NBDTAB.into(), content: text, mode: 0o644 });
     plan.steps.push(Step::run_undo(&["nbd-client", &dev], &["nbd-client", "-d", &format!("/dev/{dev}")]));
     if boot {
-        let unit = format!("nbd@{dev}.service");
         // its [Install] section only ties it to the device: wanted by remote-fs-pre.target, it
         // runs at every boot before network file systems mount
-        plan.steps.push(Step::run_undo(&["systemctl", "add-wants", "remote-fs-pre.target", &unit], &["systemctl", "remove-wants", "remote-fs-pre.target", &unit]));
+        boot_on_steps(ctx, &dev, &mut plan);
     }
     plan.notes.push(format!("/dev/{dev} is a disk like any other: format it and mount it (Storage › Disks, fstab with _netdev)"));
     Ok(plan)
@@ -320,13 +375,7 @@ pub fn nbd_disconnect_plan(ctx: &Ctx, st: &State, dev: &str) -> Result<Plan, Str
         let undo = if n.host.is_empty() { vec!["true".to_string()] } else { vec!["nbd-client".to_string(), dev.to_string()] };
         plan.steps.push(Step::Run { argv: vec!["nbd-client".into(), "-d".into(), format!("/dev/{dev}")], undo: Some(undo) });
     }
-    let unit = format!("nbd@{dev}.service");
-    if nbd_enabled(ctx, dev) {
-        plan.steps.push(Step::run_undo(&["systemctl", "disable", &unit], &["systemctl", "enable", &unit]));
-    }
-    if nbd_wanted(ctx, dev) {
-        plan.steps.push(Step::run_undo(&["systemctl", "remove-wants", "remote-fs-pre.target", &unit], &["systemctl", "add-wants", "remote-fs-pre.target", &unit]));
-    }
+    boot_off_steps(ctx, dev, &mut plan);
     if !n.host.is_empty() {
         let text = ctx.file(NBDTAB).unwrap_or_default();
         let left: Vec<&str> = text.lines().filter(|l| l.split('#').next().unwrap_or("").split_whitespace().next().map(|d| d.trim_start_matches("/dev/")) != Some(dev)).collect();
@@ -344,23 +393,14 @@ pub fn nbd_boot_plan(ctx: &Ctx, st: &State, dev: &str, on: bool) -> Result<Plan,
     if n.host.is_empty() {
         return Err(format!("/dev/{dev} isn't in {NBDTAB}: nothing to connect at boot"));
     }
-    let unit = format!("nbd@{dev}.service");
-    let wanted = nbd_wanted(ctx, dev);
     let mut plan = Plan::new(format!("{} /dev/{dev} at boot", if on { "Connect" } else { "Don't connect" }), "netdisk");
+    if on == n.boot {
+        return Err(format!("/dev/{dev} is {} at boot already", if on { "connected" } else { "not connected" }));
+    }
     if on {
-        if !ctx.exists(NBD_MODULES) {
-            plan.steps.push(Step::Write { path: NBD_MODULES.into(), content: "# loaded at boot for nbd@.service, which doesn't load it (written by ctrlpanel)\nnbd\n".into(), mode: 0o644 });
-        }
-        if !wanted {
-            plan.steps.push(Step::run_undo(&["systemctl", "add-wants", "remote-fs-pre.target", &unit], &["systemctl", "remove-wants", "remote-fs-pre.target", &unit]));
-        }
+        boot_on_steps(ctx, dev, &mut plan);
     } else {
-        if wanted {
-            plan.steps.push(Step::run_undo(&["systemctl", "remove-wants", "remote-fs-pre.target", &unit], &["systemctl", "add-wants", "remote-fs-pre.target", &unit]));
-        }
-        if nbd_enabled(ctx, dev) {
-            plan.steps.push(Step::run_undo(&["systemctl", "disable", &unit], &["systemctl", "enable", &unit]));
-        }
+        boot_off_steps(ctx, dev, &mut plan);
     }
     if plan.steps.is_empty() {
         return Err(format!("/dev/{dev} is {} at boot already", if on { "connected" } else { "not connected" }));

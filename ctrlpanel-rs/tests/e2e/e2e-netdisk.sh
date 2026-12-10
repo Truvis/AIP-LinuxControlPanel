@@ -45,6 +45,7 @@ if [ "$PHASE" = before ]; then
     t "connected: /dev/nbd0 (64 MiB)" 'wait_for connected && [ "$(blockdev --getsize64 /dev/nbd0)" = 67108864 ]'
     t "  in /etc/nbdtab" 'grep -qE "^nbd0 $SRV $EXP " /etc/nbdtab'
     t "  connected at boot: nbd@nbd0 wanted by remote-fs-pre.target, the module loaded at boot" 'wanted && grep -qx nbd /etc/modules-load.d/ctrlpanel-nbd.conf'
+    t "  its drop-in: the network pulled in, retries" 'grep -q "Wants=network-online.target" /etc/systemd/system/nbd@nbd0.service.d/ctrlpanel.conf && systemctl show -p Restart nbd@nbd0.service | grep -q on-failure'
     t "  ctrlpanel netdisk shows it" '"$CP" netdisk | grep -E "/dev/nbd0 +connected" | grep -q "$EXP on $SRV"'
     mkfs.ext4 -q -F /dev/nbd0 && mkdir -p /mnt/nbd && mount /dev/nbd0 /mnt/nbd && echo nbd-data > /mnt/nbd/hello
     t "a file system on it, written" '[ "$(cat /mnt/nbd/hello)" = nbd-data ]'
@@ -52,9 +53,9 @@ if [ "$PHASE" = before ]; then
     t "disconnecting while mounted is refused" '[ $rc != 0 ] && grep -q "mounted on /mnt/nbd" /tmp/n3 && connected'
     umount /mnt/nbd
     nd boot nbd0 off >/tmp/n4 2>&1
-    t "boot off: not wanted at boot" '! wanted'
+    t "boot off: not wanted at boot, no drop-in" '! wanted && [ ! -e /etc/systemd/system/nbd@nbd0.service.d/ctrlpanel.conf ]'
     nd boot nbd0 on >/tmp/n5 2>&1
-    t "boot on again" 'wanted'
+    t "boot on again" 'wanted && [ -e /etc/systemd/system/nbd@nbd0.service.d/ctrlpanel.conf ]'
     "$CP" netdisk nbd connect "$SRV" "$EXP" device nbd0 --dry-run >/tmp/n6 2>&1; rc=$?
     t "nbd0 again is refused (in use)" '[ $rc != 0 ] && grep -q "in use" /tmp/n6'
 
@@ -93,7 +94,7 @@ else
     t "  its data is there" '[ "$(cat /mnt/iscsi/hello)" = iscsi-data ]'
     umount /mnt/iscsi
     nd nbd disconnect nbd0 >/tmp/n7 2>&1
-    t "disconnected: no connection, no nbdtab line, not wanted at boot" 'wait_for "! connected" && ! grep -q "^nbd0 " /etc/nbdtab && ! wanted'
+    t "disconnected: no connection, no nbdtab line, not wanted at boot, no drop-in" 'wait_for "! connected" && ! grep -q "^nbd0 " /etc/nbdtab && ! wanted && [ ! -e /etc/systemd/system/nbd@nbd0.service.d/ctrlpanel.conf ]'
     nd iscsi logout "$TGT" >/tmp/i5 2>&1
     t "logged out: no session, no node record" '[ -z "$(sdisk)" ] && ! iscsiadm -m node 2>/dev/null | grep -q "$TGT"'
     "$CP" netdisk >/tmp/n8 2>&1
