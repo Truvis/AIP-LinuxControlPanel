@@ -182,7 +182,7 @@ impl Network {
                         let m = self.net.get(&i.name);
                         let owner = m.map(|m| if m.via.is_empty() { m.owner.label().to_string() } else { format!("{} → {}", m.owner.label(), m.via) }).unwrap_or_default();
                         // a locked interface (one ctrlpanel won't change) shows as locked, except loopback
-                        let cfg = m.map(|m| if !m.block.is_empty() && m.name != "lo" { "locked".to_string() } else { m.cfg.as_ref().map(|c| c.summary().to_string()).unwrap_or_else(|| "-".into()) }).unwrap_or_default();
+                        let cfg = m.map(|m| if !m.block.is_empty() && m.name != "lo" { "locked".to_string() } else { ifaces::bridge::config_text(m) }).unwrap_or_default();
                         TRow::new(i.name.clone(), vec![i.name.clone(), i.state.clone(), owner, cfg, i.addrs.join("  "), i.mac.clone(), i.mtu.clone(), fmt_bytes(i.rx), fmt_bytes(i.tx)])
                             .color(1, if i.state == "UP" { GREEN } else if i.state == "DOWN" { RED } else { DIM })
                             .color(2, if m.is_some_and(|m| m.owner == Owner::None) { DIM } else { FG })
@@ -293,6 +293,9 @@ impl Network {
         if !i.block.is_empty() {
             return Act::warn(i.block.clone());
         }
+        if !i.port_of.is_empty() {
+            return Act::info(format!("{} is in {}: its addresses are {}'s (x on {} takes the {} apart)", i.name, i.port_of, i.port_of, i.port_of, self.net.get(&i.port_of).map(|g| g.group.as_str()).unwrap_or("bridge")));
+        }
         if i.owner != Owner::None && i.cfg.is_some() {
             return self.form(i, "set");
         }
@@ -344,6 +347,31 @@ impl Network {
                 Field::new("IPv6 addresses", String::new(), "IPv6 with prefix length, comma-separated: 2001:db8::10/64").when(5, "static"),
                 Field::new("IPv6 gateway", String::new(), "IPv6 default gateway, often a link-local fe80:: address; empty for none").when(5, "static"),
                 Field::new("Static routes", routes, "NETWORK/PREFIX via ROUTER [metric N], comma-separated: 10.20.0.0/16 via 192.0.2.1; empty for none"),
+            ],
+        }
+    }
+}
+
+impl Network {
+    /// The form for a new bridge or bond. The selected interface, if it can join one, is the
+    /// first member, and its addressing is the new one's (so its address moves with it).
+    fn group_form(&mut self, sel: Option<&ifaces::Iface>) -> Act {
+        use ifaces::bridge;
+        let first = sel.filter(|i| bridge::can_join(i));
+        let c = first.and_then(|i| i.cfg.clone().or_else(|| Some(self.live_cfg(&i.name)))).unwrap_or(Cfg { dhcp: true, ..Default::default() });
+        let method = if c.dhcp { "dhcp" } else if c.addrs.is_empty() { "none" } else { "static" };
+        Act::Form {
+            title: format!(" New bridge or bond ({}) ", self.net.default.label()),
+            tag: "group",
+            fields: vec![
+                Field::choice("Kind", "bridge", &["bridge", "bond"], "bridge: the members are switch ports (VMs, containers); bond: they carry one link together, or stand by"),
+                Field::new("Name", "", "empty for the first free br0, br1... or bond0, bond1..."),
+                Field::new("Members", first.map(|i| i.name.clone()).unwrap_or_default(), "the interfaces that go in it, comma-separated; they lose their own addresses"),
+                Field::choice("Bond mode", bridge::BOND_MODES[0], &bridge::BOND_MODES, "active-backup: one member at a time, needs nothing from the switch; 802.3ad: LACP, the switch ports must be set up for it").when(0, "bond"),
+                Field::choice("Method", method, &["dhcp", "static", "none"], "its own address: from DHCP, static, or none (a bridge only for VMs or containers)"),
+                Field::new("Addresses", c.addrs.join(", "), "IPv4 with prefix length, comma-separated: 192.0.2.10/24").when(4, "static"),
+                Field::new("Gateway", c.gateway, "IPv4 default gateway; empty for none").when(4, "static"),
+                Field::new("DNS servers", c.dns.join(", "), "IPv4 or IPv6, comma-separated; empty for none"),
             ],
         }
     }
@@ -505,7 +533,7 @@ impl View for Network {
                     body,
                     &title,
                     &["NAME", "STATE", "MANAGED BY", "CONFIG", "ADDRESSES", "MAC", "MTU", "RX", "TX"],
-                    &[Constraint::Length(14), Constraint::Length(8), Constraint::Length(22), Constraint::Length(10), Constraint::Min(22), Constraint::Length(18), Constraint::Length(6), Constraint::Length(9), Constraint::Length(9)],
+                    &[Constraint::Length(14), Constraint::Length(8), Constraint::Length(22), Constraint::Length(13), Constraint::Min(22), Constraint::Length(18), Constraint::Length(6), Constraint::Length(9), Constraint::Length(9)],
                     true,
                 )
             }
@@ -631,6 +659,7 @@ impl View for Network {
                         .into_iter()
                         .flatten(),
                     );
+                    lines.extend(ifaces::bridge::group_rows(&i).into_iter().map(|(k, v)| kv(k, v, FG)));
                     lines.extend(i.notes.iter().map(|n| Line::from(format!("  · {n}"))));
                     if session.as_deref() == Some(i.name.as_str()) {
                         lines.push(Line::from("  · your SSH session runs over this interface"));
@@ -645,7 +674,7 @@ impl View for Network {
                     }));
                     lines.extend(crate::views::plain(&ifaces::details(&ctx(sh), &i), FG));
                     lines.push(Line::from(""));
-                    lines.push(Line::from("Enter or s: the settings window   e: edit the file   x: remove the configuration   u/d: up/down"));
+                    lines.push(Line::from(if i.group.is_empty() { "Enter or s: the settings window   e: edit the file   x: remove the configuration   u/d: up/down" } else { "Enter or s: the settings window   e: edit the file   x: remove it   u/d: up/down" }));
                     return Act::Detail(format!("Interface {}", i.name), lines);
                 }
                 (KeyCode::Char('a'), Some(i)) => return self.settings_window(&i),
@@ -661,6 +690,7 @@ impl View for Network {
                 (KeyCode::Char('x'), Some(i)) => return Act::plan(ifaces::remove_plan(&ctx(sh), &self.net, &i, session.as_deref())),
                 (KeyCode::Char('u'), Some(i)) => return Act::plan(ifaces::updown_plan(&self.net, &i, true, session.as_deref())),
                 (KeyCode::Char('d'), Some(i)) => return Act::plan(ifaces::updown_plan(&self.net, &i, false, session.as_deref())),
+                (KeyCode::Char('b'), sel) => return self.group_form(sel.as_ref()),
                 _ => {}
             }
         }
@@ -798,6 +828,13 @@ impl View for Network {
             self.tool_loader.start(move || crate::sys::diag::tool(&t, &target));
             return Ok(Act::None);
         }
+        if tag == "group" {
+            use ifaces::bridge;
+            // none: no address of its own (a bridge for VMs or containers)
+            let cfg = if get(4) == "none" { Cfg::default() } else { Cfg::parse(get(4), get(5), get(6), get(7), "")? };
+            let g = bridge::new_group(&self.net, get(0), get(1), get(2), get(3), cfg)?;
+            return bridge::add_plan(&ctx(sh), &self.net, &g, self.session().as_deref()).map(Act::Confirm);
+        }
         if tag == "none" {
             return Err("nothing here can save interface settings: install netplan, NetworkManager, systemd-networkd or ifupdown, or edit the configuration by hand".into());
         }
@@ -919,6 +956,7 @@ impl View for Network {
                 Chip::button("✎ Edit file (e)", KeyCode::Char('e')),
                 Chip::button("▲ Up (u)", KeyCode::Char('u')),
                 Chip::button("▼ Down (d)", KeyCode::Char('d')),
+                Chip::button("⧉ Bridge or bond… (b)", KeyCode::Char('b')),
             ],
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
             5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x')), Chip::button("☰ Rule set… (p)", KeyCode::Char('p'))],
@@ -944,7 +982,7 @@ impl View for Network {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down")],
+            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down"), ("b", "new bridge or bond")],
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             4 => {
                 let mut h = Vec::new();

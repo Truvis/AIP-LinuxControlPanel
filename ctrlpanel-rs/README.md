@@ -246,8 +246,12 @@ ctrlpanel net set IFACE dhcp|static [ADDR/PREFIX,...] [gw IP|none] [dns IP,...|n
                                             change it through its tool; what isn't given stays
 ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
 ctrlpanel net edit IFACE                    edit the file behind it, check, apply
-ctrlpanel net remove IFACE                  remove its configuration
+ctrlpanel net remove IFACE                  remove its configuration (a bridge or bond: the device too)
 ctrlpanel net up|down IFACE                 bring it up or down
+ctrlpanel net bridge NAME [MEMBER...] dhcp|static ADDR/PREFIX [gw IP] [dns IP]|none
+                                            make a bridge of the members (STP off)
+ctrlpanel net bond NAME MEMBER... [mode MODE] dhcp|static ...|none
+                                            make a bond (active-backup by default, MII monitoring 100 ms)
 ctrlpanel user add NAME [shell PATH] [groups G,...] [name FULL-NAME] [admin]
 ctrlpanel user del NAME                     delete an account (its home directory stays)
 ctrlpanel user groups NAME G,...|none       set its supplementary groups
@@ -422,7 +426,16 @@ replace` lines, IPv6 ones in the inet6 stanza; ifupdown2's ifreload doesn't dele
 line is gone, so the change deletes it, and a rollback puts it back; routes with a table,
 on-link or a source are left as they are), `e`
 edits the file behind the interface, `a` configures an unconfigured one, `x` removes a
-configuration, `u`/`d` bring it up or down; in Rules, `n` adds a
+configuration, `u`/`d` bring it up or down, `b` makes a bridge or bond (a form: bridge or bond,
+the name, the members, a bond's mode, its addressing; the selected interface is the first
+member and its address the new one's; the members lose their own addresses) with the host's
+usual tool: NetworkManager profiles, a netplan `bridges`/`bonds` definition, a systemd-networkd
+.netdev with .network files for it and each member, or an interfaces stanza with
+`bridge_ports` (bridge-utils' hooks) or `bond-slaves` (ifenslave's), ifupdown2's own option
+names; STP off, bond link monitoring every 100 ms. The table shows a bridge or bond as one
+(`bridge static`) and its members as in it (`in br0`); `i` lists the members, a bond's mode and
+its active member; `x` on a bridge or bond removes it, the device and its members' place in it;
+in Rules, `n` adds a
 firewall rule, `e` edits the selected one (the same form, filled in from the rule; the old rule
 is deleted and the new one added as one change, kept or rolled back together) and `x` deletes one. In Users: `n` adds an account (in Groups, a group), `x`
 deletes it, `g` sets its groups, `s` its shell. In Storage › fstab: `n` adds an entry, `x`

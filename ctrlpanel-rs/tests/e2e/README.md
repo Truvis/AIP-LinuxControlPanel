@@ -251,6 +251,16 @@ reachable from the sandbox and Ubuntu doesn't ship it; on a Proxmox VE host, `sh
 runs nothing (it skips ifupdown2), so for now check `ctrlpanel net` and a `net set ... --dry-run`
 there by hand.
 
+`e2e-bridges.sh` tests the tool ctrlpanel picks for new configurations, and takes that tool's
+name as its second argument so a box with several tools tests the one meant (on Ubuntu 22.04:
+netplan with networkd running; systemd-networkd with /etc/netplan's files set aside and
+NetworkManager stopped; NetworkManager with networkd stopped). Bridges work in any booted
+container with its own network namespace; bonds need the bonding driver, which a container
+can't load where the host kernel lacks it, so the bonds ran in a Debian 12 VM (`qemu_vm.py`,
+the packages for ifupdown, ifenslave, ifupdown2 and NetworkManager installed from .debs fetched
+in a Debian 12 container); without the driver the script checks a bond's configuration from a
+dry run. `bridges_ui.py` needs pyte and systemd-networkd taking new configurations.
+
 `e2e-net6.sh` (IPv6) and `e2e-routes.sh` (static routes) run in any booted container with its
 own network namespace; privileged Docker containers running systemd do (packages installed
 first, then systemd as PID 1). On Debian 12 and Ubuntu 22.04, ctrlpanel is the glibc 2.17 build

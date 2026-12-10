@@ -285,12 +285,16 @@ _ctrlpanel() {
             # keeps the last part of each path
             local -a ifs=(/sys/class/net/*(N:t))
             _wanted interfaces expl 'interface' compadd -a ifs && ret=0
+          elif (( CURRENT > 3 )) && [[ $words[2] == (bridge|bond) ]]; then
+            # the members, then the bond's mode and the addressing
+            local -a ifs=(/sys/class/net/*(N:t))
+            _alternative 'interfaces:member:compadd -a ifs' 'words:setting:(mode active-backup balance-rr balance-xor broadcast 802.3ad balance-tlb balance-alb dhcp static none gw dns)' && ret=0
           elif (( CURRENT == 4 )) && [[ $words[2] == (set|add) ]]; then
             _values 'method' dhcp static && ret=0
           elif (( CURRENT > 4 )) && [[ $words[2] == (set|add) ]]; then
             _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces"))' && ret=0
           fi
           ;;
         troubleshoot) _arguments $common '--json[JSON output]' '1:seconds to sample:' && ret=0 ;;
