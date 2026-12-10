@@ -83,6 +83,7 @@ _ctrlpanel() {
             autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             raid) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             btrfs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
+            backups) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             system) [[ -z $sub ]] && cand+=(--json) ;;
             proc) [[ $sub != signal && $sub != set ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
@@ -96,7 +97,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs fw preload scan troubleshoot modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups fw preload scan troubleshoot modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -313,6 +314,14 @@ _ctrlpanel() {
                     cand=(0 10 50 85)
                 elif ((n == 2)) && [[ $sub == delete ]]; then
                     mapfile -t cand < <(compgen -d -- "$cur")
+                fi
+                ;;
+            backups)
+                if ((n == 1)); then
+                    cand=(list run enable disable)
+                elif ((n == 2)); then
+                    # the jobs' names, as ctrlpanel lists them
+                    mapfile -t cand < <(ctrlpanel backups --json 2>/dev/null | awk -F'"' '$2 == "name" { print $4 }')
                 fi
                 ;;
             raid)

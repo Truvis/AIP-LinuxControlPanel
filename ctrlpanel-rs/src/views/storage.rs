@@ -5,7 +5,7 @@
 
 //! Storage: mounts with usage and options, block devices, and a "what uses the space"
 //! browser that stays on one filesystem; fstab, volumes, disks, autofs's automounts, software
-//! RAID, and btrfs.
+//! RAID, btrfs, and the backup jobs.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -22,7 +22,7 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 9] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs"];
+const SUBS: [&str; 10] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs", "Backups"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
 /// The disk map and partitioning.
@@ -33,6 +33,8 @@ const AUTOMOUNT: usize = 6;
 const RAID: usize = 7;
 /// Btrfs: space, devices and their errors, scrub, snapshots.
 const BTRFS: usize = 8;
+/// Backups: the jobs found, their last success, whether they are due.
+const BACKUPS: usize = 9;
 
 /// The Storage section.
 pub struct Storage {
@@ -72,12 +74,17 @@ pub struct Storage {
     btr: crate::sys::btrfs::State,
     /// The btrfs file system (UUID) and the snapshot a form is for.
     btr_for: Option<(String, String)>,
+    /// The backup jobs, read when Backups is shown.
+    bak: crate::sys::backups::State,
+    /// RAID and Btrfs are read again every few seconds until then (seconds since 1970): a
+    /// change was just made, and what it started may show a moment later.
+    watch_until: u64,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), watch_until: 0 }
     }
 }
 
@@ -100,6 +107,7 @@ impl Storage {
             AUTOMOUNT => self.automount_rows(),
             RAID => self.raid_rows(),
             BTRFS => self.btrfs_rows(),
+            BACKUPS => self.backup_rows(),
             VOLUMES => {
                 let (vgs, lvs, swaps, pvs) = &self.vols;
                 let mut v: Vec<TRow> = Vec::new();
@@ -437,6 +445,93 @@ impl Storage {
         })
     }
 
+    /// Backups: one row per job.
+    fn backup_rows(&self) -> Vec<TRow> {
+        use crate::sys::backups::{Health, Kind, Place};
+        let st = &self.bak;
+        if st.jobs.is_empty() {
+            return vec![TRow::new("none", vec![String::new(), "no backup job found".into(), String::new(), String::new(), String::new(), String::new(), "i says what was looked for".into()]).color(1, DIM).color(6, DIM)];
+        }
+        let now = crate::util::now_epoch();
+        let ago = |t: u64| format!("{} ago", crate::util::fmt_duration(now.saturating_sub(t)));
+        st.jobs
+            .iter()
+            .map(|j| {
+                let (h, _) = j.health(now);
+                let (word, color) = match h {
+                    Health::Failing => ("failed", RED),
+                    Health::Overdue => ("overdue", YELLOW),
+                    Health::Off if j.idle => ("unconfigured", YELLOW),
+                    Health::Off => ("off", YELLOW),
+                    Health::Unknown if j.running => ("running", CYAN),
+                    Health::Unknown => ("no result", MUTED),
+                    Health::Ok => ("ok", GREEN),
+                };
+                let last = match (j.last_ok, j.last_start) {
+                    (Some(t), _) => ago(t),
+                    (None, Some(t)) if j.service.is_empty() => format!("started {}", ago(t)),
+                    _ if j.kind == Kind::Agent => "the server's".into(),
+                    _ => "none on record".into(),
+                };
+                let next = match j.next {
+                    Some(t) if t > now => format!("in {}", crate::util::fmt_duration(t - now)),
+                    _ if !j.scheduled => "-".into(),
+                    _ => j.every.map(|e| format!("every {}", crate::util::fmt_duration(e))).unwrap_or_default(),
+                };
+                let to = match (j.kind, j.dests.as_slice()) {
+                    (Kind::Snapshot, _) => "snapshots here".to_string(),
+                    (Kind::Agent, _) => "the backup server".to_string(),
+                    (_, []) => "?".to_string(),
+                    (_, d) => d
+                        .iter()
+                        .map(|d| match &d.place {
+                            Place::Remote => format!("{} (remote)", d.target),
+                            Place::Network(t, _) => format!("{} ({t})", d.target),
+                            Place::OtherFs(m) => format!("{} (here, {m})", d.target),
+                            Place::SameAsRoot => format!("{} (here, on /)", d.target),
+                            Place::Unknown => d.target.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                };
+                let here = j.stays_here() && j.kind != Kind::Agent;
+                let tool = if j.kind == Kind::Snapshot { format!("{} (snap)", j.tool) } else { j.tool.clone() };
+                let sched = if j.schedule.is_empty() { j.off.clone() } else { j.schedule.clone() };
+                TRow::new(format!("job:{}", j.name), vec![word.into(), j.name.clone(), tool, sched, last, next, to])
+                    .color(0, color)
+                    .color(1, ACCENT)
+                    .color(2, if j.kind == Kind::Snapshot { PURPLE } else { FG })
+                    .color(4, if matches!(h, Health::Failing | Health::Overdue) { YELLOW } else { MUTED })
+                    .color(6, if here { YELLOW } else { MUTED })
+            })
+            .collect()
+    }
+
+    /// The selected backup job.
+    fn backup_selected(&self) -> Option<crate::sys::backups::Job> {
+        let key = self.table.selected()?.key.clone();
+        let name = key.strip_prefix("job:")?;
+        self.bak.jobs.iter().find(|j| j.name == name).cloned()
+    }
+
+    /// Keys of the Backups tab; None for keys it leaves to the section.
+    fn backup_key(&mut self, k: KeyCode) -> Option<Act> {
+        use crate::sys::backups;
+        let j = self.backup_selected();
+        let none = || Act::info(if self.bak.jobs.is_empty() { "no backup job was found (i says what was looked for)" } else { "select a job first" });
+        Some(match (k, j) {
+            (KeyCode::Char('r'), Some(j)) => Act::plan(backups::run_plan(&j, self.bak.systemd)),
+            (KeyCode::Char('t'), Some(j)) => Act::plan(backups::timer_plan(&j, !j.scheduled)),
+            (KeyCode::Char('l'), Some(j)) if !j.service.is_empty() => crate::views::unit_log(&j.service),
+            (KeyCode::Char('l'), Some(j)) => crate::views::unit_log(&backups::transient_unit(&j.name)),
+            (KeyCode::Char('e'), Some(j)) => Act::Edit { path: j.file.clone(), initial: None },
+            (KeyCode::Char('i') | KeyCode::Enter, Some(j)) => Act::Detail(j.name.clone(), backup_detail(&j, &self.bak)),
+            (KeyCode::Char('i') | KeyCode::Enter, None) if self.bak.jobs.is_empty() => Act::Detail("Backups".into(), backup_detail_none()),
+            (KeyCode::Char('r' | 't' | 'l' | 'e' | 'i'), None) => none(),
+            _ => return None,
+        })
+    }
+
     /// The selected Automount row: its mount point, and its entry when it is one.
     fn af_selected(&self) -> (Option<crate::sys::autofs::Point>, Option<crate::sys::autofs::Entry>) {
         let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return (None, None) };
@@ -534,6 +629,31 @@ impl View for Storage {
     }
 
     /// Take in finished loads and scans.
+    /// RAID, Btrfs and Backups: read again every 3 seconds while a resync, check, scrub,
+    /// balance or backup runs, and for a while after a change (`btrfs scrub start` returns before the scrub's status
+    /// file says running).
+    fn tick(&mut self, sh: &Shared) {
+        let now = crate::util::now_epoch();
+        let busy = match self.sub {
+            RAID => self.raid.arrays.iter().any(|a| !matches!(a.action.as_str(), "" | "idle" | "frozen")),
+            BTRFS => self.btr.filesystems.iter().any(|f| f.scrub.status == "running" || !f.balance.is_empty()),
+            BACKUPS => self.bak.jobs.iter().any(|j| j.running),
+            _ => return,
+        };
+        // a backup can run for hours and a read of the jobs asks the journal (tens of ms on
+        // this thread): every 10 seconds once the change's first seconds have passed
+        let every = if self.sub == BACKUPS && now >= self.watch_until { 10 } else { 3 };
+        if (busy || now < self.watch_until) && now.is_multiple_of(every) {
+            let ctx = Ctx::system(sh.distro.family);
+            match self.sub {
+                RAID => self.raid = crate::sys::mdraid::read(&ctx),
+                BTRFS => self.btr = crate::sys::btrfs::read(&ctx),
+                _ => self.bak = crate::sys::backups::read(&ctx),
+            }
+            self.rebuild();
+        }
+    }
+
     fn poll(&mut self, _sh: &Shared) {
         self.disks.poll();
         if let Some((m, d, e)) = self.loader.poll() {
@@ -600,6 +720,22 @@ impl View for Storage {
                     true,
                 )
             }
+            BACKUPS => {
+                let st = &self.bak;
+                let title = if st.jobs.is_empty() {
+                    "Backups: none found (i: what was looked for)".to_string()
+                } else {
+                    format!("Backups: {} job{}{} (r run now · t timer on/off · l log · e edit · i details)", st.jobs.len(), if st.jobs.len() == 1 { "" } else { "s" }, if st.systemd && !st.journal { "; results need root (the journal)" } else { "" })
+                };
+                self.table.render(
+                    f,
+                    body,
+                    &title,
+                    &["STATE", "JOB", "TOOL", "SCHEDULE", "LAST SUCCESS", "NEXT", "WHERE TO"],
+                    &[Constraint::Length(13), Constraint::Length(30), Constraint::Length(12), Constraint::Length(18), Constraint::Length(18), Constraint::Length(12), Constraint::Min(24)],
+                    true,
+                )
+            }
             RAID => {
                 let st = &self.raid;
                 let mon = if st.monitor.is_some() { "monitored" } else { "not monitored (m)" };
@@ -658,6 +794,11 @@ impl View for Storage {
         }
         if self.sub == BTRFS
             && let Some(a) = self.btrfs_key(k.code)
+        {
+            return a;
+        }
+        if self.sub == BACKUPS
+            && let Some(a) = self.backup_key(k.code)
         {
             return a;
         }
@@ -835,6 +976,9 @@ impl View for Storage {
         if i == BTRFS {
             self.btr = crate::sys::btrfs::read(&Ctx::system(_sh.distro.family));
         }
+        if i == BACKUPS {
+            self.bak = crate::sys::backups::read(&Ctx::system(_sh.distro.family));
+        }
         if i == DISKS {
             self.disks.activate();
             return Act::None;
@@ -849,6 +993,7 @@ impl View for Storage {
 
     /// A change finished: read everything again, the volumes too when shown.
     fn applied(&mut self, sh: &Shared) {
+        self.watch_until = crate::util::now_epoch() + 15;
         if self.sub == DISKS {
             self.disks.activate();
         }
@@ -868,6 +1013,10 @@ impl View for Storage {
             self.btr = crate::sys::btrfs::read(&Ctx::system(sh.distro.family));
             self.rebuild();
         }
+        if self.sub == BACKUPS {
+            self.bak = crate::sys::backups::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
         self.activate(sh);
     }
 
@@ -881,6 +1030,7 @@ impl View for Storage {
             VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
+            BACKUPS => vec![("r", "run now"), ("t", "timer on/off"), ("l", "log"), ("e", "edit its file"), ("i", "details")],
             BTRFS => vec![("c", "scrub"), ("s", "cancel the scrub"), ("b", "balance"), ("n", "new snapshot"), ("x", "delete a snapshot"), ("z", "reset error counters"), ("i", "details")],
             RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
             _ => vec![],
@@ -1057,6 +1207,81 @@ fn raid_detail(a: &crate::sys::mdraid::Array, member: Option<&str>, st: &crate::
 
 /// The Btrfs tab's detail pane: space in full, each device with its counters, the last scrub,
 /// and the selected subvolume.
+/// What was looked for, when no backup job was found.
+fn backup_detail_none() -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::Line;
+    let mut v = vec![Line::from("No backup job was found. Looked for:"), Line::from("")];
+    v.push(Line::from("  systemd services (in /etc/systemd/system, /run, /usr/local/lib, /usr/lib and /lib) whose command, or the script it runs, calls"));
+    v.push(Line::from(format!("  {},", crate::sys::backups::TOOLS.iter().map(|t| t.bin).collect::<Vec<_>>().join(", "))));
+    v.push(Line::from("  or whose name says backup; and their timers"));
+    v.push(Line::from("  cron lines in /etc/crontab, /etc/cron.d and users' crontabs, and scripts in /etc/cron.hourly, daily, weekly and monthly, that do"));
+    v.push(Line::from(""));
+    v.push(Line::from("A machine can still be backed up from outside: a hypervisor's backups, or a backup server that pulls over SSH."));
+    v.push(Line::from("Services › Scheduled makes a timer for a backup command (restic, borg...)."));
+    v
+}
+
+/// A backup job's details.
+fn backup_detail(j: &crate::sys::backups::Job, st: &crate::sys::backups::State) -> Vec<ratatui::text::Line<'static>> {
+    use crate::sys::backups::Kind;
+    use ratatui::text::Line;
+    let now = crate::util::now_epoch();
+    let when = |t: Option<u64>| t.map(|t| format!("{} ({} ago)", crate::util::fmt_local(t as i64), crate::util::fmt_duration(now.saturating_sub(t)))).unwrap_or_else(|| "none on record".into());
+    let mut v = Vec::new();
+    let (_, why) = j.health(now);
+    v.push(Line::from(format!("{}: {why}", j.name)));
+    v.push(Line::from(format!("Tool: {} ({})", j.tool, match j.kind {
+        Kind::Backup => "copies the data",
+        Kind::Snapshot => "snapshots on this machine: not a backup by itself",
+        Kind::Agent => "an agent: a backup server schedules and runs the backups",
+    })));
+    v.push(Line::from(""));
+    if !j.service.is_empty() {
+        v.push(Line::from(format!("Service: {} ({})", j.service, j.file)));
+        v.push(Line::from(if j.timer.is_empty() { "Timer: none".to_string() } else { format!("Timer: {}{}", j.timer, if j.scheduled { ", on" } else { ", off" }) }));
+    } else {
+        v.push(Line::from(format!("Cron: {}{}", j.file, if j.user.is_empty() { String::new() } else { format!(", as {}", j.user) })));
+    }
+    v.push(Line::from(format!("Command: {}", j.command)));
+    v.push(Line::from(format!("Schedule: {}{}", if j.schedule.is_empty() { "-" } else { &j.schedule }, j.every.map(|e| format!(" (every {})", crate::util::fmt_duration(e))).unwrap_or_default())));
+    if !j.off.is_empty() {
+        v.push(Line::from(format!("Not running by itself: {}", j.off)));
+    }
+    if !j.note.is_empty() {
+        v.push(Line::from(format!("Note: {}", j.note)));
+    }
+    v.push(Line::from(""));
+    v.push(Line::from(format!("Last success: {}", when(j.last_ok))));
+    if j.last_fail.is_some() {
+        v.push(Line::from(format!("Last failure: {}{}", when(j.last_fail), if j.fail_result.is_empty() { String::new() } else { format!(" ({})", j.fail_result) })));
+    }
+    if j.last_start.is_some() {
+        v.push(Line::from(format!("Last start: {}", when(j.last_start))));
+    }
+    if let Some(n) = j.next {
+        v.push(Line::from(format!("Next run: {}", crate::util::fmt_local(n as i64))));
+    }
+    v.push(Line::from(""));
+    if j.dests.is_empty() {
+        v.push(Line::from(format!("Where to: {}", j.where_to())));
+    }
+    for d in &j.dests {
+        v.push(Line::from(format!("Where to: {} ({})", d.target, d.place.text())));
+    }
+    for c in &j.configs {
+        v.push(Line::from(format!("Configuration: {c}")));
+    }
+    v.push(Line::from(""));
+    v.push(Line::from(if !j.service.is_empty() {
+        if st.journal { "Results: systemd's journal (its success and failure messages for the unit)".to_string() } else { "Results: systemd's journal, which needs root".to_string() }
+    } else if j.tool == "rsnapshot" {
+        "Results: cron keeps none; the last success is the time of rsnapshot's newest snapshot directory".to_string()
+    } else {
+        "Results: cron keeps none; the last start is cron's own log line".to_string()
+    }));
+    v
+}
+
 fn btrfs_detail(f: &crate::sys::btrfs::Fs, sub: Option<&crate::sys::btrfs::Subvol>) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::Line;
     let sp = |n: &str, s: &crate::sys::btrfs::Space| format!("{n:<9} {} used of {} allocated ({:.0}%), {} on disk", fmt_bytes(s.used), fmt_bytes(s.total), s.fill() * 100.0, fmt_bytes(s.disk_total));

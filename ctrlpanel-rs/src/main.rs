@@ -237,6 +237,13 @@ USAGE
   ctrlpanel btrfs delete SNAPSHOT             delete a snapshot (one-way; subvolumes are refused)
   ctrlpanel btrfs reset MOUNT                 reset the device error counters once their cause is dealt
                                               with (one-way)
+  ctrlpanel backups [--json]                  the backup jobs found (systemd timers and services, cron)
+                                              for restic, borg, borgmatic, rsnapshot, duplicity,
+                                              rclone and others: last success and failure, schedule,
+                                              where they write, overdue or failing
+  ctrlpanel backups run JOB                   run a job now (its service, or a cron line's command in a
+                                              transient service), in the background
+  ctrlpanel backups enable|disable JOB        turn a job's timer on (enable --now) or off
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -504,6 +511,7 @@ fn main() -> ExitCode {
         Some("autofs") => autofs_cmd(&d, rest, &o),
         Some("raid") => raid_cmd(&d, rest, &o),
         Some("btrfs") => btrfs_cmd(&d, rest, &o),
+        Some("backups") => backups_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
@@ -1398,6 +1406,73 @@ fn raid_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         Some("schedule") if rest.len() == 1 => mdraid::scrub_plan(&ctx, &st),
         Some(v @ ("check" | "repair" | "idle" | "remove" | "add" | "conf" | "monitor" | "schedule")) => Err(format!("wrong arguments for raid {v}; see `ctrlpanel --help`")),
         Some(other) => Err(format!("unknown raid command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    };
+    plan_or_fail(plan, o)
+}
+
+/// The backups subcommands: list, run, enable, disable.
+fn backups_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::backups::{self, Health};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let st = backups::read(&ctx);
+    let verb = rest.first().map(String::as_str);
+    let arg = rest.get(1).map(String::as_str).unwrap_or("");
+    if !matches!(verb, None | Some("list")) && !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel backups {} needs root (try --dry-run to preview)", util::sanitize(verb.unwrap_or(""))));
+    }
+    let plan = match verb {
+        None | Some("list") => {
+            if o.json {
+                // with each job's health, as judged now
+                let now = util::now_epoch();
+                let mut v = serde_json::to_value(&st).unwrap_or_default();
+                if let Some(jobs) = v.get_mut("jobs").and_then(|j| j.as_array_mut()) {
+                    for (jv, j) in jobs.iter_mut().zip(&st.jobs) {
+                        let (h, why) = j.health(now);
+                        jv["health"] = serde_json::json!(h);
+                        jv["why"] = serde_json::json!(why);
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if st.jobs.is_empty() {
+                println!("no backup job found: looked for systemd services and timers, and cron entries, that run {}, or are named backup", backups::TOOLS.iter().map(|t| t.bin).collect::<Vec<_>>().join(", "));
+                return ExitCode::SUCCESS;
+            }
+            let now = util::now_epoch();
+            let ago = |t: Option<u64>| t.map(|t| format!("{} ago", util::fmt_duration(now.saturating_sub(t)))).unwrap_or_else(|| "none".into());
+            for j in &st.jobs {
+                let (h, why) = j.health(now);
+                let (word, color) = match h {
+                    Health::Failing => ("failed", "31"),
+                    Health::Overdue => ("overdue", "33"),
+                    Health::Off => ("off", "33"),
+                    Health::Unknown if j.running => ("running", "36"),
+                    Health::Unknown => ("no result", "2"),
+                    Health::Ok => ("ok", "32"),
+                };
+                println!("{} {}  {}{}", paint(&format!("{word:<10}"), color), j.name, j.tool, if j.kind == backups::Kind::Snapshot { " (snapshots on this machine)" } else { "" });
+                println!("  {why}");
+                println!("  schedule {}{}  last success {}{}", if j.schedule.is_empty() { "-" } else { &j.schedule }, if j.timer.is_empty() { String::new() } else { format!(" ({})", j.timer) }, ago(j.last_ok), j.next.filter(|n| *n > now).map(|n| format!("  next in {}", util::fmt_duration(n - now))).unwrap_or_default());
+                println!("  to {}", j.where_to());
+                if !j.note.is_empty() && !j.idle {
+                    println!("  {}", j.note);
+                }
+            }
+            if st.systemd && !st.journal {
+                println!("{}", paint("(results come from the journal: run as root to see them)", "2"));
+            }
+            return ExitCode::SUCCESS;
+        }
+        Some("run") if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::run_plan(j, st.systemd)),
+        Some(v @ ("enable" | "disable")) if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::timer_plan(j, v == "enable")),
+        Some(v @ ("run" | "enable" | "disable")) => Err(format!("wrong arguments for backups {v}; see `ctrlpanel --help`")),
+        Some(other) => Err(format!("unknown backups command {}; see `ctrlpanel --help`", util::sanitize(other))),
     };
     plan_or_fail(plan, o)
 }

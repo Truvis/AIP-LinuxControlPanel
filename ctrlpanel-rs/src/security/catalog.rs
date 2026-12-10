@@ -643,6 +643,15 @@ pub fn all() -> Vec<Check> {
             "A scrub reads every block and checks its checksum, repairing a bad copy from a good one where the profile keeps two. Bad blocks are otherwise found only when read, possibly after the other copy is gone. btrfs-scrub(8): the recommended period is a month. The fix starts a scrub now on each file system that is due.")
             .single()
             .refs(r("", "", "", "", "", "").also("btrfs-scrub(8)")),
+        // ------------------------------------------------------------------ backups
+        Check::new("stor-backup-jobs", "A scheduled job backs this machine up elsewhere", C::Mounts, Medium,
+            Custom { detect: crate::security::extra::backup_jobs_detect, fix: None },
+            "A backup is a copy that outlives the machine: on another machine or a network share, or on a disk that is taken elsewhere. Snapshots (snapper, timeshift, btrfs or LVM) live on the disk they protect. Looked for: systemd services and timers and cron entries that run restic, borg, borgmatic, rsnapshot, duplicity, rdiff-backup, backupninja, rclone sync, kopia, btrbk, syncoid or proxmox-backup-client, or that are named backup; and the bacula, bareos, UrBackup and Veeam agents a backup server drives. A machine backed up from outside (a hypervisor's backups, a server that pulls over SSH) has none of these: accept the finding there.")
+            .refs(r("", "", "", "", "", "").also("NIST SP 800-53 Rev. 5 CP-9 (System Backup), CP-9(3) (Separate Storage for Critical Information)")),
+        Check::new("stor-backup-health", "Backup jobs succeed and run on time", C::Mounts, High,
+            Custom { detect: crate::security::extra::backup_health_detect, fix: None },
+            "A backup job that fails (a changed password, a full or unreachable repository, a stale lock) or stops running fails silently until a restore is needed. A systemd job's last success and failure come from the journal (systemd's UNIT_SUCCESS and UNIT_FAILURE_RESULT messages); overdue is no success for two runs' time. Cron keeps no result, so a cron job counts as overdue only when cron's log shows no start for that long. Jobs that do nothing for want of configuration count too.")
+            .refs(r("", "", "", "", "", "").also("NIST SP 800-53 Rev. 5 CP-9, CP-9(1) (Testing for Reliability and Integrity); systemd sd-messages.h")),
         // ------------------------------------------------------------------ boot
         Check::new("boot-grub-password", "Boot loader password", C::Boot, High,
             Custom { detect: grub_pw_detect, fix: None },

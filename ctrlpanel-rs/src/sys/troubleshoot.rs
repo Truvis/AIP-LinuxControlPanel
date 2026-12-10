@@ -80,6 +80,7 @@ pub mod goto {
     pub const DISKS: Goto = Goto { section: 6, tab: 5, label: "Storage › Disks (SMART)" };
     pub const RAID: Goto = Goto { section: 6, tab: 7, label: "Storage › RAID" };
     pub const BTRFS: Goto = Goto { section: 6, tab: 8, label: "Storage › Btrfs" };
+    pub const BACKUPS: Goto = Goto { section: 6, tab: 9, label: "Storage › Backups" };
     pub const KERNEL: Goto = Goto { section: 10, tab: 0, label: "Kernel › Overview" };
     pub const HARDWARE: Goto = Goto { section: 10, tab: 7, label: "Kernel › Hardware" };
     pub const SUGGESTIONS: Goto = Goto { section: 12, tab: 1, label: "Tuning › Suggestions" };
@@ -556,6 +557,22 @@ pub fn btrfs(ctx: &Ctx) -> Vec<Finding> {
     v
 }
 
+/// Backup jobs whose last run failed, or that are overdue (scheduled ones only).
+pub fn backups(ctx: &Ctx) -> Vec<Finding> {
+    use crate::sys::backups::Health;
+    let st = crate::sys::backups::read(ctx);
+    let now = crate::util::now_epoch();
+    let mut v = Vec::new();
+    for j in st.jobs.iter().filter(|j| j.scheduled) {
+        match j.health(now) {
+            (Health::Failing, why) => v.push(f(Sev::Warn, "Backups", format!("{} ({}): {why}", j.name, j.tool), "Its last run failed, so the newest copy is older than it should be. Its log (l) says why: a changed password, a full or unreachable repository, and a lock left by a killed run are the usual causes. r runs it again.", goto::BACKUPS)),
+            (Health::Overdue, why) => v.push(f(Sev::Warn, "Backups", format!("{} ({}): {why}", j.name, j.tool), "No success for two runs' time: the machine may have been off when it was due, its timer may not catch up (Persistent=), or it fails before systemd records a result.", goto::BACKUPS)),
+            _ => {}
+        }
+    }
+    v
+}
+
 /// statvfs(3): (f_blocks, f_bavail, f_files, f_ffree).
 fn statvfs(p: &std::path::Path) -> Option<(u64, u64, u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
@@ -756,6 +773,8 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
     r.findings.extend(filesystems(ctx, &log));
     r.findings.extend(limits(ctx));
     r.findings.extend(services(ctx));
+    // a container's own jobs too (a system container running restic)
+    r.findings.extend(backups(ctx));
     if ctx.in_container {
         r.skipped.push("kernel log, oopses, taint, EDAC, pstore, software RAID, btrfs, conntrack and time belong to the container host; memory, CPU and pressure figures may be the host's too".into());
     } else {
