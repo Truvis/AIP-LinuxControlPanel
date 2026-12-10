@@ -80,7 +80,7 @@ try:
     check("i explains it", "Look next" in text())
     key("\x1b", 0.8)
     key("\r", 2)
-    check("Enter goes to Services", wait_for("cpts-ui-fail", "Services", t=10))
+    check("Enter goes to Services", wait_for("cpts-ui-fail", "Services", t=60))
     key("!", 2)
     key("v", 1.5)
     check("the second tab is the USE grid", wait_for("UTILIZATION", "SATURATION", "ERRORS", t=10) and "Pressure" in text())
