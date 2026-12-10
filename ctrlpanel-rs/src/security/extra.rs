@@ -12,6 +12,7 @@
 //! | Check | Reads | Benchmark (ComplianceAsCode rule) |
 //! |---|---|---|
 //! | upd-pkg-signatures | dnf.conf and .repo files, `apt-config dump` and sources, pacman.conf | ensure_gpgcheck_globally_activated (CIS R9 1.2.1.2, RHEL-09-214015), enable_gpgcheck_for_all_repositories (RHEL-09-214025), ensure_gpgcheck_local_packages (RHEL-09-214020), apt_conf_disallow_unauthenticated (UBTU-24-300001) |
+//! | upd-repo-keys | apt sources and their Signed-By key files (or embedded keys), /etc/apt/trusted.gpg and trusted.gpg.d with `dpkg-query -S`, .repo gpgkey files | CIS U24/D12/R9 1.2.1.1 (manual), ensure_redhat_gpgkey_installed (RHEL-09-214010) for the RHEL key itself |
 //! | ssh-keys-audit | /etc/passwd, `sshd -T` (authorizedkeysfile, authorizedkeyscommand), each account's key files | none (ATT&CK T1098.004) |
 //! | acct-root-path | sudoers secure_path, ENV_SUPATH, /etc/environment, root's shell files | accounts_root_path_dirs_no_write, root_path_no_dot, root_path_all_dirs (CIS 5.4.2.5) |
 //! | acct-password-hashes | /etc/passwd, /etc/shadow, login.defs ENCRYPT_METHOD | accounts_password_all_shadowed (CIS 7.2.1), set_password_hashing_algorithm_logindefs (CIS 5.4.1.4, UBTU-24-400400, RHEL-09-611140), accounts_password_all_shadowed_sha512 (RHEL-09-671015) |
@@ -190,6 +191,240 @@ pub fn pkg_signatures_detect(ctx: &Ctx, _: &Check) -> Finding {
         Family::Other => return Finding::na("no supported package manager"),
     };
     verdict(bad, warn, "the package manager accepts unsigned or unverified packages", "a repository trusts any key in the keyring", "every repository's packages are checked against their signing keys")
+}
+
+// ------------------------------------------------------------------------- repository keys
+
+/// The packages that put the distribution's own archive keys in apt's global keyring
+/// (/etc/apt/trusted.gpg.d): a key file there from anything else is trusted for every
+/// repository, the distribution's included.
+const DISTRO_KEYRINGS: [&str; 8] = ["debian-archive-keyring", "debian-ports-archive-keyring", "ubuntu-keyring", "ubuntu-cloudimage-keyring", "ubuntu-dbgsym-keyring", "linuxmint-keyring", "kali-archive-keyring", "raspberrypi-archive-keyring"];
+
+/// Primary keys: fingerprint and when it expires (None: never).
+pub type Keys = Vec<(String, Option<u64>)>;
+/// A global apt key file: its path, the package it came from, its keys.
+pub type GlobalKey = (String, Option<String>, Keys);
+/// Reads a key file's keys.
+pub type KeyReader<'a> = &'a dyn Fn(&str) -> Keys;
+
+/// Keys within this many seconds of expiring are reported (30 days).
+const KEY_SOON: u64 = 30 * 86400;
+
+/// The primary keys in a key file (armored or binary) with when each expires; nothing for a
+/// file that isn't one (a GnuPG keybox, a missing file).
+pub fn key_list(data: &[u8]) -> Vec<(String, Option<u64>)> {
+    crate::sys::pgp::expiries(data).unwrap_or_default()
+}
+
+/// What a set of keys a repository accepts means at `now`: every one expired (true, with when
+/// the last did), or every one left expiring within 30 days (false, with when the last will);
+/// None when a key outlives that, or there are no keys to judge.
+pub fn key_verdict(keys: &[(String, Option<u64>)], now: u64) -> Option<(bool, u64)> {
+    if keys.is_empty() {
+        return None;
+    }
+    let live: Vec<Option<u64>> = keys.iter().map(|(_, x)| *x).filter(|x| x.is_none_or(|t| t > now)).collect();
+    if live.is_empty() {
+        return Some((true, keys.iter().filter_map(|(_, x)| *x).max().unwrap_or(0)));
+    }
+    let last = live.iter().map(|x| x.unwrap_or(u64::MAX)).max().unwrap_or(u64::MAX);
+    (last < now + KEY_SOON).then_some((false, last))
+}
+
+/// The OpenPGP key blocks embedded in a deb822 file's Signed-By fields (sources.list(5): each
+/// line indented, a blank line written as " .").
+pub fn embedded_keys(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    for l in text.lines() {
+        if let Some(block) = cur.as_mut() {
+            if l.starts_with([' ', '\t']) {
+                let t = l.trim();
+                block.push_str(if t == "." { "" } else { t });
+                block.push('\n');
+                continue;
+            }
+            out.push(cur.take().unwrap_or_default());
+        }
+        if let Some(v) = l.strip_prefix("Signed-By:").or_else(|| l.strip_prefix("signed-by:")) {
+            let v = v.trim();
+            if v.is_empty() || v.starts_with("-----BEGIN") {
+                cur = Some(if v.is_empty() { String::new() } else { format!("{v}\n") });
+            }
+        }
+    }
+    out.extend(cur);
+    out.into_iter().filter(|b| b.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")).collect()
+}
+
+/// apt: each enabled entry's keys (its Signed-By files, keys embedded in its file, or every
+/// globally trusted key when it names none) judged at `now`; third-party entries that name no
+/// key; and key files in the global keyring that aren't the distribution's. `global` is each
+/// global key file with the package it came from and its keys; `file_keys` reads a key file.
+pub fn apt_repo_keys(sources: &[(String, String)], global: &[GlobalKey], file_keys: KeyReader, codename: &str, now: u64) -> (Vec<String>, Vec<String>) {
+    let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    let day = crate::sys::repocat::day;
+    let all_global: Vec<(String, Option<u64>)> = global.iter().flat_map(|(_, _, k)| k.clone()).collect();
+    let mut seen = std::collections::HashSet::new();
+    for (file, text) in sources {
+        let deb822 = file.ends_with(".sources");
+        let entries = if deb822 { crate::sys::repos::parse_deb822(file, text) } else { crate::sys::repos::parse_list(file, text) };
+        let embedded: Vec<(String, Option<u64>)> = embedded_keys(text).iter().flat_map(|b| key_list(b.as_bytes())).collect();
+        for r in entries.iter().filter(|r| r.enabled && r.kind.split_whitespace().any(|k| k.starts_with("deb"))) {
+            let uri = r.uri.split_whitespace().next().unwrap_or("").to_string();
+            if !seen.insert((uri.clone(), r.suites.clone())) {
+                continue;
+            }
+            let what = format!("{file}: {uri} {}", r.suites);
+            let keys: Vec<(String, Option<u64>)> = match r.key.as_str() {
+                "any trusted key" => {
+                    let sv: Vec<&str> = r.suites.split_whitespace().collect();
+                    let cv: Vec<&str> = r.components.split_whitespace().collect();
+                    if !r.uri.split_whitespace().any(|u| crate::sys::repocat::apt_archive(u, &sv, &cv, codename)) {
+                        warn.push(format!("{what}: names no key (Signed-By), so any key apt trusts can sign it"));
+                    }
+                    all_global.clone()
+                }
+                "a key in the file" => embedded.clone(),
+                spec => {
+                    let mut k = Vec::new();
+                    for t in spec.split([',', ' ']).filter(|t| !t.is_empty()) {
+                        if t.starts_with('/') {
+                            k.extend(file_keys(t));
+                        } else {
+                            // a fingerprint selects from the global keys (or a subkey's primary)
+                            let f = crate::sys::pgp::normalize(t.trim_end_matches('!'));
+                            k.extend(all_global.iter().filter(|(g, _)| *g == f).cloned());
+                        }
+                    }
+                    k
+                }
+            };
+            match key_verdict(&keys, now) {
+                Some((true, when)) => bad.push(format!("{what}: every key it accepts has expired (the last on {}), so apt refuses its updates", day(when))),
+                Some((false, when)) => warn.push(format!("{what}: its signing key expires {}", day(when))),
+                None => {}
+            }
+        }
+    }
+    for (path, owner, keys) in global {
+        if keys.is_empty() || owner.as_deref().is_some_and(|o| DISTRO_KEYRINGS.contains(&o)) {
+            continue;
+        }
+        let from = owner.as_deref().map_or("no package: added by hand or by apt-key".to_string(), |o| format!("from the package {o}"));
+        warn.push(format!("{path} ({from}): {} key{} trusted for every repository, the distribution's included", keys.len(), if keys.len() == 1 { "" } else { "s" }));
+    }
+    (bad, warn)
+}
+
+/// A .repo file's sections: id, enabled, gpgcheck off, and its gpgkey= values (several on one
+/// line, or on the indented lines after it).
+pub fn repo_gpgkeys(text: &str) -> Vec<(String, bool, bool, Vec<String>)> {
+    let mut out: Vec<(String, bool, bool, Vec<String>)> = Vec::new();
+    let mut in_key = false;
+    for raw in text.lines() {
+        let l = raw.trim();
+        if l.starts_with('#') || l.starts_with(';') || l.is_empty() {
+            continue;
+        }
+        if let Some(name) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            out.push((name.trim().to_string(), true, false, Vec::new()));
+            in_key = false;
+            continue;
+        }
+        let Some(cur) = out.last_mut() else { continue };
+        if raw.starts_with([' ', '\t']) && in_key {
+            cur.3.extend(l.split([' ', ',']).filter(|t| !t.is_empty()).map(String::from));
+            continue;
+        }
+        in_key = false;
+        if let Some((k, v)) = l.split_once('=') {
+            match k.trim().to_lowercase().as_str() {
+                "enabled" => cur.1 = !off(v.trim()),
+                "gpgcheck" | "pkg_gpgcheck" => cur.2 = off(v.trim()),
+                "gpgkey" => {
+                    cur.3.extend(v.split([' ', ',']).filter(|t| !t.is_empty()).map(String::from));
+                    in_key = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// dnf: each enabled repository's gpgkey files judged at `now` (variables expanded by `vars`),
+/// and keys it would fetch over plain HTTP on first use.
+pub fn dnf_repo_keys(repos: &[(String, String)], file_keys: KeyReader, vars: &dyn Fn(&str) -> String, now: u64) -> (Vec<String>, Vec<String>) {
+    let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    let day = crate::sys::repocat::day;
+    for (file, text) in repos {
+        for (id, enabled, unchecked, gpgkeys) in repo_gpgkeys(text) {
+            if !enabled || unchecked || id == "main" {
+                continue;
+            }
+            let mut keys = Vec::new();
+            for g in &gpgkeys {
+                let g = vars(g);
+                if let Some(path) = g.strip_prefix("file://") {
+                    keys.extend(file_keys(path));
+                } else if g.starts_with("http://") {
+                    warn.push(format!("{file} [{id}]: its key comes over plain HTTP ({g}) and dnf imports it on first use"));
+                }
+            }
+            match key_verdict(&keys, now) {
+                Some((true, when)) => bad.push(format!("{file} [{id}]: every key it names has expired (the last on {}), so dnf refuses its packages", day(when))),
+                Some((false, when)) => warn.push(format!("{file} [{id}]: its signing key expires {}", day(when))),
+                None => {}
+            }
+        }
+    }
+    (bad, warn)
+}
+
+/// Repository signing keys: none expired or about to; on apt, every third-party repository
+/// limited to its own key (Signed-By) and no third-party key in the global keyring.
+pub fn repo_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let now = crate::util::now_epoch();
+    let file_keys = |p: &str| -> Vec<(String, Option<u64>)> { ctx.root.read(p).map(|b| key_list(&b)).unwrap_or_default() };
+    let files = |dir: &str, ext: &[&str]| -> Vec<(String, String)> {
+        let mut names = ctx.list(dir);
+        names.sort();
+        names.into_iter().filter(|n| ext.iter().any(|e| n.ends_with(e))).filter_map(|n| ctx.file(&format!("{dir}/{n}")).map(|t| (format!("{dir}/{n}"), t))).collect()
+    };
+    let (bad, warn) = match ctx.family {
+        Family::Debian => {
+            let mut src = Vec::new();
+            if let Some(t) = ctx.file("/etc/apt/sources.list") {
+                src.push(("/etc/apt/sources.list".to_string(), t));
+            }
+            src.extend(files("/etc/apt/sources.list.d", &[".list", ".sources"]));
+            let mut paths = vec!["/etc/apt/trusted.gpg".to_string()];
+            let mut d = ctx.list("/etc/apt/trusted.gpg.d");
+            d.sort();
+            paths.extend(d.into_iter().filter(|n| n.ends_with(".gpg") || n.ends_with(".asc")).map(|n| format!("/etc/apt/trusted.gpg.d/{n}")));
+            let global: Vec<GlobalKey> = paths
+                .into_iter()
+                .filter(|p| ctx.exists(p))
+                .map(|p| {
+                    let o = ctx.cmd(&["dpkg-query", "-S", &p]);
+                    let owner = if o.ok() { o.out.split(':').next().map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.contains(' ')) } else { None };
+                    let keys = file_keys(&p);
+                    (p, owner, keys)
+                })
+                .collect();
+            let codename = crate::sys::repocat::env(ctx).codename;
+            apt_repo_keys(&src, &global, &file_keys, &codename, now)
+        }
+        Family::Rhel => {
+            let e = crate::sys::repocat::env(ctx);
+            let vars = |s: &str| s.replace("$releasever_major", &e.major).replace("$releasever", &e.major).replace("$basearch", &e.arch).replace("$arch", &e.arch);
+            dnf_repo_keys(&files("/etc/yum.repos.d", &[".repo"]), &file_keys, &vars, now)
+        }
+        Family::Arch => return Finding::na("pacman's keyring is kept by archlinux-keyring (pacman-key --populate, refresh-keys)"),
+        Family::Other => return Finding::na("no supported package manager"),
+    };
+    verdict(bad, warn, "a repository's signing keys have all expired", "repository keys to look at", "every repository's key is current and limited to that repository")
 }
 
 // ------------------------------------------------------------------------------- SSH keys
@@ -635,6 +870,109 @@ pub fn rescue_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: u64 = 86400;
+    /// 2026-12-10, the day these were written: Kubernetes' key then had 19 days left.
+    const NOW: u64 = 1_796_860_800;
+
+    /// A key set's verdict: all expired, all expiring within 30 days, or fine.
+    #[test]
+    fn key_verdicts() {
+        let k = |x: Option<u64>| ("F".to_string(), x);
+        assert_eq!(key_verdict(&[], NOW), None);
+        assert_eq!(key_verdict(&[k(None)], NOW), None);
+        assert_eq!(key_verdict(&[k(Some(NOW - DAY)), k(Some(NOW - 9 * DAY))], NOW), Some((true, NOW - DAY)));
+        assert_eq!(key_verdict(&[k(Some(NOW - DAY)), k(Some(NOW + 400 * DAY))], NOW), None, "one key still good for a year");
+        assert_eq!(key_verdict(&[k(Some(NOW - DAY)), k(Some(NOW + 19 * DAY))], NOW), Some((false, NOW + 19 * DAY)));
+        assert_eq!(key_verdict(&[k(Some(NOW + 19 * DAY)), k(None)], NOW), None, "a key that never expires");
+        // Kubernetes' real key (pkgs.k8s.io, v1.37): expiring on 2026-12-10, expired on 2027-01-01
+        let k8s = key_list(include_bytes!("../../tests/fixtures/keys/kubernetes-v1.37.asc"));
+        assert_eq!(k8s.len(), 1);
+        let (soon, when) = key_verdict(&k8s, NOW).unwrap();
+        assert!(!soon && crate::sys::repocat::day(when) == "2026-12-29");
+        assert!(key_verdict(&k8s, NOW + 22 * DAY).unwrap().0);
+        // a test key GnuPG 2.4.4 made with its clock at 2020-01-01 to expire 2020-02-01
+        // (`--faked-system-time`), as gpg --with-colons reported
+        let old = key_list(include_bytes!("../../tests/fixtures/keys/expired-2020.asc"));
+        assert_eq!(old, [("82914B94A8A8218EBD82F542D9271462693B3651".to_string(), Some(1_580_515_200))]);
+        assert_eq!(key_verdict(&old, NOW), Some((true, 1_580_515_200)));
+    }
+
+    /// A key embedded in a deb822 Signed-By (blank lines written " .") reads back as the key.
+    #[test]
+    fn embedded_signed_by() {
+        let key = crate::sys::pgp::tests_key();
+        let mut field = String::from("Signed-By:");
+        for (i, l) in key.lines().enumerate() {
+            field.push_str(if i == 0 { " " } else { "\n " });
+            field.push_str(if l.is_empty() { "." } else { l });
+        }
+        let text = format!("Types: deb\nURIs: https://example.invalid/apt\nSuites: stable\nComponents: main\n{field}\n\nTypes: deb\nURIs: https://other.invalid\nSuites: x\nComponents: main\nSigned-By: /etc/apt/keyrings/x.asc\n");
+        let blocks = embedded_keys(&text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(key_list(blocks[0].as_bytes()), key_list(key.as_bytes()));
+        assert!(!key_list(key.as_bytes()).is_empty());
+    }
+
+    /// apt: the archive without Signed-By is fine, a third-party entry without it isn't; keys
+    /// judged per entry; global key files from anything but the distribution's keyring packages.
+    #[test]
+    fn apt_repository_keys() {
+        let srcs = vec![
+            ("/etc/apt/sources.list".to_string(), "deb http://deb.debian.org/debian bookworm main\ndeb http://security.debian.org/debian-security bookworm-security main\ndeb https://vendor.invalid/apt stable main\n".to_string()),
+            ("/etc/apt/sources.list.d/old.sources".to_string(), "Types: deb\nURIs: https://old.invalid/deb\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/old.asc\n".to_string()),
+            ("/etc/apt/sources.list.d/k8s.list".to_string(), "deb [signed-by=/etc/apt/keyrings/k8s.asc] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /\n".to_string()),
+            ("/etc/apt/sources.list.d/good.sources".to_string(), "Types: deb\nURIs: https://good.invalid/deb\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/good.asc\n\nTypes: deb\nURIs: https://off.invalid/deb\nSuites: stable\nComponents: main\nEnabled: no\nSigned-By: /etc/apt/keyrings/old.asc\n".to_string()),
+        ];
+        let keys = |p: &str| -> Vec<(String, Option<u64>)> {
+            match p {
+                "/etc/apt/keyrings/old.asc" => vec![("OLD".into(), Some(NOW - 30 * DAY))],
+                "/etc/apt/keyrings/k8s.asc" => vec![("K8S".into(), Some(NOW + 19 * DAY))],
+                "/etc/apt/keyrings/good.asc" => vec![("GOOD".into(), None)],
+                _ => vec![],
+            }
+        };
+        let global = vec![
+            ("/etc/apt/trusted.gpg.d/debian-archive-bookworm-automatic.asc".to_string(), Some("debian-archive-keyring".to_string()), vec![("DEB".to_string(), Some(NOW + 3000 * DAY))]),
+            ("/etc/apt/trusted.gpg".to_string(), None, vec![("LEGACY".to_string(), None)]),
+            ("/etc/apt/trusted.gpg.d/google-chrome.gpg".to_string(), Some("google-chrome-stable".to_string()), vec![("CHROME".to_string(), None)]),
+            ("/etc/apt/trusted.gpg.d/empty.gpg".to_string(), None, vec![]),
+        ];
+        let (bad, warn) = apt_repo_keys(&srcs, &global, &keys, "bookworm", NOW);
+        assert_eq!(bad, ["/etc/apt/sources.list.d/old.sources: https://old.invalid/deb stable: every key it accepts has expired (the last on 2026-11-10), so apt refuses its updates"]);
+        assert_eq!(warn.len(), 4, "{warn:#?}");
+        assert!(warn[0].starts_with("/etc/apt/sources.list: https://vendor.invalid/apt stable: names no key"));
+        assert!(warn[1].contains("k8s.list") && warn[1].ends_with("its signing key expires 2026-12-29"));
+        assert!(warn[2].starts_with("/etc/apt/trusted.gpg (no package: added by hand or by apt-key): 1 key trusted for every repository"));
+        assert!(warn[3].starts_with("/etc/apt/trusted.gpg.d/google-chrome.gpg (from the package google-chrome-stable)"));
+        assert!(!warn.iter().chain(&bad).any(|w| w.contains("deb.debian.org") || w.contains("security.debian.org") || w.contains("good.invalid") || w.contains("off.invalid")));
+        // a fingerprint in Signed-By selects from the global keys
+        let fp = vec![("/etc/apt/sources.list.d/fp.list".to_string(), "deb [signed-by=legacy] https://fp.invalid/apt stable main\n".to_string())];
+        let g2 = vec![("/etc/apt/trusted.gpg".to_string(), Some("x-archive-keyring".to_string()), vec![("LEGACY".to_string(), Some(NOW - DAY))])];
+        assert_eq!(apt_repo_keys(&fp, &g2, &keys, "bookworm", NOW).0.len(), 1);
+    }
+
+    /// .repo gpgkey values on one line, several, or on indented lines after it; dnf keys judged
+    /// per repository, plain-HTTP keys flagged, variables expanded.
+    #[test]
+    fn dnf_repository_keys() {
+        let text = "[a]\nname=A\nbaseurl=https://a.invalid\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/A-$releasever_major\n       file:///etc/pki/rpm-gpg/A2\nenabled=1\n\n[b]\nbaseurl=https://b.invalid\ngpgkey=http://b.invalid/key.asc\n\n[c]\nenabled=0\ngpgkey=file:///etc/pki/rpm-gpg/OLD\n\n[d]\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/OLD\n\n[e]\ngpgkey=file:///etc/pki/rpm-gpg/OLD, https://e.invalid/key\n";
+        let secs = repo_gpgkeys(text);
+        assert_eq!(secs[0], ("a".to_string(), true, false, vec!["file:///etc/pki/rpm-gpg/A-$releasever_major".to_string(), "file:///etc/pki/rpm-gpg/A2".to_string()]));
+        assert!(!secs[2].1 && secs[3].2);
+        let keys = |p: &str| -> Vec<(String, Option<u64>)> {
+            match p {
+                "/etc/pki/rpm-gpg/A-9" => vec![("A".into(), Some(NOW - DAY))],
+                "/etc/pki/rpm-gpg/A2" => vec![("A2".into(), Some(NOW + 10 * DAY))],
+                "/etc/pki/rpm-gpg/OLD" => vec![("OLD".into(), Some(NOW - 5 * DAY))],
+                _ => vec![],
+            }
+        };
+        let vars = |s: &str| s.replace("$releasever_major", "9");
+        let (bad, warn) = dnf_repo_keys(&[("/etc/yum.repos.d/x.repo".to_string(), text.to_string())], &keys, &vars, NOW);
+        assert_eq!(bad, ["/etc/yum.repos.d/x.repo [e]: every key it names has expired (the last on 2026-12-05), so dnf refuses its packages"]);
+        assert_eq!(warn, ["/etc/yum.repos.d/x.repo [a]: its signing key expires 2026-12-20", "/etc/yum.repos.d/x.repo [b]: its key comes over plain HTTP (http://b.invalid/key.asc) and dnf imports it on first use"]);
+    }
 
     /// dnf: [main] and repositories, enabled or not.
     #[test]

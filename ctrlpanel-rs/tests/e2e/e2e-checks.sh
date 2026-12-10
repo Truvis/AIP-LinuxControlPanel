@@ -4,7 +4,8 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 # The checks from the CIS and STIG gap analysis (security::extra), each made to fail on purpose
-# and put back: an unsigned repository, an SSH key on a no-login account, a directory others can
+# and put back: an unsigned repository, a repository whose key expired (and on apt one without
+# Signed-By, a key in trusted.gpg.d; on dnf a key over plain HTTP), an SSH key on a no-login account, a directory others can
 # write in root's PATH, an MD5 password hash, a .rhosts file, a second UID 0, a Docker socket
 # everyone can use, a core_pattern helper in /tmp, an emergency shell without a password. Runs
 # in a booted container (Debian, Ubuntu, Fedora, AlmaLinux, Arch) or a VM; the kernel checks
@@ -40,6 +41,46 @@ elif [ -f /etc/pacman.conf ]; then
     cp $O/pacman.conf /etc/pacman.conf
 fi
 expect upd-pkg-signatures pass "(put back)"
+
+section "repository signing keys"
+# a test key made with GnuPG's clock at 2020-01-01 to expire a month later
+# (tests/fixtures/keys/expired-2020.asc)
+cat > $O/expired.asc <<'KEY'
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEXgvhABYJKwYBBAHaRw8BAQdA6rWpq+sUqBu/AWdrFiV1IHuy+ZVxUlwyoh4a
+R3aNLlq0JkV4cGlyZWQgVGVzdCA8ZXhwaXJlZEBleGFtcGxlLmludmFsaWQ+iJkE
+ExYKAEEWIQSCkUuUqKghjr2C9ULZJxRiaTs2UQUCXgvhAAIbAwUJACjegAULCQgH
+AgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRDZJxRiaTs2UZ5wAQCiH7TJSTwBacFr
+IHxPH7BZZLZrLSXIA417Jbjvnvf4NAD/XePcWT6PpIRKIhK16ixVQBh4LiZINr3x
+ApIiAQJjTQ8=
+=NYZi
+-----END PGP PUBLIC KEY BLOCK-----
+KEY
+if [ -d /etc/apt ]; then
+    expect upd-repo-keys pass "(as shipped)"
+    mkdir -p /etc/apt/keyrings && cp $O/expired.asc /etc/apt/keyrings/cpck-expired.asc
+    echo 'deb [signed-by=/etc/apt/keyrings/cpck-expired.asc] https://example.invalid/apt stable main' > /etc/apt/sources.list.d/cpck.list
+    expect upd-repo-keys fail "(a repository whose only key has expired)"
+    echo 'deb https://example.invalid/apt stable main' > /etc/apt/sources.list.d/cpck.list
+    expect upd-repo-keys warn "(a third-party entry without Signed-By)"
+    rm -f /etc/apt/sources.list.d/cpck.list /etc/apt/keyrings/cpck-expired.asc
+    cp $O/expired.asc /etc/apt/trusted.gpg.d/cpck.asc
+    expect upd-repo-keys warn "(a key in trusted.gpg.d that no package installed)"
+    rm -f /etc/apt/trusted.gpg.d/cpck.asc
+    expect upd-repo-keys pass "(put back)"
+elif [ -d /etc/yum.repos.d ]; then
+    expect upd-repo-keys pass "(as shipped)"
+    cp $O/expired.asc /etc/pki/rpm-gpg/cpck-expired.asc
+    printf '[cpck]\nname=cpck\nbaseurl=https://example.invalid/\nenabled=1\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/cpck-expired.asc\n' > /etc/yum.repos.d/cpck.repo
+    expect upd-repo-keys fail "(a repository whose only key has expired)"
+    printf '[cpck]\nname=cpck\nbaseurl=https://example.invalid/\nenabled=1\ngpgcheck=1\ngpgkey=http://example.invalid/key.asc\n' > /etc/yum.repos.d/cpck.repo
+    expect upd-repo-keys warn "(a key fetched over plain HTTP)"
+    rm -f /etc/yum.repos.d/cpck.repo /etc/pki/rpm-gpg/cpck-expired.asc
+    expect upd-repo-keys pass "(put back)"
+else
+    expect upd-repo-keys na "(pacman's keyring is archlinux-keyring's)"
+fi
 
 section "SSH keys on a no-login account"
 if command -v sshd >/dev/null 2>&1; then

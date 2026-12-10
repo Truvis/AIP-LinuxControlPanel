@@ -34,7 +34,7 @@ terminal escape sequences before it is drawn.
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
-| 0 | Security | 145 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
+| 0 | Security | 146 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
@@ -1084,6 +1084,7 @@ Details that matter:
 | `upd-pending-security` | No pending security updates | high | auto |  |  |  |  |  |  |
 | `upd-crypto-policy` | System-wide crypto policy isn't LEGACY | medium | auto |  |  |  | 1.6.1 |  |  |
 | `upd-pkg-signatures` | Packages are checked against their signing keys | high | guidance |  | UBTU-24-300001 |  | 1.2.1.2 | RHEL-09-214015, RHEL-09-214020, RHEL-09-214025 | ATT&CK T1195.002; dnf.conf(5); sources.list(5); apt.conf(5); pacman.conf(5) |
+| `upd-repo-keys` | Repository signing keys are current and limited to their repository | medium | guidance | 1.2.1.1 |  | 1.2.1.1 | 1.2.1.1 | RHEL-09-214010 | ATT&CK T1195.002; sources.list(5) Signed-By; apt-key(8) (deprecated; /etc/apt/keyrings since APT 2.4); dnf.conf(5) gpgkey |
 
 #### SSH server
 
@@ -1141,7 +1142,7 @@ Details that matter:
 | `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
 | `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 
-145 checks.
+146 checks.
 
 ## Clean-up tasks
 
@@ -1411,6 +1412,14 @@ interfaces come from sysfs and getifaddrs.
     and dnf then offered postgresql18-server; removing it reset the module. `repos_ui.py` (9
     checks) drove Packages › Catalog: the key's expiry in the row and in `i`, `K` refreshing a
     stale key, `t` removing the entry.
+  - The repository key check (`upd-repo-keys`, 2026-12-10) with `e2e-checks.sh` in containers of
+    Debian 12 and Ubuntu 22.04 (19 checks each), Fedora 41 and AlmaLinux 9.9 (18) and Arch (15):
+    it passed as shipped, failed on a repository whose only key had expired (a test key made with
+    GnuPG's clock set to 2020), warned on an apt entry without Signed-By, on a key in trusted.gpg.d
+    that no package installed and on a dnf key over plain HTTP, and passed again once they were
+    gone. As shipped it also passed on Debian 13, Ubuntu 24.04 and 26.04, Fedora 44, AlmaLinux 8
+    and 10, Rocky 8 and CentOS Stream 9; with Kubernetes' repository added it warned that the
+    key expires on 2026-12-29.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
