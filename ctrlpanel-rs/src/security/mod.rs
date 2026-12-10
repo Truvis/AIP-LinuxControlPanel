@@ -1894,37 +1894,69 @@ fn fix_modules(ctx: &Ctx, names: &[&str]) -> Result<Plan, String> {
 /// modprobe.d file), as a plan for the Kernel section.
 pub fn block_modules_plan(ctx: &Ctx, names: &[&str]) -> Result<Plan, String> {
     let mut plan = fix_modules(ctx, names)?;
-    plan.title = format!("Block kernel module {}", names.join(", "));
+    plan.title = format!("Block kernel module{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", "));
     plan.source = "kernel".into();
+    // the install line makes modprobe fail for the module, also when another module asks for
+    // it as a dependency: those can't load either
+    let release = crate::sys::modules::release(&ctx.root);
+    if let Some(dir) = crate::sys::modules::module_dir(&ctx.root, &release) {
+        let mut needs: Vec<String> = names.iter().flat_map(|n| crate::sys::modules::needed_by(&ctx.root, &dir, n)).filter(|m| !names.iter().any(|n| mod_norm(n) == *m)).collect();
+        needs.sort();
+        needs.dedup();
+        if !needs.is_empty() {
+            // the loaded ones first: they are the ones in use on this machine (blocking doesn't
+            // unload them, but they won't load again)
+            let loaded = crate::sys::modules::proc_modules(&ctx.root);
+            let (now, rest): (Vec<&String>, Vec<&String>) = needs.iter().partition(|m| loaded.contains(*m));
+            let mut parts = Vec::new();
+            if !now.is_empty() {
+                parts.push(format!("loaded now (they keep running until unloaded): {}", now.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            if !rest.is_empty() {
+                let shown: Vec<&str> = rest.iter().take(12).map(|s| s.as_str()).collect();
+                parts.push(format!("{}{}", shown.join(", "), if rest.len() > 12 { format!(" and {} more", rest.len() - 12) } else { String::new() }));
+            }
+            plan.notes.push(format!("{} module{} need{} {} and won't load either; {}", needs.len(), if needs.len() == 1 { "" } else { "s" }, if needs.len() == 1 { "s" } else { "" }, if names.len() == 1 { "it" } else { "them" }, parts.join("; ")));
+        }
+    }
     Ok(plan)
 }
 
-/// Take a module out of ctrlpanel's modprobe.d file. Lines in other files are left alone and
-/// named in the error, since they belong to a package or to whoever wrote them.
-pub fn unblock_module_plan(ctx: &Ctx, name: &str) -> Result<Plan, String> {
-    let n = mod_norm(name);
-    let ours = ctx.file(MODPROBE_FILE).unwrap_or_default();
-    let mine = |l: &str| {
-        let w: Vec<&str> = l.split_whitespace().collect();
-        matches!(w.as_slice(), ["install", m, ..] | ["blacklist", m] if mod_norm(m) == n)
-    };
-    if !ours.lines().any(mine) {
-        let elsewhere: Vec<String> = crate::sys::modules::directives(&ctx.root)
-            .into_iter()
-            .filter(|d| d.shadowed_by.is_none() && mod_norm(&d.module) == n && matches!(d.cmd.as_str(), "install" | "blacklist" | "mask"))
-            .map(|d| d.place())
-            .collect();
-        return Err(if elsewhere.is_empty() { format!("{name} isn't blocked in modprobe.d") } else { format!("{name} is blocked by {}, not by ctrlpanel; edit that file", elsewhere.join(", ")) });
+/// Take modules out of ctrlpanel's modprobe.d file, several in one edit. Lines in other files
+/// are left alone and named in the error, since they belong to a package or to whoever wrote
+/// them; one blocked elsewhere (or not at all) refuses the whole change.
+pub fn unblock_modules_plan(ctx: &Ctx, names: &[&str]) -> Result<Plan, String> {
+    if names.is_empty() {
+        return Err("no module named".into());
     }
-    let kept: Vec<&str> = ours.lines().filter(|l| !mine(l)).collect();
-    let mut plan = Plan::new(format!("Unblock kernel module {name}"), "kernel");
+    let wanted: Vec<String> = names.iter().map(|n| mod_norm(n)).collect();
+    let ours = ctx.file(MODPROBE_FILE).unwrap_or_default();
+    let line_for = |l: &str| -> Option<String> {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        match w.as_slice() {
+            ["install", m, ..] | ["blacklist", m] => Some(mod_norm(m)),
+            _ => None,
+        }
+    };
+    for (name, n) in names.iter().zip(&wanted) {
+        if !ours.lines().any(|l| line_for(l).as_deref() == Some(n.as_str())) {
+            let elsewhere: Vec<String> = crate::sys::modules::directives(&ctx.root)
+                .into_iter()
+                .filter(|d| d.shadowed_by.is_none() && mod_norm(&d.module) == *n && matches!(d.cmd.as_str(), "install" | "blacklist" | "mask"))
+                .map(|d| d.place())
+                .collect();
+            return Err(if elsewhere.is_empty() { format!("{name} isn't blocked in modprobe.d") } else { format!("{name} is blocked by {}, not by ctrlpanel; edit that file", elsewhere.join(", ")) });
+        }
+    }
+    let kept: Vec<&str> = ours.lines().filter(|l| !line_for(l).is_some_and(|m| wanted.contains(&m))).collect();
+    let mut plan = Plan::new(format!("Unblock kernel module{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", ")), "kernel");
     // Only comments would be left: remove the file rather than keep an empty one.
     if kept.iter().all(|l| l.starts_with('#') || l.trim().is_empty()) {
         plan.steps.push(Step::Remove { path: MODPROBE_FILE.into() });
     } else {
         plan.steps.push(Step::Write { path: MODPROBE_FILE.into(), content: format!("{}\n", kept.join("\n")), mode: 0o644 });
     }
-    plan.notes.push(format!("{name} can be loaded again (modprobe {name}, or automatically when something asks for it)"));
+    plan.notes.push(if names.len() == 1 { format!("{} can be loaded again (modprobe {}, or automatically when something asks for it)", names[0], names[0]) } else { format!("{} can be loaded again (with modprobe, or automatically when something asks for them)", names.join(", ")) });
     Ok(plan)
 }
 

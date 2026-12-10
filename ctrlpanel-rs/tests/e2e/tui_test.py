@@ -440,21 +440,24 @@ for _ in range(4):
 check("Storage > fstab lists /etc/fstab", "/etc/fstab" in text() and "MOUNT POINT" in text())
 key("1", 1)
 
-section("Kernel > Could load and Preload")
-# Kernel: v twice reaches Could load, once more Preload
+section("Kernel > Could load and Rootkit scan")
+# Kernel: v twice reaches Could load, once more Rootkit scan
 key("-", 1.5)
 key("v", 0.5)
 key("v", 0.8)
 check("Could load lists modprobe.d lines and the module directory finding", wait_for("modprobe.d", 10) and "module directory" in text())
 key("v", 0.8)
-check("Preload lists the library search path", wait_for("search path", 15) and "Preload libraries and loader hijacks" in text())
+check("Rootkit scan lists the library search path", wait_for("search path", 15) and "Rootkit scan" in text())
 key(ENTER, 0.8)
 check("Enter shows a row's details", wait_for("Where", 4))
+key(ESC, 0.6)
+key("c", 0.8)
+check("c lists what the rootkit scan checked", wait_for("What the rootkit scan checked", 4) and "Known files" in text())
 key(ESC, 0.6)
 # o turns /etc/ld.so.preload off (it renames the file); with no such file, it says so
 key("o", 0.8)
 check("o with no /etc/ld.so.preload says so", wait_for("doesn't exist", 4))
-# four v's go round from Preload to Overview
+# four v's go round from Rootkit scan to Overview
 for _ in range(4):
     key("v", 0.3)
 

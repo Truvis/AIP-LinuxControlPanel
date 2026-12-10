@@ -34,7 +34,7 @@ clean-up tasks work without it.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `audit` | Run the 137 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `audit` | Run the 145 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
 | `fix --failed` | The same for every failing check that is safe to fix in bulk; one that can't be fixed on this system (no separate /home, a PAM stack to edit by hand) is left out and named in the preview instead of stopping the rest | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |
@@ -89,7 +89,18 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `mac` | SELinux or AppArmor: mode, booleans or profiles | `--json` | no |
 | `mac bool NAME on\|off` | Set an SELinux boolean, now and at boot | `--yes`, `--dry-run` | yes |
 | `mac mode enforcing\|permissive` | The SELinux mode, now and at boot | `--yes`, `--dry-run` | yes |
-| `mac profile NAME complain\|enforce` | An AppArmor profile's mode | `--yes`, `--dry-run` | yes |
+| `mac profile NAME complain\|enforce\|disable\|enable\|remove\|edit\|local` | An AppArmor profile's mode; disable or enable it; remove one ctrlpanel created; edit it or its `local/` overrides (checked, then loaded) | `--yes`, `--dry-run` | yes |
+| `mac new-profile NAME PROGRAM` | A new AppArmor profile in complain mode, checked and loaded | `--yes`, `--dry-run` | yes |
+| `mac port` | SELinux port labels | `--json` | no |
+| `mac port add\|remove TYPE PROTO PORT` | Label a port, or remove a local label | `--yes`, `--dry-run` | yes |
+| `mac fcontext` | The local SELinux file-context rules | `--json` | no |
+| `mac fcontext add PATH TYPE [FILETYPE]`, `set PATH TYPE`, `remove PATH` | A file-context rule, and the relabel of its files | `--yes`, `--dry-run` | yes |
+| `mac permissive` | SELinux permissive domains | `--json` | no |
+| `mac permissive add\|remove DOMAIN` | Make a domain permissive, or enforced again | `--yes`, `--dry-run` | yes |
+| `mac module` | SELinux policy modules | `--json` | no |
+| `mac module enable\|disable\|remove NAME`, `install FILE` | Enable, disable, install (priority 400) or remove a local module | `--yes`, `--dry-run` | yes |
+| `mac lsm` | The active LSMs and the built-in order | `--json` | no |
+| `mac lsm set ORDER`, `mac lsm reset` | Set or remove the `lsm=` kernel parameter | `--yes`, `--dry-run` | yes |
 | `swap add PATH SIZE` | A swap file, on now and in `/etc/fstab` | `--yes`, `--dry-run` | yes |
 | `lv grow VG/LV SIZE` | Grow a logical volume and its file system | `--yes`, `--dry-run` | yes |
 | `container` | Docker and Podman containers and libvirt VMs | `--json` | no |
@@ -234,10 +245,15 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 |---|---|---|---|
 | `preload` | `/etc/ld.so.preload` (read through libc and with direct system calls), LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH in login, shell, systemd and sudo settings and users' dotfiles, systemd's manager environment, every running program's starting environment, executable code from temporary directories, memfd or deleted files, the library search path, and processes hidden from libc's /proc listing; exits 2 on an alert | `--json` | to read every process |
 | `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
+| `troubleshoot [SECONDS]` | What is wrong right now, worst first (errors, then saturation, then utilization), each with why and where to look next, and the USE grid, from a SECONDS-long sample (default 3); exits 2 on a critical finding | `--json` | to read every process and the kernel log |
+| `scan` | The rootkit scan's quick checks: mounts over /proc/PID, sockets hidden from /proc/net, packet filters (BPFDoor), eBPF programs hidden from the kernel's list, ftrace hooks, known rootkit files, hidden directory entries (link counts), taint, immutable files, processes under kthreadd; exits 2 on an alert | `--json` | yes, for most checks |
+| `scan deep` | The quick checks, every PID and every TCP and UDP port probed, and the system's tools, libraries and PAM modules checked against their packages | `--json` | yes |
 | `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules idle` | What uses each loaded module (references, modules that need it, devices it drives, mounts, the boot file that loads it); the idle ones by default, every loaded module with `--all` | `--all`, `--json` | no |
-| `modules block MODULE` / `unblock MODULE` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`; blocks in other files are named, not changed | `--yes`, `--dry-run` | yes |
-| `modules load MODULE` / `unload MODULE` | Load or unload a module now with `modprobe` (the rollback does the opposite); not kept across a reboot; a module in use isn't unloaded | `--yes`, `--dry-run` | yes |
+| `modules block MODULE...` / `unblock MODULE...` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`, several in one edit; blocks in other files are named, not changed; the preview names the modules that need them and so can't load either, loaded ones first | `--yes`, `--dry-run` | yes |
+| `modules load MODULE...` / `unload MODULE...` | Load or unload modules now with `modprobe` (the rollback does the opposite); not kept across a reboot. Unloading also unloads the modules holding them, holders first, and refuses when a device, a mount or a program holds one, or when one has network interfaces of its link kind (unloading would delete them) | `--yes`, `--dry-run` | yes |
+| `modules tree MODULE` | What a module requires (modinfo depends, recursively; soft dependencies) and what uses it (holders, recursively; network interfaces), as trees | `--json` | no |
+| `modules add MODULE [KEY=VALUE...]` | Load a module now and/or at every boot with parameters it takes: `/etc/modules-load.d/ctrlpanel-MODULE.conf`, and the parameters in `/etc/modprobe.d/zz-ctrlpanel-MODULE.conf`, read after every other modprobe.d file so its values win | `--now`, `--boot` (neither: both), `--yes`, `--dry-run` | yes |
 
 ### Shell integration
 
@@ -266,7 +282,8 @@ root or systemd).
 |---|---|---|---|
 | `--dry-run` | `-n` | the panel, every change | show previews, change nothing |
 | `--yes` | `-y` | every change | don't ask before applying. Firewall changes, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
-| `--now` | | `startup enable`, `startup disable` | also start or stop the unit now |
+| `--now` | | `startup enable`, `startup disable`, `modules add` | also start or stop the unit now; load the module now |
+| `--boot` | | `modules add` | load the module at every boot |
 | `--all` | | `startup` | list every unit file, not only those that start at boot |
 | `--json` | | `audit`, `history`, `cleanup`, `startup`, `startup boot`, `startup entries`, `startup guests` | machine-readable output |
 | `--fail-only` | | `audit` | only failing checks |
@@ -295,10 +312,11 @@ unknown option or command exits 1 with a pointer to `--help`.
 | `8` | Users | Accounts, Groups, sudo rules, SSH keys, Recent logins, Failed logins, Login environment | sudo rules: `e` edits /etc/sudoers (checked with `visudo -c`); `a` all or people, `L` lock, `U` unlock, `n` new user (Groups: new group), `x` delete, `g` groups, `s` shell, `p` password, `e` aging and expiry, `F` reset failed logins; SSH keys: `n` add, `x` remove, `f` fix permissions; Failed logins: `b` fail2ban's bans, `u` unban the selected address; Login environment: Enter show, `e` edit, `n` a new limits.d or profile.d file |
 | `9` | Packages | Updates, Installed, Search, Sources, Recommended | Recommended: Enter installs the selected tool, `a` every missing one; `r` refresh, `U` upgrade all, `S` security updates only, `f` find packages, `i` install, `x` remove, `l` install a package file (.deb, .rpm, .pkg.tar.zst: a full path; the rollback removes it by the name inside it) |
 | `0` | Security | Checks, Change history, Certificates, Access control | Certificates: `n` trust a CA, `x` stop trusting one; Access control: Enter flip a boolean, `m` SELinux mode, `P` the port labels (`n` label a port: a new one, or a relabel of one the policy labels; `x` remove a local label), `c`/`e` AppArmor complain or enforce; Checks: `f` fix, `space` select, `a` select low-risk, `F` fix selected, `c` clear, `o` problems only, `z` the other tab, `u` undo last, `J`/`K` scroll details; Change history: Enter rolls back |
-| `-` | Kernel | Overview, Modules, Could load, Preload, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict and what uses it, `a` `n` `t` `k` `i` the groups (All, Check, Third-party, With Linux, Idle), `f` the next group, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Preload: `o` turn `/etc/ld.so.preload` off, Enter details |
+| `-` | Kernel | Overview, Modules, Could load, Rootkit scan, sysctl, cgroups, Boot, Hardware | Modules: Enter why the verdict and what uses it, `a` `n` `t` `k` `i` the groups (All, Check, Third-party, With Linux, Idle), `f` the next group, `b`/`u` block or unblock, `x` unload now; Could load: `l` loads now; sysctl: Enter or `e` changes a value (now, and with Keep after reboot in /etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: `b` block module, `u` unblock, Enter details (with modinfo); Rootkit scan: `S` the deep scan (every PID and port, the packages), `c` what was checked, `o` turn `/etc/ld.so.preload` off, Enter details |
 | `=` | Clean-up | | Enter or `x` preview and run, `J`/`K` scroll details |
 | `+` | Tuning | Settings, Suggestions, Profiles | Settings: Enter or `e` change (a disk setting per disk; Keep after reboot writes sysctl.d, tmpfiles.d or a udev rule), `i` details, `c` changed only; Suggestions: Enter preview, `a` apply all, `i` why; Profiles: Enter apply, `n` save current, `e` edit, `x` delete, `i` values |
 | `*` | Containers | | `s` start, `x` stop, `r` restart, `l` logs, `p` restart policy, `D` delete a stopped one |
+| `!` | Troubleshoot | Health, Right now (USE) | Enter go to the view that narrows it down, `i` why, `r` check again |
 | (below) | each discovered app | Overview, Config, Effective, Logs, Processes | Config: Enter view, `e` edit, `n` new file, `x` remove a local file, `t` turn a `*-available` file on or off; Processes: the app's process tree, Enter the process popup (as in Processes; `c` stays check here, so resume is the popup's button); everywhere: `c` check, `r` reload |
 
 Startup:
@@ -402,7 +420,7 @@ Shipping these to a SIEM, and watching the state directory with auditd, is in
 |---|---|
 | 0 | done |
 | 1 | refused, failed, cancelled, rolled back, or a question the system can't answer |
-| 2 | the audit found failing checks; `preload` or `modules` found an alert |
+| 2 | the audit found failing checks; `preload`, `scan` or `modules` found an alert; `troubleshoot` found something critical |
 
 While a change is applied or rolled back, a hang-up (SSH dropping) or SIGTERM lets it finish and
 be recorded, then ends the program; Ctrl-C stops it before the next step and undoes what was

@@ -82,6 +82,8 @@ pub mod diag;
 pub mod diskio;
 // How a process is scheduled and limited (nice, policy, I/O class, affinity, OOM, limits).
 pub mod sched;
+// What is wrong right now, worst first: errors, saturation, utilization.
+pub mod troubleshoot;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
 pub mod tuning;
 // Kernel modules: loaded, loadable, and the configuration that decides it.
@@ -92,8 +94,12 @@ pub mod net;
 pub mod packages;
 // What the dynamic linker loads besides a program's own libraries.
 pub mod preload;
+// The system's tools, core libraries and PAM modules checked against their packages.
+pub mod pkgverify;
 // /proc readers: CPU, memory, load, processes.
 pub mod proc;
+// The rootkit scan: cross-views of processes, sockets, eBPF, ftrace, files and taint.
+pub mod rootscan;
 // Everything that starts automatically, and how to change it.
 pub mod startup;
 // Block devices, mounts and disk usage.

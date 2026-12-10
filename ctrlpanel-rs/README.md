@@ -34,11 +34,12 @@ terminal escape sequences before it is drawn.
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
-| 0 | Security | 137 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
+| 0 | Security | 145 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
+| ! | Troubleshoot | what is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups, oopses, memory errors, failed units with why, full or read-only file systems), then saturation (memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU throttling, file and thread limits), each with why it matters and where to look next; Right now: the USE grid (utilization, saturation, errors per resource) from 3 s of sampling | Enter goes to the view that narrows it down; `i` why; `r` check again |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
 Screenshots of every section are in [screenshots/](screenshots/) (taken in the Ubuntu 26.10 test
@@ -223,7 +224,8 @@ ctrlpanel pkg repo on|off ID                turn one on or off; a third-party on
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
 ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
 ctrlpanel ca trust|untrust FILE             the system CA trust store
-ctrlpanel mac [bool|mode|profile ...]       SELinux booleans and mode, AppArmor profiles
+ctrlpanel mac [bool|mode|profile|new-profile|port|fcontext|permissive|module|lsm ...]
+                                             SELinux, AppArmor and the LSM order
 ctrlpanel swap add PATH SIZE; lv grow VG/LV SIZE   a swap file; grow a logical volume
 ctrlpanel container [start|stop|restart|policy|rm NAME]   containers and VMs
 ctrlpanel power reboot|poweroff [now|+MIN|HH:MM] [MESSAGE]; power cancel
@@ -265,9 +267,17 @@ ctrlpanel fw delete N
 ctrlpanel preload [--json]                  preload libraries and LD_PRELOAD/LD_AUDIT in settings and
                                             running programs; hidden processes (exit 2 on an alert)
 ctrlpanel preload off                       turn /etc/ld.so.preload off
+ctrlpanel scan [deep] [--json]              the rootkit scan (deep: every PID and port probed, the system's
+                                            tools, libraries and PAM modules verified; exit 2 on an alert)
 ctrlpanel modules [--all] [--json]          autoload helper, modprobe.d commands, hidden modules, files
                                             depmod doesn't know, what could load (exit 2 on an alert)
-ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that
+ctrlpanel modules block|unblock MODULE...   stop modules from loading, or undo that
+ctrlpanel modules load|unload MODULE...     load or unload now; unloading takes the modules that hold
+                                            them first, and refuses one held by a device, a mount or a
+                                            program, or with network interfaces of its kind
+ctrlpanel modules tree MODULE [--json]      what a module requires and what uses it, as trees
+ctrlpanel modules add MODULE [K=V...] [--now] [--boot]
+                                            load a module now and/or at every boot, with parameters
 ctrlpanel completions bash|zsh|fish         print the shell completion script
 ctrlpanel manpage                           print the manual page (ctrlpanel manpage | man -l -)
 
@@ -381,8 +391,8 @@ a device plugged in later may need the module; the KIND column says what a modul
 driver, filesystem, graphics, storage, firewall...); `b`/`u` block or unblock, `x` unloads. A
 module ships with Linux when the kernel did not taint it out-of-tree (`O`: the loader sets it
 on any module without the intree mark that kbuild gives everything built inside the kernel
-tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Preload: `o` turns
-`/etc/ld.so.preload` off. In an app's Processes view: its process tree (every process in its units'
+tree) and no non-kernel package owns its file, wherever the file sits; in Could load `l` loads one now; in Could load: `b`/`u` block or unblock the selected module; in Rootkit scan: `o` turns
+`/etc/ld.so.preload` off, `S` runs the deep scan, `c` shows what was checked. In an app's Processes view: its process tree (every process in its units'
 cgroups) with CPU, memory, threads, storage reads and writes per second, open files and sockets,
 live; Enter opens the process popup (as in Processes); `x` `K` `H` `z` signal it, `p` its priority. Kernel › Modules also shows when each module's file
 arrived on disk (its change time) and when its package was installed, and flags a packaged file
@@ -410,8 +420,16 @@ Volumes and swap: `P` a physical volume from an empty device, `g` a volume group
 for one, `l` a logical volume, `x` removes a logical volume nothing uses (after its name is
 typed: one-way), an empty group or an unused physical volume. In Packages, `l` installs a
 package file. In Startup › Scheduled, a new job can run once at a date and time. In Security ›
-Access control, `P` shows SELinux's port labels: `n` labels a port for a type, `x` removes a
-local label.
+Access control, SELinux has pages for its booleans (`B`), port labels (`P`: `n` labels a port,
+`x` removes a local label), file contexts (`F`: `n` adds a local rule, `e` changes its type, `x`
+removes it, each relabelling the files with `restorecon`), permissive domains (`D`: `n`, `x`),
+policy modules (`M`: Enter enables or disables, `i` installs a .cil or .pp at priority 400, `x`
+removes a local one after saving it for the rollback) and the LSMs (`L`). AppArmor's profiles
+take `c` complain, `e` enforce, `d` disable or enable, `E` edit the profile (checked with
+`apparmor_parser -Q`, then loaded), `o` its `local/` overrides, `n` a new profile in complain
+mode and `x` removes one ctrlpanel made. The LSMs page shows the active security modules and the
+kernel's built-in order; Enter sets `lsm=` (refusing an order that drops the SELinux or
+AppArmor in use) and `x` removes it.
 A process opens the same popup wherever it is listed (Processes' three tabs, Network › Traffic
 and Processes, an app's Processes; Enter or a double click): its signs, network use, chain of
 parents, storage I/O, internals, scheduling and limits and raw /proc files, with one set of
@@ -611,9 +629,36 @@ firewall's default policy (deny by default for incoming traffic, as NIST SP 800-
 and one rollback undoes the whole set. Where nothing filters incoming traffic yet, the preview
 says the rules change nothing until the firewall is on (`s` in Firewall).
 
+## Troubleshooting
+
+The Troubleshoot section (`!`), and `ctrlpanel troubleshoot`, answer "what is wrong right now"
+in the order two field guides give: errors first, then saturation, then utilization (Brendan
+Gregg's [USE method](https://www.brendangregg.com/usemethod.html) and Netflix's [Linux
+Performance Analysis in 60,000
+Milliseconds](https://netflixtechblog.com/linux-performance-analysis-in-60-000-milliseconds-accc10403c55)):
+errors and saturation are quick to interpret, utilization needs context. Each finding says why
+it matters and points at the view that narrows it down; Enter goes there.
+
+| Resource | Read from | Finding when |
+|---|---|---|
+| CPU | /proc/stat (procs_running sampled each second, per-CPU time), /proc/pressure/cpu | more runnable tasks than twice the CPUs; kernel time over 20%; steal over 10%; one CPU pegged while the rest idle; cpu some avg10 over 40% |
+| Memory | /proc/pressure/memory, /proc/vmstat, /proc/meminfo | memory full avg10 over 10% (critical at 60%, systemd-oomd's default kill point); swapping now (information on zram); OOM kills; under 10% available; swap over 90% used |
+| File systems | statvfs, /proc/self/mounts, /etc/fstab, the kernel log | over 90% of space or inodes on a writable disk file system; one fstab mounts read-write that is read-only, or one the kernel remounted read-only |
+| Disks | /proc/diskstats, /proc/pressure/io, the kernel log | over 60% busy or more than one request queued (with latency); io full avg10 over 10%; I/O errors; hung tasks |
+| Network | /proc/net/dev, /proc/net/snmp, /proc/net/netstat, conntrack | interface errors (drops as information); over 1% of TCP segments retransmitted; listen-queue overflows; UDP receive-buffer drops; conntrack over 80% |
+| Processes | /proc/sys/fs/file-nr, each process's fds against its "Max open files", threads against pid_max and threads-max, zombies by parent | over 80% of a limit; 20 or more zombies under one parent |
+| Services | `systemctl --failed` with Result=, cgroup v2 memory.events, pids.events, cpu.stat | a failed unit (with what its result means: oom-kill, core-dump, start-limit-hit...); an OOM kill in a service's cgroup; fork refused at TasksMax=; throttled in over 10% of CPU periods by CPUQuota= |
+| Kernel, hardware | /sys/kernel/oops_count, taint (D, L, M, W), EDAC, HardwareCorrupted, /sys/fs/pstore, the kernel log | oopses, lockups, machine checks, corrected and uncorrectable memory errors, crash records from before the last boot |
+| Time | adjtimex(2) | not synchronized after 15 minutes up |
+
+Rules of thumb that no source gives (most percentages above) say so in the finding. Without PSI
+(RHEL 8 and later build it in but leave it off) there is an Info finding pointing at `psi=1`.
+In a container, /proc shows much of the host's memory, CPU and pressure, and the kernel's
+checks belong to the host; the section says what it left out.
+
 ## Loader hijacks and kernel modules
 
-Kernel › Preload, and `ctrlpanel preload`, list everything that makes the dynamic linker load
+Kernel › Rootkit scan, and `ctrlpanel preload`, list everything that makes the dynamic linker load
 extra code: `/etc/ld.so.preload` (read the way glibc reads it: `#` comments, colons or whitespace
 between names), `LD_PRELOAD`, `LD_AUDIT` and `LD_LIBRARY_PATH` in `/etc/environment`, pam_env,
 shell startup files, systemd units, drop-ins, `EnvironmentFile=` files, systemd's manager
@@ -627,6 +672,31 @@ A library that hooks libc can hide itself from any program that reads through li
 included. So `/etc/ld.so.preload`, ctrlpanel's own memory map and the `/proc` listing are also
 read with direct system calls (inline `syscall` on x86-64 and arm64) and compared: a process
 missing from libc's listing, or a preloaded library in ctrlpanel itself, is reported.
+
+A kernel or eBPF rootkit filters what the kernel reports through one path and usually not
+another, so the same tab, and `ctrlpanel scan`, compare two views of each thing and report the
+difference. Each check follows a family seen in the wild:
+
+| Check | The two views | Shows | Reference |
+|---|---|---|---|
+| Mounts over /proc/PID | mountinfo | a process hidden by a bind mount | ATT&CK T1564.013 |
+| Hidden sockets | `/proc/net` (read directly) vs netlink (`ss`) | tcp4_seq_show hooks: Reptile, Syslogk, LinkPro | AhnLab, Avast, Synacktiv |
+| Packet filters | `ss -0pb` | BPFDoor's magic-packet filter (0x7255, 0x5293, 0x39393939) | Trend Micro; ATT&CK T1205.002 |
+| eBPF | `bpf(BPF_PROG_GET_NEXT_ID)` vs each process's bpf-prog descriptors in fdinfo; map names; pins; the bpf_probe_write_user warning | LinkPro hiding its programs | Synacktiv; Elastic |
+| ftrace hooks | `enabled_functions`: an IPMODIFY callback on a system call, filldir, seq_show or vfs function | PUMAKIT, KoviD, Caraxes | ftrace.rst; Elastic |
+| Known files | stat() vs the directory's listing, for paths the reports name | Reptile, Symbiote, BPFDoor, Syslogk, Mélofée, PUMAKIT, LinkPro, Skidmap, Diamorphine | the vendors' reports |
+| Directory link counts | st_nlink − 2 vs the subdirectories getdents64 shows (ext4, XFS, tmpfs) | names hidden by filldir hooks | ATT&CK T1564.001 |
+| Kernel taint | `/proc/sys/kernel/tainted`; modules named in taint messages, missing now | force-loaded and hidden modules | tainted-kernels.rst |
+| Immutable files | FS_IOC_GETFLAGS on cron, keys, startup files | locked persistence | ATT&CK T1222.002 |
+| Under kthreadd | a user process whose parent is PID 2 | PUMAKIT's commands | Elastic |
+| Hidden processes (deep) | kill(0) and getpriority over every PID vs the /proc listing, threads mapped to their process | Diamorphine, PUMAKIT, KoviD | unhide(8) |
+| Hidden ports (deep) | bind() on every TCP and UDP port vs `/proc/net` | sockets hidden from both | unhide-tcp(8) |
+| Packages (deep) | ls, ps, ss, sshd, login, sudo, kmod and 40 more, libc, ld.so, libkeyutils, liblzma and other core libraries, every PAM module, against dpkg --verify, rpm -V or pacman -Qkk | trojaned tools (Skidmap), libraries (Ebury), PAM modules | ATT&CK T1554, T1556.003 |
+
+`S` in the tab runs the deep scan. The quick checks are also Security checks (`rk-*`). A clean
+scan is evidence, not proof: a rootkit that hooks both views agrees with itself, and KoviD resets
+the taint flags. Nothing in the scan runs or loads anything; the bind probe holds each port for
+an instant.
 
 Kernel › Could load, and `ctrlpanel modules`, show what decides module loading: the autoload
 helper the kernel runs as root (`kernel.modprobe`; anything but modprobe is an alert),
@@ -820,8 +890,8 @@ Details that matter:
   hide itself from any program that reads through libc, this one included, so
   `/etc/ld.so.preload`, this program's own memory map and the `/proc` listing are also read
   with direct system calls and compared. A kernel rootkit that removes itself from both
-  `/proc/modules` and `/sys/module` (Diamorphine does) is only visible through the taint flag it
-  leaves; one that hooks system calls can hide from all of this, which is why the checks say
+  `/proc/modules` and `/sys/module` (KoviD does; Diamorphine leaves its sysfs entry, which the
+  module check catches) is only visible through the taint flag it leaves; one that hooks system calls can hide from all of this, which is why the checks say
   what they compare rather than "clean".
 
 
@@ -1047,8 +1117,16 @@ Details that matter:
 | `sudo-ld-env` | sudo doesn't pass LD_PRELOAD to the commands it runs | high | guidance |  |  |  |  |  | sudoers(5) env_keep, setenv, SETENV; ATT&CK T1574.006, T1548.003 |
 | `ld-search-path` | Only root can add libraries to the search path | medium | guidance |  |  |  |  |  | ldconfig(8); ATT&CK T1574.006; Elastic rule Dynamic Linker Modification (ld.so.conf) |
 | `hidden-processes` | No processes hidden from /proc listings | high | guidance |  |  |  |  |  | ATT&CK T1014, T1574.006 (libprocesshider used by TeamTNT) |
+| `rk-proc-mounts` | Nothing is mounted over a process's /proc directory | high | guidance |  |  |  |  |  | ATT&CK T1564.013; proc(5) |
+| `rk-hidden-sockets` | /proc/net and netlink agree on the open sockets | high | guidance |  |  |  |  |  | ATT&CK T1014; AhnLab ASEC (Reptile); Avast (Syslogk); Synacktiv (LinkPro) |
+| `rk-packet-filters` | No packet socket waits for a magic packet | high | guidance |  |  |  |  |  | ATT&CK T1205.002; Trend Micro (BPFDoor filters, 2023); Sandfly; Elastic Security Labs |
+| `rk-ebpf` | No eBPF program hides from the kernel's list | high | guidance |  |  |  |  |  | ATT&CK T1014; Synacktiv (LinkPro); Elastic Security Labs; include/uapi/linux/bpf.h |
+| `rk-ftrace` | No ftrace hook can redirect a system call or listing function | high | guidance |  |  |  |  |  | ATT&CK T1014; Documentation/trace/ftrace.rst; Elastic Security Labs (PUMAKIT) |
+| `rk-known-files` | No files of known Linux rootkits, no hidden directory entries | high | guidance |  |  |  |  |  | ATT&CK T1014, T1564.001; the vendors' reports cited in sys::rootscan |
+| `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
+| `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 
-137 checks.
+145 checks.
 
 ## Clean-up tasks
 
@@ -1176,13 +1254,31 @@ interfaces come from sysfs and getifaddrs.
     the file. Desktop entries (including a planted symlink in a home directory), cron.daily via
     `run-parts --test`, modules-load.d, lingering, `--global` user units, the default target and
     GRUB files with a stand-in `update-grub` are checked the same way.
+  - `tests/e2e/e2e-modules.sh`: kernel modules on a real kernel (Debian 12 in QEMU, since the
+    containers share a kernel without modules): 44 checks, then 5 after a reboot. The trees come
+    from modinfo and sysfs; unloading udp_tunnel unloads vxlan and wireguard first and the
+    rollback loads all three again; a program holding /dev/net/tun refuses unloading tun. It
+    found that a wireguard interface holds no reference to its module (refcnt stays 0), so
+    unloading wireguard would have deleted the interface for good: a module with network
+    interfaces of its link kind (resolved through modules.alias's rtnl-link- aliases) is now
+    refused, and counts as in use rather than idle. It also found that systemd's own
+    /usr/lib/modprobe.d/systemd.conf sets `options dummy numdummies=0`, which beat ctrlpanel's
+    options at boot (modprobe passes every options line and the kernel keeps the last value):
+    ctrlpanel's options file is now named to be read last, and the preview says which file it
+    overrides; after the reboot dummy came up with its three interfaces. `modules_ui.py` drives
+    the same in the panel (9 checks).
   - `tests/e2e/e2e-preload.sh`: 24 checks. With inert artifacts planted (a copy of libz preloaded
     into a sleeping process from /dev/shm, an executable memfd mapping, settings that name
     libraries that don't exist), `ctrlpanel preload` finds each one, says the preloaded copy was
     really loaded, exits 2, and the audit fails the right checks. With libz in
     /etc/ld.so.preload, ctrlpanel also finds it in its own memory map (the name is a symlink to
     the mapped file). `preload off` and its rollback work, and as nobody it says what it couldn't
-    read. AlmaLinux 9 and 10: 22 (no sudo in those images).
+    read. AlmaLinux 9 and 10: 22 (no sudo in those images). It also ran on Debian 12, Ubuntu
+    22.04, Fedora 41, AlmaLinux 9.9 (with sudo installed) and Arch, 26 checks each. Docker mounts
+    /dev/shm noexec, where ld.so refuses a preload ("cannot be preloaded (failed to map segment
+    from shared object): ignored") but leaves the file's first segment mapped read-only: ctrlpanel
+    called that "loaded", and now counts only a mapping of the library's code, reporting such an
+    attempt as an alert that wasn't loaded. `e2e-interrupt.py` passed 28 on the same five.
   - `tests/e2e/e2e-apps.sh`: 31 checks with nginx and HAProxy installed. Discovery (nginx's files
     come from nginx-common; socket-activated sshd is "on demand"; a oneshot unit an administrator
     wrote is an app of its own; plumbing is left out), ports from the units' cgroups, the

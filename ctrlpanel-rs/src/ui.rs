@@ -649,13 +649,39 @@ pub struct TableView {
     /// The widest text of each column over the visible rows, worked out once per change of the
     /// rows or the filter (`None` after one) rather than on every frame.
     widest: Option<Vec<usize>>,
+    /// Space marks rows (by key) for an action on all of them at once; only where the view
+    /// turned it on (`multi`), so a mark always has an action that uses it.
+    pub multi: bool,
+    /// The marked rows' keys.
+    pub marked: std::collections::BTreeSet<String>,
 }
 
 impl TableView {
+    /// Mark or unmark the selected row, then move down to the next one.
+    pub fn toggle_mark(&mut self) {
+        let Some(k) = self.selected().map(|r| r.key.clone()) else { return };
+        if !self.marked.remove(&k) {
+            self.marked.insert(k);
+        }
+        self.move_by(1);
+    }
+
+    /// The rows an action applies to: the marked ones (in the table's order), or else the
+    /// selected one.
+    pub fn picked(&self) -> Vec<String> {
+        if self.marked.is_empty() {
+            return self.selected().map(|r| vec![r.key.clone()]).unwrap_or_default();
+        }
+        self.rows.iter().filter(|r| self.marked.contains(&r.key)).map(|r| r.key.clone()).collect()
+    }
+
     /// Replace the rows, keeping the selection on the same key when it still exists.
     pub fn set_rows(&mut self, rows: Vec<TRow>) {
         let key = self.selected().map(|r| r.key.clone());
         self.rows = rows;
+        // a mark on a row that is gone goes with it
+        let keys: std::collections::BTreeSet<&String> = self.rows.iter().map(|r| &r.key).collect();
+        self.marked.retain(|k| keys.contains(k));
         self.refilter();
         let idx = key.and_then(|k| self.visible.iter().position(|&i| self.rows[i].key == k));
         // Nothing visible: no selection. The same key is visible: select it again. Its row is gone:
@@ -815,6 +841,7 @@ impl TableView {
             KeyCode::PageUp => self.move_by(-page),
             KeyCode::Home | KeyCode::Char('g') => self.state.select((!self.visible.is_empty()).then_some(0)),
             KeyCode::End | KeyCode::Char('G') => self.select_last(),
+            KeyCode::Char(' ') if self.multi => self.toggle_mark(),
             _ => return false,
         }
         true
@@ -829,6 +856,9 @@ impl TableView {
             t.push_str(&format!(" · {} of {}", self.visible.len(), self.rows.len()));
         } else {
             t.push_str(&format!(" · {}", self.rows.len()));
+        }
+        if !self.marked.is_empty() {
+            t.push_str(&format!(" · {} marked", self.marked.len()));
         }
         self.headers = header.iter().map(|h| h.to_string()).collect();
         // The area minus its two borders and the header row.
@@ -858,8 +888,11 @@ impl TableView {
             .map(|(j, &i)| {
                 let n = off + j;
                 let r = &self.rows[i];
+                let marked = self.marked.contains(&r.key);
                 Row::new(cols.iter().map(|&(c, _)| {
-                    let cell = Cell::from(r.cells.get(c).map_or("", String::as_str));
+                    let text = r.cells.get(c).map_or("", String::as_str);
+                    // a marked row: a check mark before its first cell
+                    let cell = if marked && c == 0 { Cell::from(format!("✓ {text}")) } else { Cell::from(text) };
                     match r.colors.get(c).copied().flatten() {
                         Some(col) => cell.style(fg(col)),
                         None => cell,
