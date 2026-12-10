@@ -452,13 +452,21 @@ The repository catalog: the distribution's own repositories (Debian's and Ubuntu
 and pockets and source packages, the repository ids of Fedora, AlmaLinux, Rocky and RHEL, the
 pacman sections of Arch and CachyOS), whether each is on by default, what it holds and what to
 know first, and common third\-party ones (EPEL, RPM Fusion, ELRepo, Docker CE, Microsoft,
-HashiCorp, Google Chrome, PostgreSQL), each with its state here and its source.
+HashiCorp, Google Chrome, PostgreSQL, Node.js, nginx, MariaDB, MySQL, Redis, MongoDB, PHP,
+Grafana, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner,
+Jenkins), each with its state here, its source, and when the key ctrlpanel stored expires.
 .TP
 .BR "pkg repo" " on|off \fIID\fP"
 Turn a catalog repository on or off by the smallest edit. A third\-party repository is added
 with its vendor's signing key, downloaded when the change is previewed and refused unless every
-key in it has the fingerprint the vendor publishes. Repositories the system needs are only
-turned back on.
+key in it has the pinned fingerprint (the vendor's published one, or where a vendor publishes
+none, the one recorded from its key); removing it keeps a key file another repository still
+names. Repositories the system needs are only turned back on.
+.TP
+.BR "pkg repo refresh" " \fIID\fP"
+Download a third\-party repository's signing key again, check it against the same pin, and
+write it if it changed: vendors extend an expiring key with a new self\-signature, which apt
+and dnf only see once the stored copy is replaced.
 .TP
 .B pkg refresh
 Refresh the package metadata

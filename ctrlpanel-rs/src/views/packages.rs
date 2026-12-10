@@ -58,6 +58,9 @@ pub struct Packages {
     repos: Vec<crate::sys::repos::Repo>,
     /// The catalog's entries for this distribution and their states, read when Catalog is shown.
     cat: Vec<(&'static crate::sys::repocat::Known, crate::sys::repocat::State, crate::sys::repocat::Origin)>,
+    /// The keys ctrlpanel stored for the catalog's third-party entries: entry id, key file, when it
+    /// expires.
+    cat_keys: Vec<(&'static str, String, Option<u64>)>,
     /// Packages held at their version, read with the installed list.
     holds: Vec<String>,
     /// The recommended tools for this family: the tool, its package, whether it is here.
@@ -76,6 +79,14 @@ pub struct Packages {
 type Offer = Result<Vec<Ref>, String>;
 
 impl Packages {
+    /// The catalog and the keys ctrlpanel stored for it.
+    fn load_catalog(&mut self, sh: &Shared) {
+        let ctx = Ctx::system(sh.distro.family);
+        self.cat = crate::sys::repocat::catalog(&ctx);
+        let e = crate::sys::repocat::env(&ctx);
+        self.cat_keys = self.cat.iter().flat_map(|(k, _, _)| crate::sys::repocat::keys_here(&ctx, &e, k).into_iter().map(move |(p, x)| (k.id, p, x))).collect();
+    }
+
     /// Refill the table: updates with security ones first, installed packages, or search results
     /// marked when already installed.
     fn rebuild(&mut self) {
@@ -128,15 +139,24 @@ impl Packages {
                     if let State::Partly(w) | State::Unavailable(w) = st {
                         about = format!("{about} ({w})");
                     }
+                    // the earliest expiry of a key ctrlpanel stored for it: flagged within 30 days
+                    let now = crate::util::now_epoch();
+                    let exp = self.cat_keys.iter().filter(|(id, _, _)| *id == k.id).filter_map(|(_, _, x)| *x).min();
+                    let soon = exp.is_some_and(|x| x < now + 30 * 86400);
+                    if let Some(x) = exp {
+                        about = format!("{} {}{}; {about}", if x < now { "key expired" } else { "key expires" }, crate::sys::repocat::day(x), if soon { " (K: refresh)" } else { "" });
+                    }
                     // the description last: a flexible last column may be cut short rather than scroll
                     TRow::new(k.id.to_string(), vec![st.word().to_string(), k.name.to_string(), origin.to_string(), if k.warn.is_empty() { String::new() } else { "!".into() }, about])
                         .color(0, match st {
+                            State::On if soon => YELLOW,
                             State::On => GREEN,
                             State::Partly(_) => YELLOW,
                             _ => DIM,
                         })
                         .color(2, if k.origin == Origin::ThirdParty { YELLOW } else { MUTED })
                         .color(3, YELLOW)
+                        .color(5, if soon { YELLOW } else { FG })
                 })
                 .collect()
         } else if self.sub == SOURCES {
@@ -470,7 +490,15 @@ impl View for Packages {
                 None => Act::None,
             },
             KeyCode::Char('i') | KeyCode::Enter if self.sub == CATALOG => match self.table.selected().and_then(|r| self.cat.iter().find(|(k, _, _)| k.id == r.key)) {
-                Some((k, st, _)) => Act::Detail(k.name.to_string(), catalog_detail(k, st)),
+                Some((k, st, _)) => Act::Detail(k.name.to_string(), catalog_detail(k, st, &self.cat_keys)),
+                None => Act::None,
+            },
+            // a third-party key fetched again (its vendor extended it), checked against the same pin
+            KeyCode::Char('K') if self.sub == CATALOG => match self.table.selected().and_then(|r| self.cat.iter().find(|(k, _, _)| k.id == r.key)) {
+                Some((k, _, _)) => {
+                    let (family, id) = (sh.distro.family, k.id);
+                    Act::Prepare { title: format!("Refresh {}'s signing key", k.name), job: Box::new(move || crate::sys::repocat::refresh_plan(&Ctx::system(family), id, &crate::sys::repocat::fetch)) }
+                }
                 None => Act::None,
             },
             KeyCode::Char('t') if self.sub == SOURCES => match self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| self.repos.get(i)) {
@@ -548,7 +576,7 @@ impl View for Packages {
             self.rebuild();
         }
         if self.sub == CATALOG {
-            self.cat = crate::sys::repocat::catalog(&Ctx::system(sh.distro.family));
+            self.load_catalog(sh);
             self.rebuild();
         }
         self.activate(sh);
@@ -583,7 +611,7 @@ impl View for Packages {
             self.repos = crate::sys::repos::all(sh.distro.family);
         }
         if i == CATALOG {
-            self.cat = crate::sys::repocat::catalog(&Ctx::system(sh.distro.family));
+            self.load_catalog(sh);
         }
         if i == RECOMMENDED {
             self.rec = crate::sys::recommend::status(sh.distro.family);
@@ -614,7 +642,7 @@ impl View for Packages {
             0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find"), ("l", "install a file")],
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
-            CATALOG => vec![("t", "on / off (add / remove)"), ("i", "about it"), ("r", "refresh")],
+            CATALOG => vec![("t", "on / off (add / remove)"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
             FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],
             FLATPAK => vec![("n", "add a remote"), ("Enter", "what a remote offers"), ("i", "install"), ("x", "remove"), ("u", "update all"), ("c", "remove unused runtimes")],
@@ -640,13 +668,13 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
 }
 
 /// The Catalog tab's detail pane for one repository: what it is, its state here, what to know,
 /// how ctrlpanel changes it, and where the facts come from.
-fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::State) -> Vec<Line<'static>> {
+fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::State, keys: &[(&'static str, String, Option<u64>)]) -> Vec<Line<'static>> {
     use crate::sys::repocat::{Ctl, How, State};
     let mut v = vec![Line::from(k.about.to_string()), Line::from("")];
     let state = match st {
@@ -673,9 +701,16 @@ fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::Stat
         Ctl::Info => "ctrlpanel doesn't change it".into(),
         Ctl::Third(t) => match &t.how {
             How::Package { pkg } => format!("the distribution's own signed {pkg} package"),
-            How::Keyed { fingerprints, .. } => format!("the vendor's signing key, downloaded when the change is previewed and refused unless it is {}; then the vendor's repository definition", fingerprints.join(" or ")),
+            How::Keyed { fingerprints, published, .. } => format!(
+                "the vendor's signing key, downloaded when the change is previewed and refused unless it is {} ({}); then the vendor's repository definition",
+                fingerprints.join(" or "),
+                if *published { "the fingerprint the vendor publishes" } else { "the vendor publishes none: recorded from the key its site serves, which signs its repository" }
+            ),
         },
     };
+    for (_, path, exp) in keys.iter().filter(|(id, _, _)| *id == k.id) {
+        v.push(Line::from(format!("Key here: {path}, {}", exp.map_or("doesn't expire".to_string(), |x| format!("expires {} (K fetches the vendor's renewed key)", crate::sys::repocat::day(x))))));
+    }
     v.push(Line::from(""));
     v.push(Line::from(format!("How ctrlpanel changes it: {how}. Every change is previewed and can be rolled back.")));
     v.push(Line::from(""));

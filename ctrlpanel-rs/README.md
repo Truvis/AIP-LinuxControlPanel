@@ -220,7 +220,8 @@ ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or re
 ctrlpanel pkg repos [--json]                the distribution's repositories and common third-party
                                             ones: on by default or not, what each holds, state here
 ctrlpanel pkg repo on|off ID                turn one on or off; a third-party one is added with its
-                                            signing key, refused unless it has the published fingerprint
+                                            signing key, refused unless it has the pinned fingerprint
+ctrlpanel pkg repo refresh ID               fetch a third-party key again when its vendor extends it
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
 ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
 ctrlpanel ca trust|untrust FILE             the system CA trust store
@@ -560,25 +561,39 @@ Packages › Catalog lists the repositories this distribution ships, which of th
 install turns on, what each holds and what to know before turning it on, with its state here,
 then common third-party repositories (`ctrlpanel pkg repos` prints the same). `t` turns one on
 or off by the smallest edit its format allows, `i` shows the details and the page the facts come
-from. Every change is previewed and rolled back byte for byte.
+from, `K` fetches a third-party repository's key again. Every change is previewed and rolled
+back byte for byte.
 
 | Distribution | Its own (default on in bold) | Changed by | Third party |
 |---|---|---|---|
-| Debian | components **main**, contrib, non-free, **non-free-firmware**; pockets **-updates**, **-security**, -backports (priority 100), -proposed-updates (priority 500); **source packages**; debug symbols (shown) | the component or suite in every archive entry (one-line or deb822, any mirror); a pocket's own entries commented out or `Enabled: no`, never deleted | Microsoft, HashiCorp (trixie), Google Chrome, PostgreSQL (PGDG); Docker shown only |
-| Ubuntu (and ID_LIKE=ubuntu) | **main**, **restricted**, **universe**, **multiverse**; **-updates**, **-security**, **-backports**, -proposed; source packages; Ubuntu Pro ESM, ddebs and the retired Partner archive (shown) | the same; components spread over lines of their own (22.04's sources.list) are read and changed per suite | the same |
-| Fedora | **fedora**, **updates**, updates-testing, **fedora-cisco-openh264**, updates-archive; Fedora's third-party set (google-chrome, PyCharm, NVIDIA driver, Steam) | `enabled=` in the `.repo` file, or in dnf5's override where `dnf config-manager setopt` set it | RPM Fusion free and nonfree, Docker CE, Microsoft, HashiCorp |
-| AlmaLinux, Rocky | **baseos**, **appstream**, **extras**, crb (**on in AlmaLinux 10**), highavailability, resilientstorage (9), rt, nfv, sap, saphana, plus; Rocky's security and devel | `enabled=` | EPEL (the distribution's epel-release, CRB first), RPM Fusion (EPEL first), ELRepo, Microsoft, HashiCorp |
-| RHEL | **BaseOS**, **AppStream**, CodeReady Linux Builder, High Availability, Resilient Storage (9), Real Time | `subscription-manager repos` (it rewrites redhat.repo) | EPEL (CodeReady Linux Builder first), RPM Fusion, ELRepo, Docker CE, Microsoft, HashiCorp |
+| Debian | components **main**, contrib, non-free, **non-free-firmware**; pockets **-updates**, **-security**, -backports (priority 100), -proposed-updates (priority 500); **source packages**; debug symbols (shown) | the component or suite in every archive entry (one-line or deb822, any mirror); a pocket's own entries commented out or `Enabled: no`, never deleted | Docker CE, Microsoft, HashiCorp, Google Chrome, PostgreSQL (PGDG), Node.js 24 and 26 (NodeSource), nginx.org, MariaDB 11.8, MySQL 8.4, Redis, MongoDB 9.0 (trixie), PHP (deb.sury.org), Grafana, Elastic 9.x, Zabbix 7.0, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes v1.37, GitLab Runner, Jenkins |
+| Ubuntu (and ID_LIKE=ubuntu) | **main**, **restricted**, **universe**, **multiverse**; **-updates**, **-security**, **-backports**, -proposed; source packages; Ubuntu Pro ESM, ddebs and the retired Partner archive (shown) | the same; components spread over lines of their own (22.04's sources.list) are read and changed per suite | the same, with PHP from the ondrej/php PPA |
+| Fedora | **fedora**, **updates**, updates-testing, **fedora-cisco-openh264**, updates-archive; Fedora's third-party set (google-chrome, PyCharm, NVIDIA driver, Steam) | `enabled=` in the `.repo` file, or in dnf5's override where `dnf config-manager setopt` set it | RPM Fusion free and nonfree, Docker CE, Microsoft, HashiCorp, PostgreSQL 18 (PGDG), Node.js, Grafana, Elastic, Falco, Tailscale, Kubernetes, Jenkins |
+| AlmaLinux, Rocky | **baseos**, **appstream**, **extras**, crb (**on in AlmaLinux 10**; powertools in the 8 releases), highavailability, resilientstorage (9), rt, nfv, sap, saphana, plus; Rocky's security and devel | `enabled=` | EPEL (the distribution's epel-release, CRB or PowerTools first), RPM Fusion (EPEL first), ELRepo, Microsoft, HashiCorp, and the databases, servers and tools listed for RHEL |
+| RHEL | **BaseOS**, **AppStream**, CodeReady Linux Builder, High Availability, Resilient Storage (9), Real Time | `subscription-manager repos` (it rewrites redhat.repo) | EPEL (CodeReady Linux Builder first), RPM Fusion, ELRepo, Docker CE, Microsoft, HashiCorp, PostgreSQL 18, Node.js, nginx.org, MariaDB, MySQL, Redis, MongoDB, PHP (Remi's safe repository, EPEL first), Grafana, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner, Jenkins |
 | Arch, CachyOS | **core**, **extra**, multilib, core-testing and extra-testing (together), multilib-testing, gnome-unstable, kde-unstable; staging (never turned on); CachyOS's tiers (shown) | the section and its directives commented in or out, added above the repositories it tests when missing; then `pacman -Syu` | Chaotic-AUR shown only |
 
 A third-party repository is added with its vendor's signing key, downloaded when the change is
-previewed: every primary key in the file must have a fingerprint the vendor publishes (pinned in
-`src/sys/repocat.rs`, each cited), or nothing is written, so a key swapped on the server or one
-appended to the file is refused (apt trusts every key in a `Signed-By` file). The repository
-file follows the vendor's own definition and points at that key alone (`Signed-By`, `gpgkey=`).
-Where a vendor publishes no fingerprint (Docker's apt key, Chaotic-AUR's), the entry is shown
-with that reason and not offered. Repositories the system needs (Debian's and Ubuntu's main,
-Fedora's fedora and updates, BaseOS, AppStream, core, extra) can be turned back on, never off.
+previewed: every primary key in the file must have a pinned fingerprint (in `src/sys/repocat.rs`),
+or nothing is written, so a key swapped on the server or one appended to the file is refused
+(apt trusts every key in a `Signed-By` file). Where the vendor publishes its fingerprint the pin
+is that one, cited at the entry; where it doesn't (Docker's apt key, NodeSource, Grafana,
+Kubernetes and others), the pin was recorded from the key the vendor's own site serves over
+HTTPS, after checking that it signs the repository's metadata, and the preview says which kind
+it is. That trusts what the vendor's instructions trust, once, and keeps a later substitution
+out. The repository file follows the vendor's own definition (`src/sys/repovendor.rs`, with the
+releases each vendor builds for) and points at that key alone (`Signed-By`, `gpgkey=`), with the
+vendor's apt pin where its instructions add one (NodeSource, nginx.org). Entries that provide
+the same packages can't be on together (MariaDB and MySQL, two Node.js versions); EPEL on the
+8 releases turns PowerTools on first, and PostgreSQL and MySQL there turn the distribution's
+module off first (reset on removal). Removing an entry keeps a key file another repository's
+entry still names (Microsoft's key, shared by its repositories). Some vendors' keys carry an
+expiry date (Kubernetes, MySQL, Grafana, Wazuh, Jenkins and others) that the vendor extends with
+a new self-signature: the catalog shows when each stored key expires, and `K` (or `ctrlpanel pkg
+repo refresh ID`) downloads it again, checks it against the same pin and writes it if it changed.
+A replacement key with a new fingerprint is refused until ctrlpanel's pin is updated, by design. Chaotic-AUR, which publishes only a key ID, is shown and not
+offered. Repositories the system needs (Debian's and Ubuntu's main, Fedora's fedora and updates,
+BaseOS, AppStream, core, extra) can be turned back on, never off.
 
 Packages › Flatpak lists the remotes (with their installation, and whether they are unsigned or
 disabled), then the installed apps and runtimes. `n` adds a remote to the system-wide
@@ -1378,6 +1393,24 @@ interfaces come from sysfs and getifaddrs.
     size"), failing `apt-get update` with nothing of ctrlpanel's at fault: the test reads apt's
     errors for what each step proves (no signature error, the pocket or the Sources indexes there)
     and prints them when it fails.
+  - The repository catalog again after adding 21 vendors (2026-12-10), with `e2e-repos.sh` in
+    containers of Debian 12 (205 checks) and 13 (212), Ubuntu 22.04 (207), 24.04 (207) and 26.04
+    (190), Fedora 41 (86) and 44 (118), AlmaLinux 8 (215), 9 (211) and 10 (200), Rocky 8 (215),
+    CentOS Stream 9 (176) and Arch (11): every third-party repository offered on each release was
+    added, read by apt (its signed Release, then listed by `apt-cache policy`) or by dnf (every
+    section, and its smallest package verified by `rpmkeys -K` against only the key ctrlpanel
+    wrote), its key refreshed, removed, and the removal and the addition rolled back, the files
+    byte for byte as before. `repo_urls.py` fetched the 334 URLs (keys, Release files, repomd,
+    metalinks, mirror lists) the catalog would use on every release and CPU it offers: 1959 checks.
+    The runs found: Debian 13's sqv refused the armored copy of a binary vendor key (Zabbix,
+    deb.sury.org, Tailscale) because its base64 had no padding; MySQL's apt repository has no
+    arm64 build, PGDG has none for Fedora 43 or aarch64, ELRepo none for el8 aarch64; AlmaLinux
+    10's `epel-release` can be its own x86-64-v2 rebuild at epel.repo.almalinux.org, which the
+    catalog didn't recognise as EPEL; the ondrej/php PPA's 26.04 suite is signed but empty. All
+    fixed. On AlmaLinux 8 and Rocky 8, PostgreSQL's repository turned the postgresql module off
+    and dnf then offered postgresql18-server; removing it reset the module. `repos_ui.py` (9
+    checks) drove Packages › Catalog: the key's expiry in the row and in `i`, `K` refreshing a
+    stale key, `t` removing the entry.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on

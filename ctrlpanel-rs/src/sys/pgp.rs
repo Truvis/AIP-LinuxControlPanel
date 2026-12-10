@@ -35,6 +35,97 @@ pub fn primary_fingerprints(data: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Each primary key in `data` with when it expires (seconds since 1970), or None when it doesn't:
+/// the key's creation time plus the Key Expiration Time (RFC 9580 5.2.3.13) of its most recent
+/// self-signature (a certification of one of its user IDs, or a direct-key signature), as apt and
+/// rpm read it. A vendor that extends its key's life publishes a new self-signature, so the copy
+/// on disk goes stale while the vendor's doesn't. Subkeys' own expiry isn't read.
+pub fn expiries(data: &[u8]) -> Result<Vec<(String, Option<u64>)>, String> {
+    let bin = if armored(data) { dearmor(data)? } else { data.to_vec() };
+    // (fingerprint, created, the newest self-signature: (made, its expiry offset))
+    type Key = (String, u64, Option<(u64, u64)>);
+    let mut keys: Vec<Key> = Vec::new();
+    let mut i = 0;
+    let mut in_subkey = false;
+    while i < bin.len() {
+        let (tag, body, next) = packet(&bin, i)?;
+        match tag {
+            6 => {
+                let created = body.get(1..5).map_or(0, |b| b.iter().fold(0u64, |a, x| (a << 8) | u64::from(*x)));
+                keys.push((fingerprint(body)?, created, None));
+                in_subkey = false;
+            }
+            14 => in_subkey = true,
+            2 if !in_subkey => {
+                if let Some((fpr, _, newest)) = keys.last_mut()
+                    && let Some(s) = self_signature(body, fpr)
+                    && newest.is_none_or(|(made, _)| s.0 >= made)
+                {
+                    *newest = Some(s);
+                }
+            }
+            _ => {}
+        }
+        i = next;
+    }
+    if keys.is_empty() {
+        return Err("there is no OpenPGP public key in it".into());
+    }
+    Ok(keys.into_iter().map(|(f, created, s)| (f, s.and_then(|(_, off)| (off > 0).then_some(created + off)))).collect())
+}
+
+/// A version 4 or 6 self-signature over a user ID or the key itself (types 0x10-0x13, 0x1F) by
+/// the key with fingerprint `fpr`: when it was made and its Key Expiration Time (0: never).
+/// Subpackets per RFC 9580 5.2.3.7; the expiry counts only in the hashed area.
+fn self_signature(b: &[u8], fpr: &str) -> Option<(u64, u64)> {
+    let ver = *b.first()?;
+    let kind = *b.get(1)?;
+    if !matches!(kind, 0x10..=0x13 | 0x1f) {
+        return None;
+    }
+    let be = |s: &[u8]| s.iter().fold(0u64, |a, x| (a << 8) | u64::from(*x));
+    let n = match ver {
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    let hl = usize::try_from(be(b.get(4..4 + n)?)).ok()?;
+    let hashed = b.get(4 + n..4 + n + hl)?;
+    let ul_at = 4 + n + hl;
+    let ul = usize::try_from(be(b.get(ul_at..ul_at + n)?)).ok()?;
+    let unhashed = b.get(ul_at + n..ul_at + n + ul)?;
+    let (mut made, mut expiry, mut issuer_ok) = (0u64, 0u64, None::<bool>);
+    for (area, is_hashed) in [(hashed, true), (unhashed, false)] {
+        let mut j = 0;
+        while j < area.len() {
+            let o1 = usize::from(area[j]);
+            let (len, start) = match o1 {
+                0..=191 => (o1, j + 1),
+                192..=254 => (((o1 - 192) << 8) + usize::from(*area.get(j + 1)?) + 192, j + 2),
+                _ => (usize::try_from(be(area.get(j + 1..j + 5)?)).ok()?, j + 5),
+            };
+            let sub = area.get(start..start + len)?;
+            let (t, v) = (sub.first()? & 0x7f, &sub[1..]);
+            match t {
+                2 if is_hashed && v.len() == 4 => made = be(v),
+                9 if is_hashed && v.len() == 4 => expiry = be(v),
+                // issuer key ID: the low 64 bits of a v4 fingerprint, the high 64 of a v6 one
+                16 if v.len() == 8 => {
+                    let id: String = v.iter().map(|x| format!("{x:02X}")).collect();
+                    issuer_ok = Some(issuer_ok.unwrap_or(false) || fpr.ends_with(&id) || fpr.starts_with(&id));
+                }
+                33 if v.len() > 1 => {
+                    let f: String = v[1..].iter().map(|x| format!("{x:02X}")).collect();
+                    issuer_ok = Some(issuer_ok.unwrap_or(false) || f == fpr);
+                }
+                _ => {}
+            }
+            j = start + len;
+        }
+    }
+    (issuer_ok != Some(false)).then_some((made, expiry))
+}
+
 /// The fingerprints in `data` if every primary key there is one of `pinned` (spaces and case
 /// ignored), else why not.
 pub fn check_pinned(data: &[u8], pinned: &[&str]) -> Result<Vec<String>, String> {
@@ -251,6 +342,83 @@ I8kWVkXU6vFOi+HWvv/ira7ofJu16NnoUkhclkUrk0mXubZvyl4GBg==
         assert!(e.contains("4BF1 5241 4B30 2731 9E18  14E8") || e.contains("4BF1 5241 4B30 2731 9E18 14E8"), "{e}");
         assert!(check_pinned(both.as_bytes(), &[ONE_FPR, TWO_FPR]).is_ok());
         assert!(check_pinned(TWO.as_bytes(), &[ONE_FPR]).is_err());
+    }
+
+    // One ed25519 key generated with GnuPG 2.4.4 to expire 2027-01-01, exported, its expiry
+    // moved to 2030-06-01 (`gpg --quick-set-expire`), exported, then set to never, exported:
+    // `gpg --with-colons` printed the creation and expiry times used here.
+    const THREE_2027: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaxoXDxYJKwYBBAHaRw8BAQdApmhr3DTdLoceik8Jo/OA4Y2rotLKNK0oz+am
+vlo7MRa0IlRlc3QgVGhyZWUgPHRocmVlQGV4YW1wbGUuaW52YWxpZD6ImQQTFgoA
+QRYhBH8UCKcKJkHBJQSBc+3rPjpwFH0dBQJrGhcPAhsDBQkAHNVxBQsJCAcCAiIC
+BhUKCQgLAgQWAgMBAh4HAheAAAoJEO3rPjpwFH0dWCsBAJANGmr3QUgF4GbWb1bv
+1Xa1+4YykuLbmc/1N+G+zwHjAP9/EZ/s0A+HEH45j+Ar6KzTXTjFFv2yEK7kfrz0
+nlHIBA==
+=nICm
+-----END PGP PUBLIC KEY BLOCK-----
+";
+    const THREE_2030: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaxoXDxYJKwYBBAHaRw8BAQdApmhr3DTdLoceik8Jo/OA4Y2rotLKNK0oz+am
+vlo7MRa0IlRlc3QgVGhyZWUgPHRocmVlQGV4YW1wbGUuaW52YWxpZD6ImQQTFgoA
+QQIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgBYhBH8UCKcKJkHBJQSBc+3r
+PjpwFH0dBQJrGhcQBQkGiNPxAAoJEO3rPjpwFH0dhN4A/isC1vOnot5N9O81yPV/
+87xPpXXtwl13eXbAZ8YI2nsMAQCgWp7vI35HuqB3k5dc2EY9bWiu+wa0ToaADDbJ
+0uJxCg==
+=IBgm
+-----END PGP PUBLIC KEY BLOCK-----
+";
+    // THREE set back to 2027, then certified by another key (`gpg --quick-sign-key`) a second later.
+    const THREE_2027_CERTIFIED: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaxoXDxYJKwYBBAHaRw8BAQdApmhr3DTdLoceik8Jo/OA4Y2rotLKNK0oz+am
+vlo7MRa0IlRlc3QgVGhyZWUgPHRocmVlQGV4YW1wbGUuaW52YWxpZD6ImQQTFgoA
+QQIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgBYhBH8UCKcKJkHBJQSBc+3r
+PjpwFH0dBQJrGhdoBQkAHNVxAAoJEO3rPjpwFH0dnCoA/3uxZgmpgN8VouGKGk+O
+5SAU4ZiQ2SrIqtj/TTAo83agAQDDCXEKyZAWCjHT6n7VUXsa0fpXYB/pIwFy7kzG
+BmUFCIh1BBAWCgAdFiEEEWsnB4xj+1TZsEVtswhnsCC/UaUFAmsaF2kACgkQswhn
+sCC/UaXBTgEAok7BjFXpil0XDYrm/y1pvWX6piIqLJLzxmtOeecBaoEBAO4LGn+S
+kw7BhGPASdMblxF2URric9gLBfk5IP8Kw2cD
+=ItuV
+-----END PGP PUBLIC KEY BLOCK-----
+";
+    const THREE_NEVER: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaxoXDxYJKwYBBAHaRw8BAQdApmhr3DTdLoceik8Jo/OA4Y2rotLKNK0oz+am
+vlo7MRa0IlRlc3QgVGhyZWUgPHRocmVlQGV4YW1wbGUuaW52YWxpZD6IkwQTFgoA
+OwIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgBYhBH8UCKcKJkHBJQSBc+3r
+PjpwFH0dBQJrGhcRAAoJEO3rPjpwFH0dVgMA/0vSEKQfsdBafwzzcnGsDp1w9HJD
+hoJ5zb7xyZxq8UWIAP9I3pNRu/HIqYEAzG+kC109lTRoSL4nCDi3RG2WhL91BA==
+=N8NU
+-----END PGP PUBLIC KEY BLOCK-----
+";
+
+    /// Expiry as GnuPG reported it; the newest self-signature wins whatever order the packets
+    /// come in, as when a vendor extends its key.
+    #[test]
+    fn expiry_from_the_newest_self_signature() {
+        let fpr = "7F1408A70A2641C125048173EDEB3E3A70147D1D".to_string();
+        assert_eq!(expiries(THREE_2027.as_bytes()).unwrap(), [(fpr.clone(), Some(1_798_761_600))]);
+        assert_eq!(expiries(THREE_2030.as_bytes()).unwrap(), [(fpr.clone(), Some(1_906_502_400))]);
+        assert_eq!(expiries(THREE_NEVER.as_bytes()).unwrap(), [(fpr.clone(), None)]);
+        assert_eq!(expiries(ONE.as_bytes()).unwrap(), [(ONE_FPR.to_string(), None)]);
+        // the 2027 self-signature and the newer never-expiring one, in both orders
+        let (old, new) = (dearmor(THREE_2027.as_bytes()).unwrap(), dearmor(THREE_NEVER.as_bytes()).unwrap());
+        let (_, _, key_end) = packet(&old, 0).unwrap();
+        let (_, _, uid_end) = packet(&old, key_end).unwrap();
+        let (_, _, new_uid_end) = packet(&new, key_end).unwrap();
+        let (old_sig, new_sig) = (&old[uid_end..], &new[new_uid_end..]);
+        for sigs in [[old_sig, new_sig], [new_sig, old_sig]] {
+            let mut both = old[..uid_end].to_vec();
+            both.extend_from_slice(sigs[0]);
+            both.extend_from_slice(sigs[1]);
+            assert_eq!(expiries(&both).unwrap(), [(fpr.clone(), None)]);
+        }
+        // a newer certification by another key (Test Four, B30867B020BF51A5) isn't a
+        // self-signature: its lack of an expiry doesn't count
+        assert_eq!(expiries(THREE_2027_CERTIFIED.as_bytes()).unwrap(), [(fpr, Some(1_798_761_600))]);
+        assert!(expiries(b"").is_err());
     }
 
     /// Not a key, or a damaged one: refused with a reason, never a panic.

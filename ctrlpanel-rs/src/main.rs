@@ -182,7 +182,9 @@ USAGE
   ctrlpanel pkg repos [--json]                the distribution's repositories (on by default or not,
                                               what each holds) and common third-party ones
   ctrlpanel pkg repo on|off ID                turn one on or off; a third-party one is added with its
-                                              signing key, refused unless it has the published fingerprint
+                                              signing key, refused unless it has the pinned fingerprint
+  ctrlpanel pkg repo refresh ID               fetch a third-party repository's key again (a vendor
+                                              extends an expiring key), checked against the same pin
   ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
   ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
@@ -1694,6 +1696,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         }
         ("pkg", Some("repos")) => {
             let cat = sys::repocat::catalog(&ctx);
+            let e = sys::repocat::env(&ctx);
             if o.json {
                 let v: Vec<serde_json::Value> = cat
                     .iter()
@@ -1702,7 +1705,8 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                             sys::repocat::State::Partly(w) | sys::repocat::State::Unavailable(w) => w.as_str(),
                             _ => "",
                         };
-                        serde_json::json!({"id": k.id, "name": k.name, "state": st.word(), "detail": why, "origin": format!("{here:?}").to_lowercase(), "required": k.required, "about": k.about, "warning": k.warn, "source": k.source})
+                        let keys: Vec<serde_json::Value> = sys::repocat::keys_here(&ctx, &e, k).into_iter().map(|(path, exp)| serde_json::json!({"path": path, "expires": exp.map(sys::repocat::day)})).collect();
+                        serde_json::json!({"id": k.id, "name": k.name, "state": st.word(), "detail": why, "origin": format!("{here:?}").to_lowercase(), "required": k.required, "about": k.about, "warning": k.warn, "source": k.source, "keys": keys})
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -1730,13 +1734,21 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 if !k.warn.is_empty() {
                     println!("{:30}{}", "", paint(k.warn, "33"));
                 }
+                for (path, exp) in sys::repocat::keys_here(&ctx, &e, k) {
+                    if let Some(x) = exp {
+                        let soon = x < util::now_epoch() + 30 * 86400;
+                        let what = if x < util::now_epoch() { "expired" } else { "expires" };
+                        println!("{:30}{}", "", paint(&format!("key {path} {what} {}{}", sys::repocat::day(x), if soon { ": ctrlpanel pkg repo refresh ID fetches the vendor's renewed key" } else { "" }), if soon { "31" } else { "2" }));
+                    }
+                }
             }
-            println!("change with: ctrlpanel pkg repo on|off ID");
+            println!("change with: ctrlpanel pkg repo on|off ID  (refresh ID: fetch a third-party key again)");
             return ExitCode::SUCCESS;
         }
         ("pkg", Some("repo")) => match (arg(1).as_str(), arg(2)) {
             (v @ ("on" | "off"), id) if !id.is_empty() => sys::repocat::set_plan(&ctx, &id, v == "on", &sys::repocat::fetch),
-            _ => Err("usage: ctrlpanel pkg repo on|off ID  (`ctrlpanel pkg repos` lists them)".into()),
+            ("refresh", id) if !id.is_empty() => sys::repocat::refresh_plan(&ctx, &id, &sys::repocat::fetch),
+            _ => Err("usage: ctrlpanel pkg repo on|off|refresh ID  (`ctrlpanel pkg repos` lists them)".into()),
         },
         ("pkg", Some(v @ ("hold" | "unhold"))) => {
             if m::valid_package(&arg(1)) { sys::repos::hold_plan(d.family, &arg(1), v == "hold") } else { Err("usage: ctrlpanel pkg hold|unhold PACKAGE".into()) }
