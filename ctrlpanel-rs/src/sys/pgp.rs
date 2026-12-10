@@ -35,33 +35,58 @@ pub fn primary_fingerprints(data: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Each primary key in `data` with when it expires (seconds since 1970), or None when it doesn't:
-/// the key's creation time plus the Key Expiration Time (RFC 9580 5.2.3.13) of its most recent
-/// self-signature (a certification of one of its user IDs, or a direct-key signature), as apt and
-/// rpm read it. A vendor that extends its key's life publishes a new self-signature, so the copy
-/// on disk goes stale while the vendor's doesn't. Subkeys' own expiry isn't read.
+/// Each primary key in `data` with how long it can still make signatures that verify (seconds
+/// since 1970), or None when that doesn't end. A key's life is its creation time plus the Key
+/// Expiration Time (RFC 9580 5.2.3.13) of its most recent self-signature (a certification of one
+/// of its user IDs, or a direct-key signature); a subkey's, its own creation time plus that of
+/// its most recent binding signature (0x18), and never past the primary's. A signature made by a
+/// key past its life is reported by gpgv as EXPKEYSIG, which apt refuses, even while the
+/// primary is valid. So this is the latest end among the keys that can sign: the primary unless
+/// its Key Flags (5.2.3.29) say it can't, and each bound subkey whose flags allow signing (keys
+/// without flags count as able to). A vendor that extends a key's life publishes a new
+/// self-signature or binding, so the copy on disk goes stale while the vendor's doesn't.
 pub fn expiries(data: &[u8]) -> Result<Vec<(String, Option<u64>)>, String> {
+    // the newest signature found so far: (made, Key Expiration Time offset, Key Flags)
+    type Sig = Option<(u64, u64, Option<u8>)>;
+    struct Key {
+        fpr: String,
+        created: u64,
+        own: Sig,
+        // each subkey: created, its newest binding
+        subs: Vec<(u64, Sig)>,
+    }
     let bin = if armored(data) { dearmor(data)? } else { data.to_vec() };
-    // (fingerprint, created, the newest self-signature: (made, its expiry offset))
-    type Key = (String, u64, Option<(u64, u64)>);
     let mut keys: Vec<Key> = Vec::new();
     let mut i = 0;
-    let mut in_subkey = false;
+    let newer = |slot: &mut Sig, s: (u64, u64, Option<u8>)| {
+        if slot.is_none_or(|(made, _, _)| s.0 >= made) {
+            *slot = Some(s);
+        }
+    };
+    let created_of = |body: &[u8]| body.get(1..5).map_or(0, |b| b.iter().fold(0u64, |a, x| (a << 8) | u64::from(*x)));
     while i < bin.len() {
         let (tag, body, next) = packet(&bin, i)?;
         match tag {
-            6 => {
-                let created = body.get(1..5).map_or(0, |b| b.iter().fold(0u64, |a, x| (a << 8) | u64::from(*x)));
-                keys.push((fingerprint(body)?, created, None));
-                in_subkey = false;
+            6 => keys.push(Key { fpr: fingerprint(body)?, created: created_of(body), own: None, subs: Vec::new() }),
+            14 => {
+                if let Some(k) = keys.last_mut() {
+                    k.subs.push((created_of(body), None));
+                }
             }
-            14 => in_subkey = true,
-            2 if !in_subkey => {
-                if let Some((fpr, _, newest)) = keys.last_mut()
-                    && let Some(s) = self_signature(body, fpr)
-                    && newest.is_none_or(|(made, _)| s.0 >= made)
-                {
-                    *newest = Some(s);
+            2 => {
+                if let Some(k) = keys.last_mut() {
+                    match k.subs.last_mut() {
+                        Some((_, bind)) => {
+                            if let Some(s) = signature(body, &k.fpr, &[0x18]) {
+                                newer(bind, s);
+                            }
+                        }
+                        None => {
+                            if let Some(s) = signature(body, &k.fpr, &[0x10, 0x11, 0x12, 0x13, 0x1f]) {
+                                newer(&mut k.own, s);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -71,16 +96,42 @@ pub fn expiries(data: &[u8]) -> Result<Vec<(String, Option<u64>)>, String> {
     if keys.is_empty() {
         return Err("there is no OpenPGP public key in it".into());
     }
-    Ok(keys.into_iter().map(|(f, created, s)| (f, s.and_then(|(_, off)| (off > 0).then_some(created + off)))).collect())
+    // None: never ends
+    let end = |created: u64, s: Sig| s.and_then(|(_, off, _)| (off > 0).then_some(created + off));
+    let signs = |s: Sig| s.and_then(|(_, _, f)| f).is_none_or(|f| f & 0x02 != 0);
+    Ok(keys
+        .into_iter()
+        .map(|k| {
+            let primary = end(k.created, k.own);
+            let mut ends: Vec<Option<u64>> = Vec::new();
+            if signs(k.own) {
+                ends.push(primary);
+            }
+            for (created, bind) in &k.subs {
+                if bind.is_some() && signs(*bind) {
+                    let sub = end(*created, *bind);
+                    ends.push(match (sub, primary) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    });
+                }
+            }
+            if ends.is_empty() {
+                ends.push(primary);
+            }
+            let last = if ends.iter().any(Option::is_none) { None } else { ends.into_iter().flatten().max() };
+            (k.fpr, last)
+        })
+        .collect())
 }
 
-/// A version 4 or 6 self-signature over a user ID or the key itself (types 0x10-0x13, 0x1F) by
-/// the key with fingerprint `fpr`: when it was made and its Key Expiration Time (0: never).
-/// Subpackets per RFC 9580 5.2.3.7; the expiry counts only in the hashed area.
-fn self_signature(b: &[u8], fpr: &str) -> Option<(u64, u64)> {
+/// A version 4 or 6 signature of one of `types` by the key with fingerprint `fpr`: when it was
+/// made, its Key Expiration Time (0: never) and its Key Flags' first octet, if any. Subpackets
+/// per RFC 9580 5.2.3.7; the expiry and flags count only in the hashed area.
+fn signature(b: &[u8], fpr: &str, types: &[u8]) -> Option<(u64, u64, Option<u8>)> {
     let ver = *b.first()?;
     let kind = *b.get(1)?;
-    if !matches!(kind, 0x10..=0x13 | 0x1f) {
+    if !types.contains(&kind) {
         return None;
     }
     let be = |s: &[u8]| s.iter().fold(0u64, |a, x| (a << 8) | u64::from(*x));
@@ -94,7 +145,7 @@ fn self_signature(b: &[u8], fpr: &str) -> Option<(u64, u64)> {
     let ul_at = 4 + n + hl;
     let ul = usize::try_from(be(b.get(ul_at..ul_at + n)?)).ok()?;
     let unhashed = b.get(ul_at + n..ul_at + n + ul)?;
-    let (mut made, mut expiry, mut issuer_ok) = (0u64, 0u64, None::<bool>);
+    let (mut made, mut expiry, mut flags, mut issuer_ok) = (0u64, 0u64, None::<u8>, None::<bool>);
     for (area, is_hashed) in [(hashed, true), (unhashed, false)] {
         let mut j = 0;
         while j < area.len() {
@@ -109,6 +160,7 @@ fn self_signature(b: &[u8], fpr: &str) -> Option<(u64, u64)> {
             match t {
                 2 if is_hashed && v.len() == 4 => made = be(v),
                 9 if is_hashed && v.len() == 4 => expiry = be(v),
+                27 if is_hashed && !v.is_empty() => flags = Some(v[0]),
                 // issuer key ID: the low 64 bits of a v4 fingerprint, the high 64 of a v6 one
                 16 if v.len() == 8 => {
                     let id: String = v.iter().map(|x| format!("{x:02X}")).collect();
@@ -123,7 +175,7 @@ fn self_signature(b: &[u8], fpr: &str) -> Option<(u64, u64)> {
             j = start + len;
         }
     }
-    (issuer_ok != Some(false)).then_some((made, expiry))
+    (issuer_ok != Some(false)).then_some((made, expiry, flags))
 }
 
 /// The fingerprints in `data` if every primary key there is one of `pinned` (spaces and case
@@ -419,6 +471,27 @@ hoJ5zb7xyZxq8UWIAP9I3pNRu/HIqYEAzG+kC109lTRoSL4nCDi3RG2WhL91BA==
         // self-signature: its lack of an expiry doesn't count
         assert_eq!(expiries(THREE_2027_CERTIFIED.as_bytes()).unwrap(), [(fpr, Some(1_798_761_600))]);
         assert!(expiries(b"").is_err());
+    }
+
+    /// A key that only certifies, with a signing subkey: its life is the subkey's. Made with
+    /// GnuPG 2.4.4 with its clock at 2020-01-01 (`--faked-system-time`): a primary that never
+    /// expires (cert only) and a signing subkey to 2020-02-01, whose signatures gpgv reports as
+    /// EXPKEYSIG (checked); then, at the real time, a second signing subkey to 2030-01-01.
+    /// Docker's apt key signs with a subkey that doesn't expire.
+    #[test]
+    fn signing_subkeys() {
+        let fpr = "9109393E73251542BF9E12735689E29F7995D5B3".to_string();
+        assert_eq!(expiries(include_bytes!("../../tests/fixtures/keys/subkey-expired-2020.asc")).unwrap(), [(fpr.clone(), Some(1_580_515_200))]);
+        assert_eq!(expiries(include_bytes!("../../tests/fixtures/keys/subkey-renewed-2030.asc")).unwrap(), [(fpr, Some(1_893_456_000))]);
+        let docker = expiries(include_bytes!("../../tests/fixtures/keys/docker-ce-deb.asc")).unwrap();
+        assert_eq!(docker, [("9DC858229FC7DD38854AE2D88D81803C0EBFCD88".to_string(), None)]);
+        // the vendor keys whose dates the catalog shows keep them
+        let k8s = expiries(include_bytes!("../../tests/fixtures/keys/kubernetes-v1.37.asc")).unwrap();
+        assert_eq!(k8s.len(), 1);
+        assert!(k8s[0].1.is_some_and(|t| t / 86400 == 20816), "2026-12-29: {:?}", k8s[0].1);
+        for f in [&include_bytes!("../../tests/fixtures/keys/microsoft.asc")[..], include_bytes!("../../tests/fixtures/keys/pgdg-rhel.asc"), include_bytes!("../../tests/fixtures/keys/docker-ce-rpm.asc")] {
+            assert!(expiries(f).unwrap().iter().all(|(_, x)| x.is_none()));
+        }
     }
 
     /// Not a key, or a damaged one: refused with a reason, never a panic.

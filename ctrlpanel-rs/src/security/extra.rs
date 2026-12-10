@@ -12,7 +12,7 @@
 //! | Check | Reads | Benchmark (ComplianceAsCode rule) |
 //! |---|---|---|
 //! | upd-pkg-signatures | dnf.conf and .repo files, `apt-config dump` and sources, pacman.conf | ensure_gpgcheck_globally_activated (CIS R9 1.2.1.2, RHEL-09-214015), enable_gpgcheck_for_all_repositories (RHEL-09-214025), ensure_gpgcheck_local_packages (RHEL-09-214020), apt_conf_disallow_unauthenticated (UBTU-24-300001) |
-//! | upd-repo-keys | apt sources and their Signed-By key files (or embedded keys), /etc/apt/trusted.gpg and trusted.gpg.d with `dpkg-query -S`, .repo gpgkey files | CIS U24/D12/R9 1.2.1.1 (manual), ensure_redhat_gpgkey_installed (RHEL-09-214010) for the RHEL key itself |
+//! | upd-repo-keys | apt sources and their Signed-By key files (or embedded keys), /etc/apt/trusted.gpg and trusted.gpg.d with `dpkg-query -S`, .repo gpgkey files; a key lasts as long as a key in it can sign (signing subkeys included) | CIS U24/D12/R9 1.2.1.1 (manual), ensure_redhat_gpgkey_installed (RHEL-09-214010) for the RHEL key itself |
 //! | ssh-keys-audit | /etc/passwd, `sshd -T` (authorizedkeysfile, authorizedkeyscommand), each account's key files | none (ATT&CK T1098.004) |
 //! | acct-root-path | sudoers secure_path, ENV_SUPATH, /etc/environment, root's shell files | accounts_root_path_dirs_no_write, root_path_no_dot, root_path_all_dirs (CIS 5.4.2.5) |
 //! | acct-password-hashes | /etc/passwd, /etc/shadow, login.defs ENCRYPT_METHOD | accounts_password_all_shadowed (CIS 7.2.1), set_password_hashing_algorithm_logindefs (CIS 5.4.1.4, UBTU-24-400400, RHEL-09-611140), accounts_password_all_shadowed_sha512 (RHEL-09-671015) |
@@ -197,8 +197,12 @@ pub fn pkg_signatures_detect(ctx: &Ctx, _: &Check) -> Finding {
 
 /// The packages that put the distribution's own archive keys in apt's global keyring
 /// (/etc/apt/trusted.gpg.d): a key file there from anything else is trusted for every
-/// repository, the distribution's included.
-const DISTRO_KEYRINGS: [&str; 8] = ["debian-archive-keyring", "debian-ports-archive-keyring", "ubuntu-keyring", "ubuntu-cloudimage-keyring", "ubuntu-dbgsym-keyring", "linuxmint-keyring", "kali-archive-keyring", "raspberrypi-archive-keyring"];
+/// repository, the distribution's included. From the archives' Contents indexes (Debian trixie,
+/// Ubuntu noble, 2026-12-10) and the packages' own file lists (Linux Mint's linuxmint-keyring,
+/// Raspberry Pi OS's raspberrypi-archive-keyring). Kali's kali-archive-keyring keeps its keys in
+/// /usr/share/keyrings. Debian's own third-party keyrings (neurodebian-, fasttrack-) are left
+/// out on purpose: they make another archive's key global.
+const DISTRO_KEYRINGS: [&str; 8] = ["debian-archive-keyring", "debian-ports-archive-keyring", "ubuntu-keyring", "ubuntu-cloud-keyring", "ubuntu-oem-keyring", "ubuntu-dbgsym-keyring", "linuxmint-keyring", "raspberrypi-archive-keyring"];
 
 /// Primary keys: fingerprint and when it expires (None: never).
 pub type Keys = Vec<(String, Option<u64>)>;
@@ -424,7 +428,21 @@ pub fn repo_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
         Family::Arch => return Finding::na("pacman's keyring is kept by archlinux-keyring (pacman-key --populate, refresh-keys)"),
         Family::Other => return Finding::na("no supported package manager"),
     };
+    let managed = crate::sys::repocat::managed(ctx);
+    let (bad, warn) = (refresh_hints(bad, &managed), refresh_hints(warn, &managed));
     verdict(bad, warn, "a repository's signing keys have all expired", "repository keys to look at", "every repository's key is current and limited to that repository")
+}
+
+/// Expiry findings about a repository file the catalog set up, with the command that fetches the
+/// vendor's renewed key.
+pub fn refresh_hints(items: Vec<String>, managed: &[(&str, Vec<&str>)]) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|i| match managed.iter().find(|(_, files)| files.iter().any(|f| i.starts_with(&format!("{f}:")) || i.starts_with(&format!("{f} [")))) {
+            Some((id, _)) if i.contains("expire") => format!("{i}: `ctrlpanel pkg repo refresh {id}` (Packages › Catalog, K) fetches the vendor's renewed key"),
+            _ => i,
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------------------- SSH keys
@@ -950,6 +968,24 @@ mod tests {
         let fp = vec![("/etc/apt/sources.list.d/fp.list".to_string(), "deb [signed-by=legacy] https://fp.invalid/apt stable main\n".to_string())];
         let g2 = vec![("/etc/apt/trusted.gpg".to_string(), Some("x-archive-keyring".to_string()), vec![("LEGACY".to_string(), Some(NOW - DAY))])];
         assert_eq!(apt_repo_keys(&fp, &g2, &keys, "bookworm", NOW).0.len(), 1);
+    }
+
+    /// An expiry finding about a file the catalog wrote names the refresh command; others don't.
+    #[test]
+    fn refresh_hint() {
+        let managed = vec![("kubernetes", vec!["/etc/apt/sources.list.d/kubernetes.sources"]), ("grafana", vec!["/etc/yum.repos.d/grafana.repo"])];
+        let got = refresh_hints(
+            vec![
+                "/etc/apt/sources.list.d/kubernetes.sources: https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /: its signing key expires 2026-12-29".into(),
+                "/etc/yum.repos.d/grafana.repo [grafana]: every key it names has expired (the last on 2027-08-22), so dnf refuses its packages".into(),
+                "/etc/apt/sources.list.d/kubernetes.sources.bak: x: its signing key expires 2026-12-29".into(),
+                "/etc/apt/sources.list.d/kubernetes.sources: x: names no key (Signed-By), so any key apt trusts can sign it".into(),
+            ],
+            &managed,
+        );
+        assert!(got[0].ends_with("`ctrlpanel pkg repo refresh kubernetes` (Packages › Catalog, K) fetches the vendor's renewed key"));
+        assert!(got[1].contains("`ctrlpanel pkg repo refresh grafana`"));
+        assert!(!got[2].contains("refresh") && !got[3].contains("ctrlpanel pkg"));
     }
 
     /// .repo gpgkey values on one line, several, or on indented lines after it; dnf keys judged

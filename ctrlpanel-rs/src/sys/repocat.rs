@@ -718,6 +718,22 @@ pub fn keys_here(ctx: &Ctx, e: &Env, k: &Known) -> Vec<(String, Option<u64>)> {
     s.keys.iter().filter_map(|(_, path)| ctx.file(path).map(|text| (path.to_string(), key_expiry(text.as_bytes())))).collect()
 }
 
+/// The keyed third-party entries ctrlpanel set up here, with the repository files it wrote for
+/// each (the first is how it knows), so findings about those files can name `pkg repo refresh`.
+pub fn managed(ctx: &Ctx) -> Vec<(&'static str, Vec<&'static str>)> {
+    let e = env(ctx);
+    KNOWN
+        .iter()
+        .filter(|k| applies(k, &e))
+        .filter_map(|k| {
+            let Ctl::Third(t) = k.ctl else { return None };
+            let How::Keyed { setup, .. } = t.how else { return None };
+            let s = setup(&e)?;
+            s.files.first().is_some_and(|(f, _)| ctx.exists(f)).then(|| (k.id, s.files.iter().map(|(f, _)| *f).collect()))
+        })
+        .collect()
+}
+
 /// The plan that fetches a keyed third-party entry's keys again, checks them against the same
 /// pins, and writes those that changed: a vendor that extends its key's life (Kubernetes,
 /// MySQL, Grafana) publishes a new self-signature, and apt and dnf refuse the repository once

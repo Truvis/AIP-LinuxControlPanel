@@ -1420,6 +1420,13 @@ interfaces come from sysfs and getifaddrs.
     gone. As shipped it also passed on Debian 13, Ubuntu 24.04 and 26.04, Fedora 44, AlmaLinux 8
     and 10, Rocky 8 and CentOS Stream 9; with Kubernetes' repository added it warned that the
     key expires on 2026-12-29.
+  - `upd-repo-keys` again (2026-12-10) after it learned subkeys: a key that only certifies,
+    whose one signing subkey expired in 2020, fails the check on Debian 12, Ubuntu 22.04,
+    Fedora 41 and AlmaLinux 9.9 (gpgv reports that subkey's signatures as EXPKEYSIG, which apt
+    refuses, though the primary key is valid); `e2e-checks.sh` passed 20, 20, 19, 19 and 15 (Arch)
+    checks in the booted containers and 18 each in plain Debian 13 and Ubuntu 24.04 containers,
+    where Kubernetes' repository added through the catalog got a finding naming
+    `ctrlpanel pkg repo refresh kubernetes`.
   - `tests/e2e/firewall_matrix.py`: 63 checks over seven firewalls, each in a container of its
     own with NET_ADMIN (nothing installed, Debian's nftables default, a hand-written nftables
     ruleset, Arch's nftables.conf, iptables with INPUT DROP, ufw, and firewalld running on
