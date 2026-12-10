@@ -33,14 +33,16 @@ connected() { [ -e /sys/block/nbd0/pid ]; }
 # the iSCSI target's disk, from the session
 sdisk() { iscsiadm -m session -P 3 2>/dev/null | sed -n 's/.*Attached scsi disk \([a-z]*\).*/\1/p' | head -1; }
 wanted() { [ -e /etc/systemd/system/remote-fs-pre.target.wants/nbd@nbd0.service ]; }
+tab_as_before() { if [ -e /tmp/nbdtab.before ]; then cmp -s /etc/nbdtab /tmp/nbdtab.before; else [ ! -e /etc/nbdtab ]; fi; }
 
 if [ "$PHASE" = before ]; then
     echo "== NBD: $EXP on $SRV"
     "$CP" netdisk >/tmp/n0 2>&1
     t "ctrlpanel netdisk: both kinds" 'grep -q "^NBD:" /tmp/n0 && grep -q "^iSCSI:" /tmp/n0'
-    cp /etc/nbdtab /tmp/nbdtab.before 2>/dev/null || : > /tmp/nbdtab.before
+    # Debian's nbd-client ships an nbdtab; Fedora's nbd doesn't (then "as it was" is no file)
+    if [ -e /etc/nbdtab ]; then cp /etc/nbdtab /tmp/nbdtab.before; else rm -f /tmp/nbdtab.before; fi
     nd nbd connect "$SRV" no-such-export device nbd0 >/tmp/n1 2>&1; rc=$?
-    t "an export the server doesn't have: refused by nbd-client, rolled back, nbdtab as it was" '[ $rc != 0 ] && ! connected && cmp -s /etc/nbdtab /tmp/nbdtab.before'
+    t "an export the server doesn't have: refused by nbd-client, rolled back, nbdtab as it was" '[ $rc != 0 ] && ! connected && tab_as_before'
     nd nbd connect "$SRV" "$EXP" device nbd0 >/tmp/n2 2>&1
     t "connected: /dev/nbd0 (64 MiB)" 'wait_for connected && [ "$(blockdev --getsize64 /dev/nbd0)" = 67108864 ]'
     t "  in /etc/nbdtab" 'grep -qE "^nbd0 $SRV $EXP " /etc/nbdtab'
@@ -63,10 +65,16 @@ if [ "$PHASE" = before ]; then
     "$CP" netdisk iscsi discover "$PORTAL" >/tmp/i1 2>&1
     t "discovery lists the target" 'grep -q "$TGT" /tmp/i1'
     t "  and saves nothing (no node record)" '! iscsiadm -m node 2>/dev/null | grep -q "$TGT"'
+    # the unit that logs in at boot (Fedora and RHEL: iscsi-starter; Debian: open-iscsi), turned
+    # off the way an admin might, so the login has to turn it on
+    BU=$(for u in iscsi-starter.service open-iscsi.service iscsi.service; do if [ -e "/usr/lib/systemd/system/$u" ] || [ -e "/lib/systemd/system/$u" ]; then echo "$u"; break; fi; done)
+    systemctl is-enabled -q iscsid.socket && sock=1 || sock=0
+    systemctl disable -q "$BU"
     nd iscsi login "$PORTAL" "$TGT" >/tmp/i2 2>&1
     t "logged in: a session and its disk" 'wait_for "[ -n \"\$(sdisk)\" ]"'
     D=$(sdisk)
     t "  node.startup automatic" 'iscsiadm -m node -T "$TGT" -p "$PORTAL:3260" | grep -q "node.startup = automatic"'
+    t "  $BU (logs in at boot) enabled again; iscsid.socket as it was" 'systemctl is-enabled -q "$BU" && { [ $sock = 0 ] || systemctl is-enabled -q iscsid.socket; }'
     t "  ctrlpanel netdisk shows it with /dev/$D" '"$CP" netdisk | grep "$TGT" | grep "logged in" | grep -q "/dev/$D"'
     mkfs.ext4 -q -F "/dev/$D" && mkdir -p /mnt/iscsi && mount "/dev/$D" /mnt/iscsi && echo iscsi-data > /mnt/iscsi/hello
     t "a file system on it, written" '[ "$(cat /mnt/iscsi/hello)" = iscsi-data ]'

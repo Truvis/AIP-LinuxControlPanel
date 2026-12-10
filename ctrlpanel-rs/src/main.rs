@@ -1973,7 +1973,7 @@ fn netdisk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         ["boot", what, onoff @ ("on" | "off")] => {
             let on = *onoff == "on";
             let dev = what.trim_start_matches("/dev/");
-            if st.nbd.iter().any(|n| n.dev == dev) { netdisk::nbd_boot_plan(&ctx, &st, dev, on) } else { netdisk::iscsi_boot_plan(&st, what, on) }
+            if st.nbd.iter().any(|n| n.dev == dev) { netdisk::nbd_boot_plan(&ctx, &st, dev, on) } else { netdisk::iscsi_boot_plan(&ctx, &st, what, on) }
         }
         _ => return fail("usage: ctrlpanel netdisk [list] | nbd connect HOST EXPORT [port N] [device nbdN] [noboot] | nbd disconnect DEVICE | iscsi discover PORTAL | iscsi login PORTAL TARGET [noboot] | iscsi logout TARGET | boot DEVICE|TARGET on|off".into()),
     };

@@ -271,6 +271,13 @@ server's address signed by a test CA mounted at /ldap/ca.crt on the clients), on
 (alice, uid 20001) and one posixGroup (ldapstaff); the Fedora client needs util-linux for su
 and runuser.
 
+`e2e-netdisk.sh` and `netdisk_ui.py` need the nbd and iscsi_tcp modules, which a container
+can't load, so they ran in VMs (`qemu_vm.py`), with `netdisk-servers.sh` setting up an NBD
+server and an iSCSI target (tgt) on the same VM over loopback. The VMs have no package mirror,
+so the packages came in through the work folder: .debs fetched in a Debian 12 container, and on
+Fedora a local repository (`dnf download --resolve`, then `createrepo_c`) installed from with
+`dnf --repofrompath`. Run `before`, reboot (`qemu_vm.py reboot`), then `after`.
+
 `e2e-net6.sh` (IPv6) and `e2e-routes.sh` (static routes) run in any booted container with its
 own network namespace; privileged Docker containers running systemd do (packages installed
 first, then systemd as PID 1). On Debian 12 and Ubuntu 22.04, ctrlpanel is the glibc 2.17 build

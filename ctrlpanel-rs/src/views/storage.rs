@@ -564,7 +564,7 @@ impl Storage {
             }
             KeyCode::Char('b') if sel.starts_with("iscsi:") => {
                 let on = !self.nd.iscsi.iter().find(|i| i.target == sel[6..]).is_some_and(|i| i.boot);
-                Act::plan(netdisk::iscsi_boot_plan(&self.nd, &sel[6..], on))
+                Act::plan(netdisk::iscsi_boot_plan(&ctx, &self.nd, &sel[6..], on))
             }
             KeyCode::Char('x' | 'b') => Act::info("select a network disk first"),
             _ => return None,

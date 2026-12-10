@@ -664,8 +664,10 @@ in at boot (node.startup) and mounts; the initiator name.
 Connect an NBD export as a local disk: nbd\-client installed where missing (nbd on Fedora, from
 EPEL on RHEL), the nbd module loaded (and at boot, in /etc/modules\-load.d, since nbd@.service
 doesn't load it), a line in /etc/nbdtab, nbd\-client nbdN, and nbd@nbdN.service wanted by
-remote\-fs\-pre.target so it connects at every boot unless noboot. Format and mount the
-device as any disk, with _netdev in fstab.
+remote\-fs\-pre.target so it connects at every boot unless noboot, with a drop\-in
+(nbd@nbdN.service.d/ctrlpanel.conf) that waits for the network and, on systemd 244 and later,
+retries for about five minutes while the server comes up (before 244 it tries once). Format and
+mount the device as any disk, with _netdev in fstab.
 .TP
 \fBnetdisk nbd disconnect\fP \fIDEVICE\fP
 Disconnect it (refused while it is mounted) and take its nbdtab line and boot unit away.
@@ -676,8 +678,9 @@ discovery that saves nothing.
 .TP
 \fBnetdisk iscsi login\fP \fIPORTAL\fP \fITARGET\fP [\fBnoboot\fP]
 Log in to a target: open\-iscsi (iscsi\-initiator\-utils on RHEL) installed where missing, its
-node record made, node.startup automatic unless noboot (iscsid and iscsi enabled on RHEL), the
-login; its disk appears as /dev/sdX.
+node record made, node.startup automatic unless noboot (and the unit that logs in at boot,
+iscsi\-starter.service on Fedora and RHEL or open\-iscsi.service on Debian, and iscsid.socket,
+enabled if they are off), the login; its disk appears as /dev/sdX.
 .TP
 \fBnetdisk iscsi logout\fP \fITARGET\fP
 Log out (refused while its disk is mounted) and delete its node record.

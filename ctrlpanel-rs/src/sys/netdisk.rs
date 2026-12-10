@@ -132,10 +132,9 @@ pub fn sessions(text: &str) -> Vec<(String, String, Vec<String>)> {
             }
         } else if let Some(r) = t.strip_prefix("Attached scsi disk")
             && let Some(s) = out.last_mut()
+            && let Some(d) = r.split_whitespace().next()
         {
-            if let Some(d) = r.split_whitespace().next() {
-                s.2.push(d.to_string());
-            }
+            s.2.push(d.to_string());
         }
     }
     out
@@ -159,19 +158,23 @@ fn dropin_path(dev: &str) -> String {
 }
 
 /// nbd@.service is only ordered after network-online.target, which nothing pulls in, and gives up
-/// at the first refusal: this pulls the network in and retries a few times (a server still coming
-/// up), with a limit so a server that is gone doesn't hold the boot up for long.
-const DROPIN: &str = "# written by ctrlpanel: connect once the network is up, and retry while the server comes up
-[Unit]
-Wants=network-online.target
-After=network-online.target
-StartLimitIntervalSec=120
-StartLimitBurst=6
+/// at the first refusal: the drop-in pulls the network in and, where systemd can restart a oneshot
+/// unit (244 and later; before, Restart= other than no makes the unit fail to load), retries every
+/// 10 seconds for about 5 minutes (a server that is still coming up, or rebooted with this
+/// machine). Nothing waits for the unit (it has no default dependencies and the link from
+/// remote-fs-pre.target adds no ordering), so retrying doesn't hold the boot up.
+fn dropin(retry: bool) -> String {
+    let mut d = format!("# written by ctrlpanel: connect once the network is up{}\n[Unit]\nWants=network-online.target\nAfter=network-online.target\n", if retry { ", and retry while the server comes up" } else { "" });
+    if retry {
+        d.push_str("StartLimitIntervalSec=600\nStartLimitBurst=30\n\n[Service]\nRestart=on-failure\nRestartSec=10\n");
+    }
+    d
+}
 
-[Service]
-Restart=on-failure
-RestartSec=5
-";
+/// systemd's version (the number `systemctl --version` starts with), 0 when unknown.
+fn systemd_version(ctx: &Ctx) -> u32 {
+    ctx.cmd(&["systemctl", "--version"]).out.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
 
 /// The steps that connect DEV at boot: the drop-in and the link from remote-fs-pre.target.
 fn boot_on_steps(ctx: &Ctx, dev: &str, plan: &mut Plan) {
@@ -179,7 +182,11 @@ fn boot_on_steps(ctx: &Ctx, dev: &str, plan: &mut Plan) {
         plan.steps.push(Step::Write { path: NBD_MODULES.into(), content: "# loaded at boot for nbd@.service, which doesn't load it (written by ctrlpanel)\nnbd\n".into(), mode: 0o644 });
     }
     plan.steps.push(Step::Mkdir { path: format!("/etc/systemd/system/nbd@{dev}.service.d"), mode: 0o755 });
-    plan.steps.push(Step::Write { path: dropin_path(dev), content: DROPIN.into(), mode: 0o644 });
+    let v = systemd_version(ctx);
+    plan.steps.push(Step::Write { path: dropin_path(dev), content: dropin(v >= 244), mode: 0o644 });
+    if v < 244 {
+        plan.notes.push(format!("systemd {} can't restart nbd@{dev} (a oneshot unit; 244 and later can): it tries once at boot, so the server has to be up by then", if v == 0 { "here".to_string() } else { v.to_string() }));
+    }
     if !nbd_wanted(ctx, dev) {
         plan.steps.push(Step::Run { argv: want(dev), undo: Some(unwant(dev)) });
     }
@@ -436,8 +443,38 @@ pub fn discover(ctx: &Ctx, p: &str) -> Result<Vec<(String, String)>, String> {
     Ok(found)
 }
 
-/// Log in to an iSCSI target: its node record, node.startup, the login (and the services that log
-/// in at boot on RHEL).
+/// The unit that logs in to the automatic nodes at boot: iscsi-starter.service on Fedora and RHEL
+/// 9 and later (wanted by sysinit.target, it starts iscsi.service, whose own [Install] is only
+/// Also=iscsi-starter.service: so `systemctl is-enabled iscsi` says "indirect" whether or not
+/// anything starts it), open-iscsi.service on Debian and Ubuntu, iscsi.service before either.
+fn iscsi_boot_unit(ctx: &Ctx) -> Option<&'static str> {
+    ["iscsi-starter.service", "open-iscsi.service", "iscsi.service"].into_iter().find(|u| unit_exists(ctx, u))
+}
+
+fn unit_exists(ctx: &Ctx, unit: &str) -> bool {
+    ["/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"].iter().any(|d| ctx.exists(&format!("{d}/{unit}")))
+}
+
+/// Steps that make sure the automatic nodes are logged in at boot: the unit that does it, and
+/// iscsid's socket (which the login asks iscsid through), each enabled when it isn't. The
+/// distributions' presets enable both, so this is usually nothing. Each undo disables only the
+/// unit it enabled: never iscsi.service or iscsid.service, whose Also= would disable the starter
+/// or the socket with them.
+fn iscsi_boot_steps(ctx: &Ctx, plan: &mut Plan) {
+    let enabled = |u: &str| matches!(ctx.cmd(&["systemctl", "is-enabled", u]).out.trim(), "enabled" | "static" | "alias");
+    let mut units: Vec<&str> = iscsi_boot_unit(ctx).into_iter().collect();
+    if unit_exists(ctx, "iscsid.socket") && !enabled("iscsid.service") {
+        units.push("iscsid.socket");
+    }
+    for u in units {
+        if !enabled(u) {
+            plan.steps.push(Step::run_undo(&["systemctl", "enable", u], &["systemctl", "disable", u]));
+        }
+    }
+}
+
+/// Log in to an iSCSI target: its node record, node.startup, the login (and the units that log in
+/// at boot, if they're off).
 pub fn iscsi_login_plan(ctx: &Ctx, st: &State, p: &str, target: &str, boot: bool) -> Result<Plan, String> {
     let p = portal(p)?;
     let target = target.trim();
@@ -461,12 +498,8 @@ pub fn iscsi_login_plan(ctx: &Ctx, st: &State, p: &str, target: &str, boot: bool
     let startup = if boot { "automatic" } else { "manual" };
     plan.steps.push(Step::Run { argv: node(&["-o", "update", "-n", "node.startup", "-v", startup]), undo: Some(node(&["-o", "update", "-n", "node.startup", "-v", "manual"])) });
     plan.steps.push(Step::Run { argv: node(&["--login"]), undo: Some(node(&["--logout"])) });
-    if boot && ctx.family == Family::Rhel {
-        for unit in ["iscsid", "iscsi"] {
-            if ctx.cmd(&["systemctl", "is-enabled", unit]).out.trim() != "enabled" {
-                plan.steps.push(Step::run_undo(&["systemctl", "enable", unit], &["systemctl", "disable", unit]));
-            }
-        }
+    if boot {
+        iscsi_boot_steps(ctx, &mut plan);
     }
     plan.notes.push("the target's disk appears as a new /dev/sdX: format it and mount it (Storage › Disks, fstab with _netdev)".into());
     Ok(plan)
@@ -493,13 +526,17 @@ pub fn iscsi_logout_plan(st: &State, target: &str) -> Result<Plan, String> {
 }
 
 /// iSCSI at boot on or off (node.startup).
-pub fn iscsi_boot_plan(st: &State, target: &str, on: bool) -> Result<Plan, String> {
+pub fn iscsi_boot_plan(ctx: &Ctx, st: &State, target: &str, on: bool) -> Result<Plan, String> {
     let i = st.iscsi.iter().find(|i| i.target == target).ok_or_else(|| format!("no iSCSI target {}", crate::util::sanitize(target)))?;
     if i.boot == on {
         return Err(format!("{target} is {} at boot already", if on { "logged in" } else { "not logged in" }));
     }
     let v = |s: &str| -> Vec<String> { ["iscsiadm", "-m", "node", "-T", &i.target, "-p", &i.portal, "-o", "update", "-n", "node.startup", "-v", s].iter().map(|x| x.to_string()).collect() };
-    Ok(Plan::new(format!("{} {target} at boot", if on { "Log in to" } else { "Don't log in to" }), "netdisk").step(Step::Run { argv: v(if on { "automatic" } else { "manual" }), undo: Some(v(if on { "manual" } else { "automatic" })) }))
+    let mut plan = Plan::new(format!("{} {target} at boot", if on { "Log in to" } else { "Don't log in to" }), "netdisk").step(Step::Run { argv: v(if on { "automatic" } else { "manual" }), undo: Some(v(if on { "manual" } else { "automatic" })) });
+    if on {
+        iscsi_boot_steps(ctx, &mut plan);
+    }
+    Ok(plan)
 }
 
 /// The state as lines, for the command line.
@@ -542,6 +579,67 @@ pub fn describe(st: &State) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsys::Root;
+
+    /// The boot drop-in retries only where systemd can restart a oneshot unit (244 and later): before,
+    /// Restart= other than no makes the unit fail to load.
+    #[test]
+    fn nbd_dropin_by_systemd() {
+        let st = State { nbd_client: true, nbd_module: true, ..Default::default() };
+        let dropin_of = |version: &str| -> (String, Vec<String>) {
+            let ctx = Ctx::fake(Root::default(), Family::Rhel, &[("systemctl --version", 0, version)]);
+            let p = nbd_connect_plan(&ctx, &st, "10.0.0.5", "data", "10809", "nbd0", true).unwrap();
+            let d = p.steps.iter().find_map(|s| match s {
+                Step::Write { path, content, .. } if path.ends_with("ctrlpanel.conf") => Some(content.clone()),
+                _ => None,
+            });
+            (d.unwrap(), p.notes)
+        };
+        let (new, notes) = dropin_of("systemd 252 (252.39-1~deb12u1)\n+PAM +AUDIT\n");
+        assert!(new.contains("Wants=network-online.target") && new.contains("Restart=on-failure") && new.contains("StartLimitBurst=30"), "{new}");
+        assert!(!notes.iter().any(|n| n.contains("tries once")));
+        let (old, notes) = dropin_of("systemd 239 (239-82.el8_10.5)\n+PAM +AUDIT\n");
+        assert!(old.contains("After=network-online.target") && !old.contains("Restart") && !old.contains("StartLimit"), "{old}");
+        assert!(notes.iter().any(|n| n.contains("systemd 239") && n.contains("tries once")), "{notes:?}");
+        assert!(!dropin_of("").0.contains("Restart"), "unknown: no Restart= (the unit stays loadable)");
+    }
+
+    /// Which units a login at boot enables: Fedora and RHEL's iscsi-starter.service (never
+    /// iscsi.service, whose `is-enabled` is "indirect" either way and whose disable would take the
+    /// starter with it), Debian's open-iscsi.service, iscsid.socket; nothing when they're on.
+    #[test]
+    fn iscsi_boot_units() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-netdisk-{}", std::process::id()));
+        let fedora = Root(dir.join("fedora"));
+        for u in ["iscsi.service", "iscsi-starter.service", "iscsid.service", "iscsid.socket"] {
+            fedora.write_atomic(&format!("/usr/lib/systemd/system/{u}"), b"[Unit]\n", 0o644, None).unwrap();
+        }
+        let st = State { iscsiadm: true, ..Default::default() };
+        let enables = |ctx: &Ctx| -> Vec<String> {
+            let p = iscsi_login_plan(ctx, &st, "127.0.0.1", "iqn.2026-12.test:d1", true).unwrap();
+            p.steps.iter().filter_map(|s| match s {
+                Step::Run { argv, undo } if argv[..2] == ["systemctl", "enable"] => {
+                    assert_eq!(undo.as_ref().unwrap()[..], ["systemctl", "disable", argv[2].as_str()], "the undo disables only what it enabled");
+                    Some(argv[2].clone())
+                }
+                _ => None,
+            }).collect()
+        };
+        // the presets: the starter and the socket on, iscsi.service "indirect", iscsid.service off
+        let on = Ctx::fake(fedora.clone(), Family::Rhel, &[("systemctl is-enabled iscsi-starter.service", 0, "enabled\n"), ("systemctl is-enabled iscsi.service", 0, "indirect\n"), ("systemctl is-enabled iscsid.socket", 0, "enabled\n"), ("systemctl is-enabled iscsid.service", 1, "disabled\n")]);
+        assert!(enables(&on).is_empty(), "{:?}", enables(&on));
+        let off = Ctx::fake(fedora, Family::Rhel, &[("systemctl is-enabled iscsi-starter.service", 1, "disabled\n"), ("systemctl is-enabled iscsi.service", 0, "indirect\n"), ("systemctl is-enabled iscsid.socket", 1, "disabled\n"), ("systemctl is-enabled iscsid.service", 1, "disabled\n")]);
+        assert_eq!(enables(&off), ["iscsi-starter.service", "iscsid.socket"]);
+        let debian = Root(dir.join("debian"));
+        for u in ["open-iscsi.service", "iscsid.service", "iscsid.socket"] {
+            debian.write_atomic(&format!("/lib/systemd/system/{u}"), b"[Unit]\n", 0o644, None).unwrap();
+        }
+        let deb = Ctx::fake(debian, Family::Debian, &[("systemctl is-enabled open-iscsi.service", 1, "disabled\n"), ("systemctl is-enabled iscsid.socket", 0, "enabled\n"), ("systemctl is-enabled iscsid.service", 1, "disabled\n")]);
+        assert_eq!(enables(&deb), ["open-iscsi.service"]);
+        // not at boot: nothing enabled
+        assert!(!iscsi_login_plan(&off, &st, "127.0.0.1", "iqn.2026-12.test:d1", false).unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv[0] == "systemctl")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// nbdtab: device (with or without /dev/), host, export, options; comments skipped.
     #[test]
