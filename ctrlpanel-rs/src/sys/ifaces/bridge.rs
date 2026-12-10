@@ -696,7 +696,12 @@ fn nm_remove(ctx: &Ctx, net: &Net, i: &Iface, plan: &mut Plan) -> Result<(), Str
     let touched: Vec<Touched> = files.iter().map(|f| Touched { path: f.clone(), new: None, existed: true }).collect();
     keep::files(plan, &i.name, &touched, std::slice::from_ref(&script), &format!("removing {}", i.name), net.systemd);
     if i.active {
-        plan.steps.push(Step::Run { argv: owned(&["nmcli", "connection", "down", "uuid", &i.id]), undo: Some(vec!["sh".into(), "-c".into(), format!("nmcli connection up uuid {} >/dev/null 2>&1; exit 0", sq(&i.id))]) });
+        // tolerant: removing the files and reloading deactivates the profiles anyway, and right
+        // after the ports were activated again NetworkManager can be between two activations
+        plan.steps.push(Step::Run {
+            argv: vec!["sh".into(), "-c".into(), format!("nmcli connection down uuid {} >/dev/null 2>&1; exit 0", sq(&i.id))],
+            undo: Some(vec!["sh".into(), "-c".into(), format!("nmcli connection up uuid {} >/dev/null 2>&1; exit 0", sq(&i.id))]),
+        });
     }
     for f in files {
         plan.steps.push(Step::Remove { path: f });

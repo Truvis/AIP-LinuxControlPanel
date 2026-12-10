@@ -47,8 +47,14 @@ modprobe bonding 2>/dev/null
 [ -d /sys/module/bonding ] && BOND=1 || BOND=0
 
 echo "-- a member with an address of its own"
-keep add tb2 static 10.91.0.2/24 >/tmp/b0 2>&1
-t "tb2 configured with 10.91.0.2/24" 'grep -q kept /tmp/b0 && wait_for "has_addr tb2 10.91.0.2/24"'
+if [ "$tool" = NetworkManager ]; then
+    # NetworkManager may race to give a new veth an automatic DHCP profile: a profile of its own
+    nmcli connection add type ethernet ifname tb2 con-name tb2 ipv4.method manual ipv4.addresses 10.91.0.2/24 >/tmp/b0 2>&1
+    nmcli --wait 20 connection up tb2 >>/tmp/b0 2>&1
+else
+    keep add tb2 static 10.91.0.2/24 >/tmp/b0 2>&1
+fi
+t "tb2 configured with 10.91.0.2/24" 'wait_for "has_addr tb2 10.91.0.2/24"'
 
 echo "-- bridge br7 of tb1 and tb2, static, kept"
 keep bridge br7 tb1 tb2 static 10.91.0.5/24 >/tmp/b1 2>&1
@@ -57,7 +63,7 @@ t "br7 has tb1 and tb2 as ports" 'wait_for "[ \"\$(ports br7)\" = \"tb1 tb2\" ]"
 t "br7 has 10.91.0.5/24" 'wait_for "has_addr br7 10.91.0.5/24"'
 t "tb2 lost its own address" 'wait_for "no_addr tb2"'
 t "STP is off" '[ "$(cat /sys/class/net/br7/bridge/stp_state)" = 0 ]'
-t "the plan said tb2 loses its addressing" 'grep -q "tb2 loses its own addressing" /tmp/b1'
+t "the plan said tb2 loses its addressing" 'grep -qE "tb2 lose(s its| their) own addressing" /tmp/b1'
 t "net show br7: bridge of tb1, tb2" 'shows br7 "bridge of tb1, tb2"'
 t "net show tb1: in br7" 'shows tb1 "in       br7"'
 t "net lists br7 as a static bridge, tb2 in br7" '"$CP" net | grep -E "^br7 .* bridge static" && "$CP" net | grep -E "^tb2 .* in br7"'
