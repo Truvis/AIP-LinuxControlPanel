@@ -55,6 +55,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | Make VFAT, ext4 and XFS file systems; mount and unmount | Storage › Disks `f`, `m`, `u`; fstab `m` | panel, cli |
 | Mount NFS | fstab `n` with host:/export and type nfs | panel, cli |
 | autofs | Storage › Automount: `n` a new automount directory (an indirect map), `a` a share in it, `d` a direct mount, `x` remove, `s` start autofs; `ctrlpanel autofs` | panel, cli |
+| Software RAID (md) | Storage › RAID: arrays and members with their health, rebuild and check progress; `c`/`p`/`s` check, repair, stop; `x` take a member out; `a` add a disk; `w` record in mdadm.conf; `m` start the monitor; `S` check on a schedule; checks `stor-md-*`; `ctrlpanel raid` | panel, cli |
 | Diagnose and correct permission problems | Storage › Disk usage `i`, `p`, `o` | panel |
 
 ## Deploying and maintaining

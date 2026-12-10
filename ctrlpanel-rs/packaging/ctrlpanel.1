@@ -549,6 +549,44 @@ Remove a share, or a mount point (its line, and its map when nothing is left in 
 .B autofs start
 Start autofs, and start it at boot. A running autofs is reloaded after every change.
 .TP
+.BR raid " [" list "] [" \-\-json ]
+Software RAID: the md arrays from /proc/mdstat and /sys/block/md*/md, each with its level,
+health (degraded, rebuilding, checking with how far and how fast), the copies a check found
+different, whether mdadm.conf names it, and its members with their roles (active, spare,
+rebuilding, faulty); then whether mdadm's monitor runs and whether the arrays are checked on a
+schedule.
+.TP
+\fBraid check\fP|\fBrepair\fP|\fBidle\fP \fIMD\fP
+Start a check of a redundant array (every block read; the copies that differ are counted),
+a repair (those copies rewritten to agree), or stop the one running
+.RB ( "mdadm \-\-action" ).
+A rollback stops it, or starts it again.
+.TP
+\fBraid remove\fP \fIMD\fP \fIDEV\fP
+Take a member out: an active one is failed first. Refused when the array can't lose it (raid0,
+or a redundant array that has lost all it can). A rollback adds it back
+.RB ( \-\-re\-add ).
+.TP
+\fBraid add\fP \fIMD\fP \fIDEV\fP
+Add a disk: rebuilt into a degraded array at once, else kept as a spare. Refused when it is
+mounted, holds a file system or other signature (unless it is a former member of the same
+array), is used by something, or is smaller than each member.
+.TP
+.B raid conf
+Record in mdadm.conf (/etc/mdadm.conf, else /etc/mdadm/mdadm.conf) the arrays it doesn't name,
+with their lines from
+.BR "mdadm \-\-detail \-\-scan" ;
+on Debian and Ubuntu the initramfs, which carries a copy, is rebuilt after the change and after
+a rollback.
+.TP
+.B raid monitor
+Start mdadm's monitor (mdmonitor.service), first writing what its unit needs: on Fedora and the
+RHEL family /etc/mdadm.conf, on Debian and Ubuntu MAILADDR when nothing says where alerts go.
+.TP
+.B raid schedule
+Check the arrays on a schedule: Debian's checkarray cron job (AUTOCHECK=true) or mdcheck
+timers, the RHEL family's raid\-check.timer.
+.TP
 .BR "fw status" " [" \-\-json ]
 Whether there is a firewall, judged from the loaded rules rather than from what is installed:
 incoming IPv4 and IPv6 are filtered when an input chain drops or rejects what nothing allowed

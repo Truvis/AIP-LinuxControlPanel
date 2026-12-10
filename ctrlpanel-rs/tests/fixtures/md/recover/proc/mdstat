@@ -1,0 +1,6 @@
+Personalities : [raid1] [raid6] [raid5] [raid4] 
+md0 : active raid1 vdc[3] vdb[0]
+      261120 blocks super 1.2 [2/1] [U_]
+      [>....................]  recovery =  1.5% (4480/261120) finish=1.9min speed=2240K/sec
+      
+unused devices: <none>

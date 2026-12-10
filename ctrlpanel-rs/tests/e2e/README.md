@@ -450,3 +450,23 @@ CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run deb12 'sh /work/e2e-modules
 `modules_ui.py` needs pyte in the guest (`apt-get install python3-pyte`; behind a TLS-inspecting
 proxy, install its CA in the guest first).
 
+
+## Software RAID in QEMU
+
+md arrays need a kernel and block devices of their own. `CTRLPANEL_VM_DISKS=4x256M` gives the
+guest four blank disks with serial numbers ctrlpanel-1 to ctrlpanel-4 after its own (the system
+disk is named first in the boot order). `e2e-raid.sh` and `raid_ui.py` find them by those serial
+numbers, refuse to start without them, and touch no other disk. The guests have no route out:
+the packages come from a container of the same release (`apt-get download mdadm python3-pyte
+python3-wcwidth`, `dnf download mdadm libreport-filesystem`) and are installed from /work.
+
+```bash
+mkdir -p work && cp target/x86_64-unknown-linux-gnu/release/ctrlpanel tests/e2e/e2e-raid.sh tests/e2e/raid_ui.py work/
+CTRLPANEL_WORK=work CTRLPANEL_VM_DISKS=4x256M python3 tests/e2e/qemu_vm.py boot raid debian-12-nocloud-amd64.qcow2 2048
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run raid 'DEBIAN_FRONTEND=noninteractive dpkg -i /work/*.deb' 900
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run raid 'sh /work/e2e-raid.sh /work/ctrlpanel' 1800
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py run raid 'python3 /work/raid_ui.py /work/ctrlpanel' 900
+```
+
+Installing mdadm on Debian rebuilds the initramfs, as does `raid conf` and its rollback: several
+minutes each without KVM.

@@ -81,6 +81,7 @@ _ctrlpanel() {
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
             autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
+            raid) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             system) [[ -z $sub ]] && cand+=(--json) ;;
             proc) [[ $sub != signal && $sub != set ]] && cand+=(--json) ;;
             checks) cand+=(--markdown) ;;
@@ -94,7 +95,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs fw preload scan troubleshoot modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid fw preload scan troubleshoot modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -299,6 +300,19 @@ _ctrlpanel() {
                 elif ((n == 2)) && [[ $sub == add || $sub == remove ]]; then
                     # the mount points of the master map and its .autofs files
                     mapfile -t cand < <(cat /etc/auto.master /etc/auto.master.d/*.autofs 2>/dev/null | awk '$1 ~ /^\// { print $1 }')
+                fi
+                ;;
+            raid)
+                if ((n == 1)); then
+                    cand=(list check repair idle remove add conf monitor schedule)
+                elif ((n == 2)) && [[ $sub =~ ^(check|repair|idle|remove|add)$ ]]; then
+                    # the arrays /proc/mdstat lists
+                    mapfile -t cand < <(awk '$1 ~ /^md/ && $2 == ":" { print $1 }' /proc/mdstat 2>/dev/null)
+                elif ((n == 3)) && [[ $sub == remove ]]; then
+                    # that array's members
+                    mapfile -t cand < <(ls /sys/block/"${args[2]}"/md 2>/dev/null | sed -n 's/^dev-//p')
+                elif ((n == 3)) && [[ $sub == add ]]; then
+                    mapfile -t cand < <(compgen -f -- "${cur:-/dev/}")
                 fi
                 ;;
             flatpak)

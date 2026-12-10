@@ -9,7 +9,9 @@ mac_ui.py: an LSM policy): a container shares its host's kernel, which may have 
 without KVM (TCG); Debian 12's nocloud image boots in about 40 seconds that way and logs root
 in without a password on the console. Fedora Cloud needs a cloud-init seed that sets a root
 password: give the seed image in $CTRLPANEL_VM_SEED and the password in
-$CTRLPANEL_VM_PASSWORD.
+$CTRLPANEL_VM_PASSWORD. $CTRLPANEL_VM_DISKS ("4x256M") adds that many blank disks after the
+others, with serial numbers ctrlpanel-1, ctrlpanel-2... (for e2e-raid.sh: md arrays need a kernel
+and block devices of their own).
 
   vm.py boot NAME IMAGE [MEM]   start NAME from a fresh overlay of IMAGE, wait for the login prompt, log in as root
   vm.py run NAME 'CMD' [TIMEOUT] run CMD as root in the guest, print its output, exit with its status
@@ -75,10 +77,22 @@ def boot(name, image, mem="2048"):
     if os.path.exists(sp):
         os.remove(sp)
     log = open(os.path.join(HERE, f"{name}.qemu.log"), "w")
+    # blank disks: "N" or "NxSIZE"
+    extra = []
+    spec = os.environ.get("CTRLPANEL_VM_DISKS", "")
+    if spec:
+        n, _, size = spec.partition("x")
+        for i in range(1, int(n) + 1):
+            d = os.path.join(HERE, f"{name}-disk{i}.qcow2")
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", d, size or "256M"], check=True)
+            extra += ["-drive", f"file={d},if=none,id=extra{i},format=qcow2", "-device", f"virtio-blk-pci,drive=extra{i},serial=ctrlpanel-{i}"]
     subprocess.Popen(
         ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "4", "-m", mem,
-         "-drive", f"file={overlay},if=virtio",
+         # with blank disks, the system disk is named first in the boot order (the firmware
+         # would otherwise try a blank one)
+         *(["-drive", f"file={overlay},if=none,id=system,format=qcow2", "-device", "virtio-blk-pci,drive=system,bootindex=0"] if extra else ["-drive", f"file={overlay},if=virtio"]),
          *(["-drive", f"file={os.environ['CTRLPANEL_VM_SEED']},format=raw,if=virtio,readonly=on"] if os.environ.get("CTRLPANEL_VM_SEED") else []),
+         *extra,
          "-nic", "user,model=virtio-net-pci",
          "-virtfs", f"local,path={WORK},mount_tag=work,security_model=none",
          "-display", "none", "-monitor", "none",

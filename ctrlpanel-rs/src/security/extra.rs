@@ -1268,6 +1268,126 @@ pub fn rescue_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
     verdict(bad, warn, "a root shell without a password is one boot away", "console reboot left on", "single-user and emergency modes ask for root's password; no debug shell")
 }
 
+// ---------------------------------------------------------------- software RAID (md arrays)
+
+/// The md arrays here, or the finding for a system without any (or without one that keeps
+/// copies, when `redundant`).
+fn md_state(ctx: &Ctx, redundant: bool) -> Result<crate::sys::mdraid::State, Finding> {
+    let st = crate::sys::mdraid::read(ctx);
+    if st.arrays.is_empty() {
+        return Err(Finding::na("no software RAID (md) arrays"));
+    }
+    if redundant && st.arrays.iter().all(|a| !a.redundant()) {
+        return Err(Finding::na("no md array keeps redundant copies (raid0 or linear only)"));
+    }
+    Ok(st)
+}
+
+/// Every md array has all its members: none inactive, degraded or with a failed member; one
+/// being rebuilt or resynced has no redundancy until it finishes; a check that found copies
+/// that differ is reported.
+pub fn md_health_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = match md_state(ctx, false) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    for a in &st.arrays {
+        let failed: Vec<&str> = a.members.iter().filter(|m| m.role() == "faulty").map(|m| m.name.as_str()).collect();
+        let what = format!("{} ({})", a.name, a.level);
+        if a.trouble() {
+            bad.push(format!("{what}: {}{}", a.health(), if failed.is_empty() { String::new() } else { format!(", {} failed", failed.join(", ")) }));
+        } else if matches!(a.action.as_str(), "resync" | "recover" | "reshape") {
+            warn.push(format!("{what}: {}, without full redundancy until it finishes", a.health()));
+        } else if a.mismatch > 0 && matches!(a.action.as_str(), "idle" | "") {
+            warn.push(format!("{what}: its last check found {} sectors whose copies differ (mismatch_cnt); a repair makes them agree (ctrlpanel raid repair {})", a.mismatch, a.name));
+        }
+    }
+    let ok = format!("{} array{} with every member in place", st.arrays.len(), if st.arrays.len() == 1 { "" } else { "s" });
+    verdict(bad, warn, "an array is degraded or failed: one more failed disk loses data", "an array is rebuilding or its copies differ", &ok)
+}
+
+/// Something watches the arrays: an `mdadm --monitor` runs, and its alerts go somewhere (mail
+/// with a mail program to send it, a PROGRAM, or syslog).
+pub fn md_monitor_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = match md_state(ctx, true) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let sendmail = ctx.exists("/usr/sbin/sendmail");
+    match &st.monitor {
+        None => {
+            let why = if ctx.family == Family::Rhel && !st.conf_exists {
+                ": mdmonitor.service starts only once /etc/mdadm.conf exists, and there is none"
+            } else if ctx.family == Family::Debian && st.mailaddr.is_empty() && st.program.is_empty() {
+                ": its unit runs without --syslog, so it needs MAILADDR or PROGRAM in mdadm.conf, and there is neither"
+            } else {
+                ""
+            };
+            Finding::fail(format!("nothing watches the arrays (no mdadm --monitor runs){why}; a failed disk goes unnoticed until the next one fails"))
+        }
+        Some(cmd) if !st.alerts_go(sendmail) => Finding::warn(format!("{cmd} runs, but its alerts go nowhere: MAILADDR {} with no mail program at /usr/sbin/sendmail, no PROGRAM, no --syslog", if st.mailaddr.is_empty() { "unset".to_string() } else { st.mailaddr.clone() })),
+        Some(cmd) => {
+            let to: Vec<String> = [
+                cmd.split_whitespace().any(|w| w == "--syslog" || w == "-y").then(|| "syslog".to_string()),
+                (!st.mailaddr.is_empty() && sendmail).then(|| format!("mail to {}", st.mailaddr)),
+                (!st.program.is_empty()).then(|| format!("program {}", st.program)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            Finding::pass(format!("{cmd} runs; alerts go to {}", to.join(", ")))
+        }
+    }
+}
+
+/// Start mdadm's monitor, with the configuration its unit needs first.
+pub fn md_monitor_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine::Plan, String> {
+    let st = crate::sys::mdraid::read(ctx);
+    if st.monitor.is_some() {
+        return Err("the monitor runs; set MAILADDR (with a mail transfer agent) or PROGRAM in mdadm.conf, or run it with --syslog, for its alerts to go somewhere".into());
+    }
+    crate::sys::mdraid::monitor_plan(ctx, &st)
+}
+
+/// mdadm.conf names every array (by UUID), so each keeps its name at boot rather than becoming
+/// md127, and tools that read the file know it.
+pub fn md_conf_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = match md_state(ctx, false) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    let missing: Vec<String> = st.arrays.iter().filter(|a| !a.in_conf).map(|a| format!("{} ({})", a.name, if a.label.is_empty() { a.level.clone() } else { a.label.clone() })).collect();
+    if missing.is_empty() {
+        Finding::pass(format!("{} names every array", st.conf))
+    } else {
+        Finding::warn(format!("{} doesn't name {}: at boot it may be assembled under another name (md127), and what reads the file (mdadm --assemble --scan, the initramfs) doesn't know it", if st.conf_exists { st.conf.clone() } else { format!("{} doesn't exist and so", st.conf) }, missing.join(", ")))
+    }
+}
+
+/// Record the arrays in mdadm.conf.
+pub fn md_conf_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine::Plan, String> {
+    crate::sys::mdraid::conf_plan(ctx, &crate::sys::mdraid::read(ctx))
+}
+
+/// The arrays are checked on a schedule: a check reads every copy, which finds a disk's bad
+/// blocks while the other copies can still rewrite them.
+pub fn md_scrub_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let st = match md_state(ctx, true) {
+        Ok(s) => s,
+        Err(f) => return f,
+    };
+    match &st.scrub {
+        Some(s) => Finding::pass(format!("checked on a schedule: {s}")),
+        None => Finding::warn("nothing checks the arrays on a schedule: a bad block on one disk is found only when the other copy is needed, which may be too late"),
+    }
+}
+
+/// Schedule the periodic check.
+pub fn md_scrub_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine::Plan, String> {
+    crate::sys::mdraid::scrub_plan(ctx, &crate::sys::mdraid::read(ctx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

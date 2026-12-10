@@ -215,6 +215,17 @@ USAGE
                                               a direct mount at PATH
   ctrlpanel autofs remove MOUNT [KEY]         remove a share (KEY), or a mount point and its empty map
   ctrlpanel autofs start                      start autofs, and start it at boot
+  ctrlpanel raid [--json]                     software RAID: md arrays, their members, rebuilds and
+                                              checks, whether mdadm.conf names them, what watches them
+  ctrlpanel raid check|repair|idle MD         start a check (counts copies that differ) or a repair of
+                                              an array, or stop it
+  ctrlpanel raid remove MD DEV                take a member out (an active one is failed first; refused
+                                              when the array would stop); rollback adds it back
+  ctrlpanel raid add MD DEV                   add a disk: rebuilt into a degraded array, else a spare
+  ctrlpanel raid conf                         record the arrays in mdadm.conf (Debian: and the initramfs)
+  ctrlpanel raid monitor                      start mdadm's monitor, with the configuration it needs
+  ctrlpanel raid schedule                     check the arrays on a schedule (checkarray, mdcheck or
+                                              raid-check, as the package provides)
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -480,6 +491,7 @@ fn main() -> ExitCode {
         Some("net") => net_cmd(&d, rest, &o),
         Some("flatpak") => flatpak_cmd(&d, rest, &o),
         Some("autofs") => autofs_cmd(&d, rest, &o),
+        Some("raid") => raid_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
@@ -1305,6 +1317,75 @@ fn autofs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         Some("start") => autofs::service_plan(&st),
         Some(v @ ("add-dir" | "add" | "add-direct" | "remove")) => Err(format!("too many arguments for autofs {v}; see `ctrlpanel --help`")),
         Some(other) => Err(format!("unknown autofs command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    };
+    plan_or_fail(plan, o)
+}
+
+/// The raid subcommands: list, check, repair, idle, remove, add, conf, monitor and schedule.
+fn raid_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::mdraid;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let st = mdraid::read(&ctx);
+    let verb = rest.first().map(String::as_str);
+    let arg = |i: usize| rest.get(i).map(String::as_str).unwrap_or("");
+    if !matches!(verb, None | Some("list")) && !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel raid {} needs root (try --dry-run to preview)", util::sanitize(verb.unwrap_or(""))));
+    }
+    if !st.installed && !matches!(verb, None | Some("list")) {
+        return fail("mdadm isn't installed (ctrlpanel pkg install mdadm)".into());
+    }
+    let plan = match verb {
+        None | Some("list") => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            if st.arrays.is_empty() {
+                println!("no software RAID (md) arrays{}", if st.installed { "" } else { "; mdadm isn't installed" });
+                return ExitCode::SUCCESS;
+            }
+            for a in &st.arrays {
+                let h = a.health();
+                let color = if a.trouble() { "31" } else if h == "ok" { "32" } else { "33" };
+                let mut extra = Vec::new();
+                if let Some(k) = a.speed_kib {
+                    extra.push(format!("{k} KiB/s"));
+                }
+                if !a.finish.is_empty() {
+                    extra.push(format!("done in {}", a.finish));
+                }
+                if a.mismatch > 0 {
+                    extra.push(format!("{} sectors mismatched", a.mismatch));
+                }
+                println!("{:<7} {:<7} {} {:<10} {}{}  {}", a.name, a.level, paint(&format!("{h:<22}"), color), util::fmt_bytes(a.size), if a.label.is_empty() { String::new() } else { format!("{}  ", a.label) }, if a.in_conf { "in mdadm.conf" } else { "not in mdadm.conf" }, extra.join(", "));
+                for m in &a.members {
+                    let r = m.role();
+                    let c = match r.as_str() {
+                        "faulty" => "31",
+                        "active" => "32",
+                        _ => "33",
+                    };
+                    println!("  {:<12} {} {}{}", m.dev, paint(&format!("{r:<11}"), c), m.slot.map(|s| format!("slot {s}")).unwrap_or_default(), if m.errors > 0 { format!("  {} read errors corrected", m.errors) } else { String::new() });
+                }
+            }
+            println!();
+            println!("monitor   {}", st.monitor.as_deref().unwrap_or("not running (ctrlpanel raid monitor)"));
+            println!("checked   {}", st.scrub.as_deref().unwrap_or("not on a schedule (ctrlpanel raid schedule)"));
+            println!("conf      {}{}", st.conf, if st.conf_exists { "" } else { " (doesn't exist)" });
+            return ExitCode::SUCCESS;
+        }
+        Some(a @ ("check" | "repair" | "idle")) if rest.len() == 2 => mdraid::find(&st, arg(1)).and_then(|x| mdraid::action_plan(x, a)),
+        Some("remove") if rest.len() == 3 => mdraid::find(&st, arg(1)).and_then(|x| mdraid::remove_plan(x, arg(2))),
+        Some("add") if rest.len() == 3 => mdraid::find(&st, arg(1)).and_then(|x| mdraid::add_plan(&ctx, &st, x, arg(2))),
+        Some("conf") if rest.len() == 1 => mdraid::conf_plan(&ctx, &st),
+        Some("monitor") if rest.len() == 1 => mdraid::monitor_plan(&ctx, &st),
+        Some("schedule") if rest.len() == 1 => mdraid::scrub_plan(&ctx, &st),
+        Some(v @ ("check" | "repair" | "idle" | "remove" | "add" | "conf" | "monitor" | "schedule")) => Err(format!("wrong arguments for raid {v}; see `ctrlpanel --help`")),
+        Some(other) => Err(format!("unknown raid command {}; see `ctrlpanel --help`", util::sanitize(other))),
     };
     plan_or_fail(plan, o)
 }
