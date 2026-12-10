@@ -1,0 +1,7 @@
+Origin: vendor.invalid
+Label: vendor
+Suite: stable
+Codename: stable
+Date: Thu, 10 Dec 2026 00:00:00 UTC
+Architectures: amd64
+Components: main

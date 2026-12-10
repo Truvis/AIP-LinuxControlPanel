@@ -1084,7 +1084,7 @@ Details that matter:
 | `upd-pending-security` | No pending security updates | high | auto |  |  |  |  |  |  |
 | `upd-crypto-policy` | System-wide crypto policy isn't LEGACY | medium | auto |  |  |  | 1.6.1 |  |  |
 | `upd-pkg-signatures` | Packages are checked against their signing keys | high | guidance |  | UBTU-24-300001 |  | 1.2.1.2 | RHEL-09-214015, RHEL-09-214020, RHEL-09-214025 | ATT&CK T1195.002; dnf.conf(5); sources.list(5); apt.conf(5); pacman.conf(5) |
-| `upd-repo-keys` | Repository signing keys are current and limited to their repository | medium | guidance | 1.2.1.1 |  | 1.2.1.1 | 1.2.1.1 | RHEL-09-214010 | ATT&CK T1195.002; sources.list(5) Signed-By; apt-key(8) (deprecated; /etc/apt/keyrings since APT 2.4); dnf.conf(5) gpgkey |
+| `upd-repo-keys` | Repository signing keys are current and limited to their repository | medium | auto, single | 1.2.1.1 |  | 1.2.1.1 | 1.2.1.1 | RHEL-09-214010 | ATT&CK T1195.002; sources.list(5) Signed-By; apt-key(8) (deprecated; /etc/apt/keyrings since APT 2.4); dnf.conf(5) gpgkey |
 
 #### SSH server
 
