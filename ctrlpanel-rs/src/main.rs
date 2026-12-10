@@ -151,8 +151,10 @@ USAGE
   ctrlpanel net set IFACE dhcp|static [ADDR/PREFIX[,...]] [gw IP|none] [dns IP[,...]|none]
                                               [mtu N|default] [ipv6 keep|auto|static|off]
                                               [addr6 ADDR6/PREFIX] [gw6 IP6]
+                                              [routes 'NET/PREFIX via IP [metric N], ...'|none]
                                               change its settings through its tool (what isn't given
-                                              stays; IPv6 only when asked); keep the change within 180
+                                              stays; IPv6 only when asked; static routes, IPv4 and
+                                              IPv6, replace the ones there); keep the change within 180
                                               seconds or it is undone
   ctrlpanel net add IFACE dhcp|static ...     configure an interface nothing configures yet
   ctrlpanel net edit IFACE                    edit the file behind it in $EDITOR, then check and apply it
@@ -1648,6 +1650,7 @@ fn net_args(args: &[String], cur: &sys::ifaces::Cfg) -> Result<sys::ifaces::Cfg,
     };
     let (mut addrs, mut gw, mut dns, mut mtu) = (None::<String>, None::<String>, None::<String>, None::<String>);
     let (mut v6, mut addrs6, mut gw6) = (None::<String>, Vec::<String>::new(), String::new());
+    let mut routes: Option<String> = None;
     while let Some(t) = it.next() {
         let mut val = || it.next().map(str::to_string).ok_or_else(|| format!("{t} needs a value"));
         match t {
@@ -1657,11 +1660,12 @@ fn net_args(args: &[String], cur: &sys::ifaces::Cfg) -> Result<sys::ifaces::Cfg,
             "ipv6" | "v6" => v6 = Some(val()?),
             "addr6" | "address6" => addrs6.push(val()?),
             "gw6" | "gateway6" => gw6 = val()?,
+            "routes" | "route" => routes = Some(val()?),
             // A word with a : and a / is an IPv6 address; one with a / or a . an IPv4 address.
             // Several are joined with commas.
             a if a.contains(':') && a.contains('/') => addrs6.push(a.to_string()),
             a if !a.contains(':') && (a.contains('/') || a.contains('.')) => addrs = Some(addrs.map(|x| format!("{x},{a}")).unwrap_or_else(|| a.to_string())),
-            other => return Err(format!("unknown argument {}: give addresses, gw, dns, mtu, ipv6, addr6 or gw6", util::sanitize(other))),
+            other => return Err(format!("unknown argument {}: give addresses, gw, dns, mtu, ipv6, addr6, gw6 or routes", util::sanitize(other))),
         }
     }
     // "none" (or "default" for the MTU) clears a setting. What isn't given stays as it is,
@@ -1673,7 +1677,13 @@ fn net_args(args: &[String], cur: &sys::ifaces::Cfg) -> Result<sys::ifaces::Cfg,
     let mtu = mtu.map(|m| none(m, "default")).unwrap_or_else(|| cur.mtu.clone());
     // IPv6 stays as it is unless asked; IPv6 addresses or a gateway alone mean static.
     let v6 = v6.unwrap_or_else(|| if addrs6.is_empty() && gw6.is_empty() { String::new() } else { "static".into() });
-    sys::ifaces::Cfg::parse(if dhcp { "dhcp" } else { "static" }, &addrs, &gw, &dns, &mtu)?.with_v6(&v6, &addrs6.join(","), &gw6)
+    let mut c = sys::ifaces::Cfg::parse(if dhcp { "dhcp" } else { "static" }, &addrs, &gw, &dns, &mtu)?.with_v6(&v6, &addrs6.join(","), &gw6)?;
+    // routes: the list given ("none" for none), else as they are
+    c.routes = match routes {
+        Some(r) => Some(sys::ifaces::parse_routes(&r)?),
+        None => cur.routes.clone(),
+    };
+    Ok(c)
 }
 
 /// The net subcommands: list, show, set, add, edit, remove, up and down.
@@ -1734,6 +1744,11 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             if let Some(c) = &i.cfg {
                 println!("  ipv4     {} {} gateway {} dns {} mtu {}", c.summary(), c.addrs.join(","), if c.gateway.is_empty() { "-" } else { &c.gateway }, if c.dns.is_empty() { "-".into() } else { c.dns.join(",") }, if c.mtu.is_empty() { "default" } else { &c.mtu });
+                match &c.routes {
+                    Some(r) if !r.is_empty() => println!("  routes   {}", ifaces::routes_text(r)),
+                    None => println!("  routes   set in the file, with settings the panel doesn't model"),
+                    _ => {}
+                }
             }
             for n in &i.notes {
                 println!("  · {n}");

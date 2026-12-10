@@ -290,13 +290,15 @@ impl Network {
         let addrs: Vec<String> = self.data.ifaces.iter().find(|x| x.name == name).map(|x| x.addrs.iter().filter(|a| a.contains('.')).cloned().collect()).unwrap_or_default();
         let gateway = self.data.routes.iter().find(|l| l.starts_with("default") && l.contains(&format!(" dev {name}"))).and_then(|l| l.split(" via ").nth(1)).and_then(|g| g.split_whitespace().next()).unwrap_or("").to_string();
         let dns: Vec<String> = self.data.dns.iter().filter_map(|l| l.strip_prefix("nameserver")).map(|v| v.trim().to_string()).filter(|v| !v.starts_with("127.")).collect();
-        Cfg { dhcp: addrs.is_empty(), addrs, gateway, dns, ..Default::default() }
+        // nothing configures it: no static routes to keep
+        Cfg { dhcp: addrs.is_empty(), addrs, gateway, dns, routes: Some(vec![]), ..Default::default() }
     }
 
     /// The address form for an interface, filled with its current settings (what it has now,
     /// for one nothing configures). `tag` is set, add or none.
     fn form(&mut self, i: &ifaces::Iface, tag: &'static str) -> Act {
         let c = i.cfg.clone().unwrap_or_else(|| self.live_cfg(&i.name));
+        let routes = routes_field(&c);
         self.target = i.name.clone();
         let now6: Vec<&String> = self.data.ifaces.iter().find(|x| x.name == i.name).map(|x| x.addrs.iter().filter(|a| a.contains(':') && !a.starts_with("fe80")).collect()).unwrap_or_default();
         // what it has now first: a long hint is cut at the dialog's edge
@@ -323,6 +325,7 @@ impl Network {
                 Field::choice("IPv6", "keep", &["keep", "auto", "static", "off"], &v6_hint),
                 Field::new("IPv6 addresses", String::new(), "IPv6 with prefix length, comma-separated: 2001:db8::10/64").when(5, "static"),
                 Field::new("IPv6 gateway", String::new(), "IPv6 default gateway, often a link-local fe80:: address; empty for none").when(5, "static"),
+                Field::new("Static routes", routes, "NETWORK/PREFIX via ROUTER [metric N], comma-separated: 10.20.0.0/16 via 192.0.2.1; empty for none"),
             ],
         }
     }
@@ -598,6 +601,7 @@ impl View for Network {
                             row("file", &i.file),
                             row("state", &i.state),
                             row("IPv4", &i.cfg.as_ref().map(|c| format!("{}  {}  gateway {}  DNS {}  MTU {}", c.summary(), c.addrs.join(", "), if c.gateway.is_empty() { "-" } else { &c.gateway }, if c.dns.is_empty() { "-".into() } else { c.dns.join(", ") }, if c.mtu.is_empty() { "default" } else { &c.mtu })).unwrap_or_default()),
+                            row("routes", &i.cfg.as_ref().map(|c| match &c.routes { Some(r) if r.is_empty() => String::new(), Some(r) => ifaces::routes_text(r), None => "set in the file, with settings the panel doesn't model".into() }).unwrap_or_default()),
                             row("locked", &i.block),
                         ]
                         .into_iter()
@@ -806,8 +810,11 @@ impl View for Network {
             }
             return crate::sys::firewall::rule_plan(&c, &self.data.fw, &r, true, crate::util::systemd_timer()).map(Act::Confirm);
         }
-        let cfg = Cfg::parse(get(0), get(1), get(2), get(3), get(4))?.with_v6(get(5), get(6), get(7))?;
+        let mut cfg = Cfg::parse(get(0), get(1), get(2), get(3), get(4))?.with_v6(get(5), get(6), get(7))?;
         let i = self.net.get(&self.target).cloned().ok_or_else(|| format!("{} is gone", self.target))?;
+        // routes left as shown stay as they are
+        let old = i.cfg.clone().unwrap_or_else(|| self.live_cfg(&i.name));
+        cfg.routes = if get(8).trim() == routes_field(&old).trim() { old.routes.clone() } else { Some(ifaces::parse_routes(get(8))?) };
         let session = self.session();
         let c = ctx(sh);
         let mut plan = if tag == "add" { ifaces::add_plan(&c, &self.net, &i, &cfg, session.as_deref()) } else { ifaces::set_plan(&c, &self.net, &i, &cfg, session.as_deref()) }?;
@@ -927,5 +934,14 @@ impl View for Network {
             return self.ptree.as_mut().map(|t| &mut t.table);
         }
         if self.is_table() { Some(&mut self.table) } else { None }
+    }
+}
+
+/// The routes as the form shows them; for routes the panel doesn't model, a word that says so
+/// (left as it is, they stay).
+fn routes_field(c: &Cfg) -> String {
+    match &c.routes {
+        Some(r) => ifaces::routes_text(r),
+        None => "(kept: set in the file)".into(),
     }
 }

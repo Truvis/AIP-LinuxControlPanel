@@ -282,7 +282,7 @@ _ctrlpanel() {
           elif (( CURRENT == 4 )) && [[ $words[2] == (set|add) ]]; then
             _values 'method' dhcp static && ret=0
           elif (( CURRENT > 4 )) && [[ $words[2] == (set|add) ]]; then
-            _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' && ret=0
+            _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down"))' && ret=0
           fi
