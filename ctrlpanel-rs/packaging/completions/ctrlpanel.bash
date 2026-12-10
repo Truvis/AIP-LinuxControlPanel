@@ -68,11 +68,11 @@ _ctrlpanel() {
             fix) cand+=(--failed) ;;
             history | cleanup) cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
-            mac | container) [[ -z $sub ]] && cand+=(--json) ;;
+            mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             scan) cand+=(--json) ;;
-            modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json) ;;
+            modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
@@ -148,13 +148,21 @@ _ctrlpanel() {
                 ;;
             mac)
                 if ((n == 1)); then
-                    cand=(bool mode profile)
+                    cand=(bool mode profile new-profile port fcontext permissive module lsm)
                 elif ((n == 2)) && [[ $sub == mode ]]; then
                     cand=(enforcing permissive)
+                elif ((n == 2)) && [[ $sub == port || $sub == permissive ]]; then
+                    cand=(add remove)
+                elif ((n == 2)) && [[ $sub == fcontext ]]; then
+                    cand=(add set remove)
+                elif ((n == 2)) && [[ $sub == module ]]; then
+                    cand=(enable disable remove install)
+                elif ((n == 2)) && [[ $sub == lsm ]]; then
+                    cand=(set reset)
                 elif ((n == 3)) && [[ $sub == bool ]]; then
                     cand=(on off)
                 elif ((n == 3)) && [[ $sub == profile ]]; then
-                    cand=(complain enforce)
+                    cand=(complain enforce disable enable remove edit local)
                 fi
                 ;;
             swap)
@@ -345,7 +353,7 @@ _ctrlpanel() {
                 ;;
             modules)
                 if ((n == 1)); then
-                    cand=(idle block unblock load unload)
+                    cand=(idle block unblock load unload tree add)
                 elif ((n == 2)) && [[ $sub == block ]]; then
                     # modules from the full list whose state column says loaded, can (load) or blacklisted
                     mapfile -t cand < <(_ctrlpanel_run modules --all | awk 'NF >= 3 && $2 ~ /^(loaded|can|blacklisted)$/ { print $1 }')

@@ -34,7 +34,7 @@ terminal escape sequences before it is drawn.
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file |
 | 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
-| 0 | Security | 133 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux or AppArmor | fix one, fix a reviewed selection, roll back |
+| 0 | Security | 133 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
@@ -223,7 +223,8 @@ ctrlpanel pkg repo on|off ID                turn one on or off; a third-party on
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
 ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
 ctrlpanel ca trust|untrust FILE             the system CA trust store
-ctrlpanel mac [bool|mode|profile ...]       SELinux booleans and mode, AppArmor profiles
+ctrlpanel mac [bool|mode|profile|new-profile|port|fcontext|permissive|module|lsm ...]
+                                             SELinux, AppArmor and the LSM order
 ctrlpanel swap add PATH SIZE; lv grow VG/LV SIZE   a swap file; grow a logical volume
 ctrlpanel container [start|stop|restart|policy|rm NAME]   containers and VMs
 ctrlpanel power reboot|poweroff [now|+MIN|HH:MM] [MESSAGE]; power cancel
@@ -269,7 +270,13 @@ ctrlpanel scan [deep] [--json]              the rootkit scan (deep: every PID an
                                             tools, libraries and PAM modules verified; exit 2 on an alert)
 ctrlpanel modules [--all] [--json]          autoload helper, modprobe.d commands, hidden modules, files
                                             depmod doesn't know, what could load (exit 2 on an alert)
-ctrlpanel modules block|unblock MODULE      stop a module from loading, or undo that
+ctrlpanel modules block|unblock MODULE...   stop modules from loading, or undo that
+ctrlpanel modules load|unload MODULE...     load or unload now; unloading takes the modules that hold
+                                            them first, and refuses one held by a device, a mount or a
+                                            program, or with network interfaces of its kind
+ctrlpanel modules tree MODULE [--json]      what a module requires and what uses it, as trees
+ctrlpanel modules add MODULE [K=V...] [--now] [--boot]
+                                            load a module now and/or at every boot, with parameters
 ctrlpanel completions bash|zsh|fish         print the shell completion script
 ctrlpanel manpage                           print the manual page (ctrlpanel manpage | man -l -)
 
@@ -412,8 +419,16 @@ Volumes and swap: `P` a physical volume from an empty device, `g` a volume group
 for one, `l` a logical volume, `x` removes a logical volume nothing uses (after its name is
 typed: one-way), an empty group or an unused physical volume. In Packages, `l` installs a
 package file. In Startup › Scheduled, a new job can run once at a date and time. In Security ›
-Access control, `P` shows SELinux's port labels: `n` labels a port for a type, `x` removes a
-local label.
+Access control, SELinux has pages for its booleans (`B`), port labels (`P`: `n` labels a port,
+`x` removes a local label), file contexts (`F`: `n` adds a local rule, `e` changes its type, `x`
+removes it, each relabelling the files with `restorecon`), permissive domains (`D`: `n`, `x`),
+policy modules (`M`: Enter enables or disables, `i` installs a .cil or .pp at priority 400, `x`
+removes a local one after saving it for the rollback) and the LSMs (`L`). AppArmor's profiles
+take `c` complain, `e` enforce, `d` disable or enable, `E` edit the profile (checked with
+`apparmor_parser -Q`, then loaded), `o` its `local/` overrides, `n` a new profile in complain
+mode and `x` removes one ctrlpanel made. The LSMs page shows the active security modules and the
+kernel's built-in order; Enter sets `lsm=` (refusing an order that drops the SELinux or
+AppArmor in use) and `x` removes it.
 A process opens the same popup wherever it is listed (Processes' three tabs, Network › Traffic
 and Processes, an app's Processes; Enter or a double click): its signs, network use, chain of
 parents, storage I/O, internals, scheduling and limits and raw /proc files, with one set of
@@ -1174,13 +1189,31 @@ interfaces come from sysfs and getifaddrs.
     the file. Desktop entries (including a planted symlink in a home directory), cron.daily via
     `run-parts --test`, modules-load.d, lingering, `--global` user units, the default target and
     GRUB files with a stand-in `update-grub` are checked the same way.
+  - `tests/e2e/e2e-modules.sh`: kernel modules on a real kernel (Debian 12 in QEMU, since the
+    containers share a kernel without modules): 44 checks, then 5 after a reboot. The trees come
+    from modinfo and sysfs; unloading udp_tunnel unloads vxlan and wireguard first and the
+    rollback loads all three again; a program holding /dev/net/tun refuses unloading tun. It
+    found that a wireguard interface holds no reference to its module (refcnt stays 0), so
+    unloading wireguard would have deleted the interface for good: a module with network
+    interfaces of its link kind (resolved through modules.alias's rtnl-link- aliases) is now
+    refused, and counts as in use rather than idle. It also found that systemd's own
+    /usr/lib/modprobe.d/systemd.conf sets `options dummy numdummies=0`, which beat ctrlpanel's
+    options at boot (modprobe passes every options line and the kernel keeps the last value):
+    ctrlpanel's options file is now named to be read last, and the preview says which file it
+    overrides; after the reboot dummy came up with its three interfaces. `modules_ui.py` drives
+    the same in the panel (9 checks).
   - `tests/e2e/e2e-preload.sh`: 24 checks. With inert artifacts planted (a copy of libz preloaded
     into a sleeping process from /dev/shm, an executable memfd mapping, settings that name
     libraries that don't exist), `ctrlpanel preload` finds each one, says the preloaded copy was
     really loaded, exits 2, and the audit fails the right checks. With libz in
     /etc/ld.so.preload, ctrlpanel also finds it in its own memory map (the name is a symlink to
     the mapped file). `preload off` and its rollback work, and as nobody it says what it couldn't
-    read. AlmaLinux 9 and 10: 22 (no sudo in those images).
+    read. AlmaLinux 9 and 10: 22 (no sudo in those images). It also ran on Debian 12, Ubuntu
+    22.04, Fedora 41, AlmaLinux 9.9 (with sudo installed) and Arch, 26 checks each. Docker mounts
+    /dev/shm noexec, where ld.so refuses a preload ("cannot be preloaded (failed to map segment
+    from shared object): ignored") but leaves the file's first segment mapped read-only: ctrlpanel
+    called that "loaded", and now counts only a mapping of the library's code, reporting such an
+    attempt as an alert that wasn't loaded. `e2e-interrupt.py` passed 28 on the same five.
   - `tests/e2e/e2e-apps.sh`: 31 checks with nginx and HAProxy installed. Discovery (nginx's files
     come from nginx-common; socket-activated sshd is "on demand"; a oneshot unit an administrator
     wrote is an app of its own; plumbing is left out), ports from the units' cgroups, the

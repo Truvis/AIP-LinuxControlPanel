@@ -13,7 +13,12 @@
 //! | SELinux mode at boot | /etc/selinux/config SELINUX= | the file (its old text) | selinux_config(5) |
 //! | SELinux booleans | `getsebool -a` | `setsebool -P NAME on/off` (the other) | setsebool(8) |
 //! | SELinux port labels | `semanage port -l` (`-C`: the local ones) | `semanage port -a`/`-m`/`-d` (the opposite) | semanage-port(8) |
-//! | AppArmor profiles | /sys/kernel/security/apparmor/profiles | `aa-complain FILE` / `aa-enforce FILE` (the other) | aa-complain(8), aa-enforce(8) |
+//! | SELinux file contexts | `semanage fcontext -l -C` (the local rules) | `semanage fcontext -a`/`-m`/`-d`, then `restorecon -RF` on the path (the opposite, relabelled after) | semanage-fcontext(8), restorecon(8) |
+//! | SELinux permissive domains | `semanage permissive -l` | `semanage permissive -a`/`-d` (the other) | semanage-permissive(8) |
+//! | SELinux policy modules | `semodule --list-modules=full` | `semodule -e`/`-d` (the other); a local one (priority 400) `-X 400 -i FILE` / `-X 400 -r` (saved first with `-X 400 --cil -E`, which rollback installs again) | semodule(8) |
+//! | AppArmor profiles | /sys/kernel/security/apparmor/profiles, /etc/apparmor.d/disable | `aa-complain`/`aa-enforce`/`aa-disable FILE` (the mode it had) | aa-complain(8), aa-enforce(8), aa-disable(8) |
+//! | AppArmor profiles of ctrlpanel's | /etc/apparmor.d/ctrlpanel.NAME | written, checked with `apparmor_parser -Q -K`, loaded with `apparmor_parser -r` (unloaded with `-R`, removed) | apparmor_parser(8) |
+//! | LSMs | /sys/kernel/security/lsm (active), CONFIG_LSM in /boot/config-RELEASE (built-in order) | the `lsm=` kernel parameter (Startup > Boot's plan) | admin-guide/LSM/index.rst |
 //!
 //! Turning SELinux off for good is the `selinux=0` kernel argument on RHEL 9 and later
 //! (Startup > Boot adds kernel parameters); SELINUX=disabled in the config no longer turns it
@@ -209,6 +214,18 @@ pub fn read() -> Mac {
         for r in &mut rules {
             r.file = profile_file(&r.name, &files).unwrap_or_default();
         }
+        // disabled ones aren't loaded, so the kernel's list doesn't have them
+        let off: Vec<(String, String)> = std::fs::read_dir("/etc/apparmor.d/disable")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let file = format!("/etc/apparmor.d/{}", e.file_name().to_string_lossy());
+                files.iter().find(|(f, _)| *f == file).cloned()
+            })
+            .filter(|(f, _)| !rules.iter().any(|r| r.file == *f))
+            .collect();
+        rules.extend(disabled_profiles(&off));
         return Mac { kind: "apparmor".into(), mode: "enabled".into(), boot_mode: String::new(), rules };
     }
     Mac::default()
@@ -256,6 +273,486 @@ pub fn mode_plan(cur_now: &str, config: &str, mode: &str) -> Result<Plan, String
         p.notes.push("permissive only logs denials: the protection is off while it stays so".into());
     }
     Ok(p)
+}
+
+// ------------------------------------------------------------------------------- SELinux: names
+
+/// An SELinux type name: lowercase letters, digits and _, ending in _t.
+pub fn valid_type(t: &str) -> bool {
+    t.ends_with("_t") && t.len() <= 96 && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A policy module name, as semodule prints them: letters, digits, _ and -.
+pub fn valid_module(m: &str) -> bool {
+    !m.is_empty() && m.len() <= 96 && !m.starts_with('-') && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+// ------------------------------------------------------------------------------- SELinux: file contexts
+
+/// A local file-context rule (`semanage fcontext -l -C`): the path regex, the file type it
+/// applies to ("all files", "directory"...) and the context it gives.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FContext {
+    pub spec: String,
+    pub ftype: String,
+    pub context: String,
+}
+
+impl FContext {
+    /// The type field of the context (system_u:object_r:TYPE:s0).
+    pub fn ty(&self) -> &str {
+        self.context.split(':').nth(2).unwrap_or("")
+    }
+}
+
+/// semanage's file types and their -f letters (semanage-fcontext(8)); "all files" has none.
+pub const FTYPES: [(&str, &str); 8] = [("all files", ""), ("regular file", "f"), ("directory", "d"), ("character device", "c"), ("block device", "b"), ("socket", "s"), ("symbolic link", "l"), ("named pipe", "p")];
+
+/// `semanage fcontext -l -C`: a header, then "SPEC  FILE TYPE  CONTEXT" (the file type may be
+/// two words).
+pub fn parse_fcontexts(out: &str) -> Vec<FContext> {
+    out.lines()
+        .filter(|l| l.starts_with('/'))
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if w.len() < 3 {
+                return None;
+            }
+            Some(FContext { spec: crate::util::sanitize(w[0]), ftype: w[1..w.len() - 1].join(" "), context: crate::util::sanitize(w[w.len() - 1]) })
+        })
+        .collect()
+}
+
+/// The local file-context rules, read now (semanage is slow to start: call it in the
+/// background).
+pub fn fcontexts() -> Result<Vec<FContext>, String> {
+    semanage(&["semanage", "fcontext", "-l", "-C"]).map(|o| parse_fcontexts(&o))
+}
+
+/// Run a semanage listing: its output, or why it failed.
+fn semanage(argv: &[&str]) -> Result<String, String> {
+    if !crate::util::which(argv[0]) {
+        return Err(format!("{} isn't installed (policycoreutils-python-utils)", argv[0]));
+    }
+    let r = crate::util::run(argv);
+    if r.ok() { Ok(r.out) } else { Err(r.reason()) }
+}
+
+/// A path regex ctrlpanel writes: absolute, no blanks, quotes or control characters.
+fn valid_spec(s: &str) -> bool {
+    s.starts_with('/') && s.len() <= 1024 && !s.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"' || c == '`')
+}
+
+/// The directory or file to relabel for a rule: the literal part of the regex before its first
+/// special character, cut back to the last whole path component ("/srv/web(/.*)?" -> /srv/web).
+/// None for "/" or nothing (relabelling everything is a reboot's job: `fixfiles onboot`).
+pub fn relabel_path(spec: &str) -> Option<String> {
+    let lit: String = spec.chars().take_while(|c| !"()[]{}.*+?^$|\\".contains(*c)).collect();
+    let whole = if spec.len() == lit.len() || lit.ends_with('/') { lit.trim_end_matches('/').to_string() } else { lit.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default() };
+    // "/srv/web(/.*)?": the literal ends exactly at a component boundary, so keep it
+    let whole = if spec[lit.len()..].starts_with("(/") || spec[lit.len()..].starts_with("/") { lit.trim_end_matches('/').to_string() } else { whole };
+    (!whole.is_empty() && whole != "/").then_some(whole)
+}
+
+/// What to do with a file-context rule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FcAction {
+    Add,
+    /// Change an existing local rule's type.
+    Modify,
+    Remove,
+}
+
+/// The plan for a local file-context rule, and the relabel of the files it covers (when they
+/// exist: `exists` is checked by the caller). The rollback takes the rule back first and
+/// relabels after, so the files return to the labels the policy gives them.
+pub fn fcontext_plan(local: &[FContext], spec: &str, ftype: &str, ty: &str, action: FcAction, exists: bool) -> Result<Plan, String> {
+    let spec = spec.trim();
+    if !valid_spec(spec) {
+        return Err("Path: an absolute path or regex, such as /srv/web(/.*)? (no blanks or quotes)".into());
+    }
+    let flag = FTYPES.iter().find(|(n, f)| *n == ftype || *f == ftype).map(|(_, f)| *f).ok_or("File type: all files, regular file, directory...")?;
+    let fargs: Vec<&str> = if flag.is_empty() { vec![] } else { vec!["-f", flag] };
+    let cur = local.iter().find(|c| c.spec == spec && (c.ftype == ftype || FTYPES.iter().any(|(n, f)| *f == flag && *n == c.ftype)));
+    let cmd = |op: &str, t: Option<&str>| -> Vec<String> {
+        let mut v = vec!["semanage".to_string(), "fcontext".into(), op.into()];
+        v.extend(fargs.iter().map(|s| s.to_string()));
+        if let Some(t) = t {
+            v.extend(["-t".into(), t.to_string()]);
+        }
+        v.push(spec.to_string());
+        v
+    };
+    let (title, fwd, back) = match action {
+        FcAction::Add => {
+            if !valid_type(ty) {
+                return Err("Type: a file type such as httpd_sys_content_t".into());
+            }
+            if let Some(c) = cur {
+                return Err(format!("{spec} has a local rule already ({}): change it instead", c.ty()));
+            }
+            (format!("SELinux: label {spec} {ty}"), cmd("-a", Some(ty)), cmd("-d", None))
+        }
+        FcAction::Modify => {
+            let c = cur.ok_or_else(|| format!("{spec} has no local rule to change"))?;
+            if !valid_type(ty) {
+                return Err("Type: a file type such as httpd_sys_content_t".into());
+            }
+            if c.ty() == ty {
+                return Err(format!("{spec} is {ty} already"));
+            }
+            (format!("SELinux: label {spec} {ty} (was {})", c.ty()), cmd("-m", Some(ty)), cmd("-m", Some(c.ty())))
+        }
+        FcAction::Remove => {
+            let c = cur.ok_or_else(|| format!("{spec} has no local rule (the policy's own rules can't be removed, only overridden)"))?;
+            (format!("SELinux: remove the label rule {spec}"), cmd("-d", None), cmd("-a", Some(c.ty())))
+        }
+    };
+    let mut p = Plan::new(title, "security");
+    let target = relabel_path(spec).filter(|_| exists);
+    if let Some(t) = &target {
+        // undone last: relabel once the rule is back as it was
+        p.steps.push(Step::Run { argv: vec!["true".into()], undo: Some(vec!["restorecon".into(), "-RF".into(), "--".into(), t.clone()]) });
+    }
+    p.steps.push(Step::Run { argv: fwd, undo: Some(back) });
+    if let Some(t) = &target {
+        p.steps.push(Step::Run { argv: vec!["restorecon".into(), "-RF".into(), "--".into(), t.clone()], undo: Some(vec!["true".into()]) });
+        p.notes.push(format!("restorecon relabels {t} now; files created there later get the label by themselves"));
+    } else {
+        p.notes.push("nothing to relabel now (the path doesn't exist yet, or the rule covers / ): files get the label when they are created, or with restorecon".into());
+    }
+    Ok(p)
+}
+
+// ------------------------------------------------------------------------------- SELinux: permissive domains
+
+/// `semanage permissive -l`: the builtin permissive types and the customized ones.
+pub fn parse_permissive(out: &str) -> (Vec<String>, Vec<String>) {
+    let (mut builtin, mut custom) = (Vec::new(), Vec::new());
+    let mut side = 0;
+    for l in out.lines().map(str::trim) {
+        if l.starts_with("Builtin Permissive Types") {
+            side = 1;
+        } else if l.starts_with("Customized Permissive Types") {
+            side = 2;
+        } else if valid_type(l) {
+            if side == 1 {
+                builtin.push(l.to_string());
+            } else if side == 2 {
+                custom.push(l.to_string());
+            }
+        }
+    }
+    (builtin, custom)
+}
+
+/// The permissive domains (builtin, customized), read now.
+pub fn permissive() -> Result<(Vec<String>, Vec<String>), String> {
+    semanage(&["semanage", "permissive", "-l"]).map(|o| parse_permissive(&o))
+}
+
+/// Make domain `ty` permissive (its denials logged, not enforced) or enforced again; only a
+/// customized one can be taken back (the builtin ones are the policy's).
+pub fn permissive_plan(custom: &[String], builtin: &[String], ty: &str, add: bool) -> Result<Plan, String> {
+    let ty = ty.trim();
+    if !valid_type(ty) {
+        return Err("Domain: a process type such as httpd_t".into());
+    }
+    if add {
+        if custom.iter().chain(builtin).any(|t| t == ty) {
+            return Err(format!("{ty} is permissive already"));
+        }
+        let mut p = Plan::new(format!("SELinux: {ty} permissive"), "security").step(Step::run_undo(&["semanage", "permissive", "-a", ty], &["semanage", "permissive", "-d", ty]));
+        p.notes.push(format!("only {ty} stops being enforced: its denials are logged (avc: ... permissive=1) while the rest of the system stays enforcing"));
+        Ok(p)
+    } else {
+        if builtin.iter().any(|t| t == ty) {
+            return Err(format!("{ty} is permissive in the policy itself; ctrlpanel takes back only its own"));
+        }
+        if !custom.iter().any(|t| t == ty) {
+            return Err(format!("{ty} isn't permissive"));
+        }
+        Ok(Plan::new(format!("SELinux: {ty} enforced again"), "security").step(Step::run_undo(&["semanage", "permissive", "-d", ty], &["semanage", "permissive", "-a", ty])))
+    }
+}
+
+// ------------------------------------------------------------------------------- SELinux: policy modules
+
+/// A policy module (`semodule --list-modules=full`: "PRIORITY NAME KIND [disabled]").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeModule {
+    pub prio: u32,
+    pub name: String,
+    pub kind: String,
+    pub disabled: bool,
+}
+
+/// `semodule --list-modules=full`.
+pub fn parse_semodules(out: &str) -> Vec<SeModule> {
+    out.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let prio = w.first()?.parse().ok()?;
+            let name = w.get(1).filter(|n| valid_module(n))?;
+            Some(SeModule { prio, name: name.to_string(), kind: w.get(2).unwrap_or(&"").to_string(), disabled: w.get(3) == Some(&"disabled") })
+        })
+        .collect()
+}
+
+/// The policy modules, read now (semodule takes a few seconds).
+pub fn semodules() -> Result<Vec<SeModule>, String> {
+    if !crate::util::which("semodule") {
+        return Err("semodule isn't installed (policycoreutils)".into());
+    }
+    let r = crate::util::run(&["semodule", "--list-modules=full"]);
+    if r.ok() { Ok(parse_semodules(&r.out)) } else { Err(r.reason()) }
+}
+
+/// Where a removed local module is kept for its rollback.
+pub const MODULE_STORE: &str = "/var/lib/ctrlpanel/selinux-modules";
+
+/// What to do with a policy module.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModAction {
+    Enable,
+    Disable,
+    /// Remove a local module (priority 400).
+    Remove,
+    /// Install a module file (.cil or .pp) at priority 400.
+    Install(String),
+}
+
+/// The plan for a policy module. Disabling keeps it installed (its rules stop applying);
+/// removing is for local modules only, which are saved first so the rollback installs them
+/// again; installing goes to priority 400 (local customizations).
+pub fn module_plan(mods: &[SeModule], name: &str, action: &ModAction, stamp: u64) -> Result<Plan, String> {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    if let ModAction::Install(path) = action {
+        let file = path.trim();
+        let stem = file.rsplit('/').next().unwrap_or("").trim_end_matches(".cil").trim_end_matches(".pp");
+        if !file.starts_with('/') || !(file.ends_with(".cil") || file.ends_with(".pp")) || !valid_module(stem) || file.contains("..") {
+            return Err("File: an absolute path to a compiled module, NAME.cil or NAME.pp (a .te needs building first: make -f /usr/share/selinux/devel/Makefile)".into());
+        }
+        if mods.iter().any(|m| m.name == stem && m.prio == 400) {
+            return Err(format!("a local module {stem} is installed already: remove it first"));
+        }
+        let mut p = Plan::new(format!("SELinux: install module {stem}"), "security").step(Step::Run { argv: s(&["semodule", "-X", "400", "-i", file]), undo: Some(s(&["semodule", "-X", "400", "-r", stem])) });
+        p.notes.push("installing rebuilds the policy (it can take a minute)".into());
+        return Ok(p);
+    }
+    if !valid_module(name) {
+        return Err("unexpected module name".into());
+    }
+    let here: Vec<&SeModule> = mods.iter().filter(|m| m.name == name).collect();
+    let m = here.first().ok_or_else(|| format!("no module {name}"))?;
+    let mut p = match action {
+        ModAction::Disable => {
+            if m.disabled {
+                return Err(format!("{name} is disabled already"));
+            }
+            let mut p = Plan::new(format!("SELinux: disable module {name}"), "security").step(Step::Run { argv: s(&["semodule", "-d", name]), undo: Some(s(&["semodule", "-e", name])) });
+            p.notes.push(format!("{name}'s rules stop applying: the programs and files it confines fall back to more general types, which may allow or deny more"));
+            p
+        }
+        ModAction::Enable => {
+            if !m.disabled {
+                return Err(format!("{name} is enabled already"));
+            }
+            Plan::new(format!("SELinux: enable module {name}"), "security").step(Step::Run { argv: s(&["semodule", "-e", name]), undo: Some(s(&["semodule", "-d", name])) })
+        }
+        ModAction::Remove => {
+            if !here.iter().any(|m| m.prio == 400) {
+                return Err(format!("{name} isn't a local module (priority {}): the policy's own modules can be disabled, not removed", m.prio));
+            }
+            let dir = format!("{MODULE_STORE}/{stamp}");
+            let saved = format!("{dir}/{name}.cil");
+            let mut p = Plan::new(format!("SELinux: remove module {name}"), "security");
+            // saved as CIL first (semodule -E writes to the current directory)
+            p.steps.push(Step::Run { argv: s(&["sh", "-c", &format!("mkdir -p -m 700 {dir} && cd {dir} && semodule -X 400 --cil -E {name}")]), undo: Some(s(&["rm", "-f", "--", &saved])) });
+            p.steps.push(Step::Run { argv: s(&["semodule", "-X", "400", "-r", name]), undo: Some(s(&["semodule", "-X", "400", "-i", &saved])) });
+            p.notes.push(format!("a copy is kept in {saved} for the rollback"));
+            p
+        }
+        ModAction::Install(_) => unreachable!(),
+    };
+    p.notes.push("semodule rebuilds the policy (it can take a minute)".into());
+    Ok(p)
+}
+
+// ------------------------------------------------------------------------------- AppArmor: disable, new, remove
+
+/// The profile name a file declares: `profile NAME ...` or a path-named `/usr/bin/x {` (the
+/// first one, which is the file's main profile); None when there is neither.
+pub fn declared_name(text: &str) -> Option<String> {
+    text.lines().map(str::trim).filter(|l| !l.starts_with('#')).find_map(|l| {
+        if let Some(rest) = l.strip_prefix("profile ") {
+            return rest.split_whitespace().next().map(|n| crate::util::sanitize(n.trim_end_matches('{')));
+        }
+        (l.starts_with('/') && (l.ends_with('{') || l.contains(" flags="))).then(|| crate::util::sanitize(l.split_whitespace().next().unwrap_or("")))
+    })
+}
+
+/// Profiles disabled through /etc/apparmor.d/disable (aa-disable links the profile's file
+/// there, which keeps it from loading at boot): each (profile file, its text) as a rule named
+/// by the profile it declares.
+pub fn disabled_profiles(files: &[(String, String)]) -> Vec<Rule> {
+    let mut v: Vec<Rule> = files
+        .iter()
+        .map(|(file, text)| Rule { name: declared_name(text).unwrap_or_else(|| file.rsplit('/').next().unwrap_or(file).to_string()), state: "disabled".into(), file: file.clone() })
+        .collect();
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    v
+}
+
+/// The site-specific override file a packaged profile includes (`include <local/NAME>` or
+/// `#include <local/NAME>`, the Debian and Ubuntu way to add rules that package updates keep).
+pub fn local_override(file: &str, text: &str) -> Option<String> {
+    let base = file.rsplit('/').next()?;
+    let inc = format!("<local/{base}>");
+    text.lines().any(|l| l.trim_start().trim_start_matches('#').trim_start().starts_with("include") && l.contains(&inc)).then(|| format!("/etc/apparmor.d/local/{base}"))
+}
+
+/// Disable profile `r` (unloaded, and kept from loading at boot), undone by putting it back in
+/// the mode it had; or enable a disabled one in enforce mode.
+pub fn disable_plan(r: &Rule, disable: bool) -> Result<Plan, String> {
+    if r.file.is_empty() {
+        return Err(format!("{}: no file in /etc/apparmor.d defines it (a profile loaded by a program, such as a snap's, is managed by that program)", r.name));
+    }
+    if disable {
+        if r.state == "disabled" {
+            return Err(format!("{} is disabled already", r.name));
+        }
+        let back = if r.state == "complain" { "aa-complain" } else { "aa-enforce" };
+        let mut p = Plan::new(format!("AppArmor {}: disable", r.name), "security").step(Step::run_undo(&["aa-disable", &r.file], &[back, &r.file]));
+        p.notes.push("the program runs unconfined from its next start (aa-disable unloads the profile and keeps it from loading at boot)".into());
+        Ok(p)
+    } else {
+        if r.state != "disabled" {
+            return Err(format!("{} isn't disabled", r.name));
+        }
+        Ok(Plan::new(format!("AppArmor {}: enable (enforce)", r.name), "security").step(Step::run_undo(&["aa-enforce", &r.file], &["aa-disable", &r.file])))
+    }
+}
+
+/// A name for a new profile: letters, digits, _ . and -.
+pub fn valid_profile_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && !n.starts_with(['-', '.']) && n.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// The file of a profile ctrlpanel creates.
+pub fn own_profile_file(name: &str) -> String {
+    format!("/etc/apparmor.d/ctrlpanel.{name}")
+}
+
+/// A new profile for `program`, in complain mode: it allows everything and logs what it would
+/// deny, the start the AppArmor documentation recommends before enforcing (aa-logprof turns the
+/// log into rules). `abi` adds `abi <abi/3.0>,` where this AppArmor has it.
+pub fn new_profile_text(name: &str, program: &str, abi: bool) -> String {
+    format!(
+        "# Created by ctrlpanel: a profile for {program} in complain mode (logs, doesn't block).\n# Build it up from the log with aa-logprof, then enforce it with aa-enforce.\n{}include <tunables/global>\n\nprofile {name} {program} flags=(complain) {{\n  include <abstractions/base>\n\n  # Site-specific additions and overrides go below.\n}}\n",
+        if abi { "abi <abi/3.0>,\n\n" } else { "" }
+    )
+}
+
+/// Create a profile for an executable: written, checked with `apparmor_parser -Q -K` (parses,
+/// loads nothing; a failure undoes the write), loaded with `apparmor_parser -r`. The rollback
+/// unloads it, then removes the file.
+pub fn new_profile_plan(name: &str, program: &str, program_ok: bool, exists: bool, abi: bool) -> Result<Plan, String> {
+    let name = name.trim();
+    let program = program.trim();
+    if !valid_profile_name(name) {
+        return Err("Name: letters, digits, _ . and - (such as myapp)".into());
+    }
+    if !program.starts_with('/') || program.contains(char::is_whitespace) || program.chars().any(|c| "\"'`{}[]*?,".contains(c)) {
+        return Err("Program: the absolute path of the executable, such as /usr/local/bin/myapp".into());
+    }
+    if !program_ok {
+        return Err(format!("{program} isn't an executable file here"));
+    }
+    let file = own_profile_file(name);
+    if exists {
+        return Err(format!("{file} exists already"));
+    }
+    let mut p = Plan::new(format!("AppArmor: new profile {name} for {program}"), "security");
+    p.steps.push(Step::Write { path: file.clone(), content: new_profile_text(name, program, abi), mode: 0o644 });
+    p.steps.push(Step::Check { argv: vec!["apparmor_parser".into(), "-Q".into(), "-K".into(), file.clone()] });
+    p.steps.push(Step::run_undo(&["apparmor_parser", "-r", &file], &["apparmor_parser", "-R", &file]));
+    p.notes.push(format!("{program} is confined from its next start, in complain mode: run it, then aa-logprof turns what it logged into rules"));
+    Ok(p)
+}
+
+/// Remove a profile ctrlpanel created (others belong to packages: disable those): unloaded,
+/// then its file removed; the rollback puts the file back and loads it.
+pub fn remove_profile_plan(r: &Rule) -> Result<Plan, String> {
+    if !r.file.starts_with("/etc/apparmor.d/ctrlpanel.") {
+        return Err(format!("{} comes with a package or was written by hand: disable it (d) instead of removing it", r.name));
+    }
+    let mut p = Plan::new(format!("AppArmor: remove profile {}", r.name), "security");
+    if r.state != "disabled" {
+        p.steps.push(Step::run_undo(&["apparmor_parser", "-R", &r.file], &["apparmor_parser", "-r", &r.file]));
+    }
+    p.steps.push(Step::Remove { path: r.file.clone() });
+    Ok(p)
+}
+
+// ------------------------------------------------------------------------------- LSMs
+
+/// The kernel's security modules.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lsm {
+    /// Active now, in order (/sys/kernel/security/lsm).
+    pub active: Vec<String>,
+    /// The built-in order (CONFIG_LSM), empty when the kernel's config isn't readable.
+    pub default: Vec<String>,
+    /// The lsm= the kernel booted with, if any.
+    pub cmdline: String,
+}
+
+/// The "major" LSMs: at most one is active (admin-guide/LSM/index.rst); the kernel enables the
+/// first of them in the list.
+pub const MAJOR: [&str; 3] = ["selinux", "apparmor", "smack"];
+
+/// Read the LSMs: /sys/kernel/security/lsm, CONFIG_LSM from /boot/config-RELEASE, lsm= from
+/// /proc/cmdline.
+pub fn read_lsm(root: &crate::fsys::Root) -> Lsm {
+    let list = |t: &str| t.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let release = root.read_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
+    let config = root.read_string(&format!("/boot/config-{release}")).unwrap_or_default();
+    let default = config.lines().find_map(|l| l.strip_prefix("CONFIG_LSM=")).map(|v| list(v.trim_matches('"'))).unwrap_or_default();
+    let cmdline = root.read_string("/proc/cmdline").unwrap_or_default().split_whitespace().find_map(|t| t.strip_prefix("lsm=")).unwrap_or("").to_string();
+    Lsm { active: list(&root.read_string("/sys/kernel/security/lsm").unwrap_or_default()), default, cmdline }
+}
+
+/// Check a new LSM order for `lsm=`: known names only (the built-in list's and the active
+/// ones), capability left out (it is always first), and the major LSM in use kept: leaving it
+/// out would turn SELinux or AppArmor off at the next boot. Returns the cleaned list.
+pub fn check_lsm_order(l: &Lsm, order: &str) -> Result<String, String> {
+    let names: Vec<&str> = order.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != "capability").collect();
+    if names.is_empty() {
+        return Err("Order: a comma-separated list such as landlock,lockdown,yama,integrity,apparmor,bpf".into());
+    }
+    let known: Vec<&str> = l.default.iter().chain(&l.active).map(String::as_str).collect();
+    if let Some(bad) = names.iter().find(|n| !known.contains(n)) {
+        return Err(format!("{bad} isn't an LSM this kernel has (it has: {})", { let mut k = known.clone(); k.sort(); k.dedup(); k.join(", ") }));
+    }
+    let mut seen = Vec::new();
+    for n in &names {
+        if seen.contains(n) {
+            return Err(format!("{n} is listed twice"));
+        }
+        seen.push(*n);
+    }
+    if let Some(major) = l.active.iter().find(|a| MAJOR.contains(&a.as_str())) {
+        if !names.contains(&major.as_str()) {
+            return Err(format!("the order leaves out {major}, which this system uses: its policy would stop applying at the next boot"));
+        }
+        if let Some(first) = names.iter().find(|n| MAJOR.contains(n))
+            && first != major
+        {
+            return Err(format!("{first} comes before {major}: only the first major LSM runs, so {major} would be off at the next boot"));
+        }
+    }
+    Ok(names.join(","))
 }
 
 #[cfg(test)]
@@ -311,5 +808,122 @@ mod tests {
         let m = mode_plan("Enforcing", "SELINUX=enforcing\n", "permissive").unwrap();
         assert!(matches!(&m.steps[0], Step::Run { argv, .. } if argv.join(" ") == "setenforce 0"));
         assert!(mode_plan("Enforcing", "", "disabled").is_err());
+    }
+
+    /// File-context rules from the real `semanage fcontext -l -C` of Fedora 44; the plans, with
+    /// the relabel undone after the rule.
+    #[test]
+    fn file_contexts() {
+        let out = "SELinux fcontext                                   type               Context\n\n/srv/cpweb(/.*)?                                   all files          system_u:object_r:httpd_sys_content_t:s0 \n/srv/cplogs                                        directory          system_u:object_r:var_log_t:s0 \n";
+        let l = parse_fcontexts(out);
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0].spec.as_str(), l[0].ftype.as_str(), l[0].ty()), ("/srv/cpweb(/.*)?", "all files", "httpd_sys_content_t"));
+        assert_eq!((l[1].ftype.as_str(), l[1].ty()), ("directory", "var_log_t"));
+        assert_eq!(relabel_path("/srv/cpweb(/.*)?").as_deref(), Some("/srv/cpweb"));
+        assert_eq!(relabel_path("/srv/cplogs").as_deref(), Some("/srv/cplogs"));
+        assert_eq!(relabel_path("/var/www/html/site[0-9]+(/.*)?").as_deref(), Some("/var/www/html"));
+        assert_eq!(relabel_path("/(.*)"), None);
+        // add: no-op whose undo relabels, the rule, the relabel
+        let p = fcontext_plan(&l, "/srv/app(/.*)?", "all files", "httpd_sys_content_t", FcAction::Add, true).unwrap();
+        let argv = |i: usize| match &p.steps[i] { Step::Run { argv, undo } => (argv.join(" "), undo.clone().unwrap_or_default().join(" ")), _ => panic!() };
+        assert_eq!(argv(0), ("true".into(), "restorecon -RF -- /srv/app".into()));
+        assert_eq!(argv(1), ("semanage fcontext -a -t httpd_sys_content_t /srv/app(/.*)?".into(), "semanage fcontext -d /srv/app(/.*)?".into()));
+        assert_eq!(argv(2).0, "restorecon -RF -- /srv/app");
+        // the path doesn't exist yet: the rule only
+        assert_eq!(fcontext_plan(&l, "/srv/new", "directory", "var_log_t", FcAction::Add, false).unwrap().steps.len(), 1);
+        // modify and remove keep the file type
+        let m = fcontext_plan(&l, "/srv/cplogs", "directory", "httpd_log_t", FcAction::Modify, true).unwrap();
+        assert!(matches!(&m.steps[1], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage fcontext -m -f d -t httpd_log_t /srv/cplogs" && u.join(" ") == "semanage fcontext -m -f d -t var_log_t /srv/cplogs"));
+        let r = fcontext_plan(&l, "/srv/cplogs", "directory", "", FcAction::Remove, true).unwrap();
+        assert!(matches!(&r.steps[1], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage fcontext -d -f d /srv/cplogs" && u.join(" ") == "semanage fcontext -a -f d -t var_log_t /srv/cplogs"));
+        // refusals
+        assert!(fcontext_plan(&l, "/srv/cpweb(/.*)?", "all files", "x_t", FcAction::Add, true).unwrap_err().contains("local rule already"));
+        assert!(fcontext_plan(&l, "srv/x", "all files", "x_t", FcAction::Add, true).is_err());
+        assert!(fcontext_plan(&l, "/srv/x y", "all files", "x_t", FcAction::Add, true).is_err());
+        assert!(fcontext_plan(&l, "/srv/x", "all files", "X;rm", FcAction::Add, true).is_err());
+        assert!(fcontext_plan(&l, "/etc", "all files", "", FcAction::Remove, true).unwrap_err().contains("no local rule"));
+    }
+
+    /// Permissive domains and policy modules from Fedora 44's real listings.
+    #[test]
+    fn permissive_and_modules() {
+        let out = "\nBuiltin Permissive Types \n\nsystemd_ssh_issue_t\ndhcpc_hook_t\n\nCustomized Permissive Types\n\nhttpd_t\n";
+        let (b, c) = parse_permissive(out);
+        assert_eq!((b.len(), c.as_slice()), (2, &["httpd_t".to_string()][..]));
+        assert!(permissive_plan(&c, &b, "httpd_t", true).unwrap_err().contains("already"));
+        let p = permissive_plan(&c, &b, "sshd_t", true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage permissive -a sshd_t" && u.join(" ") == "semanage permissive -d sshd_t"));
+        assert!(permissive_plan(&c, &b, "httpd_t", false).is_ok());
+        assert!(permissive_plan(&c, &b, "dhcpc_hook_t", false).unwrap_err().contains("in the policy itself"));
+        let mods = parse_semodules("400 extra_varrun         cil         \n400 permissive_httpd_t   cil         \n200 container            pp          \n100 tftp                 pp  disabled\n100 apache               pp          \n");
+        assert_eq!(mods.len(), 5);
+        assert!(mods[3].disabled && mods[3].name == "tftp" && mods[0].prio == 400);
+        let d = module_plan(&mods, "apache", &ModAction::Disable, 1).unwrap();
+        assert!(matches!(&d.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semodule -d apache" && u.join(" ") == "semodule -e apache"));
+        assert!(module_plan(&mods, "tftp", &ModAction::Disable, 1).unwrap_err().contains("already"));
+        assert!(module_plan(&mods, "tftp", &ModAction::Enable, 1).is_ok());
+        let r = module_plan(&mods, "extra_varrun", &ModAction::Remove, 1700000000).unwrap();
+        assert!(matches!(&r.steps[0], Step::Run { argv, .. } if argv[2].ends_with("cd /var/lib/ctrlpanel/selinux-modules/1700000000 && semodule -X 400 --cil -E extra_varrun")));
+        assert!(matches!(&r.steps[1], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semodule -X 400 -r extra_varrun" && u.join(" ") == "semodule -X 400 -i /var/lib/ctrlpanel/selinux-modules/1700000000/extra_varrun.cil"));
+        assert!(module_plan(&mods, "apache", &ModAction::Remove, 1).unwrap_err().contains("isn't a local module"));
+        let i = module_plan(&mods, "", &ModAction::Install("/root/mymod.cil".into()), 1).unwrap();
+        assert!(matches!(&i.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semodule -X 400 -i /root/mymod.cil" && u.join(" ") == "semodule -X 400 -r mymod"));
+        assert!(module_plan(&mods, "", &ModAction::Install("/root/mymod.te".into()), 1).unwrap_err().contains("building"));
+        assert!(module_plan(&mods, "", &ModAction::Install("/root/extra_varrun.cil".into()), 1).unwrap_err().contains("installed already"));
+        assert!(module_plan(&mods, "a;b", &ModAction::Disable, 1).is_err());
+    }
+
+    /// AppArmor: disable (undone to the mode it had), enable, a new profile, removing only
+    /// ctrlpanel's own.
+    #[test]
+    fn apparmor_changes() {
+        let r = Rule { name: "/usr/bin/man".into(), state: "complain".into(), file: "/etc/apparmor.d/usr.bin.man".into() };
+        let d = disable_plan(&r, true).unwrap();
+        assert!(matches!(&d.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "aa-disable /etc/apparmor.d/usr.bin.man" && u.join(" ") == "aa-complain /etc/apparmor.d/usr.bin.man"));
+        // Debian 12's tcpdump profile, disabled (aa-disable's link in disable/), and man's
+        let off = disabled_profiles(&[
+            ("/etc/apparmor.d/usr.bin.tcpdump".into(), "# vim:syntax=apparmor\n#include <tunables/global>\n\nprofile tcpdump /usr/bin/tcpdump {\n  #include <abstractions/base>\n  #include <local/usr.bin.tcpdump>\n}\n".into()),
+            ("/etc/apparmor.d/usr.bin.man".into(), "#include <tunables/global>\n\n/usr/bin/man {\n  #include <abstractions/base>\n}\n".into()),
+            ("/etc/apparmor.d/odd".into(), "# nothing declared\n".into()),
+        ]);
+        let names: Vec<&str> = off.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["/usr/bin/man", "odd", "tcpdump"]);
+        assert!(off.iter().all(|r| r.state == "disabled"));
+        let off: Vec<Rule> = off.into_iter().filter(|r| r.name == "tcpdump").collect();
+        assert_eq!(local_override("/etc/apparmor.d/usr.bin.tcpdump", "  #include <local/usr.bin.tcpdump>\n").as_deref(), Some("/etc/apparmor.d/local/usr.bin.tcpdump"));
+        assert_eq!(local_override("/etc/apparmor.d/x", "  include if exists <local/x>\n").as_deref(), Some("/etc/apparmor.d/local/x"));
+        assert_eq!(local_override("/etc/apparmor.d/x", "  # see local/README\n"), None);
+        assert!(matches!(&disable_plan(&off[0], false).unwrap().steps[0], Step::Run { argv, undo: Some(u) } if argv[0] == "aa-enforce" && u[0] == "aa-disable"));
+        assert!(disable_plan(&off[0], true).unwrap_err().contains("already"));
+        let p = new_profile_plan("myapp", "/usr/local/bin/myapp", true, false, true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Write { path, content, .. } if path == "/etc/apparmor.d/ctrlpanel.myapp" && content.contains("abi <abi/3.0>,") && content.contains("profile myapp /usr/local/bin/myapp flags=(complain) {")));
+        assert_eq!(p.steps[1], Step::Check { argv: vec!["apparmor_parser".into(), "-Q".into(), "-K".into(), "/etc/apparmor.d/ctrlpanel.myapp".into()] });
+        assert!(matches!(&p.steps[2], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "apparmor_parser -r /etc/apparmor.d/ctrlpanel.myapp" && u.join(" ") == "apparmor_parser -R /etc/apparmor.d/ctrlpanel.myapp"));
+        assert!(!new_profile_text("x", "/bin/x", false).contains("abi"));
+        assert!(new_profile_plan("my app", "/bin/x", true, false, true).is_err());
+        assert!(new_profile_plan("x", "/bin/x{,y}", true, false, true).is_err());
+        assert!(new_profile_plan("x", "/bin/x", false, false, true).unwrap_err().contains("isn't an executable"));
+        assert!(new_profile_plan("x", "/bin/x", true, true, true).unwrap_err().contains("exists already"));
+        let own = Rule { name: "myapp".into(), state: "complain".into(), file: "/etc/apparmor.d/ctrlpanel.myapp".into() };
+        let rm = remove_profile_plan(&own).unwrap();
+        assert!(matches!(&rm.steps[0], Step::Run { argv, .. } if argv.join(" ") == "apparmor_parser -R /etc/apparmor.d/ctrlpanel.myapp") && rm.steps[1] == Step::Remove { path: "/etc/apparmor.d/ctrlpanel.myapp".into() });
+        assert!(remove_profile_plan(&r).unwrap_err().contains("disable it"));
+    }
+
+    /// LSM orders: Debian 12's and Fedora 44's real lists; the major LSM in use must stay, and
+    /// stay the first major one.
+    #[test]
+    fn lsm_orders() {
+        let deb = Lsm { active: "lockdown,capability,landlock,yama,apparmor,tomoyo,bpf".split(',').map(str::to_string).collect(), default: "landlock,lockdown,yama,loadpin,safesetid,integrity,apparmor,selinux,smack,tomoyo,bpf".split(',').map(str::to_string).collect(), cmdline: String::new() };
+        assert_eq!(check_lsm_order(&deb, "landlock,lockdown,yama,apparmor,bpf").unwrap(), "landlock,lockdown,yama,apparmor,bpf");
+        assert_eq!(check_lsm_order(&deb, "capability, yama ,apparmor").unwrap(), "yama,apparmor", "capability is always first: left out");
+        assert!(check_lsm_order(&deb, "landlock,yama,bpf").unwrap_err().contains("leaves out apparmor"));
+        assert!(check_lsm_order(&deb, "selinux,apparmor").unwrap_err().contains("only the first major LSM runs"));
+        assert!(check_lsm_order(&deb, "apparmor,nosuch").unwrap_err().contains("isn't an LSM this kernel has"));
+        assert!(check_lsm_order(&deb, "apparmor,apparmor").unwrap_err().contains("twice"));
+        assert!(check_lsm_order(&deb, " , ").is_err());
+        let fed = Lsm { active: "lockdown,capability,yama,selinux,bpf,landlock,ipe,ima,evm".split(',').map(str::to_string).collect(), default: vec![], cmdline: String::new() };
+        assert!(check_lsm_order(&fed, "lockdown,yama,selinux,bpf,landlock,ipe,ima,evm").is_ok(), "without CONFIG_LSM, the active names are known");
+        assert!(check_lsm_order(&fed, "lockdown,yama,bpf").unwrap_err().contains("selinux"));
     }
 }

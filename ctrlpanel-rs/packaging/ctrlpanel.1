@@ -639,8 +639,41 @@ Set an SELinux boolean, now and at boot.
 The SELinux mode, now and in
 .IR /etc/selinux/config .
 .TP
-.BR "mac profile" " \fINAME\fP " complain | enforce
-Put an AppArmor profile in complain or enforce mode.
+.BR "mac profile" " \fINAME\fP " complain | enforce | disable | enable | remove | edit | local
+Put an AppArmor profile in complain or enforce mode; disable it (unloaded and kept from loading
+at boot) or enable it again; remove a profile ctrlpanel created; edit the profile, or the
+.I local/
+override file a packaged profile includes, in the editor (checked with
+.B apparmor_parser \-Q
+after the write, then loaded).
+.TP
+.BI "mac new-profile" " NAME PROGRAM"
+Create an AppArmor profile for an executable in complain mode
+.RI ( /etc/apparmor.d/ctrlpanel. NAME ),
+checked with
+.B apparmor_parser \-Q
+and loaded.
+.TP
+.BR "mac port" " [" add | remove " \fITYPE PROTO PORT\fP]"
+List SELinux port labels, label a port, or remove a local label.
+.TP
+.BR "mac fcontext" " [" add " \fIPATH TYPE\fP [\fIFILETYPE\fP] | " set " \fIPATH TYPE\fP | " remove " \fIPATH\fP]"
+List the local SELinux file-context rules, or add, change or remove one; the files the rule
+covers are relabelled with
+.BR restorecon .
+.TP
+.BR "mac permissive" " [" add | remove " \fIDOMAIN\fP]"
+List the SELinux permissive domains, or make one permissive or enforced again.
+.TP
+.BR "mac module" " [" enable | disable | remove " \fINAME\fP | " install " \fIFILE\fP]"
+List the SELinux policy modules, enable or disable one, install a compiled module (.cil or .pp)
+at priority 400, or remove a local one (saved first, so a rollback installs it again).
+.TP
+.BR "mac lsm" " [" set " \fIORDER\fP | " reset ]
+The kernel's security modules: the active list and the built-in order; set the order with the
+.B lsm=
+kernel parameter, or remove it. An order that leaves out the SELinux or AppArmor in use is
+refused.
 .TP
 .BI "swap add" " PATH SIZE"
 Create a swap file (SIZE such as 2G), turn it on and add it to
@@ -776,21 +809,45 @@ drives, the mounts of its file system type and the file that loads it at boot. B
 the idle ones: nothing references them and they drive no device, so they can be unloaded or
 blocked (a device plugged in later may need one).
 .TP
-.BR "modules block" | unblock " \fIMODULE\fP"
-Stop a module from loading
+.BR "modules block" | unblock " \fIMODULE\fP..."
+Stop modules from loading
 .RB ( "install \fIMODULE\fP /bin/false"
 and
 .B "blacklist \fIMODULE\fP"
 in
 .IR /etc/modprobe.d/60\-ctrlpanel\-hardening.conf ),
-or take it out of that file again.
+or take them out of that file again, in one edit.
 Blocks in other files are named, not changed.
+The preview names the modules that need them (from modules.dep) and so can't load either,
+the loaded ones first.
 .TP
-.BR "modules load" | unload " \fIMODULE\fP"
-Load or unload a module now with
+.BR "modules load" | unload " \fIMODULE\fP..."
+Load or unload modules now with
 .BR modprobe ;
-the rollback does the opposite. Not kept across a reboot, and a module something uses (its
-reference count above 0) is not unloaded.
+the rollback does the opposite. Not kept across a reboot. Unloading also unloads the modules
+that hold them (their holders in /sys/module), holders first, and refuses when anything else
+holds one (a reference from a device, a mount or a program) or when one has network
+interfaces of its link kind, which unloading would delete for good.
+.TP
+.BR "modules tree" " \fIMODULE\fP [" \-\-json ]
+What a module requires (modinfo's depends, recursively, and its soft dependencies) and what
+uses it (the modules holding it, recursively, and its network interfaces), as trees.
+.TP
+.BR "modules add" " \fIMODULE\fP [\fIKEY\fP=\fIVALUE\fP...] [" \-\-now "] [" \-\-boot ]
+Load a module now and/or at every boot, with parameters, which must be ones it takes
+.RB ( "modinfo \-F parm" ).
+At boot: a line in
+.IR /etc/modules\-load.d/ctrlpanel\-MODULE.conf ,
+and the parameters in
+.IR /etc/modprobe.d/zz\-ctrlpanel\-MODULE.conf ,
+named to be read after every other modprobe.d file so that its values win (modprobe passes
+every options line, and the kernel keeps the last value of a parameter). Without either flag,
+both.
+.TP
+.B \-\-boot
+With
+.BR "modules add" :
+load the module at every boot.
 .SS Shell integration
 .TP
 .BR completions " " bash | zsh | fish

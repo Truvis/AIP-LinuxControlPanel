@@ -3,62 +3,225 @@
 // https://truv.is
 // SPDX-License-Identifier: MIT
 
-//! Security > Access control: SELinux's mode and booleans, or AppArmor's profiles, with the
-//! everyday changes (see sys::mac).
+//! Security > Access control: SELinux (mode, booleans, port labels, file contexts, permissive
+//! domains, policy modules), AppArmor (profiles: modes, disable, edit, new, remove) and the
+//! kernel's LSM order, with the changes an administrator makes (see sys::mac). Each page is read
+//! in the background: semanage and semodule take seconds to start.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
 
 use crate::app::{Act, Field, Loader};
-use crate::sys::mac::{self, Mac};
+use crate::distro::Family;
+use crate::sys::mac::{self, FContext, FcAction, Lsm, Mac, ModAction, PortLabel, SeModule};
 use crate::ui::*;
+
+/// A page of the tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    /// SELinux booleans, or AppArmor profiles.
+    #[default]
+    Main,
+    Ports,
+    Files,
+    Permissive,
+    Modules,
+    Lsm,
+}
+
+/// The permissive domains: (the policy's, the local ones), or why they couldn't be read.
+type PermissiveList = Result<(Vec<String>, Vec<String>), String>;
+
+/// What a page's background read returns.
+enum Got {
+    Ports(Result<Vec<PortLabel>, String>),
+    Files(Result<Vec<FContext>, String>),
+    Permissive(PermissiveList),
+    Modules(Result<Vec<SeModule>, String>),
+    Lsm(Lsm),
+}
 
 /// The Access control tab.
 #[derive(Default)]
 pub struct MacView {
+    /// The distribution family (the boot loader's plan for lsm=).
+    family: Option<Family>,
     /// What was read.
     mac: Option<Mac>,
     /// Reads it in the background (getsebool -a takes a moment).
     loader: Loader<Mac>,
     /// The table of booleans or profiles.
     pub table: TableView,
-    /// SELinux: the port labels are shown instead of the booleans (P switches).
-    ports_view: bool,
+    /// The page shown.
+    page: Page,
     /// The port labels, once read.
-    ports: Option<Result<Vec<mac::PortLabel>, String>>,
-    /// Reads them in the background (semanage takes a second or two).
-    port_loader: Loader<Result<Vec<mac::PortLabel>, String>>,
-    /// The ports table.
-    port_table: TableView,
+    ports: Option<Result<Vec<PortLabel>, String>>,
+    /// The local file-context rules, once read.
+    files: Option<Result<Vec<FContext>, String>>,
+    /// The permissive domains (builtin, customized), once read.
+    permissive: Option<PermissiveList>,
+    /// The policy modules, once read.
+    modules: Option<Result<Vec<SeModule>, String>>,
+    /// The LSMs, once read.
+    lsm: Option<Lsm>,
+    /// Reads the page shown.
+    page_loader: Loader<Got>,
+    /// The page `page_loader` reads.
+    loading: Option<Page>,
+    /// The table of the page shown, when it isn't Main.
+    page_table: TableView,
+    /// The file-context rule whose type is being changed.
+    fc_edit: Option<FContext>,
+}
+
+/// The pages each kind has: (page, label, key).
+fn pages(kind: &str) -> &'static [(Page, &'static str, char)] {
+    match kind {
+        "selinux" => &[(Page::Main, "Booleans", 'B'), (Page::Ports, "Ports", 'P'), (Page::Files, "File contexts", 'F'), (Page::Permissive, "Permissive domains", 'D'), (Page::Modules, "Policy modules", 'M'), (Page::Lsm, "LSMs", 'L')],
+        "apparmor" => &[(Page::Main, "Profiles", 'P'), (Page::Lsm, "LSMs", 'L')],
+        _ => &[(Page::Lsm, "LSMs", 'L')],
+    }
+}
+
+/// Is `path` an executable file?
+fn executable(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 impl MacView {
-    /// Read again.
+    /// The tab, for a distribution family.
+    pub fn new(family: Family) -> MacView {
+        MacView { family: Some(family), ..Default::default() }
+    }
+
+    /// The kind read: selinux, apparmor, or empty.
+    fn kind(&self) -> &str {
+        self.mac.as_ref().map_or("", |m| m.kind.as_str())
+    }
+
+    /// Read again: the mode and booleans or profiles, and the page shown.
     pub fn activate(&mut self) {
         if !self.loader.busy() {
             self.loader.start(mac::read);
         }
-        // the port labels too, when they are shown (after a change, say)
-        if self.ports_view && !self.port_loader.busy() {
-            self.port_loader.start(mac::ports);
+        if self.page != Page::Main {
+            self.load(self.page);
         }
     }
 
-    /// The table shown: the port labels or the booleans and profiles (for the / filter).
+    /// Start reading a page.
+    fn load(&mut self, page: Page) {
+        self.loading = Some(page);
+        match page {
+            Page::Ports => self.page_loader.start(|| Got::Ports(mac::ports())),
+            Page::Files => self.page_loader.start(|| Got::Files(mac::fcontexts())),
+            Page::Permissive => self.page_loader.start(|| Got::Permissive(mac::permissive())),
+            Page::Modules => self.page_loader.start(|| Got::Modules(mac::semodules())),
+            Page::Lsm => self.page_loader.start(|| Got::Lsm(mac::read_lsm(&crate::fsys::Root::default()))),
+            Page::Main => self.loading = None,
+        }
+    }
+
+    /// Show a page: its table from what was read, and a read if there is nothing yet.
+    fn show(&mut self, page: Page) {
+        self.page = page;
+        self.page_table = TableView::default();
+        let have = match page {
+            Page::Main => true,
+            Page::Ports => self.ports.is_some(),
+            Page::Files => self.files.is_some(),
+            Page::Permissive => self.permissive.is_some(),
+            Page::Modules => self.modules.is_some(),
+            Page::Lsm => self.lsm.is_some(),
+        };
+        if have {
+            self.rebuild();
+        } else if self.loading != Some(page) || !self.page_loader.busy() {
+            self.load(page);
+        }
+    }
+
+    /// Whether the page shown is still being read.
+    fn reading(&self) -> bool {
+        self.page_loader.busy() && self.loading == Some(self.page)
+    }
+
+    /// The table shown (for the / filter).
     pub fn table_mut(&mut self) -> &mut TableView {
-        if self.ports_view { &mut self.port_table } else { &mut self.table }
+        if self.page == Page::Main { &mut self.table } else { &mut self.page_table }
+    }
+
+    /// Fill the page's table from what was read.
+    fn rebuild(&mut self) {
+        let err = |e: &String| vec![TRow::new("err", vec![e.clone()]).color(0, DIM)];
+        let rows: Vec<TRow> = match self.page {
+            Page::Main => return,
+            Page::Ports => match &self.ports {
+                Some(Ok(v)) => v.iter().enumerate().map(|(i, l)| TRow::new(i.to_string(), vec![l.ty.clone(), l.proto.clone(), l.ports.clone(), l.local.clone()]).color(3, YELLOW)).collect(),
+                Some(Err(e)) => err(e),
+                None => vec![],
+            },
+            Page::Files => match &self.files {
+                Some(Ok(v)) => v.iter().enumerate().map(|(i, c)| TRow::new(i.to_string(), vec![c.spec.clone(), c.ftype.clone(), c.ty().to_string(), c.context.clone()]).color(2, YELLOW)).collect(),
+                Some(Err(e)) => err(e),
+                None => vec![],
+            },
+            Page::Permissive => match &self.permissive {
+                Some(Ok((builtin, custom))) => custom
+                    .iter()
+                    .map(|t| TRow::new(format!("c:{t}"), vec![t.clone(), "local (x: enforce again)".into()]).color(1, YELLOW))
+                    .chain(builtin.iter().map(|t| TRow::new(format!("b:{t}"), vec![t.clone(), "the policy's".into()]).color(1, DIM)))
+                    .collect(),
+                Some(Err(e)) => err(e),
+                None => vec![],
+            },
+            Page::Modules => match &self.modules {
+                Some(Ok(v)) => v
+                    .iter()
+                    .map(|m| {
+                        let state = if m.disabled { "disabled" } else { "enabled" };
+                        TRow::new(format!("{}:{}", m.prio, m.name), vec![m.name.clone(), m.prio.to_string(), if m.prio == 400 { "local".into() } else { m.kind.clone() }, state.into()])
+                            .color(3, if m.disabled { RED } else { GREEN })
+                            .color(2, if m.prio == 400 { YELLOW } else { FG })
+                    })
+                    .collect(),
+                Some(Err(e)) => err(e),
+                None => vec![],
+            },
+            Page::Lsm => match &self.lsm {
+                Some(l) => {
+                    let mut names: Vec<String> = l.active.clone();
+                    names.extend(l.default.iter().filter(|d| !l.active.contains(d)).cloned());
+                    names
+                        .iter()
+                        .map(|n| {
+                            let on = l.active.contains(n);
+                            let pos = l.default.iter().position(|d| d == n).map_or("-".to_string(), |p| (p + 1).to_string());
+                            let kind = if mac::MAJOR.contains(&n.as_str()) { "major (one at a time)" } else if n == "capability" { "always first" } else { "minor" };
+                            TRow::new(n.clone(), vec![n.clone(), if on { "active".into() } else { "off".into() }, pos, kind.into()]).color(1, if on { GREEN } else { DIM })
+                        })
+                        .collect()
+                }
+                None => vec![],
+            },
+        };
+        self.page_table.set_rows(rows);
     }
 
     /// Take in what was read.
     pub fn poll(&mut self) {
-        if let Some(r) = self.port_loader.poll() {
-            let rows = match &r {
-                Ok(v) => v.iter().enumerate().map(|(i, l)| TRow::new(i.to_string(), vec![l.ty.clone(), l.proto.clone(), l.ports.clone(), l.local.clone()]).color(3, YELLOW)).collect(),
-                Err(e) => vec![TRow::new("err", vec![e.clone()]).color(0, DIM)],
-            };
-            self.port_table.set_rows(rows);
-            self.ports = Some(r);
+        if let Some(g) = self.page_loader.poll() {
+            self.loading = None;
+            match g {
+                Got::Ports(r) => self.ports = Some(r),
+                Got::Files(r) => self.files = Some(r),
+                Got::Permissive(r) => self.permissive = Some(r),
+                Got::Modules(r) => self.modules = Some(r),
+                Got::Lsm(l) => self.lsm = Some(l),
+            }
+            self.rebuild();
         }
         if let Some(m) = self.loader.poll() {
             let rows = m
@@ -68,6 +231,7 @@ impl MacView {
                     let c = match r.state.as_str() {
                         "on" | "enforce" => GREEN,
                         "complain" => YELLOW,
+                        "disabled" => RED,
                         "off" => DIM,
                         _ => FG,
                     };
@@ -75,76 +239,106 @@ impl MacView {
                 })
                 .collect();
             self.table.set_rows(rows);
+            // with neither SELinux nor AppArmor, the LSMs are what there is to show
+            if m.kind.is_empty() && self.page == Page::Main {
+                self.mac = Some(m);
+                self.show(Page::Lsm);
+                return;
+            }
             self.mac = Some(m);
         }
     }
 
-    /// The table, or why there is nothing.
+    /// The page's title, with what its keys do.
+    fn title(&self) -> String {
+        let what = match self.page {
+            Page::Main => "",
+            Page::Ports => "SELinux port labels (n: label a port · x: remove a local one)",
+            Page::Files => "SELinux file contexts: the local rules (n: add · e: change the type · x: remove)",
+            Page::Permissive => "SELinux permissive domains (n: make one permissive · x: enforce a local one again)",
+            Page::Modules => "SELinux policy modules (Enter: enable/disable · i: install · x: remove a local one)",
+            Page::Lsm => "",
+        };
+        if self.page == Page::Lsm {
+            let l = self.lsm.as_ref();
+            let src = match l {
+                Some(l) if !l.cmdline.is_empty() => format!("order set by lsm={} at boot", l.cmdline),
+                Some(l) if !l.default.is_empty() => "the kernel's built-in order (CONFIG_LSM)".into(),
+                _ => "the active order".into(),
+            };
+            return format!("Linux security modules: {src} (Enter: set the order with lsm= · x: back to the built-in order)");
+        }
+        if self.reading() { format!("{what} {} reading", spinner()) } else { what.to_string() }
+    }
+
+    /// The page shown.
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
         let Some(m) = &self.mac else {
             placeholder(f, area, "Access control", &format!("{} reading SELinux or AppArmor…", spinner()), MUTED);
             return;
         };
-        match m.kind.as_str() {
-            "selinux" if self.ports_view => {
-                let t = if self.port_loader.busy() { format!("SELinux port labels {} reading semanage", spinner()) } else { "SELinux port labels (n: label a port · x: remove a local one · P: booleans)".into() };
-                self.port_table.render(f, area, &t, &["TYPE", "PROTO", "PORTS", "LOCAL"], &[Constraint::Length(34), Constraint::Length(6), Constraint::Min(30), Constraint::Length(16)], true);
+        let title = self.title();
+        match (m.kind.as_str(), self.page) {
+            (_, Page::Lsm) if self.lsm.is_none() => placeholder(f, area, "Linux security modules", &format!("{} reading", spinner()), MUTED),
+            (_, Page::Lsm) => self.page_table.render(f, area, &title, &["LSM", "STATE", "BUILT-IN #", "KIND"], &[Constraint::Length(16), Constraint::Length(8), Constraint::Length(11), Constraint::Min(20)], true),
+            ("selinux", Page::Ports) => self.page_table.render(f, area, &title, &["TYPE", "PROTO", "PORTS", "LOCAL"], &[Constraint::Length(34), Constraint::Length(6), Constraint::Min(30), Constraint::Length(16)], true),
+            ("selinux", Page::Files) => {
+                let empty = matches!(&self.files, Some(Ok(v)) if v.is_empty());
+                if empty {
+                    placeholder(f, area, &title, "no local rules: the policy's own labels apply (n adds one, such as /srv/web(/.*)? as httpd_sys_content_t)", MUTED);
+                } else {
+                    self.page_table.render(f, area, &title, &["PATH (REGEX)", "FILE TYPE", "TYPE", "CONTEXT"], &[Constraint::Min(30), Constraint::Length(16), Constraint::Length(28), Constraint::Length(40)], true);
+                }
             }
-            "selinux" => {
+            ("selinux", Page::Permissive) => self.page_table.render(f, area, &title, &["DOMAIN", "SET BY"], &[Constraint::Length(40), Constraint::Min(20)], true),
+            ("selinux", Page::Modules) => self.page_table.render(f, area, &title, &["MODULE", "PRIORITY", "KIND", "STATE"], &[Constraint::Min(30), Constraint::Length(9), Constraint::Length(8), Constraint::Length(9)], true),
+            ("selinux", _) => {
                 let t = format!("SELinux: {} now, {} at boot · booleans (Enter or space: on/off · m: mode)", m.mode, if m.boot_mode.is_empty() { "?" } else { &m.boot_mode });
                 self.table.render(f, area, &t, &["BOOLEAN", "STATE", ""], &[Constraint::Min(40), Constraint::Length(8), Constraint::Length(1)], true);
             }
-            "apparmor" => self.table.render(f, area, "AppArmor profiles (c: complain · e: enforce)", &["PROFILE", "MODE", "FILE"], &[Constraint::Length(48), Constraint::Length(12), Constraint::Min(20)], true),
+            ("apparmor", _) => self.table.render(
+                f,
+                area,
+                "AppArmor profiles (c: complain · e: enforce · d: disable/enable · E: edit · o: local overrides · n: new · x: remove)",
+                &["PROFILE", "MODE", "FILE"],
+                &[Constraint::Length(48), Constraint::Length(12), Constraint::Min(20)],
+                true,
+            ),
             _ => placeholder(f, area, "Access control", "neither SELinux nor AppArmor is active in this kernel", MUTED),
         }
     }
 
-    /// SELinux: Enter or space flips a boolean, m sets the mode. AppArmor: c complain, e enforce.
+    /// The page keys, then the page's own.
     pub fn key(&mut self, k: KeyEvent) -> Act {
-        let selinux = self.mac.as_ref().is_some_and(|m| m.kind == "selinux");
-        // P: the port labels instead of the booleans, and back
-        if selinux && k.code == KeyCode::Char('P') {
-            self.ports_view = !self.ports_view;
-            if self.ports_view && self.ports.is_none() && !self.port_loader.busy() {
-                self.port_loader.start(mac::ports);
-            }
+        let kind = self.kind().to_string();
+        if let KeyCode::Char(c) = k.code
+            && let Some((page, _, _)) = pages(&kind).iter().find(|(_, _, key)| *key == c)
+        {
+            // P on SELinux's port labels goes back to the booleans, as it always did
+            let page = if kind == "selinux" && *page == Page::Ports && self.page == Page::Ports { Page::Main } else { *page };
+            self.show(page);
             return Act::None;
         }
-        if selinux && self.ports_view {
-            if self.port_table.nav(k.code) {
-                return Act::None;
-            }
-            let labels: Vec<mac::PortLabel> = self.ports.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
-            let sel = self.port_table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| labels.get(i).cloned());
-            return match k.code {
-                KeyCode::Char('n') => Act::Form {
-                    title: " Label a port for SELinux ".into(),
-                    tag: "selinux-port",
-                    fields: vec![
-                        Field::new("Type", sel.as_ref().map(|l| l.ty.clone()).unwrap_or_else(|| "http_port_t".into()), "the port type a service is confined to: http_port_t, ssh_port_t, postgresql_port_t..."),
-                        Field::choice("Protocol", "tcp", &["tcp", "udp", "dccp", "sctp"], "the transport protocol"),
-                        Field::new("Port", "", "a number or a range, such as 8443 or 8080-8089"),
-                    ],
-                },
-                KeyCode::Char('x') => match sel {
-                    Some(l) if !l.local.is_empty() => {
-                        // a type may have several local ports: the first is offered
-                        let port = l.local.split(',').next().unwrap_or("").trim().to_string();
-                        Act::plan(mac::port_plan(&labels, &l.ty, &l.proto, &port, false))
-                    }
-                    Some(_) => Act::info("that label is the policy's own: only local labels can be removed"),
-                    None => Act::None,
-                },
-                _ => Act::None,
-            };
-        }
-        if self.table.nav(k.code) {
+        if self.table_mut().nav(k.code) {
             return Act::None;
         }
+        match self.page {
+            Page::Main => self.main_key(&kind, k.code),
+            Page::Ports => self.ports_key(k.code),
+            Page::Files => self.files_key(k.code),
+            Page::Permissive => self.permissive_key(k.code),
+            Page::Modules => self.modules_key(k.code),
+            Page::Lsm => self.lsm_key(k.code),
+        }
+    }
+
+    /// SELinux: Enter or space flips a boolean, m sets the mode. AppArmor: c complain, e
+    /// enforce, d disable or enable, E edit, o the local overrides, n new, x remove.
+    fn main_key(&mut self, kind: &str, code: KeyCode) -> Act {
         let Some(m) = &self.mac else { return Act::None };
         let sel = self.table.selected().map(|r| r.key.clone());
         let rule = sel.and_then(|n| m.rules.iter().find(|r| r.name == n).cloned());
-        match (m.kind.as_str(), k.code) {
+        match (kind, code) {
             ("selinux", KeyCode::Enter | KeyCode::Char(' ')) => match rule {
                 Some(r) => Act::plan(mac::boolean_plan(&r.name, r.state != "on")),
                 None => Act::None,
@@ -155,32 +349,270 @@ impl MacView {
             }
             ("apparmor", KeyCode::Char('c')) => rule.map_or(Act::None, |r| Act::plan(mac::profile_plan(&r, false))),
             ("apparmor", KeyCode::Char('e')) => rule.map_or(Act::None, |r| Act::plan(mac::profile_plan(&r, true))),
+            ("apparmor", KeyCode::Char('d')) => rule.map_or(Act::None, |r| Act::plan(mac::disable_plan(&r, r.state != "disabled"))),
+            ("apparmor", KeyCode::Char('E')) => match rule {
+                Some(r) if !r.file.is_empty() => Act::Edit { path: r.file, initial: None },
+                Some(r) => Act::info(format!("{}: no file in /etc/apparmor.d defines it", r.name)),
+                None => Act::None,
+            },
+            ("apparmor", KeyCode::Char('o')) => match rule {
+                Some(r) if !r.file.is_empty() => match mac::local_override(&r.file, &crate::util::read(&r.file)) {
+                    Some(path) => {
+                        let initial = (!std::path::Path::new(&path).exists()).then(|| format!("# Site-specific rules for {} (package updates keep this file).\n", r.name));
+                        Act::Edit { path, initial }
+                    }
+                    None => Act::info(format!("{} doesn't include a local/ override file: edit the profile itself (E)", r.name)),
+                },
+                Some(r) => Act::info(format!("{}: no file in /etc/apparmor.d defines it", r.name)),
+                None => Act::None,
+            },
+            ("apparmor", KeyCode::Char('n')) => Act::Form {
+                title: " New AppArmor profile ".into(),
+                tag: "apparmor-new",
+                fields: vec![
+                    Field::new("Name", "", "the profile's name, such as myapp (saved as /etc/apparmor.d/ctrlpanel.NAME)"),
+                    Field::new("Program", "", "the executable it confines, such as /usr/local/bin/myapp; it starts in complain mode"),
+                ],
+            },
+            ("apparmor", KeyCode::Char('x')) => rule.map_or(Act::None, |r| Act::plan(mac::remove_profile_plan(&r))),
             _ => Act::None,
         }
     }
 
-    /// The mode chosen.
+    /// The port label selected.
+    fn port_sel(&self) -> (Vec<PortLabel>, Option<PortLabel>) {
+        let labels: Vec<PortLabel> = self.ports.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
+        let sel = self.page_table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| labels.get(i).cloned());
+        (labels, sel)
+    }
+
+    /// Port labels: n labels a port, x removes a local label.
+    fn ports_key(&mut self, code: KeyCode) -> Act {
+        let (labels, sel) = self.port_sel();
+        match code {
+            KeyCode::Char('n') => Act::Form {
+                title: " Label a port for SELinux ".into(),
+                tag: "selinux-port",
+                fields: vec![
+                    Field::new("Type", sel.as_ref().map(|l| l.ty.clone()).unwrap_or_else(|| "http_port_t".into()), "the port type a service is confined to: http_port_t, ssh_port_t, postgresql_port_t..."),
+                    Field::choice("Protocol", "tcp", &["tcp", "udp", "dccp", "sctp"], "the transport protocol"),
+                    Field::new("Port", "", "a number or a range, such as 8443 or 8080-8089"),
+                ],
+            },
+            KeyCode::Char('x') => match sel {
+                Some(l) if !l.local.is_empty() => {
+                    // a type may have several local ports: the first is offered
+                    let port = l.local.split(',').next().unwrap_or("").trim().to_string();
+                    Act::plan(mac::port_plan(&labels, &l.ty, &l.proto, &port, false))
+                }
+                Some(_) => Act::info("that label is the policy's own: only local labels can be removed"),
+                None => Act::None,
+            },
+            _ => Act::None,
+        }
+    }
+
+    /// The local file-context rules, and the one selected.
+    fn files_sel(&self) -> (Vec<FContext>, Option<FContext>) {
+        let all: Vec<FContext> = self.files.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
+        let sel = self.page_table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| all.get(i).cloned());
+        (all, sel)
+    }
+
+    /// File contexts: n adds a rule, e (or Enter) changes one's type, x removes one.
+    fn files_key(&mut self, code: KeyCode) -> Act {
+        let (all, sel) = self.files_sel();
+        let ftypes: Vec<&str> = mac::FTYPES.iter().map(|(n, _)| *n).collect();
+        match code {
+            KeyCode::Char('n') => Act::Form {
+                title: " Label files for SELinux ".into(),
+                tag: "selinux-fc",
+                fields: vec![
+                    Field::new("Path", "", "an absolute path or regex: /srv/web(/.*)? covers the directory and everything in it"),
+                    Field::choice("File type", "all files", &ftypes, "which kind of file the rule applies to"),
+                    Field::new("Type", "httpd_sys_content_t", "the file type: httpd_sys_content_t (web content), public_content_t, var_log_t..."),
+                ],
+            },
+            KeyCode::Char('e') | KeyCode::Enter => match sel {
+                Some(c) => {
+                    let ty = c.ty().to_string();
+                    let title = format!(" Type for {} ", c.spec);
+                    self.fc_edit = Some(c);
+                    Act::Form { title, tag: "selinux-fc-mod", fields: vec![Field::new("Type", ty, "the new file type; the files are relabelled")] }
+                }
+                None => Act::None,
+            },
+            KeyCode::Char('x') => match sel {
+                Some(c) => {
+                    let exists = mac::relabel_path(&c.spec).is_some_and(|p| std::path::Path::new(&p).exists());
+                    Act::plan(mac::fcontext_plan(&all, &c.spec, &c.ftype, "", FcAction::Remove, exists))
+                }
+                None => Act::None,
+            },
+            _ => Act::None,
+        }
+    }
+
+    /// Permissive domains: n makes one permissive, x enforces a local one again.
+    fn permissive_key(&mut self, code: KeyCode) -> Act {
+        let (builtin, custom) = self.permissive.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
+        let sel = self.page_table.selected().and_then(|r| r.key.split_once(':').map(|(_, t)| t.to_string()));
+        match code {
+            KeyCode::Char('n') => Act::Form {
+                title: " Make an SELinux domain permissive ".into(),
+                tag: "selinux-permissive",
+                fields: vec![Field::new("Domain", "", "the process type, such as httpd_t (ps -eZ shows it): only it stops being enforced")],
+            },
+            KeyCode::Char('x') => match sel {
+                Some(t) => Act::plan(mac::permissive_plan(&custom, &builtin, &t, false)),
+                None => Act::None,
+            },
+            _ => Act::None,
+        }
+    }
+
+    /// Policy modules: Enter or space enables or disables, i installs, x removes a local one.
+    fn modules_key(&mut self, code: KeyCode) -> Act {
+        let mods: Vec<SeModule> = self.modules.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
+        let sel = self.page_table.selected().and_then(|r| r.key.split_once(':').map(|(_, n)| n.to_string()));
+        let m = sel.as_ref().and_then(|n| mods.iter().find(|m| m.name == *n));
+        match code {
+            KeyCode::Enter | KeyCode::Char(' ') => match m {
+                Some(m) => Act::plan(mac::module_plan(&mods, &m.name, if m.disabled { &ModAction::Enable } else { &ModAction::Disable }, 0)),
+                None => Act::None,
+            },
+            KeyCode::Char('i') => Act::Form {
+                title: " Install an SELinux policy module ".into(),
+                tag: "selinux-module",
+                fields: vec![Field::new("File", "", "a compiled module, /path/NAME.cil or NAME.pp (audit2allow -M makes a .pp from denials)")],
+            },
+            KeyCode::Char('x') => match sel {
+                Some(n) => Act::plan(mac::module_plan(&mods, &n, &ModAction::Remove, crate::util::now_epoch())),
+                None => Act::None,
+            },
+            _ => Act::None,
+        }
+    }
+
+    /// LSMs: Enter sets the order with lsm=, x removes lsm= (the built-in order again).
+    fn lsm_key(&mut self, code: KeyCode) -> Act {
+        let Some(l) = self.lsm.clone() else { return Act::None };
+        match code {
+            KeyCode::Enter | KeyCode::Char('e') => {
+                let cur = if l.cmdline.is_empty() { l.active.iter().filter(|n| *n != "capability").cloned().collect::<Vec<_>>().join(",") } else { l.cmdline.clone() };
+                Act::Form {
+                    title: " LSM order (lsm=) ".into(),
+                    tag: "lsm-order",
+                    fields: vec![Field::new("Order", cur, &format!("comma-separated, from the next boot; built in: {}", if l.default.is_empty() { "unknown".to_string() } else { l.default.join(",") }))],
+                }
+            }
+            KeyCode::Char('x') => self.lsm_plan(None),
+            _ => Act::None,
+        }
+    }
+
+    /// The boot loader plan that sets lsm= (Some) or removes it (None).
+    fn lsm_plan(&self, order: Option<String>) -> Act {
+        let Some(family) = self.family else { return Act::None };
+        let title = match &order {
+            Some(o) => format!("Set lsm={o}"),
+            None => "Remove lsm=".into(),
+        };
+        Act::Prepare {
+            title,
+            job: Box::new(move || {
+                let root = crate::fsys::Root::default();
+                let b = crate::sys::startup::boot_info(&root, family);
+                let mut p = match &order {
+                    Some(o) => crate::sys::startup::params_plan(&root, family, &b, &[&format!("lsm={o}")], true)?,
+                    None => crate::sys::startup::params_plan(&root, family, &b, &["lsm"], false)?,
+                };
+                p.notes.push(match order {
+                    Some(_) => "the order applies from the next boot; /sys/kernel/security/lsm shows it then".into(),
+                    None => "the kernel's built-in order (CONFIG_LSM) applies from the next boot".into(),
+                });
+                Ok(p)
+            }),
+        }
+    }
+
+    /// A form was submitted.
     pub fn form(&mut self, tag: &str, v: &[String]) -> Result<Act, String> {
-        if tag == "selinux-port" {
-            let labels: Vec<mac::PortLabel> = self.ports.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
-            let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
-            // the list is read again after the change
-            self.ports = None;
-            return mac::port_plan(&labels, get(0), get(1), get(2), true).map(Act::Confirm);
+        let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("").trim().to_string();
+        match tag {
+            "selinux-port" => {
+                let (labels, _) = self.port_sel();
+                mac::port_plan(&labels, &get(0), &get(1), &get(2), true).map(Act::Confirm)
+            }
+            "selinux-mode" => {
+                let now = self.mac.as_ref().map(|m| m.mode.clone()).unwrap_or_default();
+                mac::mode_plan(&now, &crate::util::read("/etc/selinux/config"), &get(0)).map(Act::Confirm)
+            }
+            "selinux-fc" => {
+                let (all, _) = self.files_sel();
+                let exists = mac::relabel_path(&get(0)).is_some_and(|p| std::path::Path::new(&p).exists());
+                mac::fcontext_plan(&all, &get(0), &get(1), &get(2), FcAction::Add, exists).map(Act::Confirm)
+            }
+            "selinux-fc-mod" => {
+                let (all, _) = self.files_sel();
+                let Some(c) = self.fc_edit.take() else { return Ok(Act::None) };
+                let exists = mac::relabel_path(&c.spec).is_some_and(|p| std::path::Path::new(&p).exists());
+                mac::fcontext_plan(&all, &c.spec, &c.ftype, &get(0), FcAction::Modify, exists).map(Act::Confirm)
+            }
+            "selinux-permissive" => {
+                let (builtin, custom) = self.permissive.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
+                mac::permissive_plan(&custom, &builtin, &get(0), true).map(Act::Confirm)
+            }
+            "selinux-module" => {
+                let file = get(0);
+                if !std::path::Path::new(&file).is_file() {
+                    return Err(format!("File: {file} isn't a file here"));
+                }
+                let mods: Vec<SeModule> = self.modules.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
+                mac::module_plan(&mods, "", &ModAction::Install(file), 0).map(Act::Confirm)
+            }
+            "apparmor-new" => {
+                let (name, program) = (get(0), get(1));
+                let exists = std::path::Path::new(&mac::own_profile_file(&name)).exists();
+                let abi = std::path::Path::new("/etc/apparmor.d/abi/3.0").exists();
+                mac::new_profile_plan(&name, &program, executable(&program), exists, abi).map(Act::Confirm)
+            }
+            "lsm-order" => {
+                let Some(l) = &self.lsm else { return Ok(Act::None) };
+                let order = mac::check_lsm_order(l, &get(0))?;
+                Ok(self.lsm_plan(Some(order)))
+            }
+            _ => Ok(Act::None),
         }
-        if tag != "selinux-mode" {
-            return Ok(Act::None);
+    }
+
+    /// A page chip for each page, then the page's buttons.
+    pub fn chips(&self) -> Vec<Chip> {
+        let Some(m) = &self.mac else { return Vec::new() };
+        let mut v: Vec<Chip> = pages(&m.kind).iter().map(|(p, label, key)| Chip::new(format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
+        if v.len() == 1 {
+            v.clear();
         }
-        let now = self.mac.as_ref().map(|m| m.mode.clone()).unwrap_or_default();
-        mac::mode_plan(&now, &crate::util::read("/etc/selinux/config"), v.first().map_or("", String::as_str)).map(Act::Confirm)
+        v.extend(match (m.kind.as_str(), self.page) {
+            ("apparmor", Page::Main) => vec![Chip::button("✎ Edit (E)", KeyCode::Char('E')), Chip::button("+ New (n)", KeyCode::Char('n'))],
+            (_, Page::Files) => vec![Chip::button("+ Add (n)", KeyCode::Char('n'))],
+            (_, Page::Modules) => vec![Chip::button("+ Install (i)", KeyCode::Char('i'))],
+            (_, Page::Lsm) => vec![Chip::button("✎ Order (Enter)", KeyCode::Enter)],
+            _ => vec![],
+        });
+        v
     }
 
     /// The keys.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        match self.mac.as_ref().map(|m| m.kind.as_str()) {
-            Some("selinux") if self.ports_view => vec![("n", "label a port"), ("x", "remove a local label"), ("P", "booleans")],
-            Some("selinux") => vec![("Enter/space", "boolean on/off"), ("m", "mode"), ("P", "port labels")],
-            Some("apparmor") => vec![("c", "complain"), ("e", "enforce")],
+        match (self.kind(), self.page) {
+            (_, Page::Lsm) => vec![("Enter", "set the order"), ("x", "built-in order")],
+            ("selinux", Page::Ports) => vec![("n", "label a port"), ("x", "remove a local label")],
+            ("selinux", Page::Files) => vec![("n", "add"), ("e", "change type"), ("x", "remove")],
+            ("selinux", Page::Permissive) => vec![("n", "make permissive"), ("x", "enforce again")],
+            ("selinux", Page::Modules) => vec![("Enter", "enable/disable"), ("i", "install"), ("x", "remove local")],
+            ("selinux", _) => vec![("Enter/space", "boolean on/off"), ("m", "mode")],
+            ("apparmor", _) => vec![("c", "complain"), ("e", "enforce"), ("d", "disable/enable"), ("E", "edit"), ("o", "local overrides"), ("n", "new"), ("x", "remove")],
             _ => vec![],
         }
     }

@@ -574,10 +574,10 @@ fn block_and_unblock_a_module_from_the_kernel_section() {
     let text = root.read_string(MODPROBE_FILE).unwrap();
     assert!(text.contains("install pcspkr /bin/false") && text.contains("blacklist pcspkr"), "{text}");
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
-    let un = unblock_module_plan(&ctx, "pcspkr").unwrap();
+    let un = unblock_modules_plan(&ctx, &["pcspkr"]).unwrap();
     e.apply(&un).unwrap();
     assert!(!root.exists(MODPROBE_FILE), "the file held only pcspkr, so it goes (with a backup)");
-    let err = unblock_module_plan(&ctx, "floppy").unwrap_err();
+    let err = unblock_modules_plan(&ctx, &["floppy"]).unwrap_err();
     assert!(err.contains("/etc/modprobe.d/vendor.conf:1"), "{err}");
 }
 

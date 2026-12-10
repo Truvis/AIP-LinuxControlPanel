@@ -89,7 +89,18 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `mac` | SELinux or AppArmor: mode, booleans or profiles | `--json` | no |
 | `mac bool NAME on\|off` | Set an SELinux boolean, now and at boot | `--yes`, `--dry-run` | yes |
 | `mac mode enforcing\|permissive` | The SELinux mode, now and at boot | `--yes`, `--dry-run` | yes |
-| `mac profile NAME complain\|enforce` | An AppArmor profile's mode | `--yes`, `--dry-run` | yes |
+| `mac profile NAME complain\|enforce\|disable\|enable\|remove\|edit\|local` | An AppArmor profile's mode; disable or enable it; remove one ctrlpanel created; edit it or its `local/` overrides (checked, then loaded) | `--yes`, `--dry-run` | yes |
+| `mac new-profile NAME PROGRAM` | A new AppArmor profile in complain mode, checked and loaded | `--yes`, `--dry-run` | yes |
+| `mac port` | SELinux port labels | `--json` | no |
+| `mac port add\|remove TYPE PROTO PORT` | Label a port, or remove a local label | `--yes`, `--dry-run` | yes |
+| `mac fcontext` | The local SELinux file-context rules | `--json` | no |
+| `mac fcontext add PATH TYPE [FILETYPE]`, `set PATH TYPE`, `remove PATH` | A file-context rule, and the relabel of its files | `--yes`, `--dry-run` | yes |
+| `mac permissive` | SELinux permissive domains | `--json` | no |
+| `mac permissive add\|remove DOMAIN` | Make a domain permissive, or enforced again | `--yes`, `--dry-run` | yes |
+| `mac module` | SELinux policy modules | `--json` | no |
+| `mac module enable\|disable\|remove NAME`, `install FILE` | Enable, disable, install (priority 400) or remove a local module | `--yes`, `--dry-run` | yes |
+| `mac lsm` | The active LSMs and the built-in order | `--json` | no |
+| `mac lsm set ORDER`, `mac lsm reset` | Set or remove the `lsm=` kernel parameter | `--yes`, `--dry-run` | yes |
 | `swap add PATH SIZE` | A swap file, on now and in `/etc/fstab` | `--yes`, `--dry-run` | yes |
 | `lv grow VG/LV SIZE` | Grow a logical volume and its file system | `--yes`, `--dry-run` | yes |
 | `container` | Docker and Podman containers and libvirt VMs | `--json` | no |
@@ -238,8 +249,10 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `scan deep` | The quick checks, every PID and every TCP and UDP port probed, and the system's tools, libraries and PAM modules checked against their packages | `--json` | yes |
 | `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules idle` | What uses each loaded module (references, modules that need it, devices it drives, mounts, the boot file that loads it); the idle ones by default, every loaded module with `--all` | `--all`, `--json` | no |
-| `modules block MODULE` / `unblock MODULE` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`; blocks in other files are named, not changed | `--yes`, `--dry-run` | yes |
-| `modules load MODULE` / `unload MODULE` | Load or unload a module now with `modprobe` (the rollback does the opposite); not kept across a reboot; a module in use isn't unloaded | `--yes`, `--dry-run` | yes |
+| `modules block MODULE...` / `unblock MODULE...` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`, several in one edit; blocks in other files are named, not changed; the preview names the modules that need them and so can't load either, loaded ones first | `--yes`, `--dry-run` | yes |
+| `modules load MODULE...` / `unload MODULE...` | Load or unload modules now with `modprobe` (the rollback does the opposite); not kept across a reboot. Unloading also unloads the modules holding them, holders first, and refuses when a device, a mount or a program holds one, or when one has network interfaces of its link kind (unloading would delete them) | `--yes`, `--dry-run` | yes |
+| `modules tree MODULE` | What a module requires (modinfo depends, recursively; soft dependencies) and what uses it (holders, recursively; network interfaces), as trees | `--json` | no |
+| `modules add MODULE [KEY=VALUE...]` | Load a module now and/or at every boot with parameters it takes: `/etc/modules-load.d/ctrlpanel-MODULE.conf`, and the parameters in `/etc/modprobe.d/zz-ctrlpanel-MODULE.conf`, read after every other modprobe.d file so its values win | `--now`, `--boot` (neither: both), `--yes`, `--dry-run` | yes |
 
 ### Shell integration
 
@@ -268,7 +281,8 @@ root or systemd).
 |---|---|---|---|
 | `--dry-run` | `-n` | the panel, every change | show previews, change nothing |
 | `--yes` | `-y` | every change | don't ask before applying. Firewall changes, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
-| `--now` | | `startup enable`, `startup disable` | also start or stop the unit now |
+| `--now` | | `startup enable`, `startup disable`, `modules add` | also start or stop the unit now; load the module now |
+| `--boot` | | `modules add` | load the module at every boot |
 | `--all` | | `startup` | list every unit file, not only those that start at boot |
 | `--json` | | `audit`, `history`, `cleanup`, `startup`, `startup boot`, `startup entries`, `startup guests` | machine-readable output |
 | `--fail-only` | | `audit` | only failing checks |

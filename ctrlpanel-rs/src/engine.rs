@@ -842,7 +842,7 @@ impl Engine {
         // means the new configuration didn't take, so the change is undone like a failed step.
         for argv in &plan.after {
             rec.interrupted = Some(argv.join(" "));
-            let o = stopped().and_then(|_| save(&rec)).map(|_| run_owned(argv));
+            let o = stopped().and_then(|_| save(&rec)).map(|_| run_after(argv));
             let reason = match &o {
                 Ok(o) if o.ok() => continue,
                 Ok(o) => o.reason(),
@@ -851,7 +851,7 @@ impl Engine {
             let rb = self.undo_all(&rec.undo, &dir);
             // Run them again, so the services pick up the restored configuration.
             for a in &plan.after {
-                let _ = run_owned(a);
+                let _ = run_after(a);
             }
             let _ = fs::remove_dir_all(&dir);
             self.log(&serde_json::json!({"event": "failed", "title": plan.title, "step": argv.join(" "), "error": reason}));
@@ -861,7 +861,7 @@ impl Engine {
         if let Err(e) = stopped() {
             let rb = self.undo_all(&rec.undo, &dir);
             for a in &plan.after {
-                let _ = run_owned(a);
+                let _ = run_after(a);
             }
             let _ = fs::remove_dir_all(&dir);
             self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "error": e}));
@@ -1003,7 +1003,7 @@ impl Engine {
             }
             Step::Run { argv, undo: inverse } => {
                 // Up to 30 minutes: a step can be a package installation from a slow mirror.
-                let o = run_with_start_limit_retry(argv, std::time::Duration::from_secs(1800));
+                let o = run_with_start_limit_retry(argv, STEP_TIMEOUT);
                 if !o.ok() {
                     // Cut short (a signal, Ctrl-C, the time limit), it may have done part of its
                     // work, as a stop job systemd carries on with; `systemctl enable --now` that
@@ -1145,7 +1145,9 @@ impl Engine {
                 if let Some(reset) = start_reset(argv) {
                     let _ = run_owned(&reset);
                 }
-                let o = run_with_start_limit_retry(argv, crate::util::CMD_TIMEOUT);
+                // As long as the step it undoes may take: reinstalling a package, or semodule
+                // rebuilding the SELinux policy (a minute on a slow machine), is as slow going back.
+                let o = run_with_start_limit_retry(argv, STEP_TIMEOUT);
                 if o.ok() { Ok(()) } else { Err(format!("{}: {}", argv.join(" "), o.reason())) }
             }
             // Remove the link only while it still points where this change left it; gone is fine.
@@ -1262,7 +1264,7 @@ impl Engine {
             }
         }
         for a in &rec.after {
-            let o = run_owned(a);
+            let o = run_after(a);
             if !o.ok() {
                 problems.push(format!("{}: {}", a.join(" "), o.reason()));
             }
@@ -1512,12 +1514,27 @@ pub fn diff(old: &str, new: &str) -> Vec<PreviewLine> {
     out
 }
 
+/// How long a Run step, or its undo, may take: a step can be a package installation from a slow
+/// mirror, or an SELinux policy rebuild, and its undo is as slow.
+const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// How long an `after` command (a reload, daemon-reload, the boot menu's regeneration, every
+/// AppArmor profile reloaded) may take: more than a plain command's 30 seconds, which a big GRUB
+/// menu or many profiles on a slow machine can need.
+const AFTER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Run an `after` command.
+fn run_after(argv: &[String]) -> crate::util::Output {
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::util::run_timeout(&refs, AFTER_TIMEOUT)
+}
+
 /// Run a command; when it is a `systemctl start`/`restart`/`enable --now` that systemd refused
 /// because the unit hit its start rate limit (StartLimitBurst within StartLimitIntervalSec, five
 /// starts in ten seconds by default), clear the counter with `systemctl reset-failed` and try once
 /// more. Quick apply-and-roll-back cycles hit that limit, and a rollback must still restart the
 /// unit.
-fn run_with_start_limit_retry(argv: &[String], timeout: std::time::Duration) -> crate::util::Output {
+fn run_with_start_limit_retry(argv: &[String], timeout: Duration) -> crate::util::Output {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let o = crate::util::run_timeout(&refs, timeout);
     match start_limit_reset(argv, &o) {

@@ -30,24 +30,347 @@ use crate::fsys::Root;
 use crate::sys::preload::{Hit, Level};
 use crate::util::sanitize;
 
-/// The plan that loads (or unloads) a module now with modprobe; the undo does the opposite. Not
-/// kept across a reboot: blocking it, or Startup's boot modules, do that. Unloading one that
-/// something holds (its /sys/module/NAME/refcnt above 0) is refused.
-pub fn load_plan(name: &str, load: bool) -> Result<crate::engine::Plan, String> {
-    use crate::engine::{Plan, Step};
-    if name.is_empty() || name.starts_with('-') || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(format!("{} isn't a module name", sanitize(name)));
+// ------------------------------------------------------------------------------- trees and plans
+
+/// A valid module name: letters, digits, _ and - (modprobe treats - and _ alike), not starting
+/// with - (it would read as an option).
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty() && !n.starts_with('-') && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The modules `name` needs, from `modinfo -F depends NAME` (comma-separated direct
+/// dependencies, the field depmod builds modules.dep from).
+pub fn requires(name: &str) -> Vec<String> {
+    if !valid_name(name) {
+        return Vec::new();
     }
-    if !load {
-        let refs: u64 = crate::util::read_trim(&format!("/sys/module/{}/refcnt", name.replace('-', "_"))).parse().unwrap_or(0);
-        if refs > 0 {
-            return Err(format!("{name} is in use ({refs} references): unload what uses it first"));
+    parse_list(&crate::util::run(&["modinfo", "-F", "depends", "--", name]).out)
+}
+
+/// Modules loaded before or after `name` when it loads (`softdep NAME pre: ... post: ...`,
+/// modinfo's softdep field or modprobe.d): (pre, post).
+pub fn softdeps(name: &str) -> (Vec<String>, Vec<String>) {
+    if !valid_name(name) {
+        return (Vec::new(), Vec::new());
+    }
+    parse_softdep(&crate::util::run(&["modinfo", "-F", "softdep", "--", name]).out)
+}
+
+/// "a,b,c" (one line per module file found) as names.
+pub fn parse_list(out: &str) -> Vec<String> {
+    let mut v: Vec<String> = out.split([',', '\n']).map(|s| norm(s.trim())).filter(|s| valid_name(s)).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// "pre: a b post: c" as ([a, b], [c]).
+pub fn parse_softdep(out: &str) -> (Vec<String>, Vec<String>) {
+    let (mut pre, mut post) = (Vec::new(), Vec::new());
+    let mut side = 0;
+    for w in out.split_whitespace() {
+        match w {
+            "pre:" => side = 1,
+            "post:" => side = 2,
+            m if valid_name(m) && side == 1 => pre.push(norm(m)),
+            m if valid_name(m) && side == 2 => post.push(norm(m)),
+            _ => {}
         }
     }
-    let (on, off) = (vec!["modprobe".to_string(), name.to_string()], vec!["modprobe".to_string(), "-r".to_string(), name.to_string()]);
-    let mut p = Plan::new(format!("{} kernel module {name}", if load { "Load" } else { "Unload" }), "kernel");
-    p.steps.push(if load { Step::Run { argv: on, undo: Some(off) } } else { Step::Run { argv: off, undo: Some(on) } });
-    p.notes.push("for now only: after a reboot the module loads (or not) as before".into());
+    (pre, post)
+}
+
+/// /sys/module/NAME/refcnt: references to a loadable module (none for a built-in one, or one
+/// the kernel won't unload).
+pub fn refcnt(root: &Root, name: &str) -> Option<u64> {
+    root.read_string(&format!("/sys/module/{}/refcnt", norm(name))).and_then(|v| v.trim().parse().ok())
+}
+
+/// The modules that hold `name` (load after it and use it): /sys/module/NAME/holders.
+pub fn holders(root: &Root, name: &str) -> Vec<String> {
+    let mut v = root.list(&format!("/sys/module/{}/holders", norm(name)));
+    v.sort();
+    v
+}
+
+/// The modules whose modules.dep line lists `name` among their dependencies (direct or not):
+/// what can't load while `name` is blocked.
+pub fn needed_by(root: &Root, dir: &str, name: &str) -> Vec<String> {
+    let n = norm(name);
+    let mut v: Vec<String> = root
+        .read_string(&format!("{dir}/modules.dep"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (path, deps) = l.split_once(':')?;
+            deps.split_whitespace().any(|d| d.rsplit('/').next().and_then(ko_stem).is_some_and(|s| norm(s) == n)).then(|| path.rsplit('/').next().and_then(ko_stem).map(norm))?
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// One line of a dependency tree: how deep, the module, and whether it was shown higher up (a
+/// shared dependency or a cycle, not expanded again).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Node {
+    pub depth: usize,
+    pub name: String,
+    pub again: bool,
+}
+
+/// The tree under `name`, depth first, following `next` (requires, or holders) to `max` levels;
+/// a module met twice is listed again but not expanded.
+pub fn dep_tree(name: &str, next: &dyn Fn(&str) -> Vec<String>, max: usize) -> Vec<Node> {
+    fn walk(n: &str, depth: usize, next: &dyn Fn(&str) -> Vec<String>, max: usize, seen: &mut BTreeSet<String>, out: &mut Vec<Node>) {
+        for c in next(n) {
+            let again = !seen.insert(c.clone());
+            out.push(Node { depth, name: c.clone(), again });
+            if !again && depth < max {
+                walk(&c, depth + 1, next, max, seen, out);
+            }
+        }
+    }
+    let mut seen = BTreeSet::from([norm(name)]);
+    let mut out = Vec::new();
+    walk(&norm(name), 1, next, max, &mut seen, &mut out);
+    out
+}
+
+/// A tree as text lines, "├─"/"└─" drawn per level, each module followed by `state(name)`.
+pub fn tree_lines(nodes: &[Node], state: &dyn Fn(&str) -> String) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        // the last sibling at this depth: no later node at the same depth before a shallower one
+        let last = nodes[i + 1..].iter().take_while(|m| m.depth >= n.depth).all(|m| m.depth != n.depth);
+        // for each ancestor level, a bar while that ancestor has siblings still to come
+        let mut prefix = String::new();
+        for d in 1..n.depth {
+            let more = nodes[i + 1..].iter().take_while(|m| m.depth >= d).any(|m| m.depth == d);
+            prefix.push_str(if more { "│  " } else { "   " });
+        }
+        let st = state(&n.name);
+        out.push(format!("{prefix}{}{}{}{}", if last { "└─ " } else { "├─ " }, n.name, if st.is_empty() { String::new() } else { format!("  ({st})") }, if n.again { "  (shown above)" } else { "" }));
+    }
+    out
+}
+
+/// Network interfaces by the module that provides their link kind: each interface's kind
+/// (`ip -d -j link show`, linkinfo.info_kind) resolved through the `rtnl-link-KIND` aliases in
+/// modules.alias (MODULE_ALIAS_RTNL_LINK: the kernel loads a kind's module by that alias), or
+/// the kind itself where no alias names it. Unloading the module deletes them.
+pub fn ifaces_by_module(alias: &str, ip_json: &str) -> BTreeMap<String, Vec<String>> {
+    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
+    for l in alias.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if let ["alias", a, m] = w.as_slice()
+            && let Some(k) = a.strip_prefix("rtnl-link-")
+        {
+            kinds.entry(k.to_string()).or_insert_with(|| norm(m));
+        }
+    }
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let links: Vec<serde_json::Value> = serde_json::from_str(ip_json).unwrap_or_default();
+    for l in &links {
+        let (Some(name), Some(kind)) = (l.get("ifname").and_then(|v| v.as_str()), l.get("linkinfo").and_then(|i| i.get("info_kind")).and_then(|v| v.as_str())) else { continue };
+        let module = kinds.get(kind).cloned().unwrap_or_else(|| norm(kind));
+        out.entry(module).or_default().push(sanitize(name));
+    }
+    out
+}
+
+/// [`ifaces_by_module`] for this system: modules.alias from the module directory, the links from
+/// `ip` (only on the real root; a test tree has none).
+pub fn system_ifaces(root: &Root, dir: &str) -> BTreeMap<String, Vec<String>> {
+    if root.0 != std::path::Path::new("/") || dir.is_empty() {
+        return BTreeMap::new();
+    }
+    let alias = root.read_string(&format!("{dir}/modules.alias")).unwrap_or_default();
+    ifaces_by_module(&alias, &crate::util::run(&["ip", "-d", "-j", "link", "show"]).out)
+}
+
+/// Unload `names` now together with everything that holds them, holders first (modprobe -r
+/// refuses a module others hold). Each module may be held only by modules in that set: a
+/// reference from anything else (a device, a mount, an open file) refuses the plan and names
+/// it. `holders_of` and `refcnt` read /sys/module (passed in for tests). The undo loads them
+/// back in the reverse order. Not kept across a reboot. A module with network interfaces of its
+/// link kind (`ifaces_of`) is refused too: they hold no reference, but unloading deletes them,
+/// and reloading doesn't bring them back.
+pub fn unload_tree_plan(names: &[String], holders_of: &dyn Fn(&str) -> Vec<String>, refcnt: &dyn Fn(&str) -> Option<u64>, ifaces_of: &dyn Fn(&str) -> Vec<String>) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if names.is_empty() {
+        return Err("no module named".into());
+    }
+    if let Some(bad) = names.iter().find(|n| !valid_name(n)) {
+        return Err(format!("{} isn't a module name", sanitize(bad)));
+    }
+    // the set, and how far below the named modules each one sits (holders of holders deeper)
+    let mut depth: BTreeMap<String, usize> = BTreeMap::new();
+    let mut queue: Vec<(String, usize)> = names.iter().map(|n| (norm(n), 0)).collect();
+    while let Some((m, d)) = queue.pop() {
+        if depth.get(&m).is_some_and(|&old| old >= d) {
+            continue;
+        }
+        if depth.len() > 200 {
+            return Err("more than 200 modules would have to be unloaded".into());
+        }
+        depth.insert(m.clone(), d);
+        for h in holders_of(&m) {
+            queue.push((norm(&h), d + 1));
+        }
+    }
+    for m in depth.keys() {
+        let Some(refs) = refcnt(m) else {
+            return Err(format!("{m} can't be unloaded: it is built in or the kernel won't unload it (no refcnt)"));
+        };
+        // every reference must come from a holder that is unloaded first
+        let ifs = ifaces_of(m);
+        if !ifs.is_empty() {
+            return Err(format!("unloading {m} deletes its network interface{} {}, and a rollback wouldn't bring {} back: delete {} first (ip link del NAME) if that is what you want", if ifs.len() == 1 { "" } else { "s" }, ifs.join(", "), if ifs.len() == 1 { "it" } else { "them" }, if ifs.len() == 1 { "it" } else { "them" }));
+        }
+        let held = holders_of(m).len() as u64;
+        if refs > held {
+            return Err(format!("{m} is in use by something besides modules ({} reference{} beyond {held} from modules): a device, a mount or a program; stop that first", refs - held, if refs - held == 1 { "" } else { "s" }));
+        }
+    }
+    // deepest first, then by name for a stable order
+    let mut order: Vec<(&String, &usize)> = depth.iter().collect();
+    order.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let extra: Vec<&String> = order.iter().map(|(m, _)| *m).filter(|m| !names.iter().any(|n| norm(n) == **m)).collect();
+    let mut p = Plan::new(format!("Unload kernel module{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", ")), "kernel");
+    for (m, _) in &order {
+        p.steps.push(Step::run_undo(&["modprobe", "-r", "--", m], &["modprobe", "--", m]));
+    }
+    if !extra.is_empty() {
+        p.notes.push(format!("they are used by {}, so those are unloaded first", extra.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    p.notes.push("modprobe -r also unloads dependencies nothing else uses; for now only: after a reboot the modules load (or not) as before".into());
+    Ok(p)
+}
+
+/// Load `names` now (modprobe loads their dependencies too), undone by unloading them.
+pub fn load_many_plan(names: &[String]) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    if let Some(bad) = names.iter().find(|n| !valid_name(n)) {
+        return Err(format!("{} isn't a module name", sanitize(bad)));
+    }
+    if names.is_empty() {
+        return Err("no module named".into());
+    }
+    let mut p = Plan::new(format!("Load kernel module{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", ")), "kernel");
+    for n in names {
+        p.steps.push(Step::run_undo(&["modprobe", "--", n], &["modprobe", "-r", "--", n]));
+    }
+    p.notes.push("modprobe loads what each needs first; for now only: after a reboot they load (or not) as before".into());
+    Ok(p)
+}
+
+/// The parameters a module takes, from `modinfo -F parm`: (name, description).
+pub fn params(name: &str) -> Vec<(String, String)> {
+    if !valid_name(name) {
+        return Vec::new();
+    }
+    parse_parms(&crate::util::run(&["modinfo", "-F", "parm", "--", name]).out)
+}
+
+/// modinfo's parm lines, "name:description (type)", as (name, description).
+pub fn parse_parms(out: &str) -> Vec<(String, String)> {
+    out.lines().filter_map(|l| l.split_once(':')).map(|(k, d)| (k.trim().to_string(), sanitize(d.trim()))).filter(|(k, _)| !k.is_empty()).collect()
+}
+
+/// Where ctrlpanel keeps a module it was asked to load at every boot, and its parameters.
+/// modprobe reads every modprobe.d file in name order and passes all their `options` lines;
+/// for a parameter given twice the kernel keeps the last value. So the options file is named
+/// to be read last ("zz-"): systemd's own /usr/lib/modprobe.d/systemd.conf sets `options
+/// dummy numdummies=0` and would otherwise win at boot.
+pub fn added_files(name: &str) -> (String, String) {
+    (format!("/etc/modules-load.d/ctrlpanel-{}.conf", norm(name)), format!("/etc/modprobe.d/zz-ctrlpanel-{}.conf", norm(name)))
+}
+
+/// What adding a module should do.
+#[derive(Clone, Debug, Default)]
+pub struct Add {
+    pub name: String,
+    /// "key=value" words.
+    pub params: Vec<String>,
+    /// Load it now.
+    pub now: bool,
+    /// Load it at every boot (modules-load.d), with its parameters kept (modprobe.d).
+    pub boot: bool,
+}
+
+/// Add a module: load it now and/or at every boot, with parameters. `known`: modinfo found it
+/// (a file in this kernel's modules, or built in); `parms`: the parameters it takes; `loaded`
+/// and `at_boot`: its current state (at_boot names the file that loads it). Parameters must be
+/// ones the module takes; a module already loaded can't take new ones without unloading.
+#[allow(clippy::too_many_arguments)]
+pub fn add_plan(root: &Root, a: &Add, known: bool, builtin: bool, parms: &[(String, String)], loaded: bool, at_boot: &str) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    let name = norm(a.name.trim());
+    if !valid_name(&name) {
+        return Err(format!("{} isn't a module name", sanitize(&a.name)));
+    }
+    if !known {
+        return Err(format!("this kernel has no module {name} (modinfo can't find it)"));
+    }
+    if builtin {
+        return Err(format!("{name} is built into the kernel: it is always there; its parameters go on the kernel command line as {name}.KEY=VALUE"));
+    }
+    if !a.now && !a.boot {
+        return Err("choose load now, at every boot, or both".into());
+    }
+    for kv in &a.params {
+        let Some((k, v)) = kv.split_once('=') else { return Err(format!("{} isn't KEY=VALUE", sanitize(kv))) };
+        if !parms.iter().any(|(p, _)| p == k) {
+            let list: Vec<&str> = parms.iter().map(|(p, _)| p.as_str()).collect();
+            return Err(format!("{name} has no parameter {}{}", sanitize(k), if list.is_empty() { " (it takes none)".to_string() } else { format!(" (it takes: {})", list.join(", ")) }));
+        }
+        // a value goes to the kernel as one word: no spaces, quotes or shell characters
+        if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || "_-.,:/+@".contains(c)) {
+            return Err(format!("{} has a value that can't be written as one word", sanitize(kv)));
+        }
+    }
+    let mut p = Plan::new(format!("Add kernel module {name}"), "kernel");
+    if a.now {
+        if loaded && !a.params.is_empty() {
+            return Err(format!("{name} is loaded already: new parameters take effect when it loads again (unload it first, or add it for the next boot only)"));
+        }
+        if loaded && !a.boot {
+            return Err(format!("{name} is loaded already"));
+        }
+        if !loaded {
+            let mut argv = vec!["modprobe".to_string(), "--".to_string(), name.clone()];
+            argv.extend(a.params.iter().cloned());
+            p.steps.push(Step::Run { argv, undo: Some(vec!["modprobe".into(), "-r".into(), "--".into(), name.clone()]) });
+        }
+    }
+    if a.boot {
+        let (load_file, opt_file) = added_files(&name);
+        if at_boot.is_empty() {
+            p.steps.push(Step::Write { path: load_file.clone(), content: format!("# Added by ctrlpanel: load {name} at every boot (modules-load.d(5))\n{name}\n"), mode: 0o644 });
+        } else {
+            p.notes.push(format!("{at_boot} already loads it at boot"));
+        }
+        if !a.params.is_empty() {
+            p.steps.push(Step::Write { path: opt_file.clone(), content: format!("# Added by ctrlpanel: parameters for {name} (modprobe.d(5))\noptions {name} {}\n", a.params.join(" ")), mode: 0o644 });
+            // other files' options for this module: the same parameter there is overridden (this
+            // file is read last); other parameters still apply
+            let keys: Vec<&str> = a.params.iter().filter_map(|kv| kv.split_once('=').map(|(k, _)| k)).collect();
+            for d in directives(root).into_iter().filter(|d| d.cmd == "options" && norm(&d.module) == name && d.shadowed_by.is_none() && d.file != opt_file) {
+                let same: Vec<&str> = d.args.split_whitespace().filter(|w| w.split_once('=').is_some_and(|(k, _)| keys.contains(&k))).collect();
+                p.notes.push(if same.is_empty() {
+                    format!("{} also sets options for {name} ({}); modprobe passes those too", d.place(), d.args)
+                } else {
+                    format!("{} sets {}; this file is read after it, so {} win{} at boot", d.place(), same.join(" "), a.params.join(" "), if a.params.len() == 1 { "s" } else { "" })
+                });
+            }
+        }
+        p.notes.push("systemd-modules-load loads it at the next boot; rollback removes the files".into());
+    }
+    if p.steps.is_empty() {
+        return Err(format!("{name} is loaded and loads at boot already"));
+    }
     Ok(p)
 }
 
@@ -763,6 +1086,10 @@ pub struct Usage {
     pub mounts: Vec<String>,
     /// The file that loads it at boot (modules-load.d), if one does.
     pub at_boot: String,
+    /// Network interfaces of the link kind it provides (wireguard, vxlan, dummy...): they hold no
+    /// reference, but unloading the module deletes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ifaces: Vec<String>,
     /// The verdict.
     pub state: UseState,
 }
@@ -776,7 +1103,7 @@ const ON_DEMAND: [&str; 4] = ["firewall", "crypto", "filesystem", "networking"];
 
 /// What uses module `name`. `kind` is its kind (see [`kind_of`]); `mounts_text` is
 /// /proc/self/mounts; `at_boot` the modules-load.d file that names it.
-pub fn usage(root: &Root, name: &str, kind: &str, mounts_text: &str, at_boot: &str) -> Usage {
+pub fn usage(root: &Root, name: &str, kind: &str, mounts_text: &str, at_boot: &str, ifaces: &[String]) -> Usage {
     let base = format!("/sys/module/{name}");
     let refcnt = root.read_string(&format!("{base}/refcnt")).and_then(|v| v.trim().parse().ok());
     let holders = root.list(&format!("{base}/holders"));
@@ -801,7 +1128,7 @@ pub fn usage(root: &Root, name: &str, kind: &str, mounts_text: &str, at_boot: &s
         .collect();
     let state = if refcnt.is_none() {
         UseState::Fixed
-    } else if refcnt.unwrap_or(0) > 0 || !holders.is_empty() || !mounts.is_empty() {
+    } else if refcnt.unwrap_or(0) > 0 || !holders.is_empty() || !mounts.is_empty() || !ifaces.is_empty() {
         UseState::InUse
     } else if !devices.is_empty() {
         UseState::Device
@@ -810,7 +1137,7 @@ pub fn usage(root: &Root, name: &str, kind: &str, mounts_text: &str, at_boot: &s
     } else {
         UseState::Idle
     };
-    Usage { refcnt, holders, devices, mounts, at_boot: at_boot.to_string(), state }
+    Usage { refcnt, holders, devices, mounts, at_boot: at_boot.to_string(), ifaces: ifaces.to_vec(), state }
 }
 
 /// When packages were installed: seconds since 1970 by package name. dpkg: its file list's
@@ -1045,6 +1372,7 @@ pub fn with_provenance(root: &Root, family: crate::distro::Family, mut inv: Inve
 /// files (absolute) to packages; see [`owners`].
 pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String>) -> Vec<Prov> {
     let dkms = dkms_modules(root);
+    let ifaces = system_ifaces(root, inv.dir.as_deref().unwrap_or(""));
     let hidden: BTreeSet<String> = inv.findings.iter().filter(|h| h.kind == "hidden").filter_map(|h| h.place.strip_prefix("module ").map(str::to_string)).collect();
     let mut names: BTreeSet<String> = proc_modules(root);
     names.extend(hidden.iter().cloned());
@@ -1081,7 +1409,7 @@ pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String
         };
         let kind = if path.is_empty() { "unknown" } else { kind_of(&path) };
         let at_boot = inv.modules.iter().find(|m| m.name == n).map(|m| m.at_boot.clone()).unwrap_or_default();
-        let usage = usage(root, &n, kind, &mounts, &at_boot);
+        let usage = usage(root, &n, kind, &mounts, &at_boot, ifaces.get(&n).map_or(&[][..], Vec::as_slice));
         out.push(Prov { name: n, trust, origin, package, taint, path, kind, why, on_disk: 0, modified: 0, pkg_installed: 0, usage });
     }
     out.sort_by(|a, b| a.trust.cmp(&b.trust).then(a.name.cmp(&b.name)));
@@ -1092,6 +1420,136 @@ pub fn provenance(root: &Root, inv: &Inventory, owners: &BTreeMap<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tree under a module, drawn: shared dependencies listed again but not expanded, the
+    /// last sibling with └─ and bars only where siblings follow.
+    #[test]
+    fn dependency_trees() {
+        // wireguard's real direct dependencies on Debian 12's 6.1.0-58 kernel (modinfo -F
+        // depends, sorted as parse_list sorts them), and theirs: libcurve25519_generic is needed
+        // twice, so its second appearance isn't expanded
+        let deps = |m: &str| -> Vec<String> {
+            let v: &[&str] = match m {
+                "wireguard" => &["curve25519_x86_64", "ip6_udp_tunnel", "libchacha20poly1305", "libcurve25519_generic", "udp_tunnel"],
+                "libchacha20poly1305" => &["chacha_x86_64", "poly1305_x86_64"],
+                "curve25519_x86_64" => &["libcurve25519_generic"],
+                "chacha_x86_64" => &["libchacha"],
+                _ => &[],
+            };
+            v.iter().map(|s| s.to_string()).collect()
+        };
+        let t = dep_tree("wireguard", &deps, 8);
+        let names: Vec<(usize, &str, bool)> = t.iter().map(|n| (n.depth, n.name.as_str(), n.again)).collect();
+        assert_eq!(names, [(1, "curve25519_x86_64", false), (2, "libcurve25519_generic", false), (1, "ip6_udp_tunnel", false), (1, "libchacha20poly1305", false), (2, "chacha_x86_64", false), (3, "libchacha", false), (2, "poly1305_x86_64", false), (1, "libcurve25519_generic", true), (1, "udp_tunnel", false)]);
+        let lines = tree_lines(&t, &|m| if m == "udp_tunnel" { "loaded".into() } else { String::new() });
+        assert_eq!(lines, [
+            "├─ curve25519_x86_64",
+            "│  └─ libcurve25519_generic",
+            "├─ ip6_udp_tunnel",
+            "├─ libchacha20poly1305",
+            "│  ├─ chacha_x86_64",
+            "│  │  └─ libchacha",
+            "│  └─ poly1305_x86_64",
+            "├─ libcurve25519_generic  (shown above)",
+            "└─ udp_tunnel  (loaded)",
+        ]);
+        // modinfo's real output, with - in the names
+        assert_eq!(parse_list("libcurve25519-generic,udp_tunnel,ip6_udp_tunnel,libchacha20poly1305,curve25519-x86_64\n"), ["curve25519_x86_64", "ip6_udp_tunnel", "libchacha20poly1305", "libcurve25519_generic", "udp_tunnel"]);
+        // a cycle (or a module met twice) is listed again but not walked into
+        let cyc = |m: &str| -> Vec<String> { if m == "a" { vec!["b".into()] } else { vec!["a".into()] } };
+        let t = dep_tree("a", &cyc, 8);
+        assert_eq!(t, [Node { depth: 1, name: "b".into(), again: false }, Node { depth: 2, name: "a".into(), again: true }]);
+        assert!(tree_lines(&t, &|_| String::new())[1].ends_with("(shown above)"));
+        // ext4's softdep on Debian 12 names an alias (crypto-crc32c), kept as written
+        assert_eq!(parse_softdep("pre: crypto-crc32c post: foo-bar"), (vec!["crypto_crc32c".to_string()], vec!["foo_bar".to_string()]));
+        assert_eq!(parse_parms("numdummies:Number of dummy pseudo devices (int)\n"), [("numdummies".to_string(), "Number of dummy pseudo devices (int)".to_string())]);
+    }
+
+    /// Unloading with what holds the module: holders first, deepest first; a reference from
+    /// anything that isn't a module in the set refuses; built-in modules refuse.
+    #[test]
+    fn unload_trees() {
+        // udp_tunnel held by vxlan and wireguard; wireguard held by nothing; vxlan by nothing
+        let holders = |m: &str| -> Vec<String> {
+            match m {
+                "udp_tunnel" => vec!["vxlan".into(), "wireguard".into()],
+                _ => vec![],
+            }
+        };
+        let refs = |m: &str| -> Option<u64> { Some(if m == "udp_tunnel" { 2 } else { 0 }) };
+        let p = unload_tree_plan(&["udp_tunnel".into()], &holders, &refs, &|_| vec![]).unwrap();
+        let cmds: Vec<String> = p.steps.iter().map(crate::engine::Step::describe).collect();
+        assert_eq!(cmds, ["modprobe -r -- vxlan", "modprobe -r -- wireguard", "modprobe -r -- udp_tunnel"]);
+        assert!(p.steps.iter().all(|s| matches!(s, crate::engine::Step::Run { undo: Some(u), .. } if u[0] == "modprobe" && u[1] == "--")), "each reloads on rollback");
+        assert!(p.notes[0].contains("used by vxlan, wireguard"), "{:?}", p.notes);
+        // wireguard also held open by something else (an interface): refused, named
+        let busy = |m: &str| -> Option<u64> { Some(match m { "udp_tunnel" => 2, "wireguard" => 1, _ => 0 }) };
+        let e = unload_tree_plan(&["udp_tunnel".into()], &holders, &busy, &|_| vec![]).unwrap_err();
+        assert!(e.starts_with("wireguard is in use by something besides modules (1 reference beyond 0"), "{e}");
+        // a module without refcnt (built in, or permanent)
+        assert!(unload_tree_plan(&["ext4".into()], &|_| vec![], &|_| None, &|_| vec![]).unwrap_err().contains("built in"));
+        // several at once, sharing a holder: each module once
+        let p = unload_tree_plan(&["vxlan".into(), "udp_tunnel".into()], &holders, &refs, &|_| vec![]).unwrap();
+        assert_eq!(p.steps.len(), 3);
+        assert!(unload_tree_plan(&["-r".into()], &holders, &refs, &|_| vec![]).is_err());
+        // a wireguard interface holds no reference, but unloading wireguard would delete it (seen
+        // on Debian 12: refcnt 0 with cpwg0 up): refused, named
+        let wg_if = |m: &str| -> Vec<String> { if m == "wireguard" { vec!["cpwg0".into()] } else { vec![] } };
+        let e = unload_tree_plan(&["udp_tunnel".into()], &holders, &refs, &wg_if).unwrap_err();
+        assert!(e.starts_with("unloading wireguard deletes its network interface cpwg0"), "{e}");
+        // interfaces by module, from real modules.alias and `ip -d -j link show` lines (Debian 12)
+        let alias = "alias rtnl-link-bond bonding\nalias rtnl-link-wireguard wireguard\nalias rtnl-link-vxlan vxlan\nalias pci:v00008086d* e1000e\n";
+        let ip = r#"[{"ifname":"lo"},{"ifname":"enp0s2"},{"ifname":"dummy0","linkinfo":{"info_kind":"dummy"}},{"ifname":"cpwg0","linkinfo":{"info_kind":"wireguard"}},{"ifname":"bond0","linkinfo":{"info_kind":"bond"}},{"ifname":"cpvx0","linkinfo":{"info_kind":"vxlan"}}]"#;
+        let m = ifaces_by_module(alias, ip);
+        assert_eq!(m.get("wireguard"), Some(&vec!["cpwg0".to_string()]));
+        assert_eq!(m.get("bonding"), Some(&vec!["bond0".to_string()]), "the alias names the module, not the kind");
+        assert_eq!(m.get("dummy"), Some(&vec!["dummy0".to_string()]), "no alias: the kind itself");
+        assert!(!m.contains_key("lo") && !m.contains_key("e1000e"));
+        let l = load_many_plan(&["dummy".into(), "vxlan".into()]).unwrap();
+        assert_eq!(l.steps.iter().map(crate::engine::Step::describe).collect::<Vec<_>>(), ["modprobe -- dummy", "modprobe -- vxlan"]);
+    }
+
+    /// Adding a module: parameters checked against what it takes, files for the next boot, and
+    /// the refusals.
+    #[test]
+    fn adding_modules() {
+        // systemd's own modprobe.d file sets numdummies=0 (Debian 12, /usr/lib/modprobe.d/systemd.conf)
+        let root = tree("add", &[("/usr/lib/modprobe.d/systemd.conf", "# Do the same for dummy0.\noptions dummy numdummies=0\n"), ("/etc/modprobe.d/local.conf", "options dummy foo=1\n")]);
+        let parms = vec![("numdummies".to_string(), "Number of dummy pseudo devices (int)".to_string())];
+        let add = |params: &[&str], now: bool, boot: bool| Add { name: "dummy".into(), params: params.iter().map(|s| s.to_string()).collect(), now, boot };
+        let p = add_plan(&root, &add(&["numdummies=3"], true, true), true, false, &parms, false, "").unwrap();
+        assert_eq!(p.steps[0], crate::engine::Step::Run { argv: vec!["modprobe".into(), "--".into(), "dummy".into(), "numdummies=3".into()], undo: Some(vec!["modprobe".into(), "-r".into(), "--".into(), "dummy".into()]) });
+        assert!(matches!(&p.steps[1], crate::engine::Step::Write { path, content, .. } if path == "/etc/modules-load.d/ctrlpanel-dummy.conf" && content.ends_with("\ndummy\n")));
+        assert!(matches!(&p.steps[2], crate::engine::Step::Write { path, content, .. } if path == "/etc/modprobe.d/zz-ctrlpanel-dummy.conf" && content.ends_with("options dummy numdummies=3\n")));
+        // read in name order across the directories: zz-ctrlpanel-dummy.conf after systemd.conf
+        assert!("zz-ctrlpanel-dummy.conf" > "systemd.conf");
+        assert!(p.notes.iter().any(|n| n == "/usr/lib/modprobe.d/systemd.conf:2 sets numdummies=0; this file is read after it, so numdummies=3 wins at boot"), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.contains("/etc/modprobe.d/local.conf:1 also sets options for dummy (foo=1)")), "{:?}", p.notes);
+        // refusals
+        assert!(add_plan(&root, &add(&["nope=1"], true, false), true, false, &parms, false, "").unwrap_err().contains("it takes: numdummies"));
+        assert!(add_plan(&root, &add(&["numdummies=3;reboot"], true, false), true, false, &parms, false, "").unwrap_err().contains("one word"));
+        assert!(add_plan(&root, &add(&["numdummies"], true, false), true, false, &parms, false, "").unwrap_err().contains("KEY=VALUE"));
+        assert!(add_plan(&root, &add(&[], true, false), false, false, &parms, false, "").unwrap_err().contains("no module dummy"));
+        assert!(add_plan(&root, &add(&[], true, false), true, true, &parms, false, "").unwrap_err().contains("built into the kernel"));
+        assert!(add_plan(&root, &add(&["numdummies=3"], true, false), true, false, &parms, true, "").unwrap_err().contains("loaded already"));
+        assert!(add_plan(&root, &add(&[], false, false), true, false, &parms, false, "").unwrap_err().contains("choose"));
+        // loaded now, only made to load at boot: just the file
+        let p = add_plan(&root, &add(&[], true, true), true, false, &parms, true, "").unwrap();
+        assert_eq!(p.steps.len(), 1);
+        // already loaded at boot by another file: nothing to add
+        assert!(add_plan(&root, &add(&[], true, true), true, false, &parms, true, "/etc/modules-load.d/net.conf").unwrap_err().contains("loads at boot already"));
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// What can't load while a module is blocked: every modules.dep line that lists it.
+    #[test]
+    fn needed_by_reads_modules_dep() {
+        let dep = "kernel/drivers/net/vxlan/vxlan.ko.xz: kernel/net/ipv4/udp_tunnel.ko.xz kernel/net/ipv6/ip6_udp_tunnel.ko.xz\nkernel/drivers/net/wireguard/wireguard.ko.xz: kernel/net/ipv4/udp_tunnel.ko.xz\nkernel/net/ipv4/udp_tunnel.ko.xz:\n";
+        let root = tree("neededby", &[("/lib/modules/6.1.0-28-amd64/modules.dep", dep)]);
+        assert_eq!(needed_by(&root, "/lib/modules/6.1.0-28-amd64", "udp-tunnel"), ["vxlan", "wireguard"]);
+        assert!(needed_by(&root, "/lib/modules/6.1.0-28-amd64", "vxlan").is_empty());
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
 
     /// A temporary root holding these files, unique to this test and process.
     fn tree(tag: &str, files: &[(&str, &str)]) -> Root {
@@ -1126,7 +1584,7 @@ mod tests {
             ],
         );
         let mounts = "/dev/sda1 / ext4 rw 0 0\nproc /proc proc rw 0 0\n";
-        let u = |n: &str, kind: &str| usage(&root, n, kind, mounts, "");
+        let u = |n: &str, kind: &str| usage(&root, n, kind, mounts, "", &[]);
         let bt = u("btusb", "bluetooth");
         assert_eq!(bt.state, UseState::Device);
         assert_eq!(bt.devices, vec!["usb 1-1:1.0".to_string()], "bind and uevent aren't devices");
