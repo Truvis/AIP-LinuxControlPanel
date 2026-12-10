@@ -527,8 +527,25 @@ pub fn apt_key_moves(sources: &[(String, String)], global: &[(String, Option<Str
 /// its own with Signed-By (only apt: dnf names each repository's key already).
 pub fn repo_keys_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<crate::engine::Plan, String> {
     use crate::engine::{Plan, Step};
+    // (dnf: rpm's keys that no repository names, taken out of its trust)
+    if ctx.family == Family::Rhel {
+        let e = crate::sys::repocat::env(ctx);
+        let vars = |s: &str| s.replace("$releasever_major", &e.major).replace("$releasever", &e.major).replace("$basearch", &e.arch).replace("$arch", &e.arch);
+        let named = rpm_named(ctx, &vars, &[]).ok_or("a repository names a key that isn't a file here, so any of rpm's keys could be the one it uses: nothing to remove")?;
+        let orphans = rpm_orphans(&rpm_keys(ctx), &named);
+        if orphans.is_empty() {
+            return Err("rpm trusts no key that a repository here doesn't name; expired keys come back renewed from their vendor (Packages › Catalog, K)".into());
+        }
+        let major = rpm_major(ctx);
+        let mut plan = Plan::default();
+        for (k, fpr) in &orphans {
+            plan.steps.extend(rpm_key_delete(k, major));
+            plan = plan.note(format!("takes {} ({}, {}) out of rpm's trust; the rollback imports it again", k.nvr, k.summary, crate::sys::pgp::spaced(fpr)));
+        }
+        return Ok(plan.note("a package signed only by a removed key no longer installs until its repository's key is imported again (dnf asks the next time)"));
+    }
     if ctx.family != Family::Debian {
-        return Err("the fix moves apt's global keys; here there are none to move: follow the details".into());
+        return Err("no repository keys to move here: follow the details".into());
     }
     let mut src = Vec::new();
     if let Some(t) = ctx.file("/etc/apt/sources.list") {
@@ -637,6 +654,108 @@ pub fn dnf_repo_keys(repos: &[(String, String)], file_keys: KeyReader, vars: &dy
     (bad, warn)
 }
 
+/// A key rpm trusts (imported by `rpmkeys --import`, or by dnf the first time it needed it): its
+/// package name (gpg-pubkey-VERSION-RELEASE), the version rpm gives it (the key ID, or from rpm 6
+/// the fingerprint), its summary, and the key, armored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RpmKey {
+    pub nvr: String,
+    pub version: String,
+    pub summary: String,
+    pub armored: String,
+}
+
+/// The keys rpm trusts. rpm checks a package against all of them, whichever repository it came
+/// from: dnf's gpgkey= only says which key to import when one is missing.
+pub fn rpm_keys(ctx: &Ctx) -> Vec<RpmKey> {
+    let o = ctx.cmd(&["rpm", "-q", "gpg-pubkey", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}\t%{VERSION}\t%{SUMMARY}\n"]);
+    if !o.ok() {
+        return Vec::new();
+    }
+    o.out
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let (nvr, version) = (f.next()?, f.next()?);
+            if !nvr.starts_with("gpg-pubkey-") || version.is_empty() {
+                return None;
+            }
+            let armored = ctx.cmd(&["rpm", "-q", "--qf", "%{DESCRIPTION}", nvr]).out;
+            Some(RpmKey { nvr: nvr.to_string(), version: version.to_string(), summary: f.next().unwrap_or("").trim().to_string(), armored })
+        })
+        .collect()
+}
+
+/// rpm's keys that nothing here names, with their fingerprints: no enabled repository's gpgkey
+/// file and no key file a package installed in /etc/pki/rpm-gpg (the distribution's own, older
+/// ones included) holds them. `named`: the fingerprints that are named.
+pub fn rpm_orphans(keys: &[RpmKey], named: &[String]) -> Vec<(RpmKey, String)> {
+    keys.iter()
+        .filter_map(|k| {
+            let certs = crate::sys::pgp::certificates(k.armored.as_bytes()).ok()?;
+            (!certs.iter().any(|c| named.contains(&c.fpr))).then(|| (k.clone(), certs[0].fpr.clone()))
+        })
+        .collect()
+}
+
+/// The fingerprints named on this system: every enabled, signature-checking repository's
+/// gpgkey files (variables expanded by `vars`) and every key file in /etc/pki/rpm-gpg a package
+/// installed. None when an enabled repository names a key that isn't a local file: any imported
+/// key could then be the one it fetched, so none is called unnamed.
+pub fn rpm_named(ctx: &Ctx, vars: &dyn Fn(&str) -> String, except: &[&str]) -> Option<Vec<String>> {
+    let mut named: Vec<String> = Vec::new();
+    let add = |named: &mut Vec<String>, path: &str| {
+        if let Ok(b) = ctx.root.read(path) {
+            named.extend(crate::sys::pgp::certificates(&b).unwrap_or_default().into_iter().map(|c| c.fpr));
+        }
+    };
+    let mut names = ctx.list("/etc/yum.repos.d");
+    names.sort();
+    for n in names.into_iter().filter(|n| n.ends_with(".repo")) {
+        let path = format!("/etc/yum.repos.d/{n}");
+        if except.contains(&path.as_str()) {
+            continue;
+        }
+        for (_, enabled, unchecked, gpgkeys) in repo_gpgkeys(&ctx.file(&path).unwrap_or_default()) {
+            if !enabled || unchecked {
+                continue;
+            }
+            for g in gpgkeys.iter().map(|g| vars(g)) {
+                add(&mut named, g.strip_prefix("file://")?);
+            }
+        }
+    }
+    let mut keyfiles: Vec<String> = ctx.list("/etc/pki/rpm-gpg").into_iter().map(|n| format!("/etc/pki/rpm-gpg/{n}")).filter(|p| !except.contains(&p.as_str())).collect();
+    keyfiles.sort();
+    if !keyfiles.is_empty() {
+        // one rpm -qf for them all: a package name per owned file, "file ... is not owned" otherwise
+        let mut argv = vec!["rpm", "-qf"];
+        argv.extend(keyfiles.iter().map(String::as_str));
+        let o = ctx.cmd(&argv);
+        for (path, line) in keyfiles.iter().zip(o.out.lines()) {
+            if !line.contains("not owned") && !line.trim().is_empty() {
+                add(&mut named, path);
+            }
+        }
+    }
+    Some(named)
+}
+
+/// The steps that take a key out of rpm's trust, keeping a copy to import again on rollback:
+/// `rpmkeys --delete FINGERPRINT` from rpm 6 (which deprecates erasing gpg-pubkey), `rpm -e
+/// gpg-pubkey-...` before.
+pub fn rpm_key_delete(k: &RpmKey, rpm_major: u32) -> Vec<crate::engine::Step> {
+    use crate::engine::Step;
+    let backup = format!("/var/lib/ctrlpanel/rpm-keys/{}.asc", k.version);
+    let del: Vec<&str> = if rpm_major >= 6 { vec!["rpmkeys", "--delete", &k.version] } else { vec!["rpm", "-e", &k.nvr] };
+    vec![Step::Write { path: backup.clone(), content: k.armored.clone(), mode: 0o600 }, Step::run_undo(&del, &["rpmkeys", "--import", &backup])]
+}
+
+/// rpm's major version (6 for "RPM version 6.0.2").
+pub fn rpm_major(ctx: &Ctx) -> u32 {
+    ctx.cmd(&["rpm", "--version"]).out.split_whitespace().last().and_then(|v| v.split('.').next()).and_then(|m| m.parse().ok()).unwrap_or(4)
+}
+
 /// Repository signing keys: none expired or about to; on apt, every third-party repository
 /// limited to its own key (Signed-By) and no third-party key in the global keyring.
 pub fn repo_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
@@ -681,7 +800,13 @@ pub fn repo_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
         Family::Rhel => {
             let e = crate::sys::repocat::env(ctx);
             let vars = |s: &str| s.replace("$releasever_major", &e.major).replace("$releasever", &e.major).replace("$basearch", &e.arch).replace("$arch", &e.arch);
-            dnf_repo_keys(&files("/etc/yum.repos.d", &[".repo"]), &file_keys, &vars, now)
+            let (bad, mut warn) = dnf_repo_keys(&files("/etc/yum.repos.d", &[".repo"]), &file_keys, &vars, now);
+            if let Some(named) = rpm_named(ctx, &vars, &[]) {
+                for (k, fpr) in rpm_orphans(&rpm_keys(ctx), &named) {
+                    warn.push(format!("rpm trusts {} ({}, {}) for every package, and no enabled repository names it", k.nvr, k.summary, crate::sys::pgp::spaced(&fpr)));
+                }
+            }
+            (bad, warn)
         }
         Family::Arch => return Finding::na("pacman's keyring is kept by archlinux-keyring (pacman-key --populate, refresh-keys)"),
         Family::Other => return Finding::na("no supported package manager"),
@@ -1340,6 +1465,54 @@ mod tests {
         // a keyring name taken by another file gets a number
         let taken = |p: &str| p == "/etc/apt/keyrings/vendor-invalid.asc";
         assert_eq!(apt_key_moves(&src[..2], &global, &lists, &taken, "bookworm", &[]).writes[0].0, "/etc/apt/keyrings/vendor-invalid-2.asc");
+    }
+
+    /// rpm's keys: read from rpm, judged against what repositories and packages name; a key named
+    /// by nothing is listed, and taken out with the command rpm's version has, its copy kept for
+    /// the rollback. A repository whose key isn't a local file makes every key possibly its own.
+    #[test]
+    fn rpm_imported_keys() {
+        const DOCKER: &str = include_str!("../../tests/fixtures/keys/docker-ce-rpm.asc");
+        const PGDG: &str = include_str!("../../tests/fixtures/keys/pgdg-rhel.asc");
+        let q = "rpm -q gpg-pubkey --qf %{NAME}-%{VERSION}-%{RELEASE}\t%{VERSION}\t%{SUMMARY}\n";
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-rpmkeys-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        for (p, c) in [
+            ("/etc/yum.repos.d/docker-ce.repo", "[docker-ce-stable]\nbaseurl=https://download.docker.com/linux/fedora/$releasever/$basearch/stable\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/docker-ce.asc\n"),
+            ("/etc/pki/rpm-gpg/docker-ce.asc", DOCKER),
+            ("/etc/pki/rpm-gpg/RPM-GPG-KEY-vendor", PGDG),
+        ] {
+            root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
+        }
+        let listing = "gpg-pubkey-621e9f35-58adea78\t621e9f35\tDocker Release (CE rpm) <docker@docker.com> public key\ngpg-pubkey-08b40d20-5e6f4b8e\t08b40d20\tPostgreSQL RPM Repository\n";
+        let mut cmds = vec![(q, 0, listing), ("rpm -q --qf %{DESCRIPTION} gpg-pubkey-621e9f35-58adea78", 0, DOCKER), ("rpm -q --qf %{DESCRIPTION} gpg-pubkey-08b40d20-5e6f4b8e", 0, PGDG)];
+        // the PGDG key file isn't a package's: the imported PGDG key is named by nothing
+        cmds.push(("rpm -qf /etc/pki/rpm-gpg/RPM-GPG-KEY-vendor /etc/pki/rpm-gpg/docker-ce.asc", 1, "file /etc/pki/rpm-gpg/RPM-GPG-KEY-vendor is not owned by any package\nfile /etc/pki/rpm-gpg/docker-ce.asc is not owned by any package\n"));
+        let ctx = Ctx::fake(root.clone(), Family::Rhel, &cmds);
+        let keys = rpm_keys(&ctx);
+        assert_eq!(keys.len(), 2);
+        assert_eq!((keys[0].version.as_str(), keys[1].summary.as_str()), ("621e9f35", "PostgreSQL RPM Repository"));
+        let id = |s: &str| s.to_string();
+        let named = rpm_named(&ctx, &id, &[]).unwrap();
+        let orphans = rpm_orphans(&keys, &named);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!((orphans[0].0.nvr.as_str(), orphans[0].1.as_str()), ("gpg-pubkey-08b40d20-5e6f4b8e", "D4BF08AE67A0B4C7A1DBCCD240BCA2B408B40D20"));
+        // a package owns the PGDG key file (the distribution's, say): named
+        let mut owned = cmds.clone();
+        owned.retain(|(c, _, _)| !c.starts_with("rpm -qf"));
+        owned.push(("rpm -qf /etc/pki/rpm-gpg/RPM-GPG-KEY-vendor /etc/pki/rpm-gpg/docker-ce.asc", 1, "vendor-release-1-1.noarch\nfile /etc/pki/rpm-gpg/docker-ce.asc is not owned by any package\n"));
+        let ctx2 = Ctx::fake(root.clone(), Family::Rhel, &owned);
+        assert!(rpm_orphans(&keys, &rpm_named(&ctx2, &id, &[]).unwrap()).is_empty());
+        // a repository with a key over the network: nothing can be called unnamed
+        root.write_atomic("/etc/yum.repos.d/remote.repo", b"[remote]\nbaseurl=https://r.invalid\ngpgcheck=1\ngpgkey=https://r.invalid/key.asc\n", 0o644, None).unwrap();
+        let ctx3 = Ctx::fake(root.clone(), Family::Rhel, &cmds);
+        assert_eq!(rpm_named(&ctx3, &id, &[]), None);
+        // taking one out: a copy first, then the command; the rollback imports the copy
+        let steps = rpm_key_delete(&orphans[0].0, 4);
+        assert_eq!(steps[1], crate::engine::Step::run_undo(&["rpm", "-e", "gpg-pubkey-08b40d20-5e6f4b8e"], &["rpmkeys", "--import", "/var/lib/ctrlpanel/rpm-keys/08b40d20.asc"]));
+        assert!(matches!(&steps[0], crate::engine::Step::Write { path, content, .. } if path == "/var/lib/ctrlpanel/rpm-keys/08b40d20.asc" && content == PGDG));
+        assert_eq!(rpm_key_delete(&orphans[0].0, 6)[1], crate::engine::Step::run_undo(&["rpmkeys", "--delete", "08b40d20"], &["rpmkeys", "--import", "/var/lib/ctrlpanel/rpm-keys/08b40d20.asc"]));
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// .repo gpgkey values on one line, several, or on indented lines after it; dnf keys judged

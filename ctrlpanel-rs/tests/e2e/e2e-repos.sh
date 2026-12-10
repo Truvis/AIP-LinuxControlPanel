@@ -37,6 +37,10 @@ on() {
 }
 off() { "$CP" pkg repo off "$1" --yes >/tmp/r.out 2>&1; }
 back() { "$CP" rollback latest --yes >/tmp/rb.out 2>&1; }
+# the repository key check's status is $1
+kstat() { [ "$("$CP" audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c['status'] for c in json.load(sys.stdin)['checks'] if c['id']=='upd-repo-keys'))")" = "$1" ]; }
+# roll back the fix only when it applied (else the newest earlier change would go)
+fixed_back() { grep -q '^applied' /tmp/f.out && back; }
 # the third-party entries offered here and not set up yet (keyed or a distribution package)
 offered() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; print(' '.join(r['id'] for r in json.load(sys.stdin) if r['origin']=='thirdparty' and r['state']=='off'))"; }
 # the files a plan in $1 wrote (the preview lists each step)
@@ -177,11 +181,8 @@ debian | ubuntu)
     section "global keys moved to keyrings of their own (the upd-repo-keys fix)"
     # the sources and every key apt reads, the global keyring included
     ksnap() { find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum; }
-    kstat() { [ "$("$CP" audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c['status'] for c in json.load(sys.stdin)['checks'] if c['id']=='upd-repo-keys'))")" = "$1" ]; }
     listed() { apt-get update >/dev/null 2>&1; apt-cache policy | grep -qF "$1"; }
     unlisted() { ! listed "$1"; }
-    # roll back the fix only when it applied (else the newest earlier change would go)
-    fixed_back() { grep -q '^applied' /tmp/f.out && back; }
     apt3=0
     [ "$(apt --version 2>/dev/null | awk '{print $2}' | cut -d. -f1)" -ge 3 ] 2>/dev/null && apt3=1
     dist=debian
@@ -297,6 +298,34 @@ fedora | almalinux | rocky | centos | rhel)
         off pgdg
         check "removing it resets the module" sh -c "! dnf -q module list --disabled postgresql 2>/dev/null | grep -q postgresql"
         check "byte for byte after" same
+    fi
+    section "keys rpm trusts (upd-repo-keys): rpm checks every package against all of them"
+    rkeys() { rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | sort; }
+    has_grafana() { rpm -q gpg-pubkey --qf '%{SUMMARY}\n' 2>/dev/null | grep -qi grafana; }
+    no_grafana() { ! has_grafana; }
+    RK=$(rkeys)
+    check "as shipped, every key rpm trusts is named: the check passes" kstat pass
+    if is grafana off; then
+        on grafana
+        # what dnf does the first time a package from it is installed
+        rpmkeys --import /etc/pki/rpm-gpg/grafana.asc
+        check "Grafana's repository added and its key imported: named, the check passes" kstat pass
+        off grafana
+        check "removing the repository takes its key out of rpm's trust too" no_grafana
+        back
+        check "rolling the removal back imports the key again" has_grafana
+        # the repository's file deleted by hand: its key stays trusted for every package
+        cp /etc/yum.repos.d/grafana.repo /tmp/grafana.repo && rm -f /etc/yum.repos.d/grafana.repo
+        check "a key no repository names: the check warns" kstat warn
+        "$CP" fix upd-repo-keys --yes >/tmp/f.out 2>&1
+        check "the fix takes it out of rpm's trust" no_grafana
+        check "the check passes" kstat pass
+        fixed_back
+        check "the fix's rollback imports it again" has_grafana
+        # back as it was: the repository's file again, then the catalog removes it (and its key)
+        cp /tmp/grafana.repo /etc/yum.repos.d/grafana.repo
+        off grafana
+        check "rpm's keys and the repository files as they were" sh -c "[ \"\$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' 2>/dev/null | sort)\" = \"$RK\" ] && [ \"\$(find /etc/yum.repos.d /etc/dnf/repos.override.d /etc/pki/rpm-gpg -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
     fi
     ;;
 arch)

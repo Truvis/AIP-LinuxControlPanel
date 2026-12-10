@@ -740,6 +740,30 @@ fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Pla
                     plan.steps.push(Step::run_undo(&["dnf", "-y", "-q", "module", "reset", m], &["dnf", "-y", "-q", "module", "disable", m]));
                     plan.notes.push(format!("resets the distribution's {m} module, turned off when it was added"));
                 }
+                // rpm trusts the keys dnf imported from it for every package: out too, unless
+                // another repository names them. First, so that a rollback has put the key file
+                // back before it imports the key again.
+                if e.family == Family::Rhel {
+                    let vars = |x: &str| x.replace("$releasever_major", &e.major).replace("$releasever", &e.major).replace("$basearch", &e.arch).replace("$arch", &e.arch);
+                    let mut except: Vec<&str> = removing.clone();
+                    except.extend(s.keys.iter().map(|(_, p)| *p));
+                    if let Some(others) = crate::security::extra::rpm_named(ctx, &vars, &except) {
+                        let major = crate::security::extra::rpm_major(ctx);
+                        let mut first = Vec::new();
+                        for rk in crate::security::extra::rpm_keys(ctx) {
+                            let fprs: Vec<String> = crate::sys::pgp::certificates(rk.armored.as_bytes()).unwrap_or_default().into_iter().map(|c| c.fpr).collect();
+                            let from = s.keys.iter().map(|(_, p)| *p).find(|p| ctx.root.read(p).ok().and_then(|b| crate::sys::pgp::certificates(&b).ok()).is_some_and(|cs| cs.iter().any(|c| fprs.contains(&c.fpr))));
+                            if let Some(path) = from
+                                && !fprs.iter().any(|f| others.contains(f))
+                            {
+                                let del: Vec<&str> = if major >= 6 { vec!["rpmkeys", "--delete", &rk.version] } else { vec!["rpm", "-e", &rk.nvr] };
+                                first.push(Step::run_undo(&del, &["rpmkeys", "--import", path]));
+                                plan.notes.push(format!("takes {} ({}) out of rpm's trust too: rpm imported it for {}, and no other repository names it", rk.nvr, rk.summary, k.name));
+                            }
+                        }
+                        plan.steps.splice(0..0, first);
+                    }
+                }
                 plan.notes.push("packages already installed from it stay installed".into());
             }
         }
@@ -1691,6 +1715,38 @@ deb-src http://deb.debian.org/debian bookworm-updates main non-free-firmware
         // a release Docker doesn't list
         let ctx = system("docker3", Family::Rhel, &[("/etc/os-release", "ID=fedora\nVERSION_ID=40\n")], &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
         assert!(matches!(catalog(&ctx).iter().find(|(k, _, _)| k.id == "docker").unwrap().1, State::Unavailable(_)));
+    }
+
+    /// Removing Docker CE on Fedora also takes the key rpm imported for it out of rpm's trust,
+    /// as the first step (the rollback imports it again from the key file, put back by then);
+    /// not when another repository names the same key; with rpm 6's own command on rpm 6.
+    #[test]
+    fn removal_takes_the_imported_key_out() {
+        const DOCKER: &str = include_str!("../../tests/fixtures/keys/docker-ce-rpm.asc");
+        let e = Env { id: "fedora".into(), like: vec![], version: "43".into(), major: "43".into(), codename: String::new(), family: Family::Rhel, arch: "x86_64".into() };
+        let repo = v::docker_rpm(&e).unwrap().files[0].1.clone();
+        let q = "rpm -q gpg-pubkey --qf %{NAME}-%{VERSION}-%{RELEASE}\t%{VERSION}\t%{SUMMARY}\n";
+        let base = [("/etc/os-release", "ID=fedora\nVERSION_ID=43\n"), ("/etc/yum.repos.d/docker-ce.repo", repo.as_str()), ("/etc/pki/rpm-gpg/docker-ce.asc", DOCKER)];
+        let cmds = |rpm: &'static str| -> Vec<(&'static str, i32, &'static str)> {
+            vec![("uname -m", 0, "x86_64\n"), (RPMQA, 0, ""), (q, 0, "gpg-pubkey-621e9f35-58adea78\t621e9f35\tDocker Release (CE rpm) <docker@docker.com> public key\n"), ("rpm -q --qf %{DESCRIPTION} gpg-pubkey-621e9f35-58adea78", 0, DOCKER), ("rpm --version", 0, rpm)]
+        };
+        let ctx = system("rpmkey", Family::Rhel, &base, &cmds("RPM version 4.20.1\n"));
+        let p = set_plan(&ctx, "docker", false, &no_fetch).unwrap();
+        assert_eq!(p.steps[0], Step::run_undo(&["rpm", "-e", "gpg-pubkey-621e9f35-58adea78"], &["rpmkeys", "--import", "/etc/pki/rpm-gpg/docker-ce.asc"]));
+        assert_eq!(&p.steps[1..], &[Step::Remove { path: "/etc/yum.repos.d/docker-ce.repo".into() }, Step::Remove { path: "/etc/pki/rpm-gpg/docker-ce.asc".into() }]);
+        assert!(p.notes.iter().any(|n| n.contains("out of rpm's trust too")), "{:?}", p.notes);
+        // rpm 6
+        let ctx = system("rpmkey6", Family::Rhel, &base, &cmds("RPM version 6.0.2\n"));
+        assert_eq!(set_plan(&ctx, "docker", false, &no_fetch).unwrap().steps[0], Step::run_undo(&["rpmkeys", "--delete", "621e9f35"], &["rpmkeys", "--import", "/etc/pki/rpm-gpg/docker-ce.asc"]));
+        // another repository names the same key: it stays
+        let mut shared = base.to_vec();
+        shared.push(("/etc/yum.repos.d/other.repo", "[other]\nbaseurl=https://other.invalid\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/other.asc\n"));
+        shared.push(("/etc/pki/rpm-gpg/other.asc", DOCKER));
+        let mut c = cmds("RPM version 4.20.1\n");
+        c.push(("rpm -qf /etc/pki/rpm-gpg/other.asc", 1, "file /etc/pki/rpm-gpg/other.asc is not owned by any package\n"));
+        let ctx = system("rpmkey2", Family::Rhel, &shared, &c);
+        let p = set_plan(&ctx, "docker", false, &no_fetch).unwrap();
+        assert!(!p.steps.iter().any(|s| matches!(s, Step::Run { .. })), "{:?}", p.steps);
     }
 
     /// Arch: a testing repository brings its partner; core can be turned back on, not off;
