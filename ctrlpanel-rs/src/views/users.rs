@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Users and authentication: accounts, privileged groups, sudo rules, SSH keys, logins and
-//! failed SSH logins. Accounts can be added, deleted, locked and unlocked, their groups and
-//! shell changed; groups added and deleted.
+//! failed SSH logins, and where accounts come from (local files, an LDAP directory through
+//! SSSD). Accounts can be added, deleted, locked and unlocked, their groups and shell changed;
+//! groups added and deleted; a directory joined and left.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -19,9 +20,11 @@ use crate::sys::users::{self, Account, Failed, Group};
 use crate::ui::*;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 7] = ["Accounts", "Groups", "sudo rules", "SSH keys", "Recent logins", "Failed logins", "Login environment"];
+const SUBS: [&str; 8] = ["Accounts", "Groups", "sudo rules", "SSH keys", "Recent logins", "Failed logins", "Login environment", "Directory"];
 /// The files every login reads.
 const LOGIN: usize = 6;
+/// Where accounts come from: nsswitch, SSSD and LDAP (see sys::directory).
+const DIRECTORY: usize = 7;
 
 /// What a login reads, and what each file is for.
 fn login_files() -> Vec<(String, &'static str)> {
@@ -57,12 +60,14 @@ struct Data {
     failed: Result<Vec<Failed>, String>,
     /// Each account's authorized_keys files: account, path, and the text or why it can't be read.
     ssh: Vec<(String, String, Result<String, String>)>,
+    /// Where accounts come from, and the directory client.
+    dir: crate::sys::directory::State,
 }
 
 impl Default for Data {
     /// Nothing loaded yet (failed logins start as an empty Ok).
     fn default() -> Self {
-        Data { accounts: vec![], groups: vec![], sudo: vec![], last: vec![], failed: Ok(vec![]), ssh: vec![] }
+        Data { accounts: vec![], groups: vec![], sudo: vec![], last: vec![], failed: Ok(vec![]), ssh: vec![], dir: Default::default() }
     }
 }
 
@@ -135,6 +140,18 @@ impl Users {
                     .collect(),
             ),
             2 => self.text.set(crate::views::plain(&d.sudo, FG)),
+            DIRECTORY => {
+                let mut lines = crate::views::plain(&crate::sys::directory::describe(&d.dir), FG);
+                let (bad, _) = crate::sys::directory::tls_problems(&d.dir);
+                if !bad.is_empty() {
+                    lines.push(ratatui::text::Line::from(""));
+                    lines.push(heading("Needs attention"));
+                    lines.extend(bad.iter().map(|b| ratatui::text::Line::from(ratatui::text::Span::styled(format!("  {b}"), fg(YELLOW)))));
+                }
+                lines.push(ratatui::text::Line::from(""));
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled("j joins an LDAP directory (SSSD) · x leaves one · l looks a user up · c clears SSSD's cache", fg(MUTED))));
+                self.text.set(lines);
+            }
             3 => {
                 // a row per key; the key is the file and the fingerprint, so x knows which to remove
                 let mut rows = Vec::new();
@@ -182,8 +199,9 @@ impl View for Users {
     }
 
     /// Load accounts, keys, groups, sudo rules and logins in the background.
-    fn activate(&mut self, _sh: &Shared) {
-        self.loader.start(|| {
+    fn activate(&mut self, sh: &Shared) {
+        let fam = sh.distro.family;
+        self.loader.start(move || {
             let accounts = users::accounts();
             // root's and each person's ~/.ssh/authorized_keys (and the older authorized_keys2)
             let mut ssh = Vec::new();
@@ -197,7 +215,7 @@ impl View for Users {
                     }
                 }
             }
-            Data { groups: users::groups(), sudo: users::sudoers(), last: users::last_logins(), failed: users::failed_logins(), accounts, ssh }
+            Data { groups: users::groups(), sudo: users::sudoers(), last: users::last_logins(), failed: users::failed_logins(), accounts, ssh, dir: crate::sys::directory::read(&Ctx::system(fam)) }
         });
     }
 
@@ -292,6 +310,16 @@ impl View for Users {
                     return Err(format!("{path} already exists: e edits it"));
                 }
                 return Ok(Act::Edit { path, initial: Some(tmpl.into()) });
+            }
+            "ldap-join" => {
+                use crate::sys::directory;
+                let j = directory::join(&self.data.dir, &get(0), &get(1), &get(2), &get(3), &get(4), get(5) == "yes", get(6) == "yes")?;
+                directory::join_plan(&ctx, &self.data.dir, &j, crate::util::systemd_timer())
+            }
+            "ldap-leave" => crate::sys::directory::leave_plan(&ctx, &self.data.dir, &get(0), crate::util::systemd_timer()),
+            "ldap-lookup" => {
+                let lines = crate::sys::directory::lookup(&ctx, &get(0))?;
+                return Ok(Act::Detail(format!("Look up {}", get(0).trim()), crate::views::plain(&lines, FG)));
             }
             "sshkey" => {
                 use crate::sys::sshkeys;
@@ -424,6 +452,34 @@ impl View for Users {
                     ],
                 }
             }
+            KeyCode::Char('j') if self.sub == DIRECTORY => Act::Form {
+                title: " Join an LDAP directory (SSSD) ".into(),
+                tag: "ldap-join",
+                fields: vec![
+                    Field::new("Server", "", "the LDAP server's host name or address (host:port, or an ldap:// or ldaps:// URI)"),
+                    Field::new("Search base", "", "where users and groups are: dc=example,dc=org"),
+                    Field::choice("TLS", "starttls", &["starttls", "ldaps", "none"], "starttls: ldap:// then TLS; ldaps: TLS from the start; none: lookups only, in the clear (SSSD refuses logins without TLS)"),
+                    Field::new("CA certificate", "", "the file of the CA that signed the server's certificate; empty for the system's trust store"),
+                    Field::new("Domain name", "", "SSSD's name for it; empty: made from the search base (example.org)"),
+                    Field::check("Home directories", true, "make a directory user's home directory at their first login"),
+                    Field::check("Offline logins", true, "cache credentials, so users can log in while the server is away"),
+                ],
+            },
+            KeyCode::Char('x') if self.sub == DIRECTORY => {
+                let names: Vec<String> = self.data.dir.domains.iter().map(|d| d.name.clone()).collect();
+                if names.is_empty() {
+                    return Act::info(if self.data.dir.conf_exists && !self.data.dir.conf_readable { "sssd.conf is root's only: run as root" } else { "SSSD has no domain to leave" });
+                }
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                Act::Form { title: " Leave a directory ".into(), tag: "ldap-leave", fields: vec![Field::choice("Domain", refs[0], &refs, "the SSSD domain to remove; its users can't log in afterwards")] }
+            }
+            KeyCode::Char('l') if self.sub == DIRECTORY => Act::Form { title: " Look a user up ".into(), tag: "ldap-lookup", fields: vec![Field::new("User", "", "a user name: getent passwd and id, the way logins see it")] },
+            KeyCode::Char('c') if self.sub == DIRECTORY => {
+                if !crate::util::which("sss_cache") {
+                    return Act::info("SSSD isn't installed: there is no cache to clear");
+                }
+                Act::Confirm(crate::sys::directory::flush_plan())
+            }
             KeyCode::Char('L') => self.lock(true, sh),
             KeyCode::Char('U') => self.lock(false, sh),
             KeyCode::Char('n') if self.sub == 0 => {
@@ -496,7 +552,13 @@ impl View for Users {
 
     /// What needs root.
     fn tab_note(&self, sh: &Shared) -> String {
-        if !sh.is_root && matches!(self.sub, 0 | 2 | 3) { "root shows password state, sudoers and every key".to_string() } else { String::new() }
+        if !sh.is_root && matches!(self.sub, 0 | 2 | 3) {
+            "root shows password state, sudoers and every key".to_string()
+        } else if !sh.is_root && self.sub == DIRECTORY {
+            "sssd.conf is root's only".to_string()
+        } else {
+            String::new()
+        }
     }
 
     /// The editor closed on a file this section shows: write it, check it, reload.
@@ -510,6 +572,7 @@ impl View for Users {
             0 => vec![Chip::new("Include system accounts", KeyCode::Char('a'), self.all)],
             1 => vec![Chip::new("Include system groups", KeyCode::Char('a'), self.all)],
             2 => vec![Chip::button("✎ Edit /etc/sudoers (e)", KeyCode::Char('e'))],
+            DIRECTORY => vec![Chip::button("+ Join a directory… (j)", KeyCode::Char('j')), Chip::button("✕ Leave… (x)", KeyCode::Char('x')), Chip::button("🔍 Look up a user… (l)", KeyCode::Char('l')), Chip::button("↻ Clear cache (c)", KeyCode::Char('c'))],
             _ => Vec::new(),
         }
     }
@@ -523,6 +586,7 @@ impl View for Users {
             3 => vec![("n", "add a key"), ("x", "remove"), ("f", "fix permissions")],
             LOGIN => vec![("Enter", "show"), ("e", "edit"), ("n", "new limits or profile.d file")],
             5 => vec![("b", "fail2ban bans"), ("u", "unban this address")],
+            DIRECTORY => vec![("j", "join an LDAP directory"), ("x", "leave"), ("l", "look a user up"), ("c", "clear SSSD's cache")],
             _ => vec![],
         }
     }

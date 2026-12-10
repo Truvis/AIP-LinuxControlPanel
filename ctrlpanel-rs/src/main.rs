@@ -169,6 +169,17 @@ USAGE
                                               balance-tlb or balance-alb; link monitoring every 100 ms)
   ctrlpanel net up|down IFACE                 bring it up or down the way its tool does
 
+  ctrlpanel ldap [--json]                     where accounts come from (nsswitch.conf), SSSD's domains and
+                                              how they reach their server, the PAM wiring, nslcd
+  ctrlpanel ldap join SERVER BASE [tls starttls|ldaps|none] [ca FILE] [name NAME] [nohome] [nocache]
+                                              join an LDAP directory through SSSD: the packages,
+                                              sssd.conf, NSS and PAM (authselect or pam-auth-update),
+                                              home directories at first login; keep it within 180
+                                              seconds, after a directory user logs in, or it is undone
+  ctrlpanel ldap leave NAME                   remove an SSSD domain (with no domain left, sssd stops)
+  ctrlpanel ldap lookup USER                  look a user up the way logins do (getent passwd, id)
+  ctrlpanel ldap flush                        clear SSSD's cache, so the next lookup asks the server
+
   ctrlpanel user add NAME [shell PATH] [groups G,...] [name FULL-NAME] [admin]
                                               add an account (no password: set one with passwd)
   ctrlpanel user del NAME                     delete an account (its home directory stays)
@@ -526,6 +537,7 @@ fn main() -> ExitCode {
         Some("modules") => modules_cmd(&d, rest, &o),
         Some("apps") => apps_cmd(&d, rest, &o),
         Some("net") => net_cmd(&d, rest, &o),
+        Some("ldap") => ldap_cmd(&d, rest, &o),
         Some("flatpak") => flatpak_cmd(&d, rest, &o),
         Some("autofs") => autofs_cmd(&d, rest, &o),
         Some("raid") => raid_cmd(&d, rest, &o),
@@ -1888,6 +1900,74 @@ fn kv_args(args: &[String], flags: &[&str]) -> Result<(std::collections::BTreeMa
         }
     }
     Ok((map, set))
+}
+
+/// The ldap subcommands: show, join, leave, lookup, flush.
+fn ldap_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::directory;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let st = directory::read(&ctx);
+    let engine = || Engine::new(fsys::Root::default(), o.dry);
+    let verb = rest.first().map(String::as_str);
+    if matches!(verb, Some("join" | "leave" | "flush")) && !util::is_root() && !o.dry {
+        return fail("changing the directory client needs root (try --dry-run to preview)".into());
+    }
+    match verb {
+        None | Some("show") => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            for l in directory::describe(&st) {
+                println!("{l}");
+            }
+            let (bad, _) = directory::tls_problems(&st);
+            for b in bad {
+                println!("{}", paint(&format!("! {b}"), "33"));
+            }
+            ExitCode::SUCCESS
+        }
+        Some("join") => {
+            let (Some(server), Some(base)) = (rest.get(1), rest.get(2)) else { return fail("give the server and the search base: ctrlpanel ldap join ldap.example.org dc=example,dc=org".into()) };
+            let (kv, flags) = match kv_args(rest.get(3..).unwrap_or(&[]), &["nohome", "nocache"]) {
+                Ok(x) => x,
+                Err(e) => return fail(e),
+            };
+            if let Some(k) = kv.keys().find(|k| !matches!(k.as_str(), "tls" | "ca" | "name")) {
+                return fail(format!("unknown argument {}: give tls, ca, name, nohome or nocache", util::sanitize(k)));
+            }
+            let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
+            let has = |f: &str| flags.iter().any(|x| x == f);
+            match directory::join(&st, server, base, &get("tls"), &get("ca"), &get("name"), !has("nohome"), !has("nocache")).and_then(|j| directory::join_plan(&ctx, &st, &j, util::systemd_timer())) {
+                Ok(p) => apply(&engine(), &p, o),
+                Err(e) => fail(e),
+            }
+        }
+        Some("leave") => match rest.get(1).ok_or_else(|| "name the domain: ctrlpanel ldap shows them".to_string()).and_then(|n| directory::leave_plan(&ctx, &st, n, util::systemd_timer())) {
+            Ok(p) => apply(&engine(), &p, o),
+            Err(e) => fail(e),
+        },
+        Some("lookup") => match rest.get(1).ok_or_else(|| "name a user".to_string()).and_then(|u| directory::lookup(&ctx, u)) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        Some("flush") => {
+            if !util::which("sss_cache") {
+                return fail("SSSD isn't installed: there is no cache to clear".into());
+            }
+            apply(&engine(), &directory::flush_plan(), o)
+        }
+        Some(other) => fail(format!("unknown ldap command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    }
 }
 
 /// The user, group, fstab, pkg and fw subcommands. Each builds a plan that goes through

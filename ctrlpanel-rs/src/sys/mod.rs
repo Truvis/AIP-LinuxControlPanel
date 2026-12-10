@@ -118,3 +118,5 @@ pub mod storage;
 pub mod systemd;
 // Accounts, groups and sudo rules.
 pub mod users;
+/// Directory accounts: nsswitch sources, SSSD as an LDAP client (join, leave, look up).
+pub mod directory;
