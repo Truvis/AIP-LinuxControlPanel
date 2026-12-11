@@ -45,6 +45,8 @@ mod security;
 mod sys;
 // The theme and the widgets the views share.
 mod ui;
+// Markdown as terminal lines: reports and other .md files shown formatted.
+mod md;
 // Running commands safely, sanitizing untrusted text, formatting, time.
 mod util;
 // One module per section of the panel.
