@@ -441,6 +441,28 @@ pub fn fmt_local(epoch: i64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
+/// A local time with seconds, its offset from UTC and the zone's abbreviation
+/// ("2026-12-11 18:29:41 +0100 CET"), for records that must say which clock they used
+/// (RFC 3227 section 2.1: "indicate whether UTC or local time is used").
+pub fn fmt_stamp(epoch: i64) -> String {
+    let t = epoch as libc::time_t;
+    // SAFETY: localtime_r writes into the provided tm; both pointers are valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return String::new();
+    }
+    let off = tm.tm_gmtoff;
+    let zone = if tm.tm_zone.is_null() {
+        String::new()
+    } else {
+        // SAFETY: tm_zone points at a NUL-terminated abbreviation owned by the C library.
+        unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }.to_string_lossy().into_owned()
+    };
+    let sign = if off < 0 { '-' } else { '+' };
+    let a = off.abs();
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}{:02} {}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, a / 3600, a % 3600 / 60, sanitize(&zone)).trim_end().to_string()
+}
+
 /// Civil date from a Unix timestamp (UTC), Howard Hinnant's algorithm.
 /// Returns (year, month 1-12, day 1-31, hour, minute, second).
 ///

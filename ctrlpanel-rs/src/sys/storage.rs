@@ -95,6 +95,8 @@ pub struct Mount {
     pub inodes: u64,
     /// Free inodes.
     pub inodes_free: u64,
+    /// The file system's device number, major:minor: bind mounts of one file system share it.
+    pub dev: String,
 }
 
 /// Pseudo and virtual file systems, left out of the mount list unless all are asked for;
@@ -154,6 +156,7 @@ pub fn parse_mountinfo(text: &str, all: bool) -> Vec<Mount> {
             source: sanitize(&unescape(r[1])),
             fstype: sanitize(&fstype),
             options: sanitize(&opts.join(",")),
+            dev: sanitize(l[2]),
             ..Default::default()
         });
     }

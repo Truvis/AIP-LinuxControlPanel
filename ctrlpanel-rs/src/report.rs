@@ -232,11 +232,15 @@ pub fn firewall_diagram(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
         Some(false) => "inactive",
         None => "state unknown",
     };
-    let _ = writeln!(s, "  net([\"Other hosts\"]) --> fw{{\"{} {state}<br/>incoming: {}\"}}", mm(&fw.tool), mm(if fw.default_in.is_empty() { "?" } else { &fw.default_in }));
+    if fw.tool == "none" {
+        s.push_str("  net([\"Other hosts\"]) --> fw{\"no firewall\"}\n");
+    } else {
+        let _ = writeln!(s, "  net([\"Other hosts\"]) --> fw{{\"{} {state}<br/>incoming: {}\"}}", mm(&fw.tool), mm(if fw.default_in.is_empty() { "?" } else { &fw.default_in }));
+    }
     let mut local = false;
     for (i, l) in listeners.iter().take(40).enumerate() {
-        let who = l.process.split('/').nth(1).unwrap_or(&l.process);
-        let label = format!("{}<br/>{} {}", mm(who), mm(&l.proto), mm(&l.local));
+        let who = if l.process.starts_with("? (") { "?".to_string() } else { holder(&l.process) };
+        let label = format!("{}<br/>{} {}", mm(&who), mm(&l.proto), mm(&l.local));
         if l.exposed {
             let (why, open) = verdict(fw, l.port, &l.proto);
             let short = if fw.tool == "nftables" { "rules not interpreted" } else if open { "reaches it" } else { "blocked" };
@@ -260,25 +264,87 @@ pub fn firewall_diagram(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
 
 // ------------------------------------------------------------------------------- sections
 
-/// The report's heading block: host, system, kernel, when, by what.
+/// "1 day, 3 hours", "0 days, 1 hour".
+fn uptime_words(secs: u64) -> String {
+    let (d, h) = (secs / 86_400, secs % 86_400 / 3600);
+    format!("{d} day{}, {h} hour{}", if d == 1 { "" } else { "s" }, if h == 1 { "" } else { "s" })
+}
+
+/// The addresses other hosts know this one by: each interface's addresses and its MAC (what an
+/// asset inventory records, CIS Controls v8 safeguard 1.1), loopback and address-less ones left
+/// out, at most `max` interfaces.
+fn addresses(ifaces: &[sys::net::Iface], max: usize) -> String {
+    let with: Vec<String> = ifaces.iter().filter(|i| i.name != "lo" && !i.addrs.is_empty()).map(|i| format!("{} {} ({})", i.name, i.addrs.join(" "), i.mac)).collect();
+    let more = with.len().saturating_sub(max);
+    let mut s = with.into_iter().take(max).collect::<Vec<_>>().join("; ");
+    if more > 0 {
+        let _ = write!(s, "; and {more} more (Network section)");
+    }
+    if s.is_empty() { "none".into() } else { s }
+}
+
+/// The machine: maker and model from DMI, the CPUs and the memory.
+fn hardware() -> String {
+    let dmi = |f: &str| crate::util::read(&format!("/sys/class/dmi/id/{f}")).trim().to_string();
+    let model = [dmi("sys_vendor"), dmi("product_name")].into_iter().filter(|x| !x.is_empty() && !x.eq_ignore_ascii_case("To Be Filled By O.E.M.")).collect::<Vec<_>>().join(" ");
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+    let mem_kb: u64 = crate::util::read("/proc/meminfo").lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse().ok()).unwrap_or(0);
+    let mut parts = Vec::new();
+    if !model.is_empty() {
+        parts.push(model);
+    }
+    if cpus > 0 {
+        parts.push(format!("{cpus} CPU{}", if cpus == 1 { "" } else { "s" }));
+    }
+    if mem_kb > 0 {
+        parts.push(format!("{} memory", fmt_bytes(mem_kb * 1024)));
+    }
+    parts.join(", ")
+}
+
+/// Whether the clock is kept in step with a time server, as systemd-timesyncd, chrony or ntpd
+/// report it to timedated; None where timedatectl can't say.
+fn clock_synced() -> Option<bool> {
+    let o = crate::util::run(&["timedatectl", "show", "-p", "NTPSynchronized", "--value"]);
+    match o.out.trim() {
+        "yes" if o.ok() => Some(true),
+        "no" if o.ok() => Some(false),
+        _ => None,
+    }
+}
+
+/// The report's heading block: host, its addresses and hardware, system, kernel, when (with the
+/// zone and whether the clock is synchronized, so times in the report can be lined up with other
+/// records), by what.
 fn header(d: &Distro, title: &str) -> String {
     let host = crate::util::read("/proc/sys/kernel/hostname").trim().to_string();
     let kernel = crate::util::read("/proc/sys/kernel/osrelease").trim().to_string();
     let up = sys::proc::uptime_secs();
-    let now = crate::util::fmt_local(crate::util::now_epoch() as i64);
+    let mut now = crate::util::fmt_stamp(crate::util::now_epoch() as i64);
+    if crate::util::container_kind().is_some() {
+        now.push_str(", clock kept by the container's host");
+    } else {
+        match clock_synced() {
+            Some(true) => now.push_str(", clock synchronized"),
+            Some(false) => now.push_str(", clock NOT synchronized to a time server"),
+            None => {}
+        }
+    }
     let mut s = format!("# {title}: {}\n\n", cell(&host));
-    s.push_str(&table(
-        &["", ""],
-        &[
-            vec!["Host".into(), host],
-            vec!["System".into(), if d.name.contains(&d.version) { d.name.clone() } else { format!("{} {}", d.name, d.version) }],
-            vec!["Kernel".into(), kernel],
-            vec!["Up".into(), format!("{} days, {} hours", up / 86_400, up % 86_400 / 3600)],
-            vec!["Virtualization".into(), crate::util::virt()],
-            vec!["Generated".into(), now],
-            vec!["By".into(), format!("ctrlpanel {}{}", env!("CARGO_PKG_VERSION"), if crate::util::is_root() { " as root" } else { " as a normal user: root-only files weren't read" })],
-        ],
-    ));
+    let mut rows = vec![vec!["Host".into(), host], vec!["Addresses".into(), addresses(&sys::net::interfaces(), 4)]];
+    let hw = hardware();
+    if !hw.is_empty() {
+        rows.push(vec!["Hardware".into(), hw]);
+    }
+    rows.extend([
+        vec!["System".into(), if d.name.contains(&d.version) { d.name.clone() } else { format!("{} {}", d.name, d.version) }],
+        vec!["Kernel".into(), kernel],
+        vec!["Up".into(), uptime_words(up)],
+        vec!["Virtualization".into(), crate::util::virt()],
+        vec!["Generated".into(), now],
+        vec!["By".into(), format!("ctrlpanel {}{}", env!("CARGO_PKG_VERSION"), if crate::util::is_root() { " as root" } else { " as a normal user: root-only files weren't read" })],
+    ]);
+    s.push_str(&table(&["", ""], &rows));
     s.push('\n');
     s
 }
@@ -299,40 +365,128 @@ impl Audit {
         Audit { cat, findings }
     }
 
+    /// Run only the checks named, for a section that needs a few verdicts (Packages: reboot
+    /// pending, automatic updates) without the whole audit.
+    fn only(ctx: &Ctx, ids: &[&str]) -> Audit {
+        let cat: Vec<security::Check> = catalog::all().into_iter().filter(|c| ids.contains(&c.id)).collect();
+        let findings = security::audit(ctx, &cat);
+        Audit { cat, findings }
+    }
+
     /// How many checks have each status.
     fn count(&self, st: Status) -> usize {
         self.findings.iter().filter(|f| f.status == st).count()
     }
+
+    /// One check and its finding, by id.
+    fn get(&self, id: &str) -> Option<(&security::Check, &security::Finding)> {
+        self.cat.iter().position(|c| c.id == id).map(|i| (&self.cat[i], &self.findings[i]))
+    }
+
+    /// The indexes of the checks with status `st`, most severe first, then in catalog order.
+    fn by_severity(&self, st: Status) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.cat.len()).filter(|&i| self.findings[i].status == st).collect();
+        v.sort_by_key(|&i| std::cmp::Reverse(self.cat[i].severity.weight()));
+        v
+    }
 }
 
-/// Summary: the score and the headline numbers.
-fn summary(d: &Distro, a: &Audit, fw: &Fw, listeners: &[sys::net::Listener]) -> String {
-    let mut s = String::from("## Summary\n\n");
-    let score = security::score(&a.cat, &a.findings);
-    if let Some(sc) = score {
-        let _ = writeln!(s, "```text\nHardening score  {} {sc}%\n```\n", bar(sc as f64 / 100.0, 30));
+/// How to fix a check: the panel's command where it has an automatic fix, else by hand.
+fn fix_hint(c: &security::Check) -> String {
+    match (c.has_fix(), c.bulk) {
+        (true, true) => format!("`ctrlpanel fix {}`", c.id),
+        (true, false) => format!("`ctrlpanel fix {}` (on its own: read the preview, it can lock people out or break things)", c.id),
+        _ => "by hand (see the references)".into(),
     }
-    let open: Vec<&sys::net::Listener> = listeners.iter().filter(|l| l.exposed && verdict(fw, l.port, &l.proto).1).collect();
-    let upd = sys::packages::updates(d.family).ok();
-    let failed = sys::systemd::units("service").map(|u| u.iter().filter(|x| x.active == "failed").count()).unwrap_or(0);
-    let rows = vec![
-        vec!["Checks failing".into(), a.count(Status::Fail).to_string()],
+}
+
+/// `s` cut to `n` characters at a word boundary, with an ellipsis when cut.
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(n).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a).trim_end_matches([',', ';', ':']))
+}
+
+/// How the score is worked out, in one line under it.
+fn score_method(a: &Audit) -> String {
+    let judged = a.count(Status::Pass) + a.count(Status::Fail) + a.count(Status::Warn);
+    format!(
+        "The score weighs each check by its severity (high 3, medium 2, low 1); a warning earns half. {judged} checks were judged; {} don't apply to this machine and {} {} informational or couldn't be run, and those don't count.",
+        a.count(Status::Na),
+        a.count(Status::Error) + a.count(Status::Info),
+        if a.count(Status::Error) + a.count(Status::Info) == 1 { "is" } else { "are" }
+    )
+}
+
+/// The "pid/name" of a listener as a name, or what holds it when no process here does.
+fn holder(process: &str) -> String {
+    if process.starts_with("? (") && crate::util::is_root() {
+        "no process here holds it (the kernel, as for nfsd, or another PID namespace)".into()
+    } else {
+        process.split_once('/').map_or(process, |(_, n)| n).to_string()
+    }
+}
+
+/// holder() in a word or two, for lists.
+fn holder_short(process: &str) -> String {
+    if process.starts_with("? (") { "(no visible process)".into() } else { holder(process) }
+}
+
+/// Summary: what a reader acting on the report needs first. The score and how it is counted,
+/// the headline numbers, and the high-severity failures with their fixes (NIST SP 800-115
+/// section 8: findings with a risk rating and a recommended mitigation).
+fn summary(a: &Audit, fw: &Fw, listeners: &[sys::net::Listener], upd: &Result<Vec<sys::packages::Update>, String>, disks: &[DiskRow], certs: Option<&[sys::certs::Cert]>) -> String {
+    let mut s = String::from("## Summary\n\n");
+    if let Some(sc) = security::score(&a.cat, &a.findings) {
+        let _ = writeln!(s, "```text\nHardening score  {} {sc}%\n```\n\n{}\n", bar(sc as f64 / 100.0, 30), score_method(a));
+    }
+    // each port once (IPv4 and IPv6 sockets of one service), in port order
+    let open: Vec<String> = listeners.iter().filter(|l| l.exposed && verdict(fw, l.port, &l.proto).1).map(|l| (l.port, l.proto.trim_end_matches('6').to_string(), holder_short(&l.process))).collect::<std::collections::BTreeSet<_>>().into_iter().map(|(p, pr, h)| format!("{p}/{pr} {h}")).collect();
+    let failed = sys::systemd::units("service").map(|u| u.iter().filter(|x| x.active == "failed").map(|x| x.name.clone()).collect::<Vec<_>>());
+    let high_fail = a.findings.iter().zip(&a.cat).filter(|(f, c)| f.status == Status::Fail && c.severity == security::Severity::High).count();
+    let full: Vec<String> = disks.iter().filter(|r| r.pct >= 90.0).map(|r| format!("{} {:.0}%", r.target, r.pct)).collect();
+    let mut rows = vec![
+        vec!["Checks failing".into(), format!("{} ({high_fail} of them high severity)", a.count(Status::Fail))],
         vec!["Checks warning".into(), a.count(Status::Warn).to_string()],
         vec!["Checks passing".into(), a.count(Status::Pass).to_string()],
         vec!["Firewall".into(), format!("{} ({})", fw.tool, match fw.active { Some(true) => "active", Some(false) => "inactive", None => "unknown" })],
-        vec!["Ports other hosts can reach".into(), open.len().to_string()],
-        vec!["Pending updates".into(), upd.as_ref().map_or("unknown".into(), |u| format!("{} ({} security)", u.len(), u.iter().filter(|x| x.security).count()))],
-        vec!["Failed services".into(), failed.to_string()],
+        vec!["Ports other hosts can reach".into(), if open.is_empty() { "none".into() } else { format!("{}: {}", open.len(), open.join(", ")) }],
+        vec!["Pending updates".into(), upd.as_ref().map_or_else(|e| format!("unknown: {e}"), |u| format!("{} ({} security)", u.len(), u.iter().filter(|x| x.security).count()))],
+        vec!["Reboot or restart needed for installed fixes".into(), yes_no(a, "upd-reboot-pending", true)],
+        vec!["Automatic security updates".into(), yes_no(a, "upd-auto", false)],
+        vec!["Failed services".into(), match &failed { Ok(f) if f.is_empty() => "none".into(), Ok(f) => format!("**{}**: {}", f.len(), f.join(", ")), Err(_) => "unknown (systemd isn't running)".into() }],
+        vec!["File systems 90% full or more".into(), if full.is_empty() { "none".into() } else { format!("**{}**", full.join(", ")) }],
     ];
+    if let Some(certs) = certs {
+        let now = crate::util::now_epoch() as i64;
+        let soon: Vec<String> = certs.iter().filter(|c| c.expires > 0 && c.expires - now < 30 * 86_400).map(|c| format!("{} ({})", c.name, if c.expires < now { "expired".into() } else { format!("{} days", (c.expires - now) / 86_400) })).collect();
+        rows.push(vec!["TLS certificates expired or expiring within 30 days".into(), if soon.is_empty() { "none".into() } else { format!("**{}**", soon.join(", ")) }]);
+    }
     s.push_str(&table(&["", ""], &rows));
     s.push('\n');
+    let high: Vec<usize> = a.by_severity(Status::Fail).into_iter().filter(|&i| a.cat[i].severity == security::Severity::High).collect();
+    s.push_str("### Fix first\n\n");
+    if high.is_empty() {
+        s.push_str("No high-severity check fails. The Hardening audit lists the medium and low ones.\n\n");
+    } else {
+        s.push_str("The high-severity checks that fail, with what was found and how to fix each:\n\n");
+        for (n, &i) in high.iter().enumerate() {
+            let (c, f) = (&a.cat[i], &a.findings[i]);
+            let _ = writeln!(s, "{}. **{}** (`{}`): {}. Fix: {}", n + 1, cell(c.title), c.id, cell(&clip(&f.detail, 220)), fix_hint(c));
+        }
+        s.push('\n');
+    }
     s
 }
 
-/// The hardening audit: the score by category, then every failing and warning check with its
-/// evidence and references, then the passing ones in one line each.
+/// The hardening audit: the score by category, then every failing and warning check, most
+/// severe first, with its evidence, how to fix it and its references, then the passing ones in
+/// one line each and the ones that don't apply with the reason.
 fn security_section(a: &Audit) -> String {
     let mut s = String::from("## Hardening audit\n\n");
+    let _ = writeln!(s, "{}\n", score_method(a));
     // by category, a bar of the share passing
     let mut cats: Vec<security::Category> = Vec::new();
     for c in &a.cat {
@@ -353,8 +507,9 @@ fn security_section(a: &Audit) -> String {
     }
     s.push_str("```\n\n");
     for (title, st) in [("Failing", Status::Fail), ("Warnings", Status::Warn)] {
-        let rows: Vec<Vec<String>> = (0..a.cat.len())
-            .filter(|&i| a.findings[i].status == st)
+        let rows: Vec<Vec<String>> = a
+            .by_severity(st)
+            .into_iter()
             .map(|i| {
                 let (c, f) = (&a.cat[i], &a.findings[i]);
                 let refs: Vec<String> = c.refs.list().into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}: {v}")).collect();
@@ -364,14 +519,14 @@ fn security_section(a: &Audit) -> String {
                     let more = if f.items.len() > 4 { format!("; and {} more", f.items.len() - 4) } else { String::new() };
                     found = format!("{found}: {}{more}", f.items.iter().take(4).cloned().collect::<Vec<_>>().join("; "));
                 }
-                vec![format!("`{}`", c.id), c.severity.label().into(), c.title.into(), found, refs.join("; ")]
+                vec![format!("`{}`", c.id), c.severity.label().into(), c.title.into(), found, fix_hint(c), refs.join("; ")]
             })
             .collect();
         let _ = writeln!(s, "### {title} ({})\n", rows.len());
         if rows.is_empty() {
             s.push_str("None.\n\n");
         } else {
-            s.push_str(&table(&["Check", "Severity", "What", "Found", "References"], &rows));
+            s.push_str(&table(&["Check", "Severity", "What", "Found", "Fix", "References"], &rows));
             s.push('\n');
         }
     }
@@ -380,6 +535,10 @@ fn security_section(a: &Audit) -> String {
     let na: Vec<String> = (0..a.cat.len()).filter(|&i| a.findings[i].status == Status::Na).map(|i| format!("`{}` ({})", a.cat[i].id, cell(&a.findings[i].detail))).collect();
     if !na.is_empty() {
         let _ = writeln!(s, "<details><summary>Not applicable here ({})</summary>\n\n{}\n\n</details>\n", na.len(), na.join("<br>\n"));
+    }
+    let other: Vec<String> = (0..a.cat.len()).filter(|&i| matches!(a.findings[i].status, Status::Error | Status::Info)).map(|i| format!("`{}` ({}: {})", a.cat[i].id, a.findings[i].status.label(), cell(&a.findings[i].detail))).collect();
+    if !other.is_empty() {
+        let _ = writeln!(s, "<details><summary>Not judged ({})</summary>\n\n{}\n\n</details>\n", other.len(), other.join("<br>\n"));
     }
     s
 }
@@ -396,17 +555,21 @@ fn firewall_section(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
     if fw.tool == "nftables" || fw.tool == "iptables" {
         let _ = writeln!(s, "> A hand-written {} ruleset: ctrlpanel judges it by what drops by default, not rule by rule, so whether each port below is reachable is shown as unknown. Network > Firewall shows the rules.\n", fw.tool);
     }
-    let _ = writeln!(
-        s,
-        "{} is {}; incoming traffic no rule matches is **{}**.\n",
-        fw.tool,
-        match fw.active {
-            Some(true) => "active",
-            Some(false) => "not active",
-            None => "in an unknown state",
-        },
-        if fw.default_in.is_empty() { "unknown" } else { &fw.default_in }
-    );
+    if fw.tool == "none" {
+        s.push_str("No firewall is in charge: incoming traffic reaches every port that listens on a non-loopback address.\n\n");
+    } else {
+        let _ = writeln!(
+            s,
+            "{} is {}; incoming traffic no rule matches is **{}**.\n",
+            fw.tool,
+            match fw.active {
+                Some(true) => "active",
+                Some(false) => "not active",
+                None => "in an unknown state",
+            },
+            if fw.default_in.is_empty() { "unknown" } else { &fw.default_in }
+        );
+    }
     s.push_str(&firewall_diagram(fw, listeners));
     s.push('\n');
     if !fw.rules.is_empty() {
@@ -420,7 +583,8 @@ fn firewall_section(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
         .iter()
         .map(|l| {
             let (why, open) = if l.exposed { verdict(fw, l.port, &l.proto) } else { ("this host only (loopback)".into(), false) };
-            vec![l.port.to_string(), l.proto.clone(), l.local.clone(), l.process.clone(), if l.exposed && open { format!("**{why}**") } else { why }]
+            let process = if l.process.starts_with("? (") { holder(&l.process) } else { l.process.clone() };
+            vec![l.port.to_string(), l.proto.clone(), l.local.clone(), process, if l.exposed && open { format!("**{why}**") } else { why }]
         })
         .collect();
     s.push_str(&table(&["Port", "Protocol", "Address", "Process", "From other hosts"], &rows));
@@ -428,28 +592,150 @@ fn firewall_section(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
     s
 }
 
-/// Interfaces and their addresses.
+/// Interfaces and their addresses, the routes (the default gateway first) and the resolvers: the
+/// live configuration, not the files that set it at boot (NIST SP 800-86 section 6.2.2).
 fn network_section() -> String {
     let mut s = String::from("## Network\n\n");
-    let rows: Vec<Vec<String>> = sys::net::interfaces().iter().map(|i| vec![i.name.clone(), i.state.clone(), i.addrs.join(", "), i.mac.clone()]).collect();
-    s.push_str(&table(&["Interface", "State", "Addresses", "MAC"], &rows));
+    let rows: Vec<Vec<String>> = sys::net::interfaces().iter().map(|i| vec![i.name.clone(), i.state.clone(), i.addrs.join(", "), i.mac.clone(), i.mtu.clone()]).collect();
+    s.push_str(&table(&["Interface", "State", "Addresses", "MAC", "MTU"], &rows));
+    let mut routes = sys::net::routes();
+    // the default routes first: they say where traffic for everything else goes
+    routes.sort_by_key(|r| !r.starts_with("default"));
+    s.push_str("\n### Routes\n\n");
+    s.push_str(&if routes.is_empty() { "None read (ip is missing, or no routes).\n".to_string() } else { format!("```text\n{}\n```\n", routes.join("\n")) });
+    let dns = sys::net::dns();
+    s.push_str("\n### Name resolution\n\n");
+    s.push_str(&if dns.is_empty() { "No nameserver in /etc/resolv.conf.\n".to_string() } else { format!("```text\n{}\n```\n", dns.join("\n")) });
     s.push('\n');
     s
 }
 
-/// People's accounts, who can become root, sudo rules, who is logged in.
+/// Days of no login after which an account counts as dormant (CIS Controls v8 safeguard 5.3:
+/// "Delete or disable any dormant accounts after a period of 45 days of inactivity").
+const DORMANT_DAYS: i64 = 45;
+
+/// Accounts for an access review (CIS Controls v8 safeguards 5.1 to 5.4): every account that
+/// has a way in (a login shell, a password or an SSH key), what kind it is, its password's age,
+/// its last login and whether it has gone dormant; then who can act as root and how; the sudo
+/// rules as written; who is logged in now.
 fn users_section() -> String {
     let mut s = String::from("## Accounts and access\n\n");
     let acc = sys::users::accounts();
-    let rows: Vec<Vec<String>> = acc.iter().filter(|a| a.human || a.uid == 0).map(|a| vec![a.name.clone(), a.uid.to_string(), a.password.clone(), a.shell.clone(), a.groups.join(", ")]).collect();
-    s.push_str("### Accounts that can log in\n\n");
-    s.push_str(&table(&["Account", "UID", "Password", "Shell", "Groups"], &rows));
-    s.push_str("\n### Privileged groups\n\n");
-    let rows: Vec<Vec<String>> = sys::users::groups().iter().filter(|g| !g.note.is_empty() && !g.members.is_empty()).map(|g| vec![g.name.clone(), g.members.join(", "), g.note.into()]).collect();
-    s.push_str(&table(&["Group", "Members", "Why it matters"], &rows));
+    let shadow = crate::util::read("/etc/shadow");
+    let logins = sys::users::last_login_times();
+    let now = crate::util::now_epoch() as i64;
+    let today = now / 86_400;
+    let min = sys::users::uid_min();
+    let date = |e: i64| crate::util::fmt_local(e).split(' ').next().unwrap_or("").to_string();
+    let mut rows = Vec::new();
+    let mut quiet = 0;
+    let mut dormant = Vec::new();
+    for a in &acc {
+        let keys = sys::users::authorized_key_count(&a.home);
+        let has_pw = matches!(a.password.as_str(), "set" | "EMPTY");
+        if !(a.uid == 0 || sys::users::login_shell(&a.shell) || has_pw || keys > 0) {
+            quiet += 1;
+            continue;
+        }
+        let kind = if a.uid == 0 { "root" } else if a.uid >= min && a.uid < 65_534 { "person" } else { "system" };
+        let mut ways = Vec::new();
+        if has_pw {
+            ways.push(if a.password == "EMPTY" { "**empty password**".to_string() } else { "password".into() });
+        }
+        if keys > 0 {
+            ways.push(format!("SSH key{} ({keys})", if keys == 1 { "" } else { "s" }));
+        }
+        if ways.is_empty() {
+            ways.push(if sys::users::login_shell(&a.shell) { "shell only: su or sudo from another account".into() } else { "none".into() });
+        }
+        let aging = sys::aging::parse(&shadow, &a.name);
+        let changed = match aging.as_ref().and_then(|g| g.last) {
+            Some(0) => "must change at next login".to_string(),
+            Some(d) => format!("{} ({} days ago)", sys::aging::day_to_date(d), today - d),
+            None if shadow.is_empty() => "(root needed)".into(),
+            None => String::new(),
+        };
+        let expires = match aging.as_ref().and_then(|g| g.max).filter(|m| has_pw && *m >= 0 && *m < 99_999) {
+            Some(m) => aging.as_ref().and_then(|g| g.last).filter(|l| *l > 0).map(|l| format!(", expires {}", sys::aging::day_to_date(l + m))).unwrap_or_default(),
+            None if has_pw => ", never expires".into(),
+            None => String::new(),
+        };
+        let can_get_in = has_pw || keys > 0;
+        let last = match logins.as_ref().and_then(|l| l.get(&a.name)) {
+            Some(&t) => {
+                let days = (now - t) / 86_400;
+                if can_get_in && days > DORMANT_DAYS {
+                    dormant.push(a.name.clone());
+                    format!("{} (**{days} days ago: dormant**)", date(t))
+                } else {
+                    format!("{} ({days} days ago)", date(t))
+                }
+            }
+            None if logins.is_none() => "unknown (no login records could be read)".into(),
+            None => {
+                // never logged in: dormant once its password has sat unused that long
+                let set = aging.as_ref().and_then(|g| g.last).filter(|d| *d > 0).map(|d| today - d);
+                match set {
+                    Some(n) if can_get_in && n > DORMANT_DAYS => {
+                        dormant.push(a.name.clone());
+                        format!("never (**dormant**: password set {n} days ago)")
+                    }
+                    _ => "never".into(),
+                }
+            }
+        };
+        rows.push(vec![a.name.clone(), a.uid.to_string(), kind.into(), ways.join(", "), format!("{}{expires}", a.password), changed, last, a.shell.clone(), a.groups.join(", ")]);
+    }
+    s.push_str("### Accounts with a way in\n\n");
+    let _ = writeln!(
+        s,
+        "Every account with a login shell, a password or an SSH key. Last logins come from lastlog and the login history (wtmp); logins that don't write them (su, sudo, cron, some desktop sessions) don't count. An account that could log in but hasn't for {DORMANT_DAYS} days is marked dormant (CIS Controls v8 safeguard 5.3). {quiet} other accounts have no shell, password or key (services).\n"
+    );
+    s.push_str(&table(&["Account", "UID", "Kind", "Ways in", "Password", "Password changed", "Last login", "Shell", "Groups"], &rows));
+    if !dormant.is_empty() {
+        let _ = writeln!(s, "\n**Dormant:** {}. Lock them (`usermod -L`, `chage -E 0`) or remove them if nobody needs them.", dormant.join(", "));
+    }
+    // who can act as root: sudo rules (groups expanded to their members) and root-equivalent groups
+    s.push_str("\n### Who can act as root\n\n");
+    let rules = sys::users::parse_sudo_rules(&sys::users::sudoers());
+    let groups = sys::users::groups();
+    let members = |g: &str| -> Vec<String> { acc.iter().filter(|a| a.groups.iter().any(|x| x == g)).map(|a| a.name.clone()).collect() };
+    let mut root_rows: Vec<Vec<String>> = Vec::new();
+    for r in &rules {
+        let (names, how) = match r.who.strip_prefix('%') {
+            Some(g) => (members(g), format!("sudo rule for group {g}")),
+            None => (vec![r.who.clone()], "sudo rule".into()),
+        };
+        let names = if names.is_empty() { vec!["(no members)".to_string()] } else { names };
+        for n in names {
+            root_rows.push(vec![n, how.clone(), r.what.clone(), if r.nopasswd { "**no** (NOPASSWD)".into() } else { "yes".into() }, r.file.clone()]);
+        }
+    }
+    // groups whose members are as good as root on their own (the sudo groups' power comes from
+    // the rules above); groups that only read (adm, shadow) are listed after the table
+    let root_like = |g: &str| matches!(g, "docker" | "lxd" | "incus-admin" | "disk" | "libvirt" | "kvm");
+    let mut lesser = Vec::new();
+    for g in groups.iter().filter(|g| !g.note.is_empty() && !matches!(g.name.as_str(), "root" | "sudo" | "wheel" | "admin")) {
+        let m = members(&g.name);
+        if root_like(&g.name) {
+            for n in m {
+                root_rows.push(vec![n, format!("member of {}", g.name), g.note.into(), String::new(), "/etc/group".into()]);
+            }
+        } else if !m.is_empty() {
+            lesser.push(format!("{} ({}): {}", g.name, m.join(", "), g.note));
+        }
+    }
+    // root itself is root: its own rows say nothing
+    root_rows.retain(|r| r[0] != "root");
+    root_rows.sort_by(|a, b| a[0].cmp(&b[0]));
+    s.push_str("Accounts that sudo lets run commands as root (groups expanded to their members) and members of groups that are as good as root. root itself is left out.\n\n");
+    s.push_str(&if root_rows.is_empty() { "Nobody but root (no sudo rules or privileged groups could be read).\n".into() } else { table(&["Account", "How", "What it allows", "Password asked", "Where"], &root_rows) });
+    if !lesser.is_empty() {
+        let _ = writeln!(s, "\nOther privileged groups: {}.", lesser.join("; "));
+    }
     let sudo = sys::users::sudoers();
     if !sudo.is_empty() {
-        let _ = writeln!(s, "\n### sudo rules\n\n```text\n{}\n```", sudo.iter().map(|l| sanitize(l)).collect::<Vec<_>>().join("\n"));
+        let _ = writeln!(s, "\n<details><summary>sudo rules as written</summary>\n\n```text\n{}\n```\n\n</details>", sudo.iter().map(|l| sanitize(l)).collect::<Vec<_>>().join("\n"));
     }
     let sess = sys::users::sessions();
     if !sess.is_empty() {
@@ -481,66 +767,267 @@ fn services_section() -> String {
     s
 }
 
-/// Pending updates, security first, and held packages.
-fn packages_section(d: &Distro) -> String {
-    let mut s = String::from("## Packages and updates\n\n");
-    match sys::packages::updates(d.family) {
-        Ok(mut u) => {
-            u.sort_by(|a, b| b.security.cmp(&a.security).then(a.name.cmp(&b.name)));
-            let _ = writeln!(s, "{} pending, {} of them security updates (from cached metadata).\n", u.len(), u.iter().filter(|x| x.security).count());
-            if !u.is_empty() {
-                let rows: Vec<Vec<String>> = u.iter().map(|x| vec![x.name.clone(), x.from.clone(), x.to.clone(), if x.security { "security".into() } else { String::new() }]).collect();
-                s.push_str(&table(&["Package", "Installed", "Available", ""], &rows));
-            }
-        }
-        Err(e) => {
-            let _ = writeln!(s, "Updates couldn't be listed: {}", cell(&e));
-        }
+/// When the package lists were last refreshed: the newest Release file apt fetched, the newest
+/// repomd.xml dnf (4 or 5) cached, pacman's newest sync database. None when none is there.
+fn metadata_time(f: Family) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    let newest = |paths: Vec<std::path::PathBuf>| paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.mtime()).max();
+    let list = |dir: &str| -> Vec<std::path::PathBuf> { std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default() };
+    match f {
+        Family::Debian => newest(list("/var/lib/apt/lists").into_iter().filter(|p| p.to_string_lossy().ends_with("Release")).collect()),
+        Family::Rhel => newest(["/var/cache/dnf", "/var/cache/libdnf5"].iter().flat_map(|d| list(d)).map(|p| p.join("repodata/repomd.xml")).collect()),
+        Family::Arch => newest(list("/var/lib/pacman/sync").into_iter().filter(|p| p.extension().is_some_and(|e| e == "db")).collect()),
+        Family::Other => None,
     }
+}
+
+/// The newest package the rpm database holds: (install time, name-version-release).
+fn last_rpm_install() -> Option<(i64, String)> {
+    crate::util::run(&["rpm", "-qa", "--qf", "%{INSTALLTIME} %{NAME}-%{VERSION}-%{RELEASE}\\n"])
+        .out
+        .lines()
+        .filter_map(|l| {
+            let (t, n) = l.split_once(' ')?;
+            Some((t.parse::<i64>().ok()?, sanitize(n)))
+        })
+        .max_by_key(|x| x.0)
+}
+
+/// "3 hours ago", "12 days ago".
+fn ago(secs: i64) -> String {
+    let secs = secs.max(0);
+    match secs {
+        s if s < 3600 => format!("{} minutes ago", s / 60),
+        s if s < 2 * 86_400 => format!("{} hours ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
+/// A check's verdict in a few words, for the summary and Packages.
+fn yes_no(a: &Audit, id: &str, yes_is_bad: bool) -> String {
+    match a.get(id) {
+        Some((_, f)) if f.status == Status::Pass => format!("{}: {}", if yes_is_bad { "no" } else { "on" }, f.detail),
+        Some((_, f)) if matches!(f.status, Status::Fail | Status::Warn) => format!("**{}**: {}", if yes_is_bad { "yes" } else { "off" }, f.detail),
+        Some((_, f)) => format!("can't tell: {}", f.detail),
+        None => "can't tell".into(),
+    }
+}
+
+/// Patch status as NIST SP 800-40 Rev. 4 asks after it: how fresh the package lists are, when
+/// the last change went in, whether installed fixes still wait for a restart, whether updates
+/// install themselves; then every pending update, security first, with its advisory where the
+/// package manager names one, and the held packages.
+fn packages_section(d: &Distro, upd: &Result<Vec<sys::packages::Update>, String>, refreshed: Option<i64>, a: &Audit) -> String {
+    let mut s = String::from("## Packages and updates\n\n");
+    let now = crate::util::now_epoch() as i64;
+    let mut rows = vec![vec!["Package manager".into(), sys::packages::manager(d.family).to_string()]];
+    rows.push(vec![
+        "Package lists last refreshed".into(),
+        match (d.family, refreshed) {
+            (Family::Arch, _) => "checkupdates fetched its own fresh copy for this report".into(),
+            (_, Some(t)) => format!("{} ({})", crate::util::fmt_stamp(t), ago(now - t)),
+            (_, None) => "never, or not found: the pending list below may be empty for that reason".into(),
+        },
+    ]);
+    if let Some(c) = sys::packages::recent_changes(d.family, 1).first() {
+        rows.push(vec!["Last package change".into(), format!("{} ({} {} {})", c.time, c.action, c.name, c.version)]);
+    } else if d.family == Family::Rhel
+        && let Some((t, p)) = last_rpm_install()
+    {
+        // dnf5 keeps no dnf.rpm.log: the rpm database knows when each package went in
+        rows.push(vec!["Last package change".into(), format!("{} (installed {p})", crate::util::fmt_stamp(t))]);
+    }
+    match upd {
+        Ok(u) => rows.push(vec!["Pending updates".into(), format!("{}, {} of them security", u.len(), u.iter().filter(|x| x.security).count())]),
+        Err(e) => rows.push(vec!["Pending updates".into(), format!("couldn't be listed: {e}")]),
+    }
+    rows.push(vec!["Reboot or restart needed for installed fixes".into(), yes_no(a, "upd-reboot-pending", true)]);
+    rows.push(vec!["Automatic security updates".into(), yes_no(a, "upd-auto", false)]);
     let holds = sys::repos::holds(d.family);
     if !holds.is_empty() {
-        let _ = writeln!(s, "\nHeld at their version: {}", holds.join(", "));
+        rows.push(vec!["Held at their version".into(), holds.join(", ")]);
     }
+    s.push_str(&table(&["", ""], &rows));
+    s.push('\n');
+    if let Ok(u) = upd
+        && !u.is_empty()
+    {
+        let mut u = u.clone();
+        u.sort_by(|a, b| b.security.cmp(&a.security).then(a.name.cmp(&b.name)));
+        let adv = u.iter().any(|x| !x.advisory.is_empty());
+        let rows: Vec<Vec<String>> = u
+            .iter()
+            .map(|x| {
+                let mut r = vec![x.name.clone(), if x.from.is_empty() { "?".into() } else { x.from.clone() }, x.to.clone(), if x.security { "security".into() } else { String::new() }];
+                if adv {
+                    r.push(x.advisory.clone());
+                }
+                r
+            })
+            .collect();
+        let head: &[&str] = if adv { &["Package", "Installed", "Available", "Kind", "Advisory"] } else { &["Package", "Installed", "Available", "Kind"] };
+        s.push_str(&table(head, &rows));
+        s.push('\n');
+    }
+    s
+}
+
+/// One file system for the Storage section and the summary.
+pub struct DiskRow {
+    /// Where it is mounted (the first place, when it is mounted at several).
+    pub target: String,
+    /// The device or source.
+    pub source: String,
+    /// The file system type.
+    pub fstype: String,
+    /// Size, used and available to unprivileged users, in bytes.
+    pub size: u64,
+    pub used: u64,
+    pub avail: u64,
+    /// Use as df counts it: used / (used + available), so root's reserve shows as full.
+    pub pct: f64,
+    /// Share of inodes in use, where the file system has a fixed number.
+    pub inode_pct: Option<f64>,
+    /// Mounted read-only.
+    pub ro: bool,
+    /// The other places the same file system is mounted (bind mounts).
+    pub also: Vec<String>,
+}
+
+/// The file systems with their usage, each once: a path mounted twice keeps its first entry,
+/// a bind mount of a file system already listed is noted on that row, and bind-mounted single
+/// files (a container's /etc/hosts) and the overlay roots of containers running here are left
+/// out.
+pub fn disk_rows(mounts: &[sys::storage::Mount]) -> Vec<DiskRow> {
+    let mut rows: Vec<DiskRow> = Vec::new();
+    let mut seen_dev: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for m in mounts.iter().filter(|m| m.size > 0) {
+        if rows.iter().any(|r| r.target == m.target) || std::fs::metadata(&m.target).is_ok_and(|md| md.is_file()) {
+            continue;
+        }
+        // a container engine's root file systems for its containers (overlay under
+        // /var/lib/docker or /var/lib/containers): theirs to report, not the host's
+        if m.fstype == "overlay" && m.target != "/" {
+            continue;
+        }
+        if !m.dev.is_empty()
+            && let Some(&i) = seen_dev.get(&m.dev)
+        {
+            rows[i].also.push(m.target.clone());
+            continue;
+        }
+        let denom = m.used + m.avail;
+        rows.push(DiskRow {
+            target: m.target.clone(),
+            source: m.source.clone(),
+            fstype: m.fstype.clone(),
+            size: m.size,
+            used: m.used,
+            avail: m.avail,
+            pct: if denom > 0 { m.used as f64 * 100.0 / denom as f64 } else { 0.0 },
+            inode_pct: (m.inodes > 0).then(|| (m.inodes - m.inodes_free.min(m.inodes)) as f64 * 100.0 / m.inodes as f64),
+            ro: m.options.split(',').any(|o| o == "ro"),
+            also: Vec::new(),
+        });
+        if !m.dev.is_empty() {
+            seen_dev.insert(m.dev.clone(), rows.len() - 1);
+        }
+    }
+    rows
+}
+
+/// File systems: size, used, free, use as df counts it with a bar, inodes, and what to note.
+fn storage_section(disks: &[DiskRow]) -> String {
+    let mut s = String::from("## Storage\n\n");
+    let rows: Vec<Vec<String>> = disks
+        .iter()
+        .map(|r| {
+            let mut notes = Vec::new();
+            if r.pct >= 90.0 {
+                notes.push("**90% or more full**".to_string());
+            }
+            if r.inode_pct.is_some_and(|p| p >= 90.0) {
+                notes.push("**inodes nearly used up**".into());
+            }
+            if r.ro {
+                notes.push("read-only".into());
+            }
+            if !r.also.is_empty() {
+                notes.push(format!("also mounted at {}", r.also.join(", ")));
+            }
+            vec![
+                r.target.clone(),
+                r.source.clone(),
+                r.fstype.clone(),
+                fmt_bytes(r.size),
+                fmt_bytes(r.used),
+                fmt_bytes(r.avail),
+                format!("`{}` {:.0}%", bar(r.pct / 100.0, 10), r.pct),
+                r.inode_pct.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "n/a".into()),
+                notes.join("; "),
+            ]
+        })
+        .collect();
+    s.push_str(&if rows.is_empty() { "No file systems could be measured.\n".into() } else { table(&["Mount", "Device", "Type", "Size", "Used", "Free", "Use", "Inodes used", "Notes"], &rows) });
     s.push('\n');
     s
 }
 
-/// Mounts with usage bars.
-fn storage_section() -> String {
-    let mut s = String::from("## Storage\n\n```text\n");
-    for m in sys::storage::mounts(false).iter().filter(|m| m.size > 0) {
-        let frac = m.used as f64 / m.size as f64;
-        let _ = writeln!(s, "{:<28} {} {:>3.0}%  {} of {}  {}", crate::util::ellipsize(&m.target, 28), bar(frac, 20), frac * 100.0, fmt_bytes(m.used), fmt_bytes(m.size), m.fstype);
-    }
-    s.push_str("```\n\n");
-    s
-}
-
-/// Certificates, soonest expiry first.
-fn certificates_section(d: &Distro, listeners: &[sys::net::Listener]) -> String {
-    let mut s = String::from("## TLS certificates\n\n");
+/// The certificates the report covers: server ones (from configurations, Let's Encrypt and the
+/// listening ports), and CAs only where something other than the trust store uses them.
+fn report_certs(d: &Distro, listeners: &[sys::net::Listener]) -> Vec<sys::certs::Cert> {
     let ports: Vec<u16> = listeners.iter().filter(|l| l.proto.starts_with("tcp")).map(|l| l.port).collect();
     let mut certs = sys::certs::collect(d.family, &ports);
     certs.retain(|c| !c.ca || c.found.iter().any(|(_, w)| !w.starts_with("trusted CA")));
     certs.sort_by_key(|c| c.expires);
+    certs
+}
+
+/// Certificates, soonest expiry first: what they cover, when they expire, who issued them,
+/// whether the chain is trusted here, the key, and where they are used.
+fn certificates_section(certs: &[sys::certs::Cert]) -> String {
+    let mut s = String::from("## TLS certificates\n\n");
     let now = crate::util::now_epoch() as i64;
     let rows: Vec<Vec<String>> = certs
         .iter()
         .map(|c| {
-            let days = (c.expires - now) / 86_400;
-            vec![c.name.clone(), c.not_after.clone(), if days < 0 { "**expired**".into() } else if days < 30 { format!("**{days} days**") } else { format!("{days} days") }, c.issuer.clone(), c.found.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>().join(", ")]
+            let days = c.days_left(now);
+            let date = if c.expires > 0 { sys::aging::day_to_date(c.expires.div_euclid(86_400)) } else { c.not_after.clone() };
+            let issuer = if c.self_signed { format!("self-signed ({})", c.issuer) } else { c.issuer.clone() };
+            let trusted = match &c.chain {
+                Ok(()) => "yes".to_string(),
+                Err(e) => format!("no: {e}"),
+            };
+            vec![
+                c.name.clone(),
+                c.sans.join(", "),
+                date,
+                if days < 0 { "**expired**".into() } else if days < 30 { format!("**{days} days**") } else { format!("{days} days") },
+                issuer,
+                trusted,
+                c.key.clone(),
+                c.found.iter().map(|(p, w)| if w.is_empty() { p.clone() } else { format!("{p} ({w})") }).collect::<Vec<_>>().join(", "),
+            ]
         })
         .collect();
-    s.push_str(&if rows.is_empty() { "None found in server configurations, Let's Encrypt or on listening ports.\n".into() } else { table(&["Name", "Expires", "Left", "Issuer", "Where"], &rows) });
+    s.push_str(&if rows.is_empty() { "None found in server configurations, Let's Encrypt or on listening ports.\n".into() } else { table(&["Name", "Covers", "Expires", "Left", "Issuer", "Trusted here", "Key", "Where"], &rows) });
     s.push('\n');
     s
 }
 
 /// Modules that aren't plainly the kernel's, and the idle ones.
-fn modules_section(d: &Distro) -> String {
+fn modules_section(d: &Distro, in_container: bool) -> String {
     let root = crate::fsys::Root::default();
     let inv = sys::modules::with_provenance(&root, d.family, sys::modules::inventory(&root));
-    let mut s = format!("## Kernel modules\n\n{} loaded.\n\n", inv.loaded.len());
+    let mut s = String::from("## Kernel modules\n\n");
+    if in_container {
+        s.push_str("A container shares its host's kernel: these are the host's modules, managed there.\n\n");
+    }
+    if inv.loaded.is_empty() {
+        s.push_str("No modules are loaded: the kernel has its drivers built in, or /proc/modules can't be read here.\n\n");
+        return s;
+    }
+    let _ = writeln!(s, "{} loaded.\n", inv.loaded.len());
     let rows: Vec<Vec<String>> = inv.loaded.iter().filter(|p| p.trust != sys::modules::Trust::Kernel).map(|p| vec![p.name.clone(), p.trust.label().into(), p.package.clone(), p.why.clone()]).collect();
     s.push_str("### Not plainly the kernel's\n\n");
     s.push_str(&if rows.is_empty() { "None.\n".into() } else { table(&["Module", "Verdict", "Package", "Why"], &rows) });
@@ -553,8 +1040,12 @@ fn modules_section(d: &Distro) -> String {
 fn tuning_section(ctx: &Ctx) -> String {
     use sys::tuning as tn;
     let rows = tn::read(ctx);
-    let mut s = String::from("## Kernel tuning\n\n### Changed from the default\n\n");
-    let changed: Vec<Vec<String>> = rows.iter().filter(|r| r.changed()).map(|r| vec![r.label(), r.value.clone().unwrap_or_default(), r.knob().default.into(), r.boot.as_ref().map(|b| b.1.clone()).unwrap_or_default()]).collect();
+    let mut s = String::from("## Kernel tuning\n\n");
+    if ctx.in_container {
+        s.push_str("A container shares its host's kernel: these are the host's settings, and they are changed there.\n\n");
+    }
+    s.push_str("### Changed from the default\n\n");
+    let changed: Vec<Vec<String>> = rows.iter().filter(|r| r.changed()).map(|r| vec![r.label(), r.value.clone().unwrap_or_default(), r.default.clone().map_or_else(|| r.knob().default.to_string(), |b| format!("{b} (the buckets)")), r.boot.as_ref().map(|b| b.1.clone()).unwrap_or_else(|| if r.dev.is_some() { "none found (the disk's driver may pick its own)".into() } else { "none found (changed since boot)".into() })]).collect();
     s.push_str(&if changed.is_empty() { "None.\n".into() } else { table(&["Setting", "Now", "Default", "Set at boot by"], &changed) });
     let sug = tn::suggest(&rows, &tn::Facts::gather(&crate::fsys::Root::default()));
     let _ = writeln!(s, "\n### Suggested ({})\n", sug.len());
@@ -575,7 +1066,19 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     let mut s = header(d, title);
     let listeners = if want("summary") || want("firewall") || want("certificates") { sys::net::sockets(true) } else { Vec::new() };
     let fw = if want("summary") || want("firewall") { firewall_now(d.family) } else { Fw::default() };
-    let audit = (want("summary") || want("security")).then(|| Audit::run(&ctx));
+    // the whole audit for the summary and the audit section; Packages alone needs two verdicts
+    let audit = if want("summary") || want("security") {
+        Some(Audit::run(&ctx))
+    } else if want("packages") {
+        Some(Audit::only(&ctx, &["upd-reboot-pending", "upd-auto"]))
+    } else {
+        None
+    };
+    // read before the update check, which may refresh expired lists itself (dnf does)
+    let refreshed = metadata_time(d.family);
+    let upd = if want("summary") || want("packages") { sys::packages::updates(d.family) } else { Ok(Vec::new()) };
+    let disks = if want("summary") || want("storage") { disk_rows(&sys::storage::mounts(false)) } else { Vec::new() };
+    let certs = (want("summary") || want("certificates")).then(|| report_certs(d, &listeners));
     if section == "full" {
         s.push_str("Sections: ");
         // links to the headings, as GitHub and most viewers anchor them
@@ -585,7 +1088,7 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     if let Some(a) = &audit
         && want("summary")
     {
-        s.push_str(&summary(d, a, &fw, &listeners));
+        s.push_str(&summary(a, &fw, &listeners, &upd, &disks, certs.as_deref()));
     }
     if let Some(a) = &audit
         && want("security")
@@ -604,17 +1107,21 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     if want("services") {
         s.push_str(&services_section());
     }
-    if want("packages") {
-        s.push_str(&packages_section(d));
+    if let Some(a) = &audit
+        && want("packages")
+    {
+        s.push_str(&packages_section(d, &upd, refreshed, a));
     }
     if want("storage") {
-        s.push_str(&storage_section());
+        s.push_str(&storage_section(&disks));
     }
-    if want("certificates") {
-        s.push_str(&certificates_section(d, &listeners));
+    if let Some(c) = &certs
+        && want("certificates")
+    {
+        s.push_str(&certificates_section(c));
     }
     if want("modules") {
-        s.push_str(&modules_section(d));
+        s.push_str(&modules_section(d, ctx.in_container));
     }
     if want("tuning") {
         s.push_str(&tuning_section(&ctx));
@@ -704,5 +1211,30 @@ mod tests {
         assert_eq!(bar(0.5, 10).chars().count(), 10);
         assert_eq!(bar(2.0, 4), "████");
         assert!(table(&["A"], &[vec!["x || true".into()]]).contains("| x \\|\\| true |"));
+    }
+
+    /// Each file system once: a second mount of a path, a bind mount of a listed file system and
+    /// a mount with no size are folded or left out; use counts root's reserve as df does.
+    #[test]
+    fn disk_rows_fold() {
+        use sys::storage::Mount;
+        let m = |target: &str, dev: &str, size: u64, used: u64, avail: u64| Mount { target: target.into(), source: "/dev/vda".into(), fstype: "ext4".into(), options: "rw".into(), size, used, avail, inodes: 100, inodes_free: 5, dev: dev.into() };
+        let overlay = Mount { fstype: "overlay".into(), ..m("/var/lib/docker/rootfs/overlayfs/e14776", "0:42", 100, 50, 40) };
+        let rows = disk_rows(&[m("/", "254:0", 100, 50, 40), m("/dev/shm", "0:24", 10, 0, 10), m("/dev/shm", "0:28", 10, 0, 10), m("/var/lib/docker", "254:0", 100, 50, 40), m("/proc", "0:21", 0, 0, 0), overlay]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].also, vec!["/var/lib/docker".to_string()]);
+        assert!((rows[0].pct - 55.555).abs() < 0.01, "{}", rows[0].pct);
+        assert_eq!(rows[0].inode_pct.map(|p| p.round()), Some(95.0));
+        assert!(storage_section(&rows).contains("inodes nearly used up"));
+    }
+
+    /// Words for uptime, cut text, and the holder of a socket no process here owns.
+    #[test]
+    fn small_words() {
+        assert_eq!(uptime_words(3600), "0 days, 1 hour");
+        assert_eq!(uptime_words(86_400 + 7200), "1 day, 2 hours");
+        assert_eq!(clip("one two three four", 9), "one two…");
+        assert_eq!(clip("short", 9), "short");
+        assert_eq!(holder("812/sshd"), "sshd");
     }
 }

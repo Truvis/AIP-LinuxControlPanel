@@ -526,8 +526,11 @@ pub fn socket_owners() -> HashMap<u64, String> {
             if let Ok(t) = fs::read_link(e.path())
                 && let Some(inode) = t.to_str().and_then(|s| s.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok())
             {
-                // The first process seen keeps the socket: one shared across a fork lists under one of them.
-                map.entry(inode).or_insert_with(|| format!("{pid}/{}", sanitize(&comm)));
+                // The first process seen keeps the socket: one shared across a fork lists under one of
+                // them. systemd (PID 1) gives way, though: with socket activation it holds the listening
+                // socket for the service it starts (ssh.socket for sshd), and the service says more.
+                let who = format!("{pid}/{}", sanitize(&comm));
+                map.entry(inode).and_modify(|e: &mut String| if e.starts_with("1/") && pid != 1 { e.clone_from(&who) }).or_insert(who);
             }
         }
     }
