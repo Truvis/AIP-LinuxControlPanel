@@ -2039,6 +2039,7 @@ impl App {
             ("?", "this help"),
             ("A", "about ctrlpanel (or click About in the header)"),
             ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
+            ("status bar", "a click on a file it names opens it (a Markdown report formatted); elsewhere copies the message. Shift+drag selects text in most terminals"),
             ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
             (",", "settings: theme, animations, the section to open at (or click Settings in the header)"),
             ("q / Ctrl-C", "quit"),
@@ -2139,6 +2140,19 @@ impl App {
             Hit::About if self.dialog.is_none() => self.open_about(),
             Hit::Settings if self.dialog.is_none() => self.open_settings(),
             Hit::Report if self.dialog.is_none() => self.open_report(),
+            // a file the status line names: open it, a report formatted
+            Hit::File(path) if self.dialog.is_none() => match file_detail(&path) {
+                Ok(d) => self.dialog = Some(d),
+                Err(e) => self.set_status(e, Level::Warn),
+            },
+            // the rest of the status line: copy the message, which stays (its paths still open)
+            Hit::CopyStatus => {
+                if let Some((s, l, _)) = self.status.clone() {
+                    let s = s.strip_prefix("copied: ").unwrap_or(&s).to_string();
+                    self.copy(s.clone());
+                    self.set_status(format!("copied: {s}"), l);
+                }
+            }
             Hit::Field(i) => {
                 if let Some(Dialog::Form { fields, focus, .. }) = &mut self.dialog
                     && i < fields.len()
@@ -2820,7 +2834,16 @@ impl App {
                     } else {
                         fg(l.color())
                     };
-                    Line::from(Span::styled(format!(" {s} "), style))
+                    // the files it names are underlined: a click opens one
+                    let mut spans = vec![Span::styled(" ", style)];
+                    let mut at = 0;
+                    for (a, b, _) in status_paths(s) {
+                        spans.push(Span::styled(s[at..a].to_string(), style));
+                        spans.push(Span::styled(s[a..b].to_string(), style.add_modifier(Modifier::UNDERLINED)));
+                        at = b;
+                    }
+                    spans.push(Span::styled(format!("{} ", &s[at..]), style));
+                    Line::from(spans)
                 }
                 None => Line::from(Span::styled(" ready ", fg(DIM))),
             }
@@ -2839,6 +2862,20 @@ impl App {
         let inner = block.inner(area);
         f.render_widget(block, area);
         f.render_widget(Paragraph::new(line).style(Style::new().bg(BG)), inner);
+        // a click on the message copies it; on a file it names, opens that (drawn last, wins)
+        if let Some((s, _, _)) = &self.status
+            && !self.filtering
+            && inner.height > 0
+        {
+            hit(Rect { height: 1, ..inner }, Hit::CopyStatus);
+            for (a, b, path) in status_paths(s) {
+                let x = inner.x + 1 + Span::raw(&s[..a]).width() as u16;
+                let w = (Span::raw(&s[a..b]).width() as u16).min((inner.x + inner.width).saturating_sub(x));
+                if w > 0 {
+                    hit(Rect { x, y: inner.y, width: w, height: 1 }, Hit::File(path));
+                }
+            }
+        }
     }
 
     /// The bottom bar: the keys that work right now (the dialog's, or the view's and the global
@@ -3402,8 +3439,24 @@ fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCod
     Dialog::Detail { title, pane, actions, links, sel: None, file, proc: None }
 }
 
+/// The files a status message names: (byte start, byte end, path) of each word that is the
+/// path of a file there now (punctuation around it left out).
+fn status_paths(s: &str) -> Vec<(usize, usize, String)> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    for word in s.split(' ') {
+        let lead = word.len() - word.trim_start_matches(['(', '"', '\'', '`']).len();
+        let core = word[lead..].trim_end_matches([')', ',', ';', ':', '.', '"', '\'', '`']);
+        if core.len() > 1 && core.starts_with('/') && std::path::Path::new(core).is_file() {
+            v.push((i + lead, i + lead + core.len(), core.to_string()));
+        }
+        i += word.len() + 1;
+    }
+    v
+}
+
 /// A popup showing a file: its size, mode, owner and age, then its text with line numbers,
-/// and the files it refers to in turn.
+/// and the files it refers to in turn. Markdown is shown formatted.
 fn file_detail(path: &str) -> Result<Dialog, String> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
@@ -3418,6 +3471,15 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
         lines.push(Line::from(Span::styled("only the first 2 MiB is shown", fg(YELLOW))));
     }
     lines.push(Line::from(""));
+    if path.to_ascii_lowercase().ends_with(".md") || path.to_ascii_lowercase().ends_with(".markdown") {
+        lines[0].spans.push(Span::styled("  Markdown, formatted (e opens the text in the editor)", fg(DIM)));
+        lines.extend(crate::md::render(&text));
+        let base = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
+        let links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+        let mut pane = TextPane::default();
+        pane.set(lines);
+        return Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()), proc: None });
+    }
     let all: Vec<&str> = text.lines().collect();
     let w = all.len().to_string().len();
     for (i, l) in all.iter().take(20_000).enumerate() {

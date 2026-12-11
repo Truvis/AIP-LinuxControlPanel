@@ -824,6 +824,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |
 | Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |
 | `→` `←` in a wide table (or Shift-wheel, or drag the bar on its bottom edge) | scroll its columns; `←` at the first column goes to the sidebar |
+| A click in the status line | on a file it names (a saved report, say): opens it, Markdown formatted; elsewhere: copies the message. Shift+drag selects text in most terminals |
 | `W` (or click Columns in the toolbar) | every column at the width of its longest value, nothing cut short (`→` brings in the ones past the edge), or fitted to the screen again; remembered |
 | In a popup: `Tab`, `Enter`, `Esc` | pick a file it refers to, open it on top, go back one level (`q` closes them all) |
 | Dashboard: `b`, `r` | reboot or power off (now or scheduled), restart what needs it |

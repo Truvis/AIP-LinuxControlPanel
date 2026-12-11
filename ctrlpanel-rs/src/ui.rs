@@ -400,6 +400,10 @@ pub enum Hit {
     Settings,
     /// The header's Report button: save a Markdown report.
     Report,
+    /// A file named in the status line: open it (Markdown formatted).
+    File(String),
+    /// The status line elsewhere: copy the message.
+    CopyStatus,
     /// The terminal panel: a click gives it the keyboard.
     Terminal,
     /// Put the cursor in this field of the open form.
