@@ -31,7 +31,7 @@ use super::{Check, Ctx, Finding};
 use crate::distro::Family;
 
 /// Findings' lists, capped like the rest of the catalog's.
-fn items(v: Vec<String>) -> Vec<String> {
+pub(super) fn items(v: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = v.iter().take(12).cloned().collect();
     if v.len() > 12 {
         out.push(format!("... and {} more", v.len() - 12));
@@ -40,7 +40,7 @@ fn items(v: Vec<String>) -> Vec<String> {
 }
 
 /// Fail on `bad`, warn on `warn`, else pass with `ok`.
-fn verdict(bad: Vec<String>, warn: Vec<String>, fail_msg: &str, warn_msg: &str, ok: &str) -> Finding {
+pub(super) fn verdict(bad: Vec<String>, warn: Vec<String>, fail_msg: &str, warn_msg: &str, ok: &str) -> Finding {
     if !bad.is_empty() {
         Finding::fail(format!("{fail_msg} ({})", bad.len())).items(items([bad, warn].concat()))
     } else if !warn.is_empty() {
@@ -834,6 +834,10 @@ pub fn refresh_hints(items: Vec<String>, managed: &[(&str, Vec<&str>)]) -> Vec<S
 /// command.
 fn limited(line: &str) -> bool {
     let opts = if line.starts_with("ssh-") || line.starts_with("ecdsa-") || line.starts_with("sk-") { "" } else { line.split_whitespace().next().unwrap_or("") };
+    // a forced command that runs from a temporary or hidden place is a backdoor, not a limit
+    if opts.split(',').filter_map(|o| o.strip_prefix("command=")).any(|c| !crate::sys::suspect::startup_signs(c.trim_matches('"')).is_empty()) {
+        return false;
+    }
     opts.split(',').any(|o| o == "restrict" || o.starts_with("command="))
 }
 

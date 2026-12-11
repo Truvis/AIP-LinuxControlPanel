@@ -459,7 +459,7 @@ fn hex_ip(h: &str) -> String {
 }
 
 /// "ADDR:PORT" in hex to a printable endpoint, and the port (printed as ordinary hex).
-fn endpoint(s: &str, v6: bool) -> (String, u16) {
+pub(crate) fn endpoint(s: &str, v6: bool) -> (String, u16) {
     let (ip, port) = s.split_once(':').unwrap_or((s, "0"));
     let port = u16::from_str_radix(port, 16).unwrap_or(0);
     let ip = hex_ip(ip);

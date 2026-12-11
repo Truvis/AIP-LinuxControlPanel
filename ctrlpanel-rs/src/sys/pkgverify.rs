@@ -100,6 +100,61 @@ pub fn pam_targets(ctx: &Ctx) -> Vec<(String, String)> {
     v
 }
 
+/// Path -> the package that installed it, read from the package database itself: dpkg's
+/// info/*.list files, rpm's file lists (one `rpm -qa`), pacman's local/*/files. None when there
+/// is no database to read (another family, or none installed).
+pub fn owner_db(ctx: &Ctx) -> Option<std::collections::HashMap<String, String>> {
+    let mut m = std::collections::HashMap::new();
+    let read = |p: &str| std::fs::read_to_string(ctx.root.p(p)).ok();
+    match ctx.family {
+        Family::Debian => {
+            for n in ctx.list("/var/lib/dpkg/info").into_iter().filter(|n| n.ends_with(".list")) {
+                // pkg.list, or pkg:arch.list for multi-arch packages
+                let pkg = n.trim_end_matches(".list").split(':').next().unwrap_or("").to_string();
+                for l in read(&format!("/var/lib/dpkg/info/{n}")).unwrap_or_default().lines() {
+                    if l.starts_with('/') && l.len() > 1 {
+                        m.entry(l.to_string()).or_insert_with(|| pkg.clone());
+                    }
+                }
+            }
+        }
+        Family::Rhel => {
+            if !ctx.have("rpm") {
+                return None;
+            }
+            // %{=NAME}: the package's name repeated for each of its files (a plain %{NAME} in the
+            // iterator is refused: "array iterator used with different sized arrays")
+            let o = ctx.cmd(&["rpm", "-qa", "--qf", "[%{FILENAMES}\t%{=NAME}\n]"]);
+            if !o.ok() {
+                return None;
+            }
+            for l in o.out.lines() {
+                if let Some((f, p)) = l.split_once('\t') {
+                    m.entry(f.to_string()).or_insert_with(|| p.to_string());
+                }
+            }
+        }
+        Family::Arch => {
+            for d in ctx.list("/var/lib/pacman/local") {
+                let desc = read(&format!("/var/lib/pacman/local/{d}/desc")).unwrap_or_default();
+                let mut lines = desc.lines();
+                let Some(pkg) = lines.by_ref().skip_while(|l| *l != "%NAME%").nth(1).map(str::to_string) else { continue };
+                let mut on = false;
+                for l in read(&format!("/var/lib/pacman/local/{d}/files")).unwrap_or_default().lines() {
+                    if l.starts_with('%') {
+                        on = l == "%FILES%";
+                    } else if on && !l.is_empty() {
+                        m.entry(format!("/{}", l.trim_end_matches('/'))).or_insert_with(|| pkg.clone());
+                    }
+                }
+            }
+        }
+        Family::Other => return None,
+    }
+    // a database that doesn't know ls was misread: better no answer than every file unowned
+    ["/usr/bin/ls", "/bin/ls"].iter().any(|p| m.contains_key(*p)).then_some(m)
+}
+
 /// The path, and the same without /usr where Debian's database may still name it so.
 pub fn aliases(p: &str) -> Vec<String> {
     let mut v = vec![p.to_string()];
@@ -279,6 +334,29 @@ pub fn verify(ctx: &Ctx) -> (Vec<Hit>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner database from dpkg's lists (multi-arch names too) and from rpm's output, and
+    /// none when what was read doesn't know ls (a misread database must not make every file
+    /// look unowned).
+    #[test]
+    fn owner_databases() {
+        use crate::fsys::Root;
+        use crate::security::Ctx;
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-owners-{}", std::process::id()));
+        let root = Root(dir.clone());
+        root.write_atomic("/var/lib/dpkg/info/coreutils.list", b"/.\n/usr\n/usr/bin\n/usr/bin/ls\n", 0o644, None).unwrap();
+        root.write_atomic("/var/lib/dpkg/info/libpam-modules:amd64.list", b"/usr/lib/x86_64-linux-gnu/security/pam_unix.so\n", 0o644, None).unwrap();
+        let deb = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let db = owner_db(&deb).unwrap();
+        assert_eq!(db["/usr/lib/x86_64-linux-gnu/security/pam_unix.so"], "libpam-modules");
+        assert_eq!(deb.owner("/bin/ls"), Some(Some("coreutils".into())), "merged /usr: /bin/ls is /usr/bin/ls");
+        assert_eq!(deb.owner("/usr/bin/cpck"), Some(None));
+        let rpm = |out: &str, code: i32| owner_db(&Ctx::fake(Root(dir.join("none")), Family::Rhel, &[("rpm -qa --qf [%{FILENAMES}\t%{=NAME}\n]", code, out)]));
+        assert_eq!(rpm("/usr/bin/ls\tcoreutils\n/usr/lib64/security/pam_rootok.so\tpam\n", 0).unwrap()["/usr/lib64/security/pam_rootok.so"], "pam");
+        assert!(rpm("/usr/bin/true\tcoreutils\n", 0).is_none(), "doesn't know ls: misread");
+        assert!(rpm("/usr/bin/ls\tcoreutils\n", 1).is_none(), "rpm failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// PAM rules with bracketed controls, includes, comments and optional (-) types.
     #[test]

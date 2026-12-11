@@ -1270,6 +1270,12 @@ pub struct FsScan {
     pub suid: Vec<String>,
     /// Setgid programs.
     pub sgid: Vec<String>,
+    /// System commands, libraries and their directories that someone other than root could
+    /// change: path and why (group- or world-writable, owned by a regular user).
+    pub sysbin: Vec<(String, String)>,
+    /// Executables with file capabilities: path, the permitted set (bit n is capability n), and
+    /// whether they take effect at exec (the effective flag).
+    pub caps: Vec<(String, u64, bool)>,
     /// Directory entries looked at.
     pub scanned: usize,
     /// The budget ran out, so the lists are partial.
@@ -1310,9 +1316,11 @@ fn scan(ctx: &Ctx) -> FsScan {
         }
     }
     let mut r = FsScan::default();
+    let uid_min = ctx.uid_min();
     let mut stack = vec!["/".to_string()];
     'walk: while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(ctx.root.p(&dir)) else { continue };
+        let top = dir == "/";
         for e in rd.flatten() {
             r.scanned += 1;
             if r.scanned > SCAN_BUDGET {
@@ -1330,6 +1338,19 @@ fn scan(ctx: &Ctx) -> FsScan {
                 continue;
             }
             let mode = md.permissions().mode();
+            if SYS_TREES.iter().any(|t| path == *t || path.starts_with(&format!("{t}/"))) {
+                let mut why = Vec::new();
+                // a directory with the sticky bit protects its files from other writers
+                if mode & 0o022 != 0 && !(md.is_dir() && mode & 0o1000 != 0) {
+                    why.push(if mode & 0o002 != 0 { "world-writable" } else { "group-writable" }.to_string());
+                }
+                if md.uid() >= uid_min && md.uid() != 65534 {
+                    why.push(format!("owned by uid {}", md.uid()));
+                }
+                if !why.is_empty() {
+                    r.sysbin.push((path.clone(), format!("{}, mode {:04o}", why.join(", "), mode & 0o7777)));
+                }
+            }
             if md.is_dir() {
                 // World-writable without the sticky bit: anyone can delete or rename anyone's files in it.
                 if mode & 0o002 != 0 && mode & 0o1000 == 0 {
@@ -1344,15 +1365,77 @@ fn scan(ctx: &Ctx) -> FsScan {
                     r.suid.push(path.clone());
                 }
                 if mode & 0o2000 != 0 {
-                    r.sgid.push(path);
+                    r.sgid.push(path.clone());
+                }
+                if mode & 0o111 != 0
+                    && let Some((set, eff)) = file_caps(&ctx.root.p(&path))
+                {
+                    r.caps.push((path, set, eff));
                 }
             }
+        }
+        if top {
+            // the system trees first (the stack pops from the end), so a budget that runs out
+            // leaves out homes and data, not the commands and libraries
+            const FIRST: [&str; 9] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/boot", "/opt"];
+            stack.sort_by_key(|p| FIRST.iter().position(|f| f == p).map_or(0, |i| FIRST.len() - i));
         }
     }
     for v in [&mut r.ww_files, &mut r.ww_dirs, &mut r.suid, &mut r.sgid] {
         v.sort();
     }
+    r.sysbin.sort();
+    r.caps.sort();
     r
+}
+
+/// The trees of system commands and libraries (the STIG's binary and library directories):
+/// what root runs and loads.
+const SYS_TREES: [&str; 13] = ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/libexec", "/usr/local/bin", "/usr/local/sbin", "/lib", "/lib32", "/lib64", "/usr/lib", "/usr/lib32", "/usr/lib64"];
+
+/// A file's capabilities (the security.capability attribute, which `setcap` writes): the
+/// permitted set and the effective flag. None when it has none.
+fn file_caps(path: &std::path::Path) -> Option<(u64, bool)> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let name = c"security.capability";
+    let mut buf = [0u8; 32];
+    // SAFETY: both names are NUL-terminated and buf is writable for its length; lgetxattr writes
+    // at most that many bytes and returns how many, or -1.
+    let n = unsafe { libc::lgetxattr(p.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    decode_caps(&buf[..n as usize])
+}
+
+/// struct vfs_cap_data (include/uapi/linux/capability.h): a little-endian magic word whose top
+/// byte is the revision (1: one 32-bit set; 2 and 3: two, 3 adding a root uid) and whose bit 0
+/// is the effective flag, then permitted and inheritable words for each 32 capabilities.
+pub fn decode_caps(raw: &[u8]) -> Option<(u64, bool)> {
+    let word = |i: usize| raw.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
+    let magic = word(0)?;
+    let lo = word(4)?;
+    let set = match magic & 0xFF00_0000 {
+        0x0100_0000 => lo,
+        0x0200_0000 | 0x0300_0000 => lo | (word(12)? << 32),
+        _ => return None,
+    };
+    Some((set, magic & 1 == 1))
+}
+
+/// Capability names by number (include/uapi/linux/capability.h, Linux 6.12).
+pub const CAP_NAMES: [&str; 41] = [
+    "chown", "dac_override", "dac_read_search", "fowner", "fsetid", "kill", "setgid", "setuid", "setpcap", "linux_immutable",
+    "net_bind_service", "net_broadcast", "net_admin", "net_raw", "ipc_lock", "ipc_owner", "sys_module", "sys_rawio", "sys_chroot",
+    "sys_ptrace", "sys_pacct", "sys_admin", "sys_boot", "sys_nice", "sys_resource", "sys_time", "sys_tty_config", "mknod", "lease",
+    "audit_write", "audit_control", "setfcap", "mac_override", "mac_admin", "syslog", "wake_alarm", "block_suspend", "audit_read",
+    "perfmon", "bpf", "checkpoint_restore",
+];
+
+/// A capability set as `getcap` writes it: cap_net_raw,cap_setuid.
+pub fn cap_list(set: u64) -> String {
+    (0..64).filter(|b| set & (1 << b) != 0).map(|b| CAP_NAMES.get(b).map_or(format!("cap_{b}"), |n| format!("cap_{n}"))).collect::<Vec<_>>().join(",")
 }
 
 /// The first KEEP items, then a line saying how many more there are.

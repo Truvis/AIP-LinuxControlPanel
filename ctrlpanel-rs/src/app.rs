@@ -2629,10 +2629,8 @@ impl App {
             Span::styled(format!("  {}", sanitize(&host)), bold(FG)),
             Span::styled(format!("  {}", self.sh.distro.name), fg(MUTED)),
         ];
-        if let Some(note) = fam.test_note() {
-            spans.push(Span::styled(format!(" ({}: {note})", fam.label()), fg(YELLOW)));
-        }
-        spans.push(Span::styled(format!("  {kernel}  up {up}"), fg(MUTED)));
+        let note = fam.test_note().map(|note| Span::styled(format!(" ({}: {note})", fam.label()), fg(YELLOW)));
+        let tail = Span::styled(format!("  {kernel}  up {up}"), fg(MUTED));
         let right = vec![
             Span::styled(REPORT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
             Span::raw(" "),
@@ -2645,7 +2643,16 @@ impl App {
             Span::styled(format!(" {} ", local_time()), fg(MUTED)),
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
-        let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
+        // two columns between the two sides, so the kernel version never runs into Report
+        let [l, _, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(2), Constraint::Length(rw)]).areas(area);
+        // short of room, the family note goes first (the kernel and uptime say more)
+        let width = |v: &[Span]| v.iter().map(|s| s.width()).sum::<usize>();
+        if let Some(n) = note
+            && width(&spans) + n.width() + tail.width() <= l.width as usize
+        {
+            spans.push(n);
+        }
+        spans.push(tail);
         // The Report, Settings and About labels are the first things on the right.
         let rw0 = REPORT_LABEL.chars().count() as u16;
         let sw = SETTINGS_LABEL.chars().count() as u16;
