@@ -7,6 +7,12 @@
 # `print -l $fpath`). Then run compinit again, or start a new shell.
 # `ctrlpanel completions zsh` prints this file.
 
+# ctrlpanel's own output, quietly: nothing when it fails (no root, no systemd). The lists of
+# apps, their files and kernel modules below read it.
+_ctrlpanel_run() {
+  _call_program ctrlpanel ctrlpanel "$@" 2>/dev/null
+}
+
 # ctrlpanel's own listings, quietly: nothing when they fail (no root, no systemd).
 # Ids printed as "  id X" lines, up to a section header that starts with $1 (if given).
 # _call_program runs the command through the "command" style for its tag, if one is set, so a
@@ -223,9 +229,7 @@ _ctrlpanel() {
         manpage) ret=0 ;;
         startup) _ctrlpanel_startup && ret=0 ;;
         apps)
-          # CURRENT 3 is the word after the subcommand. _ctrlpanel_run is defined only in the bash script,
-          # not here, so this list, the file list below and the module list further down fail with
-          # "command not found" and offer nothing.
+          # CURRENT 3 is the word after the subcommand.
           if (( CURRENT == 3 )) && [[ $words[2] == (show|check|edit|reload) ]]; then
             local -a ids=(${(f)"$(_ctrlpanel_run apps | awk '{ print $1 }')"})
             _wanted apps expl 'app' compadd -a ids && ret=0
@@ -298,7 +302,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
             _values 'option' tcp udp any from && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"fail2ban's bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
           fi
           ;;
         net)
