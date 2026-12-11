@@ -56,6 +56,8 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Fedora 41 + NetworkManager 1.50; Ubuntu 22.04 + netplan.io, network-manager 1.36; Debian 12 + ifupdown; Debian 12 + ifupdown2 (booted Docker containers) | `e2e-net6.sh` (IPv6: auto, static, off, through each tool) | 14; 14, 15, 12; 16; 16 (on a kernel without IPv6: 10 address checks skipped) |
 | Debian 12 (SSSD 2.8.2), Ubuntu 22.04 (SSSD 2.6.3), Fedora 41 (SSSD 2.11.1, authselect 1.5) clients and an OpenLDAP 2.5.13 server (Debian 12) with TLS from a test CA, on their own Docker network (booted containers) | `e2e-ldap.sh` (join not kept: rolled back, packages too; join kept: sssd.conf root's only, sssd active, getent and id, `ldap lookup`, `ldap`, acct-ldap-tls passing, a password login through PAM (su from an unprivileged account, the password typed at its prompt) with the home directory made at that login, a wrong password refused, the same domain refused; leave not kept, then kept; a domain without TLS: lookups, logins refused, the check failing; ldaps: lookups and a login; refusals), `ldap_ui.py` (Users › Directory on Debian: a base that isn't a DN refused in the form, the preview, kept, the tab's domain, `l`, `c`, `x`) | 32; 32; 32; 11 |
 | Debian 12 nocloud (kernel 6.1, systemd 252; nbd-client and nbd-server 3.24, open-iscsi 2.1.8, tgt 1.0.85 from .debs) and Fedora 44 Cloud (kernel 6.19, systemd 259, SELinux enforcing; nbd 3.27.1, iscsi-initiator-utils 6.2.1.11, scsi-target-utils 1.0.98 from a local repository) in QEMU, each with `netdisk-servers.sh`'s NBD server and iSCSI target on loopback | `e2e-netdisk.sh before` (an unknown export refused and rolled back; connected: /dev/nbd0's size, nbdtab, wanted at boot with its drop-in, the module at boot; a file system on it; disconnecting while mounted refused; boot off and on; discovery that saves nothing; the login with the boot unit turned off first, which it turns back on: the disk, node.startup; a file system; logging out while mounted refused; refusals), a reboot, `e2e-netdisk.sh after` (both back with their data, on Debian after nbd-client's first tries at boot were refused: the drop-in's retries; then disconnected and logged out, nothing left), `netdisk_ui.py` (Storage › Network disks: a port of 0 refused in the form, the previews, connect, boot off, disconnect, the portal's targets, log in, log out) | 29 + 7, 15; 29 + 7, 15 (no SELinux denials) |
+| Ubuntu 22.04, 24.04, 26.04; Debian 12, 13; AlmaLinux 8.10, 9.9, 10.3; Fedora 44; Arch (Docker containers with python3, sshd, setcap, cron and systemd's units installed), and a Fedora 44 VM (kernel 6.19, SELinux enforcing, auditd) | `e2e-persist.sh` (the 18 checks of the second pass as found on a stock system, then an inert stand-in for each: a PAM module no package installed and pam_permit as sufficient in a login stack, a udev rule running from a hidden /tmp directory, a unit running a /usr/bin program no package installed and a drop-in from /dev/shm, a cron line piping a download to a shell, history linked to /dev/null and unset in profile.d, cap_setuid on a copy of python, a group-writable command (fixed, mode restored), a 0755 home and a 0666 .bashrc (fixed), the shadow group with a member, opasswd 0644 (fixed), /etc/shells 0666, no inactivity lock (fixed: INACTIVE=35), an SSH key on a no-login account with a forced command from /tmp; on the VM, io_uring fixed and rolled back, a pending reboot, the audit lock fixed, then after a reboot locked and rolled back, then after another reboot unlocked); Postfix as an Internet Site in the booted Ubuntu 24.04 container (svc-mta-local failing, fixed to loopback-only, rolled back); the audit in 13 stock images (the Ubuntus, Debians, AlmaLinux 8 to 10, Rocky 8, Fedora 44, CentOS Stream 9, Arch, Red Hat's UBI 9) for false positives | 45 each (Debian family), 42 each (RHEL family, Arch: no shadow group); VM 52, then 5 and 2 after the reboots, no SELinux denials; Postfix 3 of 3; in the stock images nothing but the expected: acct-inactive everywhere (no distribution sets INACTIVE), Debian 12 on LTS, Fedora 44 and Ubuntu 22.04 within 180 days of their end, CentOS Stream with no end date |
+| Ubuntu 22.04, 24.04, 26.04; Debian 12, 13; AlmaLinux 8, 9, 10; Fedora 44; Arch (bare Docker images, nothing installed) | `packaging/bootstrap.sh` (the Quick start line): install what's missing, rustup, clone, `cargo build --release --locked`, `install.sh`; then `ctrlpanel --version` and `ctrlpanel audit --json`. As root, except Ubuntu 24.04 as a user with sudo (rustup and the build in the user's home, nothing in /root) and AlmaLinux 9 with `--user`; Debian 12 run a second time (an upgrade); the line itself through curl on the host and through wget on a Debian 12 without curl | 11 of 11 |
 | AlmaLinux 9.9, systemd 252 | `e2e-alma.sh`, `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` (the RPM database) | 55, 28, 22, 6 |
 | AlmaLinux 10.3, systemd 257 | `e2e-alma.sh` (no su in the image: the PAM checks are skipped), `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` | 50, 28, 22, 6 |
 | Debian 12, Debian 13, Fedora 45, no systemd | not booted: `cli_matrix.py` and `tui_fuzz.py --wrap` from the host, `e2e-deploy.sh` with `--as-pid2` | 105 each |
@@ -423,9 +425,26 @@ behind a TLS-inspecting proxy, install its CA in the guest first).
 
 ## Screenshots
 
-`echo 'python3 /work/capture.py' > work-stonking/queue/cap.sh` (it adds demo startup entries,
-two Docker containers and a GRUB menu, and removes them afterwards), then on the host
-`python3 tests/e2e/render.py work-stonking/shots screenshots` (needs pyte and rsvg-convert).
+The screens in `screenshots/` come from `capture.py`, a tour of every section and tab with the
+dialogs and previews worth showing (each declined), in a booted Ubuntu 24.04 container
+(privileged, cgroup2 mounted, systemd as PID 1, hostname web01) with nginx, sshd, cron, ufw,
+chrony, autofs, restic, mdadm, btrfs-progs, lvm2 and flatpak installed:
+
+```bash
+mkdir -p work-cap/shots && cp target/release/ctrlpanel tests/e2e/capture.py work-cap/
+docker run -d --name cap2404 --hostname web01 --privileged -v "$PWD/work-cap:/work" ubuntu:24.04 \
+  sh -c 'apt-get update && apt-get install -y systemd systemd-sysv python3 openssh-server nginx cron ufw chrony autofs restic mdadm btrfs-progs lvm2 flatpak; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
+docker exec cap2404 python3 /work/capture.py --setup      # demo accounts, keys, jobs, maps, rules, logins
+docker exec cap2404 python3 /work/capture.py              # about 5 minutes
+python3 tests/e2e/render.py work-cap/shots screenshots     # needs pyte and rsvg-convert
+```
+
+A container without IPv6 needs nginx's `listen [::]:80` taken out, and auditd can't run in one
+(disable it); the automount daemon needs the host kernel's autofs (the maps show either way).
+RAID, Btrfs and Network disks come from a Fedora 44 VM (`qemu_vm.py`, two blank disks) with a
+RAID 1 array mounted, its btrfs root with a read-only snapshot, and `netdisk-servers.sh`'s NBD
+export and iSCSI target connected: `python3 /work/capture.py /work/ctrlpanel /work/shots-vm
+--only storage-vm`, rendered the same way.
 
 The network, firewall, hardening and audit screens (`screenshots/hardening/`) come from
 `capture_hardening.py` in Ubuntu 24.04, booted with a network link instead of

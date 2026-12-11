@@ -3,44 +3,94 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-"""Drive the TUI in a pseudo-terminal inside the container and save the raw output stream
-at each checkpoint (the host replays it through a terminal emulator to render images).
-Run in the Ubuntu 26.10 container after setup-guests.sh, so the VMs & containers view has
-guests to show."""
+"""A tour of the TUI for the README's screenshots: every section and every tab, plus the dialogs
+and previews worth showing. It drives ctrlpanel in a pseudo-terminal and saves the raw output
+stream at each checkpoint; render.py replays the streams through a terminal emulator into SVG,
+PNG and text on the host.
+
+Run as root in a booted test container or VM (systemd as PID 1) after `--setup` has added the
+demo data:
+
+  python3 capture.py --setup            # demo users, keys, cron and backup jobs, maps, rules
+  python3 capture.py [CTRLPANEL] [OUT]  # the tour (defaults /work/ctrlpanel, /work/shots)
+  python3 capture.py --only storage-vm  # the kernel-backed Storage tabs only, for a VM
+
+Nothing the tour previews is applied: every preview is declined with n."""
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 
 # The terminal size; render.py replays the captures at the same size.
 COLS, ROWS = 150, 44
-# /work is the folder the host binds into the container (systemd-nspawn --bind), so the captures
-# land on the host, where render.py turns them into images.
-OUT = "/work/shots"
-# What a terminal sends for these keys: the arrows as CSI sequences, Enter as a carriage return.
-# crossterm reads a lone ESC as the Esc key only when nothing follows it in the same read (ESC
-# and then a character is Alt+character), one reason every key below is followed by a pause.
-DOWN, UP, ENTER, ESC, TAB = "\x1b[B", "\x1b[A", "\r", "\x1b", "\t"
-# Right steps to the next tab of a section (Left to the previous one).
-RIGHT = "\x1b[C"
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+BIN = args[0] if args else "/work/ctrlpanel"
+OUT = args[1] if len(args) > 1 else "/work/shots"
+ONLY = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
+# What a terminal sends for these keys: the arrows as CSI sequences, Enter as a carriage return,
+# Shift+Tab as CSI Z. crossterm reads a lone ESC as the Esc key only when nothing follows it in
+# the same read (ESC and then a character is Alt+character), one reason every key below is
+# followed by a pause.
+DOWN, UP, ENTER, ESC, BACKTAB = "\x1b[B", "\x1b[A", "\r", "\x1b", "\x1b[Z"
 
-# pty.fork(): the child gets a new pseudo-terminal as its controlling terminal, stdin, stdout and
-# stderr; the parent gets fd, the master end, to type into and to read the screen from.
+# The demo data: what a small web server might have. Two accounts (alice an admin with an SSH
+# key, bob with one sudo rule), crontab lines, a restic backup job on a timer that has run once,
+# an autofs map, an NFS line in fstab (noauto), ufw on with three rules, and failed SSH logins
+# made for real against this machine's sshd (invalid users over loopback, refused). Addresses and
+# names are documentation ones (RFC 2606, RFC 5737).
+SETUP = r"""
+set -u
+id alice >/dev/null 2>&1 || useradd -m -s /bin/bash -c 'Alice (ops)' -G sudo alice
+id bob >/dev/null 2>&1 || useradd -m -s /bin/bash -c 'Bob (web)' bob
+echo 'alice:capture-only-1' | chpasswd
+[ -e /root/.ssh/id_ed25519 ] || { mkdir -p /root/.ssh; ssh-keygen -q -t ed25519 -N '' -C root@web01 -f /root/.ssh/id_ed25519; }
+install -d -m 700 -o alice -g alice /home/alice/.ssh
+cp /root/.ssh/id_ed25519.pub /home/alice/.ssh/authorized_keys
+ssh-keygen -q -t ed25519 -N '' -C alice@laptop -f /tmp/alice-laptop && cat /tmp/alice-laptop.pub >> /home/alice/.ssh/authorized_keys
+chown alice:alice /home/alice/.ssh/authorized_keys; chmod 600 /home/alice/.ssh/authorized_keys
+echo 'bob ALL=(root) /usr/bin/systemctl reload nginx' > /etc/sudoers.d/bob-nginx; chmod 440 /etc/sudoers.d/bob-nginx
+printf '@reboot /usr/local/bin/warm-cache\n30 2 * * * /usr/local/bin/report --nightly\n' | crontab -u alice -
+mkdir -p /etc/xdg/autostart /usr/lib/modules-load.d /srv/backup
+printf '[Desktop Entry]\nType=Application\nName=Backup notifier\nExec=/usr/bin/true --tray\nOnlyShowIn=GNOME;KDE;\n' > /etc/xdg/autostart/zz-demo-notifier.desktop
+printf 'br_netfilter\noverlay\n' > /etc/modules-load.d/zz-demo-containers.conf
+# restic: a repository, a password file, a service and a daily timer; one run so it has a result
+[ -e /root/.restic-pass ] || { head -c 24 /dev/urandom | base64 > /root/.restic-pass; chmod 600 /root/.restic-pass; }
+[ -e /srv/backup/repo/config ] || restic -q -r /srv/backup/repo --password-file /root/.restic-pass init
+printf '[Unit]\nDescription=Back up /etc and /home with restic\n[Service]\nType=oneshot\nExecStart=/usr/bin/restic -r /srv/backup/repo --password-file /root/.restic-pass backup /etc /home\n' > /etc/systemd/system/restic-backup.service
+printf '[Unit]\nDescription=Daily restic backup\n[Timer]\nOnCalendar=*-*-* 01:30\nPersistent=true\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/restic-backup.timer
+systemctl daemon-reload; systemctl enable -q --now restic-backup.timer; systemctl start restic-backup.service
+# autofs: an indirect map (the daemon needs the kernel's autofs, which a container may lack)
+mkdir -p /etc/auto.master.d
+echo '/data /etc/auto.data --timeout=300' > /etc/auto.master.d/data.autofs
+echo 'projects -fstype=nfs4,rw files.example.net:/export/projects' > /etc/auto.data
+grep -q files.example.net /etc/fstab || echo 'files.example.net:/export/media /mnt/media nfs4 _netdev,noauto 0 0' >> /etc/fstab
+ufw allow 22/tcp >/dev/null; ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw --force enable >/dev/null
+# failed SSH logins, for real: invalid users, refused
+for u in admin oracle test ubuntu admin; do ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 "$u@127.0.0.1" true 2>/dev/null; done
+# a real login, with a terminal, so last has it
+ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=no alice@127.0.0.1 exit >/dev/null 2>&1
+echo setup done
+"""
+
+if "--setup" in sys.argv:
+    sys.exit(subprocess.run(["bash", "-c", SETUP]).returncode)
+
+os.makedirs(OUT, exist_ok=True)
+# pty.fork(): the child gets a new pseudo-terminal as its controlling terminal; the parent gets
+# fd, the master end, to type into and to read the screen from.
 pid, fd = pty.fork()
 if pid == 0:
-    # the environment of a 256-colour, truecolor terminal with a UTF-8 locale, as on a desktop
-    os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8")
-    os.execv("/work/ctrlpanel", ["ctrlpanel"])
-# Set the window size on the master: struct winsize is rows, columns and two pixel sizes left at
-# 0 (tty_ioctl(4)). If ctrlpanel has started already, the change sends it SIGWINCH and its next
-# draw uses the new size.
+    # a 256-colour, truecolor terminal with a UTF-8 locale, as on a desktop; the Night theme and no
+    # animations, so the screens don't depend on the time of day or catch a frame mid-way
+    os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", CTRLPANEL_THEME="Night", CTRLPANEL_MOTION="off")
+    os.execv(BIN, [BIN])
+# struct winsize: rows, columns and two pixel sizes left at 0 (tty_ioctl(4)).
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-# Everything ctrlpanel has written since it started. Each shot saves all of it: replaying from
-# the very start rebuilds the screen exactly, which a slice from the middle couldn't (it would
-# lack the state the earlier output set up).
+# Everything ctrlpanel has written since it started. Each shot saves all of it: replaying from the
+# very start rebuilds the screen exactly, which a slice from the middle couldn't.
 buf = bytearray()
 
-# Read what ctrlpanel writes for SECS seconds into buf; select() wakes as soon as there is
-# output, or after 50 ms. An OSError or an empty read means ctrlpanel has gone (on Linux, reading
-# the master gives EIO once the other side is closed).
+
 def pump(secs):
+    """Read what ctrlpanel writes for SECS seconds. An OSError or an empty read means it has gone
+    (reading the master gives EIO once the other side is closed)."""
     end = time.time() + secs
     while time.time() < end:
         r, _, _ = select.select([fd], [], [], 0.05)
@@ -53,128 +103,164 @@ def pump(secs):
                 return
             buf.extend(data)
 
-# Type S (one key or an escape sequence) and give ctrlpanel WAIT seconds to act and redraw.
+
 def key(s, wait=0.6):
+    """Type S (one key or an escape sequence) and give ctrlpanel WAIT seconds to act and redraw."""
     os.write(fd, s.encode())
     pump(wait)
 
-# Save the stream so far as OUT/NAME.raw, after another 0.4 s for the last redraw to arrive.
+
+def find(text):
+    """Filter the current table to TEXT and keep the filter (Enter ends typing)."""
+    key("/")
+    for c in text:
+        key(c, 0.12)
+    key(ENTER, 0.8)
+
+
 def shot(name):
+    """Save the stream so far as OUT/NAME.raw, after 0.4 s more for the last redraw."""
     pump(0.4)
     with open(f"{OUT}/{name}.raw", "wb") as f:
         f.write(buf)
     print("shot", name, len(buf), flush=True)
 
-# A few startup entries so the Startup screens have something to show (removed at the end).
-# DEMO makes an XDG autostart entry, /etc/rc.local, a modules-load.d file in /etc (an admin's)
-# and one in /usr/lib (a package's), two crontab lines for alice (@reboot and nightly), a GRUB
-# settings file (the real one copied aside first) and a grub.cfg with a submenu for the Boot
-# page, and two Docker containers from the image setup-guests.sh imports: one Docker starts again
-# when it starts (unless-stopped), one it leaves alone (no). The backslashes are doubled because
-# Python turns \\n into \n, which printf then turns into a newline.
-DEMO = """
-mkdir -p /etc/xdg/autostart /usr/lib/modules-load.d
-printf '[Desktop Entry]\\nType=Application\\nName=Backup notifier\\nExec=/usr/bin/true --tray\\nOnlyShowIn=GNOME;KDE;\\n' > /etc/xdg/autostart/zz-demo-notifier.desktop
-printf '#!/bin/sh\\n/usr/local/bin/fan-curve --quiet\\nexit 0\\n' > /etc/rc.local; chmod 755 /etc/rc.local
-printf 'br_netfilter\\noverlay\\n' > /etc/modules-load.d/zz-demo-containers.conf
-echo vhost_net > /usr/lib/modules-load.d/zz-demo-vendor.conf
-printf '@reboot /usr/local/bin/warm-cache\\n30 2 * * * /usr/local/bin/backup --nightly\\n' | crontab -u alice -
-cp -a /etc/default/grub /tmp/grub.capture.bak 2>/dev/null; printf 'GRUB_DEFAULT=0\\nGRUB_TIMEOUT=5\\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\\nGRUB_CMDLINE_LINUX=""\\n' > /etc/default/grub
-mkdir -p /boot/grub; printf "menuentry 'Ubuntu' \\$menuentry_id_option 'gnulinux-simple-1234' {\\n}\\nsubmenu 'Advanced options for Ubuntu' \\$menuentry_id_option 'gnulinux-advanced-1234' {\\n\\tmenuentry 'Ubuntu, with Linux 6.17.0-5-generic' \\$menuentry_id_option 'gnulinux-6.17.0-5-generic-advanced-1234' {\\n\\t}\\n}\\n" > /boot/grub/grub.cfg
-docker run -d --name web --network none --restart=unless-stopped local/sleep:2 /usr/bin/sleep infinity >/dev/null 2>&1
-docker run -d --name builder --network none --restart=no local/sleep:2 /usr/bin/sleep infinity >/dev/null 2>&1
-"""
-# UNDO deletes what DEMO made and puts /etc/default/grub back from the copy. It takes it that the
-# container had no rc.local, grub.cfg or crontab for alice of its own: those are deleted, not
-# restored.
-UNDO = """
-rm -f /etc/xdg/autostart/zz-demo-notifier.desktop /etc/rc.local /etc/modules-load.d/zz-demo-containers.conf /usr/lib/modules-load.d/zz-demo-vendor.conf
-crontab -u alice -r
-rm -f /boot/grub/grub.cfg; docker rm -f web builder >/dev/null 2>&1
-[ -e /tmp/grub.capture.bak ] && cp -a /tmp/grub.capture.bak /etc/default/grub
-"""
-# Not checked: a line that fails (say Docker isn't running) only leaves a screen emptier.
-subprocess.run(["bash", "-c", DEMO])
 
-# sha256sum reads the endless /dev/zero, keeping one CPU busy until timeout ends it after 14 s;
-# nothing waits for it.
-subprocess.Popen(["timeout", "14", "sha256sum", "/dev/zero"])  # some CPU activity for the graphs
-pump(10)                     # dashboard: let CPU history build up
+def tabs(section, first_wait, names, waits=None):
+    """Open SECTION (its key), then shoot each tab in turn: v steps to the next one. NAMES are the
+    shot names, one per tab; WAITS how long each tab gets to load (1.5 s by default)."""
+    key(section, first_wait)
+    for i, n in enumerate(names):
+        if i:
+            key("v", (waits or {}).get(n, 1.5))
+        if n:
+            shot(n)
+    # round to the first tab again
+    key("v", 0.8)
+
+
+pump(8)  # the first screen, the startup security scan, and apps discovery
+if ONLY == "storage-vm":
+    # Storage's kernel-backed tabs (RAID, Btrfs, Network disks), in a VM with them set up
+    key("7", 3)
+    for _ in range(7):
+        key("v", 1.2)
+    shot("14h-storage-raid")
+    key("v", 2); shot("14i-storage-btrfs")
+    key("v", 2)
+    key("v", 2); shot("14k-storage-network-disks")
+    key("q", 1)
+    sys.exit(0)
+
+# CPU activity for the graphs: sha256sum reads /dev/zero until timeout ends it
+subprocess.Popen(["timeout", "14", "sha256sum", "/dev/zero"])
+pump(9)
 shot("01-dashboard")
-# The number keys switch sections: 1-9, then 0 (Security), - (Kernel) and = (Clean-up). Each
-# wait leaves time for the section's first load.
-key("2", 3.5); shot("02-processes")
-# / starts the filter and each key typed narrows the list (one key at a time, as a person types).
-# The first Enter ends filtering and keeps the filter; the second opens the selected row, here
-# the process's internals.
-key("/"); [key(c, 0.15) for c in "journald"]; key(ENTER, 0.8); key(ENTER, 1.5); shot("03-process-internals")
-# Esc closes the dialog; the second Esc clears the filter.
+
+# Processes: the list, a process's internals (Enter on journald), its tree, disk I/O
+key("2", 3); shot("02-processes")
+find("journald"); key(ENTER, 1.5); shot("03-process-internals")
 key(ESC); key(ESC, 0.5)
-key("3", 6); shot("04-services")
-key("/"); [key(c, 0.15) for c in "ssh.service"]; key(ENTER, 0.8); key(ENTER, 3); shot("05-service-details")
+key("v", 1.5); shot("02b-processes-tree")
+key("v", 2.5); shot("02c-processes-disk-io")
+key("v", 0.8)
+
+# Services (the sandboxing scores take a while), a service's details, timers, sockets
+key("3", 7); shot("04-services")
+find("nginx.service"); key(ENTER, 3); shot("05-service-details")
 key(ESC); key(ESC, 0.5)
+key("v", 1.5); shot("04b-services-timers")
+key("v", 1.5); shot("04c-services-sockets")
+key("v", 0.8)
+
+# Startup: at boot, turning ssh off previewed (and declined), apps and scripts, scheduled, guests,
+# the boot loader
 key("4", 6); shot("06-startup-at-boot")
-# Filter to ssh.socket, then D: turn it off at boot and stop it now. Nothing changes yet: D
-# shows the preview of the change, and n declines it.
-key("/"); [key(c, 0.15) for c in "ssh.socket"]; key(ENTER, 0.8); key("D", 1.5); shot("07-startup-stop-ssh-preview")
-# n declines; Esc clears the filter
+find("ssh.socket"); key("D", 1.5); shot("07-startup-stop-ssh-preview")
 key("n", 0.8); key(ESC, 0.5)
-# v steps through the Startup pages: At boot, Apps & scripts, Scheduled, VMs & containers and
-# Boot; the last v below goes round to At boot.
-key("v", 1); shot("08-startup-apps")
-key("v", 1); shot("09-startup-scheduled")
+key("v", 1.2); shot("08-startup-apps")
+key("v", 1.2); shot("09-startup-scheduled")
+key("n", 1); shot("09b-startup-new-job-form")
+key(ESC, 0.6)
 key("v", 3); shot("10-startup-guests")
 key("v", 2); shot("11-startup-boot")
-key("v", 0.5)
-key("5", 3); shot("12-logs")
-# Logs: where logs go (Overview), then each log file, the routing and audit rules, and which
-# programs log (Sources counts the journal, hence the wait).
-key(RIGHT, 1.5); shot("12b-logs-files")
-key(RIGHT, 1.5); shot("12c-logs-rules")
-key(RIGHT, 4); shot("12d-logs-sources")
-# Network opens on Interfaces; v goes on to Listening.
-key("6", 3); key("v", 1.5); shot("13-network-listening")
-key("7", 3); shot("14-storage")
-key("8", 3); shot("15-users")
-key("9", 4); shot("16-packages")
-key("-", 4); shot("17-kernel")
-# Modules: each loaded module with its verdict and whether it ships with Linux; then sysctl and
-# the form that changes a value (Esc cancels it).
-key(RIGHT, 3); shot("17b-kernel-modules")
-key(RIGHT, 1); key(RIGHT, 1); key(RIGHT, 1.5); key(ENTER, 1); shot("17c-sysctl-form")
-key(ESC, 0.5)
-# Security runs every check in the background when it first opens, hence the long wait.
-key("0", 10); shot("18-security")
-# Filter down to one check; Enter ends filtering with that check selected.
-key("/"); [key(c, 0.15) for c in "ssh-x11"]; key(ENTER, 0.8); shot("19-security-check")
-# f: fix the selected check. The preview comes first; n declines it, and Esc clears the filter.
+key("v", 0.8)
+
+tabs("5", 3, ["12-logs", "12b-logs-files", "12c-logs-rules", "12d-logs-sources", "12e-logs-journal", "12f-logs-crashes"],
+     {"12d-logs-sources": 4, "12e-logs-journal": 3})
+
+tabs("6", 3, ["13-network-interfaces", "13b-network-listening", "13c-network-connections", "13d-network-routes-dns",
+              "13e-network-firewall", "13f-network-rules", "13g-network-traffic", "13h-network-tools",
+              "13i-network-processes", "13j-network-forwarding"],
+     {"13g-network-traffic": 3, "13e-network-firewall": 2})
+# Forwarding's form for a new port forward (n), closed again
+key("6", 1)
+for _ in range(9):
+    key("v", 0.8)
+key("n", 1.5); shot("13k-network-port-forward-form")
+key(ESC, 0.6); key("v", 0.8)
+
+tabs("7", 3, ["14-storage", "14b-storage-block-devices", "14c-storage-disk-usage", "14d-storage-fstab",
+              "14e-storage-volumes", "14f-storage-disks", "14g-storage-automount", None, None,
+              "14j-storage-backups", None],
+     {"14c-storage-disk-usage": 3, "14j-storage-backups": 2.5})
+
+tabs("8", 3, ["15-users", "15b-users-groups", "15c-users-sudo", "15d-users-ssh-keys", "15e-users-recent-logins",
+              "15f-users-failed-logins", "15g-users-login-environment", "15h-users-directory"])
+# Directory's form for joining an LDAP directory through SSSD (j), closed again
+key("8", 1)
+for _ in range(7):
+    key("v", 0.8)
+key("j", 1.5); shot("15i-users-ldap-join-form")
+key(ESC, 0.6); key("v", 0.8)
+
+tabs("9", 5, ["16-packages", "16b-packages-installed", "16c-packages-search", "16d-packages-sources",
+              "16e-packages-catalog", "16f-packages-recommended", "16g-packages-flatpak"],
+     {"16b-packages-installed": 2.5})
+
+# Kernel: overview, modules, what could load, the rootkit scan, sysctl, cgroups, boot, hardware
+tabs("-", 4, ["17-kernel", "17b-kernel-modules", "17c-kernel-could-load", "17d-kernel-rootkit-scan", "17e-kernel-sysctl",
+              "17f-kernel-cgroups", "17g-kernel-boot", "17h-kernel-hardware"],
+     {"17b-kernel-modules": 3, "17d-kernel-rootkit-scan": 4, "17c-kernel-could-load": 2.5})
+
+# Security: the checks (they run when it first opens), one check, a fix previewed, a bulk fix
+# previewed, the firewall fix previewed; every preview declined. Then the other tabs.
+key("0", 12); shot("18-security")
+find("ssh-x11"); shot("19-security-check")
 key("f", 2); shot("20-fix-preview")
 key("n", 0.8); key(ESC, 0.6)
-# a selects every low-risk check that can be fixed in bulk; F previews fixing them all; n
-# declines; c clears the selection.
 key("a", 1); key("F", 3); shot("21-bulk-preview")
-key("n", 0.8)
-key("c", 0.5)
-key("/"); [key(c, 0.15) for c in "svc-firewall"]; key(ENTER, 0.8); key("f", 2); shot("22-firewall-preview")
+key("n", 0.8); key("c", 0.5)
+find("svc-firewall"); key("f", 2); shot("22-firewall-preview")
 key("n", 0.8); key(ESC, 0.5)
-# z opens the history of applied changes; the second z closes it.
-key("z", 1.5); shot("23-history")
-key("z", 0.6)
-# Clean-up measures what each task would free when it opens, hence the wait.
+key("v", 1.5); shot("23-history")
+key("v", 2); shot("18b-security-certificates")
+key("v", 2); shot("18c-security-access-control")
+key("v", 0.8)
+
 key("=", 9); shot("24-cleanup")
-# ? shows the help, Esc closes it, q quits.
+tabs("+", 4, ["27-tuning", "27b-tuning-suggestions", "27c-tuning-profiles"])
+key("*", 4); shot("28-containers")
+tabs("!", 6, ["29-troubleshoot", "29b-troubleshoot-use"], {"29b-troubleshoot-use": 5})
+
+# an app's own section: from the Dashboard, Shift+Tab wraps round to the last section and steps
+# back through the apps (sorted by title) until nginx's is open
+key("1", 2)
+for _ in range(8):
+    key(BACKTAB, 1.5)
+    if b"nginx" in bytes(buf[-6000:]) and b"Overview" in bytes(buf[-6000:]):
+        break
+shot("30-app")
+
+# Settings (,), the help (?), and the Day theme on the dashboard
+key("1", 2); key(",", 1.5); shot("31-settings")
+key(ESC, 0.6)
 key("?", 1); shot("25-help")
 key(ESC, 0.5)
-# T switches the colour theme: Day, shown on the dashboard; four more go round to Night again.
-key("1", 2); key("T", 1); shot("26-theme-day")
-for _ in range(4):
-    key("T", 0.3)
+key("T", 1.5); shot("26-theme-day")
 key("q", 1)
-# SIGKILL in case q didn't end it.
 try:
     os.kill(pid, 9)
 except ProcessLookupError:
     pass
-# take the demo entries away again
-subprocess.run(["bash", "-c", UNDO])
 print("done")

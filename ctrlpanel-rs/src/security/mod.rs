@@ -24,6 +24,10 @@ pub mod checks;
 pub mod pro;
 // Checks from the CIS and STIG gap analysis, and from how intruders persist on Linux.
 pub mod extra;
+/// Baseline checks from the second CIS and STIG pass, and release support and pending reboots.
+pub mod baseline;
+/// Persistence and tampering checks grounded in real intrusions, with package ownership.
+pub mod persist;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -546,6 +550,9 @@ pub struct Ctx {
     sshd: OnceCell<Result<Sshd, String>>,
     /// The file system walk that several file checks share, done on first use.
     pub(crate) scan: OnceCell<checks::FsScan>,
+    /// Which package owns each file the package manager installed (path -> package), read on
+    /// first use; None where there is no package database to read.
+    owners: OnceCell<Option<HashMap<String, String>>>,
 }
 
 impl Ctx {
@@ -580,6 +587,7 @@ impl Ctx {
             installed: OnceCell::new(),
             sshd: OnceCell::new(),
             scan: OnceCell::new(),
+            owners: OnceCell::new(),
         }
     }
 
@@ -686,6 +694,26 @@ impl Ctx {
             let o = self.cmd(&argv);
             packages::parse_installed(self.family, &o.out).into_iter().map(|(n, _)| n.split(':').next().unwrap_or("").to_string()).collect()
         })
+    }
+
+    /// The package that installed PATH: Some(Some(pkg)), Some(None) when no package did, None
+    /// when there's no package database to ask. Merged /usr is allowed for both ways (dpkg may
+    /// record /lib/x for /usr/lib/x and the reverse), and so is a path reached through links.
+    pub fn owner(&self, path: &str) -> Option<Option<String>> {
+        let db = self.owners.get_or_init(|| crate::sys::pkgverify::owner_db(self)).as_ref()?;
+        let mut tries = crate::sys::pkgverify::aliases(path);
+        if let Some(r) = ["/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/"].iter().find(|d| path.starts_with(**d)).map(|_| format!("/usr{path}")) {
+            tries.push(r);
+        }
+        if let Ok(c) = std::fs::canonicalize(self.root.p(path))
+            && let Ok(rel) = c.strip_prefix(&self.root.0)
+        {
+            let c = format!("/{}", rel.to_string_lossy());
+            if c != path {
+                tries.extend(crate::sys::pkgverify::aliases(&c));
+            }
+        }
+        Some(tries.iter().find_map(|t| db.get(t).cloned()))
     }
 
     /// The first uid of regular accounts: UID_MIN from /etc/login.defs, 1000 when it isn't set.

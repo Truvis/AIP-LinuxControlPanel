@@ -21,6 +21,22 @@ terminal escape sequences before it is drawn.
 - **Every command, option, key and file**: [docs/OPTIONS.md](docs/OPTIONS.md), and the manual
   page (`man ctrlpanel` once installed, or `ctrlpanel manpage | man -l -`).
 
+## Quick start
+
+One line: it works out the distribution, installs whatever is missing (git, curl, a C compiler,
+CA certificates, Rust 1.88 or newer through rustup), clones the repository, builds ctrlpanel and
+installs it with its man page and completions. Run it as your normal user (it uses `sudo` only
+for packages and the install):
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
+```
+
+Options go after `sh -s --` (`--user`, `--ref TAG`, `--dir DIR`, `--dry-run`); to read it first,
+`curl -fsSLO https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh && less bootstrap.sh && sh bootstrap.sh`. The script is
+[packaging/bootstrap.sh](packaging/bootstrap.sh); the manual steps are in
+[Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
+
 ## Sections
 
 | Key | Section | What you see | What you can do |
@@ -30,35 +46,62 @@ terminal escape sequences before it is drawn.
 | 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries, edit the unit or an override drop-in, set resource limits (memory, CPU quota, tasks, nice, open files) as a drop-in (`L`) |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
-| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 settings and file, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets; Forwarding: port forwards, masquerading and IPv4 forwarding through the firewall in charge, other NAT rules left alone | edit /etc/hosts (`h`); add or take away a port forward (to a port here or another machine) or masquerading, turn IPv4 forwarding on or off; set an interface's method, addresses, gateway, DNS and MTU in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
+| 6 | Network | firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 and IPv6 settings, static routes and file, bridges and bonds with their members, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets; Forwarding: port forwards, masquerading and IPv4 forwarding through the firewall in charge, other NAT rules left alone | edit /etc/hosts (`h`); create a bridge or a bond of interfaces, or remove one; add or take away a port forward (to a port here or another machine) or masquerading, turn IPv4 forwarding on or off; set an interface's method, addresses, gateway, DNS, MTU, IPv6 and static routes in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule; every change waits to be kept |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Automount: autofs's mount points and the shares in their maps; RAID: md arrays, their members, rebuilds and checks, and what watches them; Btrfs: space as btrfs allocates it, device error counters, scrubs, snapshots; Backups: the backup jobs found (systemd timers, cron), their last success or failure, where they write, and whether they are overdue; Network disks: NBD devices and iSCSI targets, their disks, mounts and whether they connect at boot | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR), add, format, mount, unmount or delete a partition; start or stop an array's check, take a member out, add a disk, record the arrays in mdadm.conf, start mdadm's monitor; scrub or balance a btrfs file system, make or delete a read-only snapshot, reset its error counters; run a backup job now, turn its timer on or off, read its log; connect an NBD export (nbd-client, /etc/nbdtab, at boot through nbd@.service) or log in to an iSCSI target (discovery, then the login, node.startup automatic), disconnect or log out (not while mounted), turn either on or off at boot. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys, recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d; Directory: where accounts come from (nsswitch.conf), SSSD's domains with their server, base, TLS and certificate checking, the PAM wiring (authselect, pam_sss, home directories at first login), nslcd | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; unban an address; edit or add a login environment file; join an LDAP directory through SSSD (packages, sssd.conf, NSS and PAM, home directories; waits to be kept after a directory user logs in), leave it, look a user up, clear SSSD's cache |
-| 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run); turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
-| 0 | Security | 146 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
-| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
+| 9 | Packages | pending updates (security ones flagged), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds) and common third-party ones, recommended tools that let the panel show more, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run), install a recommended tool; turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
+| 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history (a second tab); TLS certificates; SELinux (booleans, ports, file contexts, permissive domains, modules), AppArmor profiles, the LSM order | fix one, fix a reviewed selection, roll back |
+| - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules; Rootkit scan: hidden processes and sockets, eBPF programs and ftrace hooks that hide, files of known rootkits, trojaned tools (S: a deep scan against the package database); every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
-| + | Tuning | 84 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
+| + | Tuning | 82 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | ! | Troubleshoot | what is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups, oopses, memory errors, failed units with why, full or read-only file systems), then saturation (memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU throttling, file and thread limits), each with why it matters and where to look next; Right now: the USE grid (utilization, saturation, errors per resource) from 3 s of sampling | Enter goes to the view that narrows it down; `i` why; `r` check again |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
-Screenshots of every section are in [screenshots/](screenshots/) (taken in the Ubuntu 26.10 test
-container; the Startup screens include demo entries, two containers and a GRUB menu created for
-the capture). The network, firewall, hardening and audit screens are in
-[screenshots/hardening/](screenshots/hardening/): every Network tab, check details with their
-CIS and STIG references, fix previews, a firewall fix from preview to the keep-or-roll-back
-countdown to rollback, and the output of `audit`, `audit --json`, `history` and the journal
-(Ubuntu 24.04 test container, with a demo network link and listeners). The app sections and the
-Kernel loader and module views are in [screenshots/apps/](screenshots/apps/): nginx's overview,
-configuration files, an edit previewed (diff, `nginx -t`, reload) and applied, `nginx -T`, the log,
-an sshd edit waiting to be kept, Could load, Preload with planted test artifacts, and the matching
-commands (Ubuntu 24.04 with nginx and HAProxy installed). Network > Interfaces is in
-[screenshots/net/](screenshots/net/): the tool behind each interface, netplan's and
-NetworkManager's view, the form, a netplan change previewed, kept, an interface added, a value
-the form refuses, and the `net` commands (Ubuntu 24.04 with netplan, systemd-networkd and
-NetworkManager, veth pairs standing in for network cards). The new-account form and its
-preview, Storage › fstab, a package search and install preview, and the firewall rules are in
-[screenshots/manage/](screenshots/manage/).
+### Screenshots
+
+Every section and every tab is in [screenshots/](screenshots/), captured by
+`tests/e2e/capture.py` in a booted Ubuntu 24.04 test container (hostname web01) with demo data:
+two accounts, an SSH key, cron and backup jobs, an autofs map, ufw rules, and failed SSH logins
+made for real against its own sshd. RAID, Btrfs and Network disks need a real kernel, so those
+three come from a Fedora 44 VM with a RAID 1 array, its btrfs root and a snapshot, an NBD
+export and an iSCSI target. A few highlights:
+
+<table>
+<tr>
+<td width="50%"><img src="screenshots/01-dashboard.png" alt="Dashboard"><br><sub>Dashboard: CPU per core, memory, pressure, network, disks, temperatures, updates, the hardening score</sub></td>
+<td width="50%"><img src="screenshots/03-process-internals.png" alt="A process's internals"><br><sub>Processes: one process down to namespaces, capabilities, seccomp, open files and sockets</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/06-startup-at-boot.png" alt="Startup, at boot"><br><sub>Startup: everything that starts at boot, with this boot's start times</sub></td>
+<td><img src="screenshots/13j-network-forwarding.png" alt="Network forwarding"><br><sub>Network › Forwarding: port forwards and masquerading through the firewall in charge</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/14h-storage-raid.png" alt="Storage, RAID"><br><sub>Storage › RAID: md arrays, members, rebuilds and checks (Fedora 44 VM)</sub></td>
+<td><img src="screenshots/14k-storage-network-disks.png" alt="Storage, network disks"><br><sub>Storage › Network disks: NBD and iSCSI, their disks and whether they connect at boot (Fedora 44 VM)</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/15i-users-ldap-join-form.png" alt="Joining an LDAP directory"><br><sub>Users › Directory: joining an LDAP directory through SSSD</sub></td>
+<td><img src="screenshots/16e-packages-catalog.png" alt="Repository catalog"><br><sub>Packages › Catalog: the distribution's repositories and common third-party ones</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/17d-kernel-rootkit-scan.png" alt="Rootkit scan"><br><sub>Kernel › Rootkit scan: hidden processes, sockets, eBPF, ftrace hooks, trojaned binaries</sub></td>
+<td><img src="screenshots/29-troubleshoot.png" alt="Troubleshoot"><br><sub>Troubleshoot: what is wrong right now, worst first</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/27-tuning.png" alt="Tuning"><br><sub>Tuning: kernel settings with their defaults and what each does</sub></td>
+<td><img src="screenshots/30-app.png" alt="An app section"><br><sub>An app's own section (nginx): units, ports, configuration files, logs, processes</sub></td>
+</tr>
+</table>
+
+Earlier captures of particular flows (taken 2026-12-05 with the layout of the time) are in
+[screenshots/hardening/](screenshots/hardening/) (every Network tab, check details with their
+CIS and STIG references, a firewall fix from preview to the keep-or-roll-back countdown, the
+output of `audit`, `history` and the journal), [screenshots/apps/](screenshots/apps/) (nginx's
+configuration edited, previewed with `nginx -t` and applied, an sshd edit waiting to be kept,
+the loader and module views), [screenshots/net/](screenshots/net/) (the interface form and a
+netplan change kept) and [screenshots/manage/](screenshots/manage/) (the new-account form,
+fstab, a package install preview).
 
 ## How changes work
 
@@ -147,7 +190,7 @@ asks you to rerun with sudo. `--dry-run` shows previews and changes nothing.
 
 From a git clone there is no `dist/` (it isn't committed and no release is published yet): build
 it as below, or follow the copy-paste
-[Quick install](https://github.com/Truvis/AIP-LinuxControlPanel#quick-install).
+[Quick start](#quick-start) line, or the steps in [Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
 
 In a release, `dist/` holds a prebuilt x86_64 binary that needs only glibc 2.17 or newer, a .deb, an .rpm,
 the source tarball for the Arch PKGBUILD, an SBOM and SHA256SUMS. From the unpacked release:
@@ -1148,6 +1191,10 @@ Details that matter:
 | `files-world-writable` | No world-writable files | medium | auto, single | 7.1.11 |  | 7.1.11 | 7.1.11 |  |  |
 | `files-sticky` | World-writable directories have the sticky bit | medium | auto |  | UBTU-24-600150 |  | 7.1.11 | RHEL-09-232245 |  |
 | `files-suid` | Setuid and setgid programs (inventory) | low | guidance |  |  |  |  |  |  |
+| `files-system-binaries` | Only root can change system commands and libraries | high | auto, single |  |  |  |  | RHEL-09-232010, RHEL-09-232015, RHEL-09-232020, RHEL-09-232190, RHEL-09-232200 | DISA STIG Ubuntu 22.04 UBTU-22-232015, UBTU-22-232020, UBTU-22-232050, UBTU-22-232070 |
+| `files-opasswd` | /etc/security/opasswd readable by root only | medium | auto | 7.1.10 |  |  |  |  |  |
+| `files-shells` | /etc/shells writable by root only | low | auto | 7.1.9 |  |  | 7.1.9 |  |  |
+| `priv-file-caps` | No program has capabilities that amount to root | high | guidance |  |  |  |  |  | ATT&CK T1548; capabilities(7); Elastic rule "Setcap setuid/setgid capability set" |
 
 #### Kernel modules
 
@@ -1189,6 +1236,8 @@ Details that matter:
 | `log-journald-persistent` | Journal kept across reboots | medium | auto | 6.1.2.4 |  | 6.1.2.4 | 6.2.2.4 |  |  |
 | `log-journald-compress` | Journal compression on | low | auto | 6.1.2.3 |  | 6.1.2.3 | 6.2.2.3 |  |  |
 | `log-sudo-logfile` | sudo keeps its own log file | low | auto | 5.2.3 |  | 5.2.3 | 5.2.3 |  |  |
+| `log-audit-immutable` | Audit rules locked until reboot; login UIDs immutable | medium | auto, single | 6.2.3.20 |  |  | 6.3.3.20 | RHEL-09-654270, RHEL-09-654275 |  |
+| `log-shell-history` | Shell history is kept | medium | guidance |  |  |  |  |  | ATT&CK T1562.003; Nextron (Plague, 2025) |
 
 #### Accounts and login
 
@@ -1244,6 +1293,8 @@ Details that matter:
 | `upd-crypto-policy` | System-wide crypto policy isn't LEGACY | medium | auto |  |  |  | 1.6.1 |  |  |
 | `upd-pkg-signatures` | Packages are checked against their signing keys | high | guidance |  | UBTU-24-300001 |  | 1.2.1.2 | RHEL-09-214015, RHEL-09-214020, RHEL-09-214025 | ATT&CK T1195.002; dnf.conf(5); sources.list(5); apt.conf(5); pacman.conf(5) |
 | `upd-repo-keys` | Repository signing keys are current and limited to their repository | medium | auto, single | 1.2.1.1 |  | 1.2.1.1 | 1.2.1.1 | RHEL-09-214010 | ATT&CK T1195.002; sources.list(5) Signed-By; apt-key(8) (deprecated; /etc/apt/keyrings since APT 2.4); dnf.conf(5) gpgkey |
+| `upd-os-supported` | The release still gets security updates | high | guidance |  |  |  |  | RHEL-09-211010 | DISA STIG Ubuntu 22.04 UBTU-22-211000; os-release(5) SUPPORT_END; distro-info-data; Red Hat product life cycles API |
+| `upd-reboot-pending` | Installed kernel and library fixes are running | medium | guidance |  |  |  |  |  | Lynis KRNL-5830; needs-restarting(1) |
 
 #### SSH server
 
@@ -1259,12 +1310,17 @@ Details that matter:
 | `acct-password-hashes` | Password hashes strong and only in /etc/shadow | high | guidance | 7.2.1, 5.4.1.4 | UBTU-24-400400 | 7.2.1, 5.4.1.4 | 7.2.1, 5.4.1.4 | RHEL-09-671015, RHEL-09-611140 | ATT&CK T1003.008, T1110.002; crypt(5) |
 | `acct-trust-files` | No .rhosts, .shosts, hosts.equiv or piped .forward | medium | guidance | 7.2.10 |  | 7.2.10 | 7.2.9 | RHEL-09-252070, RHEL-09-252075 | ATT&CK T1552.001 |
 | `acct-unique-ids` | Every UID, GID and name used once; GID 0 only root's | medium | guidance | 5.4.2.2-5.4.2.3, 7.2.5-7.2.8 |  | 5.4.2.2-5.4.2.3, 7.2.5-7.2.8 | 5.4.2.2-5.4.2.3, 7.2.4-7.2.7 | RHEL-09-411030, RHEL-09-411110 | ATT&CK T1136.001 |
+| `acct-home-dotfiles` | Homes and dot files are their owner's alone | medium | auto, single | 7.2.9, 7.2.10 |  |  | 7.2.8, 7.2.9 | RHEL-09-232050 |  |
+| `acct-inactive` | Dormant passwords lock the account | medium | auto, single | 5.4.1.5 |  |  | 5.4.1.5 | RHEL-09-411050 | DISA STIG Ubuntu 22.04 UBTU-22-411035 |
+| `acct-shadow-group` | The shadow group is empty; every account's group exists | medium | guidance | 7.2.3, 7.2.4 |  |  | 7.2.3 | RHEL-09-411045 |  |
+| `acct-ldap-tls` | Directory lookups and logins use verified TLS | high | guidance |  |  |  |  |  | DISA STIG RHEL 7 RHEL-07-040180 (V-72227); NIST SP 800-53 Rev. 5 AC-17(2); sssd-ldap(5) |
 
 #### Services
 
 | ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
 |---|---|---|---|---|---|---|---|---|---|
 | `ctr-api-exposed` | Container engine APIs are root's only | high | guidance |  |  |  |  |  | ATT&CK T1610, T1611, T1133; dockerd(8) --tlsverify; CrowdStrike, Trend Micro (Commando Cat), Akamai |
+| `svc-mta-local` | The mail server listens on loopback only | medium | auto, single | 2.1.21 |  |  | 2.1.21 |  |  |
 
 #### Kernel
 
@@ -1273,6 +1329,8 @@ Details that matter:
 | `kernel-userns` | Unprivileged user namespaces restricted | medium | guidance |  |  |  |  | RHEL-09-213105 | KSPP; ATT&CK T1068; Ubuntu apparmor_restrict_unprivileged_userns |
 | `kernel-cpu-mitigations` | CPU vulnerabilities mitigated, none turned off | medium | guidance |  |  |  |  | RHEL-09-212050 | KSPP; Documentation/admin-guide/hw-vuln |
 | `kernel-usermode-helpers` | The programs the kernel runs as root are root's | high | guidance |  |  |  |  | RHEL-09-213040 | ATT&CK T1611; core(5); Documentation/admin-guide/sysctl/kernel.rst |
+| `kernel-module-lockdown` | Only signed kernel modules load | medium | guidance |  |  |  |  |  | KSPP (MODULE_SIG_FORCE, the lockdown LSM); kernel-parameters: lockdown=, module.sig_enforce= |
+| `kernel-io-uring` | io_uring limited to privileged processes | low | auto, single |  |  |  |  |  | admin-guide/sysctl/kernel.rst io_uring_disabled (6.6+); ARMO (Curing, 2025) |
 
 #### Boot
 
@@ -1300,8 +1358,12 @@ Details that matter:
 | `rk-known-files` | No files of known Linux rootkits, no hidden directory entries | high | guidance |  |  |  |  |  | ATT&CK T1014, T1564.001; the vendors' reports cited in sys::rootscan |
 | `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
 | `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
+| `auth-pam-stack` | PAM loads only packaged modules and never lets anyone in | high | guidance |  |  |  |  |  | ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury) |
+| `persist-udev-run` | udev rules run only packaged programs | high | guidance |  |  |  |  |  | ATT&CK T1546.017; Aon (sedexp, 2024); CISA CM0138 |
+| `persist-systemd-units` | Units and generators run only packaged or admin programs | high | guidance |  |  |  |  |  | ATT&CK T1543.002; 360 Netlab (RotaJakiro); Mandiant (UNC3886) |
+| `persist-suspicious` | Nothing that starts by itself looks like an intruder's | high | guidance |  |  |  |  |  | ATT&CK T1053.003, T1546.004, T1547.013 |
 
-155 checks.
+174 checks.
 
 ## Clean-up tasks
 
@@ -1571,6 +1633,20 @@ interfaces come from sysfs and getifaddrs.
     and dnf then offered postgresql18-server; removing it reset the module. `repos_ui.py` (9
     checks) drove Packages › Catalog: the key's expiry in the row and in `i`, `K` refreshing a
     stale key, `t` removing the entry.
+  - The second pass of checks (2026-12-11, 18 checks from a gap analysis against CIS, the DISA
+    STIGs, KSPP and intrusion reports) with `e2e-persist.sh`, which plants an inert stand-in for
+    each and puts it back: 45 checks each on Ubuntu 22.04, 24.04 and 26.04 and Debian 12 and 13,
+    42 each on AlmaLinux 8, 9 and 10, Fedora 44 and Arch (no shadow group), and 52 on a Fedora 44
+    VM with SELinux enforcing (io_uring fixed and rolled back; the audit lock fixed, locked after
+    a reboot, rolled back, unlocked after the next), with no SELinux denials. The audit in 13
+    stock images found nothing beyond the expected. The sweep caught three bugs before they
+    shipped: rpm refused the file-owner query (`%{NAME}` inside a file iterator; `%{=NAME}`
+    repeats it), which left a few single-file packages in the map and made every other file look
+    unowned, so a map that doesn't know `ls` now counts as no answer; Arch's stock
+    system-services stack uses pam_permit on purpose, so only login stacks are judged; and a
+    hidden directory merely mentioned in a command (`rm -f /var/lib/rpm/.rebuilddb`) counted
+    against it, so only where the program that runs lives is judged now. On the VM, augenrules
+    refuses to rebuild locked audit rules, so the check reads rules.d, what the next boot loads.
   - The repository key check (`upd-repo-keys`, 2026-12-10) with `e2e-checks.sh` in containers of
     Debian 12 and Ubuntu 22.04 (19 checks each), Fedora 41 and AlmaLinux 9.9 (18) and Arch (15):
     it passed as shipped, failed on a repository whose only key had expired (a test key made with

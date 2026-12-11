@@ -736,6 +736,92 @@ pub fn all() -> Vec<Check> {
             Custom { detect: crate::security::extra::rescue_auth_detect, fix: None },
             "Emergency and rescue modes are a root shell: they must go through sulogin. debug-shell.service, systemd.debug_shell or init=/bin/sh give one with no password at all; Ctrl-Alt-Del on a server's console reboots it.")
             .refs(r("require_emergency_target_auth, require_singleuser_auth, service_debug-shell_disabled, disable_ctrlaltdel_reboot", "", "UBTU-24-300026", "", "", "RHEL-09-611195, RHEL-09-611200, RHEL-09-211055, RHEL-09-211050").also("systemd-sulogin-shell(8); systemd-debug-generator(8)")),
+        // ------------------------------------------------------------------ baselines, second pass (security::baseline)
+        Check::new("upd-os-supported", "The release still gets security updates", C::Updates, High,
+            Custom { detect: crate::security::baseline::os_supported_detect, fix: None },
+            "A release past its end of support gets no more security updates, while the package manager goes on reporting nothing to install. Dates come from os-release's SUPPORT_END (Fedora, AlmaLinux, Rocky), distro-info (Debian, Ubuntu; Debian LTS and Ubuntu Pro ESM count) or Red Hat's life cycle (RHEL); warns 180 days ahead.")
+            .refs(r("installed_OS_is_vendor_supported", "", "", "", "", "RHEL-09-211010").also("DISA STIG Ubuntu 22.04 UBTU-22-211000; os-release(5) SUPPORT_END; distro-info-data; access.redhat.com product life cycles")),
+        Check::new("upd-reboot-pending", "Installed kernel and library fixes are running", C::Updates, Medium,
+            Custom { detect: crate::security::baseline::reboot_detect, fix: None },
+            "An updated kernel or C library protects nothing until the machine restarts into it: /run/reboot-required (Debian, Ubuntu), dnf needs-restarting -r (RHEL family), or a running kernel whose modules were removed. Power › Reboot schedules one.")
+            .refs(r("", "", "", "", "", "").also("Lynis KRNL-5830; needs-restarting(1)")),
+        Check::new("files-system-binaries", "Only root can change system commands and libraries", C::Files, High,
+            Custom { detect: crate::security::baseline::sysbin_detect, fix: Some(crate::security::baseline::sysbin_fix) },
+            "A command or library in /usr/bin, /usr/sbin, /usr/libexec, /usr/local/bin or the library directories that a group or another account can change is a way to run code as root the next time root uses it. The fix takes group and other write off; ownership is left to you.")
+            .risk("a group that installs into these directories on purpose (staff in /usr/local on older Debian) can no longer")
+            .single()
+            .refs(r("file_permissions_binary_dirs, file_ownership_binary_dirs, file_permissions_library_dirs, file_ownership_library_dirs", "", "", "", "", "RHEL-09-232010, RHEL-09-232015, RHEL-09-232020, RHEL-09-232190, RHEL-09-232200").also("DISA STIG Ubuntu 22.04 UBTU-22-232015, UBTU-22-232020, UBTU-22-232050, UBTU-22-232070")),
+        Check::new("acct-home-dotfiles", "Homes and dot files are their owner's alone", C::Accounts, Medium,
+            Custom { detect: crate::security::baseline::homes_detect, fix: Some(crate::security::baseline::homes_fix) },
+            "A home others can read leaks keys and history; a .bashrc or .profile others can change runs their commands as the owner at the next login. Homes 0750 or tighter and owned by their account, dot files not writable by others, history and .netrc readable by the owner only.")
+            .risk("a web server serving ~/public_html, or people reading each other's shared files, lose access")
+            .single()
+            .refs(r("file_permissions_home_directories, file_permission_user_init_files, accounts_user_dot_user_ownership", "7.2.9, 7.2.10", "", "", "7.2.8, 7.2.9", "RHEL-09-232050")),
+        Check::new("acct-inactive", "Dormant passwords lock the account", C::Accounts, Medium,
+            Custom { detect: crate::security::baseline::inactive_detect, fix: Some(crate::security::baseline::inactive_fix) },
+            "An account whose password expired but never locks stays open to whoever guesses or reuses that password. CIS wants the account locked 45 days or fewer after expiry (the STIGs 35), for new accounts (useradd -D) and existing ones (chage --inactive); the fix sets 35, skipping accounts it would lock at once.")
+            .risk("someone whose password expired over 35 days ago is locked out until an admin resets it")
+            .single()
+            .refs(r("account_disable_post_pw_expiration, accounts_set_post_pw_existing", "5.4.1.5", "", "", "5.4.1.5", "RHEL-09-411050").also("DISA STIG Ubuntu 22.04 UBTU-22-411035")),
+        Check::new("acct-shadow-group", "The shadow group is empty; every account's group exists", C::Accounts, Medium,
+            Custom { detect: crate::security::baseline::shadow_group_detect, fix: None },
+            "Members of the shadow group (Debian family) read every password hash in /etc/shadow, ready for offline cracking. An account whose primary group doesn't exist gets whatever group is created with that number later.")
+            .refs(r("ensure_shadow_group_empty, gid_passwd_group_same", "7.2.3, 7.2.4", "", "", "7.2.3", "RHEL-09-411045")),
+        Check::new("files-opasswd", "/etc/security/opasswd readable by root only", C::Files, Medium,
+            Files { paths: &["/etc/security/opasswd", "/etc/security/opasswd.old"], max: 0o600, groups: &["root"] },
+            "pam_pwhistory keeps hashes of old passwords there: people reuse them elsewhere.")
+            .refs(r("file_owner_etc_security_opasswd, file_groupowner_etc_security_opasswd, file_permissions_etc_security_opasswd", "7.1.10", "", "", "", "")),
+        Check::new("files-shells", "/etc/shells writable by root only", C::Files, Low,
+            Files { paths: &["/etc/shells"], max: 0o644, groups: &["root"] },
+            "chsh and some FTP and mail servers allow only the shells listed there: whoever can add one decides what counts as a login shell.")
+            .refs(r("file_permissions_etc_shells", "7.1.9", "", "", "7.1.9", "")),
+        Check::new("svc-mta-local", "The mail server listens on loopback only", C::Services, Medium,
+            Custom { detect: crate::security::baseline::mta_detect, fix: Some(crate::security::baseline::mta_fix) },
+            "A mail transfer agent that listens on the network (port 25, 465 or 587 beyond 127.0.0.1) can be probed, attacked or misused as a relay; one for local mail needs only loopback, and still sends mail out. The fix sets Postfix's inet_interfaces to loopback-only.")
+            .risk("a real mail server stops receiving mail from the network")
+            .single()
+            .refs(r("postfix_network_listening_disabled, has_nonlocal_mta", "2.1.21", "", "", "2.1.21", "")),
+        Check::new("log-audit-immutable", "Audit rules locked until reboot; login UIDs immutable", C::Logging, Medium,
+            Custom { detect: crate::security::baseline::audit_immutable_detect, fix: Some(crate::security::baseline::audit_immutable_fix) },
+            "Without -e 2 anyone with root can delete the audit rules or stop auditing and leave no trace of it; without --loginuid-immutable a root process can change the login UID the audit trail ties actions to. The fix adds both in a rules.d file for the next boot.")
+            .risk("audit rules can then only change with a reboot; containers that run login or sshd inside can't set their login UID")
+            .single()
+            .refs(r("audit_rules_immutable, audit_rules_immutable_login_uids", "6.2.3.20", "", "", "6.3.3.20", "RHEL-09-654270, RHEL-09-654275")),
+        Check::new("kernel-module-lockdown", "Only signed kernel modules load", C::Kernel, Medium,
+            Custom { detect: crate::security::baseline::lockdown_detect, fix: None },
+            "Kernel rootkits such as Reptile and PUMAKIT arrive as unsigned modules; the rootkit checks see them only once they're in. Lockdown (integrity or confidentiality, often on with Secure Boot), module.sig_enforce=1 or kernel.modules_disabled=1 keeps unsigned ones out.")
+            .refs(r("", "", "", "", "", "").also("KSPP (MODULE_SIG_FORCE, the lockdown LSM); kernel-parameters: lockdown=, module.sig_enforce=")),
+        Check::new("kernel-io-uring", "io_uring limited to privileged processes", C::Kernel, Low,
+            Sysctl { keys: &["kernel.io_uring_disabled"], want: Ge(1), set: "1" },
+            "io_uring has been a frequent source of kernel privilege escalations, and a rootkit can work through it without the system calls security tools watch (ARMO's Curing). At 1 only privileged processes and the io_uring_group may use it (kernel 6.6+).")
+            .risk("unprivileged programs that use io_uring (some databases, rootless containers, QEMU as a user) fall back or fail")
+            .single()
+            .refs(r("", "", "", "", "", "").also("Documentation/admin-guide/sysctl/kernel.rst (io_uring_disabled); ARMO, 2025")),
+        // ------------------------------------------------------------------ persistence and tampering from real intrusions (security::persist)
+        Check::new("auth-pam-stack", "PAM loads only packaged modules and never lets anyone in", C::Integrity, High,
+            Custom { detect: crate::security::persist::pam_stack_detect, fix: None },
+            "A PAM module is the classic Linux credential backdoor: Plague (2025) and UNC3886's MEDUSA log passwords and accept a master one; pam_permit as sufficient in an auth stack accepts any password. Every module PAM loads must come from a package and from the module directories; pam_exec must run packaged programs.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury)")),
+        Check::new("persist-udev-run", "udev rules run only packaged programs", C::Integrity, High,
+            Custom { detect: crate::security::persist::udev_run_detect, fix: None },
+            "A udev rule runs as root at every matching device event: sedexp's rule fires on /dev/random at every boot. Rules that run something no package installed, from a temporary or hidden place, through at, or as a background job are flagged.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1546.017; Aon (sedexp, 2024); CISA countermeasure CM0138")),
+        Check::new("persist-systemd-units", "Units and generators run only packaged or admin programs", C::Integrity, High,
+            Custom { detect: crate::security::persist::units_detect, fix: None },
+            "RotaJakiro and UNC3886 persist as systemd services running a binary planted in a system directory. A unit, drop-in or generator that runs a program in a package directory that no package installed, or anything from a temporary or hidden place, is flagged; an admin's own programs in /usr/local or /opt are fine.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1543.002; 360 Netlab (RotaJakiro); Mandiant (UNC3886)")),
+        Check::new("persist-suspicious", "Nothing that starts by itself looks like an intruder's", C::Integrity, High,
+            Custom { detect: crate::security::persist::suspicious_detect, fix: None },
+            "Cron and at jobs, anacron, periodic scripts, profile.d, motd scripts, desktop autostart, rc.local and udev in /etc, judged as Startup judges them: run from a temporary or hidden place, download and run, decode base64, or look like a reverse shell (Kinsing, Rocke, GoldMax).")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1053.003, T1546.004, T1547.013")),
+        Check::new("log-shell-history", "Shell history is kept", C::Logging, Medium,
+            Custom { detect: crate::security::persist::history_detect, fix: None },
+            "Intruders turn history off so their commands leave no trail: Plague sets HISTFILE=/dev/null. A history file linked to /dev/null, or HISTFILE, HISTSIZE or HISTFILESIZE emptied in a shell start file, is flagged.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1562.003; Nextron (Plague, 2025)")),
+        Check::new("priv-file-caps", "No program has capabilities that amount to root", C::Files, High,
+            Custom { detect: crate::security::persist::caps_detect, fix: None },
+            "A file capability such as cap_setuid on python is a setuid root shell that the setuid inventory doesn't show. Dangerous capabilities on an interpreter or shell, in a temporary or home directory, or on a file no package installed are flagged; the rest are listed.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1548; capabilities(7); Elastic rule 'Setcap setuid/setgid capability set'")),
         // ------------------------------------------------------------------ integrity
         Check::new("int-aide", "File integrity checking (AIDE)", C::Integrity, High,
             Custom { detect: crate::security::pro::aide_detect, fix: Some(crate::security::pro::aide_fix) },
