@@ -998,6 +998,34 @@ USE grid (utilization, saturation and errors per resource), from a
 sample of the kernel's counters (default 3).
 Exits 2 when a finding is critical.
 .TP
+.BR "troubleshoot history" " [\fIDAY\fP] [" \-\-json ]
+Performance history from sysstat (sar): a day's samples of CPU, I/O wait, memory in use,
+swapping, load, blocked tasks, the busiest disk and the network, with peaks and the times the
+machine started.
+.I DAY
+is the newest day recorded (the default),
+.BR today ", " yesterday ,
+.BI \- N
+(days back) or
+.IR YYYY\-MM\-DD .
+.TP
+.B troubleshoot history days
+The days recorded, with their files and sizes.
+.TP
+.BR "troubleshoot history on" | off
+Start or stop recording: sysstat's timers, and ENABLED in /etc/default/sysstat on Debian and
+Ubuntu. Off keeps the days recorded.
+.TP
+.BI "troubleshoot history every " MIN
+A sample every
+.I MIN
+minutes (1, 2, 5, 10, 15, 20, 30 or 60), with a drop-in for sysstat\-collect.timer.
+.TP
+.BI "troubleshoot history keep " DAYS
+Keep
+.I DAYS
+days (HISTORY in sysstat's configuration file).
+.TP
 .BR scan " [" deep "] [" \-\-json ]
 The rootkit scan: cross-views that a kernel or eBPF rootkit filtering one view shows up in.
 Mounts over

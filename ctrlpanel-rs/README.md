@@ -55,7 +55,7 @@ Options go after `sh -s --` (`--user`, `--ref TAG`, `--dir DIR`, `--dry-run`); t
 | = | Clean-up | what each task would free and the candidates | run a task with the distro's tool |
 | + | Tuning | 82 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
-| ! | Troubleshoot | what is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups, oopses, memory errors, failed units with why, full or read-only file systems), then saturation (memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU throttling, file and thread limits), each with why it matters and where to look next; Right now: the USE grid (utilization, saturation, errors per resource) from 3 s of sampling | Enter goes to the view that narrows it down; `i` why; `r` check again |
+| ! | Troubleshoot | what is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups, oopses, memory errors, failed units with why, full or read-only file systems), then saturation (memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU throttling, file and thread limits), each with why it matters and where to look next; Right now: the USE grid (utilization, saturation, errors per resource) from 3 s of sampling; History: what sysstat (sar) recorded, day by day, charted and listed, with restarts | Enter goes to the view that narrows it down; `i` why; `r` check again; History: `[` `]` another day, Enter a sample, `e` recording on or off, `n` how often, `d` days kept |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
 ### Screenshots
@@ -91,6 +91,10 @@ export and an iSCSI target. A few highlights:
 <tr>
 <td><img src="screenshots/27-tuning.png" alt="Tuning"><br><sub>Tuning: kernel settings with their defaults and what each does</sub></td>
 <td><img src="screenshots/30-app.png" alt="An app section"><br><sub>An app's own section (nginx): units, ports, configuration files, logs, processes</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><sub>Troubleshoot › History: what sysstat recorded, day by day, and when the machine started</sub></td>
+<td></td>
 </tr>
 </table>
 
@@ -865,6 +869,35 @@ Rules of thumb that no source gives (most percentages above) say so in the findi
 (RHEL 8 and later build it in but leave it off) there is an Info finding pointing at `psi=1`.
 In a container, /proc shows much of the host's memory, CPU and pressure, and the kernel's
 checks belong to the host; the section says what it left out.
+
+### Performance history
+
+"What is wrong right now" can't say what was wrong at 3 a.m. Troubleshoot › History, and
+`ctrlpanel troubleshoot history`, show what sysstat (sar) recorded: a day's CPU busy, I/O wait,
+memory in use, swapping, load, blocked tasks, the busiest disk and the network, charted over the
+day and listed sample by sample, colored with the USE grid's thresholds, with the times the
+machine started. `[` and `]` step through the days; Enter shows a sample in full.
+
+| | Configuration | Data | Kept | Recording after install |
+|---|---|---|---|---|
+| Debian, Ubuntu | /etc/sysstat/sysstat | /var/log/sysstat | 7 days | no: `ENABLED="false"` in /etc/default/sysstat, and the package disables the units to match (Ubuntu 26.04: yes) |
+| RHEL family, Fedora | /etc/sysconfig/sysstat | /var/log/sa | 28 days | from the next boot: the timers are enabled, not started |
+| Arch | /etc/conf.d/sysstat | /var/log/sa | 7 days | no |
+
+`e` (`history on`) turns recording on the way each distribution expects it:
+- `ENABLED="true"` where Debian's switch is, because its package re-applies the switch to the units at every upgrade;
+- sysstat.service enabled for boot but not started now, since starting it writes a restart record;
+- the timers enabled and started.
+
+`history off` reverses all of that and keeps the days. `n` (`every MIN`) sets the interval with a
+drop-in for sysstat-collect.timer: 1 to 60 minutes, a divisor of an hour; back at 10, the drop-in
+goes. `d` (`keep DAYS`) sets HISTORY.
+
+Days are read with `sadf -d -U`, by column name, since the columns differ between sysstat 11.7
+and 12. saDD and saYYYYMMDD files are both read (sysstat switches to the longer name past 28 days),
+and compressed days are decompressed into a private temporary directory. Memory in use comes from
+what is available (kbavail): sysstat 12 left the cache out of kbmemused, so %memused alone reads
+differently across versions.
 
 ## Loader hijacks and kernel modules
 

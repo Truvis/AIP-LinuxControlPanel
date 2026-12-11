@@ -71,7 +71,7 @@ _ctrlpanel() {
             mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
-            troubleshoot) cand+=(--json) ;;
+            troubleshoot) [[ $sub != history || n -le 3 ]] && cand+=(--json) ;;
             scan) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
@@ -316,6 +316,15 @@ _ctrlpanel() {
                     cand=(0 10 50 85)
                 elif ((n == 2)) && [[ $sub == delete ]]; then
                     mapfile -t cand < <(compgen -d -- "$cur")
+                fi
+                ;;
+            troubleshoot)
+                if ((n == 1)); then
+                    cand=(history)
+                elif ((n == 2)) && [[ $sub == history ]]; then
+                    cand=(days on off every keep today yesterday)
+                elif ((n == 3)) && [[ ${args[2]-} == every ]]; then
+                    cand=(1 2 5 10 15 20 30 60)
                 fi
                 ;;
             netdisk)
