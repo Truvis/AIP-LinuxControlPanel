@@ -373,7 +373,8 @@ impl Troubleshoot {
             KeyCode::Char(']') => self.step_day(-1, sh),
             KeyCode::Char('i') if !st.installed => Act::plan(crate::sys::recommend::install_plan(sh.distro.family, &["sysstat"])),
             KeyCode::Char('i') | KeyCode::Enter => self.sample_detail(),
-            KeyCode::Char('e') if st.collecting || st.at_boot => Act::plan(perfhist::disable_plan(&ctx, &st)),
+            // by what happens now: the RHEL family's timers are enabled at install but not started
+            KeyCode::Char('e') if st.collecting => Act::plan(perfhist::disable_plan(&ctx, &st)),
             KeyCode::Char('e') => Act::plan(perfhist::enable_plan(&ctx, &st)),
             KeyCode::Char('n') => {
                 let choices: Vec<String> = perfhist::INTERVALS.iter().map(|m| m.to_string()).collect();
@@ -504,7 +505,7 @@ impl View for Troubleshoot {
             0 => vec![("Enter", "go there"), ("i", "why"), ("r", "check again")],
             HISTORY => match &self.hist {
                 Some(st) if !st.installed => vec![("i", "install sysstat")],
-                Some(st) => vec![("[ ]", "older / newer day"), ("Enter", "details"), ("e", if st.collecting || st.at_boot { "stop recording" } else { "start recording" }), ("n", "every N min"), ("d", "keep N days"), ("r", "read again")],
+                Some(st) => vec![("[ ]", "older / newer day"), ("Enter", "details"), ("e", if st.collecting { "stop recording" } else { "start recording" }), ("n", "every N min"), ("d", "keep N days"), ("r", "read again")],
                 None => vec![],
             },
             _ => vec![("r", "check again")],

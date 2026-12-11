@@ -328,15 +328,15 @@ pub fn kv(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
-/// The text with KEY set to VALUE: its line replaced where it is set (not commented), else
-/// appended.
+/// The text with KEY set to VALUE: every line that sets it (not commented) replaced, since the
+/// file is sourced and the last one wins; else appended.
 pub fn set_kv(text: &str, key: &str, value: &str) -> String {
     let mut done = false;
     let mut out: Vec<String> = text
         .lines()
         .map(|l| {
             let t = l.trim_start();
-            if !done && !t.starts_with('#') && t.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
+            if !t.starts_with('#') && t.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
                 done = true;
                 format!("{key}={value}")
             } else {
@@ -895,6 +895,7 @@ mod tests {
         assert!(!v.contains_key("ENABLED"));
         assert_eq!(set_kv(t, "HISTORY", "28"), "# comment\nHISTORY=28\nCOMPRESSAFTER=10\nSADC_OPTIONS=\"-S DISK\"\n#ENABLED=\"true\"\n");
         assert!(set_kv(t, "ENABLED", "\"true\"").ends_with("#ENABLED=\"true\"\nENABLED=\"true\"\n"), "a commented line stays; the setting is added");
+        assert_eq!(set_kv("HISTORY=7\nX=1\nHISTORY=10\n", "HISTORY", "28"), "HISTORY=28\nX=1\nHISTORY=28\n", "every assignment: the last one is the one that counts");
     }
 
     /// saDD's date from when it was last written; saYYYYMMDD from its name; other files skipped.
