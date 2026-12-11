@@ -12,7 +12,8 @@ import datetime, glob, os, pty, re, select, shutil, subprocess, sys, time, fcntl
 
 CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
 ROWS, COLS = 50, 200
-sh = lambda c: subprocess.run(c, shell=True, capture_output=True, text=True)
+# stdin closed: a command that asks (a rollback without --yes) must not wait for an answer
+sh = lambda c: subprocess.run(c, shell=True, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 SA1 = next(p for p in ["/usr/lib/sysstat/sa1", "/usr/libexec/sysstat/sa1", "/usr/lib64/sa/sa1", "/usr/lib/sa/sa1"] if os.path.exists(p))
 CONF = next(p for p in ["/etc/sysstat/sysstat", "/etc/sysconfig/sysstat", "/etc/conf.d/sysstat"] if os.path.exists(p))
 conf_before = open(CONF).read()
@@ -161,6 +162,7 @@ finally:
     with open(CONF, "w") as f:
         f.write(conf_before)
     for c in undo:
-        sh(f"{CP} rollback {c}")
+        r = sh(f"{CP} rollback {c} --yes")
+        check(f"turned recording off again (rollback {c})", r.returncode == 0)
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
