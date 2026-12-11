@@ -11,6 +11,7 @@
 
 // Installed server software found from what systemd runs, with its configuration files.
 pub mod apps;
+pub mod autostart;
 // Network interface configuration through whichever tool owns each interface.
 pub mod ifaces;
 // The timer that undoes a change by itself unless it is kept in time.

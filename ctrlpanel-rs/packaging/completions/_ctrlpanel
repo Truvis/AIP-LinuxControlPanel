@@ -175,6 +175,7 @@ _ctrlpanel() {
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
         'troubleshoot:what is wrong right now, worst first'
+        'autostart:open the panel on SSH logins, for everyone or chosen users and groups'
         'scan:rootkit scan (deep: every PID and port, packages verified)'
         'modules:kernel modules: settings, problems, what could load'
         'completions:print a shell completion script'
@@ -317,6 +318,17 @@ _ctrlpanel() {
             _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces"))' && ret=0
+          fi
+          ;;
+        autostart)
+          if (( CURRENT == 4 )) && [[ $words[3] == me ]]; then
+            _values 'me' 'on[the panel opens for you again]' 'off[opt yourself out]' && ret=0
+          elif (( CURRENT >= 4 )) && [[ $words[3] == on ]]; then
+            _alternative 'users:user:_users' 'all:all:(all)' && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[3] == allowed ]]; then
+            _users && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"whether it is on, and for whom" on\:"open it on SSH logins" off\:"stop opening it" me\:"opt yourself out or back in" allowed\:"does it open for a user"))' && ret=0
           fi
           ;;
         troubleshoot)

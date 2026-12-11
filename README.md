@@ -262,6 +262,19 @@ environment it started with (values only for variables such as `LD_PRELOAD` that
 loads; a program that wrote its title over that area, as sshd does, is said to have) and its raw
 /proc files.
 
+**Open on SSH login.** Settings (or `ctrlpanel autostart on all`, or `on alice @wheel`) makes the
+panel open when someone logs in over SSH: everyone, or the users and groups named. It opens only
+for an interactive login with a terminal of at least 60x17, so `ssh host command`, `ssh -t host
+command`, scp, sftp, rsync and scripts that ask for a terminal with no size get the plain shell.
+Quitting the panel leaves the person at their shell. Each shell gets a hook it reads at login:
+- sh and bash: /etc/profile.d;
+- zsh: the same where its zprofile reads /etc/profile (the RHEL family, Arch), and a marked
+  block in /etc/zsh/zprofile where it doesn't (Debian, Ubuntu);
+- fish: /etc/fish/conf.d.
+
+Anyone can opt out for themselves without root (`ctrlpanel autostart me off`). Tested over real
+SSH logins with bash, zsh and fish on Ubuntu 24.04, Debian 12, AlmaLinux 9, Fedora 44 and Arch.
+
 **Firewall, whatever runs it.** Having `nft` or `iptables` installed isn't a firewall: Debian and
 Ubuntu install nftables with its service off (Debian's default `/etc/nftables.conf` accepts
 everything), Fedora and RHEL run firewalld, Arch enables nothing. So Network › Firewall (and

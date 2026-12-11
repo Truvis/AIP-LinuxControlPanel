@@ -412,6 +412,9 @@ const ABOUT_LABEL: &str = " About ";
 const SETTINGS_LABEL: &str = " ⚙ Settings ";
 /// The tag of the Settings form, which the App answers itself.
 const SETTINGS_TAG: &str = "settings";
+
+/// Settings' choices for opening the panel on SSH logins.
+const AUTOSTART_MODES: [&str; 3] = ["off", "everyone", "these users and groups"];
 /// The header's Report label, left of Settings.
 const REPORT_LABEL: &str = " ▤ Report ";
 /// The tag of the Report form, which the App answers itself.
@@ -1955,7 +1958,12 @@ impl App {
                         }
                         if tag == SETTINGS_TAG {
                             self.apply_settings(&values);
-                            match values.get(7).map(String::as_str) {
+                            // opening on SSH logins: previewed as a plan when it changes
+                            if let Some(a) = self.autostart_change(values.get(7).map(String::as_str).unwrap_or(""), values.get(8).map(String::as_str).unwrap_or("")) {
+                                self.handle(a);
+                                return;
+                            }
+                            match values.get(9).map(String::as_str) {
                                 Some("export…") => {
                                     self.open_profile_export();
                                     return;
@@ -1967,7 +1975,7 @@ impl App {
                                 _ => {}
                             }
                             // the tools ticked for install: a plan like any other
-                            if values.get(8).is_some_and(|v| v == "yes") {
+                            if values.get(10).is_some_and(|v| v == "yes") {
                                 let a = Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &crate::sys::recommend::missing(self.sh.distro.family)));
                                 self.handle(a);
                             }
@@ -2323,6 +2331,15 @@ impl App {
         // the recommended tools that are missing, offered for install on saving
         let missing = crate::sys::recommend::missing(self.sh.distro.family);
         let mut fields = fields;
+        // opening the panel on SSH logins (fields 7 and 8): a change is previewed as a plan
+        let auto = crate::sys::autostart::status(&crate::security::Ctx::system(self.sh.distro.family)).who;
+        let (mode, names) = match &auto {
+            None => (AUTOSTART_MODES[0], String::new()),
+            Some(w) if w.all => (AUTOSTART_MODES[1], String::new()),
+            Some(w) => (AUTOSTART_MODES[2], w.describe()),
+        };
+        fields.push(Field::choice("Open on SSH login", mode, &AUTOSTART_MODES, if self.sh.is_root { "open the panel when someone logs in over SSH (interactive logins only; quitting leaves the shell)" } else { "open the panel when someone logs in over SSH: changing it needs root" }));
+        fields.push(Field { show_if: Some((7, AUTOSTART_MODES[2].into())), ..Field::new("Users and groups", names, "user names and @group names, such as alice bob @wheel") });
         // system profiles: export areas to a file, or load one (each opens its own form)
         fields.push(Field::choice("System profile", "keep as is", &["keep as is", "export…", "load…"], "export chosen areas of this machine's configuration to a file, or load one here: previewed, one change"));
         if !missing.is_empty() {
@@ -2423,6 +2440,27 @@ impl App {
     }
 
     /// Apply and save what the Settings form holds.
+    /// The plan that brings opening on SSH logins to what Settings now says, if that differs
+    /// from how it is.
+    fn autostart_change(&self, mode: &str, names: &str) -> Option<Act> {
+        use crate::sys::autostart;
+        let ctx = crate::security::Ctx::system(self.sh.distro.family);
+        let now = autostart::status(&ctx).who;
+        let want = match mode {
+            m if m == AUTOSTART_MODES[0] => None,
+            m if m == AUTOSTART_MODES[1] => Some(Ok(autostart::Who { all: true, ..Default::default() })),
+            m if m == AUTOSTART_MODES[2] => Some(autostart::parse_who(names)),
+            _ => return None,
+        };
+        match (want, &now) {
+            (None, None) => None,
+            (None, Some(_)) => Some(Act::plan(autostart::off_plan(&ctx))),
+            (Some(Err(e)), _) => Some(Act::warn(format!("Open on SSH login: {e}"))),
+            (Some(Ok(w)), Some(n)) if &w == n => None,
+            (Some(Ok(w)), _) => Some(Act::plan(autostart::on_plan(&ctx, &w))),
+        }
+    }
+
     fn apply_settings(&mut self, values: &[String]) {
         let get = |i: usize| values.get(i).cloned().unwrap_or_default();
         let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4), get(5), get(6)));

@@ -72,6 +72,7 @@ _ctrlpanel() {
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             troubleshoot) [[ $sub != history || n -le 3 ]] && cand+=(--json) ;;
+            autostart) [[ -z $sub || $sub == status ]] && cand+=(--json) ;;
             scan) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
@@ -99,7 +100,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups ldap netdisk fw preload scan troubleshoot modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups ldap netdisk fw preload scan troubleshoot autostart modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -316,6 +317,21 @@ _ctrlpanel() {
                     cand=(0 10 50 85)
                 elif ((n == 2)) && [[ $sub == delete ]]; then
                     mapfile -t cand < <(compgen -d -- "$cur")
+                fi
+                ;;
+            autostart)
+                if ((n == 1)); then
+                    cand=(status on off me allowed)
+                elif ((n == 2)) && [[ $sub == me ]]; then
+                    cand=(on off)
+                elif ((n >= 2)) && [[ $sub == on ]]; then
+                    if [[ $cur == @* ]]; then
+                        mapfile -t cand < <(getent group | cut -d: -f1 | sed 's/^/@/')
+                    else
+                        mapfile -t cand < <(getent passwd | cut -d: -f1; echo all)
+                    fi
+                elif ((n == 2)) && [[ $sub == allowed ]]; then
+                    mapfile -t cand < <(getent passwd | cut -d: -f1)
                 fi
                 ;;
             troubleshoot)

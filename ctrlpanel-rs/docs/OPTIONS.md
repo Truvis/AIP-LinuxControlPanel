@@ -283,6 +283,11 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 |---|---|---|---|
 | `preload` | `/etc/ld.so.preload` (read through libc and with direct system calls), LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH in login, shell, systemd and sudo settings and users' dotfiles, systemd's manager environment, every running program's starting environment, executable code from temporary directories, memfd or deleted files, the library search path, and processes hidden from libc's /proc listing; exits 2 on an alert | `--json` | to read every process |
 | `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
+| `autostart [status]` | Whether the panel opens on SSH logins, for whom, and the hooks in place | `--json` | no |
+| `autostart on all\|USER\|@GROUP...` | Open the panel on interactive SSH logins for everyone or these users and groups: /etc/ctrlpanel/autostart.conf and a hook for sh and bash (/etc/profile.d), zsh (a marked block in /etc/zsh/zprofile where it doesn't read /etc/profile) and fish (/etc/fish/conf.d). Never for `ssh host command`, scp, sftp or rsync; quitting leaves the shell | `--yes`, `--dry-run` | yes |
+| `autostart off` | Stop opening it: the hooks and the configuration go | `--yes`, `--dry-run` | yes |
+| `autostart me on\|off` | For your own account: `off` creates ~/.config/ctrlpanel/no-autostart, `on` removes it | | no |
+| `autostart allowed [USER]` | Exit 0 if the panel opens for USER (default: you); what the hook asks | | no |
 | `troubleshoot [SECONDS]` | What is wrong right now, worst first (errors, then saturation, then utilization), each with why and where to look next, and the USE grid, from a SECONDS-long sample (default 3); exits 2 on a critical finding | `--json` | to read every process and the kernel log |
 | `troubleshoot history [DAY]` | Performance history from sysstat (sar): a day's samples (CPU, I/O wait, memory in use, swapping, load, blocked tasks, the busiest disk, the network) with peaks and restarts. DAY: the newest (default), `today`, `yesterday`, `-N` days back or `YYYY-MM-DD`; `--json` for the status and the day |
 | `troubleshoot history days` | The days recorded, with their files and sizes |
