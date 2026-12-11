@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use super::{cell, header, table};
-use crate::distro::Distro;
+use crate::distro::{Distro, Family};
 use crate::security::Ctx;
 use crate::sys::preload::Level;
 use crate::sys::proc;
@@ -65,17 +65,79 @@ fn without_userinfo(value: &str) -> String {
     }
 }
 
-/// The environment as (name, value shown or None), from /proc/PID/environ's NUL-separated text.
-fn environment(raw: &[u8]) -> Vec<(String, Option<String>)> {
-    raw.split(|b| *b == 0)
+/// The environment as (name, value shown or None), from /proc/PID/environ's NUL-separated
+/// text, and how many entries weren't NAME=value with a name the shell would take. Programs
+/// that rewrite their process title (sshd, postgres, nginx: setproctitle) write over the area
+/// the environment was in, and those leftovers are what such entries are.
+fn environment(raw: &[u8]) -> (Vec<(String, Option<String>)>, usize) {
+    let mut bad = 0;
+    let env = raw
+        .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
-        .map(|e| {
+        .filter_map(|e| {
             let e = String::from_utf8_lossy(e);
-            let (name, value) = e.split_once('=').unwrap_or((&e, ""));
+            let Some((name, value)) = e.split_once('=') else {
+                bad += 1;
+                return None;
+            };
+            let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ok {
+                bad += 1;
+                return None;
+            }
             let shown = ENV_SHOWN.contains(&name).then(|| sanitize(&without_userinfo(value)));
-            (sanitize(name), shown)
+            Some((sanitize(name), shown))
         })
-        .collect()
+        .collect();
+    (env, bad)
+}
+
+/// "11804 kB" (as /proc/PID/status writes sizes) in the panel's units; other text as it is.
+fn kib(v: &str) -> String {
+    v.trim().strip_suffix(" kB").and_then(|n| n.trim().parse::<u64>().ok()).map(|n| fmt_bytes(n * 1024)).unwrap_or_else(|| v.to_string())
+}
+
+/// What the flags of an `rpm -V` line say changed (rpm(8), VERIFY OPTIONS).
+fn rpm_flags(flags: &str) -> Vec<&'static str> {
+    let names = [('S', "size"), ('M', "mode"), ('5', "digest"), ('D', "device"), ('L', "link"), ('U', "owner"), ('G', "group"), ('T', "modification time"), ('P', "capabilities")];
+    flags.chars().filter_map(|c| names.iter().find(|(f, _)| *f == c).map(|(_, n)| *n)).collect()
+}
+
+/// Whether `path` still matches what package `pkg` installed, by the package manager's own
+/// check: rpm -V (size, digest, mode, owner, time), dpkg --verify (MD5 sums) or pacman -Qkk.
+/// The package database is on this machine, so root can change it as well.
+fn verify_file(family: Family, pkg: &str, path: &str) -> String {
+    let argv: Vec<&str> = match family {
+        Family::Rhel => vec!["rpm", "-V", pkg],
+        Family::Debian => vec!["dpkg", "--verify", pkg],
+        Family::Arch => vec!["pacman", "-Qkk", pkg],
+        Family::Other => return "not checked (no package manager the panel knows)".into(),
+    };
+    let o = crate::util::run(&argv);
+    let text = format!("{}\n{}", o.out, o.err);
+    if !o.ok() && text.trim().is_empty() {
+        return format!("not checked: {}", o.reason());
+    }
+    // a merged /usr: the package may list /bin/x for what runs as /usr/bin/x (Debian 12, Ubuntu 22.04)
+    let alias = ["/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib64/"].iter().find(|p| path.starts_with(*p)).map(|_| &path[4..]);
+    let line = text.lines().find(|l| l.split_whitespace().any(|w| {
+        let w = w.trim_end_matches(':');
+        w == path || Some(w) == alias
+    }));
+    let tool = argv[..2].join(" ");
+    match (family, line) {
+        (_, None) if o.code == 127 => format!("not checked: {} is missing", argv[0]),
+        (_, None) => format!("matches the package ({tool})"),
+        (Family::Rhel, Some(l)) if l.trim_start().starts_with("missing") => format!("**missing from disk** by {tool}"),
+        (Family::Rhel, Some(l)) => {
+            let f = rpm_flags(l.split_whitespace().next().unwrap_or(""));
+            if f.is_empty() { format!("matches the package ({tool})") } else { format!("**differs from the package**: {} ({tool})", f.join(", ")) }
+        }
+        (Family::Debian, Some(l)) => {
+            if l.split_whitespace().next().is_some_and(|f| f.chars().nth(2) == Some('5')) { format!("**differs from the package**: its MD5 sum ({tool})") } else { format!("matches the package ({tool})") }
+        }
+        (_, Some(l)) => format!("**differs from the package**: {} ({tool})", sanitize(l.trim())),
+    }
 }
 
 /// One mapped file or area of /proc/PID/maps: the permission sets of its regions, how many.
@@ -219,7 +281,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
         vec!["State".into(), status("State")],
         vec!["Threads".into(), me.threads.to_string()],
         vec!["CPU time".into(), format!("{:.1} s", me.ticks as f64 / tck as f64)],
-        vec!["Memory".into(), format!("{} resident, {} virtual, {} swapped", fmt_bytes(me.rss), status("VmSize"), status("VmSwap"))],
+        vec!["Memory".into(), format!("{} resident, {} virtual, {} swapped", fmt_bytes(me.rss), kib(&status("VmSize")), kib(&status("VmSwap")))],
         vec!["OOM score".into(), detail.oom_score.clone()],
     ];
     if let Some((r, w)) = me.io {
@@ -274,11 +336,17 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     let owner = if deleted {
         "deleted from disk since it started: the hash above is of the running copy".to_string()
     } else if path.starts_with('/') {
-        crate::sys::apps::owners(&ctx, std::slice::from_ref(&path)).into_values().next().map(|p| format!("package {p}")).unwrap_or_else(|| "no package owns it (installed by hand, built here, or put there)".into())
+        crate::sys::apps::owners(&ctx, std::slice::from_ref(&path)).into_values().next().unwrap_or_else(|| "no package owns it (installed by hand, built here, or put there)".into())
     } else {
         "unknown".into()
     };
-    rows.push(vec!["Package".into(), owner]);
+    let owned = !deleted && path.starts_with('/') && !owner.contains(' ');
+    if owned {
+        rows.push(vec!["Package".into(), owner.clone()]);
+        rows.push(vec!["Matches its package".into(), verify_file(d.family, &owner, &path)]);
+    } else {
+        rows.push(vec!["Package".into(), owner]);
+    }
     s.push_str(&table(&["", ""], &rows));
     s.push('\n');
 
@@ -323,7 +391,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     s.push_str("## Network\n\n");
     match net.get(&pid) {
         Some(n) => {
-            s.push_str(&table(&["", ""], &[vec!["Listens on".into(), n.listen.join(", ")], vec!["Connections".into(), n.conns.to_string()], vec!["Talks to".into(), n.remote.join(", ")]]));
+            s.push_str(&table(&["", ""], &[vec!["Listens on".into(), n.listen.join(", ")], vec!["Connections".into(), n.conns.to_string()], vec!["Talks to".into(), if n.remote.is_empty() { "nobody (no connected sockets)".into() } else { n.remote.join(", ") }]]));
         }
         None => s.push_str("No sockets of its own that the panel could see.\n"),
     }
@@ -356,7 +424,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     s.push('\n');
 
     // ---- files
-    let _ = writeln!(s, "## Open files\n\n{} descriptors{}.\n", detail.fd_count, if detail.fds.len() >= 200 { "; the first 200 that aren't sockets" } else { "" });
+    let _ = writeln!(s, "## Open files\n\n{} descriptors ({} of them sockets, under Network){}.\n", detail.fd_count, detail.sockets.len(), if detail.fds.len() >= 200 { "; the first 200 that aren't sockets" } else { "" });
     if !detail.fds.is_empty() {
         s.push_str("```\n");
         for x in &detail.fds {
@@ -394,7 +462,14 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     s.push_str("## Environment\n\nThe environment it was started with (/proc/PID/environ does not show later changes, proc_pid_environ(5)). Values are kept only for variables that say how it was started or change what it loads; every other value is left out, since environments carry passwords and tokens.\n\n");
     match std::fs::read(format!("/proc/{pid}/environ")) {
         Ok(raw) => {
-            let env = environment(&raw);
+            let (env, overwritten) = environment(&raw);
+            if overwritten > 0 {
+                let _ = writeln!(
+                    s,
+                    "{overwritten} entr{} aren't NAME=value: the program has written over the area its environment was in (programs that set their own title in ps, as sshd, postgres and nginx do, use it). What was there at start can't be read, an LD_PRELOAD included: the Memory map shows what it actually loaded.\n",
+                    if overwritten == 1 { "y" } else { "ies" }
+                );
+            }
             let loads: Vec<Vec<String>> = env.iter().filter_map(|(n, v)| ENV_LOADS.iter().find(|(x, _)| x == n).map(|(_, why)| vec![n.clone(), v.clone().unwrap_or_default(), why.to_string()])).collect();
             if !loads.is_empty() {
                 s.push_str("**Set, and changes what it loads or runs:**\n\n");
@@ -402,7 +477,11 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
                 s.push('\n');
             }
             let rows: Vec<Vec<String>> = env.iter().map(|(n, v)| vec![n.clone(), v.clone().unwrap_or_else(|| "(value left out)".into())]).collect();
-            s.push_str(&table(&["Variable", "Value"], &rows));
+            if !rows.is_empty() {
+                s.push_str(&table(&["Variable", "Value"], &rows));
+            } else if overwritten == 0 {
+                s.push_str("Empty: it was started with no environment.\n");
+            }
         }
         Err(e) => {
             let _ = writeln!(s, "Can't read /proc/{pid}/environ: {e}");
@@ -444,7 +523,8 @@ mod tests {
     #[test]
     fn environment_values() {
         let raw = b"PATH=/usr/bin\0DB_PASSWORD=hunter2\0https_proxy=http://bob:s3cret@proxy:3128\0LD_PRELOAD=/tmp/x.so\0\0";
-        let env = environment(raw);
+        let (env, bad) = environment(raw);
+        assert_eq!(bad, 0);
         assert_eq!(env[0], ("PATH".into(), Some("/usr/bin".into())));
         assert_eq!(env[1], ("DB_PASSWORD".into(), None));
         assert_eq!(env[2].1.as_deref(), Some("http://(credentials removed)@proxy:3128"));
@@ -499,5 +579,17 @@ mod tests {
         assert_eq!(md.matches("```").count() % 2, 0, "every code block closed");
         assert!(build(&d, pid, Some(u64::MAX)).is_err(), "a different start time is another process");
         assert!(build(&d, i32::MAX, None).is_err());
+    }
+
+    /// An environment area a program wrote its title over: leftovers aren't variables, and are
+    /// counted rather than listed; rpm -V flags in words.
+    #[test]
+    fn overwritten_environment() {
+        let raw = b"hd -D [listener] 0 of 10-100 startups\0\x002\0LANG=C.UTF-8\0";
+        let (env, bad) = environment(raw);
+        assert_eq!(bad, 2);
+        assert_eq!(env, vec![("LANG".to_string(), Some("C.UTF-8".to_string()))]);
+        assert_eq!(rpm_flags("S.5....T."), vec!["size", "digest", "modification time"]);
+        assert_eq!(kib("11804 kB"), crate::util::fmt_bytes(11804 * 1024));
     }
 }

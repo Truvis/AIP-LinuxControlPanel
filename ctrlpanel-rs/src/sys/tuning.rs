@@ -1350,6 +1350,9 @@ pub struct Row {
     pub boot: Option<(String, String)>,
     /// The disk, for a setting kept per disk (Source::Block).
     pub dev: Option<String>,
+    /// The default worked out on this machine where the knob's default names another setting
+    /// (nf_conntrack_max defaults to nf_conntrack_buckets); None: the knob's own default.
+    pub default: Option<String>,
 }
 
 impl Row {
@@ -1375,7 +1378,7 @@ impl Row {
         if k.default.contains("build option") {
             return false;
         }
-        let d = k.default.trim().to_string();
+        let d = self.default.clone().unwrap_or_else(|| k.default.trim().to_string());
         let plain = |d: &str| !d.is_empty() && (d.split_whitespace().all(|w| w.parse::<i64>().is_ok()) || !d.contains(' '));
         if !plain(&d) {
             return false;
@@ -1450,7 +1453,7 @@ pub fn read(ctx: &Ctx) -> Vec<Row> {
     let kept = tmpfiles_lines(&ctx.file(TMPFILES).unwrap_or_default());
     let udev = udev_lines(&ctx.file(UDEV_RULES).unwrap_or_default());
     let disks = block_devices(root);
-    KNOBS
+    let mut rows: Vec<Row> = KNOBS
         .iter()
         .enumerate()
         .flat_map(|(i, k)| match k.source {
@@ -1460,7 +1463,7 @@ pub fn read(ctx: &Ctx) -> Vec<Row> {
                 if key == "net.ipv4.tcp_congestion_control" {
                     choices = security::sysctl_runtime(ctx, "net.ipv4.tcp_available_congestion_control").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
                 }
-                vec![Row { knob: i, value, choices, boot: security::sysctl_persisted(ctx, key), dev: None }]
+                vec![Row { knob: i, value, choices, boot: security::sysctl_persisted(ctx, key), dev: None, default: None }]
             }
             Source::Sysfs { path, choices, .. } => {
                 let raw = root.read_string(path);
@@ -1473,23 +1476,34 @@ pub fn read(ctx: &Ctx) -> Vec<Row> {
                     ch = k.choices.iter().map(|c| c.to_string()).collect();
                 }
                 let boot = kept.iter().find(|(p, _)| p.as_str() == path || (path.contains("/cpu0/") && p.as_str() == path.replace("/cpu0/", "/cpu*/"))).map(|(_, v)| (v.clone(), TMPFILES.to_string()));
-                vec![Row { knob: i, value, choices: ch, boot, dev: None }]
+                vec![Row { knob: i, value, choices: ch, boot, dev: None, default: None }]
             }
             Source::Block { file, .. } => {
                 if disks.is_empty() {
-                    return vec![Row { knob: i, value: None, choices: Vec::new(), boot: None, dev: None }];
+                    return vec![Row { knob: i, value: None, choices: Vec::new(), boot: None, dev: None, default: None }];
                 }
                 disks
                     .iter()
                     .map(|d| {
                         let (value, choices) = root.read_string(&format!("/sys/block/{d}/{file}")).as_deref().map(parse_bracketed).map_or((None, Vec::new()), |(v, c)| (Some(v), c));
                         let boot = udev.get(&(d.clone(), file.to_string())).map(|v| (v.clone(), UDEV_RULES.to_string()));
-                        Row { knob: i, value, choices, boot, dev: Some(d.clone()) }
+                        Row { knob: i, value, choices, boot, dev: Some(d.clone()), default: None }
                     })
                     .collect()
             }
         })
-        .collect()
+        .collect();
+    resolve_defaults(&mut rows);
+    rows
+}
+
+/// Work out the defaults that name another setting: nf_conntrack_max is as large as
+/// nf_conntrack_buckets unless it was set (Documentation/networking/nf_conntrack-sysctl.rst).
+pub fn resolve_defaults(rows: &mut [Row]) {
+    let buckets = rows.iter().find(|r| r.knob().id() == "net.netfilter.nf_conntrack_buckets").and_then(|r| r.value.clone());
+    for r in rows.iter_mut().filter(|r| r.knob().default == "buckets") {
+        r.default = buckets.clone();
+    }
 }
 
 /// The plan that sets a per-disk setting: the /sys file now, and (kept) a udev rule.
@@ -1951,7 +1965,9 @@ pub fn suggest(rows: &[Row], f: &Facts) -> Vec<Suggestion> {
         let (Some(dev), Some(now)) = (&r.dev, &r.value) else { continue };
         let rot = f.rotational.get(dev).copied().unwrap_or(false);
         let has = |c: &str| r.choices.iter().any(|x| x == c);
-        if rot && now == "none" && has("mq-deadline") {
+        // a virtual disk reports itself rotational whatever backs it (virtio-blk does by default), so
+        // in a VM the flag says nothing about seeks
+        if rot && f.virt.is_none() && now == "none" && has("mq-deadline") {
             add("io_scheduler", Some(dev), "mq-deadline", format!("{dev} is a spinning disk with no scheduler: mq-deadline orders requests to cut seeks"), io, Cmp::Eq);
         } else if !rot && dev.starts_with("nvme") && now == "bfq" && has("none") {
             add("io_scheduler", Some(dev), "none", format!("{dev} is an NVMe disk: bfq costs CPU on every request, and the drive orders them itself"), io, Cmp::Eq);
@@ -2095,7 +2111,8 @@ pub const RULES: &[Rule] = &[
     Rule {
         id: "kernel.panic",
         want: "10",
-        cmp: Cmp::AtLeast,
+        // only when it stays halted (0): any other value already reboots on its own
+        cmp: Cmp::Unless("0"),
         when: |f| (!f.graphical && !f.battery).then(|| "a server: after a kernel panic it stays halted until someone resets it; 10 reboots it after 10 s (as Kubernetes nodes do)".into()),
         source: "https://docs.kernel.org/admin-guide/sysctl/kernel.html",
     },
@@ -2215,7 +2232,7 @@ mod tests {
     }
 
     fn row(id: &str, v: &str) -> Row {
-        Row { knob: knob_by_id(id).unwrap(), value: Some(v.into()), choices: vec![], boot: None, dev: None }
+        Row { knob: knob_by_id(id).unwrap(), value: Some(v.into()), choices: vec![], boot: None, dev: None, default: None }
     }
 
     #[test]
@@ -2288,6 +2305,8 @@ mod tests {
         let sug = suggest(&rows, &f);
         assert_eq!(sug.len(), 1, "{sug:?}");
         assert_eq!((sug[0].dev.as_deref(), sug[0].want.as_str()), (Some("sda"), "mq-deadline"));
+        let vm = Facts { virt: Some("kvm".into()), ..f.clone() };
+        assert!(suggest(&rows, &vm).iter().all(|x| KNOBS[x.knob].id() != "io_scheduler"), "a VM's disk says it spins whatever backs it");
         let p = suggestions_plan(&ctx, &rows, &sug, "x").unwrap();
         assert!(format!("{p:?}").contains("/sys/block/sda/queue/scheduler") && !format!("{p:?}").contains("nvme0n1"));
         // profiles don't carry per-disk values
@@ -2350,5 +2369,19 @@ mod tests {
         let m = tmpfiles_lines("# x\nw /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\nw /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor - - - - performance\nd /run/x 0755 root root -\n");
         assert_eq!(m.get("/sys/kernel/mm/transparent_hugepage/enabled").map(String::as_str), Some("madvise"));
         assert_eq!(m.len(), 2);
+    }
+
+    /// nf_conntrack_max's default is the bucket count: equal is unchanged, larger is changed; a
+    /// panic setting that already reboots isn't told to start rebooting.
+    #[test]
+    fn defaults_that_name_another_setting() {
+        let mut rows = vec![row("net.netfilter.nf_conntrack_max", "262144"), row("net.netfilter.nf_conntrack_buckets", "262144")];
+        resolve_defaults(&mut rows);
+        assert!(!rows[0].changed(), "max equal to the buckets is the default");
+        rows[0].value = Some("524288".into());
+        assert!(rows[0].changed());
+        let srv = Facts::default();
+        assert!(!suggest(&[row("kernel.panic", "1")], &srv).iter().any(|x| KNOBS[x.knob].id() == "kernel.panic"), "1 already reboots");
+        assert!(suggest(&[row("kernel.panic", "0")], &srv).iter().any(|x| KNOBS[x.knob].id() == "kernel.panic"));
     }
 }

@@ -232,18 +232,35 @@ clipboard, also over SSH). Twenty colour themes, picked from a drop-down list in
 drawn neon and starship-console backgrounds and three light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock.
 
 **Reports.** `ctrlpanel report` (or Report in the header) writes a Markdown snapshot of the
-machine for an audit trail, a ticket or a change review: the hardening audit with a bar per
-category and every failing check's evidence and references, the firewall's traffic path drawn as
-a Mermaid diagram with each listening port's verdict (reaches it, blocked by a rule, blocked by
-the default policy), accounts and sudo, services, updates, storage bars, certificates, modules
-and tuning. Each section can be written on its own (`ctrlpanel report firewall`).
+machine for an audit trail, a ticket or a change review. The header identifies the machine as an
+asset inventory would (addresses and MACs, hardware) and stamps the time with its zone and
+whether the clock is synchronized. The summary leads with what to fix first: the high-severity
+failures with how to fix each, the ports other hosts can reach, pending security updates, a
+reboot still owed, automatic updates off, full disks and expiring certificates. Then:
+- the hardening audit, most severe first, with each check's evidence, fix command and references,
+  and how the score is weighed;
+- the firewall's traffic path drawn as a Mermaid diagram with each listening port's verdict
+  (reaches it, blocked by a rule, blocked by the default policy);
+- interfaces, routes and resolvers;
+- an access review: every account with a way in (shell, password or SSH key), its password's
+  age, its last login and whether it has gone dormant (45 days, CIS Controls safeguard 5.3), and
+  who can act as root through sudo or a root-equivalent group;
+- services; patch status (how fresh the package lists are, the last change, every pending
+  update with its advisory where dnf names one);
+- file systems with free space and inodes;
+- certificates with what they cover, issuer, trust and key;
+- modules and tuning (in a container, marked as the host's).
+
+Each section can be written on its own (`ctrlpanel report firewall`).
 For an incident, `E` on any process (Processes, Network › Processes, an app's processes, or the
 button in its popup) or `ctrlpanel report process PID` writes everything about one process: its
 signs with ATT&CK techniques, the chain of parents and every process it started, its network use,
 privileges and namespaces, the executable's SHA-256 (read through /proc/PID/exe, so a program
-deleted after it started is hashed as it runs) and owning package, open files, the memory map,
-the environment it started with (values only for variables such as `LD_PRELOAD` that change what
-it loads) and its raw /proc files.
+deleted after it started is hashed as it runs), its owning package and whether the file still
+matches it (`rpm -V`, `dpkg --verify`, `pacman -Qkk`), open files, the memory map, the
+environment it started with (values only for variables such as `LD_PRELOAD` that change what it
+loads; a program that wrote its title over that area, as sshd does, is said to have) and its raw
+/proc files.
 
 **Firewall, whatever runs it.** Having `nft` or `iptables` installed isn't a firewall: Debian and
 Ubuntu install nftables with its service off (Debian's default `/etc/nftables.conf` accepts
@@ -824,6 +841,8 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Security: `u` | undo the last change; the Change history tab rolls back any (Enter) |
 | Startup: `e`/`d`, `E`/`D`, `m`/`M` | start at boot or not (capitals also act now), mask or unmask |
 | `→` `←` in a wide table (or Shift-wheel, or drag the bar on its bottom edge) | scroll its columns; `←` at the first column goes to the sidebar |
+| A click in the status line | on a file it names (a saved report, say): opens it, Markdown formatted; elsewhere: copies the message. Shift+drag selects text in most terminals |
+| `W` (or click Columns in the toolbar) | every column at the width of its longest value, nothing cut short (`→` brings in the ones past the edge), or fitted to the screen again; remembered |
 | In a popup: `Tab`, `Enter`, `Esc` | pick a file it refers to, open it on top, go back one level (`q` closes them all) |
 | Dashboard: `b`, `r` | reboot or power off (now or scheduled), restart what needs it |
 | Processes: `p`, `z`/`c`, `s` | priority, CPUs and limits; freeze and resume; send any signal |

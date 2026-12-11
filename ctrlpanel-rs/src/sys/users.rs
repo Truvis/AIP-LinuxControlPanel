@@ -98,6 +98,159 @@ pub fn accounts() -> Vec<Account> {
         .collect()
 }
 
+/// A shell that lets the account log in: anything but empty, nologin, false and the old
+/// halt, shutdown and sync accounts' commands.
+pub fn login_shell(shell: &str) -> bool {
+    let base = shell.trim().rsplit('/').next().unwrap_or("");
+    !base.is_empty() && !matches!(base, "nologin" | "false" | "sync" | "shutdown" | "halt")
+}
+
+/// How many keys `home`'s ~/.ssh/authorized_keys and authorized_keys2 hold (sshd's default
+/// AuthorizedKeysFile, sshd_config(5)); lines that aren't keys don't count.
+pub fn authorized_key_count(home: &str) -> usize {
+    ["authorized_keys", "authorized_keys2"].iter().map(|f| crate::sys::sshkeys::keys(&read(&format!("{}/.ssh/{f}", home.trim_end_matches('/')))).len()).sum()
+}
+
+/// Seconds since 1970 of a login record's date: "Fri Dec 11 18:24:30 +0000 2026" (lastlog,
+/// lastlog2) or "Fri Dec 11 18:24:30 2026" (last -F, in local time). The weekday is optional.
+pub fn parse_login_date(s: &str) -> Option<i64> {
+    let mut w: Vec<&str> = s.split_whitespace().collect();
+    if w.first().is_some_and(|x| ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(x)) {
+        w.remove(0);
+    }
+    let m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|x| Some(x) == w.first())? as i64 + 1;
+    let d: i64 = w.get(1)?.parse().ok()?;
+    let t: Vec<i64> = w.get(2)?.split(':').filter_map(|x| x.parse().ok()).collect();
+    let (off, y) = match (w.get(3), w.get(4)) {
+        (Some(z), Some(y)) if z.starts_with(['+', '-']) && z.len() == 5 => {
+            let n: i64 = z[1..].parse().ok()?;
+            let secs = (n / 100) * 3600 + (n % 100) * 60;
+            (Some(if z.starts_with('-') { -secs } else { secs }), y.parse::<i64>().ok()?)
+        }
+        (Some(y), _) => (None, y.parse::<i64>().ok()?),
+        _ => return None,
+    };
+    if t.len() != 3 {
+        return None;
+    }
+    match off {
+        Some(off) => {
+            let day = crate::sys::aging::date_to_day(&format!("{y:04}-{m:02}-{d:02}"))?;
+            Some(day * 86_400 + t[0] * 3600 + t[1] * 60 + t[2] - off)
+        }
+        None => {
+            // local time: mktime works out the offset, daylight saving included
+            // SAFETY: tm is zeroed and filled in; mktime only reads and normalizes it.
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            tm.tm_year = (y - 1900) as i32;
+            tm.tm_mon = (m - 1) as i32;
+            tm.tm_mday = d as i32;
+            (tm.tm_hour, tm.tm_min, tm.tm_sec) = (t[0] as i32, t[1] as i32, t[2] as i32);
+            tm.tm_isdst = -1;
+            let e = unsafe { libc::mktime(&mut tm) };
+            (e != -1).then_some(e as i64)
+        }
+    }
+}
+
+/// lastlog's and lastlog2's table (Username, Port, From, Latest): account -> when it last
+/// logged in; "**Never logged in**" rows are left out.
+pub fn parse_lastlog(text: &str) -> HashMap<String, i64> {
+    text.lines()
+        .skip(1)
+        .filter(|l| !l.contains("**Never"))
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            // the date is the last six words with an offset, five without
+            let n = if w.len() >= 7 && w[w.len() - 2].starts_with(['+', '-']) { 6 } else { 5 };
+            let when = parse_login_date(&w.get(w.len().checked_sub(n)?..)?.join(" "))?;
+            Some((w.first()?.to_string(), when))
+        })
+        .collect()
+}
+
+/// `last -F -w` (or `wtmpdb last -F`): account -> its newest login in the history. The date
+/// starts at the first weekday after the name; reboot and shutdown records are left out.
+pub fn parse_last(text: &str) -> HashMap<String, i64> {
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for l in text.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let Some(name) = w.first() else { continue };
+        if matches!(*name, "reboot" | "shutdown" | "wtmp" | "wtmpdb") {
+            continue;
+        }
+        let Some(i) = w.iter().skip(1).position(|x| ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(x)) else { continue };
+        if let Some(when) = w.get(i + 1..i + 6).and_then(|d| parse_login_date(&d.join(" "))) {
+            let e = out.entry(name.to_string()).or_insert(when);
+            *e = (*e).max(when);
+        }
+    }
+    out
+}
+
+/// When each account last logged in, as far as the records say: lastlog2 or lastlog, and the
+/// login history (wtmp, or wtmpdb where it replaced it), the newest of them. An account missing
+/// from the map never logged in; None when no record could be read at all.
+pub fn last_login_times() -> Option<HashMap<String, i64>> {
+    let mut out = HashMap::new();
+    let mut read_any = false;
+    for argv in [&["lastlog2"][..], &["lastlog"][..]] {
+        let o = run(argv);
+        if o.ok() && !o.out.trim().is_empty() {
+            out = parse_lastlog(&o.out);
+            read_any = true;
+            break;
+        }
+    }
+    for argv in [&["last", "-F", "-w"][..], &["wtmpdb", "last", "-F"][..]] {
+        let o = run(argv);
+        if o.ok() && !o.out.trim().is_empty() {
+            for (k, v) in parse_last(&o.out) {
+                let e = out.entry(k).or_insert(v);
+                *e = (*e).max(v);
+            }
+            read_any = true;
+            break;
+        }
+    }
+    read_any.then_some(out)
+}
+
+/// One sudo rule (a user specification, sudoers(5)): who it names as written (a user, a
+/// %group or an alias), the rest of it, whether it skips the password, and its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SudoRule {
+    /// The user list as written: alice, %sudo, ADMINS.
+    pub who: String,
+    /// Hosts, run-as and commands: ALL=(ALL:ALL) ALL.
+    pub what: String,
+    /// NOPASSWD: somewhere in it.
+    pub nopasswd: bool,
+    /// The file it is in.
+    pub file: String,
+}
+
+/// The user specifications in sudoers() output ("== FILE" then indented lines): Defaults,
+/// aliases and includes are left out.
+pub fn parse_sudo_rules(lines: &[String]) -> Vec<SudoRule> {
+    let mut file = String::new();
+    let mut out = Vec::new();
+    for l in lines {
+        if let Some(f) = l.strip_prefix("== ") {
+            file = f.split(':').next().unwrap_or(f).to_string();
+            continue;
+        }
+        let t = l.trim();
+        let first = t.split_whitespace().next().unwrap_or("");
+        if t.is_empty() || first.starts_with("Defaults") || first.ends_with("_Alias") || t.starts_with('@') || t.starts_with("#include") {
+            continue;
+        }
+        let Some((who, what)) = t.split_once(char::is_whitespace) else { continue };
+        out.push(SudoRule { who: who.to_string(), what: what.trim().to_string(), nopasswd: what.contains("NOPASSWD:"), file: file.clone() });
+    }
+    out
+}
+
 /// One group.
 #[derive(Clone, Debug, Default)]
 pub struct Group {
@@ -336,5 +489,66 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!((v[0].user.as_str(), v[0].line.as_str(), v[0].from.as_str(), v[0].idle.as_str(), v[0].pid.as_str()), ("root", "pts/0", "10.0.0.5", "00:05", "12345"));
         assert_eq!((v[1].from.as_str(), v[1].since.as_str(), v[1].idle.as_str()), ("", "2026-12-07 08:12", "."));
+    }
+
+    /// Login shells: nologin, false and the old halt/shutdown/sync accounts give no login.
+    #[test]
+    fn login_shells() {
+        for sh in ["/bin/bash", "/usr/bin/zsh", "/usr/bin/git-shell", "/bin/sh"] {
+            assert!(login_shell(sh), "{sh}");
+        }
+        for sh in ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/bin/sync", "/sbin/shutdown", "/sbin/halt", ""] {
+            assert!(!login_shell(sh), "{sh}");
+        }
+    }
+
+    /// lastlog's table as Ubuntu 24.04 and AlmaLinux 9 print it, and last -F's history.
+    #[test]
+    fn login_records() {
+        // a fixed offset, so the test doesn't depend on the local time zone
+        assert_eq!(parse_login_date("Fri Dec 11 18:24:30 +0000 2026"), Some(1_797_013_470));
+        assert_eq!(parse_login_date("Dec 11 18:24:30 -0130 2026"), Some(1_797_013_470 + 5400));
+        assert_eq!(parse_login_date("Fri Dec 11 18:24 2026"), None);
+        let ll = "Username         Port     From   Latest\n\
+root          **Never logged in**\n\
+alice            pts/0    127.0.0.1               Fri Dec 11 18:24:30 +0000 2026\n\
+bob              tty1           Mon Mar  2 09:00:00 +0100 2026\n";
+        let m = parse_lastlog(ll);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(m["alice"], 1_797_013_470);
+        assert_eq!(m["bob"], parse_login_date("Mar 2 08:00:00 +0000 2026").unwrap());
+        let last = "alice    pts/0        127.0.0.1        Fri Dec 11 18:24:30 2026 - Fri Dec 11 18:24:30 2026  (00:00)\n\
+  alice    pts/1        10.0.0.9         Thu Dec 10 08:00:00 2026 - crash   (1+00:00)\n\
+  reboot   system boot  6.18.44-fc-v1523 Fri Dec 11 18:23:47 2026   still running\n\
+  \n\
+  wtmp begins Fri Dec 11 18:23:47 2026\n";
+        let h = parse_last(last);
+        assert_eq!(h.len(), 1, "reboot and the trailer aren't logins: {h:?}");
+        assert_eq!(h["alice"], parse_login_date("Fri Dec 11 18:24:30 2026").unwrap(), "the newest of the two");
+    }
+
+    /// sudo user specifications: Defaults, aliases and includes left out; NOPASSWD seen; the
+    /// file each came from kept.
+    #[test]
+    fn sudo_rule_lines() {
+        let lines: Vec<String> = [
+            "== /etc/sudoers",
+            "  Defaults env_reset",
+            "  Defaults:root !secure_path",
+            "  User_Alias ADMINS = alice, bob",
+            "  root ALL=(ALL:ALL) ALL",
+            "  %sudo ALL=(ALL:ALL) ALL",
+            "  @includedir /etc/sudoers.d",
+            "== /etc/sudoers.d/deploy",
+            "  deploy ALL=(ALL) NOPASSWD: ALL",
+            "== /etc/sudoers.d/broken: PermissionDenied (root needed)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let r = parse_sudo_rules(&lines);
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert_eq!((r[1].who.as_str(), r[1].what.as_str(), r[1].nopasswd), ("%sudo", "ALL=(ALL:ALL) ALL", false));
+        assert_eq!((r[2].who.as_str(), r[2].nopasswd, r[2].file.as_str()), ("deploy", true, "/etc/sudoers.d/deploy"));
     }
 }
