@@ -120,3 +120,5 @@ pub mod systemd;
 pub mod users;
 /// Directory accounts: nsswitch sources, SSSD as an LDAP client (join, leave, look up).
 pub mod directory;
+/// Network block devices: NBD (nbd-client) and iSCSI (iscsiadm).
+pub mod netdisk;

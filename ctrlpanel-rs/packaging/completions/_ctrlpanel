@@ -171,6 +171,7 @@ _ctrlpanel() {
         'btrfs:btrfs space, device errors, scrub, balance and snapshots'
         'backups:backup jobs: last success, schedule, where to; run now, timer on or off'
         'ldap:where accounts come from; join or leave an LDAP directory through SSSD'
+        'netdisk:network block devices: NBD exports and iSCSI targets'
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
         'troubleshoot:what is wrong right now, worst first'
@@ -258,6 +259,19 @@ _ctrlpanel() {
           ;;
         autofs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"mount points, maps and shares" add-dir\:"a new automount directory" add\:"a share under a mount point" add-direct\:"a direct mount" remove\:"remove a share or a mount point" start\:"start autofs and at boot"))' && ret=0 ;;
         raid) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"md arrays and their members" check\:"start a check of an array" repair\:"start a repair of an array" idle\:"stop a check or repair" remove\:"take a member out" add\:"add a disk" conf\:"record the arrays in mdadm.conf" monitor\:"start mdadm'"'"'s monitor" schedule\:"check the arrays on a schedule"))' '2:array:_files -W /dev -g "md*"' '3:device:_files -W /dev' && ret=0 ;;
+        netdisk)
+          if (( CURRENT == 4 )) && [[ $words[2] == nbd ]]; then
+            _values 'action' 'connect[connect an NBD export]' 'disconnect[disconnect a device]' && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == iscsi ]]; then
+            _values 'action' 'discover[list the targets of a portal]' 'login[log in to a target]' 'logout[log out of a target]' && ret=0
+          elif (( CURRENT == 5 )) && [[ $words[2] == boot ]]; then
+            _values 'state' on off && ret=0
+          elif (( CURRENT > 6 )); then
+            _values 'option' 'port[the NBD port]' 'device[the nbdN device]' 'noboot[not at boot]' && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"NBD devices and iSCSI targets" nbd\:"connect or disconnect an NBD export" iscsi\:"discover, log in, log out" boot\:"at boot on or off"))' && ret=0
+          fi
+          ;;
         ldap)
           if (( CURRENT > 4 )) && [[ $words[2] == join ]]; then
             _values 'setting' 'tls[starttls, ldaps or none]' 'ca[the CA certificate file]' 'name[the SSSD domain name]' 'nohome[no home directories at first login]' 'nocache[no offline logins]' && ret=0
