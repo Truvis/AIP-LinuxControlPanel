@@ -86,11 +86,20 @@ loads its firewall rules instead, as a change that waits to be kept.
 .TP
 .BR report " [" full | summary | security | firewall | network | users | services | packages | storage | certificates | modules | tuning ]
 A Markdown report of the machine on standard output: the full snapshot (the default), or one
-section. The firewall section draws the traffic path as a Mermaid diagram (other hosts, the
-firewall and its incoming policy, each listening port and whether traffic reaches it) and lists
-every listening port with its verdict; the audit section has a bar per category and every
-failing check with its evidence and references. In the panel, Report in the header saves one
-to
+section. The header names the machine's addresses, MACs and hardware and stamps the time with its
+zone and whether the clock is synchronized. The summary lists the high-severity failures to fix
+first, with the command for each, and the ports other hosts can reach, pending security updates,
+a reboot still owed, automatic updates, full file systems and expiring certificates. The audit
+section has a bar per category, says how the score is weighed, and lists every failing and
+warning check most severe first with its evidence, fix and references. The firewall section draws
+the traffic path as a Mermaid diagram (other hosts, the firewall and its incoming policy, each
+listening port and whether traffic reaches it) and lists every listening port with its verdict.
+The accounts section lists every account with a login shell, a password or an SSH key, with its
+password's age and its last login (from lastlog or lastlog2 and the login history), marks those
+unused for 45 days as dormant, and lists who can act as root through sudo or a root-equivalent
+group. The packages section says how fresh the package lists are, the last change, whether a
+reboot is owed and every pending update (with its advisory where dnf names one). In the panel,
+Report in the header saves one to
 .I /var/lib/ctrlpanel/reports
 (mode 0600). Reports only read.
 .TP
@@ -100,7 +109,8 @@ output: its signs with their ATT&CK techniques, its arguments one per line, the 
 (\fI/proc/PID/loginuid\fP), the chain of parents and every process started from it with full
 command lines, its network use, its capabilities, seccomp, LSM label and namespaces, the
 executable's SHA-256 (read through \fI/proc/PID/exe\fP, so a deleted program is hashed as it
-runs) and the package that owns it, open files, the memory map (with anonymous executable and
+runs), the package that owns it and whether the file still matches it
+(\fBrpm -V\fP, \fBdpkg --verify\fP, \fBpacman -Qkk\fP), open files, the memory map (with anonymous executable and
 writable-and-executable regions counted), the environment it started with, and its raw
 \fI/proc\fP files.
 Environment values are kept only for variables that say how it was started or change what it

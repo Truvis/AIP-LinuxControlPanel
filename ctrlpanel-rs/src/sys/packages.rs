@@ -6,7 +6,7 @@
 //! Package manager adapters for the three supported families. Only Debian/Ubuntu (apt)
 //! is exercised against a real system in the test suite; dnf and pacman follow their docs.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::distro::Family;
 use crate::util::{run, run_timeout, sanitize, which};
@@ -22,6 +22,9 @@ pub struct Update {
     pub to: String,
     /// It comes from a security pocket or fixes a security advisory.
     pub security: bool,
+    /// The advisories it fixes (dnf: ALSA-2026:1234, FEDORA-2025-...), where the package
+    /// manager names them; empty elsewhere.
+    pub advisory: String,
 }
 
 /// The package manager's name, for messages.
@@ -110,8 +113,15 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
             }
             // Security advisories name a full NEVRA (openssl-1:3.0.7-27.el9.x86_64): the package name is
             // what is left before the last two hyphens.
-            let sec: HashSet<String> = dnf_advisories(&run(&["dnf", "-q", "updateinfo", "list", "--security"]).out).into_iter().map(|(_, p)| p.rsplitn(3, '-').last().unwrap_or(&p).to_string()).collect();
-            Ok(o.out
+            // package name -> the advisories that fix it
+            let mut sec: HashMap<String, Vec<String>> = HashMap::new();
+            for (adv, p) in dnf_advisories(&run(&["dnf", "-q", "updateinfo", "list", "--security"]).out) {
+                let v = sec.entry(p.rsplitn(3, '-').last().unwrap_or(&p).to_string()).or_default();
+                if !v.contains(&adv) {
+                    v.push(adv);
+                }
+            }
+            let mut ups: Vec<Update> = o.out
                 .lines()
                 // One "name.arch version repository" line per update; continuation lines start with a space,
                 // and the Obsoleting section and the metadata note aren't updates.
@@ -120,10 +130,23 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
                     let f: Vec<&str> = l.split_whitespace().collect();
                     (f.len() >= 3).then(|| {
                         let name = f[0].rsplit_once('.').map(|(n, _)| n).unwrap_or(f[0]);
-                        Update { security: sec.iter().any(|s| s == name), name: sanitize(name), to: sanitize(f[1]), from: String::new() }
+                        let adv = sec.get(name);
+                        Update { security: adv.is_some(), advisory: adv.map(|v| sanitize(&v.join(", "))).unwrap_or_default(), name: sanitize(name), to: sanitize(f[1]), from: String::new() }
                     })
                 })
-                .collect())
+                .collect();
+            // dnf check-update doesn't say what is installed: rpm does, for all of them at once
+            if !ups.is_empty() {
+                let mut argv = vec!["rpm", "-q", "--qf", "%{NAME} %|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\\n"];
+                argv.extend(ups.iter().map(|u| u.name.as_str()));
+                let inst = parse_rpm_versions(&run(&argv).out);
+                for u in &mut ups {
+                    if let Some(v) = inst.get(&u.name) {
+                        u.from = v.clone();
+                    }
+                }
+            }
+            Ok(ups)
         }
         Family::Arch => {
             if !which("checkupdates") {
@@ -145,12 +168,27 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
                 .lines()
                 .filter_map(|l| {
                     let f: Vec<&str> = l.split_whitespace().collect();
-                    (f.len() >= 4).then(|| Update { name: sanitize(f[0]), from: sanitize(f[1]), to: sanitize(f[3]), security: false })
+                    (f.len() >= 4).then(|| Update { name: sanitize(f[0]), from: sanitize(f[1]), to: sanitize(f[3]), ..Update::default() })
                 })
                 .collect())
         }
         Family::Other => Err("no supported package manager".into()),
     }
+}
+
+/// `rpm -q --qf '%{NAME} [EPOCH:]VERSION-RELEASE\n'` output: name -> version, the first of each
+/// name (a package installed for two architectures prints twice); "package X is not installed"
+/// lines are left out.
+pub fn parse_rpm_versions(out: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for l in out.lines() {
+        if let Some((n, v)) = l.trim().split_once(' ')
+            && !l.starts_with("package ")
+        {
+            m.entry(sanitize(n)).or_insert_with(|| sanitize(v.trim()));
+        }
+    }
+    m
 }
 
 /// `apt list --upgradable` lines: name/suite version arch [upgradable from: old]
@@ -163,7 +201,7 @@ pub fn parse_apt_upgradable(out: &str) -> Vec<Update> {
             let (name, suite) = name_suite.split_once('/')?;
             let to = rest.split_whitespace().next()?;
             let from = l.rsplit("upgradable from: ").next()?.trim_end_matches(']');
-            Some(Update { name: sanitize(name), to: sanitize(to), from: sanitize(from), security: suite.split(',').any(|s| s.ends_with("-security")) })
+            Some(Update { name: sanitize(name), to: sanitize(to), from: sanitize(from), security: suite.split(',').any(|s| s.ends_with("-security")), advisory: String::new() })
         })
         .collect()
 }
@@ -365,5 +403,16 @@ mod tests {
         let a = parse_pacman_log("[2026-12-06T10:00:01+0000] [PACMAN] Running 'pacman -S nginx'\n[2026-12-06T10:00:02+0000] [ALPM] installed nginx (1.26.2-1)\n[2026-12-06T11:00:00+0000] [ALPM] upgraded linux (6.12.1-1 -> 6.12.2-1)\n");
         assert_eq!(a.len(), 2);
         assert_eq!((a[1].action.as_str(), a[1].name.as_str(), a[1].version.as_str()), ("upgraded", "linux", "6.12.2-1"));
+    }
+
+    /// rpm's query for installed versions: epochs kept, a second architecture and packages that
+    /// aren't installed left out.
+    #[test]
+    fn rpm_versions() {
+        let out = "openssl 1:3.5.9-1.el9_9\nglibc 2.34-290.el9_9.1\nglibc 2.34-290.el9_9.1\npackage gone is not installed\n";
+        let m = parse_rpm_versions(out);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["openssl"], "1:3.5.9-1.el9_9");
+        assert!(!m.contains_key("package"));
     }
 }
