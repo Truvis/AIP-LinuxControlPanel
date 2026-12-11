@@ -11,6 +11,8 @@ booting full operating systems as root.
 on any machine, clicks every toolbar toggle and key-bar key of every tab and presses the same
 keys, and reports each action that shows no reaction. Run it with a section list to split it
 across several terminals: `python3 tests/e2e/ui_click_test.py target/release/ctrlpanel 123`.
+`status_links_ui.py` (no container either) writes a report from the header's Report button, opens it from the path in the status line (formatted: no `#`, tables drawn with │), and copies the message with a click (OSC 52), its path still a link afterwards: 10 checks.
+
 `popup_test.py` (no container either) checks the popups: the same frame for each, the key bar
 naming the selected row, a double click on a row in every section, a popup's action button, and the inline editor
 (typing, Esc twice, Ctrl-S, F3, the Save button, a click placing the cursor).
