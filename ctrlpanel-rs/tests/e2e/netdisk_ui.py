@@ -51,6 +51,8 @@ def text():
 def key(k, t=1.0):
     # The panel drops keys while a change is still being applied ("working… please wait"): a
     # change's side effect can show (a file gone) before its last steps (a systemd reload) end.
+    # Look at the screen as it is now first: until() doesn't read it.
+    pump(0.3)
     end = time.time() + 120
     while "working… please wait" in text() and time.time() < end:
         pump(0.3)
