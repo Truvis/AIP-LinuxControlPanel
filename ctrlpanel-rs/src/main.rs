@@ -2086,7 +2086,7 @@ fn history_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             };
             println!("\n{}  {} ({} samples)", paint(&s.date, "1"), s.path, s.samples.len());
             for m in [Metric::Cpu, Metric::Iowait, Metric::Mem, Metric::SwapOut, Metric::Load, Metric::Disk, Metric::Net, Metric::NetErr] {
-                if let Some((v, t)) = perfhist::peak(&s.samples, m) {
+                if let Some((v, t)) = perfhist::peak(&s.samples, m).filter(|p| p.0 > 0.0) {
                     println!("  peak {:<11} {} at {}", m.label(), paint(&m.fmt(v), color(m, v)), hhmm(t));
                 }
             }

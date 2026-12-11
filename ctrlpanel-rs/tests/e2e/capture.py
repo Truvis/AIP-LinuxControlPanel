@@ -14,6 +14,7 @@ demo data:
   python3 capture.py --setup            # demo users, keys, cron and backup jobs, maps, rules
   python3 capture.py [CTRLPANEL] [OUT]  # the tour (defaults /work/ctrlpanel, /work/shots)
   python3 capture.py --only storage-vm  # the kernel-backed Storage tabs only, for a VM
+  python3 capture.py --only history     # Troubleshoot › History on perfhist-demo.sh's day
 
 Nothing the tour previews is applied: every preview is declined with n."""
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time
@@ -151,6 +152,15 @@ if ONLY == "storage-vm":
     key("v", 2); shot("14k-storage-network-disks")
     key("q", 1)
     sys.exit(0)
+if ONLY == "history":
+    # Troubleshoot › History: yesterday, the day perfhist-demo.sh recorded, and a sample's details
+    key("!", 4)
+    key("v", 1.5)
+    key("v", 4)
+    key("[", 5)
+    shot("29c-troubleshoot-history")
+    key("q", 1)
+    sys.exit(0)
 
 # CPU activity for the graphs: sha256sum reads /dev/zero until timeout ends it
 subprocess.Popen(["timeout", "14", "sha256sum", "/dev/zero"])
@@ -241,7 +251,7 @@ key("v", 0.8)
 key("=", 9); shot("24-cleanup")
 tabs("+", 4, ["27-tuning", "27b-tuning-suggestions", "27c-tuning-profiles"])
 key("*", 4); shot("28-containers")
-tabs("!", 6, ["29-troubleshoot", "29b-troubleshoot-use"], {"29b-troubleshoot-use": 5})
+tabs("!", 6, ["29-troubleshoot", "29b-troubleshoot-use", "29c-troubleshoot-history"], {"29b-troubleshoot-use": 5, "29c-troubleshoot-history": 4})
 
 # an app's own section: from the Dashboard, Shift+Tab wraps round to the last section and steps
 # back through the apps (sorted by title) until nginx's is open

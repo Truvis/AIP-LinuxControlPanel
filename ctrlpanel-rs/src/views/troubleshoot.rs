@@ -260,7 +260,8 @@ impl Troubleshoot {
                 return;
             }
         };
-        let [top, rest] = Layout::vertical([Constraint::Length(10), Constraint::Min(5)]).areas(area);
+        // the state line, the five charts and the hours, in a border
+        let [top, rest] = Layout::vertical([Constraint::Length(9), Constraint::Min(5)]).areas(area);
         let cpus = cpus_of(s);
         let inner_w = top.width.saturating_sub(2) as usize;
         let label_w = 11;
@@ -278,7 +279,11 @@ impl Troubleshoot {
             let mut spans = vec![Span::styled(format!("{:<w$}", m.label(), w = label_w), fg(MUTED))];
             spans.extend(spark(s, m, start, width, cpus));
             let peak = perfhist::peak(&s.samples, m);
-            let p = peak.map_or("  no data".to_string(), |(v, t)| format!("  peak {} at {}", m.fmt(v), hhmm(t)));
+            let p = match peak {
+                None => "  no data".to_string(),
+                Some((v, _)) if v <= 0.0 => "  none all day".to_string(),
+                Some((v, t)) => format!("  peak {} at {}", m.fmt(v), hhmm(t)),
+            };
             let pc = peak.and_then(|(v, _)| m.sev(v, cpus)).map_or(MUTED, |v| sev_cell(Some(v)).1);
             spans.push(Span::styled(p, fg(pc)));
             lines.push(Line::from(spans));

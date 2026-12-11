@@ -103,6 +103,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | SELinux port labels | Security › Access control `P`, `ctrlpanel mac port` | panel, cli |
 | SELinux booleans | Security › Access control, `ctrlpanel mac bool` | panel, cli |
 | Troubleshooting resource problems (USE method: errors, saturation, utilization) | Troubleshoot (`!`), `ctrlpanel troubleshoot` | panel, cli |
+| Performance history (sar): what the machine did earlier, day by day; turning recording on, how often, how long | Troubleshoot › History, `ctrlpanel troubleshoot history` | panel, cli |
 | Rootkit detection (hidden processes, sockets, eBPF, ftrace hooks, trojaned binaries) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
 | SELinux file-context rules (semanage fcontext) | Security › Access control `F`, `ctrlpanel mac fcontext` | panel, cli |
 | SELinux permissive domains | Security › Access control `D`, `ctrlpanel mac permissive` | panel, cli |

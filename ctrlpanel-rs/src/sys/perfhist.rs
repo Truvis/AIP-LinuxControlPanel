@@ -297,8 +297,10 @@ pub fn fmt_kbs(v: f64) -> String {
         format!("{:.1} GB/s", v / 1024.0 / 1024.0)
     } else if v >= 1024.0 {
         format!("{:.1} MB/s", v / 1024.0)
-    } else {
+    } else if v >= 10.0 || v == 0.0 {
         format!("{v:.0} kB/s")
+    } else {
+        format!("{v:.1} kB/s")
     }
 }
 
