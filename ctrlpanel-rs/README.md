@@ -406,7 +406,8 @@ inset from the edges and a row of padded buttons. `R`
 refreshes, `?` shows help, `A` (or a click on About, or on the mark at the header's left) shows
 the About box (with the mark drawn in half-block characters in the theme's colours, when the
 window is tall enough), `q`
-quits. `T` switches the colour theme, one of twenty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
+quits. `W` shows every table column at the width of its longest value, nothing cut short (`→` brings in
+the columns past the edge), and again fits them to the screen; remembered. `T` switches the colour theme, one of twenty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
 Slate, Neon and Starship with drawn backgrounds, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor,
 Graphite, and the light Solar, Paper and Sakura; remembered; every one is held to WCAG contrast
 by a test). In Settings the theme is a drop-down list (a click, space or Alt+Down opens it; ↑ ↓,

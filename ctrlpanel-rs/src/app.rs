@@ -766,6 +766,7 @@ impl App {
         if std::env::var_os("CTRLPANEL_MOTION").is_none() {
             set_motion(cfg.motion);
         }
+        set_wide(cfg.wide);
         // Start on the chosen section (the Dashboard unless Settings says otherwise) with one
         // start-up message: read-only, a change that was cut off, or the dry run (set last, so it
         // wins).
@@ -1570,6 +1571,16 @@ impl App {
                 self.dialog = Some(Dialog::Help { pane });
             }
             KeyCode::Char('A') => self.open_about(),
+            // every column in full, or fitted to the screen; remembered like the theme
+            KeyCode::Char('W') => {
+                set_wide(!wide());
+                let cfg = Config { wide: wide(), ..Config::load() };
+                let what = if wide() { "columns at full width: → ← scroll sideways (W to fit the screen)" } else { "columns fitted to the screen (W for full width)" };
+                match cfg.save() {
+                    Ok(_) => self.set_status(what, Level::Info),
+                    Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
+                }
+            }
             KeyCode::Char(',') => self.open_settings(),
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
@@ -2028,6 +2039,7 @@ impl App {
             ("?", "this help"),
             ("A", "about ctrlpanel (or click About in the header)"),
             ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
+            ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
             (",", "settings: theme, animations, the section to open at (or click Settings in the header)"),
             ("q / Ctrl-C", "quit"),
         ] {
@@ -2603,6 +2615,9 @@ impl App {
             parts.push((Span::styled("  Sort ", fg(MUTED)), Some(Hit::Key(KeyCode::Char('>')))));
             parts.push((Span::styled(format!(" {sort} "), Style::new().fg(FG).bg(PANEL)), Some(Hit::Key(KeyCode::Char('>')))));
             parts.push((Span::styled(" click a column, or < > ", fg(DIM)), None));
+            parts.push((Span::styled("  Columns ", fg(MUTED)), Some(Hit::Key(KeyCode::Char('W')))));
+            parts.push((Span::styled(if wide() { " full width " } else { " fit " }, Style::new().fg(FG).bg(PANEL)), Some(Hit::Key(KeyCode::Char('W')))));
+            parts.push((Span::styled(" W ", fg(DIM)), None));
             if !self.toolbar_note.is_empty() {
                 parts.push((Span::styled(format!("   {}", self.toolbar_note), fg(YELLOW)), None));
             }
@@ -3572,6 +3587,8 @@ struct Config {
     day_start: u32,
     /// When night starts, in minutes after midnight (19:00 is 1140).
     night_start: u32,
+    /// Tables show every column in full (W).
+    wide: bool,
 }
 
 /// The theme choice that follows the time of day.
@@ -3579,7 +3596,7 @@ const AUTO_THEME: &str = "Auto (time of day)";
 
 impl Default for Config {
     fn default() -> Config {
-        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60 }
+        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60, wide: false }
     }
 }
 
@@ -3634,6 +3651,11 @@ impl Config {
                         if k.trim() == "day_start" { c.day_start = m } else { c.night_start = m }
                     }
                 }
+                "wide_columns" => match v.to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" | "1" => c.wide = true,
+                    "off" | "no" | "false" | "0" => c.wide = false,
+                    _ => {}
+                },
                 "motion" | "animations" => match v.to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => c.motion = true,
                     "off" | "no" | "false" | "0" => c.motion = false,
@@ -3653,7 +3675,7 @@ impl Config {
     /// The settings as the text of the `config` file.
     fn render(&self) -> String {
         format!(
-            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\n",
+            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\nwide_columns={}\n",
             if self.auto { "auto" } else { &self.theme },
             if self.motion { "on" } else { "off" },
             self.start,
@@ -3662,7 +3684,8 @@ impl Config {
             self.day_start / 60,
             self.day_start % 60,
             self.night_start / 60,
-            self.night_start % 60
+            self.night_start % 60,
+            if self.wide { "on" } else { "off" }
         )
     }
 
