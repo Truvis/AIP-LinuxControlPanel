@@ -139,6 +139,30 @@ rust_ok() {
     [ "$major" -gt $need_major ] || { [ "$major" -eq $need_major ] && [ "$minor" -ge $need_minor ]; }
 }
 
+# rustup's installer downloads rustup-init into `mktemp -d` (under $TMPDIR, else /tmp) and runs
+# it there, which fails where /tmp is mounted noexec ("Cannot execute .../rustup-init"). It gets
+# the first of $TMPDIR (or /tmp), the current directory, $HOME and /var/tmp in which a program
+# can run, in a directory of its own that goes at the end.
+scratch=""
+trap '[ -z "$scratch" ] || rm -rf "$scratch"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+pick_scratch() {
+    for base in "${TMPDIR:-/tmp}" "$PWD" "$HOME" /var/tmp; do
+        if [ ! -d "$base" ] || [ ! -w "$base" ]; then continue; fi
+        d=$(mktemp -d "$base/.ctrlpanel-bootstrap.XXXXXX" 2>/dev/null) || continue
+        if printf '#!/bin/sh\nexit 0\n' > "$d/probe" && chmod 700 "$d/probe" && "$d/probe" 2>/dev/null; then
+            rm -f "$d/probe"
+            scratch=$d
+            [ "$base" = "${TMPDIR:-/tmp}" ] || say "${TMPDIR:-/tmp} doesn't let programs run (mounted noexec?): rustup's installer runs from $base instead"
+            return 0
+        fi
+        rm -rf "$d"
+    done
+    return 1
+}
+
 # shellcheck disable=SC1091
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 if rust_ok && command -v cargo >/dev/null 2>&1; then
@@ -152,7 +176,8 @@ else
     if [ $dry = 1 ]; then
         printf '    would run: curl https://sh.rustup.rs | sh -s -- -y --profile minimal\n'
     else
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+        pick_scratch || die "no directory lets a program run (${TMPDIR:-/tmp}, $PWD, $HOME, /var/tmp all noexec or read-only): run this from one that does, or set TMPDIR to one"
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | TMPDIR=$scratch sh -s -- -y --profile minimal
         # shellcheck disable=SC1091
         . "$HOME/.cargo/env"
     fi
