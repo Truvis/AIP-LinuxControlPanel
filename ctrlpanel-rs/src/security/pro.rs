@@ -380,10 +380,14 @@ const AIDE_UNIT: &str = "/etc/systemd/system/ctrlpanel-aidecheck.service";
 /// Its timer.
 const AIDE_TIMER: &str = "/etc/systemd/system/ctrlpanel-aidecheck.timer";
 
-/// Whether something runs `aide --check` regularly: a timer (Debian's dailyaidecheck, a common
-/// aidecheck, or ctrlpanel's), or a cron entry naming aide.
-fn aide_scheduled(ctx: &Ctx) -> Option<String> {
-    for u in unit_states(ctx, &["dailyaidecheck.timer", "aidecheck.timer", "ctrlpanel-aidecheck.timer"]) {
+/// The timers distributions ship for AIDE: Debian's dailyaidecheck (aide-common), the RHEL
+/// family's aide-check (shipped disabled on AlmaLinux 9), and a common aidecheck.
+const AIDE_SHIPPED_TIMERS: [&str; 3] = ["dailyaidecheck.timer", "aide-check.timer", "aidecheck.timer"];
+
+/// Whether something runs `aide --check` regularly: a timer (a shipped one or ctrlpanel's), or
+/// a cron entry naming aide.
+pub(crate) fn aide_scheduled(ctx: &Ctx) -> Option<String> {
+    for u in unit_states(ctx, &[AIDE_SHIPPED_TIMERS[0], AIDE_SHIPPED_TIMERS[1], AIDE_SHIPPED_TIMERS[2], "ctrlpanel-aidecheck.timer"]) {
         if is_enabled(&u.enabled) {
             return Some(u.name);
         }
@@ -433,7 +437,13 @@ pub fn aide_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         };
         plan.steps.push(Step::Run { argv: init, undo: None });
     }
-    if aide_scheduled(ctx).is_none() && ctx.family != Family::Debian {
+    // a timer the package ships but leaves off is turned on rather than doubled with the panel's
+    let shipped = unit_states(ctx, &AIDE_SHIPPED_TIMERS).into_iter().find(|u| u.enabled != "masked");
+    if aide_scheduled(ctx).is_none()
+        && let Some(u) = &shipped
+    {
+        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", &u.name], &["systemctl", "disable", "--now", &u.name]));
+    } else if aide_scheduled(ctx).is_none() && ctx.family != Family::Debian {
         let svc = "# Managed by ctrlpanel: daily AIDE file integrity check (results in the journal).\n[Unit]\nDescription=AIDE file integrity check\n\n[Service]\nType=oneshot\nExecStart=/usr/sbin/aide --check\nNice=19\nIOSchedulingClass=idle\n";
         let timer = "# Managed by ctrlpanel.\n[Unit]\nDescription=Daily AIDE file integrity check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
         plan.steps.push(Step::Write { path: AIDE_UNIT.into(), content: svc.into(), mode: 0o644 });

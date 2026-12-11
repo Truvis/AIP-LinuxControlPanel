@@ -998,6 +998,67 @@ off by renaming it to
 rollback renames it back.
 Programs already running keep what they loaded.
 .TP
+.BR controls " [" list "] [" \-\-json ]
+Security controls, one line each: auditd, AppArmor, SELinux, fail2ban and AIDE, whether each is
+installed and doing its job, its rules in a few words, and whether it starts at boot. In the
+panel: Security \(fc Controls, where Enter on a control that isn't installed offers its
+installation, and on one that is opens its page (AppArmor and SELinux open Access control).
+.TP
+.BI "controls install " TOOL
+Install a control: \fBauditd\fP (and start it), \fBapparmor\fP (the tools that load the
+profiles, and the service that loads them at boot), \fBfail2ban\fP (with the sshd jail on,
+reading the journal where there is no auth log; on the RHEL family it comes from EPEL), or
+\fBaide\fP (its first database built and a daily check scheduled).
+.TP
+.BR "controls auditd" " [" rules | files | samples ]
+The kernel's audit status and the loaded rules with what each records, the files in
+.IR /etc/audit/rules.d ,
+or the sample rule sets audit-userspace ships (in
+.IR /usr/share/audit-rules ,
+.I /usr/share/audit/sample-rules
+or
+.IR /usr/share/doc/auditd/examples/rules ).
+.TP
+.BI "controls auditd add " SAMPLE...
+Copy sample rule files into rules.d and load the rules with augenrules; refused while the rules
+are locked (-e 2). A rollback removes them and loads the rules again.
+.TP
+.B controls auditd get\-samples
+Where dpkg leaves /usr/share/doc out (minimized images), bring auditd's sample rule sets back: a
+path\-include in
+.I /etc/dpkg/dpkg.cfg.d/zz\-ctrlpanel\-audit\-samples
+(it sorts after the exclude it overrides) and auditd reinstalled.
+.TP
+.B controls auditd stig
+Add the STIG set the samples' README names: 10\-base\-config, 30\-stig, 31\-privileged and
+99\-finalize.
+.TP
+.BI "controls auditd remove " FILE
+Take a file out of rules.d and load the rest.
+.TP
+.BR "controls fail2ban" " [" jails ]
+The jails that run, with the addresses each bans now and has banned, and the jails the
+configuration has that are off.
+.TP
+.BR "controls fail2ban on" | off " \fIJAIL\fP"
+Turn a jail on or off with
+.IR /etc/fail2ban/jail.d/60\-ctrlpanel\-JAIL.local ,
+read after every other file; the configuration is tested (fail2ban\-client \-t) before fail2ban
+reloads, and a jail turned on must then run.
+.TP
+.BI "controls fail2ban unban " "JAIL IP"
+Let an address in again (a rollback bans it again).
+.TP
+.BR "controls aide" " [" rules ]
+AIDE's database, what checks against it on a schedule, and what it watches (its selection lines).
+.TP
+.B controls aide check
+Run aide \-\-check now and list what was added, removed and changed; exit 2 when anything was.
+.TP
+.B controls aide update
+Accept the system as it is as AIDE's new baseline: a new database replaces the old one, which is
+kept so a rollback puts it back.
+.TP
 .BR troubleshoot " [\fISECONDS\fP] [" \-\-json ]
 What is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups,
 oopses, memory errors, failed units, full or remounted read-only file systems), then saturation
