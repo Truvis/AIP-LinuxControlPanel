@@ -6,7 +6,7 @@
 place and runs every change through a single engine that previews it, validates it, records it
 and can roll it back.
 
-![The Security section: 125 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
+![The Security section: 174 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
 
 | At a glance | |
 |---|---|
@@ -23,7 +23,8 @@ how it works. The full reference (every key, command, check and limit) is
 
 ## Contents
 
-- [Quick install](#quick-install)
+- [Quick start](#quick-start)
+- [Install step by step](#install-step-by-step)
 - [Why this exists](#why-this-exists)
 - [What you get](#what-you-get)
 - [How it works](#how-it-works)
@@ -36,14 +37,44 @@ how it works. The full reference (every key, command, check and limit) is
   - [Persistence, loader hijacks and rootkit indicators](#persistence-loader-hijacks-and-rootkit-indicators)
   - [Audit trail and SIEM](#audit-trail-and-siem)
 - [Screenshots](#screenshots)
-- [Quick start](#quick-start)
+- [Build and run](#build-and-run)
 - [Platform support](#platform-support)
 - [Known limits](#known-limits)
 - [Repository layout](#repository-layout)
 - [Documentation](#documentation)
 - [About](#about)
 
-## Quick install
+## Quick start
+
+One line. It works out your distribution, installs whatever is missing (git, curl, a C
+compiler, CA certificates, and Rust 1.88 or newer through rustup when the machine has no Rust
+that new), clones this repository, builds ctrlpanel and installs it with its man page and
+shell completions:
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
+```
+
+Then `sudo ctrlpanel`. Run the line as your normal user: it uses `sudo` only to install
+packages and the result (as root it needs none). Running it again upgrades. Options go after
+`sh -s --`, as in `... | sh -s -- --user`: `--user` installs under `~/.local`, `--ref TAG`
+builds a branch or tag, `--dir DIR` picks where the clone goes, `--dry-run` says what it would
+do and changes nothing.
+
+To read the script before it runs:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh && less bootstrap.sh && sh bootstrap.sh
+```
+
+It is [`ctrlpanel-rs/packaging/bootstrap.sh`](ctrlpanel-rs/packaging/bootstrap.sh), and the
+steps it takes are written out below in [Install step by step](#install-step-by-step).
+Tested from bare containers (nothing installed beforehand) of Ubuntu 22.04, 24.04 (as a user
+with sudo) and 26.04, Debian 12 (and run again, as an upgrade) and 13, AlmaLinux 8, 9 (with
+`--user`) and 10, Fedora 44 and Arch: each one installed what it lacked, built ctrlpanel and
+installed a working binary; the wget fallback ran on a Debian 12 with no curl.
+
+## Install step by step
 
 There is no prebuilt release on GitHub yet, so the way in is clone, build, install. It takes a
 few minutes, most of it the release build. Build as your normal user and install with `sudo`:
@@ -188,7 +219,7 @@ toggles, the hint bar's keys and every dialog button.
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it) |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; unban an address; edit or add a limits or profile.d file |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key | refresh, upgrade, security-only upgrade, install, remove, hold a package at its version, turn a repository on or off |
-| 0 | Security | 125 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
+| 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices); for each module, what uses it (a reference, a module that needs it, a device it drives, a mounted file system) and an Idle group of modules nothing uses | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
 | + | Tuning | 84 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
@@ -238,7 +269,7 @@ change that rolls back as one; the firewall rules load as their own change, whic
 
 Everything in the panel is also scriptable: `ctrlpanel audit`, `report`, `fix`, `rollback`, `history`, `tune`, `service`, `system`, `proc`, `sshkey`, `ca`, `mac`, `swap`, `lv`, `container`, `power`,
 `startup`, `net`, `user`, `fstab`, `pkg`, `fw`, `apps`, `preload`, `modules` and `cleanup`, most with
-`--json` and `--dry-run`. See [Quick start](#quick-start).
+`--json` and `--dry-run`. See [Build and run](#build-and-run).
 
 ## How it works
 
@@ -421,7 +452,7 @@ The changes that can cut off your own session get extra guards:
 
 ### The hardening audit
 
-The audit comes first; fixing is a separate, explicit step. Each of the 125 checks reports PASS,
+The audit comes first; fixing is a separate, explicit step. Each of the 174 checks reports PASS,
 FAIL, WARN (correct now but not pinned for the next boot, or the reverse), INFO, N/A (with the
 reason) or ERROR (couldn't tell, usually needs root). The score weights high, medium and low
 severity 3:2:1, and a warning counts half.
@@ -543,7 +574,7 @@ systemd-nspawn, with demo entries created for the capture). The full sets are in
 The first eight themes (Settings, `,`, or `T` to cycle; Neon and Starship came later), each with a process's details open. Captured
 with `--dry-run` in a pseudo-terminal rather than the test containers.
 
-![The eight colour themes](ctrlpanel-rs/screenshots/themes.png)
+![Eight of the twenty colour themes](ctrlpanel-rs/screenshots/themes.png)
 
 ### Going deep into a running process
 
@@ -561,7 +592,7 @@ account.
 <table>
 <tr>
 <td width="34%" rowspan="3"><img src="ctrlpanel-rs/screenshots/v07/19-process-details-full.png" alt="Every detail of one process"><br><b>All of it.</b> One process's details on a 160-row terminal, top to bottom.</td>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/03-processes.png" alt="Processes"><br><b>Processes,</b> filtered to one account.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/02-processes.png" alt="Processes"><br><b>Processes,</b> live, with CPU, memory, threads and state.</td>
 <td width="33%"><img src="ctrlpanel-rs/screenshots/v07/05-linked-files.png" alt="Files it refers to"><br><b>Files it refers to,</b> with the process's actions as buttons.</td>
 </tr>
 <tr>
@@ -569,7 +600,7 @@ account.
 <td><img src="ctrlpanel-rs/screenshots/v07/07-process-control.png" alt="Process control"><br><b>Process control</b> (<code>p</code>): nice, policy, I/O class, CPUs, OOM adjust, open files.</td>
 </tr>
 <tr>
-<td><img src="ctrlpanel-rs/screenshots/v07/04-process-details.png" alt="Process details"><br><b>The popup</b> as it opens on an ordinary terminal.</td>
+<td><img src="ctrlpanel-rs/screenshots/03-process-internals.png" alt="Process details"><br><b>The popup</b> as it opens on an ordinary terminal.</td>
 <td><img src="ctrlpanel-rs/screenshots/v07/20-horizontal-scroll.png" alt="Horizontal scroll"><br><b>Wide tables scroll sideways</b> by whole columns (→, Shift-wheel, the bottom bar).</td>
 </tr>
 </table>
@@ -578,17 +609,17 @@ account.
 
 <table>
 <tr>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/11-tuning-settings.png" alt="Tuning settings"><br><b>Tuning, settings</b> (an earlier build; now 84 kernel, sysfs and per-disk settings) with their defaults and what each does.</td>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/12-tuning-suggestions.png" alt="Tuning suggestions"><br><b>Tuning, suggestions,</b> from what runs here and the hardware.</td>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/13-tuning-profiles.png" alt="Tuning profiles"><br><b>Tuning, profiles.</b> 15 built in, yours saved beside them.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/27-tuning.png" alt="Tuning settings"><br><b>Tuning, settings:</b> 82 kernel, sysfs and per-disk settings with their defaults and what each does.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/27b-tuning-suggestions.png" alt="Tuning suggestions"><br><b>Tuning, suggestions,</b> from what runs here and the hardware.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/27c-tuning-profiles.png" alt="Tuning profiles"><br><b>Tuning, profiles.</b> 15 built in, yours saved beside them.</td>
 </tr>
 <tr>
-<td><img src="ctrlpanel-rs/screenshots/v07/10-kernel-sysctl.png" alt="sysctl"><br><b>Kernel, sysctl.</b> Now, the default, at boot, who set it, and what it does.</td>
-<td><img src="ctrlpanel-rs/screenshots/v07/14-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> 15 tasks, each measured before anything runs.</td>
-<td><img src="ctrlpanel-rs/screenshots/v07/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit.</td>
+<td><img src="ctrlpanel-rs/screenshots/17e-kernel-sysctl.png" alt="sysctl"><br><b>Kernel, sysctl.</b> Now, the default, at boot, who set it, and what it does.</td>
+<td><img src="ctrlpanel-rs/screenshots/24-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> 15 tasks, each measured before anything runs.</td>
+<td><img src="ctrlpanel-rs/screenshots/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit: 174 checks.</td>
 </tr>
 <tr>
-<td><img src="ctrlpanel-rs/screenshots/v07/16-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
+<td><img src="ctrlpanel-rs/screenshots/15d-users-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
 <td><img src="ctrlpanel-rs/screenshots/v07/17-password-aging.png" alt="Password aging"><br><b>Users, password aging</b> (<code>e</code>), prefilled from <code>/etc/shadow</code>.</td>
 <td></td>
 </tr>
@@ -611,7 +642,7 @@ account.
 </tr>
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/12-logs.png" alt="Logs"><br><b>Logs (0.6.0).</b> The journal viewer this section was before it became "where logs go and what is logged"; a new screenshot is due.</td>
-<td><img src="ctrlpanel-rs/screenshots/13-network-listening.png" alt="Listening sockets"><br><b>Listening sockets.</b> Owner process and whether each port is reachable from the network.</td>
+<td><img src="ctrlpanel-rs/screenshots/13b-network-listening.png" alt="Listening sockets"><br><b>Listening sockets.</b> Owner process and whether each port is reachable from the network.</td>
 </tr>
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/17-kernel.png" alt="Kernel"><br><b>Kernel.</b> Taint, LSMs, lockdown, Secure Boot, mitigations, modules and sysctls.</td>
@@ -664,7 +695,7 @@ account.
 | ![](ctrlpanel-rs/screenshots/04-services.png) Services | ![](ctrlpanel-rs/screenshots/05-service-details.png) Service details | ![](ctrlpanel-rs/screenshots/06-startup-at-boot.png) Startup, at boot |
 | ![](ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png) Stop SSH preview | ![](ctrlpanel-rs/screenshots/08-startup-apps.png) Startup, apps and scripts | ![](ctrlpanel-rs/screenshots/09-startup-scheduled.png) Startup, scheduled |
 | ![](ctrlpanel-rs/screenshots/10-startup-guests.png) VMs and containers | ![](ctrlpanel-rs/screenshots/11-startup-boot.png) Boot | ![](ctrlpanel-rs/screenshots/12-logs.png) Logs |
-| ![](ctrlpanel-rs/screenshots/13-network-listening.png) Listening sockets | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage | ![](ctrlpanel-rs/screenshots/15-users.png) Users |
+| ![](ctrlpanel-rs/screenshots/13b-network-listening.png) Listening sockets | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage | ![](ctrlpanel-rs/screenshots/15-users.png) Users |
 | ![](ctrlpanel-rs/screenshots/16-packages.png) Packages | ![](ctrlpanel-rs/screenshots/17-kernel.png) Kernel | ![](ctrlpanel-rs/screenshots/18-security.png) Security |
 | ![](ctrlpanel-rs/screenshots/19-security-check.png) Check detail | ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix preview | ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Bulk preview |
 | ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall preview | ![](ctrlpanel-rs/screenshots/23-history.png) History | ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up |
@@ -715,11 +746,11 @@ account.
 
 </details>
 
-## Quick start
+## Build and run
 
 ### Build
 
-The copy-paste version is [Quick install](#quick-install). You need Rust 1.88 or newer on Linux
+The one-line version is [Quick start](#quick-start); every step is in [Install step by step](#install-step-by-step). You need Rust 1.88 or newer on Linux
 (or in a Linux container). The release scripts produce
 binaries and packages into `dist/`, which is not committed: attach it to a GitHub release instead.
 
@@ -869,14 +900,14 @@ The short version; the full list is in
     │   ├── app.rs, ui.rs      TUI shell, dialogs, keep-or-revert, theme, tables
     │   ├── views/             one file per section
     │   ├── engine.rs          plans, preview and diff, apply with backups, rollback, audit log, lock
-    │   ├── security/          the 125 checks, their fixes, and tests
+    │   ├── security/          the 174 checks, their fixes, and tests
     │   ├── sys/               read-only collectors and plan builders (startup/, apps, preload, modules ...)
     │   ├── cleanup.rs, editor.rs, distro.rs, fsys.rs, util.rs
     │   └── doc_tests.rs, fuzz_tests.rs
     ├── tests/e2e/             systemd-nspawn end-to-end harness and screenshot capture
     ├── assets/                the logo: logo.svg, wordmark.svg, logo-64 to -512.png
     ├── docs/                  DEPLOY.md, OPTIONS.md, deployment.svg and the logo, with their generators
-    ├── packaging/             install.sh, release.sh, man page, completions, deb/, rpm/, arch/,
+    ├── packaging/             bootstrap.sh, install.sh, release.sh, man page, completions, deb/, rpm/, arch/,
     │                          ansible/, examples/ (auditd, sudoers, Vector, cloud-init), SBOM
     ├── screenshots/           every section, plus apps/, hardening/, manage/, net/
     └── vendor/                crossterm 0.29.0 with the input parser fix, and the patch

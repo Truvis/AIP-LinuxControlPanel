@@ -115,7 +115,7 @@ if [ -n "$missing" ]; then
     # $missing is a list of package names, split on purpose
     # shellcheck disable=SC2086
     case $pm in
-        apt) as_root sh -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -q && apt-get install -y -q --no-install-recommends $missing" ;;
+        apt) as_root sh -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends $missing >/dev/null" ;;
         dnf) as_root dnf install -y -q $missing ;;
         yum) as_root yum install -y -q $missing ;;
         # -S alone where the package database is there; a full -Syu where it isn't (Arch
@@ -191,10 +191,13 @@ else
 fi
 
 [ $dry = 1 ] && { say "dry run: nothing was changed"; exit 0; }
+# the hints say sudo only to someone who isn't root already
+s=""; [ "$(id -u)" = 0 ] || s="sudo "
 say "installed: $("$bin" --version 2>/dev/null || echo "$bin")"
 if [ $user = 1 ]; then
-    say "run it with: $bin   (read-only without root; sudo $bin to make changes)"
+    say "run it with: $bin   (read-only without root; ${s:-as root: }$bin to make changes)"
+    say "upgrade later by running this again; remove with: sh $src/packaging/install.sh --user --uninstall"
 else
-    say "run it with: sudo ctrlpanel   (or ctrlpanel audit for a read-only audit)"
+    say "run it with: ${s}ctrlpanel   (or ctrlpanel audit for a read-only audit)"
+    say "upgrade later by running this again; remove with: ${s}sh $src/packaging/install.sh --uninstall"
 fi
-say "upgrade later by running this again; remove with: sudo sh $src/packaging/install.sh --uninstall"

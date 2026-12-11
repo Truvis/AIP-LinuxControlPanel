@@ -19,6 +19,14 @@ a SIEM, and take it off again. Every command, option and key is in [OPTIONS.md](
 
 ## Quick start
 
+From source, in one line on any machine (it installs what's missing, builds and installs; see
+the README's [Quick start](https://github.com/Truvis/AIP-LinuxControlPanel#quick-start) and
+[packaging/bootstrap.sh](../packaging/bootstrap.sh)):
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
+```
+
 From the unpacked release:
 
 ```bash

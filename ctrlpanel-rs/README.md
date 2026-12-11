@@ -21,6 +21,22 @@ terminal escape sequences before it is drawn.
 - **Every command, option, key and file**: [docs/OPTIONS.md](docs/OPTIONS.md), and the manual
   page (`man ctrlpanel` once installed, or `ctrlpanel manpage | man -l -`).
 
+## Quick start
+
+One line: it works out the distribution, installs whatever is missing (git, curl, a C compiler,
+CA certificates, Rust 1.88 or newer through rustup), clones the repository, builds ctrlpanel and
+installs it with its man page and completions. Run it as your normal user (it uses `sudo` only
+for packages and the install):
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
+```
+
+Options go after `sh -s --` (`--user`, `--ref TAG`, `--dir DIR`, `--dry-run`); to read it first,
+`curl -fsSLO https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh && less bootstrap.sh && sh bootstrap.sh`. The script is
+[packaging/bootstrap.sh](packaging/bootstrap.sh); the manual steps are in
+[Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
+
 ## Sections
 
 | Key | Section | What you see | What you can do |
@@ -174,7 +190,7 @@ asks you to rerun with sudo. `--dry-run` shows previews and changes nothing.
 
 From a git clone there is no `dist/` (it isn't committed and no release is published yet): build
 it as below, or follow the copy-paste
-[Quick install](https://github.com/Truvis/AIP-LinuxControlPanel#quick-install).
+[Quick start](#quick-start) line, or the steps in [Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
 
 In a release, `dist/` holds a prebuilt x86_64 binary that needs only glibc 2.17 or newer, a .deb, an .rpm,
 the source tarball for the Arch PKGBUILD, an SBOM and SHA256SUMS. From the unpacked release:
