@@ -396,6 +396,8 @@ pub enum Hit {
     Filter,
     /// Open the About box.
     About,
+    /// The header's read-only label (not root): offers a restart with sudo.
+    ReadOnly,
     /// The header's Settings label.
     Settings,
     /// The header's Report button: save a Markdown report.
