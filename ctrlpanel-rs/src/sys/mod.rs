@@ -94,6 +94,8 @@ pub mod diskio;
 pub mod sched;
 // What is wrong right now, worst first: errors, saturation, utilization.
 pub mod troubleshoot;
+// Performance history: what sysstat (sar) recorded, day by day; turning it on, how often, how long.
+pub mod perfhist;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
 pub mod tuning;
 // Kernel modules: loaded, loadable, and the configuration that decides it.

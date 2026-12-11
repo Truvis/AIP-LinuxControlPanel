@@ -35,6 +35,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { probe: "ss", debian: "iproute2", rhel: "iproute", arch: "iproute2", adds: "sockets, listening ports, connections and traffic by process in Network" },
     Tool { probe: "ip", debian: "iproute2", rhel: "iproute", arch: "iproute2", adds: "addresses, routes and interface details in Network" },
     Tool { probe: "openssl", debian: "openssl", rhel: "openssl", arch: "openssl", adds: "certificate details and expiry in Security > Certificates" },
+    Tool { probe: "sadf", debian: "sysstat", rhel: "sysstat", arch: "sysstat", adds: "performance history (sar) in Troubleshoot › History: what the machine was doing earlier, day by day" },
     Tool { probe: "traceroute", debian: "traceroute", rhel: "traceroute", arch: "traceroute", adds: "route tracing in Network > Tools" },
     Tool { probe: "coredumpctl", debian: "systemd-coredump", rhel: "", arch: "", adds: "crashed programs in Logs > Crashes (part of systemd on the RHEL family and Arch)" },
     Tool { probe: "auditctl", debian: "auditd", rhel: "audit", arch: "audit", adds: "the loaded audit rules in Logs and the audit checks in Security (starts auditd)" },

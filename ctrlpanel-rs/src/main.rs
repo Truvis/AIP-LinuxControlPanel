@@ -113,6 +113,16 @@ USAGE
   ctrlpanel troubleshoot [SECONDS] [--json]   what is wrong right now, worst first, with where to look next:
                                               errors, then saturation, then utilization, from a SECONDS-long
                                               sample (default 3; exit 2 on a critical finding)
+  ctrlpanel troubleshoot history [DAY] [--json]
+                                              performance history (sysstat's sar): a day's samples of
+                                              CPU, memory, load, the busiest disk and the network, with
+                                              peaks and restarts; DAY: the newest (default), today,
+                                              yesterday, -N (days back) or YYYY-MM-DD
+  ctrlpanel troubleshoot history days         the days recorded
+  ctrlpanel troubleshoot history on|off       start or stop recording (sysstat's timers; ENABLED in
+                                              /etc/default/sysstat on Debian and Ubuntu)
+  ctrlpanel troubleshoot history every MIN    a sample every MIN minutes: 1 2 5 10 15 20 30 60
+  ctrlpanel troubleshoot history keep DAYS    keep DAYS days (sysstat's HISTORY)
   ctrlpanel scan [deep] [--json]              rootkit scan: mounts over /proc/PID, sockets hidden from
                                               /proc/net, eBPF and packet filters, ftrace hooks, known
                                               files, hidden directory entries, taint, immutable files;
@@ -1983,6 +1993,132 @@ fn netdisk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
 }
 
+/// The date DAY names: today, yesterday, -N (days back) or YYYY-MM-DD; None for the newest.
+fn history_day(word: Option<&str>) -> Result<Option<String>, String> {
+    let back = |n: i64| -> Option<String> {
+        let today = util::fmt_local(util::now_epoch() as i64).get(..10)?.to_string();
+        let midnight = sys::perfhist::local_midnight(&today)?;
+        util::fmt_local(midnight - n * 86_400 + 43_200).get(..10).map(String::from)
+    };
+    match word {
+        None => Ok(None),
+        Some("today") => Ok(back(0)),
+        Some("yesterday") => Ok(back(1)),
+        Some(w) if w.starts_with('-') => w[1..].parse::<i64>().ok().filter(|n| (0..=3650).contains(n)).map(back).ok_or_else(|| format!("{}: -N is N days back", util::sanitize(w))),
+        Some(w) if sys::perfhist::local_midnight(w).is_some() && w.len() == 10 => Ok(Some(w.to_string())),
+        Some(w) => Err(format!("{}: a day is today, yesterday, -N or YYYY-MM-DD", util::sanitize(w))),
+    }
+}
+
+/// ctrlpanel troubleshoot history: what sysstat recorded; on, off, every, keep.
+fn history_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::perfhist::{self, Metric};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let st = perfhist::status(&ctx);
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let changes = matches!(words.as_slice(), ["on" | "off"] | ["every" | "keep", _]);
+    if changes && !util::is_root() && !o.dry {
+        return fail("changing what sysstat records needs root (try --dry-run to preview)".into());
+    }
+    let plan = match words.as_slice() {
+        ["on"] => perfhist::enable_plan(&ctx, &st),
+        ["off"] => perfhist::disable_plan(&ctx, &st),
+        ["every", m] => m.parse().map_err(|_| "every MINUTES: a number of minutes".to_string()).and_then(|m| perfhist::interval_plan(&st, m)),
+        ["keep", n] => n.parse().map_err(|_| "keep DAYS: a number of days".to_string()).and_then(|n| perfhist::keep_plan(&ctx, &st, n)),
+        ["days"] => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                println!("{}", st.summary());
+                for n in &st.notes {
+                    println!("{}", paint(&format!("note: {n}"), "33"));
+                }
+                for day in &st.days {
+                    println!("{}  {:>10}  {}{}", day.date, util::fmt_bytes(day.size), day.path, day.zip.as_ref().map_or(String::new(), |z| format!("  ({z})")));
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        [] | [_] => {
+            let want = match history_day(words.first().copied()) {
+                Ok(w) => w,
+                Err(e) => return fail(e),
+            };
+            let day = match &want {
+                Some(w) => st.days.iter().find(|x| &x.date == w),
+                None => st.days.first(),
+            };
+            let series = day.map(|x| perfhist::load(&ctx, x));
+            if o.json {
+                let s = match &series {
+                    Some(Ok(s)) => serde_json::to_value(s).unwrap_or_default(),
+                    Some(Err(e)) => serde_json::json!({ "error": e }),
+                    None => serde_json::Value::Null,
+                };
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "status": st, "day": s })).unwrap_or_default());
+                return if matches!(series, Some(Ok(_))) { ExitCode::SUCCESS } else { ExitCode::from(1) };
+            }
+            println!("{}", st.summary());
+            for n in &st.notes {
+                println!("{}", paint(&format!("note: {n}"), "33"));
+            }
+            let s = match series {
+                Some(Ok(s)) => s,
+                Some(Err(e)) => return fail(e),
+                None => {
+                    return fail(match (&want, st.installed) {
+                        (_, false) => "sysstat isn't installed: ctrlpanel pkg install sysstat, then ctrlpanel troubleshoot history on".to_string(),
+                        (Some(w), _) => format!("no day {w} recorded (ctrlpanel troubleshoot history days)"),
+                        (None, _) => "no day recorded yet".into(),
+                    });
+                }
+            };
+            let cpus = if s.cpus > 0 { s.cpus } else { std::thread::available_parallelism().map_or(1, |n| n.get() as u32) };
+            let hhmm = |t: i64| util::fmt_local(t).get(11..).unwrap_or("").to_string();
+            let color = |m: Metric, v: f64| match m.sev(v, cpus) {
+                Some(sys::troubleshoot::Sev::Critical) => "1;31",
+                Some(sys::troubleshoot::Sev::Warn) => "33",
+                _ => "0",
+            };
+            println!("\n{}  {} ({} samples)", paint(&s.date, "1"), s.path, s.samples.len());
+            for m in [Metric::Cpu, Metric::Iowait, Metric::Mem, Metric::SwapOut, Metric::Load, Metric::Disk, Metric::Net, Metric::NetErr] {
+                if let Some((v, t)) = perfhist::peak(&s.samples, m) {
+                    println!("  peak {:<11} {} at {}", m.label(), paint(&m.fmt(v), color(m, v)), hhmm(t));
+                }
+            }
+            println!();
+            println!("{:<6} {:>6} {:>8} {:>7} {:>9} {:>6} {:>7}  {:<20} {:>11} {:>10}", "TIME", "CPU", "I/O WAIT", "MEMORY", "SWAP OUT", "LOAD", "BLOCKED", "BUSIEST DISK", "NETWORK", "NET ERR");
+            let mut rows: Vec<(i64, String)> = s.restarts.iter().map(|t| (*t, paint(&format!("{}  started ({} CPUs)", hhmm(*t), s.cpus), "33"))).collect();
+            for x in &s.samples {
+                let c = |m: Metric, v: Option<f64>, w: usize| match v {
+                    Some(v) => paint(&format!("{:>w$}", m.fmt(v)), color(m, v)),
+                    None => format!("{:>w$}", "-"),
+                };
+                let disk = x.disk.map_or("-".to_string(), |v| format!("{} {}", x.disk_dev, Metric::Disk.fmt(v)));
+                let disk = match x.disk {
+                    Some(v) => paint(&format!("{disk:<20}"), color(Metric::Disk, v)),
+                    None => format!("{disk:<20}"),
+                };
+                rows.push((x.t, format!("{:<6} {} {} {} {} {} {:>7}  {} {} {}", hhmm(x.t), c(Metric::Cpu, x.cpu, 6), c(Metric::Iowait, x.iowait, 8), c(Metric::Mem, x.mem, 7), c(Metric::SwapOut, x.swapout, 9), c(Metric::Load, x.load, 6), x.blocked.map_or("-".into(), |b| format!("{b:.0}")), disk, c(Metric::Net, Metric::Net.of(x), 11), c(Metric::NetErr, x.net_err, 10))));
+            }
+            rows.sort_by_key(|r| r.0);
+            for (_, r) in rows {
+                println!("{r}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        _ => return fail("usage: ctrlpanel troubleshoot history [DAY | days | on | off | every MINUTES | keep DAYS] [--json]".into()),
+    };
+    match plan {
+        Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+        Err(e) => fail(e),
+    }
+}
+
 /// The ldap subcommands: show, join, leave, lookup, flush.
 fn ldap_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     use sys::directory;
@@ -2458,6 +2594,9 @@ fn alert_code(hits: &[&sys::preload::Hit]) -> ExitCode {
 
 /// Troubleshoot (sys::troubleshoot): findings worst first, and the USE grid.
 fn troubleshoot_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    if rest.first().is_some_and(|w| w == "history") {
+        return history_cmd(d, &rest[1..], o);
+    }
     let secs = match rest.first().map(|s| s.parse::<f64>()) {
         None => 3.0,
         Some(Ok(s)) if (0.0..=60.0).contains(&s) => s,
