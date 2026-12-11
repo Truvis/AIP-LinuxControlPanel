@@ -40,6 +40,8 @@ pub mod hw;
 pub mod suspect;
 // Where logs go and what goes into them: journald, rsyslog or syslog-ng, auditd, logrotate.
 pub mod logging;
+// Logs sent off the host: every way they leave, and forwarding the panel sets up (rsyslog, journal-upload).
+pub mod logfwd;
 // The files a text refers to (scripts, includes), for the popups to open in turn.
 pub mod links;
 // A set of processes as a tree with their activity, and the raw /proc files of one.
