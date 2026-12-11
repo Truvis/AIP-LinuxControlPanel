@@ -163,10 +163,21 @@ fn dropin_path(dev: &str) -> String {
 /// 10 seconds for about 5 minutes (a server that is still coming up, or rebooted with this
 /// machine). Nothing waits for the unit (it has no default dependencies and the link from
 /// remote-fs-pre.target adds no ordering), so retrying doesn't hold the boot up.
-fn dropin(retry: bool) -> String {
+fn dropin(systemd: u32) -> String {
+    let retry = systemd >= 244;
     let mut d = format!("# written by ctrlpanel: connect once the network is up{}\n[Unit]\nWants=network-online.target\nAfter=network-online.target\n", if retry { ", and retry while the server comes up" } else { "" });
     if retry {
-        d.push_str("StartLimitIntervalSec=600\nStartLimitBurst=30\n\n[Service]\nRestart=on-failure\nRestartSec=10\n");
+        d.push_str("StartLimitIntervalSec=600\nStartLimitBurst=30\n");
+    }
+    // Something can start the unit while the device is connected already (iscsid wants
+    // remote-fs-pre.target, which wants this unit, so an iSCSI login starts it): nbd-client then
+    // fails on the busy device, and with Restart= it would loop. ExecCondition (systemd 243)
+    // skips the unit without failing it when the device is connected.
+    if systemd >= 243 {
+        d.push_str("\n[Service]\nExecCondition=/bin/sh -c 'test ! -e /sys/block/%i/pid'\n");
+        if retry {
+            d.push_str("Restart=on-failure\nRestartSec=10\n");
+        }
     }
     d
 }
@@ -183,7 +194,7 @@ fn boot_on_steps(ctx: &Ctx, dev: &str, plan: &mut Plan) {
     }
     plan.steps.push(Step::Mkdir { path: format!("/etc/systemd/system/nbd@{dev}.service.d"), mode: 0o755 });
     let v = systemd_version(ctx);
-    plan.steps.push(Step::Write { path: dropin_path(dev), content: dropin(v >= 244), mode: 0o644 });
+    plan.steps.push(Step::Write { path: dropin_path(dev), content: dropin(v), mode: 0o644 });
     if v < 244 {
         plan.notes.push(format!("systemd {} can't restart nbd@{dev} (a oneshot unit; 244 and later can): it tries once at boot, so the server has to be up by then", if v == 0 { "here".to_string() } else { v.to_string() }));
     }
@@ -401,6 +412,19 @@ pub fn nbd_boot_plan(ctx: &Ctx, st: &State, dev: &str, on: bool) -> Result<Plan,
         return Err(format!("/dev/{dev} isn't in {NBDTAB}: nothing to connect at boot"));
     }
     let mut plan = Plan::new(format!("{} /dev/{dev} at boot", if on { "Connect" } else { "Don't connect" }), "netdisk");
+    // on again: a drop-in an older ctrlpanel wrote (before the ExecCondition that stops a restart
+    // loop when an iSCSI login starts remote-fs-pre.target) is brought up to date
+    if on && n.boot {
+        let current = dropin(systemd_version(ctx));
+        if let Some(old) = ctx.file(&dropin_path(dev))
+            && old.starts_with("# written by ctrlpanel")
+            && old != current
+        {
+            let mut p = Plan::new(format!("Update /dev/{dev}'s boot drop-in (written by an older ctrlpanel)"), "netdisk").step(Step::Write { path: dropin_path(dev), content: current, mode: 0o644 });
+            p.after.push(vec!["systemctl".into(), "daemon-reload".into()]);
+            return Ok(p);
+        }
+    }
     if on == n.boot {
         return Err(format!("/dev/{dev} is {} at boot already", if on { "connected" } else { "not connected" }));
     }
@@ -505,6 +529,65 @@ pub fn iscsi_login_plan(ctx: &Ctx, st: &State, p: &str, target: &str, boot: bool
     Ok(plan)
 }
 
+/// Connect or log in now, as configured, leaving what happens at boot alone: an NBD device
+/// from its nbdtab line, an iSCSI target from its node record. For one that is configured but
+/// not connected: after a reboot with boot off, after `down`, or after a server went away.
+pub fn up_plan(st: &State, what: &str) -> Result<Plan, String> {
+    let w = what.trim().trim_start_matches("/dev/");
+    if let Some(n) = st.nbd.iter().find(|n| n.dev == w) {
+        if n.connected {
+            return Err(format!("/dev/{w} is connected already"));
+        }
+        if n.host.is_empty() {
+            return Err(format!("/dev/{w} has no line in {NBDTAB} to connect from: add it with n"));
+        }
+        let mut plan = Plan::new(format!("Connect /dev/{w} ({} on {})", n.export, n.host), "netdisk");
+        if !st.nbd_module {
+            plan.steps.push(Step::Run { argv: vec!["modprobe".into(), "nbd".into()], undo: Some(vec!["true".into()]) });
+        }
+        plan.steps.push(Step::Run { argv: vec!["nbd-client".into(), w.into()], undo: Some(vec!["nbd-client".into(), "-d".into(), format!("/dev/{w}")]) });
+        return Ok(plan);
+    }
+    if let Some(i) = st.iscsi.iter().find(|i| i.target == what.trim()) {
+        if i.logged_in {
+            return Err(format!("{} is logged in already", i.target));
+        }
+        let node = |op: &str| -> Vec<String> { ["iscsiadm", "-m", "node", "-T", &i.target, "-p", &i.portal, op].iter().map(|s| s.to_string()).collect() };
+        return Ok(Plan::new(format!("Log in to the iSCSI target {} at {}", i.target, i.portal), "netdisk").step(Step::Run { argv: node("--login"), undo: Some(node("--logout")) }));
+    }
+    Err(format!("no NBD device or iSCSI target {}", crate::util::sanitize(what)))
+}
+
+/// Disconnect or log out now, keeping the configuration (nbdtab, the node record, boot), so `up`
+/// brings it back. Refused while its disk is mounted.
+pub fn down_plan(st: &State, what: &str) -> Result<Plan, String> {
+    let w = what.trim().trim_start_matches("/dev/");
+    if let Some(n) = st.nbd.iter().find(|n| n.dev == w) {
+        if !n.connected {
+            return Err(format!("/dev/{w} isn't connected"));
+        }
+        if !n.mounted.is_empty() {
+            return Err(format!("/dev/{w} is mounted on {}: unmount it first", n.mounted.join(", ")));
+        }
+        if n.host.is_empty() {
+            return Err(format!("/dev/{w} isn't in {NBDTAB}, so it couldn't be brought back: disconnect it with x"));
+        }
+        return Ok(Plan::new(format!("Disconnect /dev/{w} for now ({} on {}; its configuration stays)", n.export, n.host), "netdisk")
+            .step(Step::Run { argv: vec!["nbd-client".into(), "-d".into(), format!("/dev/{w}")], undo: Some(vec!["nbd-client".into(), w.into()]) }));
+    }
+    if let Some(i) = st.iscsi.iter().find(|i| i.target == what.trim()) {
+        if !i.logged_in {
+            return Err(format!("{} isn't logged in", i.target));
+        }
+        if !i.mounted.is_empty() {
+            return Err(format!("its disk is mounted on {}: unmount it first", i.mounted.join(", ")));
+        }
+        let node = |op: &str| -> Vec<String> { ["iscsiadm", "-m", "node", "-T", &i.target, "-p", &i.portal, op].iter().map(|s| s.to_string()).collect() };
+        return Ok(Plan::new(format!("Log out of the iSCSI target {} for now (its node record stays)", i.target), "netdisk").step(Step::Run { argv: node("--logout"), undo: Some(node("--login")) }));
+    }
+    Err(format!("no NBD device or iSCSI target {}", crate::util::sanitize(what)))
+}
+
 /// Log out of an iSCSI target and forget it (its node record).
 pub fn iscsi_logout_plan(st: &State, target: &str) -> Result<Plan, String> {
     let i = st.iscsi.iter().find(|i| i.target == target).ok_or_else(|| format!("no iSCSI target {}", crate::util::sanitize(target)))?;
@@ -597,11 +680,57 @@ mod tests {
         };
         let (new, notes) = dropin_of("systemd 252 (252.39-1~deb12u1)\n+PAM +AUDIT\n");
         assert!(new.contains("Wants=network-online.target") && new.contains("Restart=on-failure") && new.contains("StartLimitBurst=30"), "{new}");
+        assert!(new.contains("ExecCondition=/bin/sh -c 'test ! -e /sys/block/%i/pid'"), "skips when connected already: {new}");
         assert!(!notes.iter().any(|n| n.contains("tries once")));
         let (old, notes) = dropin_of("systemd 239 (239-82.el8_10.5)\n+PAM +AUDIT\n");
-        assert!(old.contains("After=network-online.target") && !old.contains("Restart") && !old.contains("StartLimit"), "{old}");
+        assert!(old.contains("After=network-online.target") && !old.contains("Restart") && !old.contains("StartLimit") && !old.contains("ExecCondition"), "{old}");
+        let (v243, _) = dropin_of("systemd 243 (243)\n");
+        assert!(v243.contains("ExecCondition") && !v243.contains("Restart"), "243: the condition, no retries: {v243}");
         assert!(notes.iter().any(|n| n.contains("systemd 239") && n.contains("tries once")), "{notes:?}");
         assert!(!dropin_of("").0.contains("Restart"), "unknown: no Restart= (the unit stays loadable)");
+        // boot on again: an older ctrlpanel's drop-in is brought up to date; a current one is left
+        let older = "# written by ctrlpanel: connect once the network is up, and retry while the server comes up\n[Unit]\nWants=network-online.target\nAfter=network-online.target\nStartLimitIntervalSec=600\nStartLimitBurst=30\n\n[Service]\nRestart=on-failure\nRestartSec=10\n";
+        let on = State { nbd_client: true, nbd_module: true, nbd: vec![Nbd { dev: "nbd0".into(), host: "10.0.0.5".into(), export: "data".into(), boot: true, ..Default::default() }], ..Default::default() };
+        let with = |content: &str| {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let root = Root(std::env::temp_dir().join(format!("ctrlpanel-nd-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst))));
+            root.write_atomic(&dropin_path("nbd0"), content.as_bytes(), 0o644, None).unwrap();
+            let dir = root.0.clone();
+            let r = nbd_boot_plan(&Ctx::fake(root, Family::Rhel, &[("systemctl --version", 0, "systemd 252 (252.39-1~deb12u1)\n")]), &on, "nbd0", true);
+            let _ = std::fs::remove_dir_all(dir);
+            r
+        };
+        let p = with(older).unwrap();
+        assert!(p.title.contains("Update") && matches!(&p.steps[..], [Step::Write { content, .. }] if content.contains("ExecCondition")), "{}", p.title);
+        assert!(with(&dropin(252)).unwrap_err().contains("already"), "a current drop-in: nothing to do");
+        assert!(with("[Service]\nRestart=always\n").unwrap_err().contains("already"), "someone else's drop-in is left alone");
+    }
+
+    /// up and down: what each runs and undoes, and what they refuse.
+    #[test]
+    fn up_and_down() {
+        let nbd = |connected: bool, host: &str, mounted: &[&str]| Nbd { dev: "nbd0".into(), host: host.into(), export: "data".into(), connected, mounted: mounted.iter().map(|m| m.to_string()).collect(), ..Default::default() };
+        let iscsi = |logged_in: bool| Iscsi { target: "iqn.2026-12.test:d1".into(), portal: "10.0.0.5:3260".into(), logged_in, ..Default::default() };
+        let st = |n: Nbd, i: Iscsi, module: bool| State { nbd_client: true, nbd_module: module, nbd: vec![n], iscsiadm: true, iscsi: vec![i], ..Default::default() };
+        let argvs = |p: &Plan| p.steps.iter().filter_map(|s| match s { Step::Run { argv, undo } => Some((argv.join(" "), undo.clone().unwrap_or_default().join(" "))), _ => None }).collect::<Vec<_>>();
+        // up: from nbdtab, loading the module when it isn't
+        let p = up_plan(&st(nbd(false, "10.0.0.5", &[]), iscsi(false), false), "/dev/nbd0").unwrap();
+        assert_eq!(argvs(&p), [("modprobe nbd".to_string(), "true".to_string()), ("nbd-client nbd0".into(), "nbd-client -d /dev/nbd0".into())]);
+        assert!(up_plan(&st(nbd(true, "10.0.0.5", &[]), iscsi(false), true), "nbd0").unwrap_err().contains("already"));
+        assert!(up_plan(&st(nbd(false, "", &[]), iscsi(false), true), "nbd0").unwrap_err().contains("nbdtab"));
+        let p = up_plan(&st(nbd(false, "h", &[]), iscsi(false), true), "iqn.2026-12.test:d1").unwrap();
+        assert_eq!(argvs(&p), [("iscsiadm -m node -T iqn.2026-12.test:d1 -p 10.0.0.5:3260 --login".to_string(), "iscsiadm -m node -T iqn.2026-12.test:d1 -p 10.0.0.5:3260 --logout".to_string())]);
+        // down: keeps the configuration, refuses mounted disks and unconfigured devices
+        let p = down_plan(&st(nbd(true, "10.0.0.5", &[]), iscsi(true), true), "nbd0").unwrap();
+        assert_eq!(argvs(&p), [("nbd-client -d /dev/nbd0".to_string(), "nbd-client nbd0".to_string())]);
+        assert_eq!(p.steps.len(), 1, "no nbdtab or boot change");
+        assert!(down_plan(&st(nbd(true, "h", &["/mnt/nbd"]), iscsi(true), true), "nbd0").unwrap_err().contains("mounted on /mnt/nbd"));
+        assert!(down_plan(&st(nbd(true, "", &[]), iscsi(true), true), "nbd0").unwrap_err().contains("x"));
+        assert!(down_plan(&st(nbd(false, "h", &[]), iscsi(true), true), "nbd0").unwrap_err().contains("isn't connected"));
+        let p = down_plan(&st(nbd(false, "h", &[]), iscsi(true), true), "iqn.2026-12.test:d1").unwrap();
+        assert!(argvs(&p)[0].0.ends_with("--logout") && argvs(&p)[0].1.ends_with("--login"));
+        assert!(down_plan(&st(nbd(false, "h", &[]), iscsi(false), true), "iqn.2026-12.test:d1").unwrap_err().contains("isn't logged in"));
+        assert!(up_plan(&st(nbd(false, "h", &[]), iscsi(false), true), "nbd9").unwrap_err().contains("no NBD device"));
     }
 
     /// Which units a login at boot enables: Fedora and RHEL's iscsi-starter.service (never

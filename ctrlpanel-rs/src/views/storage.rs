@@ -566,7 +566,12 @@ impl Storage {
                 let on = !self.nd.iscsi.iter().find(|i| i.target == sel[6..]).is_some_and(|i| i.boot);
                 Act::plan(netdisk::iscsi_boot_plan(&ctx, &self.nd, &sel[6..], on))
             }
-            KeyCode::Char('x' | 'b') => Act::info("select a network disk first"),
+            // up and down: now, as configured; what happens at boot and the configuration stay
+            KeyCode::Char('c') if sel.starts_with("nbd:") => Act::plan(netdisk::up_plan(&self.nd, &sel[4..])),
+            KeyCode::Char('c') if sel.starts_with("iscsi:") => Act::plan(netdisk::up_plan(&self.nd, &sel[6..])),
+            KeyCode::Char('d') if sel.starts_with("nbd:") => Act::plan(netdisk::down_plan(&self.nd, &sel[4..])),
+            KeyCode::Char('d') if sel.starts_with("iscsi:") => Act::plan(netdisk::down_plan(&self.nd, &sel[6..])),
+            KeyCode::Char('x' | 'b' | 'c' | 'd') => Act::info("select a network disk first"),
             _ => return None,
         })
     }
@@ -831,7 +836,7 @@ impl View for Storage {
             }
             NETDISKS => {
                 let st = &self.nd;
-                let title = format!("Network disks: NBD (nbd-client {}) and iSCSI (iscsiadm {})  (n NBD export · s iSCSI target · x disconnect · b at boot)", if st.nbd_client { "installed" } else { "not installed" }, if st.iscsiadm { "installed" } else { "not installed" });
+                let title = format!("Network disks: NBD (nbd-client {}) and iSCSI (iscsiadm {})  (n NBD export · s iSCSI target · c connect now · d disconnect for now · x disconnect and forget · b at boot)", if st.nbd_client { "installed" } else { "not installed" }, if st.iscsiadm { "installed" } else { "not installed" });
                 self.table.render(
                     f,
                     body,
@@ -1148,7 +1153,7 @@ impl View for Storage {
             DISKS => self.disks.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
             BACKUPS => vec![("r", "run now"), ("t", "timer on/off"), ("l", "log"), ("e", "edit its file"), ("i", "details")],
-            NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("x", "disconnect / log out"), ("b", "at boot on/off")],
+            NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("c", "connect / log in now"), ("d", "disconnect / log out for now"), ("x", "disconnect / log out and forget"), ("b", "at boot on/off")],
             BTRFS => vec![("c", "scrub"), ("s", "cancel the scrub"), ("b", "balance"), ("n", "new snapshot"), ("x", "delete a snapshot"), ("z", "reset error counters"), ("i", "details")],
             RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
             _ => vec![],

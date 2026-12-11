@@ -159,7 +159,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 2 autofs add; or __ctrlpanel_at 2 autof
 complete -c ctrlpanel -n '__ctrlpanel_at 1 btrfs' -a 'list scrub scrub-cancel balance snapshot delete reset'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 backups' -a 'list run enable disable'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 ldap' -a 'show join leave lookup flush'
-complete -c ctrlpanel -n '__ctrlpanel_at 1 netdisk' -a 'list nbd iscsi boot'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 netdisk' -a 'list nbd iscsi boot up down'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 netdisk; or __ctrlpanel_at 2 netdisk list' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 netdisk nbd' -a 'connect disconnect'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 netdisk iscsi' -a 'discover login logout'

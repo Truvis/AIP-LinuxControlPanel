@@ -49,6 +49,13 @@ def text():
 
 
 def key(k, t=1.0):
+    # The panel drops keys while a change is still being applied ("working… please wait"): a
+    # change's side effect can show (a file gone) before its last steps (a systemd reload) end.
+    # Look at the screen as it is now first: until() doesn't read it.
+    pump(0.3)
+    end = time.time() + 120
+    while "working… please wait" in text() and time.time() < end:
+        pump(0.3)
     os.write(fd, k.encode())
     pump(t)
 
@@ -121,6 +128,17 @@ try:
     check("b: the preview turns boot off", wait_for("Don't connect /dev/nbd0 at boot", t=10))
     key("y", 15)
     check("  applied: not wanted at boot", until(lambda: not os.path.exists("/etc/systemd/system/remote-fs-pre.target.wants/nbd@nbd0.service")))
+    find("nbd0")
+    key("d", 3)
+    check("d: the preview disconnects it for now", wait_for("Disconnect /dev/nbd0 for now", "its configuration stays", t=10))
+    key("y", 15)
+    check("  applied: disconnected, still in nbdtab", until(lambda: not os.path.exists("/sys/block/nbd0/pid") and "nbd0 " in open("/etc/nbdtab").read()))
+    find("nbd0")
+    check("  its row: disconnected", wait_for("/dev/nbd0", "disconnected", t=20))
+    key("c", 3)
+    check("c: the preview connects it from nbdtab", wait_for("Connect /dev/nbd0", "nbd-client nbd0", t=10))
+    key("y", 20)
+    check("  applied: connected again", until(lambda: os.path.exists("/sys/block/nbd0/pid")))
     find("nbd0")
     key("x", 3)
     check("x: the preview disconnects it", wait_for("Disconnect /dev/nbd0", t=10))

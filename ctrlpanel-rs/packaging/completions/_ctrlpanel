@@ -269,7 +269,7 @@ _ctrlpanel() {
           elif (( CURRENT > 6 )); then
             _values 'option' 'port[the NBD port]' 'device[the nbdN device]' 'noboot[not at boot]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"NBD devices and iSCSI targets" nbd\:"connect or disconnect an NBD export" iscsi\:"discover, log in, log out" boot\:"at boot on or off"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"NBD devices and iSCSI targets" nbd\:"connect or disconnect an NBD export" iscsi\:"discover, log in, log out" boot\:"at boot on or off" up\:"connect or log in now, as configured" down\:"disconnect or log out for now"))' && ret=0
           fi
           ;;
         ldap)

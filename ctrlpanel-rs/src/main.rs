@@ -180,6 +180,8 @@ USAGE
                                               log in to a target (node.startup automatic unless noboot)
   ctrlpanel netdisk iscsi logout TARGET       log out of a target and forget it
   ctrlpanel netdisk boot DEVICE|TARGET on|off connect (log in) at boot, or not
+  ctrlpanel netdisk up DEVICE|TARGET          connect (log in) now, as configured
+  ctrlpanel netdisk down DEVICE|TARGET        disconnect (log out) for now; the configuration stays
 
   ctrlpanel ldap [--json]                     where accounts come from (nsswitch.conf), SSSD's domains and
                                               how they reach their server, the PAM wiring, nslcd
@@ -1926,7 +1928,7 @@ fn netdisk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     let st = netdisk::read(&ctx);
     let engine = || Engine::new(fsys::Root::default(), o.dry);
     let words: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let changes = matches!(words.as_slice(), ["nbd", "connect" | "disconnect", ..] | ["iscsi", "login" | "logout", ..] | ["boot", ..]);
+    let changes = matches!(words.as_slice(), ["nbd", "connect" | "disconnect", ..] | ["iscsi", "login" | "logout", ..] | ["boot" | "up" | "down", ..]);
     if changes && !util::is_root() && !o.dry {
         return fail("changing network disks needs root (try --dry-run to preview)".into());
     }
@@ -1952,6 +1954,8 @@ fn netdisk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             netdisk::nbd_connect_plan(&ctx, &st, host, export, kv.get("port").map(String::as_str).unwrap_or(""), kv.get("device").map(String::as_str).unwrap_or(""), !flags.iter().any(|f| f == "noboot"))
         }
         ["nbd", "disconnect", dev] => netdisk::nbd_disconnect_plan(&ctx, &st, dev),
+        ["up", what] => netdisk::up_plan(&st, what),
+        ["down", what] => netdisk::down_plan(&st, what),
         ["iscsi", "discover", portal] => {
             return match netdisk::discover(&ctx, portal) {
                 Ok(found) => {
@@ -1975,7 +1979,7 @@ fn netdisk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             let dev = what.trim_start_matches("/dev/");
             if st.nbd.iter().any(|n| n.dev == dev) { netdisk::nbd_boot_plan(&ctx, &st, dev, on) } else { netdisk::iscsi_boot_plan(&ctx, &st, what, on) }
         }
-        _ => return fail("usage: ctrlpanel netdisk [list] | nbd connect HOST EXPORT [port N] [device nbdN] [noboot] | nbd disconnect DEVICE | iscsi discover PORTAL | iscsi login PORTAL TARGET [noboot] | iscsi logout TARGET | boot DEVICE|TARGET on|off".into()),
+        _ => return fail("usage: ctrlpanel netdisk [list] | nbd connect HOST EXPORT [port N] [device nbdN] [noboot] | nbd disconnect DEVICE | iscsi discover PORTAL | iscsi login PORTAL TARGET [noboot] | iscsi logout TARGET | boot DEVICE|TARGET on|off | up DEVICE|TARGET | down DEVICE|TARGET".into()),
     };
     match plan {
         Ok(p) => apply(&engine(), &p, o),

@@ -320,7 +320,7 @@ _ctrlpanel() {
                 ;;
             netdisk)
                 if ((n == 1)); then
-                    cand=(list nbd iscsi boot)
+                    cand=(list nbd iscsi boot up down)
                 elif ((n == 2)) && [[ $sub == nbd ]]; then
                     cand=(connect disconnect)
                 elif ((n == 2)) && [[ $sub == iscsi ]]; then
