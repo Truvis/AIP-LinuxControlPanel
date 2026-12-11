@@ -151,6 +151,19 @@ pub fn decorate(buf: &mut ratatui::buffer::Buffer) {
 thread_local! {
     /// The theme in use (an index into THEMES).
     static THEME: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tables show every column at the width of its longest value (W).
+    static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether tables show every column in full (W), the columns that don't fit reached by
+/// scrolling sideways, rather than fitting the screen.
+pub fn wide() -> bool {
+    WIDE.with(std::cell::Cell::get)
+}
+
+/// Turn full-width columns on or off.
+pub fn set_wide(on: bool) {
+    WIDE.with(|w| w.set(on));
 }
 
 /// The theme in use, as an index into [`THEMES`].
@@ -646,6 +659,9 @@ pub struct TableView {
     pub hscroll: usize,
     /// How far `hscroll` can go at the last render (0: everything fits).
     pub hmax: usize,
+    /// Each column's width and the room for them at the last render, for → to know which
+    /// step brings a new column in.
+    laid: (Vec<usize>, usize),
     /// The widest text of each column over the visible rows, worked out once per change of the
     /// rows or the filter (`None` after one) rather than on every frame.
     widest: Option<Vec<usize>>,
@@ -966,10 +982,13 @@ impl TableView {
             self.widest = Some(w);
         }
         let cached = self.widest.clone().unwrap_or_default();
+        // W: every column as wide as its longest value, fixed and last ones too (up to 400)
+        let full = wide();
         let natural: Vec<usize> = widths
             .iter()
             .enumerate()
             .map(|(c, w)| match w {
+                Constraint::Length(n) if full => (*n as usize).max(cached[c]).min(400),
                 Constraint::Length(n) => *n as usize,
                 other => {
                     let min = match other {
@@ -977,22 +996,33 @@ impl TableView {
                         _ => 8,
                     };
                     let widest = cached[c];
-                    widest.max(header.get(c).map_or(0, |h| h.chars().count() + 2)).max(min).min(120)
+                    widest.max(header.get(c).map_or(0, |h| h.chars().count() + 2)).max(min).min(if full { 400 } else { 120 })
                 }
             })
             .collect();
         // a flexible last column (a command line, a description) may be cut short, as before:
-        // it asks only for its minimum
+        // it asks only for its minimum (not with W)
         let mut natural = natural;
-        if let (Some(n), Some(Constraint::Min(m) | Constraint::Fill(m))) = (natural.last_mut(), widths.last()) {
+        if !full
+            && let (Some(n), Some(Constraint::Min(m) | Constraint::Fill(m))) = (natural.last_mut(), widths.last())
+        {
             *n = (*m as usize).max(8);
         }
+        self.laid = (natural.clone(), room);
         // the width the first column (always shown) and the columns from `from` on need, each with
         // a one-column gap
         let need = |from: usize| natural[0] + natural[from..].iter().map(|w| w + 1).sum::<usize>();
         if widths.len() < 2 || need(1) <= room {
             self.hmax = 0;
             self.hscroll = 0;
+            if full {
+                // all of them in full; the last one takes what is left
+                let mut v: Vec<(usize, Constraint)> = natural.iter().enumerate().map(|(c, &w)| (c, Constraint::Length(w as u16))).collect();
+                if let Some(last) = v.last_mut() {
+                    last.1 = Constraint::Min(natural[last.0] as u16);
+                }
+                return v;
+            }
             return all;
         }
         // as far as it can go: until the columns left fit, or only the last one is left
@@ -1015,10 +1045,31 @@ impl TableView {
         v
     }
 
-    /// Scroll the columns one step right (or left); false when there is nowhere to go.
+    /// The last column shown when the columns start at `hscroll` (the first one always shows).
+    fn last_shown(&self, hscroll: usize) -> usize {
+        let (natural, room) = &self.laid;
+        let mut used = natural.first().copied().unwrap_or(0);
+        let mut last = 0;
+        for (c, &w) in natural.iter().enumerate().skip(1 + hscroll) {
+            if last > 0 && used + 1 + w > *room {
+                break;
+            }
+            used += 1 + w;
+            last = c;
+        }
+        last
+    }
+
+    /// Scroll the columns right (or left); false when there is nowhere to go. Right goes as far
+    /// as it takes for a new column to come in: past a column wider than the rest of the
+    /// screen, one step at a time would only drop columns on the left.
     pub fn hstep(&mut self, right: bool) -> bool {
         if right && self.hscroll < self.hmax {
+            let now = self.last_shown(self.hscroll);
             self.hscroll += 1;
+            while self.hscroll < self.hmax && self.last_shown(self.hscroll) <= now {
+                self.hscroll += 1;
+            }
             true
         } else if !right && self.hscroll > 0 {
             self.hscroll -= 1;
@@ -1260,6 +1311,35 @@ mod tests {
         t.set_filter("ib".into());
         t.sort_by(0);
         assert_eq!(order(&t), "ac", "filtered rows sort too");
+    }
+
+    /// W: every column as wide as its longest value, fixed and last ones too; → then jumps
+    /// straight to a column wider than what is left of the screen.
+    #[test]
+    fn wide_columns() {
+        let long = "demo-worker --config /etc/demo/settings.yaml --log-level debug --name wide-columns-check";
+        let mut t = TableView::default();
+        t.set_rows(vec![TRow::new("1", vec!["1234".into(), "a-long-user-name".into(), "S".into(), long.into()])]);
+        let widths = [Constraint::Length(6), Constraint::Length(8), Constraint::Length(2), Constraint::Min(20)];
+        let header = ["PID", "USER", "S", "COMMAND"];
+        let area = Rect::new(0, 0, 63, 10);
+        let fitted = t.columns(area, &header, &widths);
+        assert_eq!(t.hmax, 0, "fitted: everything on screen, the long cells cut");
+        assert!(matches!(fitted[1].1, Constraint::Length(8)));
+        set_wide(true);
+        t.columns(area, &header, &widths);
+        assert_eq!(t.laid.0, vec![6, 16, 2, long.chars().count()], "full width: the fixed column grows to its value, the last to its whole text");
+        assert!(t.hmax > 0, "they don't fit any more: sideways");
+        assert!(t.hstep(true));
+        let shown = t.columns(area, &header, &widths);
+        assert_eq!(shown.iter().map(|c| c.0).collect::<Vec<_>>(), vec![0, 3], "one → brings the long column in (past the two that hid it)");
+        assert!(!t.hstep(true), "nowhere further");
+        let roomy = Rect::new(0, 0, 200, 10);
+        t.hscroll = 0;
+        let all = t.columns(roomy, &header, &widths);
+        assert_eq!(t.hmax, 0);
+        assert!(matches!(all[1].1, Constraint::Length(16)) && matches!(all[3].1, Constraint::Min(_)), "room for all: each at its full width, the last takes the rest");
+        set_wide(false);
     }
 
     /// The filter: each word must match at the start of a word in some cell (so "active" leaves
