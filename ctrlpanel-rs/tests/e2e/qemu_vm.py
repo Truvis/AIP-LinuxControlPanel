@@ -23,7 +23,7 @@ The work folder ($CTRLPANEL_WORK, the folder with ctrlpanel and the test scripts
 the guest over 9p; `run` mounts it at /work. The overlay disk, the serial socket and QEMU's log
 go next to this script's state folder ($CTRLPANEL_VM_DIR, default ./vm).
 """
-import os, re, socket, subprocess, sys, time
+import os, re, signal, socket, subprocess, sys, time
 
 HERE = os.path.abspath(os.environ.get("CTRLPANEL_VM_DIR", "vm"))
 WORK = os.path.abspath(os.environ.get("CTRLPANEL_WORK", "work"))
@@ -147,14 +147,23 @@ def stop(name):
         s.sendall(b"systemctl poweroff\n")
     except OSError:
         pass
+    # A guest without KVM can take minutes to power off; QEMU keeps its pid file locked until it
+    # exits, and a boot of the same name before then fails ("Cannot lock pid file"): wait, then
+    # make it quit.
     pid = os.path.join(HERE, f"{name}.pid")
-    for _ in range(60):
+    for waited in range(240):
         if not os.path.exists(pid):
             break
         try:
-            os.kill(int(open(pid).read()), 0)
+            p = int(open(pid).read())
+            os.kill(p, 0)
         except (OSError, ValueError):
             break
+        if waited in (180, 210):
+            try:
+                os.kill(p, signal.SIGTERM if waited == 180 else signal.SIGKILL)
+            except OSError:
+                pass
         time.sleep(1)
 
 

@@ -58,6 +58,14 @@ if [ "$PHASE" = before ]; then
     t "boot off: not wanted at boot, no drop-in" '! wanted && [ ! -e /etc/systemd/system/nbd@nbd0.service.d/ctrlpanel.conf ]'
     nd boot nbd0 on >/tmp/n5 2>&1
     t "boot on again" 'wanted && [ -e /etc/systemd/system/nbd@nbd0.service.d/ctrlpanel.conf ]'
+    # a drop-in written by ctrlpanel 0.6.0 (no ExecCondition): boot on brings it up to date
+    DI=/etc/systemd/system/nbd@nbd0.service.d/ctrlpanel.conf
+    printf '# written by ctrlpanel: connect once the network is up, and retry while the server comes up\n[Unit]\nWants=network-online.target\nAfter=network-online.target\nStartLimitIntervalSec=600\nStartLimitBurst=30\n\n[Service]\nRestart=on-failure\nRestartSec=10\n' > $DI
+    systemctl daemon-reload
+    nd boot nbd0 on >/tmp/n5b 2>&1
+    t "boot on with an older ctrlpanel's drop-in brings it up to date" 'grep -q "Update /dev/nbd0" /tmp/n5b && grep -q ExecCondition $DI && systemctl show -p ExecCondition nbd@nbd0.service | grep -q "/sys/block/%i/pid\|/sys/block/nbd0/pid"'
+    nd boot nbd0 on >/tmp/n5c 2>&1; rc=$?
+    t "  and boot on again then has nothing to do" '[ $rc != 0 ] && grep -q "already" /tmp/n5c'
     "$CP" netdisk nbd connect "$SRV" "$EXP" device nbd0 --dry-run >/tmp/n6 2>&1; rc=$?
     t "nbd0 again is refused (in use)" '[ $rc != 0 ] && grep -q "in use" /tmp/n6'
 
@@ -74,6 +82,10 @@ if [ "$PHASE" = before ]; then
     t "logged in: a session and its disk" 'wait_for "[ -n \"\$(sdisk)\" ]"'
     D=$(sdisk)
     t "  node.startup automatic" 'iscsiadm -m node -T "$TGT" -p "$PORTAL:3260" | grep -q "node.startup = automatic"'
+    # iscsid wants remote-fs-pre.target, which wants nbd@nbd0: the login can start that unit
+    # while nbd0 is connected; its ExecCondition skips it instead of failing (and retrying)
+    sleep 12
+    t "  nbd@nbd0 not failed after the login started remote-fs-pre.target (connected already: skipped)" '! systemctl is-failed -q nbd@nbd0 && connected'
     t "  $BU (logs in at boot) enabled again; iscsid.socket as it was" 'systemctl is-enabled -q "$BU" && { [ $sock = 0 ] || systemctl is-enabled -q iscsid.socket; }'
     t "  ctrlpanel netdisk shows it with /dev/$D" '"$CP" netdisk | grep "$TGT" | grep "logged in" | grep -q "/dev/$D"'
     mkfs.ext4 -q -F "/dev/$D" && mkdir -p /mnt/iscsi && mount "/dev/$D" /mnt/iscsi && echo iscsi-data > /mnt/iscsi/hello
@@ -83,6 +95,30 @@ if [ "$PHASE" = before ]; then
     umount /mnt/iscsi
     nd iscsi login "$PORTAL" "$TGT" >/tmp/i4 2>&1; rc=$?
     t "logging in again is refused" '[ $rc != 0 ] && grep -q "already" /tmp/i4'
+
+    echo "== up and down: now, keeping the configuration"
+    mount /dev/nbd0 /mnt/nbd
+    nd down nbd0 >/tmp/u1 2>&1; rc=$?
+    t "down while mounted is refused" '[ $rc != 0 ] && grep -q "mounted on /mnt/nbd" /tmp/u1 && connected'
+    umount /mnt/nbd
+    nd down nbd0 >/tmp/u2 2>&1
+    t "down: disconnected, the nbdtab line and boot kept" 'wait_for "! connected" && grep -qE "^nbd0 $SRV $EXP " /etc/nbdtab && wanted'
+    nd up nbd0 >/tmp/u3 2>&1
+    t "up: connected again from nbdtab, its data there" 'wait_for connected && mount /dev/nbd0 /mnt/nbd && [ "$(cat /mnt/nbd/hello)" = nbd-data ] && umount /mnt/nbd'
+    nbd-client -d /dev/nbd0 >/dev/null 2>&1
+    t "disconnected behind the panel's back (as after a reboot with boot off): listed as disconnected" 'wait_for "! connected" && "$CP" netdisk | grep -E "/dev/nbd0 +disconnected"'
+    sleep 15
+    t "  and it stays so: nothing else brings it back (no nbd@nbd0 restart loop)" '! connected && ! systemctl is-failed -q nbd@nbd0'
+    nd up nbd0 >/tmp/u4 2>&1
+    t "  up brings it back" 'wait_for connected'
+    nd up nbd0 >/tmp/u5 2>&1; rc=$?
+    t "up while connected is refused" '[ $rc != 0 ] && grep -q "already" /tmp/u5'
+    nd down "$TGT" >/tmp/u6 2>&1
+    t "down: logged out of the target, its node record kept" '[ -z "$(sdisk)" ] && iscsiadm -m node | grep -q "$TGT"'
+    nd up "$TGT" >/tmp/u7 2>&1
+    t "up: logged in again from the node record, its data there" 'wait_for "[ -n \"\$(sdisk)\" ]" && D=$(sdisk) && mount "/dev/$D" /mnt/iscsi && [ "$(cat /mnt/iscsi/hello)" = iscsi-data ] && umount /mnt/iscsi'
+    nd down nbd9 >/tmp/u8 2>&1; rc=$?
+    t "down on something unknown is refused" '[ $rc != 0 ] && grep -q "no NBD device or iSCSI target" /tmp/u8'
 
     echo "== refusals"
     for args in "nbd connect 'a;b' $EXP" "nbd connect $SRV 'two words'" "nbd connect $SRV $EXP port 0" "nbd connect $SRV $EXP device sda" "iscsi login $PORTAL notaniqn" "iscsi login 'x y' $TGT" "boot nbd0 maybe"; do

@@ -688,6 +688,16 @@ Log out (refused while its disk is mounted) and delete its node record.
 \fBnetdisk boot\fP \fIDEVICE\fP|\fITARGET\fP \fBon\fP|\fBoff\fP
 Connect an NBD device or log in to an iSCSI target at boot, or not; on and off choose which.
 .TP
+\fBnetdisk up\fP \fIDEVICE\fP|\fITARGET\fP
+Connect an NBD device now from its line in /etc/nbdtab, or log in to an iSCSI target from its
+node record: one that is configured but not connected (after a reboot with boot off, after
+\fBdown\fP, or after its server went away). What happens at boot is left as it is.
+.TP
+\fBnetdisk down\fP \fIDEVICE\fP|\fITARGET\fP
+Disconnect or log out for now, refused while its disk is mounted. Unlike \fBnbd disconnect\fP
+and \fBiscsi logout\fP, the configuration stays (nbdtab, the node record, boot), so
+\fBnetdisk up\fP brings it back.
+.TP
 .BR ldap " [" show "] [" \-\-json ]
 Where accounts come from: the sources nsswitch.conf names for passwd, group and shadow; SSSD,
 its version and state, and its domains with their server, search base, how they reach the
