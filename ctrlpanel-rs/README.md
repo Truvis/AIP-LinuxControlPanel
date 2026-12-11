@@ -1617,6 +1617,20 @@ interfaces come from sysfs and getifaddrs.
     and dnf then offered postgresql18-server; removing it reset the module. `repos_ui.py` (9
     checks) drove Packages › Catalog: the key's expiry in the row and in `i`, `K` refreshing a
     stale key, `t` removing the entry.
+  - The second pass of checks (2026-12-11, 18 checks from a gap analysis against CIS, the DISA
+    STIGs, KSPP and intrusion reports) with `e2e-persist.sh`, which plants an inert stand-in for
+    each and puts it back: 45 checks each on Ubuntu 22.04, 24.04 and 26.04 and Debian 12 and 13,
+    42 each on AlmaLinux 8, 9 and 10, Fedora 44 and Arch (no shadow group), and 52 on a Fedora 44
+    VM with SELinux enforcing (io_uring fixed and rolled back; the audit lock fixed, locked after
+    a reboot, rolled back, unlocked after the next), with no SELinux denials. The audit in 13
+    stock images found nothing beyond the expected. The sweep caught three bugs before they
+    shipped: rpm refused the file-owner query (`%{NAME}` inside a file iterator; `%{=NAME}`
+    repeats it), which left a few single-file packages in the map and made every other file look
+    unowned, so a map that doesn't know `ls` now counts as no answer; Arch's stock
+    system-services stack uses pam_permit on purpose, so only login stacks are judged; and a
+    hidden directory merely mentioned in a command (`rm -f /var/lib/rpm/.rebuilddb`) counted
+    against it, so only where the program that runs lives is judged now. On the VM, augenrules
+    refuses to rebuild locked audit rules, so the check reads rules.d, what the next boot loads.
   - The repository key check (`upd-repo-keys`, 2026-12-10) with `e2e-checks.sh` in containers of
     Debian 12 and Ubuntu 22.04 (19 checks each), Fedora 41 and AlmaLinux 9.9 (18) and Arch (15):
     it passed as shipped, failed on a repository whose only key had expired (a test key made with
