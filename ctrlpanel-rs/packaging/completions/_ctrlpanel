@@ -349,7 +349,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
             _values 'option' tcp udp any from && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" edit\:"change a rule in place" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
           fi
           ;;
         net)

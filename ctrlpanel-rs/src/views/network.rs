@@ -730,8 +730,13 @@ impl View for Network {
                     let missing = !std::path::Path::new(&path).exists();
                     Act::Edit { path, initial: missing.then(String::new) }
                 }
-                None => Act::info("ufw and firewalld rules are changed in Rules (n, e, x), or with their own commands"),
+                // ufw and firewalld: their rules are edited one by one, in Rules
+                None => self.set_tab(5, sh),
             };
+        }
+        // r: the rules, to add, edit or delete
+        if self.sub == 4 && k.code == KeyCode::Char('r') {
+            return self.set_tab(5, sh);
         }
         if self.sub == FORWARDING
             && let Some(a) = self.nat_key(k.code, sh)
@@ -765,7 +770,11 @@ impl View for Network {
                     let r = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|n| self.data.rules.as_ref().ok().and_then(|(_, v)| v.get(n).cloned()));
                     let Some(r) = r else { return Act::info("select a rule to edit it") };
                     let Some((a, p, pr, fr)) = manage::fw_fields(&r.text) else {
-                        return Act::info(format!("\"{}\" doesn't fit the form (an app profile, an interface rule or a custom rich rule): delete it and add a new one, or change it with {tool}", r.text));
+                        // an app profile, an interface rule, a rich rule with logging or a limit:
+                        // edited as the tool writes it
+                        self.editing_rule = Some(r.clone());
+                        let hint = if tool == "firewalld" { "port P/PROTO, service NAME, or the rich rule (rule family=\"ipv4\" ... accept); firewalld checks it" } else { "the rule as after `ufw` (allow in on eth0 to any port 80 proto tcp); ufw checks it" };
+                        return Act::Form { title: format!(" Edit as {tool} writes it "), tag: "rule_raw", fields: vec![Field::new("Rule", r.text.clone(), hint)] };
                     };
                     self.editing_rule = Some(r.clone());
                     return rule_form(&tool, format!(" Edit: {} ", r.text), "rule_edit", (&a, &p, &pr, &fr));
@@ -877,6 +886,15 @@ impl View for Network {
                 return Err("nothing changed".into());
             }
             return crate::sys::firewall::replace_plan(&c, &self.data.fw, &old, &new, crate::util::systemd_timer()).map(Act::Confirm);
+        }
+        if tag == "rule_raw" {
+            let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+            let old = self.editing_rule.clone().ok_or("the rule being edited is gone")?;
+            let new = manage::fw_raw_rule(&tool, get(0))?;
+            if new.text == old.text {
+                return Err("nothing changed".into());
+            }
+            return crate::sys::firewall::replace_plan(&ctx(sh), &self.data.fw, &old, &new, crate::util::systemd_timer()).map(Act::Confirm);
         }
         if tag == "rule" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
@@ -991,6 +1009,9 @@ impl View for Network {
                 }
                 if matches!(self.data.fw.manager, crate::sys::firewall::Manager::Nftables | crate::sys::firewall::Manager::Iptables) {
                     h.push(("e", "edit the ruleset file"));
+                }
+                if self.data.fw.manager != crate::sys::firewall::Manager::None {
+                    h.push(("r", "rules: add, edit, delete"));
                 }
                 h
             }
