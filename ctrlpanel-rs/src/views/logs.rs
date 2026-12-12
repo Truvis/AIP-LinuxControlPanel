@@ -15,12 +15,14 @@ use ratatui::text::{Line, Span};
 
 use crate::app::{Act, Loader, Shared, View};
 use crate::security::Ctx;
+use crate::app::Field;
+use crate::sys::logfwd::{self, Proto};
 use crate::sys::logging::{self, Kind, Report, Source};
 use crate::ui::*;
 use crate::util::{fmt_bytes, fmt_duration, now_epoch};
 
 /// The tabs.
-const SUBS: [&str; 6] = ["Overview", "Files", "Rules", "Sources", "Journal", "Crashes"];
+const SUBS: [&str; 7] = ["Overview", "Files", "Rules", "Sources", "Journal", "Crashes", "Forwarding"];
 /// The tab indexes.
 const OVERVIEW: usize = 0;
 /// The log files.
@@ -33,6 +35,8 @@ const SOURCES: usize = 3;
 const JOURNAL: usize = 4;
 /// Programs that crashed (systemd-coredump).
 const CRASHES: usize = 5;
+/// What sends logs off the machine, and forwards to add.
+const FORWARDING: usize = 6;
 
 /// The Logs section.
 #[derive(Default)]
@@ -55,6 +59,10 @@ pub struct Logs {
     journal: crate::views::journal::Journal,
     /// The crashes, or why they can't be listed.
     crashes: Option<Result<Vec<crate::sys::diag::Crash>, String>>,
+    /// Reads what forwards logs, in the background.
+    fwd_loader: Loader<logfwd::State>,
+    /// What forwards logs.
+    fwd: Option<logfwd::State>,
 }
 
 /// A syslog priority's name and color.
@@ -89,6 +97,91 @@ impl Logs {
     fn load(&mut self, sh: &Shared) {
         let fam = sh.distro.family;
         self.loader.start(move || logging::collect(&Ctx::system(fam)));
+    }
+
+    /// Read what forwards logs.
+    fn load_fwd(&mut self, sh: &Shared) {
+        let fam = sh.distro.family;
+        self.fwd_loader.start(move || logfwd::read(&Ctx::system(fam)));
+    }
+
+    /// The Forwarding table from what was read.
+    fn fwd_rows(&mut self) {
+        let Some(st) = &self.fwd else { return };
+        let rows = st
+            .forwards
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let mut r = TRow::new(i.to_string(), vec![f.via.clone(), f.target.clone(), f.how.clone(), f.place.clone(), if f.ours { "yes".into() } else { "-".into() }]).color(1, CYAN).color(3, DIM);
+                if f.how.contains("not running") {
+                    r = r.color(2, YELLOW);
+                }
+                if f.ours {
+                    r = r.color(4, GREEN);
+                }
+                r
+            })
+            .collect();
+        self.table.set_rows(rows);
+    }
+
+    /// The selected forward.
+    fn sel_fwd(&self) -> Option<&logfwd::Forward> {
+        let i: usize = self.table.selected()?.key.parse().ok()?;
+        self.fwd.as_ref()?.forwards.get(i)
+    }
+
+    /// Forwarding's keys: a add, u upload, x remove, e edit, t test, Enter details.
+    fn fwd_key(&mut self, k: KeyEvent) -> Act {
+        if self.table.nav(k.code) {
+            return Act::None;
+        }
+        let Some(st) = &self.fwd else { return Act::None };
+        match k.code {
+            KeyCode::Char('a') => Act::Form {
+                title: " Send logs to a collector (rsyslog) ".into(),
+                tag: "logfwd-add",
+                fields: vec![
+                    Field::new("Collector", "", "its host name or IP address"),
+                    Field::choice("Protocol", "tcp", &["tcp", "tls", "udp"], "TCP and TLS queue on disk while the collector is down; UDP is sent or lost; TLS encrypts and checks the collector's certificate"),
+                    Field::new("Port", "", "empty: 514, or 6514 for TLS"),
+                    Field { show_if: Some((1, "tls".into())), ..Field::new("CA file", "", "the PEM certificate that signed the collector's (its name must be the collector's)") },
+                ],
+            },
+            KeyCode::Char('u') => Act::Form {
+                title: " Upload the journal (systemd-journal-upload) ".into(),
+                tag: "logfwd-upload",
+                fields: vec![
+                    Field::new("URL", "", "http://HOST:19532 or https://HOST:19532, where systemd-journal-remote listens"),
+                    Field::new("Client key", "", "https only: this machine's private key (PEM), readable by the service"),
+                    Field::new("Client certificate", "", "https only: this machine's certificate (PEM)"),
+                    Field::new("CA file", "", "https only: the CA that signed the collector's certificate"),
+                ],
+            },
+            KeyCode::Char('x') | KeyCode::Delete => match self.sel_fwd() {
+                None => Act::info("select a forward to remove"),
+                Some(f) if f.via == "journal-upload" => Act::plan(logfwd::upload_off_plan(st)),
+                Some(f) => Act::plan(logfwd::remove_plan(st, &f.target)),
+            },
+            KeyCode::Char('e') => match self.sel_fwd() {
+                Some(f) if !f.file.is_empty() => edit(&f.file),
+                Some(_) => Act::info("an agent's own configuration: see its documentation"),
+                None => Act::None,
+            },
+            KeyCode::Char('t') => match logfwd::send_test() {
+                Ok(m) => Act::info(format!("logged \"{m}\": look for it on the collector")),
+                Err(e) => Act::warn(e),
+            },
+            KeyCode::Enter => match self.sel_fwd() {
+                Some(f) => Act::Detail(
+                    format!("{} → {}", f.via, f.target),
+                    vec![kv("Sent by", f.via.clone(), FG), kv("To", f.target.clone(), CYAN), kv("How", f.how.clone(), FG), kv("Set in", f.place.clone(), DIM), kv("Set up by", if f.ours { "ctrlpanel (x removes it)" } else { "not ctrlpanel: edit it where it is set" }, if f.ours { GREEN } else { MUTED })],
+                ),
+                None => Act::None,
+            },
+            _ => Act::None,
+        }
     }
 
     /// Count the journal's sources (after a report, whose rules say where entries go).
@@ -330,6 +423,9 @@ impl View for Logs {
     /// Read the configuration and the files.
     fn activate(&mut self, sh: &Shared) {
         self.load(sh);
+        if self.sub == FORWARDING {
+            self.load_fwd(sh);
+        }
     }
 
     /// Take in a finished report (and start counting sources when that tab is shown).
@@ -341,6 +437,12 @@ impl View for Logs {
                 self.load_sources(sh);
             }
             self.rebuild();
+        }
+        if let Some(st) = self.fwd_loader.poll() {
+            self.fwd = Some(st);
+            if self.sub == FORWARDING {
+                self.fwd_rows();
+            }
         }
         if let Some(s) = self.src_loader.poll() {
             self.sources = Some(s);
@@ -354,6 +456,17 @@ impl View for Logs {
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
         if self.sub == JOURNAL {
             self.journal.draw(f, area);
+            return;
+        }
+        if self.sub == FORWARDING {
+            match &self.fwd {
+                None => placeholder(f, area, "Forwarding", &format!("{} reading what sends logs off this machine…", spinner()), MUTED),
+                Some(st) if st.forwards.is_empty() => placeholder(f, area, &format!("Forwarding · {}", logfwd::summary(st)), "logs stay on this machine: nothing sends them anywhere. a sends a copy to a collector with rsyslog; u uploads the journal", YELLOW),
+                Some(st) => {
+                    let title = format!("Forwarding · {}", logfwd::summary(st));
+                    self.table.render(f, area, &title, &["SENT BY", "TO", "HOW", "SET IN", "PANEL'S"], &[Constraint::Length(16), Constraint::Length(30), Constraint::Min(30), Constraint::Length(44), Constraint::Length(8)], true);
+                }
+            }
             return;
         }
         if self.sub == CRASHES {
@@ -408,6 +521,9 @@ impl View for Logs {
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         if self.sub == JOURNAL {
             return self.journal.key(k);
+        }
+        if self.sub == FORWARDING {
+            return self.fwd_key(k);
         }
         if self.sub == CRASHES {
             if self.table.nav(k.code) {
@@ -467,6 +583,16 @@ impl View for Logs {
             RULES => vec![Chip::button("✎ Edit the rule's file (e)", KeyCode::Char('e'))],
             FILES => vec![Chip::button("✎ Edit what writes it (e)", KeyCode::Char('e'))],
             JOURNAL => self.journal.chips(),
+            FORWARDING => {
+                let mut v = vec![Chip::button("+ Send to a collector (a)", KeyCode::Char('a')), Chip::button("⇪ Upload the journal (u)", KeyCode::Char('u')), Chip::button("✉ Test message (t)", KeyCode::Char('t'))];
+                if self.sel_fwd().is_some_and(|f| f.ours) {
+                    v.push(Chip::button("✕ Remove (x)", KeyCode::Char('x')));
+                }
+                if self.sel_fwd().is_some_and(|f| !f.file.is_empty()) {
+                    v.push(Chip::button("✎ Edit its file (e)", KeyCode::Char('e')));
+                }
+                v
+            }
             _ => Vec::new(),
         }
     }
@@ -497,6 +623,14 @@ impl View for Logs {
             self.journal.load();
             return Act::None;
         }
+        if i == FORWARDING {
+            self.table = TableView::default();
+            self.fwd_rows();
+            if !self.fwd_loader.busy() {
+                self.load_fwd(sh);
+            }
+            return Act::None;
+        }
         self.table = TableView::default();
         self.text = TextPane::default();
         if i == SOURCES && self.sources.is_none() && !self.src_loader.busy() {
@@ -508,6 +642,9 @@ impl View for Logs {
 
     /// What the tab is about.
     fn tab_note(&self, sh: &Shared) -> String {
+        if self.sub == FORWARDING {
+            return "a copy off the machine survives a wiped or broken host: TCP or TLS to a collector, or the journal uploaded".into();
+        }
         if self.sub == JOURNAL {
             return if sh.is_root { String::new() } else { "without root: your own entries and, in groups adm or systemd-journal, the system's".into() };
         }
@@ -524,6 +661,7 @@ impl View for Logs {
             SOURCES => vec![("Enter", "details"), ("R", "read again")],
             JOURNAL => self.journal.hints(),
             CRASHES => vec![("Enter", "coredumpctl info")],
+            FORWARDING => vec![("a", "send to a collector"), ("u", "upload the journal"), ("x", "remove the panel's"), ("e", "edit its file"), ("t", "test message"), ("Enter", "details")],
             _ => vec![("Enter", "details"), ("e", "edit its file"), ("R", "read again")],
         }
     }
@@ -539,7 +677,28 @@ impl View for Logs {
     }
 
     /// The Journal's filters.
-    fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
-        if tag == "journal" { self.journal.form(&values) } else { Ok(Act::None) }
+    fn form(&mut self, tag: &str, values: Vec<String>, sh: &Shared) -> Result<Act, String> {
+        let v = |i: usize| values.get(i).map_or("", |s| s.trim());
+        match tag {
+            "journal" => self.journal.form(&values),
+            "logfwd-add" | "logfwd-upload" => {
+                let ctx = Ctx::system(sh.distro.family);
+                let st = self.fwd.clone().unwrap_or_else(|| logfwd::read(&ctx));
+                let plan = if tag == "logfwd-add" {
+                    let port = if v(2).is_empty() { None } else { Some(v(2).parse::<u16>().map_err(|_| "Port: a number from 1 to 65535".to_string())?) };
+                    logfwd::add_plan(&ctx, &st, v(0), port, Proto::parse(v(1)).unwrap_or(Proto::Tcp), v(3))?
+                } else {
+                    logfwd::upload_plan(&ctx, &st, v(0), v(1), v(2), v(3))?
+                };
+                Ok(Act::Confirm(plan))
+            }
+            _ => Ok(Act::None),
+        }
+    }
+
+    /// A change finished: read the configuration again, and the forwards.
+    fn applied(&mut self, sh: &Shared) {
+        self.load(sh);
+        self.load_fwd(sh);
     }
 }

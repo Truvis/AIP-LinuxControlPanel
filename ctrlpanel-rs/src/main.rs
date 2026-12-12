@@ -315,6 +315,19 @@ USAGE
   ctrlpanel backups run JOB                   run a job now (its service, or a cron line's command in a
                                               transient service), in the background
   ctrlpanel backups enable|disable JOB        turn a job's timer on (enable --now) or off
+  ctrlpanel logs forward [--json]             every way logs leave this machine: rsyslog and syslog-ng
+                                              network rules, the journal's uploader, auditd's remote
+                                              plugin, log-shipping agents
+  ctrlpanel logs forward add HOST[:PORT] [udp|tcp|tls] [CAFILE]
+                                              send a copy of every message to a collector with rsyslog
+                                              (TCP by default; TCP and TLS queue on disk while it is
+                                              down; TLS checks the collector's certificate against
+                                              CAFILE)
+  ctrlpanel logs forward remove HOST|journal  stop a forward the panel set up
+  ctrlpanel logs forward upload URL [KEY CERT CA]
+                                              upload the journal with systemd-journal-upload (https
+                                              needs this machine's key and certificate and the CA)
+  ctrlpanel logs forward test                 log a test message (logger) to look for on the collector
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -596,6 +609,7 @@ fn main() -> ExitCode {
         Some("raid") => raid_cmd(&d, rest, &o),
         Some("btrfs") => btrfs_cmd(&d, rest, &o),
         Some("backups") => backups_cmd(&d, rest, &o),
+        Some("logs") => logs_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
@@ -1586,6 +1600,71 @@ fn backups_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         Some(v @ ("enable" | "disable")) if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::timer_plan(j, v == "enable")),
         Some(v @ ("run" | "enable" | "disable")) => Err(format!("wrong arguments for backups {v}; see `ctrlpanel --help`")),
         Some(other) => Err(format!("unknown backups command {}; see `ctrlpanel --help`", util::sanitize(other))),
+    };
+    plan_or_fail(plan, o)
+}
+
+/// Log forwarding (sys::logfwd): what sends logs off the machine, and rsyslog forwards and the
+/// journal's upload set up by the panel.
+fn logs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::logfwd::{self, Proto};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let Some((&"forward", words)) = words.split_first() else {
+        return fail("usage: ctrlpanel logs forward [add|remove|upload|test] ...; see `ctrlpanel --help`".into());
+    };
+    let changes = matches!(words, ["add" | "remove" | "upload", ..]);
+    if changes && !util::is_root() && !o.dry {
+        return fail("changing where logs are sent needs root (try --dry-run to preview)".into());
+    }
+    let ctx = Ctx::system(d.family);
+    let st = logfwd::read(&ctx);
+    let plan = match words {
+        [] | ["list"] => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                for l in logfwd::describe(&st) {
+                    println!("{l}");
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ["test"] => {
+            return match logfwd::send_test() {
+                Ok(m) => {
+                    println!("logged: {m}");
+                    println!("look for it on the collector; here it is in the journal (journalctl -t ctrlpanel)");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            };
+        }
+        ["add", target, more @ ..] if more.len() <= 2 => {
+            // HOST, HOST:PORT, [IPv6]:PORT; a bare IPv6 address has no port
+            let (host, port) = match target.rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') || h.ends_with(']') => match p.parse::<u16>() {
+                    Ok(p) => (h, Some(p)),
+                    Err(_) => return fail(format!("{}: the port is a number", util::sanitize(target))),
+                },
+                _ => (*target, None),
+            };
+            let proto = match more.first() {
+                None => Proto::Tcp,
+                Some(w) => match Proto::parse(w) {
+                    Some(p) => p,
+                    None => return fail(format!("{}: udp, tcp or tls", util::sanitize(w))),
+                },
+            };
+            logfwd::add_plan(&ctx, &st, host, port, proto, more.get(1).copied().unwrap_or(""))
+        }
+        ["remove", what] => logfwd::remove_plan(&st, what),
+        ["upload", url] => logfwd::upload_plan(&ctx, &st, url, "", "", ""),
+        ["upload", url, key, cert, ca] => logfwd::upload_plan(&ctx, &st, url, key, cert, ca),
+        _ => Err("usage: ctrlpanel logs forward [list] | add HOST[:PORT] [udp|tcp|tls] [CAFILE] | remove HOST|journal | upload URL [KEY CERT CA] | test".into()),
     };
     plan_or_fail(plan, o)
 }
