@@ -86,6 +86,7 @@ _ctrlpanel() {
             raid) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             btrfs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             backups) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
+            logs) [[ $sub == forward && (n -eq 2 || ${args[2]-} == list) ]] && cand+=(--json) ;;
             ldap) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             netdisk) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             system) [[ -z $sub ]] && cand+=(--json) ;;
@@ -101,7 +102,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups ldap netdisk fw preload scan troubleshoot controls autostart modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs ldap netdisk fw preload scan troubleshoot controls autostart modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -387,6 +388,20 @@ _ctrlpanel() {
                 elif ((n == 2)); then
                     # the jobs' names, as ctrlpanel lists them
                     mapfile -t cand < <(ctrlpanel backups --json 2>/dev/null | awk -F'"' '$2 == "name" { print $4 }')
+                fi
+                ;;
+            logs)
+                if ((n == 1)); then
+                    cand=(forward)
+                elif ((n == 2)) && [[ $sub == forward ]]; then
+                    cand=(list add remove upload test)
+                elif ((n == 3)) && [[ ${args[2]-} == remove ]]; then
+                    # the forwards' destinations, and journal for the upload
+                    mapfile -t cand < <(ctrlpanel logs forward --json 2>/dev/null | awk -F'"' '$2 == "target" { print $4 }'; echo journal)
+                elif ((n == 4)) && [[ ${args[2]-} == add ]]; then
+                    cand=(udp tcp tls)
+                elif ((n == 5)) && [[ ${args[2]-} == add ]]; then
+                    mapfile -t cand < <(compgen -f -- "${cur:-/etc/}")
                 fi
                 ;;
             raid)

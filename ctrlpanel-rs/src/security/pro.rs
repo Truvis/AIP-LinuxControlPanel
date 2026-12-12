@@ -1134,7 +1134,7 @@ pub fn kspp_cmdline_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
 // ------------------------------------------------------------------------------- logs off the host
 
 /// Services that ship logs off the host: the journal's own uploader and common agents.
-const LOG_SHIPPERS: [&str; 18] = [
+pub const LOG_SHIPPERS: [&str; 18] = [
     "systemd-journal-upload.service",
     "vector.service",
     "fluent-bit.service",
