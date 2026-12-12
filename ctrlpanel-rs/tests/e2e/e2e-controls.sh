@@ -157,7 +157,28 @@ else
       after=$(auditctl -l | wc -l)
       [ "$after" -gt "$((before + 20))" ] && ok "the STIG rules are loaded ($before -> $after)" || bad "rules $before -> $after"
       has "$("$BIN" controls auditd files)" "30-stig.rules" "rules.d lists the STIG files"
-      rollback "$ID"
+      stig=$ID
+      sum=$("$BIN" controls auditd)
+      has "$sum" "Users, groups and passwords" "the summary groups the rules by purpose"
+      # the STIG set's 31-privileged.rules only says how to generate its rules
+      has "$sum" "31-privileged.rules holds no rules" "the empty privileged file is pointed out"
+      change controls auditd privileged && priv=$ID && ok "the privileged-program rules generated" || bad "privileged: $(tail -3 <<<"$LAST")"
+      [ "$(auditctl -l | grep -c 'key=privileged')" -gt 2 ] && ok "they are loaded ($(auditctl -l | grep -c 'key=privileged'))" || bad "no privileged rules loaded"
+      if auditctl -l | grep -qE '^-a (never,task|task,never)$'; then
+        has "$sum" "stops all" "task,never: the summary says nothing is recorded"
+        has "$sum" "stopped" "task,never: the groups show stopped"
+        change controls auditd syscalls-on && on=$ID && ok "system-call recording turned back on" || bad "syscalls-on: $(tail -3 <<<"$LAST")"
+        hasnt "$(auditctl -l)" "never,task" "-a task,never is no longer loaded"
+        # a process started now is recorded: the shell forks chmod after the reload
+        chmod "$(stat -c %a /etc/passwd)" /etc/passwd; sleep 1
+        [ "$(ausearch -k identity -ts recent -c chmod 2>/dev/null | grep -c type=SYSCALL)" -gt 0 ] && ok "a chmod of /etc/passwd is recorded" || bad "no identity record for chmod"
+        hasnt "$("$BIN" controls auditd)" "stopped" "no group shows stopped any more"
+        rollback "$on"
+        has "$(auditctl -l)" "never,task" "rolling it back loads -a task,never again"
+      fi
+      rollback "$priv"
+      [ "$(auditctl -l | grep -c 'key=privileged')" = 0 ] && ok "rolling back unloads the privileged rules" || bad "privileged rules stayed"
+      rollback "$stig"
     fi
   fi
 fi

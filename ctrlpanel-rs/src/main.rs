@@ -2374,7 +2374,7 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     };
     let ctx = Ctx::system(d.family);
     let words: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let changes = matches!(words.as_slice(), ["install", _] | ["auditd" | "audit", "add" | "remove", ..] | ["auditd" | "audit", "stig" | "get-samples"] | ["fail2ban", "on" | "off" | "unban", ..] | ["aide", "update"]);
+    let changes = matches!(words.as_slice(), ["install", _] | ["auditd" | "audit", "add" | "remove", ..] | ["auditd" | "audit", "stig" | "get-samples" | "syscalls-on" | "privileged"] | ["fail2ban", "on" | "off" | "unban", ..] | ["aide", "update"]);
     if changes && !util::is_root() && !o.dry {
         return fail("changing a security control needs root (try --dry-run to preview)".into());
     }
@@ -2407,7 +2407,33 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         ["auditd" | "audit", rest @ ..] => {
             let page = controls::audit_page(&ctx);
             match rest {
-                [] | ["rules"] => {
+                [] | ["summary"] => {
+                    if o.json {
+                        json(serde_json::json!({ "summary": controls::audit_summary(&page), "groups": page.groups }));
+                    } else {
+                        for (tone, label, text) in controls::audit_summary(&page) {
+                            let c = match tone {
+                                controls::Tone::Good => "32",
+                                controls::Tone::Note => "0",
+                                controls::Tone::Warn => "33",
+                                controls::Tone::Bad => "31",
+                            };
+                            println!("{} {}", paint(&format!("{label:<13}"), "2"), paint(&text, c));
+                        }
+                        println!();
+                        for g in &page.groups {
+                            let (state, c) = if g.off { ("turns off", "31") } else if g.exclusions { ("excluded", "2") } else if g.dead { ("stopped", "31") } else { ("recording", "32") };
+                            println!("{} {} {:>3} rules  {}", paint(&format!("{:<38}", g.name), "1"), paint(&format!("{state:<9}"), c), g.rules.len(), paint(&g.key, "2"));
+                            let w = if g.when.is_empty() { g.targets.clone() } else { format!("{} · {}", g.targets, g.when) };
+                            if !w.is_empty() {
+                                println!("{:4}{}", "", paint(&w, "2"));
+                            }
+                        }
+                        println!("\n{}", paint("every rule: ctrlpanel controls auditd rules", "2"));
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                ["rules"] => {
                     if o.json {
                         json(serde_json::to_value(&page).unwrap_or_default());
                     } else {
@@ -2438,6 +2464,8 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 }
                 ["add", names @ ..] if !names.is_empty() => controls::add_samples_plan(&ctx, &page, names),
                 ["get-samples"] => controls::get_samples_plan(&ctx),
+                ["syscalls-on"] => controls::syscalls_on_plan(&ctx, &page),
+                ["privileged"] => controls::privileged_rules_plan(&ctx),
                 ["stig"] => {
                     let missing: Vec<&str> = controls::STIG_SET.iter().copied().filter(|n| !page.files.iter().any(|f| f.name == *n)).collect();
                     if missing.is_empty() { Err("the STIG set's four files are already in /etc/audit/rules.d".into()) } else { controls::add_samples_plan(&ctx, &page, &missing) }
@@ -2446,7 +2474,7 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     Some(f) => controls::remove_rules_plan(&ctx, f),
                     None => Err(format!("no {} in /etc/audit/rules.d", util::sanitize(name))),
                 },
-                _ => return fail("usage: ctrlpanel controls auditd [rules | files | samples | get-samples | add SAMPLE... | stig | remove FILE]".into()),
+                _ => return fail("usage: ctrlpanel controls auditd [summary | rules | files | samples | get-samples | add SAMPLE... | stig | privileged | syscalls-on | remove FILE]".into()),
             }
         }
         ["fail2ban", rest @ ..] => match rest {

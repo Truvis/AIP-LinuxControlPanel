@@ -374,7 +374,7 @@ _ctrlpanel() {
           if (( CURRENT == 4 )); then
             case $words[3] in
               install) _values 'control' auditd apparmor fail2ban aide && ret=0 ;;
-              auditd) _values 'auditd' 'rules[the loaded rules]' 'files[the files in rules.d]' 'samples[the sample rule sets]' 'get-samples[bring the samples back where dpkg leaves them out]' 'add[add sample rule files]' 'stig[add the STIG set]' 'remove[remove a rules.d file]' && ret=0 ;;
+              auditd) _values 'auditd' 'summary[auditd in words, rules by purpose]' 'rules[every loaded rule]' 'privileged[rules for the privileged programs]' 'syscalls-on[turn system-call recording back on]' 'files[the files in rules.d]' 'samples[the sample rule sets]' 'get-samples[bring the samples back where dpkg leaves them out]' 'add[add sample rule files]' 'stig[add the STIG set]' 'remove[remove a rules.d file]' && ret=0 ;;
               fail2ban) _values 'fail2ban' 'jails[the jails]' 'on[turn a jail on]' 'off[turn a jail off]' 'unban[let an address in again]' && ret=0 ;;
               aide) _values 'aide' 'rules[what it watches]' 'check[check now]' 'update[accept as the new baseline]' && ret=0 ;;
             esac

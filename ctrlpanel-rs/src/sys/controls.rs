@@ -281,6 +281,16 @@ pub struct AuditPage {
     /// Why there are no samples, when the reason is known (a minimized Debian or Ubuntu leaves
     /// /usr/share/doc out).
     pub samples_note: String,
+    /// The loaded rules grouped by what they are for.
+    pub groups: Vec<AuditGroup>,
+    /// The rules.d files with "-a task,never" in them.
+    pub never_in: Vec<String>,
+    /// The kernel command line has audit=1, so processes started before auditd are recorded too
+    /// (None: it couldn't be read).
+    pub boot_audit: Option<bool>,
+    /// The rules.d files that hold no rules but rules commented out or a recipe for them (the
+    /// STIG set's 31-privileged.rules).
+    pub idle_files: Vec<String>,
 }
 
 /// Debian's sample directory, under /usr/share/doc.
@@ -331,7 +341,414 @@ pub fn audit_page(ctx: &Ctx) -> AuditPage {
         None if samples.is_empty() && ctx.have("auditctl") => "this auditd package ships no sample rule sets".into(),
         None => String::new(),
     };
-    AuditPage { status: parse_audit_status(&ctx.cmd(&["auditctl", "-s"]).out), rules: a.rules, rules_from: a.rules_from, files, sample_dir, samples, samples_note }
+    let status = parse_audit_status(&ctx.cmd(&["auditctl", "-s"]).out);
+    let texts: Vec<(String, String)> = files.iter().map(|f| (f.name.clone(), ctx.file(&f.path).unwrap_or_default())).collect();
+    let off = status.iter().any(|(k, v)| k == "enabled" && v == "0");
+    let groups = audit_groups(&a.rules, &texts, off);
+    let never_in = files.iter().zip(&texts).filter(|(_, (_, t))| t.lines().any(never_task)).map(|(f, _)| f.path.clone()).collect();
+    let boot_audit = ctx.file("/proc/cmdline").map(|c| c.split_whitespace().any(|w| w == "audit=1"));
+    let idle_files = texts.iter().filter(|(_, t)| idle_rules(t)).map(|(n, _)| n.clone()).collect();
+    AuditPage { status, rules: a.rules, rules_from: a.rules_from, files, sample_dir, samples, samples_note, groups, never_in, boot_audit, idle_files }
+}
+
+/// A rules file with no rule, only rules commented out or a recipe for them ("-a always" or
+/// "-w" in a comment). A file of settings only (99-finalize.rules's "#-e 2") isn't one.
+fn idle_rules(text: &str) -> bool {
+    rule_count(text) == 0 && text.lines().map(str::trim).filter(|l| l.starts_with('#')).any(|l| l.contains("-a always") || l.trim_start_matches('#').trim_start().starts_with("-w "))
+}
+
+// ------------------------------------------------------------------------------- auditd, in words
+
+/// What a rule key is for: the keys of audit-userspace's sample rule sets (rules/*.rules, whose
+/// comments say what each catches) and of the CIS benchmark's rules (as the Ansible Lockdown
+/// RHEL9-CIS role writes them, templates/audit/99_auditd.rules.j2): (key, what it records, more).
+const AUDIT_KEYS: &[(&str, &str, &str)] = &[
+    ("time-change", "Clock and time zone changes", "the clock set (adjtimex, settimeofday, clock_settime) or /etc/localtime changed"),
+    ("system-locale", "Host name and network identity", "the host or domain name set, or /etc/issue, /etc/hosts, /etc/hostname or the network configuration changed"),
+    ("identity", "Users, groups and passwords", "the account files changed: passwd, group, shadow, gshadow, opasswd (and PAM's, in the CIS set)"),
+    ("user-modify", "User accounts", "/etc/passwd or /etc/shadow written"),
+    ("group-modify", "Groups", "/etc/group or /etc/gshadow written"),
+    ("usermod", "Accounts changed with usermod", "usermod run"),
+    ("MAC-policy", "SELinux or AppArmor policy", "the mandatory access control policy changed"),
+    ("logins", "Login records", "the records of logins and failed logins changed (lastlog, faillock, tallylog)"),
+    ("session", "Session records", "the records of who logged in changed (utmp, wtmp, btmp)"),
+    ("perm_mod", "Permission and owner changes", "permissions, owners or extended attributes changed (chmod, chown, setxattr)"),
+    ("perm_chng", "Permission tools run", "chcon, setfacl or chacl run"),
+    ("access", "Refused file access", "opening or truncating a file refused (EACCES or EPERM): someone tried what they may not"),
+    ("unsuccessful-access", "Refused file access", "opening a file refused"),
+    ("successful-access", "File access", "files opened: a great many events"),
+    ("unsuccessful-create", "Refused file creation", "creating a file refused"),
+    ("successful-create", "File creation", "files created"),
+    ("unsuccessful-modification", "Refused file changes", "opening a file to write, or truncating it, refused"),
+    ("successful-modification", "File changes", "files opened to write, or truncated"),
+    ("unsuccessful-delete", "Refused deletions", "deleting or renaming a file refused"),
+    ("successful-delete", "Deletions", "files deleted or renamed"),
+    ("unsuccessful-perm-change", "Refused permission changes", "changing permissions refused"),
+    ("successful-perm-change", "Permission changes", "permissions changed"),
+    ("unsuccessful-owner-change", "Refused owner changes", "changing an owner refused"),
+    ("successful-owner-change", "Owner changes", "owners changed"),
+    ("export", "Mounts", "file systems mounted (the STIG's name: media mounted to carry data off)"),
+    ("mounts", "Mounts", "file systems mounted"),
+    ("delete", "Deletions and renames", "files deleted or renamed, whether it worked or not"),
+    ("actions", "sudo configuration", "/etc/sudoers or /etc/sudoers.d changed"),
+    ("scope", "sudo configuration", "/etc/sudoers or /etc/sudoers.d changed"),
+    ("sudo_log_file", "sudo's log", "sudo's own log file written"),
+    ("user_emulation", "Commands run as another user", "programs run with another user's id than the caller's (sudo, su)"),
+    ("privileged", "Privileged programs run", "setuid, setgid and file-capability programs run"),
+    ("maybe-escalation", "Possible privilege escalation", "systemd-run and pkexec run: they start programs for someone else"),
+    ("special-config-changes", "Configuration through privileged tools", "passwd, mount, crontab, at, newgrp and the like run, or sudoers and landlock changed"),
+    ("access-audit-trail", "Audit log read", "the audit logs read"),
+    ("module-load", "Kernel modules loaded", "init_module, finit_module"),
+    ("module-unload", "Kernel modules removed", "delete_module"),
+    ("modules", "Kernel modules", "modules loaded or removed"),
+    ("kernel_modules", "Kernel modules", "modules loaded or removed, or kmod run"),
+    ("power-abuse", "Admins in users' home directories", "root opening files under /home that a user owns"),
+    ("code-injection", "Code written into processes", "ptrace writing another process's code"),
+    ("data-injection", "Data written into processes", "ptrace writing another process's data"),
+    ("register-injection", "Process registers written", "ptrace writing another process's user area"),
+    ("tracing", "Processes traced", "ptrace used"),
+    ("container-create", "Containers created", "clone with new namespaces"),
+    ("container-config", "Namespaces changed", "unshare and setns"),
+    ("software-installer", "Software installers run", "package managers and language installers run (dnf, yum, pip, npm, gem...)"),
+    ("external-access", "Network connections", "accept and connect"),
+    ("32bit-abi", "32-bit system calls", "the 32-bit system call interface used on a 64-bit system"),
+    ("einval-retcode", "Calls refused as invalid", "system calls that failed with EINVAL"),
+];
+
+/// The loaded rules that share a purpose: the rules with the same key.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AuditGroup {
+    /// The key they share (empty without one).
+    pub key: String,
+    /// What they record, in a few words.
+    pub name: String,
+    /// More on what that is.
+    pub about: String,
+    /// What they watch: files, programs, system calls.
+    pub targets: String,
+    /// When they record: refused only, by people who logged in...
+    pub when: String,
+    /// Indexes into AuditPage::rules.
+    pub rules: Vec<usize>,
+    /// The rules.d files that hold them.
+    pub files: Vec<String>,
+    /// They record nothing now: "-a task,never" is loaded, or auditing is off.
+    pub dead: bool,
+    /// The group is "-a task,never" itself.
+    pub off: bool,
+    /// The group is "-a never,exit" exclusions.
+    pub exclusions: bool,
+}
+
+/// A rule taken apart: the list and action, key, system calls, watched paths with their
+/// permission letters, and the other fields.
+#[derive(Debug, Default)]
+struct RuleParts {
+    action: String,
+    key: String,
+    calls: Vec<String>,
+    paths: Vec<(String, String)>,
+    fields: Vec<String>,
+}
+
+fn rule_parts(rule: &str) -> RuleParts {
+    let t: Vec<&str> = rule.split_whitespace().collect();
+    let mut p = RuleParts::default();
+    let mut watch = (String::new(), String::new());
+    let mut i = 0;
+    while i < t.len() {
+        let next = t.get(i + 1).copied().unwrap_or("");
+        match t[i] {
+            "-a" | "-A" => p.action = next.to_string(),
+            "-k" => p.key = next.to_string(),
+            "-S" => p.calls.extend(next.split(',').map(String::from)),
+            "-w" => watch.0 = next.to_string(),
+            "-p" => watch.1 = next.to_string(),
+            "-F" | "-C" => {
+                if let Some(k) = next.strip_prefix("key=") {
+                    p.key = k.to_string();
+                } else if let Some(v) = next.strip_prefix("path=").or_else(|| next.strip_prefix("dir=")) {
+                    watch.0 = v.to_string();
+                } else if let Some(v) = next.strip_prefix("perm=") {
+                    watch.1 = v.to_string();
+                } else if !next.starts_with("arch=") {
+                    p.fields.push(format!("{}{next}", if t[i] == "-C" { "C:" } else { "" }));
+                }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        i += 2;
+    }
+    if !watch.0.is_empty() {
+        p.paths.push(watch);
+    }
+    p
+}
+
+/// "writes, attribute changes" for the letters of -p or perm=.
+fn perm_words(p: &str) -> String {
+    if p.is_empty() {
+        return "any access".into();
+    }
+    p.chars()
+        .filter_map(|c| match c {
+            'r' => Some("reads"),
+            'w' => Some("writes"),
+            'x' => Some("runs"),
+            'a' => Some("attribute changes"),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A list cut to `n` entries, "+K more" after.
+fn some_of(v: &[String], n: usize) -> String {
+    if v.len() <= n {
+        v.join(", ")
+    } else {
+        format!("{}, +{} more", v[..n].join(", "), v.len() - n)
+    }
+}
+
+/// The errors a rule records ("-F exit=-EACCES"): "refused (EACCES, EPERM)".
+fn errs_words(errs: &[String]) -> Option<String> {
+    if errs.is_empty() {
+        None
+    } else if errs.iter().all(|e| matches!(e.as_str(), "EACCES" | "EPERM")) {
+        Some(format!("refused ({})", errs.join(", ")))
+    } else {
+        Some(format!("failed with {}", errs.join(", ")))
+    }
+}
+
+/// When a rule records, from its fields, in words: "refused (EACCES), by people who logged in".
+fn when_words(fields: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let errs: Vec<String> = fields.iter().filter_map(|f| f.strip_prefix("exit=-")).map(String::from).collect();
+    out.extend(errs_words(&errs));
+    if fields.iter().any(|f| f == "success=0") {
+        out.push("failed".into());
+    }
+    if fields.iter().any(|f| f == "success=1") {
+        out.push("worked".into());
+    }
+    let unset = |f: &&String| matches!(f.as_str(), "auid!=unset" | "auid!=-1" | "auid!=4294967295");
+    if let Some(min) = fields.iter().find_map(|f| f.strip_prefix("auid>=")) {
+        out.push(format!("by people who logged in (login uid {min} and up)"));
+    } else if fields.iter().any(|f| unset(&f)) {
+        out.push("from a login session".into());
+    }
+    if fields.iter().any(|f| f == "euid=0" || f == "uid=0") {
+        out.push("as root".into());
+    }
+    if fields.iter().any(|f| f == "C:euid!=uid" || f == "C:uid!=euid") {
+        out.push("as another user than the caller".into());
+    }
+    if fields.iter().any(|f| f == "C:auid!=obj_uid") {
+        out.push("on files the user doesn't own".into());
+    }
+    out
+}
+
+/// A key as words, for one the panel doesn't know: "maybe-escalation" -> "Maybe escalation".
+fn key_words(k: &str) -> String {
+    let s = k.replace(['-', '_'], " ");
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// Whether a rules file sets `key` (key=K or -k K on a line that isn't a comment).
+fn file_has_key(text: &str, key: &str) -> bool {
+    text.lines().map(str::trim).filter(|l| !l.starts_with('#')).any(|l| {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        t.iter().any(|w| w.strip_prefix("key=") == Some(key)) || t.windows(2).any(|w| w[0] == "-k" && w[1] == key)
+    })
+}
+
+/// The loaded rules grouped by what they record: one group per key, "-a task,never" first,
+/// exclusions ("-a never,exit") last. `texts` are the rules.d files (name, text), to say where
+/// each group comes from; `off` is auditing off in the kernel.
+pub fn audit_groups(rules: &[(String, String)], texts: &[(String, String)], off: bool) -> Vec<AuditGroup> {
+    let task_never = rules.iter().any(|(r, _)| never_task(r));
+    let mut order: Vec<String> = Vec::new();
+    let mut by: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, (r, _)) in rules.iter().enumerate() {
+        let p = rule_parts(r);
+        let id = if never_task(r) {
+            "\u{1}off".to_string()
+        } else if p.action.starts_with("never") || p.action.ends_with("never") {
+            "\u{3}never".to_string()
+        } else if p.key.is_empty() {
+            "\u{2}".to_string()
+        } else {
+            p.key.clone()
+        };
+        if !by.contains_key(&id) {
+            order.push(id.clone());
+        }
+        by.entry(id).or_default().push(i);
+    }
+    order.sort_by_key(|id| match id.chars().next() {
+        Some('\u{1}') => 0,
+        Some('\u{3}') => 2,
+        _ => 1,
+    });
+    order
+        .into_iter()
+        .map(|id| {
+            let idx = by.remove(&id).unwrap_or_default();
+            let parts: Vec<RuleParts> = idx.iter().map(|i| rule_parts(&rules[*i].0)).collect();
+            let mut g = AuditGroup { rules: idx, ..Default::default() };
+            // what is watched: paths by permission, programs, and the system calls of the rules
+            // without a path (with one, auditctl -l lists every call the permission covers)
+            let mut by_perm: Vec<(String, Vec<String>)> = Vec::new();
+            let mut calls: Vec<String> = Vec::new();
+            let mut when: Vec<String> = Vec::new();
+            let mut errs: Vec<String> = Vec::new();
+            for p in &parts {
+                for e in p.fields.iter().filter_map(|f| f.strip_prefix("exit=-")) {
+                    if !errs.iter().any(|x| x == e) {
+                        errs.push(e.to_string());
+                    }
+                }
+                for (path, perm) in &p.paths {
+                    let w = perm_words(perm);
+                    match by_perm.iter_mut().find(|(x, _)| *x == w) {
+                        Some((_, v)) if !v.contains(path) => v.push(path.clone()),
+                        Some(_) => {}
+                        None => by_perm.push((w, vec![path.clone()])),
+                    }
+                }
+                if p.paths.is_empty() {
+                    for c in &p.calls {
+                        if !calls.contains(c) {
+                            calls.push(c.clone());
+                        }
+                    }
+                }
+                for w in when_words(&p.fields.iter().filter(|f| !f.starts_with("exit=")).cloned().collect::<Vec<_>>()) {
+                    if !when.contains(&w) {
+                        when.push(w);
+                    }
+                }
+            }
+            let mut targets: Vec<String> = Vec::new();
+            if calls.iter().any(|c| c == "all") {
+                targets.push("every system call".into());
+            } else if !calls.is_empty() {
+                targets.push(format!("system calls {}", some_of(&calls, 6)));
+            }
+            for (w, paths) in &by_perm {
+                targets.push(format!("{w} of {}", some_of(paths, 4)));
+            }
+            g.targets = targets.join("; ");
+            if let Some(e) = errs_words(&errs) {
+                when.insert(0, e);
+            }
+            g.when = when.join(", ");
+            match id.as_str() {
+                "\u{1}off" => {
+                    g.off = true;
+                    g.name = "System-call recording turned off".into();
+                    g.about = "\"-a task,never\": processes started after it loads get no system-call auditing, so every system-call rule and file watch records nothing for them (auditctl(8): the task list is read when a process starts)".into();
+                    g.targets = "every process started after it loads".into();
+                    g.files = texts.iter().filter(|(_, t)| t.lines().any(never_task)).map(|(n, _)| n.clone()).collect();
+                }
+                "\u{3}never" => {
+                    g.exclusions = true;
+                    g.name = "Left out on purpose".into();
+                    g.about = "\"never\" rules: what they match is not recorded, whatever comes after them".into();
+                }
+                "\u{2}" => {
+                    g.name = "Rules without a key".into();
+                    g.about = "rules with no -k, so ausearch -k can't find what they record".into();
+                }
+                k => {
+                    g.key = k.to_string();
+                    match AUDIT_KEYS.iter().find(|(x, _, _)| *x == k) {
+                        Some((_, n, a)) => {
+                            g.name = n.to_string();
+                            g.about = a.to_string();
+                        }
+                        None => g.name = key_words(k),
+                    }
+                    g.files = texts.iter().filter(|(_, t)| file_has_key(t, k)).map(|(n, _)| n.clone()).collect();
+                }
+            }
+            g.dead = !g.off && !g.exclusions && (task_never || off);
+            g
+        })
+        .collect()
+}
+
+/// How a line of auditd's summary reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Tone {
+    Good,
+    Note,
+    Warn,
+    Bad,
+}
+
+/// auditd's state in words, for the top of its page: (tone, label, text). The fields of
+/// `auditctl -s` are explained in auditctl(8) (-e, -f, -b, -r, --loginuid-immutable).
+pub fn audit_summary(page: &AuditPage) -> Vec<(Tone, String, String)> {
+    let st = |k: &str| page.status.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
+    let mut v: Vec<(Tone, String, String)> = Vec::new();
+    let mut add = |t: Tone, l: &str, s: String| v.push((t, l.to_string(), s));
+    match st("enabled").as_deref() {
+        Some("1") => add(Tone::Good, "Auditing", "on: the kernel records what the rules below select".into()),
+        Some("2") => add(Tone::Good, "Auditing", "on, and the rules are locked until reboot (-e 2): none can be added or removed before then".into()),
+        Some("0") => add(Tone::Bad, "Auditing", "off in the kernel: nothing below is recorded".into()),
+        _ => add(Tone::Note, "Auditing", "unknown: the state needs root to read (auditctl -s)".into()),
+    }
+    let rules = page.groups.iter().filter(|g| !g.off && !g.exclusions).map(|g| g.rules.len()).sum::<usize>();
+    if let Some(g) = page.groups.iter().find(|g| g.off) {
+        let from = if page.never_in.is_empty() { String::new() } else { format!(" ({})", page.never_in.join(", ")) };
+        add(Tone::Bad, "Recording", format!("nothing: \"-a task,never\"{from} stops all {rules} rules below for every process started after it loaded{}", if g.files.is_empty() && page.never_in.is_empty() { String::new() } else { " · e turns recording back on".into() }));
+    } else if rules == 0 && !page.rules_from.is_empty() {
+        add(Tone::Warn, "Recording", "no rules loaded: only the events the kernel and programs send on their own (logins, sudo, SELinux) are recorded · s lists sample rule sets, S adds the STIG set".into());
+    } else if rules > 0 {
+        let named = page.groups.iter().filter(|g| !g.off && !g.exclusions).count();
+        add(Tone::Good, "Recording", format!("{rules} rules for {named} purposes, listed below"));
+    }
+    match st("lost").and_then(|l| l.parse::<u64>().ok()) {
+        Some(0) => add(Tone::Good, "Lost", "no records lost since boot".into()),
+        Some(n) => add(Tone::Bad, "Lost", format!("{n} records dropped since boot: the queue filled (backlog limit {}) or the rate limit was hit", st("backlog_limit").unwrap_or_else(|| "?".into()))),
+        None => {}
+    }
+    if let (Some(b), Some(l)) = (st("backlog"), st("backlog_limit")) {
+        add(Tone::Note, "Queue", format!("{b} of {l} records waiting for auditd"));
+    }
+    match st("failure").as_deref() {
+        Some("0") => add(Tone::Warn, "If it fails", "say nothing (-f 0): lost records go unnoticed".into()),
+        Some("1") => add(Tone::Note, "If it fails", "a message in the kernel log (-f 1, the default)".into()),
+        Some("2") => add(Tone::Note, "If it fails", "the kernel panics (-f 2): no record is ever lost, but the system stops".into()),
+        _ => {}
+    }
+    if let Some(r) = st("rate_limit").filter(|r| r != "0") {
+        add(Tone::Note, "Rate limit", format!("at most {r} records a second; more are lost"));
+    }
+    if let Some(l) = st("loginuid_immutable") {
+        if l.starts_with('0') {
+            add(Tone::Note, "Login IDs", "root can change a process's login id (--loginuid-immutable fixes it at login)".into());
+        } else {
+            add(Tone::Good, "Login IDs", "fixed at login (--loginuid-immutable)".into());
+        }
+    }
+    if page.boot_audit == Some(false) && st("enabled").is_some() {
+        add(Tone::Note, "Early boot", "not recorded: processes started before auditd stay unaudited without audit=1 on the kernel command line".into());
+    }
+    let empty = &page.idle_files;
+    if !empty.is_empty() {
+        let priv_ = empty.iter().any(|n| n.contains("privileged"));
+        add(Tone::Warn, "Empty files", format!("{} hold{} no rules, only commented ones{}", empty.join(", "), if empty.len() == 1 { "s" } else { "" }, if priv_ { ": the privileged sample only says how to generate its rules · p generates them" } else { "" }));
+    }
+    v
 }
 
 /// The STIG configuration as the samples' README gives it: "copy rules 10-base-config, 30-stig,
@@ -378,7 +795,7 @@ pub fn add_samples_plan(ctx: &Ctx, page: &AuditPage, names: &[&str]) -> Result<P
     }
     // a task,never rule anywhere in rules.d makes system-call rules record nothing
     if let Some(f) = page.files.iter().find(|f| ctx.file(&f.path).is_some_and(|t| t.lines().any(never_task))) {
-        plan.notes.push(format!("{} has \"-a task,never\" (Fedora's default), which turns system-call auditing off: the system-call rules added here record nothing until it is removed (x on the Files list)", f.path));
+        plan.notes.push(format!("{} has \"-a task,never\" (Fedora's default), which turns system-call auditing off: the system-call rules added here record nothing until it is removed (e on auditd's page, or ctrlpanel controls auditd syscalls-on)", f.path));
     }
     // augenrules merges rules.d in name order and loads the result; it runs again after a
     // rollback, so the rules go back to what they were
@@ -396,6 +813,105 @@ pub fn remove_rules_plan(ctx: &Ctx, file: &RuleFile) -> Result<Plan, String> {
     let mut plan = Plan::new(format!("Remove audit rules file {}", file.name), "controls").step(Step::Remove { path: file.path.clone() });
     plan.steps.push(Step::run(&["augenrules", "--load"]));
     plan.after.push(owned(&["augenrules", "--load"]));
+    Ok(plan)
+}
+
+/// Turn system-call recording back on: comment out "-a task,never" in the rules.d files that
+/// have it (Fedora's audit.rules is the 10-no-audit sample, which ships it), then load the rules.
+/// The task list is read when a process starts (auditctl(8)), so processes already running stay
+/// unrecorded until they restart.
+pub fn syscalls_on_plan(ctx: &Ctx, page: &AuditPage) -> Result<Plan, String> {
+    if ctx.in_container {
+        return Err("a container shares its host's audit system: change its rules on the host".into());
+    }
+    if page.never_in.is_empty() {
+        return Err(if page.groups.iter().any(|g| g.off) { "\"-a task,never\" is loaded but no file in /etc/audit/rules.d has it: it was loaded by hand, and goes at the next reload or boot".into() } else { "system-call recording isn't turned off here".into() });
+    }
+    let mut plan = Plan::new("Turn system-call recording back on", "controls");
+    for path in &page.never_in {
+        let text = ctx.file(path).ok_or_else(|| format!("{path} can't be read"))?;
+        let mut out = String::new();
+        for l in text.lines() {
+            if never_task(l) {
+                out.push_str("## Turned off by ctrlpanel: \"-a task,never\" stops every system-call rule and file watch.\n#");
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+        plan.steps.push(Step::Write { path: path.clone(), content: out, mode: 0o640 });
+    }
+    plan.steps.push(Step::run(&["augenrules", "--load"]));
+    plan.after.push(owned(&["augenrules", "--load"]));
+    if audit_locked(ctx) {
+        plan.notes.push("the rules are locked until reboot (-e 2): the change takes effect at the next boot".into());
+    } else {
+        plan.notes.push("processes already running stay unrecorded until they restart (the task list is read when a process starts, auditctl(8)); a reboot records everything".into());
+    }
+    let n = page.groups.iter().filter(|g| g.dead).map(|g| g.rules.len()).sum::<usize>();
+    if n > 0 {
+        plan.notes.push(format!("{n} loaded rules start recording: the audit log grows with them"));
+    }
+    Ok(plan)
+}
+
+/// Where the privileged-program rules go: the STIG set's file, which ships as instructions.
+pub const PRIVILEGED_RULES: &str = "/etc/audit/rules.d/31-privileged.rules";
+
+/// The directories searched for setuid, setgid and file-capability programs: the sample's
+/// (/bin, /sbin, /usr/bin, /usr/sbin) and where helpers live (/usr/libexec, /usr/lib).
+const PRIVILEGED_DIRS: [&str; 8] = ["/usr/bin", "/usr/sbin", "/usr/libexec", "/usr/lib", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin"];
+
+/// The rules for the privileged programs found, as 31-privileged.rules's comments say to
+/// generate them (setuid programs and those with file capabilities, run by people who logged
+/// in), with setgid programs too and both system-call ABIs.
+pub fn privileged_rules(programs: &[String], uid_min: &str) -> String {
+    let mut out = String::from("## Use of privileged commands (unsuccessful and successful)\n## Generated by ctrlpanel from the setuid, setgid and file-capability programs found;\n## generate them again (p on auditd's page) after installing software.\n");
+    for p in programs {
+        for arch in ["b32", "b64"] {
+            out.push_str(&format!("-a always,exit -F arch={arch} -F path={p} -F perm=x -F auid>={uid_min} -F auid!=unset -F key=privileged\n"));
+        }
+    }
+    out
+}
+
+/// Write 31-privileged.rules from the privileged programs on this system, and load it.
+pub fn privileged_rules_plan(ctx: &Ctx) -> Result<Plan, String> {
+    if ctx.in_container {
+        return Err("a container shares its host's audit system: add rules on the host".into());
+    }
+    if audit_locked(ctx) {
+        return Err("the audit rules are locked until reboot (-e 2): nothing can be loaded before then".into());
+    }
+    let dirs: Vec<&str> = PRIVILEGED_DIRS.iter().copied().filter(|d| ctx.exists(d)).collect();
+    let mut argv = vec!["find"];
+    argv.extend(&dirs);
+    argv.extend(["-xdev", "-type", "f", "-perm", "/6000"]);
+    let mut programs: Vec<String> = ctx.cmd(&argv).out.lines().map(str::trim).filter(|l| l.starts_with('/')).map(String::from).collect();
+    let mut caps = false;
+    if ctx.have("getcap") {
+        caps = true;
+        let mut argv = vec!["getcap", "-r"];
+        argv.extend(&dirs);
+        // "/usr/bin/ping cap_net_raw=ep" (libcap 2.4x); older ones print "path = caps"
+        programs.extend(ctx.cmd(&argv).out.lines().filter_map(|l| l.split_whitespace().next()).filter(|p| p.starts_with('/')).map(String::from));
+    }
+    programs.retain(|p| !p.contains(char::is_whitespace) && !p.contains('"'));
+    programs.sort();
+    programs.dedup();
+    if programs.is_empty() {
+        return Err("no setuid, setgid or file-capability programs were found".into());
+    }
+    let uid_min = ctx.file("/etc/login.defs").and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("UID_MIN").map(|v| v.trim().to_string()))).filter(|v| v.parse::<u32>().is_ok()).unwrap_or_else(|| "1000".into());
+    let mut plan = Plan::new(format!("Record the {} privileged programs being run", programs.len()), "controls").step(Step::Write { path: PRIVILEGED_RULES.into(), content: privileged_rules(&programs, &uid_min), mode: 0o640 });
+    plan.steps.push(Step::run(&["augenrules", "--load"]));
+    plan.after.push(owned(&["augenrules", "--load"]));
+    plan.notes.push(format!("{}: {}", programs.len(), some_of(&programs, 12)));
+    if !caps {
+        plan.notes.push("getcap isn't installed, so programs with file capabilities aren't included".into());
+    }
+    if ctx.file(PRIVILEGED_RULES).is_some() {
+        plan.notes.push(format!("{PRIVILEGED_RULES} is replaced; a rollback puts it back"));
+    }
     Ok(plan)
 }
 
@@ -1017,6 +1533,137 @@ mod tests {
         assert!(sample_warning("43-module-load.rules", "-a always,exit -S init_module\n").is_none());
         assert_eq!(parse_audit_status("enabled 2\nfailure 1\npid 812\nlost 0\n")[0], ("enabled".to_string(), "2".to_string()));
         assert!(never_task("-a task,never") && never_task("-a  never,task") && !never_task("-a always,exit -S execve"));
+    }
+
+    /// Rules as auditctl -l prints them on Fedora 44 (audit 4.1.4) with the STIG set and
+    /// Fedora's audit.rules loaded: a watch comes out as an exit rule with the system calls its
+    /// permission covers (cut short here), a path and a perm.
+    const FEDORA_STIG: &str = "-a never,task
+-a always,exit -F arch=b32 -S stime,settimeofday,adjtimex -F key=time-change
+-a always,exit -F arch=b64 -S adjtimex,settimeofday -F key=time-change
+-a always,exit -F arch=b32 -S open,creat,link,unlink,mknod,chmod,lchown,rename -F path=/etc/localtime -F perm=wa -F key=time-change
+-a always,exit -F arch=b32 -S open,creat,link,unlink,mknod,chmod,lchown,rename -F path=/etc/group -F perm=wa -F key=identity
+-a always,exit -F arch=b64 -S open,bind,truncate,ftruncate,rename,mkdir,rmdir,creat -F path=/etc/group -F perm=wa -F key=identity
+-a always,exit -F arch=b64 -S open,bind,truncate,ftruncate,rename,mkdir,rmdir,creat -F path=/etc/passwd -F perm=wa -F key=identity
+-a always,exit -F arch=b32 -S open,creat,truncate,ftruncate,openat,open_by_handle_at,openat2 -F exit=-EACCES -F auid>=1000 -F auid!=-1 -F key=access
+-a always,exit -F arch=b64 -S open,truncate,ftruncate,creat,openat,open_by_handle_at,openat2 -F exit=-EPERM -F auid>=1000 -F auid!=-1 -F key=access
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/pkexec -F perm=x -F key=maybe-escalation
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/systemd-run -F perm=x -F auid!=-1 -F key=maybe-escalation
+-a always,exit -F arch=b64 -S execve -C euid!=uid -F auid!=-1 -F key=my_own_key
+-a never,exit -F arch=b64 -S rt_sigreturn
+-w /etc/motd -p wa";
+
+    fn fedora_page() -> AuditPage {
+        let rules: Vec<(String, String)> = FEDORA_STIG.lines().map(|r| (r.to_string(), crate::sys::logging::describe_audit_rule(r))).collect();
+        let texts = vec![
+            ("30-stig.rules".to_string(), "## identity\n-a always,exit -F arch=b64 -F path=/etc/passwd -F perm=wa -F key=identity\n#-w /x -k access\n-w /etc/sudoers -p wa -k access\n".to_string()),
+            ("31-privileged.rules".to_string(), "## generate them\n#find /bin -perm -04000 | awk '{ printf \"-a always,exit -F path=%s\\n\", $1 }'\n".to_string()),
+            ("99-finalize.rules".to_string(), "## Make the configuration immutable\n#-e 2\n".to_string()),
+            ("audit.rules".to_string(), "-D\n## This suppresses syscall auditing for all tasks.\n-a task,never\n".to_string()),
+        ];
+        let groups = audit_groups(&rules, &texts, false);
+        AuditPage {
+            status: parse_audit_status("enabled 1\nfailure 1\npid 874\nrate_limit 0\nbacklog_limit 8192\nlost 3\nbacklog 0\nbacklog_wait_time 60000\nloginuid_immutable 0 unlocked\n"),
+            rules,
+            rules_from: "loaded in the kernel (auditctl -l)".into(),
+            files: texts.iter().map(|(n, t)| RuleFile { name: n.clone(), path: format!("{RULES_D}/{n}"), rules: rule_count(t), ..Default::default() }).collect(),
+            groups,
+            never_in: vec![format!("{RULES_D}/audit.rules")],
+            boot_audit: Some(false),
+            idle_files: texts.iter().filter(|(_, t)| idle_rules(t)).map(|(n, _)| n.clone()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The loaded rules grouped by key: "-a task,never" first and stopping every other group,
+    /// watches by path and permission, conditions in words, exclusions last, and where each
+    /// key is set.
+    #[test]
+    fn audit_groups_by_purpose() {
+        let p = fedora_page();
+        let names: Vec<&str> = p.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["System-call recording turned off", "Clock and time zone changes", "Users, groups and passwords", "Refused file access", "Possible privilege escalation", "My own key", "Rules without a key", "Left out on purpose"]);
+        let g = |k: &str| p.groups.iter().find(|g| g.key == k).unwrap();
+        assert!(p.groups[0].off && !p.groups[0].dead && p.groups[0].files == ["audit.rules"]);
+        assert_eq!(g("time-change").targets, "system calls stime, settimeofday, adjtimex; writes, attribute changes of /etc/localtime");
+        assert_eq!(g("identity").targets, "writes, attribute changes of /etc/group, /etc/passwd");
+        assert_eq!(g("identity").rules.len(), 3);
+        assert_eq!(g("identity").files, ["30-stig.rules"], "a key in a comment doesn't count");
+        assert_eq!(g("access").files, ["30-stig.rules"], "-k on a -w line counts");
+        assert_eq!(g("access").when, "refused (EACCES, EPERM), by people who logged in (login uid 1000 and up)");
+        assert_eq!(g("maybe-escalation").targets, "runs of /usr/bin/pkexec, /usr/bin/systemd-run");
+        assert_eq!(g("maybe-escalation").when, "from a login session");
+        assert_eq!(g("my_own_key").when, "from a login session, as another user than the caller");
+        assert_eq!(p.groups[6].targets, "writes, attribute changes of /etc/motd");
+        assert!(p.groups.iter().filter(|g| !g.off && !g.exclusions).all(|g| g.dead), "task,never stops every other rule");
+        let last = p.groups.last().unwrap();
+        assert!(last.exclusions && !last.dead && last.targets == "system calls rt_sigreturn");
+        // without task,never nothing is stopped; with auditing off everything is
+        let rest: Vec<(String, String)> = p.rules[1..].to_vec();
+        assert!(audit_groups(&rest, &[], false).iter().all(|g| !g.dead));
+        assert!(audit_groups(&rest, &[], true).iter().filter(|g| !g.exclusions).all(|g| g.dead));
+    }
+
+    /// The summary says what matters first: auditing on, recording stopped (with the fix key),
+    /// lost records, an empty privileged file.
+    #[test]
+    fn audit_summary_words() {
+        let p = fedora_page();
+        let s = audit_summary(&p);
+        let line = |l: &str| s.iter().find(|(_, x, _)| x == l).map(|(t, _, v)| (*t, v.clone())).unwrap_or_else(|| panic!("no {l} in {s:?}"));
+        assert_eq!(line("Auditing").0, Tone::Good);
+        let (t, v) = line("Recording");
+        assert_eq!(t, Tone::Bad);
+        assert!(v.contains("-a task,never") && v.contains("/etc/audit/rules.d/audit.rules") && v.contains("all 12 rules") && v.contains("e turns"), "{v}");
+        assert_eq!(line("Lost").0, Tone::Bad);
+        assert!(line("Lost").1.starts_with("3 records dropped"));
+        assert!(line("Empty files").1.starts_with("31-privileged.rules holds") && line("Empty files").1.contains("p generates"), "settings-only files aren't empty");
+        assert!(line("Early boot").1.contains("audit=1"));
+        assert!(line("Login IDs").1.contains("can change"));
+        // healthy: no task,never, nothing lost, locked
+        let mut q = fedora_page();
+        q.rules.remove(0);
+        q.groups = audit_groups(&q.rules, &[], false);
+        q.status = parse_audit_status("enabled 2\nfailure 2\nlost 0\nbacklog 0\nbacklog_limit 8192\nloginuid_immutable 1 locked\n");
+        q.files.clear();
+        let s = audit_summary(&q);
+        assert!(s.iter().all(|(t, l, _)| *t != Tone::Bad || l == "Early boot"), "{s:?}");
+        assert!(s.iter().any(|(_, l, v)| l == "Recording" && v.starts_with("12 rules for 6 purposes")), "{s:?}");
+        assert!(s.iter().any(|(_, l, v)| l == "Auditing" && v.contains("locked")));
+    }
+
+    /// Turning recording back on comments the rule out where it is and loads the rules; the
+    /// privileged-program rules cover both ABIs.
+    #[test]
+    fn audit_fix_plans() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-controls-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = crate::fsys::Root(dir);
+        root.write_atomic("/etc/audit/rules.d/audit.rules", b"-D\n-a task,never\n", 0o640, None).unwrap();
+        root.write_atomic("/etc/login.defs", b"UID_MIN                  1000\n", 0o644, None).unwrap();
+        root.write_atomic("/usr/bin/.keep", b"", 0o644, None).unwrap();
+        let ctx = Ctx::fake(
+            root,
+            Family::Rhel,
+            &[
+                ("auditctl -s", 0, "enabled 1\n"),
+                ("find /usr/bin -xdev -type f -perm /6000", 0, "/usr/bin/passwd\n/usr/bin/su\n"),
+                ("getcap -r /usr/bin", 0, "/usr/bin/newuidmap cap_setuid=ep\n/usr/bin/su = cap_x+ep\n"),
+            ],
+        );
+        let p = fedora_page();
+        let plan = syscalls_on_plan(&ctx, &p).unwrap();
+        let d = format!("{:?}", plan.steps);
+        assert!(d.contains("#-a task,never") && d.contains("augenrules"), "{d}");
+        assert!(plan.notes.iter().any(|n| n.contains("restart")));
+        let mut none = p.clone();
+        none.never_in.clear();
+        assert!(syscalls_on_plan(&ctx, &none).unwrap_err().contains("loaded by hand"));
+        let plan = privileged_rules_plan(&ctx).unwrap();
+        assert_eq!(plan.title, "Record the 3 privileged programs being run");
+        let d = format!("{:?}", plan.steps);
+        assert!(d.contains("arch=b32 -F path=/usr/bin/newuidmap -F perm=x -F auid>=1000 -F auid!=unset -F key=privileged") && d.contains("arch=b64 -F path=/usr/bin/su"), "{d}");
+        assert_eq!(privileged_rules(&["/usr/bin/su".into()], "500").lines().filter(|l| l.starts_with("-a")).count(), 2);
     }
 
     /// aide.conf selection lines, and a check's report as AIDE 0.18 writes it.

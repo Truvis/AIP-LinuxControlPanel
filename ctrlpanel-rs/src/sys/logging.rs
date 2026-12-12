@@ -957,20 +957,41 @@ pub fn describe_audit_rule(rule: &str) -> String {
     };
     match t.first().copied() {
         Some("-w") => with_key(format!("{} of {}", arg("-p").map_or_else(|| "any access".to_string(), perms), arg("-w").unwrap_or("?"))),
+        // "-a task,never" (auditctl -l prints "-a never,task"): no audit context for new processes
+        Some("-a" | "-A") if t.len() == 2 && matches!(t[1], "never,task" | "task,never") => "nothing, for every process started after it: system-call recording off".into(),
         Some("-a" | "-A") => {
             let calls: Vec<&str> = t.windows(2).filter(|w| w[0] == "-S").flat_map(|w| w[1].split(',')).collect();
-            let mut s = if calls.is_empty() { "events".to_string() } else { format!("system calls {}", calls.join(", ")) };
+            let mut s = match calls.len() {
+                0 => "events".to_string(),
+                _ if calls.contains(&"all") => "every system call".to_string(),
+                n if n > 8 => format!("system calls {}, +{} more", calls[..6].join(", "), n - 6),
+                _ => format!("system calls {}", calls.join(", ")),
+            };
             if let Some(p) = field("path").or_else(|| field("dir")) {
                 s.push_str(&format!(" on {p}"));
                 if let Some(pm) = field("perm") {
                     s = format!("{} of {p}", perms(&pm));
                 }
             }
-            if let Some(u) = fields.iter().find(|f| f.starts_with("auid>=")) {
-                s.push_str(&format!(" by logged-in users ({u})"));
+            let errs: Vec<&str> = fields.iter().filter_map(|f| f.strip_prefix("exit=-")).collect();
+            if !errs.is_empty() {
+                s.push_str(&format!(" refused ({})", errs.join(", ")));
+            }
+            match field("success").as_deref() {
+                Some("0") => s.push_str(" that failed"),
+                Some("1") => s.push_str(" that worked"),
+                _ => {}
+            }
+            if let Some(u) = fields.iter().find_map(|f| f.strip_prefix("auid>=")) {
+                s.push_str(&format!(" by people who logged in (login uid {u} and up)"));
+            } else if fields.iter().any(|f| matches!(*f, "auid!=unset" | "auid!=-1" | "auid!=4294967295")) {
+                s.push_str(" from a login session");
             }
             if fields.iter().any(|f| f.starts_with("euid=0")) {
                 s.push_str(" run as root");
+            }
+            if t.windows(2).any(|w| w[0] == "-C" && matches!(w[1], "euid!=uid" | "uid!=euid")) {
+                s.push_str(" as another user than the caller");
             }
             if arg("-a").or(arg("-A")).is_some_and(|x| x.starts_with("never")) {
                 s = format!("never record: {s}");

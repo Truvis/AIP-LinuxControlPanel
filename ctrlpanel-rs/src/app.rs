@@ -448,7 +448,7 @@ fn about_lines() -> Vec<Line<'static>> {
 
 /// `s` broken into lines of at most `width` characters at spaces (a longer word gets a line of
 /// its own).
-fn wrap_words(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_words(s: &str, width: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in s.split_whitespace() {
         match out.last_mut() {

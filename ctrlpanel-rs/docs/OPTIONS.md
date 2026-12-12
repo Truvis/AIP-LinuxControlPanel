@@ -301,10 +301,13 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `preload off` | Rename `/etc/ld.so.preload` to `/etc/ld.so.preload.ctrlpanel-off` (rollback renames it back) | `--yes`, `--dry-run` | yes |
 | `controls [list]` | Security controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, doing its job or not, its rules in a few words, and whether it starts at boot | `--json` | to read every control's rules |
 | `controls install TOOL` | Install `auditd`, `apparmor`, `fail2ban` (sshd jail on; EPEL on the RHEL family) or `aide` (database built, daily check scheduled) | `--yes`, `--dry-run` | yes |
-| `controls auditd [rules\|files\|samples]` | The audit status and loaded rules, the files in /etc/audit/rules.d, or the distribution's sample rule sets | `--json` | yes |
+| `controls auditd [summary]` | auditd in words: on, off or locked; whether system-call recording is turned off ("-a task,never"); lost records, the queue, the failure mode, login ids, early boot, rules.d files that hold no rules; then the loaded rules grouped by what they record, each recording or stopped | `--json` | yes |
+| `controls auditd rules\|files\|samples` | The audit status and every loaded rule with what it records, the files in /etc/audit/rules.d, or the distribution's sample rule sets | `--json` | yes |
 | `controls auditd add SAMPLE...` | Copy sample rule files into rules.d and load them with augenrules (refused while the rules are locked by -e 2) | `--yes`, `--dry-run` | yes |
 | `controls auditd get-samples` | Where dpkg leaves /usr/share/doc out (minimized images), bring the sample rule sets back: a path-include in /etc/dpkg/dpkg.cfg.d/zz-ctrlpanel-audit-samples and auditd reinstalled | `--yes`, `--dry-run` | yes |
 | `controls auditd stig` | Add the STIG set: 10-base-config, 30-stig, 31-privileged, 99-finalize | `--yes`, `--dry-run` | yes |
+| `controls auditd privileged` | Write 31-privileged.rules from the setuid, setgid and file-capability programs found (the STIG set's copy only says how), one rule each for 32- and 64-bit calls, and load it | `--yes`, `--dry-run` | yes |
+| `controls auditd syscalls-on` | Comment out "-a task,never" in the rules.d files that have it (Fedora's audit.rules does), so the system-call rules and file watches record again, and load the rules | `--yes`, `--dry-run` | yes |
 | `controls auditd remove FILE` | Take a file out of rules.d and load the rest | `--yes`, `--dry-run` | yes |
 | `controls fail2ban [jails]` | The running jails with their banned addresses and counters, and the configured jails that are off | `--json` | yes |
 | `controls fail2ban on\|off JAIL` | Turn a jail on or off (jail.d/60-ctrlpanel-JAIL.local), tested with `fail2ban-client -t`, then reloaded | `--yes`, `--dry-run` | yes |

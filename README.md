@@ -300,14 +300,26 @@ AppArmor, SELinux, fail2ban and AIDE: whether it is installed and doing its job,
 few words, whether it starts at boot, and how the hardening checks about it stand. A control
 that isn't installed offers its installation as the usual preview. One that is opens its page
 (AppArmor and SELinux open Access control):
-- **auditd**: the kernel's audit status, the loaded rules with what each records, the files in
-  /etc/audit/rules.d, and the sample rule sets audit-userspace ships, each with its header. Any
-  of them can be added and loaded with augenrules, or the STIG set added in one go
-  (10-base-config, 30-stig, 31-privileged, 99-finalize, as the samples' README gives it).
+- **auditd**: first a summary in words: whether auditing is on, off or locked until reboot,
+  whether anything is really recorded, lost records, the queue, what happens on a failure,
+  whether login ids can be changed, whether early boot is covered (audit=1), rules.d files that
+  hold no rules, and how the hardening checks stand. Then the loaded rules grouped by what they
+  record ("Users, groups and passwords", "Refused file access", "Privileged programs run"...),
+  one row per key with the files and programs it watches and when it records ("refused
+  (EACCES, EPERM), by people who logged in"), each marked recording or stopped. Enter on a
+  group shows its rules, each with its meaning; `L` lists every rule as `auditctl -l` prints it.
+  Also: the files in /etc/audit/rules.d, and the sample rule sets audit-userspace ships, each
+  with its header. Any of them can be added and loaded with augenrules, or the STIG set added in
+  one go (10-base-config, 30-stig, 31-privileged, 99-finalize, as the samples' README gives it).
   Nothing is written while the rules are locked (-e 2), since augenrules itself would report
-  success. A `-a task,never` rule, which Fedora ships in rules.d and which stops every
-  system-call rule from recording, is pointed out. Where a minimized image keeps
-  /usr/share/doc out, the samples are brought back with a dpkg path-include.
+  success. Fedora's own audit.rules is the no-audit sample: its `-a task,never` stops every
+  system-call rule and file watch for every process started after it (checked: a `chmod` of
+  /etc/passwd leaves no record with the STIG set loaded). The summary says so in red, every
+  group shows stopped, and `e` comments the line out and loads the rules. The STIG set's
+  31-privileged.rules only says how to generate its rules; `p` generates them from the setuid,
+  setgid and file-capability programs found (both system-call ABIs, login uid from UID_MIN).
+  Where a minimized image keeps /usr/share/doc out, the samples are brought back with a dpkg
+  path-include.
 - **fail2ban**: the jails with the addresses each bans; a jail turned on or off with a file of
   the panel's in jail.d, tested by `fail2ban-client -t` before fail2ban reloads; an address
   unbanned. Installing it turns the sshd jail on, reading the journal where there is no auth log
