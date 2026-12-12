@@ -13,7 +13,8 @@ its output in OUTDIR/NAME/SUITE.log, and the command-line matrix as root and as 
 host. EXTRA_CA=FILE: a CA the containers trust (a TLS-intercepting proxy in front of the
 mirrors). OUTDIR/results.json and OUTDIR/results.md collect the counts. JOBS=N distributions at a
 time (default 3); the container is removed once its suites end (KEEP=1 keeps it). Run again
-with the same OUTDIR to resume: distributions that finished are kept (FORCE=1 reruns them).
+with the same OUTDIR to resume: distributions that finished are kept (FORCE=1 reruns them);
+SUITES="e2e-apps.sh cli_matrix" reruns only those on the distributions named, keeping the rest.
 """
 import json, os, re, shutil, subprocess, sys, threading, time
 
@@ -106,7 +107,12 @@ def run_distro(name, binary, out, results, lock):
     for mod in (pyte, wcwidth):
         src = os.path.dirname(mod.__file__)
         shutil.copytree(src, os.path.join(work, "pylib", os.path.basename(src)), dirs_exist_ok=True)
-    res = {"image": image, "family": fam, "suites": {}}
+    only = os.environ.get("SUITES", "").split()
+    # SUITES="a b": only those, the other results of an earlier run kept
+    res = dict(results.get(name, {})) if only else {}
+    res.update({"image": image, "family": fam})
+    res["suites"] = dict(res.get("suites", {})) if only else {}
+    res.pop("error", None)
 
     def note(key, val):
         with lock:
@@ -143,6 +149,8 @@ def run_distro(name, binary, out, results, lock):
     # pyte needs Python 3.8 (AlmaLinux and Rocky 8 have 3.6)
     py38 = sh([*inside(c), "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], timeout=120).returncode == 0
     for suite in COMMON + EXTRA[fam]:
+        if only and suite not in only:
+            continue
         if (fam, suite) in SKIP:
             res["suites"][suite] = {"skipped": SKIP[(fam, suite)]}
             continue
@@ -166,7 +174,7 @@ def run_distro(name, binary, out, results, lock):
                                     "rc": rc, "seconds": int(time.time() - t1), "fails": fails[:40]}
             results[name] = res
         save(out, results, lock)
-    for who, uid in (("root", []), ("nobody", ["65534"])):
+    for who, uid in ((("root", []), ("nobody", ["65534"])) if not only or "cli_matrix" in only else ()):
         # the matrix switches to the user itself (setpriv), and judges the answers as that user's
         r = sh(["python3", os.path.join(HERE, "cli_matrix.py"), f"{name}-{who}", "/work/ctrlpanel", *uid, "--",
                 *inside(c)], timeout=TIMEOUT)
@@ -221,7 +229,7 @@ def main():
 
     def one(n):
         # a distribution whose run ended (its matrix as nobody recorded) is kept; FORCE=1 reruns it
-        if not os.environ.get("FORCE") and "cli_matrix (nobody)" in results.get(n, {}).get("suites", {}):
+        if not os.environ.get("FORCE") and not os.environ.get("SUITES") and "cli_matrix (nobody)" in results.get(n, {}).get("suites", {}):
             print(f"{n} kept from the last run", flush=True)
             return
         with gate:

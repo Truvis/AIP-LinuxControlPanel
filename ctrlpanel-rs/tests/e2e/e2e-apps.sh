@@ -152,6 +152,8 @@ pkill -9 -f "ctrlpanel apps edit sshd"
 i=0
 while grep -q "MaxAuthTries 4" /etc/ssh/sshd_config && [ $i -lt 220 ]; do sleep 2; i=$((i + 2)); done
 check "after the session dropped, the timer put the file back" 'grep -q "MaxAuthTries 5" /etc/ssh/sshd_config'
+# the timer's service is still finishing when the file is back: give it a moment to unload
+i=0; while [ -n "$(systemctl list-units --plain --no-legend 'ctrlpanel-keep-*.timer')" ] && [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done
 check "and the guard is gone" '[ -z "$(systemctl list-units --plain --no-legend "ctrlpanel-keep-*.timer")" ]'
 
 echo "$pass passed, $fail failed"
