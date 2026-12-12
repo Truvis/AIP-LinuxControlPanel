@@ -39,7 +39,13 @@ if [ "${NOTOOL:-0}" = 1 ]; then
     "$CP" fix upd-crypto-policy --yes >/tmp/c0 2>&1
     check "its fix installs update-crypto-policies, then sets DEFAULT" sh -c "rpm -q crypto-policies-scripts && [ \"\$(update-crypto-policies --show)\" = DEFAULT ]"
     "$CP" rollback latest --yes >/dev/null 2>&1
-    check "rollback: LEGACY again, and the tool removed again" sh -c "! rpm -q crypto-policies-scripts && grep -qx LEGACY /etc/crypto-policies/state/current"
+    # on RHEL 8 the protected systemd-udev needs the tool, so dnf wouldn't remove it above: the
+    # fix found it installed, and the rollback rightly leaves it
+    if [ "$(rpm -E %rhel)" = 8 ]; then
+        check "rollback: LEGACY again (the tool stays: systemd-udev needs it)" grep -qx LEGACY /etc/crypto-policies/state/current
+    else
+        check "rollback: LEGACY again, and the tool removed again" sh -c "! rpm -q crypto-policies-scripts && grep -qx LEGACY /etc/crypto-policies/state/current"
+    fi
     dnf -y -q install crypto-policies-scripts >/dev/null 2>&1
 fi
 update-crypto-policies --set LEGACY >/dev/null 2>&1
