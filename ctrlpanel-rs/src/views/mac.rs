@@ -589,7 +589,7 @@ impl MacView {
     /// A page chip for each page, then the page's buttons.
     pub fn chips(&self) -> Vec<Chip> {
         let Some(m) = &self.mac else { return Vec::new() };
-        let mut v: Vec<Chip> = pages(&m.kind).iter().map(|(p, label, key)| Chip::new(format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
+        let mut v: Vec<Chip> = pages(&m.kind).iter().map(|(p, label, key)| Chip::tab(1, format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
         if v.len() == 1 {
             v.clear();
         }
