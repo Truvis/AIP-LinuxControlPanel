@@ -12,7 +12,7 @@ and can roll it back.
 |---|---|
 | **Version** | 0.6.0 |
 | **Language** | Rust 2024 edition, Rust 1.88 or newer, [ratatui](https://ratatui.rs) on a patched crossterm |
-| **Runs on** | Linux with systemd (Debian/Ubuntu tested, RHEL family partly tested, Arch command line tested); the command line also in containers without systemd (Debian 11 and 12, Ubuntu 22.04, Rocky 8, Alma 9, CentOS Stream 8, 9 and 10, CentOS 7, Fedora 41, Amazon Linux 2023, Arch); on the end-of-life CentOS 7 and Stream 8 the repository catalog points the dead mirrors at vault.centos.org |
+| **Runs on** | Linux with systemd, tested on every release it supports: Debian 12 and 13; Ubuntu 22.04, 24.04 and 26.04; AlmaLinux 8, 9 and 10; Rocky 8; CentOS Stream 9 and 10; Fedora 41 and 44; Amazon Linux 2023; Arch. The command line also runs in containers without systemd (19 images, CentOS 7 and Debian 11 among them); on the end-of-life CentOS 7 and Stream 8 the repository catalog points the dead mirrors at vault.centos.org |
 | **Footprint** | one binary of about 3 MB; no daemon, no agent, no listening port |
 | **Privilege model** | read-only without root; changes need `sudo` |
 | **License** | MIT |
@@ -1000,30 +1000,35 @@ checks, or `preload`/`modules` found an alert. Every option is in
 
 | Family | Status |
 |---|---|
-| Debian, Ubuntu, Proxmox VE | **Tested** end to end on Ubuntu 24.04 (systemd 255) and Ubuntu 26.10 (systemd 261) |
-| RHEL, Rocky, Alma, Fedora, Amazon Linux | **Partly tested** on AlmaLinux 9.9 and 10.3; dnf, firewalld, crypto policies, auditd and grubby are implemented from upstream docs and unit-tested only |
-| Arch, CachyOS | **Command line tested** in an Arch container; the full panel on real Arch is untested |
+| Debian, Ubuntu, Proxmox VE | **Tested**: Debian 12 and 13, Ubuntu 22.04, 24.04 and 26.04 booted with systemd 249 to 259, every management suite; Ubuntu 24.04 and Debian 12 in QEMU for what needs a kernel of its own (disks and LVM, RAID, AppArmor and LSMs, kernel modules, temperatures, network disks, shares, rootkit scan, troubleshooting). Proxmox's own tools are untested |
+| RHEL, AlmaLinux, Rocky, CentOS Stream, Fedora, Amazon Linux | **Tested**: AlmaLinux 8, 9 and 10, Rocky 8, CentOS Stream 9 and 10, Fedora 41 and 44, Amazon Linux 2023 booted with systemd 239 to 259, every management suite (dnf 4 and dnf5, firewalld, crypto policies, grubby); Fedora 44 in QEMU with SELinux enforcing for the kernel suites |
+| Arch, CachyOS | **Tested** on Arch booted with systemd 262 (pacman, arch-audit, every management suite); CachyOS is untested |
 | Other Linux | views work; package and some hardening features report "unsupported" |
 
 Linux only (it reads `/proc`, `/sys` and systemd); building for another OS is a compile error.
-Only x86-64 has been built and run. `tests/e2e/compat.sh` runs the command-line matrix (as
-root and unprivileged) and the panel fuzzer in Debian 11 and 12, Ubuntu 22.04, Rocky 8,
-AlmaLinux 9, CentOS Stream 9, Fedora 41, Amazon Linux 2023 and Arch containers; all pass. The header shows "untested" or "partly tested" on those
-families. With systemd older than about version 240, some views have less detail.
+Only x86-64 has been built and run. How the distributions were tested, and every result, is in
+[tests/e2e](ctrlpanel-rs/tests/e2e/README.md#every-distribution-at-once): `compat.sh` (the
+command-line matrix as root and unprivileged, and the panel fuzzer, in 19 images, systemd or
+not), `sweep.py` (every management suite in containers booted with systemd) and `sweep_vm.py`
+(the kernel suites in QEMU). The header shows "untested" on other families. With systemd older
+than about version 240, some views have less detail.
 
 ### Tests
 
-- `cargo test`: 210 unit tests (209 run by default; `sys::modules::real_tree` needs
-  `CTRLPANEL_KROOT` pointing at a real module tree). Whole plans run inside a temporary root
-  directory with scripted command output, so apply and rollback are tested without touching the
-  build machine. Verified on this commit with Rust 1.97: 209 passed, 0 failed, 1 ignored.
+- `cargo test`: 496 unit tests (494 run by default; `sys::modules::real_tree` needs
+  `CTRLPANEL_KROOT` pointing at a real module tree, and `sys::repocat::tests::vendor_urls` lists
+  the vendors' URLs for `repo_urls.py`). Whole plans run inside a temporary root directory with
+  scripted command output, so apply and rollback are tested without touching the build machine.
+  Verified on this commit with Rust 1.97: 494 passed, 0 failed, 2 ignored.
 - `src/fuzz_tests.rs`: randomized parser, reader and plan tests.
 - `src/doc_tests.rs`: the man page, completions, `OPTIONS.md` and package versions checked
   against `--help` and `Cargo.toml`.
-- [`tests/e2e/`](ctrlpanel-rs/tests/e2e/): a systemd-nspawn harness that runs real changes in
-  Ubuntu and AlmaLinux containers, a TUI test and fuzzer driven through a terminal emulator,
-  interruption tests (`kill -9`, SIGHUP, Ctrl-C mid-change), the deployment tests, and the
-  screenshot capture scripts.
+- [`tests/e2e/`](ctrlpanel-rs/tests/e2e/): real changes on real systems, each checked with the
+  system's own tools and rolled back: every management suite in containers booted with systemd
+  on 15 distributions (`sweep.py`), the kernel suites in QEMU (`sweep_vm.py`), the command-line
+  matrix and the panel fuzzer in 19 images (`compat.sh`), panel tests driven through a terminal
+  emulator, interruption tests (`kill -9`, SIGHUP, Ctrl-C mid-change), the deployment tests, and
+  the screenshot capture scripts.
 
 ## Known limits
 
