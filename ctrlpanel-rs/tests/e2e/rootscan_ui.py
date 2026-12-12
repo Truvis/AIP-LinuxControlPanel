@@ -76,7 +76,7 @@ try:
     check("  the planted file is an ALERT row", wait_for("ALERT", "/usr/include/certbot.h", t=60))
     filt("certbot")
     key("\r", 1.5)
-    check("  Enter shows why (Symbiote, Intezer)", "Intezer" in text() and "T1014" in text())
+    check("  Enter shows why (Symbiote, Intezer)", wait_for("Intezer", "T1014", t=30))
     key("\x1b", 0.8)
     key("\x1b", 0.5)
     key("c", 1.5)
