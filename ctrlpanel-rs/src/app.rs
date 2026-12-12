@@ -760,6 +760,8 @@ pub struct App {
     auto_theme: Option<Config>,
     /// The person asked to restart the panel as root: run_tui says so once it has left.
     restart_sudo: bool,
+    /// An Act from a box is being handled: a box it opens goes on top of that one (see `back`).
+    nesting: bool,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -818,7 +820,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false, nesting: false }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1208,6 +1210,10 @@ impl App {
 
     /// Carry out what a view asked for.
     fn handle(&mut self, a: Act) {
+        // not from a box: whatever opens now starts a stack of its own
+        if !self.nesting {
+            self.back.clear();
+        }
         match a {
             Act::None => {}
             Act::Prepare { title, job } => {
@@ -1240,7 +1246,6 @@ impl App {
             Act::Open(..) => {}
             Act::Process(pid) => match crate::views::procpop::build(pid) {
                 Ok((title, lines, r)) => {
-                    self.back.clear();
                     self.origin = self.cur;
                     let mut d = detail(title, lines, crate::views::procpop::buttons(), None);
                     if let Dialog::Detail { proc, .. } = &mut d {
@@ -1262,7 +1267,6 @@ impl App {
                 engine.snapshot(&mut plan);
                 let lines = engine.preview(&plan);
                 self.origin = self.cur;
-                self.back.clear();
                 self.dialog = Some(Dialog::Confirm { plan, lines, scroll: 0 });
             }
             Act::Rollback(rec) => {
@@ -1275,7 +1279,6 @@ impl App {
                 self.dialog = Some(Dialog::Rollback { rec, lines, scroll: 0 });
             }
             Act::Detail(title, lines) => {
-                self.back.clear();
                 let actions = self.row_actions();
                 self.dialog = Some(detail(title, lines, actions, None));
             }
@@ -1536,9 +1539,12 @@ impl App {
         }
         // Ctrl and Alt with a character are no key of the panel's: without this, Ctrl-Y would
         // confirm a change and Ctrl-Q (or Ctrl-S, which raw mode passes through) act as q and s.
-        // The exceptions: Ctrl-U clears the field being edited in a form, as in a shell; in the
-        // editor, Ctrl-S saves and Ctrl-X, V, A and Z cut, paste, select all and undo.
+        // The exceptions: Ctrl-U clears the field being edited in a form, as in a shell; Ctrl-W
+        // closes every box; in the editor, Ctrl-S saves and Ctrl-X, V, A and Z cut, paste, select
+        // all and undo.
         let clear = (k.code == KeyCode::Char('u') && k.modifiers == KeyModifiers::CONTROL && matches!(self.dialog, Some(Dialog::Form { .. })))
+            // Ctrl-W: close every box at once
+            || (k.code == KeyCode::Char('w') && k.modifiers == KeyModifiers::CONTROL && self.dialog.is_some())
             || (matches!(k.code, KeyCode::Char('s' | 'S' | 'x' | 'v' | 'a' | 'z')) && k.modifiers.contains(KeyModifiers::CONTROL) && matches!(self.dialog, Some(Dialog::Editor { .. })));
         if matches!(k.code, KeyCode::Char(_)) && k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !clear {
             return;
@@ -1734,10 +1740,46 @@ impl App {
     /// A key while a dialog is open. The dialog is taken out and put back, unless the key closes
     /// it.
     fn dialog_key(&mut self, k: KeyEvent) {
+        // Ctrl-W: close every box at once (not while a change runs, the lockout guard waits, or
+        // the editor holds unsaved text)
+        if k.code == KeyCode::Char('w') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            let busy = matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) || matches!(&self.dialog, Some(Dialog::Editor { text, .. }) if text.changed());
+            if !busy {
+                self.dialog = None;
+                self.back.clear();
+                self.dropdown = None;
+                self.set_status("closed", Level::Info);
+            }
+            return;
+        }
+        self.dialog_key_top(k);
+        // the top box closed: cancelled, the one under it comes back; done, they all close
+        if self.dialog.is_none() && !self.back.is_empty() {
+            if matches!(k.code, KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') | KeyCode::Backspace) {
+                self.dialog = self.back.pop();
+            } else {
+                self.back.clear();
+            }
+        }
+    }
+
+    /// Handle an Act that came from box `from`: `from` stays under whatever box it opens.
+    fn handle_from(&mut self, from: Dialog, a: Act) {
+        self.back.push(from);
+        self.nesting = true;
+        self.handle(a);
+        self.nesting = false;
+    }
+
+    /// A key for the box on top.
+    fn dialog_key_top(&mut self, k: KeyEvent) {
         let Some(d) = self.dialog.take() else { return };
         match d {
             Dialog::Confirm { plan, lines, mut scroll } => match k.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.start_apply(plan),
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.back.clear();
+                    self.start_apply(plan);
+                }
                 KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.set_status("cancelled: nothing was changed", Level::Info),
                 code => {
                     scroll = scroll_code(scroll, code, lines.len());
@@ -1745,7 +1787,10 @@ impl App {
                 }
             },
             Dialog::Rollback { rec, lines, mut scroll } => match k.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.start_rollback(rec, None),
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.back.clear();
+                    self.start_rollback(rec, None);
+                }
                 KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.set_status("cancelled", Level::Info),
                 code => {
                     scroll = scroll_code(scroll, code, lines.len());
@@ -1819,15 +1864,18 @@ impl App {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.back.clear(),
                 // the process popup's buttons are the panel's own: the same from any section
                 code if proc.is_some() && crate::views::procpop::is_action(code) => {
-                    self.back.clear();
-                    if let Some(r) = proc {
+                    let r = proc.clone();
+                    self.back.push(Dialog::Detail { title, pane, actions, links, sel, file, proc });
+                    self.nesting = true;
+                    if let Some(r) = r {
                         self.proc_action(r, code);
                     }
+                    self.nesting = false;
                 }
                 // one of the row's actions: the popup closes and the view does it, on the same row
                 code if actions.iter().any(|(_, c)| *c == code) => {
                     let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
-                    self.handle(a);
+                    self.handle_from(Dialog::Detail { title, pane, actions, links, sel, file, proc }, a);
                 }
                 code => {
                     pane.nav(code);
@@ -2001,7 +2049,7 @@ impl App {
                             match r {
                                 Ok(plan) => {
                                     self.proc_target = None;
-                                    self.handle(Act::Confirm(plan));
+                                    self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, Act::Confirm(plan));
                                     return;
                                 }
                                 Err(e) => error = e,
@@ -2079,7 +2127,7 @@ impl App {
                         if tag != crate::views::procpop::CONTROL_TAG {
                             match self.views[self.origin].form(tag, values, &self.sh) {
                                 Ok(a) => {
-                                    self.handle(a);
+                                    self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                                     return;
                                 }
                                 Err(e) => error = e,
@@ -2648,14 +2696,17 @@ impl App {
         }
         self.toolbar_note = note;
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
-            // the filter bar three rows tall when there is room: its text in the middle, with
-            // padding above and below inside the band (and inside the filter box and toggles), and
-            // a blank row between it and the list
-            let h = if main.height >= 22 { 3 } else { 1 };
-            let gap = u16::from(h > 1);
-            let [t, _, rest] = Layout::vertical([Constraint::Length(h), Constraint::Length(gap), Constraint::Min(3)]).areas(main);
-            self.draw_toolbar(f, t, chips);
-            main = rest;
+            // with room, a blank row under the tabs, then the bar in a frame of its own (three
+            // rows, as the band and its gap took before); a short window gets it on one row
+            if main.height >= 22 {
+                let [_, t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Length(3), Constraint::Min(3)]).areas(main);
+                self.draw_toolbar(f, t, chips);
+                main = rest;
+            } else {
+                let [t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
+                self.draw_toolbar(f, t, chips);
+                main = rest;
+            }
         }
         self.views[self.cur].draw(f, main, &self.sh);
         self.draw_status(f, status);
@@ -2673,9 +2724,35 @@ impl App {
             recolor(f.buffer_mut());
             fade(f.buffer_mut(), 0.55 * t);
             clear_hits();
-            let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. } | Dialog::About);
-            hit(area, if shows { Hit::Close } else { Hit::Inert });
-            self.draw_dialog(f, area);
+            let depth = self.back.len().min(4);
+            if self.back.is_empty() {
+                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. } | Dialog::About);
+                hit(area, if shows { Hit::Close } else { Hit::Inert });
+            } else {
+                // the boxes underneath, each a step down and to the right of the one before and
+                // faded back, then the top one; their buttons aren't clickable, and a click beside
+                // the top box goes back to the one under it
+                let lower = std::mem::take(&mut self.back);
+                let top = self.dialog.take();
+                let dropdown = self.dropdown.take();
+                let mut kept = Vec::with_capacity(lower.len());
+                for (i, d) in lower.into_iter().enumerate() {
+                    self.dialog = Some(d);
+                    self.draw_dialog(f, stack_area(area, i));
+                    if let Some(d) = self.dialog.take() {
+                        kept.push(d);
+                    }
+                    fade(f.buffer_mut(), 0.45);
+                }
+                self.back = kept;
+                self.dialog = top;
+                self.dropdown = dropdown;
+                clear_hits();
+                hit(area, Hit::Key(KeyCode::Esc));
+            }
+            STACKED.with(|s| s.set(depth > 0));
+            self.draw_dialog(f, stack_area(area, depth));
+            STACKED.with(|s| s.set(false));
         }
         if self.dialog.is_none() {
             self.dialog_since.set(None);
@@ -2743,45 +2820,94 @@ impl App {
     fn draw_toolbar(&mut self, f: &mut Frame, area: Rect, chips: Vec<Chip>) {
         let filtering = self.filtering;
         let info = self.views[self.cur].table().map(|t| (t.filter.clone(), t.len(), t.rows.len(), t.sort_label()));
-        let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::raw(" "), None)];
-        if let Some((filter, shown, total, sort)) = info {
-            parts.push((Span::styled("Filter ", fg(MUTED)), Some(Hit::Filter)));
-            let text = if filtering {
-                format!(" {filter}█")
-            } else if filter.is_empty() {
-                " / or click to type".to_string()
+        // a key as the key bar draws it, a label, a value in a box of its own
+        let cap = |k: &str, h: Option<Hit>| (Span::styled(format!(" {k} "), Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)), h);
+        let label = |t: &str, h: Option<Hit>| (Span::styled(format!("{t} "), Style::new().fg(FG).bg(PANEL).add_modifier(Modifier::BOLD)), h);
+        let value = |t: String, h: Option<Hit>| (Span::styled(format!(" {t} "), Style::new().fg(FG).bg(BG).add_modifier(Modifier::BOLD)), h);
+        let quiet = |t: &str, h: Option<Hit>| (Span::styled(t.to_string(), Style::new().fg(MUTED).bg(PANEL)), h);
+        let sep = || (Span::styled(" │ ", Style::new().fg(DIM).bg(PANEL)), None);
+        // the parts, then the same without the explanations when the row is too narrow for them
+        let build = |explain: bool| -> Vec<(Span<'static>, Option<Hit>)> {
+            let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::raw(" "), None)];
+            if let Some((filter, shown, total, sort)) = &info {
+                parts.push(label("Filter", Some(Hit::Filter)));
+                let text = if filtering {
+                    format!("{filter}█")
+                } else if filter.is_empty() {
+                    "type to filter…".to_string()
+                } else {
+                    filter.clone()
+                };
+                let pad = 18usize.saturating_sub(text.chars().count());
+                let style = if filtering {
+                    Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD)
+                } else if filter.is_empty() {
+                    Style::new().fg(MUTED).bg(BG)
+                } else {
+                    Style::new().fg(ACCENT).bg(BG).add_modifier(Modifier::BOLD)
+                };
+                parts.push((Span::styled(format!(" {text}{} ", " ".repeat(pad)), style), Some(Hit::Filter)));
+                parts.push((Span::raw(" "), None));
+                if filter.is_empty() || filtering {
+                    parts.push(cap("/", Some(Hit::Filter)));
+                } else {
+                    parts.push((Span::styled(format!(" {shown} of {total} "), Style::new().fg(ACCENT).bg(PANEL).add_modifier(Modifier::BOLD)), None));
+                    parts.push(cap("Esc", Some(Hit::Key(KeyCode::Esc))));
+                    if explain {
+                        parts.push(quiet(" clear", Some(Hit::Key(KeyCode::Esc))));
+                    }
+                }
+                for c in &chips {
+                    parts.push(sep());
+                    if let KeyCode::Char(k) = c.key {
+                        parts.push(cap(&k.to_string(), Some(Hit::Key(c.key))));
+                        parts.push((Span::raw(" "), None));
+                    }
+                    parts.push(chip_span(c));
+                }
+                parts.push(sep());
+                parts.push(label("Sort", Some(Hit::Key(KeyCode::Char('>')))));
+                parts.push(value(sort.clone(), Some(Hit::Key(KeyCode::Char('>')))));
+                parts.push((Span::raw(" "), None));
+                parts.push(cap("<", Some(Hit::Key(KeyCode::Char('<')))));
+                parts.push(cap(">", Some(Hit::Key(KeyCode::Char('>')))));
+                if explain {
+                    parts.push(quiet(" or click a column", None));
+                }
+                parts.push(sep());
+                parts.push(label("Columns", Some(Hit::Key(KeyCode::Char('W')))));
+                parts.push(value(if wide() { "full width".into() } else { "fit".into() }, Some(Hit::Key(KeyCode::Char('W')))));
+                parts.push((Span::raw(" "), None));
+                parts.push(cap("W", Some(Hit::Key(KeyCode::Char('W')))));
+                if !self.toolbar_note.is_empty() {
+                    parts.push((Span::styled(format!("   {}", self.toolbar_note), Style::new().fg(YELLOW).bg(PANEL)), None));
+                }
             } else {
-                format!(" {filter}")
-            };
-            let pad = 22usize.saturating_sub(text.chars().count());
-            let style = if filtering { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else if filter.is_empty() { Style::new().fg(DIM).bg(PANEL) } else { Style::new().fg(FG).bg(PANEL).add_modifier(Modifier::BOLD) };
-            parts.push((Span::styled(format!("{text}{} ", " ".repeat(pad)), style), Some(Hit::Filter)));
-            if !filter.is_empty() {
-                parts.push((Span::styled(format!(" {shown} of {total} "), fg(ACCENT)), None));
-                parts.push((Span::styled(" ✕ clear ", fg(MUTED)), Some(Hit::Key(KeyCode::Esc))));
+                for c in &chips {
+                    if let KeyCode::Char(k) = c.key {
+                        parts.push(cap(&k.to_string(), Some(Hit::Key(c.key))));
+                        parts.push((Span::raw(" "), None));
+                    }
+                    parts.push(chip_span(c));
+                    parts.push((Span::raw("  "), None));
+                }
             }
-            parts.push((Span::raw("  "), None));
-            for c in &chips {
-                parts.push(chip_span(c));
-                parts.push((Span::raw(" "), None));
-            }
-            parts.push((Span::styled("  Sort ", fg(MUTED)), Some(Hit::Key(KeyCode::Char('>')))));
-            parts.push((Span::styled(format!(" {sort} "), Style::new().fg(FG).bg(PANEL)), Some(Hit::Key(KeyCode::Char('>')))));
-            parts.push((Span::styled(" click a column, or < > ", fg(DIM)), None));
-            parts.push((Span::styled("  Columns ", fg(MUTED)), Some(Hit::Key(KeyCode::Char('W')))));
-            parts.push((Span::styled(if wide() { " full width " } else { " fit " }, Style::new().fg(FG).bg(PANEL)), Some(Hit::Key(KeyCode::Char('W')))));
-            parts.push((Span::styled(" W ", fg(DIM)), None));
-            if !self.toolbar_note.is_empty() {
-                parts.push((Span::styled(format!("   {}", self.toolbar_note), fg(YELLOW)), None));
-            }
+            parts
+        };
+        // framed when there is room: the frame and its title say what the row is for
+        let row = if area.height >= 3 {
+            let title = if info.is_some() { " Find and arrange " } else { " Show " };
+            let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(title, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))).style(Style::new().bg(PANEL));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            Rect { height: 1, ..inner }
         } else {
-            for c in &chips {
-                parts.push(chip_span(c));
-                parts.push((Span::raw(" "), None));
-            }
-        }
-        // a band of its own, so the tools read as one area apart from the list
-        clickable_line(f, area, parts, Style::new().bg(PANEL));
+            area
+        };
+        let full = build(true);
+        let width: usize = full.iter().map(|(s, _)| s.width()).sum();
+        let parts = if width > row.width as usize { build(false) } else { full };
+        clickable_line(f, row, parts, Style::new().bg(PANEL));
     }
 
     /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
@@ -3027,20 +3153,20 @@ impl App {
     /// (when the section has a table) and every action of the section: its keys, and any toolbar
     /// button whose key the keys don't list, then help and quit.
     fn bar_items(&mut self) -> Vec<BarItem> {
-        let hints: Vec<(&str, &str)> = match &self.dialog {
-            Some(Dialog::Confirm { .. }) => vec![("y", "apply"), ("n/Esc", "cancel"), ("↑↓ PgUp PgDn", "scroll")],
-            Some(Dialog::Rollback { .. }) => vec![("y", "roll back"), ("n/Esc", "cancel")],
+        let mut hints: Vec<(&str, &str)> = match &self.dialog {
+            Some(Dialog::Confirm { .. }) => vec![("y", "apply"), ("n/Esc", if self.back.is_empty() { "cancel" } else { "back" }), ("↑↓ PgUp PgDn", "scroll")],
+            Some(Dialog::Rollback { .. }) => vec![("y", "roll back"), ("n/Esc", if self.back.is_empty() { "cancel" } else { "back" })],
             Some(Dialog::Busy { .. }) => vec![("", "working… please wait")],
             Some(Dialog::Preparing { .. }) => vec![("Esc", "cancel")],
             Some(Dialog::Editor { .. }) => vec![("Ctrl-S", "save and preview"), ("Shift+arrows", "select"), ("Ctrl-C/X/V", "copy, cut, paste"), ("Ctrl-Z", "undo"), ("F2", "external editor"), ("Esc", "close")],
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
-            Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", "cancel")],
+            Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", if self.back.is_empty() { "cancel" } else { "back" })],
             Some(Dialog::Form { edit, tag, .. }) => {
                 let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if *tag == SETTINGS_TAG { "save" } else { "preview" })];
                 if *edit {
                     h.push(("F2", "edit the file"));
                 }
-                h.push(("Esc", "cancel"));
+                h.push(("Esc", if self.back.is_empty() { "cancel" } else { "back" }));
                 h
             }
             Some(Dialog::About) => vec![("Enter/Esc", "ok")],
@@ -3073,6 +3199,10 @@ impl App {
                 h
             }
         };
+        // boxes on top of boxes: Esc goes back one, Ctrl-W closes them all
+        if self.dialog.is_some() && !self.back.is_empty() {
+            hints.push(("Ctrl-W", "close all"));
+        }
         let mut items = Vec::new();
         let term_keys = self.term_open && self.term_focus;
         if self.dialog.is_none()
@@ -3110,8 +3240,16 @@ impl App {
     /// The key bar: the selected row's name, then each key as a filled key cap and what it does
     /// (help and quit quieter), on one row or two, padded. Each key is clickable.
     fn draw_hints(&self, f: &mut Frame, area: Rect, items: Vec<BarItem>) {
-        f.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
-        let inner = Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) };
+        // framed like the filter bar, so the keys read as a bar of their own; the frame takes the
+        // padding the band had, so the keys keep their places
+        let framed = area.height >= 3;
+        if framed {
+            let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(" Keys ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))).style(Style::new().bg(PANEL));
+            f.render_widget(block, area);
+        } else {
+            f.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
+        }
+        let inner = Rect { x: area.x + 1, y: area.y + u16::from(framed), width: area.width.saturating_sub(2), height: area.height.saturating_sub(2 * u16::from(framed)) };
         // The selected row's name sits at the right end, so the keys keep their places whether or
         // not a row is selected (a click aimed at a key can't land on another one, quit included).
         let (named, items): (Vec<BarItem>, Vec<BarItem>) = items.into_iter().partition(|i| matches!(i, BarItem::Selected(_)));
@@ -3500,8 +3638,20 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
         }
     }
     let ty = band.y + band.height / 2;
-    let t = crate::util::ellipsize(title.trim(), band.width.saturating_sub(8) as usize);
+    let stacked = STACKED.with(|s| s.get());
+    // on top of other boxes: Back (to the one under it) and Close all, at the band's right end
+    let nav_w: u16 = if stacked { 38 } else { 0 };
+    let t = crate::util::ellipsize(title.trim(), band.width.saturating_sub(8 + nav_w) as usize);
     f.render_widget(Paragraph::new(Line::from(Span::styled(format!("   ◆  {t}"), Style::new().fg(BG).add_modifier(Modifier::BOLD)))), Rect { y: ty, height: 1, ..band });
+    if stacked && band.width > nav_w + 10 {
+        let x = band.x + band.width - nav_w;
+        let parts = vec![
+            (Span::styled(" ‹ Back  Esc ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)), Some(Hit::Key(KeyCode::Esc))),
+            (Span::raw("  "), None),
+            (Span::styled(" ✕ Close all  Ctrl-W ", Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD)), Some(Hit::Close)),
+        ];
+        clickable_line(f, Rect { x, y: ty, width: nav_w, height: 1 }, parts, Style::new());
+    }
     // the text, inset
     let body = Rect { x: body.x + 3, width: body.width.saturating_sub(6), ..body };
     if !text.is_empty() {
@@ -3522,7 +3672,9 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
             if j > 0 {
                 parts.push((Span::raw("  "), None));
             }
-            parts.push((Span::styled(label(l), Style::new().fg(BG).bg(c).add_modifier(Modifier::BOLD)), Some(Hit::Key(key))));
+            // on top of another box, cancelling goes back to it
+            let l = if stacked && matches!(key, KeyCode::Esc | KeyCode::Char('n')) { l.replace("Cancel", "Back").replace("Close", "Back") } else { l.to_string() };
+            parts.push((Span::styled(label(&l), Style::new().fg(BG).bg(c).add_modifier(Modifier::BOLD)), Some(Hit::Key(key))));
         }
         clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
     }
@@ -3931,6 +4083,18 @@ fn chip_span(c: &Chip) -> (Span<'static>, Option<Hit>) {
     }
     let style = if c.on { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(PANEL) };
     (Span::styled(format!("  {} {}  ", if c.on { "●" } else { "○" }, c.label), style), Some(Hit::Key(c.key)))
+}
+
+thread_local! {
+    /// The box being drawn is on top of others: its frame offers Back and Close all.
+    static STACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Where the box `depth` boxes up the stack is drawn: a step down and to the right for each box
+/// under it, so their titles and left edges show.
+fn stack_area(area: Rect, depth: usize) -> Rect {
+    let d = depth.min(4) as u16;
+    Rect { x: area.x + 4 * d, y: area.y + 2 * d, width: area.width.saturating_sub(4 * d), height: area.height.saturating_sub(2 * d) }
 }
 
 /// The key a hint names, for a click on it: a single character, or Enter, Esc, Tab, space or
