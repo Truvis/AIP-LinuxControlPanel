@@ -169,3 +169,26 @@ fn packages_and_docs_name_this_version() {
     assert!(seen >= 15, "only {seen} versioned names found; did the file names change?");
     assert!(wrong.is_empty(), "these don't name version {version}:\n  {}", wrong.join("\n  "));
 }
+
+/// Each completion parses in its own shell (`bash -n`, `zsh -n`, `fish --no-execute`): the
+/// tests above only look for words, and a quote out of place (an apostrophe in a single-quoted
+/// zsh description) made zsh reject the whole file. A shell that isn't installed is skipped.
+#[test]
+fn completions_parse_in_their_shells() {
+    let dir = std::env::temp_dir().join(format!("ctrlpanel-completions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ran = Vec::new();
+    for (shell, flag, text, name) in [("bash", "-n", BASH, "ctrlpanel.bash"), ("zsh", "-n", ZSH, "_ctrlpanel"), ("fish", "--no-execute", FISH, "ctrlpanel.fish")] {
+        if !crate::util::which(shell) {
+            eprintln!("{shell} isn't installed: its completion's syntax wasn't checked");
+            continue;
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let out = std::process::Command::new(shell).arg(flag).arg(&path).output().unwrap();
+        assert!(out.status.success(), "{shell} rejects {name}:\n{}", String::from_utf8_lossy(&out.stderr));
+        ran.push(shell);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("completions parsed by: {}", ran.join(", "));
+}
