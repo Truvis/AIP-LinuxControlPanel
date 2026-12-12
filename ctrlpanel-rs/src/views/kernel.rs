@@ -889,7 +889,7 @@ impl View for Kernel {
                     .enumerate()
                     .map(|(i, (label, _, key))| {
                         let n = self.integ.as_ref().map(|g| g.prov.iter().filter(|p| in_group(i, p)).count());
-                        Chip::new(&match n { Some(n) => format!("{label} {n}"), None => label.to_string() }, KeyCode::Char(*key), self.group == i)
+                        Chip::tab(1, match n { Some(n) => format!("{label} {n}"), None => label.to_string() }, KeyCode::Char(*key), self.group == i)
                     })
                     .collect();
                 chips.extend([Chip::button("⊘ Block", KeyCode::Char('b')), Chip::button("✓ Unblock", KeyCode::Char('u')), Chip::button("⏏ Unload", KeyCode::Char('x')), Chip::button("＋ Add", KeyCode::Char('m'))]);

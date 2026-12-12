@@ -535,17 +535,25 @@ pub struct Chip {
     pub on: bool,
     /// An action button rather than an on/off toggle.
     pub button: bool,
+    /// One of a set of pages, one shown at a time (0: not a page): the toolbar draws a set as
+    /// tabs, the shown one filled; sets are numbered from 1, in the order they are drawn.
+    pub tab: u8,
 }
 
 impl Chip {
     /// A toggle that `key` flips.
     pub fn new(label: impl Into<String>, key: KeyCode, on: bool) -> Chip {
-        Chip { label: label.into(), key, on, button: false }
+        Chip { label: label.into(), key, on, button: false, tab: 0 }
     }
 
     /// A button that does what `key` does.
     pub fn button(label: impl Into<String>, key: KeyCode) -> Chip {
-        Chip { label: label.into(), key, on: false, button: true }
+        Chip { label: label.into(), key, on: false, button: true, tab: 0 }
+    }
+
+    /// A page of set `set` (from 1) that `key` shows; `on` when it is the one shown.
+    pub fn tab(set: u8, label: impl Into<String>, key: KeyCode, on: bool) -> Chip {
+        Chip { label: label.into(), key, on, button: false, tab: set.max(1) }
     }
 }
 

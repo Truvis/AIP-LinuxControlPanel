@@ -2697,9 +2697,11 @@ impl App {
         self.toolbar_note = note;
         if self.views[self.cur].table().is_some() || !chips.is_empty() {
             // with room, a blank row under the tabs, then the bar in a frame of its own (three
-            // rows, as the band and its gap took before); a short window gets it on one row
+            // rows, as the band and its gap took before; four when a section's pages get a row
+            // of tabs over the filter); a short window gets it on one row
+            let rows = if chips.iter().any(|c| c.tab > 0) && self.views[self.cur].table().is_some() { 4 } else { 3 };
             if main.height >= 22 {
-                let [_, t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Length(3), Constraint::Min(3)]).areas(main);
+                let [_, t, rest] = Layout::vertical([Constraint::Length(1), Constraint::Length(rows), Constraint::Min(3)]).areas(main);
                 self.draw_toolbar(f, t, chips);
                 main = rest;
             } else {
@@ -2771,12 +2773,15 @@ impl App {
     fn draw_tabs(&self, f: &mut Frame, area: Rect) {
         let v = &self.views[self.cur];
         let cur = v.tab();
-        let [top, strip, rule] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        // framed like the filter bar under it: the tabs on the middle row, the shown one filled
+        // in the section's colour, and its underline on the frame's lower edge
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(" Show ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))).style(Style::new().bg(PANEL));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let strip = Rect { height: 1, ..inner };
         let mut parts = vec![(Span::raw(" "), None)];
-        // the boxes' upper row: the same fill, no text
-        let mut tops = vec![(Span::raw(" "), None)];
-        // where the current tab sits, for the underline
-        let (mut x, mut under) = (1usize, (0usize, 0usize));
+        // where the current tab sits, for the underline (from the frame's left edge)
+        let (mut x, mut under) = (2usize, (0usize, 0usize));
         for (i, n) in v.tabs().iter().enumerate() {
             let (text, style) = if i == cur {
                 (format!(" ▸ {n}  "), Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD))
@@ -2787,37 +2792,35 @@ impl App {
             if i == cur {
                 under = (x, w);
             }
-            tops.push((Span::styled(" ".repeat(w), style), Some(Hit::Tab(i))));
-            tops.push((Span::raw(" "), None));
             parts.push((Span::styled(text, style), Some(Hit::Tab(i))));
             parts.push((Span::raw(" "), None));
             x += w + 1;
         }
-        parts.push((Span::styled(" ← → or click a tab ", fg(MUTED)), None));
+        parts.push((Span::styled(" ← → or click a tab ", Style::new().fg(MUTED).bg(PANEL)), None));
         let note = v.tab_note(&self.sh);
         if !note.is_empty() {
-            parts.push((Span::styled(format!("  {note}"), fg(YELLOW)), None));
+            parts.push((Span::styled(format!("  {note}"), Style::new().fg(YELLOW).bg(PANEL)), None));
         }
-        clickable_line(f, top, tops, Style::new());
-        clickable_line(f, strip, parts, Style::new());
-        let w = rule.width as usize;
+        clickable_line(f, strip, parts, Style::new().bg(PANEL));
+        if area.height < 3 {
+            return;
+        }
         // the underline slides from where it was to the current tab (a new section starts it in place)
+        let w = area.width.saturating_sub(2) as usize;
         let (px, pw, sec) = self.tab_line.get();
         let (nx, nw) = if sec == self.cur { (ease(px, under.0 as f64), ease(pw, under.1 as f64)) } else { (under.0 as f64, under.1 as f64) };
         self.tab_line.set((nx, nw, self.cur));
-        let under = (nx.round() as usize, nw.round() as usize);
-        let (ux, uw) = (under.0.min(w), under.1.min(w.saturating_sub(under.0)));
-        let line = Line::from(vec![
-            Span::styled("─".repeat(ux), fg(BORDER)),
-            Span::styled("━".repeat(uw), fg(section())),
-            Span::styled("─".repeat(w.saturating_sub(ux + uw)), fg(BORDER)),
-        ]);
-        f.render_widget(Paragraph::new(line), rule);
+        let (ux, uw) = ((nx.round() as usize).saturating_sub(1).min(w), nw.round() as usize);
+        let uw = uw.min(w.saturating_sub(ux));
+        let edge = Rect { x: area.x + 1 + ux as u16, y: area.y + area.height - 1, width: uw as u16, height: 1 };
+        f.render_widget(Paragraph::new(Span::styled("━".repeat(uw), Style::new().fg(section()).bg(PANEL))), edge);
     }
 
     /// The toolbar over a section's table: the filter box (click or /), how many rows match, the
     /// section's toggles, and the sort (click a column header, or < and >).
     fn draw_toolbar(&mut self, f: &mut Frame, area: Rect, chips: Vec<Chip>) {
+        // a section's pages are tabs on a row of their own; the rest are toggles beside the filter
+        let (tabs, chips): (Vec<Chip>, Vec<Chip>) = chips.into_iter().partition(|c| c.tab > 0);
         let filtering = self.filtering;
         let info = self.views[self.cur].table().map(|t| (t.filter.clone(), t.len(), t.rows.len(), t.sort_label()));
         // a key as the key bar draws it, a label, a value in a box of its own
@@ -2894,19 +2897,55 @@ impl App {
             }
             parts
         };
+        // the pages: "Show", then each set of tabs, the one shown filled in the section's colour
+        let tab_parts = |keys: bool| -> Vec<(Span<'static>, Option<Hit>)> {
+            let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::raw(" "), None), label("Show  ", None)];
+            let mut set = 0;
+            for c in &tabs {
+                if set != 0 && c.tab != set {
+                    parts.push(sep());
+                }
+                set = c.tab;
+                parts.extend(tab_spans(c, keys));
+                parts.push((Span::styled(" ", Style::new().bg(PANEL)), None));
+            }
+            parts
+        };
+        // the tabs with their keys when they fit, else their names alone
+        let tabs_fit = |w: u16| {
+            let full = tab_parts(true);
+            if full.iter().map(|(s, _)| s.width()).sum::<usize>() <= w as usize { full } else { tab_parts(false) }
+        };
         // framed when there is room: the frame and its title say what the row is for
-        let row = if area.height >= 3 {
+        let (tab_row, row) = if area.height >= 3 {
             let title = if info.is_some() { " Find and arrange " } else { " Show " };
             let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(title, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))).style(Style::new().bg(PANEL));
             let inner = block.inner(area);
             f.render_widget(block, area);
-            Rect { height: 1, ..inner }
+            if !tabs.is_empty() && info.is_some() && inner.height >= 2 {
+                (Some(Rect { height: 1, ..inner }), Rect { y: inner.y + 1, height: 1, ..inner })
+            } else {
+                (None, Rect { height: 1, ..inner })
+            }
         } else {
-            area
+            (None, area)
         };
         let full = build(true);
         let width: usize = full.iter().map(|(s, _)| s.width()).sum();
-        let parts = if width > row.width as usize { build(false) } else { full };
+        let mut parts = if width > row.width as usize { build(false) } else { full };
+        match tab_row {
+            Some(t) => clickable_line(f, t, tabs_fit(t.width), Style::new().bg(PANEL)),
+            // one row: the tabs first, the filter after them
+            None if !tabs.is_empty() => {
+                let mut v = tabs_fit(row.width);
+                if info.is_some() || !chips.is_empty() {
+                    v.push(sep());
+                    v.extend(parts.into_iter().skip(1));
+                }
+                parts = v;
+            }
+            None => {}
+        }
         clickable_line(f, row, parts, Style::new().bg(PANEL));
     }
 
@@ -4077,6 +4116,34 @@ impl Config {
 }
 
 /// A toolbar toggle (● and highlighted when on, ○ when off) or button; a click sends its key.
+/// A page's tab: its key, then its name ("auditd (D)" drops the "(D)" the key already says).
+/// The page shown is filled in the section's colour and marked ▸; the others sit on the darker
+/// selection shade, like the tabs of an app's section.
+/// With `keys` off (a row too narrow for them), only the names: the key bar still says them.
+fn tab_spans(c: &Chip, keys: bool) -> Vec<(Span<'static>, Option<Hit>)> {
+    let key = match c.key {
+        KeyCode::Char(k) => k.to_string(),
+        KeyCode::Enter => "Enter".into(),
+        _ => String::new(),
+    };
+    let name = c.label.strip_suffix(&format!(" ({key})")).unwrap_or(&c.label).to_string();
+    let hit = Some(Hit::Key(c.key));
+    let mut v = Vec::new();
+    if c.on {
+        let s = Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD);
+        if keys {
+            v.push((Span::styled(format!(" {key} "), s), hit.clone()));
+        }
+        v.push((Span::styled(format!("{}▸ {name} ", if keys { "" } else { " " }), s), hit));
+    } else {
+        if keys {
+            v.push((Span::styled(format!(" {key} "), Style::new().fg(ACCENT).bg(SEL).add_modifier(Modifier::BOLD)), hit.clone()));
+        }
+        v.push((Span::styled(format!(" {name} "), Style::new().fg(FG).bg(SEL)), hit));
+    }
+    v
+}
+
 fn chip_span(c: &Chip) -> (Span<'static>, Option<Hit>) {
     if c.button {
         return (Span::styled(format!("  {}  ", c.label), Style::new().fg(BG).bg(CYAN).add_modifier(Modifier::BOLD)), Some(Hit::Key(c.key)));

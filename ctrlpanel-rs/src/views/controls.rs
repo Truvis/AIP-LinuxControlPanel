@@ -671,14 +671,14 @@ impl ControlsView {
 
     /// The page chips and the page's buttons.
     pub fn chips(&self) -> Vec<Chip> {
-        let mut v: Vec<Chip> = PAGES.iter().map(|(p, label, key)| Chip::new(format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
+        let mut v: Vec<Chip> = PAGES.iter().map(|(p, label, key)| Chip::tab(1, format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
         v.extend(match self.page {
             Page::Overview => vec![Chip::button("+ Install (i)", KeyCode::Char('i'))],
             Page::Audit => vec![
-                Chip::new("What is recorded (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
-                Chip::new("Every rule (L)", KeyCode::Char('L'), self.audit_list == AuditList::Raw),
-                Chip::new("Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
-                Chip::new("Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
+                Chip::tab(2, "By purpose (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
+                Chip::tab(2, "Every rule (L)", KeyCode::Char('L'), self.audit_list == AuditList::Raw),
+                Chip::tab(2, "Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
+                Chip::tab(2, "Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
                 Chip::button("+ STIG set (S)", KeyCode::Char('S')),
             ],
             Page::Fail2ban => vec![Chip::button("⇄ On/off (Enter)", KeyCode::Enter), Chip::button("Unban (u)", KeyCode::Char('u'))],
@@ -693,15 +693,15 @@ impl ControlsView {
             Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D F I", "pages"), ("r", "look again")],
             Page::Audit => match self.audit_list {
                 AuditList::Rules | AuditList::Raw => {
-                    let mut v = vec![("l L f s", "recorded, every rule, files, samples"), ("Enter", "the rules")];
+                    let mut v = vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "the rules")];
                     if self.audit.as_ref().is_some_and(|a| !a.never_in.is_empty()) {
                         v.push(("e", "turn recording back on"));
                     }
                     v.extend([("p", "privileged programs"), ("S", "STIG set")]);
                     v
                 }
-                AuditList::Files => vec![("l L f s", "recorded, every rule, files, samples"), ("Enter", "read"), ("x", "remove file"), ("p", "privileged programs")],
-                AuditList::Samples => vec![("l L f s", "recorded, every rule, files, samples"), ("Enter", "read"), ("a", "add sample"), ("S", "STIG set"), ("g", "get samples back")],
+                AuditList::Files => vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "read"), ("x", "remove file"), ("p", "privileged programs")],
+                AuditList::Samples => vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "read"), ("a", "add sample"), ("S", "STIG set"), ("g", "get samples back")],
             },
             Page::Fail2ban => vec![("Enter", "jail on/off"), ("u", "unban"), ("b", "banned list"), ("i", "install")],
             Page::Aide => vec![("c", "check now"), ("u", "update database"), ("w", "what it watches"), ("i", "install")],
