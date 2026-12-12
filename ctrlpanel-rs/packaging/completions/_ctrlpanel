@@ -176,6 +176,7 @@ _ctrlpanel() {
         'preload:preload libraries, loader variables and hidden processes'
         'troubleshoot:what is wrong right now, worst first'
         'controls:security controls: auditd, AppArmor, SELinux, fail2ban, AIDE'
+        'autostart:open the panel on SSH logins, for everyone or chosen users and groups'
         'scan:rootkit scan (deep: every PID and port, packages verified)'
         'modules:kernel modules: settings, problems, what could load'
         'completions:print a shell completion script'
@@ -330,6 +331,17 @@ _ctrlpanel() {
             esac
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"every control and its state" install\:"install a control" auditd\:"audit rules and sample rule sets" fail2ban\:"jails and banned addresses" aide\:"file integrity database"))' && ret=0
+          fi
+          ;;
+        autostart)
+          if (( CURRENT == 4 )) && [[ $words[3] == me ]]; then
+            _values 'me' 'on[the panel opens for you again]' 'off[opt yourself out]' && ret=0
+          elif (( CURRENT >= 4 )) && [[ $words[3] == on ]]; then
+            _alternative 'users:user:_users' 'all:all:(all)' && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[3] == allowed ]]; then
+            _users && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"whether it is on, and for whom" on\:"open it on SSH logins" off\:"stop opening it" me\:"opt yourself out or back in" allowed\:"does it open for a user"))' && ret=0
           fi
           ;;
         troubleshoot)

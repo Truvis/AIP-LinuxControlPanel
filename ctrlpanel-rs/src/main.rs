@@ -143,6 +143,12 @@ USAGE
   ctrlpanel controls aide [rules]             AIDE's database, schedule and what it watches
   ctrlpanel controls aide check               run AIDE's check now (exit 2 when something changed)
   ctrlpanel controls aide update              accept the system as it is as the new baseline
+  ctrlpanel autostart [--json]                whether the panel opens on SSH logins, and for whom
+  ctrlpanel autostart on all|USER|@GROUP...   open it on interactive SSH logins for everyone, or for these
+                                              users and groups (a hook for sh, bash, zsh and fish logins)
+  ctrlpanel autostart off                     stop opening it on SSH logins
+  ctrlpanel autostart me on|off               for your own account only: opt out (off) or back in (on)
+  ctrlpanel autostart allowed [USER]          exit 0 if the panel opens for USER (default: you); the hook asks
   ctrlpanel scan [deep] [--json]              rootkit scan: mounts over /proc/PID, sockets hidden from
                                               /proc/net, eBPF and packet filters, ftrace hooks, known
                                               files, hidden directory entries, taint, immutable files;
@@ -578,6 +584,7 @@ fn main() -> ExitCode {
         Some("preload") => preload_cmd(rest, &o),
         Some("troubleshoot") => troubleshoot_cmd(&d, rest, &o),
         Some("controls") => controls_cmd(&d, rest, &o),
+        Some("autostart") => autostart_cmd(&d, rest, &o),
         Some("scan") => scan_cmd(&d, rest, &o),
         Some("modules") => modules_cmd(&d, rest, &o),
         Some("apps") => apps_cmd(&d, rest, &o),
@@ -2307,6 +2314,77 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             _ => return fail("usage: ctrlpanel controls aide [rules | check | update]".into()),
         },
         _ => return fail("usage: ctrlpanel controls [list | install TOOL | auditd ... | fail2ban ... | aide ...] (ctrlpanel --help lists them)".into()),
+    };
+    match plan {
+        Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+        Err(e) => fail(e),
+    }
+}
+
+/// Opening the panel on SSH logins (sys::autostart).
+fn autostart_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::autostart;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let plan = match words.as_slice() {
+        [] | ["status"] => {
+            let st = autostart::status(&ctx);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                match &st.who {
+                    Some(w) if w.all => println!("on for everyone who logs in over SSH"),
+                    Some(w) => println!("on for {}", w.describe()),
+                    None => println!("off: the panel doesn't open on SSH logins (ctrlpanel autostart on all, or on USER @GROUP)"),
+                }
+                for h in &st.hooks {
+                    println!("{}", paint(&format!("  hook {h}"), "2"));
+                }
+                for m in &st.missed {
+                    println!("{}", paint(&format!("  {m} is installed, but no hook reaches its logins: ctrlpanel autostart on again adds one"), "33"));
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ["allowed", rest @ ..] => {
+            // asked by the login hook: quiet, and quick
+            let user = match rest.first() {
+                Some(u) => u.to_string(),
+                None => util::run(&["id", "-un"]).out.trim().to_string(),
+            };
+            let ok = ctx.file(autostart::CONF).and_then(|t| autostart::parse_conf(&t)).is_some_and(|w| autostart::allowed(&w, &user, &autostart::groups_of(&user)));
+            return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+        }
+        ["me", w @ ("on" | "off")] => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            if home.is_empty() {
+                return fail("HOME isn't set".into());
+            }
+            return match autostart::me(&home, *w == "on") {
+                Ok(m) => {
+                    println!("{m}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            };
+        }
+        ["on", who @ ..] => {
+            if !util::is_root() && !o.dry {
+                return fail("this changes every SSH login: run it as root (try --dry-run to preview)".into());
+            }
+            autostart::parse_who(&who.join(" ")).and_then(|w| autostart::on_plan(&ctx, &w))
+        }
+        ["off"] => {
+            if !util::is_root() && !o.dry {
+                return fail("this changes every SSH login: run it as root (try --dry-run to preview); ctrlpanel autostart me off opts only you out".into());
+            }
+            autostart::off_plan(&ctx)
+        }
+        _ => return fail("usage: ctrlpanel autostart [status | on all|USER|@GROUP... | off | me on|off | allowed [USER]]".into()),
     };
     match plan {
         Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),

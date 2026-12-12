@@ -296,6 +296,11 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `controls aide [rules]` | AIDE's database, its scheduled check and what it watches | `--json` | to read the database |
 | `controls aide check` | `aide --check` now: what was added, removed and changed; exit 2 if anything was | `--json` | yes |
 | `controls aide update` | Accept the system as it is as the new baseline (the old database is kept for a rollback) | `--yes`, `--dry-run` | yes |
+| `autostart [status]` | Whether the panel opens on SSH logins, for whom, and the hooks in place | `--json` | no |
+| `autostart on all\|USER\|@GROUP...` | Open the panel on interactive SSH logins for everyone or these users and groups: /etc/ctrlpanel/autostart.conf and a hook for sh and bash (/etc/profile.d), zsh (a marked block in /etc/zsh/zprofile where it doesn't read /etc/profile) and fish (/etc/fish/conf.d). Never for `ssh host command`, scp, sftp or rsync; quitting leaves the shell | `--yes`, `--dry-run` | yes |
+| `autostart off` | Stop opening it: the hooks and the configuration go | `--yes`, `--dry-run` | yes |
+| `autostart me on\|off` | For your own account: `off` creates ~/.config/ctrlpanel/no-autostart, `on` removes it | | no |
+| `autostart allowed [USER]` | Exit 0 if the panel opens for USER (default: you); what the hook asks | | no |
 | `troubleshoot [SECONDS]` | What is wrong right now, worst first (errors, then saturation, then utilization), each with why and where to look next, and the USE grid, from a SECONDS-long sample (default 3); exits 2 on a critical finding | `--json` | to read every process and the kernel log |
 | `troubleshoot history [DAY]` | Performance history from sysstat (sar): a day's samples (CPU, I/O wait, memory in use, swapping, load, blocked tasks, the busiest disk, the network) with peaks and restarts. DAY: the newest (default), `today`, `yesterday`, `-N` days back or `YYYY-MM-DD`; `--json` for the status and the day |
 | `troubleshoot history days` | The days recorded, with their files and sizes |
