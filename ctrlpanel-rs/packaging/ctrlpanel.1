@@ -370,7 +370,7 @@ are left without a configuration of their own.
 Make a bridge of the members with the host's usual tool, with STP off (the kernel's default:
 a bridge for VMs or containers forwards at once): a NetworkManager bridge profile and a port
 profile for each member, a netplan bridges definition, a systemd\-networkd .netdev with a
-.network for the bridge and for each member, or an interfaces stanza with bridge ports
+\&.network for the bridge and for each member, or an interfaces stanza with bridge ports
 (bridge\-utils' hooks on ifupdown). The members lose their own addresses; none makes a
 bridge without an address, for VMs and containers, and with no members. The change has the
 keep timer, like every interface change.

@@ -218,11 +218,23 @@ fi
 [ $dry = 1 ] && { say "dry run: nothing was changed"; exit 0; }
 # the hints say sudo only to someone who isn't root already
 s=""; [ "$(id -u)" = 0 ] || s="sudo "
+# an upgrade is this line again with the options that put this install where it is: without
+# them it would land in /usr/local, or clone a second copy into the default directory
+again=""
+[ $user = 0 ] || again=" --user"
+if [ "$dir" != "$HOME/AIP-LinuxControlPanel" ]; then
+    case $dir in *[!A-Za-z0-9_./~+-]*) again="$again --dir '$dir'" ;; *) again="$again --dir $dir" ;; esac
+fi
+if [ -n "$again" ]; then up="upgrade later by running the install line again as ... | sh -s --$again"
+else up="upgrade later by running the install line again"
+fi
 say "installed: $("$bin" --version 2>/dev/null || echo "$bin")"
 if [ $user = 1 ]; then
     say "run it with: $bin   (read-only without root; ${s:-as root: }$bin to make changes)"
-    say "upgrade later by running this again; remove with: sh $src/packaging/install.sh --user --uninstall"
+    say "$up"
+    say "remove with: sh $src/packaging/install.sh --user --uninstall"
 else
     say "run it with: ${s}ctrlpanel   (or ctrlpanel audit for a read-only audit)"
-    say "upgrade later by running this again; remove with: ${s}sh $src/packaging/install.sh --uninstall"
+    say "$up"
+    say "remove with: ${s}sh $src/packaging/install.sh --uninstall"
 fi

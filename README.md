@@ -56,10 +56,26 @@ shell completions:
 ```
 
 Then `sudo ctrlpanel`. Run the line as your normal user: it uses `sudo` only to install
-packages and the result (as root it needs none). Running it again upgrades. Options go after
-`sh -s --`, as in `... | sh -s -- --user`: `--user` installs under `~/.local`, `--ref TAG`
-builds a branch or tag, `--dir DIR` picks where the clone goes, `--dry-run` says what it would
-do and changes nothing.
+packages and the result (as root it needs none). Options go after `sh -s --`, as in
+`... | sh -s -- --user`: `--user` installs under `~/.local`, `--ref TAG` builds a branch or tag,
+`--dir DIR` picks where the clone goes, `--dry-run` says what it would do and changes nothing.
+
+**Upgrade** an installed ctrlpanel with the same line. It finds the clone in
+`~/AIP-LinuxControlPanel`, fetches the newest `main`, rebuilds, and replaces the binary, man
+page and completions; install.sh says "upgraded A -> B" ("reinstalled" when the version number
+hasn't moved). The change history in `/var/lib/ctrlpanel` stays, and a panel that is running
+keeps working while it is replaced:
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
+```
+
+Give it the options the install had, or the upgrade goes somewhere else: `| sh -s -- --user`
+for a `~/.local` install (otherwise a second copy lands in `/usr/local` and the old one in
+`~/.local/bin` may still come first on `PATH`), and `--dir DIR` for a clone that isn't in
+`~/AIP-LinuxControlPanel`, such as one made by hand in
+[Install step by step](#install-step-by-step). The install prints the exact options to repeat
+at its end. `ctrlpanel --version` shows what is now installed.
 
 To read the script before it runs:
 

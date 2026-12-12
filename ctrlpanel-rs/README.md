@@ -37,6 +37,17 @@ Options go after `sh -s --` (`--user`, `--ref TAG`, `--dir DIR`, `--dry-run`); t
 [packaging/bootstrap.sh](packaging/bootstrap.sh); the manual steps are in
 [Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
 
+**Upgrade** an installed ctrlpanel with the same line: it updates the clone in
+`~/AIP-LinuxControlPanel` to the newest `main`, rebuilds and replaces the binary, man page and
+completions (install.sh says "upgraded A -> B"; the change history stays):
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
+```
+
+Repeat the install's options: `| sh -s -- --user` for a `~/.local` install, `--dir DIR` for a
+clone somewhere else. The install prints them at its end.
+
 ## Sections
 
 | Key | Section | What you see | What you can do |
