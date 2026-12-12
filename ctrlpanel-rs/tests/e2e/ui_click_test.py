@@ -196,6 +196,14 @@ for sec in SECTIONS:
                 while i >= 0:
                     controls.append((line[i : i + 24].split("  ")[0], "", i, bar_y))
                     i = line.find(mark, i + 1)
+        # a section's pages: tabs on the "Show" row of the bar, the ones not shown on the
+        # selection shade (the one shown, filled in the section's colour, is where we are)
+        show_y = find_row("Show   ", 23)
+        if show_y is not None:
+            for x, t in runs(show_y, SEL):
+                if x >= 23 and t:
+                    k = t.split()[0]
+                    controls.append((f"tab {t}", k if len(k) == 1 else "", x, show_y))
         # hint bar keys: the key caps of the padded key bar (accent; ? and q muted), on the row
         # that ends with "q quit"
         # (the bar's rows: below the status box, one or two of them)
