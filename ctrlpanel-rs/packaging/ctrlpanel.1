@@ -1032,6 +1032,94 @@ off by renaming it to
 rollback renames it back.
 Programs already running keep what they loaded.
 .TP
+.BR controls " [" list "] [" \-\-json ]
+Security controls, one line each: auditd, AppArmor, SELinux, fail2ban and AIDE, whether each is
+installed and doing its job, its rules in a few words, and whether it starts at boot. In the
+panel: Security \(fc Controls, where Enter on a control that isn't installed offers its
+installation, and on one that is opens its page (AppArmor and SELinux open Access control).
+.TP
+.BI "controls install " TOOL
+Install a control: \fBauditd\fP (and start it), \fBapparmor\fP (the tools that load the
+profiles, and the service that loads them at boot), \fBfail2ban\fP (with the sshd jail on,
+reading the journal where there is no auth log; on the RHEL family it comes from EPEL), or
+\fBaide\fP (its first database built and a daily check scheduled).
+.TP
+.BR "controls auditd" " [" rules | files | samples ]
+The kernel's audit status and the loaded rules with what each records, the files in
+.IR /etc/audit/rules.d ,
+or the sample rule sets audit-userspace ships (in
+.IR /usr/share/audit-rules ,
+.I /usr/share/audit/sample-rules
+or
+.IR /usr/share/doc/auditd/examples/rules ).
+.TP
+.BI "controls auditd add " SAMPLE...
+Copy sample rule files into rules.d and load the rules with augenrules; refused while the rules
+are locked (-e 2). A rollback removes them and loads the rules again.
+.TP
+.B controls auditd get\-samples
+Where dpkg leaves /usr/share/doc out (minimized images), bring auditd's sample rule sets back: a
+path\-include in
+.I /etc/dpkg/dpkg.cfg.d/zz\-ctrlpanel\-audit\-samples
+(it sorts after the exclude it overrides) and auditd reinstalled.
+.TP
+.B controls auditd stig
+Add the STIG set the samples' README names: 10\-base\-config, 30\-stig, 31\-privileged and
+99\-finalize.
+.TP
+.BI "controls auditd remove " FILE
+Take a file out of rules.d and load the rest.
+.TP
+.BR "controls fail2ban" " [" jails ]
+The jails that run, with the addresses each bans now and has banned, and the jails the
+configuration has that are off.
+.TP
+.BR "controls fail2ban on" | off " \fIJAIL\fP"
+Turn a jail on or off with
+.IR /etc/fail2ban/jail.d/60\-ctrlpanel\-JAIL.local ,
+read after every other file; the configuration is tested (fail2ban\-client \-t) before fail2ban
+reloads, and a jail turned on must then run.
+.TP
+.BI "controls fail2ban unban " "JAIL IP"
+Let an address in again (a rollback bans it again).
+.TP
+.BR "controls aide" " [" rules ]
+AIDE's database, what checks against it on a schedule, and what it watches (its selection lines).
+.TP
+.B controls aide check
+Run aide \-\-check now and list what was added, removed and changed; exit 2 when anything was.
+.TP
+.B controls aide update
+Accept the system as it is as AIDE's new baseline: a new database replaces the old one, which is
+kept so a rollback puts it back.
+.BR autostart " [" status "] [" \-\-json ]
+Whether the panel opens when someone logs in over SSH, and for whom, with the hooks in place.
+.TP
+.BR "autostart on all" | \fIUSER\fP | @\fIGROUP\fP...
+Open the panel on interactive SSH logins, for everyone or for these users and members of these
+groups (kept in
+.IR /etc/ctrlpanel/autostart.conf ).
+A login shell reads the hook
+.I /etc/profile.d/zz\-ctrlpanel\-autostart.sh
+(bash, sh, and zsh where its zprofile reads /etc/profile), a marked block in
+.I /etc/zsh/zprofile
+where it doesn't (Debian, Ubuntu), and
+.I /etc/fish/conf.d/zz\-ctrlpanel\-autostart.fish
+for fish. The hook runs the panel only when sshd allocated a terminal (SSH_TTY), standard input
+and output are terminals and the shell is interactive: never for \fBssh host command\fP, scp,
+sftp or rsync, nor inside the panel itself. Quitting the panel leaves the shell.
+.TP
+.B autostart off
+Stop opening the panel on SSH logins: the hooks and the configuration go.
+.TP
+.BR "autostart me on" | off
+For your own account only, without root: \fBoff\fP creates
+.I ~/.config/ctrlpanel/no\-autostart
+and the panel no longer opens for you; \fBon\fP removes it.
+.TP
+.BR "autostart allowed" " [\fIUSER\fP]"
+Exit 0 if the panel opens for USER (default: you), 1 if not; what the hook asks.
+.TP
 .BR troubleshoot " [\fISECONDS\fP] [" \-\-json ]
 What is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups,
 oopses, memory errors, failed units, full or remounted read-only file systems), then saturation
@@ -1279,7 +1367,7 @@ and again fits them to the screen; remembered.
 A click on a file the status line names opens it (a Markdown file, such as a saved report,
 formatted); a click elsewhere on it copies the message.
 .B T
-switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura); in Settings the theme can also be Auto, a day and a night theme by the clock.
+switches the colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora, Terminal); in Settings the theme can also be Auto, a day and a night theme by the clock.
 .B F12
 opens the terminal panel: a shell (
 .BR $SHELL ,
@@ -1550,7 +1638,7 @@ stops the small animations (the tab underline's slide, easing gauges, the flash 
 status message).
 .TP
 .B CTRLPANEL_THEME
-The panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper or Sakura; otherwise the one
+The panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora or Terminal; otherwise the one
 saved in Settings.
 .TP
 .B TERM

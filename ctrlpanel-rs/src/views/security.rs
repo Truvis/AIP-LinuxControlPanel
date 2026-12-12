@@ -55,6 +55,10 @@ pub struct Security {
     mac: crate::views::mac::MacView,
     /// The Access control tab is shown.
     mac_mode: bool,
+    /// The Controls tab (auditd, AppArmor, SELinux, fail2ban, AIDE).
+    controls: crate::views::controls::ControlsView,
+    /// The Controls tab is shown.
+    controls_mode: bool,
 }
 
 impl Security {
@@ -77,6 +81,8 @@ impl Security {
             cert_mode: false,
             mac: crate::views::mac::MacView::new(sh.distro.family),
             mac_mode: false,
+            controls: crate::views::controls::ControlsView::new(sh.distro.family),
+            controls_mode: false,
         }
     }
 
@@ -250,12 +256,15 @@ impl View for Security {
     fn poll(&mut self, sh: &Shared) {
         self.certs.poll();
         self.mac.poll();
+        self.controls.poll();
         if let Some(f) = self.loader.poll() {
             self.findings = f;
             self.audited = Some(crate::util::iso_utc(crate::util::now_epoch()).replace('T', " "));
             self.picked.retain(|id| {
                 self.catalog.iter().zip(&self.findings).any(|(c, f)| c.id == *id && fixable(c, f))
             });
+            // the Controls tab shows how the checks about each control stand
+            self.controls.set_checks(self.catalog.iter().zip(&self.findings).map(|(c, f)| (c.id.to_string(), f.status)).collect());
             let mut s = sh.summary.borrow_mut();
             s.score = security::score(&self.catalog, &self.findings);
             s.failing = self.findings.iter().filter(|f| f.status == Status::Fail).count();
@@ -273,6 +282,10 @@ impl View for Security {
         }
         if self.mac_mode {
             self.mac.draw(f, area);
+            return;
+        }
+        if self.controls_mode {
+            self.controls.draw(f, area);
             return;
         }
         f.render_widget(Paragraph::new(self.summary_line()), top);
@@ -309,6 +322,9 @@ impl View for Security {
         }
         if self.mac_mode {
             return self.mac.key(k);
+        }
+        if self.controls_mode {
+            return self.controls.key(k);
         }
         if self.history_mode {
             if self.htable.nav(k.code) {
@@ -423,6 +439,9 @@ impl View for Security {
         if self.mac_mode {
             self.mac.activate();
         }
+        if self.controls_mode {
+            self.controls.activate();
+        }
         self.picked.clear();
         self.activate(sh);
     }
@@ -435,6 +454,9 @@ impl View for Security {
         if self.mac_mode {
             return self.mac.hints();
         }
+        if self.controls_mode {
+            return self.controls.hints();
+        }
         if self.history_mode {
             vec![("Enter", "roll back")]
         } else {
@@ -445,6 +467,9 @@ impl View for Security {
     /// Access control: its forms (the SELinux mode, a port label, a file context, a new AppArmor
     /// profile, the LSM order...).
     fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        if tag.starts_with("f2b-") {
+            return self.controls.form(tag, &values);
+        }
         self.mac.form(tag, &values)
     }
 
@@ -461,12 +486,14 @@ impl View for Security {
 
     /// The checks, and the change history (z also switches).
     fn tabs(&self) -> &'static [&'static str] {
-        &["Checks", "Change history", "Certificates", "Access control"]
+        &["Checks", "Change history", "Certificates", "Access control", "Controls"]
     }
 
     /// The tab shown.
     fn tab(&self) -> usize {
-        if self.mac_mode {
+        if self.controls_mode {
+            4
+        } else if self.mac_mode {
             3
         } else if self.cert_mode {
             2
@@ -480,6 +507,12 @@ impl View for Security {
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.cert_mode = i == 2;
         self.mac_mode = i == 3;
+        self.controls_mode = i == 4;
+        if i == 4 {
+            self.history_mode = false;
+            self.controls.activate();
+            return Act::None;
+        }
         if i == 3 {
             self.history_mode = false;
             self.mac.activate();
@@ -511,6 +544,9 @@ impl View for Security {
         if self.mac_mode {
             return self.mac.chips();
         }
+        if self.controls_mode {
+            return self.controls.chips();
+        }
         if self.history_mode || self.cert_mode { Vec::new() } else { vec![Chip::new("Problems only", KeyCode::Char('o'), self.only_problems)] }
     }
 
@@ -518,6 +554,8 @@ impl View for Security {
     fn table(&mut self) -> Option<&mut TableView> {
         if self.mac_mode {
             Some(self.mac.table_mut())
+        } else if self.controls_mode {
+            Some(self.controls.table_mut())
         } else if self.cert_mode {
             Some(&mut self.certs.table)
         } else if self.history_mode {

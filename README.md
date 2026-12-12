@@ -125,6 +125,20 @@ That installs `/usr/local/bin/ctrlpanel`, the man page and bash/zsh/fish complet
 root, `sh packaging/install.sh --user --bin target/release/ctrlpanel` installs under `~/.local`
 instead (the panel is then read-only until run with sudo).
 
+**Without root** the panel opens read-only: what a normal account can read is shown, and what it
+can't says so ("root needed: it is another user's process", "unknown without root") rather than
+an error number or an empty list. Anything that changes the system opens a Root needed box, as
+does a click on the read-only label in the header:
+- `y` restarts the panel as root with sudo, or doas, which asks for the password in the
+  terminal;
+- if it refuses (a wrong password, an account it doesn't allow), the read-only panel comes back
+  and says why;
+- where the session has no terminal of its own (started by `su -c` or `setsid`), sudo can't ask
+  for a password: the box says so, and `y` works only where none is needed;
+- with neither installed, the box says to log in as root.
+
+Every section and tab has been opened as a normal user with no screen showing a raw error.
+
 **Other hosts:** build once and push the binary with `install.sh`, which needs nothing else from
 the tree. The binary needs the target's glibc to be the build machine's or newer, so build on
 the oldest distribution you run (or use `sh packaging/release.sh` for a glibc 2.17 build, see
@@ -219,7 +233,7 @@ toggles, the hint bar's keys and every dialog button.
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it) |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; unban an address; edit or add a limits or profile.d file |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key | refresh, upgrade, security-only upgrade, install, remove, hold a package at its version, turn a repository on or off |
-| 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode |
+| 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, its state and rules | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode; install a control, add audit sample rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices); for each module, what uses it (a reference, a module that needs it, a device it drives, a mounted file system) and an Idle group of modules nothing uses | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
 | + | Tuning | 84 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
@@ -228,8 +242,11 @@ toggles, the hint bar's keys and every dialog button.
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
 The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying uses the terminal's
-clipboard, also over SSH). Twenty colour themes, picked from a drop-down list in Settings, two of them with
-drawn neon and starship-console backgrounds and three light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock.
+clipboard, also over SSH). Thirty colour themes, picked from a drop-down list in Settings, two of them with
+drawn neon and starship-console backgrounds and seven light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock. Two are colour-safe:
+good, caution and bad stay apart for protanopia, deuteranopia and tritanopia (a test simulates
+each with Machado, Oliveira and Fernandes's 2009 model). Terminal uses the terminal's own
+sixteen colours, so the panel follows its scheme and works where 24-bit colour doesn't.
 
 **Reports.** `ctrlpanel report` (or Report in the header) writes a Markdown snapshot of the
 machine for an audit trail, a ticket or a change review. The header identifies the machine as an
@@ -261,6 +278,43 @@ matches it (`rpm -V`, `dpkg --verify`, `pacman -Qkk`), open files, the memory ma
 environment it started with (values only for variables such as `LD_PRELOAD` that change what it
 loads; a program that wrote its title over that area, as sshd does, is said to have) and its raw
 /proc files.
+
+**Security controls, installed or not.** Security › Controls has a row for each of auditd,
+AppArmor, SELinux, fail2ban and AIDE: whether it is installed and doing its job, its rules in a
+few words, whether it starts at boot, and how the hardening checks about it stand. A control
+that isn't installed offers its installation as the usual preview. One that is opens its page
+(AppArmor and SELinux open Access control):
+- **auditd**: the kernel's audit status, the loaded rules with what each records, the files in
+  /etc/audit/rules.d, and the sample rule sets audit-userspace ships, each with its header. Any
+  of them can be added and loaded with augenrules, or the STIG set added in one go
+  (10-base-config, 30-stig, 31-privileged, 99-finalize, as the samples' README gives it).
+  Nothing is written while the rules are locked (-e 2), since augenrules itself would report
+  success. A `-a task,never` rule, which Fedora ships in rules.d and which stops every
+  system-call rule from recording, is pointed out. Where a minimized image keeps
+  /usr/share/doc out, the samples are brought back with a dpkg path-include.
+- **fail2ban**: the jails with the addresses each bans; a jail turned on or off with a file of
+  the panel's in jail.d, tested by `fail2ban-client -t` before fail2ban reloads; an address
+  unbanned. Installing it turns the sshd jail on, reading the journal where there is no auth log
+  (Debian 12 without rsyslog, the case of Debian bug #1037437). On the RHEL family it comes from
+  EPEL, and the panel says so.
+- **AIDE**: the database, the scheduled check and what it watches. A check runs in the
+  background and lists what was added, removed and changed. The database can be updated to
+  the system as it is, with the old one kept so a rollback puts it back.
+
+`ctrlpanel controls` does the same from the command line.
+
+**Open on SSH login.** Settings (or `ctrlpanel autostart on all`, or `on alice @wheel`) makes the
+panel open when someone logs in over SSH: everyone, or the users and groups named. It opens only
+for an interactive login with a terminal of at least 60x17, so `ssh host command`, `ssh -t host
+command`, scp, sftp, rsync and scripts that ask for a terminal with no size get the plain shell.
+Quitting the panel leaves the person at their shell. Each shell gets a hook it reads at login:
+- sh and bash: /etc/profile.d;
+- zsh: the same where its zprofile reads /etc/profile (the RHEL family, Arch), and a marked
+  block in /etc/zsh/zprofile where it doesn't (Debian, Ubuntu);
+- fish: /etc/fish/conf.d.
+
+Anyone can opt out for themselves without root (`ctrlpanel autostart me off`). Tested over real
+SSH logins with bash, zsh and fish on Ubuntu 24.04, Debian 12, AlmaLinux 9, Fedora 44 and Arch.
 
 **Firewall, whatever runs it.** Having `nft` or `iptables` installed isn't a firewall: Debian and
 Ubuntu install nftables with its service off (Debian's default `/etc/nftables.conf` accepts
@@ -609,7 +663,14 @@ systemd-nspawn, with demo entries created for the capture). The full sets are in
 The first eight themes (Settings, `,`, or `T` to cycle; Neon and Starship came later), each with a process's details open. Captured
 with `--dry-run` in a pseudo-terminal rather than the test containers.
 
-![Eight of the twenty colour themes](ctrlpanel-rs/screenshots/themes.png)
+![Eight of the thirty colour themes](ctrlpanel-rs/screenshots/themes.png)
+
+The ten newest, on the Dashboard: Colour-safe and Colour-safe light (Okabe and Ito's hues,
+checked against simulated colour blindness), Midnight (pure black for OLED screens), High
+contrast light (7:1 for every colour), Desert, Arctic, Copper, Royal, Aurora and Terminal (the
+terminal's own palette).
+
+![The ten newest colour themes](ctrlpanel-rs/screenshots/themes-new.png)
 
 ### Going deep into a running process
 
@@ -692,6 +753,10 @@ account.
 ### Changing it safely
 
 <table>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/32-security-controls.png" alt="Security controls"><br><b>Security controls.</b> auditd, AppArmor, SELinux, fail2ban and AIDE: installed or not, their state and rules (Fedora 44: its default rules turn system-call auditing off, and the panel says so).</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/32b-security-controls-auditd.png" alt="auditd sample rule sets"><br><b>auditd's sample rule sets.</b> Each with its header; <code>a</code> adds one, <code>S</code> the STIG set, loaded with augenrules.</td>
+</tr>
 <tr>
 <td width="50%"><img src="ctrlpanel-rs/screenshots/19-security-check.png" alt="Check detail"><br><b>Check detail.</b> Evidence, why it matters, the fix, and CIS/STIG references.</td>
 <td width="50%"><img src="ctrlpanel-rs/screenshots/21-bulk-preview.png" alt="Bulk fix preview"><br><b>Bulk fix preview.</b> A reviewed selection of low-risk fixes merged into one plan.</td>

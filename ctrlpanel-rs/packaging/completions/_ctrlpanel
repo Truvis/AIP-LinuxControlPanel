@@ -7,6 +7,12 @@
 # `print -l $fpath`). Then run compinit again, or start a new shell.
 # `ctrlpanel completions zsh` prints this file.
 
+# ctrlpanel's own output, quietly: nothing when it fails (no root, no systemd). The lists of
+# apps, their files and kernel modules below read it.
+_ctrlpanel_run() {
+  _call_program ctrlpanel ctrlpanel "$@" 2>/dev/null
+}
+
 # ctrlpanel's own listings, quietly: nothing when they fail (no root, no systemd).
 # Ids printed as "  id X" lines, up to a section header that starts with $1 (if given).
 # _call_program runs the command through the "command" style for its tag, if one is set, so a
@@ -176,6 +182,8 @@ _ctrlpanel() {
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
         'troubleshoot:what is wrong right now, worst first'
+        'controls:security controls: auditd, AppArmor, SELinux, fail2ban, AIDE'
+        'autostart:open the panel on SSH logins, for everyone or chosen users and groups'
         'scan:rootkit scan (deep: every PID and port, packages verified)'
         'modules:kernel modules: settings, problems, what could load'
         'completions:print a shell completion script'
@@ -224,9 +232,7 @@ _ctrlpanel() {
         manpage) ret=0 ;;
         startup) _ctrlpanel_startup && ret=0 ;;
         apps)
-          # CURRENT 3 is the word after the subcommand. _ctrlpanel_run is defined only in the bash script,
-          # not here, so this list, the file list below and the module list further down fail with
-          # "command not found" and offer nothing.
+          # CURRENT 3 is the word after the subcommand.
           if (( CURRENT == 3 )) && [[ $words[2] == (show|check|edit|reload) ]]; then
             local -a ids=(${(f)"$(_ctrlpanel_run apps | awk '{ print $1 }')"})
             _wanted apps expl 'app' compadd -a ids && ret=0
@@ -316,7 +322,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
             _values 'option' tcp udp any from && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"fail2ban's bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
           fi
           ;;
         net)
@@ -335,6 +341,29 @@ _ctrlpanel() {
             _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces"))' && ret=0
+          fi
+          ;;
+        controls)
+          if (( CURRENT == 4 )); then
+            case $words[3] in
+              install) _values 'control' auditd apparmor fail2ban aide && ret=0 ;;
+              auditd) _values 'auditd' 'rules[the loaded rules]' 'files[the files in rules.d]' 'samples[the sample rule sets]' 'get-samples[bring the samples back where dpkg leaves them out]' 'add[add sample rule files]' 'stig[add the STIG set]' 'remove[remove a rules.d file]' && ret=0 ;;
+              fail2ban) _values 'fail2ban' 'jails[the jails]' 'on[turn a jail on]' 'off[turn a jail off]' 'unban[let an address in again]' && ret=0 ;;
+              aide) _values 'aide' 'rules[what it watches]' 'check[check now]' 'update[accept as the new baseline]' && ret=0 ;;
+            esac
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"every control and its state" install\:"install a control" auditd\:"audit rules and sample rule sets" fail2ban\:"jails and banned addresses" aide\:"file integrity database"))' && ret=0
+          fi
+          ;;
+        autostart)
+          if (( CURRENT == 4 )) && [[ $words[3] == me ]]; then
+            _values 'me' 'on[the panel opens for you again]' 'off[opt yourself out]' && ret=0
+          elif (( CURRENT >= 4 )) && [[ $words[3] == on ]]; then
+            _alternative 'users:user:_users' 'all:all:(all)' && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[3] == allowed ]]; then
+            _users && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"whether it is on, and for whom" on\:"open it on SSH logins" off\:"stop opening it" me\:"opt yourself out or back in" allowed\:"does it open for a user"))' && ret=0
           fi
           ;;
         troubleshoot)

@@ -408,10 +408,12 @@ the About box (with the mark drawn in half-block characters in the theme's colou
 window is tall enough), `q`
 quits. `W` shows every table column at the width of its longest value, nothing cut short (`→` brings in
 the columns past the edge), and again fits them to the screen; remembered. A file the status line names (a report just saved) opens with a click, a Markdown
-file formatted; a click elsewhere on the line copies the message. `T` switches the colour theme, one of twenty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
+file formatted; a click elsewhere on the line copies the message. `T` switches the colour theme, one of thirty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
 Slate, Neon and Starship with drawn backgrounds, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor,
-Graphite, and the light Solar, Paper and Sakura; remembered; every one is held to WCAG contrast
-by a test). In Settings the theme is a drop-down list (a click, space or Alt+Down opens it; ↑ ↓,
+Graphite, Midnight, Copper, Royal, Aurora, the light Solar, Paper, Sakura, High contrast light,
+Desert and Arctic, the colour-safe Colour-safe and Colour-safe light, and Terminal, which uses the
+terminal's own colours; remembered; every RGB one is held to WCAG contrast by a test, and the
+colour-safe ones to simulated colour blindness). In Settings the theme is a drop-down list (a click, space or Alt+Down opens it; ↑ ↓,
 a letter, Enter, Esc), as is every choice with more than six options. In Settings the theme can be
 "Auto (time of day)": a day theme and a night theme with the times each starts (`T` turns Auto off).
 `,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or

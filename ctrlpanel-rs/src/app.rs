@@ -60,6 +60,9 @@ pub struct Shared {
     pub dry_run: bool,
     /// The figures views share.
     pub summary: RefCell<Summary>,
+    /// A message for the status line when the panel opens (why a restart with sudo didn't
+    /// happen).
+    pub notice: Option<String>,
 }
 
 impl Shared {
@@ -412,6 +415,9 @@ const ABOUT_LABEL: &str = " About ";
 const SETTINGS_LABEL: &str = " ⚙ Settings ";
 /// The tag of the Settings form, which the App answers itself.
 const SETTINGS_TAG: &str = "settings";
+
+/// Settings' choices for opening the panel on SSH logins.
+const AUTOSTART_MODES: [&str; 3] = ["off", "everyone", "these users and groups"];
 /// The header's Report label, left of Settings.
 const REPORT_LABEL: &str = " ▤ Report ";
 /// The tag of the Report form, which the App answers itself.
@@ -438,6 +444,75 @@ fn about_lines() -> Vec<Line<'static>> {
         v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
     }
     v
+}
+
+/// `s` broken into lines of at most `width` characters at spaces (a longer word gets a line of
+/// its own).
+fn wrap_words(s: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in s.split_whitespace() {
+        match out.last_mut() {
+            Some(l) if l.chars().count() + 1 + w.chars().count() <= width => {
+                l.push(' ');
+                l.push_str(w);
+            }
+            _ => out.push(w.to_string()),
+        }
+    }
+    out
+}
+
+/// Whether a refusal says it needs root ("needs root", "run ctrlpanel with sudo", "as root").
+pub fn says_root_needed(s: &str) -> bool {
+    let t = s.to_ascii_lowercase();
+    ["need root", "needs root", "with sudo", "as root", "root needed", "root only", "root's only"].iter().any(|w| t.contains(w))
+}
+
+/// The program that can run the panel as root for this person: sudo, else doas; None when
+/// neither is installed.
+pub fn root_helper() -> Option<&'static str> {
+    // asked on every frame while Root needed is open: looked up once
+    static HELPER: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *HELPER.get_or_init(|| ["sudo", "doas"].into_iter().find(|p| crate::util::which(p)))
+}
+
+/// Whether this session has a terminal of its own (/dev/tty), where sudo or doas can ask for a
+/// password. `su -c`, `setsid` and services start programs without one.
+pub fn has_tty() -> bool {
+    static TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TTY.get_or_init(|| std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok())
+}
+
+/// The "Root needed" box: what needs it, and either the restart offer or how to get root.
+fn draw_need_root(f: &mut Frame, area: Rect, what: &str) {
+    let helper = root_helper();
+    // a short reason ("Making changes") or a whole refusal from the section
+    let first = if what.contains(':') || what.contains('(') || what.len() > 40 { what.to_string() } else { format!("{what} needs root.") };
+    let mut text: Vec<Line> = wrap_words(&first, 76).into_iter().map(|l| Line::from(Span::styled(l, fg(FG)))).collect();
+    text.push(Line::from(Span::styled("The panel is read-only for this account.", fg(MUTED))));
+    text.push(Line::from(""));
+    let buttons: Vec<(&str, KeyCode, Color)> = match helper {
+        Some(h) => {
+            if has_tty() {
+                text.push(Line::from(Span::styled(format!("y restarts the panel as root with {h}, which asks for your password here."), fg(FG))));
+                text.push(Line::from(Span::styled("If it refuses (no password, not allowed), you come back read-only.", fg(MUTED))));
+            } else {
+                // su -c, setsid, a service: no terminal for the password prompt
+                for l in wrap_words(&format!("This session has no terminal of its own (started by su -c, setsid or a service), so {h} can't ask for a password: y works only if {h} needs none here."), 76) {
+                    text.push(Line::from(Span::styled(l, fg(FG))));
+                }
+                text.push(Line::from(Span::styled(format!("Otherwise log in over SSH, or run {h} ctrlpanel from a login shell."), fg(MUTED))));
+            }
+            vec![("y  Restart as root", KeyCode::Char('y'), ACCENT), ("n  Stay read-only", KeyCode::Char('n'), MUTED)]
+        }
+        None => {
+            text.push(Line::from(Span::styled("Neither sudo nor doas is installed: log in as root (su -), then run ctrlpanel.", fg(FG))));
+            vec![("OK", KeyCode::Enter, ACCENT)]
+        }
+    };
+    let w = 82u16.min(area.width.saturating_sub(2));
+    let r = area.centered(Constraint::Length(w), Constraint::Length((text.len() as u16 + POPUP_CHROME).min(area.height)));
+    popup(f, r, "Root needed", YELLOW, text, 0, &buttons);
 }
 
 /// The About box, centered: the product, its version and one line on what it is; the
@@ -477,6 +552,12 @@ fn draw_about(f: &mut Frame, area: Rect) {
 
 /// The dialog on top of the screen, if any. It takes every key while it is open.
 enum Dialog {
+    /// Not root, and something needs it: y restarts the panel with sudo (or doas); without either,
+    /// it says how to get root instead.
+    NeedRoot {
+        /// What needs root, as "make changes".
+        what: String,
+    },
     /// A plan's preview, worked out once when the dialog opens; y applies it.
     Confirm {
         /// The plan to apply.
@@ -677,6 +758,8 @@ pub struct App {
     clipboard: String,
     /// The settings while the theme follows the time of day (Settings: Auto).
     auto_theme: Option<Config>,
+    /// The person asked to restart the panel as root: run_tui says so once it has left.
+    restart_sudo: bool,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -691,7 +774,9 @@ extern "C" fn on_term(_: libc::c_int) {
 /// Run the TUI until the person quits, the terminal goes away or SIGTERM arrives.
 /// `ratatui::run` sets the terminal up (raw mode, alternate screen) and restores it on the way
 /// out, after a panic too; mouse capture is added here.
-pub fn run_tui(sh: Shared) -> io::Result<()> {
+/// Run the panel until the person quits. Ok(true): they asked to restart it as root, which the
+/// caller does once the terminal is back to normal.
+pub fn run_tui(sh: Shared) -> io::Result<bool> {
     // SAFETY: sigaction with initialized structs; the handler only stores to an atomic.
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
@@ -717,7 +802,7 @@ pub fn run_tui(sh: Shared) -> io::Result<()> {
         let mut app = App::new(sh);
         let r = app.main_loop(terminal);
         let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
-        r
+        r.map(|()| app.restart_sudo)
     })
 }
 
@@ -733,7 +818,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -779,8 +864,10 @@ impl App {
                 self.views[i].activate(&self.sh);
             }
         }
-        if !self.sh.is_root {
-            self.set_status("read-only: some details and every change need root (sudo ctrlpanel)", Level::Warn);
+        if let Some(n) = self.sh.notice.clone() {
+            self.set_status(n, Level::Warn);
+        } else if !self.sh.is_root {
+            self.set_status("read-only: some details and every change need root (click read-only, top right, to restart with sudo)", Level::Warn);
         } else if let Some(r) = self.sh.engine().history().into_iter().find(|r| r.interrupted.is_some() && r.undoable()) {
             self.set_status(format!("a change was cut off part-way: {} (Security > history: u rolls it back)", r.title), Level::Warn);
         }
@@ -1139,6 +1226,8 @@ impl App {
                 });
                 self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "reading the system; nothing changes" });
             }
+            // a refusal that says root is needed, in a panel without it: the offer to restart as root
+            Act::Status(s, Level::Warn) if !self.sh.is_root && says_root_needed(&s) => self.need_root(&s),
             Act::Status(s, l) => self.set_status(s, l),
             Act::Open(i, t) if i < self.views.len() => {
                 self.side_focus = false;
@@ -1166,7 +1255,7 @@ impl App {
             // them changes between this preview and the y. `origin` remembers who asked.
             Act::Confirm(mut plan) => {
                 if !self.sh.is_root {
-                    self.set_status("read-only: run ctrlpanel with sudo to make changes", Level::Warn);
+                    self.need_root("Making changes");
                     return;
                 }
                 let engine = self.sh.engine();
@@ -1178,7 +1267,7 @@ impl App {
             }
             Act::Rollback(rec) => {
                 if !self.sh.is_root {
-                    self.set_status("read-only: run ctrlpanel with sudo to roll back changes", Level::Warn);
+                    self.need_root("Rolling a change back");
                     return;
                 }
                 let lines = undo_lines(&rec);
@@ -1204,7 +1293,7 @@ impl App {
             // sees a copy (see editor.rs). `existed` tells the view whether it is creating the file.
             Act::Edit { path, initial } => {
                 if !self.sh.is_root {
-                    self.set_status("read-only: run ctrlpanel with sudo to edit files", Level::Warn);
+                    self.need_root("Editing system files");
                     return;
                 }
                 let root = Root::default();
@@ -1805,6 +1894,14 @@ impl App {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'A' | ' ') => {}
                 _ => self.dialog = Some(Dialog::About),
             },
+            Dialog::NeedRoot { what } => match (k.code, root_helper()) {
+                (KeyCode::Char('y') | KeyCode::Enter, Some(_)) => {
+                    self.restart_sudo = true;
+                    self.quit = true;
+                }
+                (KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'), _) | (KeyCode::Enter, None) => self.set_status("read-only: nothing was changed", Level::Info),
+                _ => self.dialog = Some(Dialog::NeedRoot { what }),
+            },
             Dialog::Help { mut pane } => match k.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
                 code => {
@@ -1955,7 +2052,12 @@ impl App {
                         }
                         if tag == SETTINGS_TAG {
                             self.apply_settings(&values);
-                            match values.get(7).map(String::as_str) {
+                            // opening on SSH logins: previewed as a plan when it changes
+                            if let Some(a) = self.autostart_change(values.get(7).map(String::as_str).unwrap_or(""), values.get(8).map(String::as_str).unwrap_or("")) {
+                                self.handle(a);
+                                return;
+                            }
+                            match values.get(9).map(String::as_str) {
                                 Some("export…") => {
                                     self.open_profile_export();
                                     return;
@@ -1967,7 +2069,7 @@ impl App {
                                 _ => {}
                             }
                             // the tools ticked for install: a plan like any other
-                            if values.get(8).is_some_and(|v| v == "yes") {
+                            if values.get(10).is_some_and(|v| v == "yes") {
                                 let a = Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &crate::sys::recommend::missing(self.sh.distro.family)));
                                 self.handle(a);
                             }
@@ -2138,6 +2240,7 @@ impl App {
             }
             Hit::Filter if self.dialog.is_none() && self.views[cur].table().is_some() => self.filtering = true,
             Hit::About if self.dialog.is_none() => self.open_about(),
+            Hit::ReadOnly if self.dialog.is_none() => self.need_root("Changing anything"),
             Hit::Settings if self.dialog.is_none() => self.open_settings(),
             Hit::Report if self.dialog.is_none() => self.open_report(),
             // a file the status line names: open it, a report formatted
@@ -2301,6 +2404,12 @@ impl App {
         self.dialog = Some(Dialog::About);
     }
 
+    /// Not root: say what needs it and offer the restart as root.
+    fn need_root(&mut self, what: &str) {
+        self.origin = self.cur;
+        self.dialog = Some(Dialog::NeedRoot { what: what.into() });
+    }
+
     /// Open Settings: the panel's own defaults, kept for next time. Its form is answered here,
     /// not by a view (the tag "settings").
     fn open_settings(&mut self) {
@@ -2323,6 +2432,15 @@ impl App {
         // the recommended tools that are missing, offered for install on saving
         let missing = crate::sys::recommend::missing(self.sh.distro.family);
         let mut fields = fields;
+        // opening the panel on SSH logins (fields 7 and 8): a change is previewed as a plan
+        let auto = crate::sys::autostart::status(&crate::security::Ctx::system(self.sh.distro.family)).who;
+        let (mode, names) = match &auto {
+            None => (AUTOSTART_MODES[0], String::new()),
+            Some(w) if w.all => (AUTOSTART_MODES[1], String::new()),
+            Some(w) => (AUTOSTART_MODES[2], w.describe()),
+        };
+        fields.push(Field::choice("Open on SSH login", mode, &AUTOSTART_MODES, if self.sh.is_root { "open the panel when someone logs in over SSH (interactive logins only; quitting leaves the shell)" } else { "open the panel when someone logs in over SSH: changing it needs root" }));
+        fields.push(Field { show_if: Some((7, AUTOSTART_MODES[2].into())), ..Field::new("Users and groups", names, "user names and @group names, such as alice bob @wheel") });
         // system profiles: export areas to a file, or load one (each opens its own form)
         fields.push(Field::choice("System profile", "keep as is", &["keep as is", "export…", "load…"], "export chosen areas of this machine's configuration to a file, or load one here: previewed, one change"));
         if !missing.is_empty() {
@@ -2423,6 +2541,27 @@ impl App {
     }
 
     /// Apply and save what the Settings form holds.
+    /// The plan that brings opening on SSH logins to what Settings now says, if that differs
+    /// from how it is.
+    fn autostart_change(&self, mode: &str, names: &str) -> Option<Act> {
+        use crate::sys::autostart;
+        let ctx = crate::security::Ctx::system(self.sh.distro.family);
+        let now = autostart::status(&ctx).who;
+        let want = match mode {
+            m if m == AUTOSTART_MODES[0] => None,
+            m if m == AUTOSTART_MODES[1] => Some(Ok(autostart::Who { all: true, ..Default::default() })),
+            m if m == AUTOSTART_MODES[2] => Some(autostart::parse_who(names)),
+            _ => return None,
+        };
+        match (want, &now) {
+            (None, None) => None,
+            (None, Some(_)) => Some(Act::plan(autostart::off_plan(&ctx))),
+            (Some(Err(e)), _) => Some(Act::warn(format!("Open on SSH login: {e}"))),
+            (Some(Ok(w)), Some(n)) if &w == n => None,
+            (Some(Ok(w)), _) => Some(Act::plan(autostart::on_plan(&ctx, &w))),
+        }
+    }
+
     fn apply_settings(&mut self, values: &[String]) {
         let get = |i: usize| values.get(i).cloned().unwrap_or_default();
         let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4), get(5), get(6)));
@@ -2688,6 +2827,11 @@ impl App {
         hit(Rect { x: r.x, y: r.y, width: rw0.min(r.width), height: 1 }, Hit::Report);
         hit(Rect { x: r.x + rw0 + 1, y: r.y, width: sw.min(r.width.saturating_sub(rw0 + 1)), height: 1 }, Hit::Settings);
         hit(Rect { x: r.x + rw0 + 1 + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(rw0 + sw + 2)), height: 1 }, Hit::About);
+        if !self.sh.is_root {
+            // after Report, Settings, About and the DRY RUN label when there is one
+            let x = rw0 + 1 + sw + 1 + ABOUT_LABEL.chars().count() as u16 + 1 + if self.sh.dry_run { 9 } else { 0 };
+            hit(Rect { x: r.x + x, y: r.y, width: 11u16.min(r.width.saturating_sub(x)), height: 1 }, Hit::ReadOnly);
+        }
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
         f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
     }
@@ -2900,6 +3044,7 @@ impl App {
                 h
             }
             Some(Dialog::About) => vec![("Enter/Esc", "ok")],
+            Some(Dialog::NeedRoot { .. }) => if root_helper().is_some() { vec![("y", "restart as root"), ("n/Esc", "stay read-only")] } else { vec![("Enter/Esc", "ok")] },
             Some(Dialog::Detail { links, file, .. }) => {
                 let mut h = vec![("↑↓", "scroll")];
                 if !links.is_empty() {
@@ -3070,6 +3215,7 @@ impl App {
                 pane.render_bare(f, body);
             }
             Some(Dialog::About) => draw_about(f, area),
+            Some(Dialog::NeedRoot { what }) => draw_need_root(f, area, what),
             Some(Dialog::Editor { path, text, warned, .. }) => {
                 let changed = text.changed();
                 let title = format!("Edit {path}{}", if changed { "  (changed)" } else { "" });
@@ -3869,6 +4015,19 @@ mod tests {
 
     /// Auto theme: the day theme between day and night start, also across midnight; the
     /// settings round-trip through the config file.
+    /// Refusals that say root is needed are recognised; others aren't; long ones wrap.
+    #[test]
+    fn root_needed_refusals() {
+        assert!(says_root_needed("fixes need root, previews too (...): run ctrlpanel with sudo"));
+        assert!(says_root_needed("ctrlpanel sshkey add needs root (try --dry-run to preview)"));
+        assert!(says_root_needed("sssd.conf is root's only: run as root"));
+        assert!(!says_root_needed("nothing to act on: the list is empty"));
+        assert!(!says_root_needed("the rootfs is full"));
+        let w = wrap_words("one two three four five six", 9);
+        assert_eq!(w, vec!["one two", "three", "four five", "six"]);
+        assert!(w.iter().all(|l| l.chars().count() <= 9));
+    }
+
     #[test]
     fn auto_theme_follows_the_clock() {
         let c = Config::parse("theme=auto\nday_theme=Day\nnight_theme=Ocean\nday_start=07:30\nnight_start=19:00\n");
@@ -3898,7 +4057,7 @@ mod tests {
 
     #[test]
     fn start_sections_match_the_section_list() {
-        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default() };
+        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
         let views = crate::views::all(&sh);
         for (name, i) in START_AT {
             assert_eq!(views[i].name(), name);

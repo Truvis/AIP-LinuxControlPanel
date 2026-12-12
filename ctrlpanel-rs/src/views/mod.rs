@@ -33,6 +33,8 @@ mod security;
 mod certs;
 // Security > Access control.
 mod mac;
+// Security > Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each with its rules.
+mod controls;
 // systemd services, timers and sockets
 mod services;
 // everything that starts by itself, and boot settings

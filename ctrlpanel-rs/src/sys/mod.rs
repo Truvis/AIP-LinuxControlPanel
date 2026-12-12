@@ -11,6 +11,7 @@
 
 // Installed server software found from what systemd runs, with its configuration files.
 pub mod apps;
+pub mod autostart;
 // Network interface configuration through whichever tool owns each interface.
 pub mod ifaces;
 // The timer that undoes a change by itself unless it is kept in time.
@@ -34,6 +35,7 @@ pub mod btrfs;
 pub mod kernel;
 // Editing a configuration file the panel shows: write, check, reload.
 pub mod confedit;
+pub mod controls;
 // Hardware health: temperatures (hwmon) and SMART.
 pub mod hw;
 // Signs that a running process hides what it is (rootkit and implant tradecraft).
