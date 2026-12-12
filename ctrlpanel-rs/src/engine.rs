@@ -1018,6 +1018,12 @@ impl Engine {
                     Some(u) => Undo::Run { argv: u.clone() },
                     None => Undo::Irreversible { what: argv.join(" ") },
                 });
+                // systemd 255 (Ubuntu 24.04) prints "Job for autofs.service failed" for
+                // `systemctl enable --now` of a unit with a SysV script and still exits 0: ask
+                // whether what it started failed (the undo above already disables it again)
+                if let Some(failed) = enable_now_units(argv).into_iter().find(|u| run_owned(&["systemctl".to_string(), "is-failed".into(), "--quiet".into(), "--".into(), u.clone()]).ok()) {
+                    return Err(format!("{failed} failed to start (systemctl said so but exited 0): see `systemctl status {failed}`"));
+                }
             }
             // Check, Guard and Verify change nothing, so they leave no undo entry.
             Step::Check { argv } => {
@@ -1038,9 +1044,16 @@ impl Engine {
                     return Err(format!("verification failed: {}", o.reason()));
                 }
                 // The command worked but reports another effective value: an earlier or overriding setting
-                // (for sshd, an Include read first, or a Match block) wins over the one just written.
+                // (for sshd, an Include read first, or a Match block) wins over the one just written, or the
+                // tool said it applied a change it didn't (grubby --set-default exits 0 when grub2-editenv
+                // can't write grubenv, as on Fedora 44 with its root on overlayfs).
                 if !o.out.lines().any(|l| l.trim().eq_ignore_ascii_case(expect)) {
-                    return Err(format!("verification failed: the effective value is not \"{expect}\" (an earlier or overriding setting wins)"));
+                    let got = o.out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("nothing");
+                    return Err(format!(
+                        "verification failed: {} reports \"{}\", not \"{expect}\" (an earlier or overriding setting wins, or the tool didn't apply the change)",
+                        argv.join(" "),
+                        crate::util::sanitize(got)
+                    ));
                 }
             }
             Step::Symlink { path, target } => {
@@ -1564,6 +1577,18 @@ fn two_part_systemctl(argv: &[String]) -> bool {
     argv.first().is_some_and(|a| a == "systemctl" || a.ends_with("/systemctl")) && argv.iter().any(|a| a == "--now") && argv.iter().any(|a| matches!(a.as_str(), "enable" | "disable" | "mask" | "unmask"))
 }
 
+/// The units `systemctl enable --now UNITS` starts (none for any other command): the words after
+/// `enable` that aren't options.
+fn enable_now_units(argv: &[String]) -> Vec<String> {
+    if !argv.first().is_some_and(|a| a == "systemctl" || a.ends_with("/systemctl")) || !argv.iter().any(|a| a == "--now") {
+        return Vec::new();
+    }
+    match argv.iter().position(|a| a == "enable") {
+        Some(i) => argv[i + 1..].iter().filter(|a| !a.starts_with('-')).cloned().collect(),
+        None => Vec::new(),
+    }
+}
+
 /// `systemctl reset-failed -- UNITS` for a systemctl command that starts units (start, restart,
 /// `enable --now`), or None for anything else.
 fn start_reset(argv: &[String]) -> Option<Vec<String>> {
@@ -1581,6 +1606,17 @@ fn start_reset(argv: &[String]) -> Option<Vec<String>> {
 /// are real; the commands they run are harmless ones (true, false, grep, sleep).
 #[cfg(test)]
 mod tests {
+    /// The units `enable --now` starts, and nothing for other commands.
+    #[test]
+    fn enable_now_unit_names() {
+        let v = |a: &[&str]| enable_now_units(&owned(a));
+        assert_eq!(v(&["systemctl", "enable", "--now", "autofs"]), ["autofs"]);
+        assert_eq!(v(&["systemctl", "--now", "enable", "-q", "a.timer", "b.timer"]), ["a.timer", "b.timer"]);
+        assert!(v(&["systemctl", "enable", "autofs"]).is_empty(), "enable alone starts nothing");
+        assert!(v(&["systemctl", "disable", "--now", "autofs"]).is_empty());
+        assert!(v(&["mount", "enable", "--now"]).is_empty());
+    }
+
     use super::*;
 
     /// A fresh, empty directory to use as the managed system, unique to this test and process.

@@ -735,6 +735,10 @@ pub struct Lsm {
     pub active: Vec<String>,
     /// The built-in order (CONFIG_LSM), empty when the kernel's config isn't readable.
     pub default: Vec<String>,
+    /// Every LSM built into the kernel: the default order's, the active ones, and those its
+    /// config builds in without enabling by default (Ubuntu builds in bpf, selinux, smack and
+    /// tomoyo; lsm= can turn them on).
+    pub builtin: Vec<String>,
     /// The lsm= the kernel booted with, if any.
     pub cmdline: String,
 }
@@ -751,8 +755,34 @@ pub fn read_lsm(root: &crate::fsys::Root) -> Lsm {
     let config = root.read_string(&format!("/boot/config-{release}")).unwrap_or_default();
     let default = config.lines().find_map(|l| l.strip_prefix("CONFIG_LSM=")).map(|v| list(v.trim_matches('"'))).unwrap_or_default();
     let cmdline = root.read_string("/proc/cmdline").unwrap_or_default().split_whitespace().find_map(|t| t.strip_prefix("lsm=")).unwrap_or("").to_string();
-    Lsm { active: list(&root.read_string("/sys/kernel/security/lsm").unwrap_or_default()), default, cmdline }
+    let active = list(&root.read_string("/sys/kernel/security/lsm").unwrap_or_default());
+    let mut builtin: Vec<String> = default.iter().chain(&active).cloned().collect();
+    for (name, opt) in LSM_CONFIG {
+        if config.lines().any(|l| l.strip_prefix(opt).is_some_and(|v| v == "=y")) {
+            builtin.push(name.to_string());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    builtin.retain(|n| n != "capability" && seen.insert(n.clone()));
+    Lsm { active, default, builtin, cmdline }
 }
+
+/// The LSMs a kernel config option builds in (security/*/Kconfig; DEFINE_LSM names them). ima,
+/// evm and integrity are left to the default order and the active list: their names changed in
+/// 6.9, when ima and evm became LSMs of their own.
+const LSM_CONFIG: [(&str, &str); 11] = [
+    ("selinux", "CONFIG_SECURITY_SELINUX"),
+    ("apparmor", "CONFIG_SECURITY_APPARMOR"),
+    ("smack", "CONFIG_SECURITY_SMACK"),
+    ("tomoyo", "CONFIG_SECURITY_TOMOYO"),
+    ("yama", "CONFIG_SECURITY_YAMA"),
+    ("loadpin", "CONFIG_SECURITY_LOADPIN"),
+    ("safesetid", "CONFIG_SECURITY_SAFESETID"),
+    ("lockdown", "CONFIG_SECURITY_LOCKDOWN_LSM"),
+    ("landlock", "CONFIG_SECURITY_LANDLOCK"),
+    ("bpf", "CONFIG_BPF_LSM"),
+    ("ipe", "CONFIG_SECURITY_IPE"),
+];
 
 /// Check a new LSM order for `lsm=`: known names only (the built-in list's and the active
 /// ones), capability left out (it is always first), and the major LSM in use kept: leaving it
@@ -762,7 +792,7 @@ pub fn check_lsm_order(l: &Lsm, order: &str) -> Result<String, String> {
     if names.is_empty() {
         return Err("Order: a comma-separated list such as landlock,lockdown,yama,integrity,apparmor,bpf".into());
     }
-    let known: Vec<&str> = l.default.iter().chain(&l.active).map(String::as_str).collect();
+    let known: Vec<&str> = l.default.iter().chain(&l.active).chain(&l.builtin).map(String::as_str).collect();
     if let Some(bad) = names.iter().find(|n| !known.contains(n)) {
         return Err(format!("{bad} isn't an LSM this kernel has (it has: {})", { let mut k = known.clone(); k.sort(); k.dedup(); k.join(", ") }));
     }
@@ -949,7 +979,7 @@ mod tests {
     /// stay the first major one.
     #[test]
     fn lsm_orders() {
-        let deb = Lsm { active: "lockdown,capability,landlock,yama,apparmor,tomoyo,bpf".split(',').map(str::to_string).collect(), default: "landlock,lockdown,yama,loadpin,safesetid,integrity,apparmor,selinux,smack,tomoyo,bpf".split(',').map(str::to_string).collect(), cmdline: String::new() };
+        let deb = Lsm { active: "lockdown,capability,landlock,yama,apparmor,tomoyo,bpf".split(',').map(str::to_string).collect(), default: "landlock,lockdown,yama,loadpin,safesetid,integrity,apparmor,selinux,smack,tomoyo,bpf".split(',').map(str::to_string).collect(), builtin: vec![], cmdline: String::new() };
         assert_eq!(check_lsm_order(&deb, "landlock,lockdown,yama,apparmor,bpf").unwrap(), "landlock,lockdown,yama,apparmor,bpf");
         assert_eq!(check_lsm_order(&deb, "capability, yama ,apparmor").unwrap(), "yama,apparmor", "capability is always first: left out");
         assert!(check_lsm_order(&deb, "landlock,yama,bpf").unwrap_err().contains("leaves out apparmor"));
@@ -957,8 +987,23 @@ mod tests {
         assert!(check_lsm_order(&deb, "apparmor,nosuch").unwrap_err().contains("isn't an LSM this kernel has"));
         assert!(check_lsm_order(&deb, "apparmor,apparmor").unwrap_err().contains("twice"));
         assert!(check_lsm_order(&deb, " , ").is_err());
-        let fed = Lsm { active: "lockdown,capability,yama,selinux,bpf,landlock,ipe,ima,evm".split(',').map(str::to_string).collect(), default: vec![], cmdline: String::new() };
+        let fed = Lsm { active: "lockdown,capability,yama,selinux,bpf,landlock,ipe,ima,evm".split(',').map(str::to_string).collect(), default: vec![], builtin: vec![], cmdline: String::new() };
         assert!(check_lsm_order(&fed, "lockdown,yama,selinux,bpf,landlock,ipe,ima,evm").is_ok(), "without CONFIG_LSM, the active names are known");
         assert!(check_lsm_order(&fed, "lockdown,yama,bpf").unwrap_err().contains("selinux"));
+        // Ubuntu 24.04: CONFIG_LSM leaves out bpf, which the kernel builds in all the same
+        let dir = std::env::temp_dir().join(format!("cp-lsm-{}", std::process::id()));
+        let root = crate::fsys::Root(dir.clone());
+        for (p, c) in [
+            ("/proc/sys/kernel/osrelease", "6.8.0-147-generic\n"),
+            ("/boot/config-6.8.0-147-generic", "CONFIG_SECURITY_SELINUX=y\nCONFIG_SECURITY_TOMOYO=y\nCONFIG_BPF_LSM=y\n# CONFIG_SECURITY_LOADPIN is not set\nCONFIG_SECURITY_APPARMOR=y\nCONFIG_LSM=\"landlock,lockdown,yama,integrity,apparmor\"\n"),
+            ("/sys/kernel/security/lsm", "lockdown,capability,landlock,yama,apparmor,ima,evm"),
+            ("/proc/cmdline", "BOOT_IMAGE=/vmlinuz root=/dev/vda1 ro\n"),
+        ] {
+            root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
+        }
+        let u = read_lsm(&root);
+        assert!(u.builtin.contains(&"bpf".to_string()) && u.builtin.contains(&"tomoyo".to_string()) && !u.builtin.contains(&"loadpin".to_string()) && !u.builtin.contains(&"capability".to_string()), "{:?}", u.builtin);
+        assert_eq!(check_lsm_order(&u, "landlock,lockdown,yama,apparmor,bpf").unwrap(), "landlock,lockdown,yama,apparmor,bpf");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

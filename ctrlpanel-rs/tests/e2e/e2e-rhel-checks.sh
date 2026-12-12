@@ -39,17 +39,29 @@ if [ "${NOTOOL:-0}" = 1 ]; then
     "$CP" fix upd-crypto-policy --yes >/tmp/c0 2>&1
     check "its fix installs update-crypto-policies, then sets DEFAULT" sh -c "rpm -q crypto-policies-scripts && [ \"\$(update-crypto-policies --show)\" = DEFAULT ]"
     "$CP" rollback latest --yes >/dev/null 2>&1
-    check "rollback: LEGACY again, and the tool removed again" sh -c "! rpm -q crypto-policies-scripts && grep -qx LEGACY /etc/crypto-policies/state/current"
+    # on RHEL 8 the protected systemd-udev needs the tool, so dnf wouldn't remove it above: the
+    # fix found it installed, and the rollback rightly leaves it
+    if [ "$(rpm -E %rhel)" = 8 ]; then
+        check "rollback: LEGACY again (the tool stays: systemd-udev needs it)" grep -qx LEGACY /etc/crypto-policies/state/current
+    else
+        check "rollback: LEGACY again, and the tool removed again" sh -c "! rpm -q crypto-policies-scripts && grep -qx LEGACY /etc/crypto-policies/state/current"
+    fi
     dnf -y -q install crypto-policies-scripts >/dev/null 2>&1
 fi
 update-crypto-policies --set LEGACY >/dev/null 2>&1
+legacy_ssh=$(cksum < /etc/crypto-policies/back-ends/openssh.config)
 s=$(status upd-crypto-policy)
 check "LEGACY: upd-crypto-policy fails ($s)" [ "$s" = fail ]
 "$CP" fix upd-crypto-policy --yes >/tmp/c1 2>&1
 check "its fix sets DEFAULT" sh -c "[ \"\$(update-crypto-policies --show)\" = DEFAULT ]"
 s=$(status upd-crypto-policy)
 check "then it passes ($s)" [ "$s" = pass ]
-check "the policy files follow (OpenSSH's back end names no SHA-1 signatures)" sh -c "! grep -qi 'ssh-rsa,' /etc/crypto-policies/back-ends/openssh.config"
+# the back ends are regenerated: RHEL 9's DEFAULT drops SHA-1 signatures (ssh-rsa); RHEL 8's
+# DEFAULT still names ssh-rsa, so there the file only has to differ from LEGACY's
+check "the policy files follow (OpenSSH's back end is no longer LEGACY's)" sh -c "[ \"\$(cksum < /etc/crypto-policies/back-ends/openssh.config)\" != '$legacy_ssh' ]"
+if [ "$(rpm -E %rhel)" != 8 ]; then
+    check "  and names no SHA-1 signatures" sh -c "! grep -qi 'ssh-rsa,' /etc/crypto-policies/back-ends/openssh.config"
+fi
 "$CP" rollback latest --yes >/tmp/c2 2>&1
 check "rollback: LEGACY again" sh -c "[ \"\$(update-crypto-policies --show)\" = LEGACY ]"
 update-crypto-policies --set DEFAULT >/dev/null 2>&1
@@ -132,10 +144,19 @@ rm -f "$D998"   # its kernel uninstalled before the rollback
 check "an entry removed after the change isn't brought back by its rollback" [ ! -e "$D998" ]
 check "and the remaining entry is exact" samefile $E/$mid-5.14.0-999.el9.x86_64.conf /tmp/bls/$mid-5.14.0-999.el9.x86_64.conf
 cp -p /tmp/bls/${D998##*/} "$D998"
-"$CP" startup default 2 --yes >/tmp/g6 2>&1
-check "startup default 2 boots the older kernel by default" sh -c "[ \"\$(grubby --default-kernel)\" = /vmlinuz-5.14.0-998.el9.x86_64 ]"
-"$CP" rollback latest --yes >/dev/null 2>&1
-check "rollback: the newest again" sh -c "[ \"\$(grubby --default-kernel)\" = /vmlinuz-5.14.0-999.el9.x86_64 ]"
+"$CP" startup default 2 --yes >/tmp/g6 2>&1; rc=$?
+# grubby --set-default writes grubenv through grub2-editenv, which on Fedora 44 refuses a file on
+# overlayfs ("failed to get canonical path of `overlay'") while grubby still exits 0: there the
+# panel reads the default back, finds it unchanged and rolls back (grub2-editenv's own default
+# file, "-", is what fails; a file elsewhere in /tmp doesn't)
+if ! grub2-editenv - list 2>&1 | grep -q "canonical path"; then
+    check "startup default 2 boots the older kernel by default" sh -c "[ \"\$(grubby --default-kernel)\" = /vmlinuz-5.14.0-998.el9.x86_64 ]"
+    "$CP" rollback latest --yes >/dev/null 2>&1
+    check "rollback: the newest again" sh -c "[ \"\$(grubby --default-kernel)\" = /vmlinuz-5.14.0-999.el9.x86_64 ]"
+else
+    check "startup default 2: grub2-editenv can't write here, so it fails and says why" sh -c "[ $rc = 1 ] && grep -q 'grubby --default-kernel reports' /tmp/g6"
+    check "  and the default is the newest still" sh -c "[ \"\$(grubby --default-kernel)\" = /vmlinuz-5.14.0-999.el9.x86_64 ]"
+fi
 "$CP" startup timeout 2 --yes >/tmp/g7 2>&1; rc=$?
 check "a menu timeout change fails here (grub2-mkconfig can't probe the overlay root) and says why" sh -c "[ $rc != 0 ] && grep -q 'grub2-mkconfig' /tmp/g7 && grep -q 'rolled back' /tmp/g7"
 check "and /etc/default/grub is as it was" samefile /etc/default/grub /tmp/bls/grub

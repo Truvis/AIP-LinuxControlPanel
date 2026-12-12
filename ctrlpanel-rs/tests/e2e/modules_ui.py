@@ -71,6 +71,8 @@ pump(4)
 key("-", 2)          # Kernel
 key("v", 2)          # Modules (loaded)
 check("the Modules tab opens (its groups as chips)", wait_for("Third-party", 90))
+# the chips come before the rows: reading every module's details takes a while in a slow VM
+wait_for("wireguard", 180)
 filt("udp_tunnel")
 key("\r", 4)         # its popup
 check("the popup has a Used by tree with vxlan and wireguard", "Used by" in text() and "├─ vxlan" in text() and "└─ wireguard" in text())

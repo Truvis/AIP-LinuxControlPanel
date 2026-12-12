@@ -919,3 +919,25 @@ fn sshd_without_host_keys() {
     assert_ne!(evaluate(&ctx, &check("ssh-root-login")).status, Status::Error);
     let _ = std::fs::remove_dir_all(&root.0);
 }
+
+/// Pending security updates on the RHEL family: advisories fail the check; updates waiting with no
+/// advisory of any kind (CentOS Stream publishes none) warn that security fixes can't be told
+/// apart; nothing waiting passes.
+#[test]
+fn pending_security_without_advisories() {
+    let root = tree("pendsec", &[]);
+    let check = super::catalog::all().into_iter().find(|c| c.id == "upd-pending-security").unwrap();
+    let pending = "\nbash.x86_64                5.1.8-10.el9          baseos\nkernel.x86_64             5.14.0-650.el9        baseos\nObsoleting Packages\ngrub2-tools.x86_64        1:2.06-120.el9        baseos\n";
+    let run = |cmds: &[(&str, i32, &str)]| evaluate(&Ctx::fake(root.clone(), Family::Rhel, cmds), &check);
+    // CentOS Stream: two updates, no advisories at all
+    let f = run(&[("dnf -q updateinfo list --security", 0, ""), ("dnf -q updateinfo list", 0, ""), ("dnf -q check-update", 100, pending)]);
+    assert_eq!(f.status, Status::Warn, "{f:?}");
+    assert!(f.detail.contains("2 update(s) waiting") && f.detail.contains("CentOS Stream"), "{}", f.detail);
+    // AlmaLinux: advisories exist, none of them security
+    let f = run(&[("dnf -q updateinfo list --security", 0, ""), ("dnf -q updateinfo list", 0, "ALBA-2026:1234 bugfix bash-5.1.8-10.el9.x86_64\n"), ("dnf -q check-update", 100, pending)]);
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    // nothing waiting
+    let f = run(&[("dnf -q updateinfo list --security", 0, ""), ("dnf -q updateinfo list", 0, ""), ("dnf -q check-update", 0, "")]);
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    let _ = std::fs::remove_dir_all(&root.0);
+}

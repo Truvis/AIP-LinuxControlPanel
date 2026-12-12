@@ -32,6 +32,18 @@ systemctl disable --now "$TIMER" >/dev/null 2>&1
 # "fedora"; on AlmaLinux the oldest version still in the repositories)
 if [ "$GEN" = dnf5 ]; then dnf -y -q downgrade --repo fedora expat >/dev/null 2>&1; else dnf -y -q downgrade expat >/dev/null 2>&1; fi
 check "expat has an update waiting" sh -c "dnf -q check-update expat >/dev/null 2>&1; [ \$? = 100 ]"
+# expat's update isn't always a security one (Fedora 44's is an enhancement, FEDORA-2026-bc2c2b5273):
+# then the first package a pending security advisory names. The package is the word ending in an
+# architecture, on dnf 4's three columns and dnf5's five alike.
+SEC=$(dnf -q updateinfo list --updates --security 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i ~ /\.(x86_64|noarch|aarch64|i686)$/) print $i}' | sed -E 's/-[^-]+-[^-]+\.[^.]+$//' | sort -u)
+echo "$SEC" | grep -qx expat && SEC=expat || SEC=$(echo "$SEC" | head -1)
+# CentOS Stream's repositories publish no advisories (no updateinfo): nothing is flagged security
+ADVISORIES=$(dnf -q updateinfo list --updates 2>/dev/null | grep -c .)
+if [ "$ADVISORIES" -gt 0 ]; then
+    check "a pending security update to test with (${SEC:-none})" [ -n "$SEC" ]
+else
+    echo "  skip  no repository here publishes advisories (CentOS Stream): the security-update checks"
+fi
 
 section "packages"
 check "search finds tree by name" sh -c "'$CP' pkg search tree | grep -q '^tree '"
@@ -54,15 +66,17 @@ check "rollback: installed again" rpm -q tree
 check "refresh the metadata" grep -q applied /tmp/r8
 
 section "updates"
-check "the report lists expat's update, flagged security" sh -c "'$CP' report packages | grep -E '^\\| *expat ' | grep -q security"
+if [ -n "$SEC" ]; then
+check "the report lists $SEC's update, flagged security" sh -c "'$CP' report packages | grep -E '^\\| *$SEC ' | grep -q security"
 "$CP" audit --json 2>/dev/null | python3 -c "import json,sys; c=next(c for c in json.load(sys.stdin)['checks'] if c['id']=='upd-pending-security'); print(c['status']); print(len(c['items'])); print('\n'.join(c['items']))" >/tmp/r9
-check "upd-pending-security fails and names expat's advisory" sh -c "[ \"\$(sed -n 1p /tmp/r9)\" = fail ] && grep -q 'expat' /tmp/r9"
+check "upd-pending-security fails and names $SEC's advisory" sh -c "[ \"\$(sed -n 1p /tmp/r9)\" = fail ] && grep -q '$SEC' /tmp/r9"
 check "and counts no header row as an advisory" sh -c "! grep -q '^Name ' /tmp/r9"
-before=$(rpm -q expat)
+before=$(rpm -q "$SEC")
 "$CP" fix upd-pending-security --yes >/tmp/r10 2>&1
-check "its fix installs the security update" sh -c "[ \"\$(rpm -q expat)\" != '$before' ] && dnf -q check-update expat >/dev/null 2>&1"
+check "its fix installs the security update" sh -c "[ \"\$(rpm -q $SEC)\" != '$before' ] && dnf -q check-update $SEC >/dev/null 2>&1"
 s=$(status upd-pending-security)
 check "then it passes ($s)" [ "$s" = pass ]
+fi
 
 section "automatic updates ($TIMER)"
 s=$(status upd-auto)

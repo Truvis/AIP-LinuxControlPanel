@@ -89,8 +89,10 @@ pub fn dnf_advisories(out: &str) -> Vec<(String, String)> {
             if f.len() < 3 || (f[0] == "Name" && f.get(1) == Some(&"Type")) {
                 return None;
             }
-            // dnf5 has a type column (security, bugfix, enhancement)
-            let p = if matches!(f[1], "security" | "bugfix" | "enhancement" | "newpackage" | "unspecified") { f.get(3)? } else { f[2] };
+            // dnf5: ID, type, severity, package, issued; dnf 4: ID, type (bugfix, enhancement, or a
+            // severity with /Sec. for security), package
+            let typed = matches!(f[1], "security" | "bugfix" | "enhancement" | "newpackage" | "unspecified");
+            let p = if typed && f.len() >= 5 { f[3] } else { f[2] };
             Some((f[0].to_string(), p.to_string()))
         })
         .collect()
@@ -372,6 +374,8 @@ mod tests {
         let dnf5 = "Name                   Type     Severity                    Package              Issued\nFEDORA-2025-d936540ef5 security Important expat-2.7.2-1.fc41.x86_64 2025-09-24 15:53:08\n";
         assert_eq!(dnf_advisories(dnf5), [("FEDORA-2025-d936540ef5".to_string(), "expat-2.7.2-1.fc41.x86_64".to_string())], "the header row isn't an advisory");
         assert!(dnf_advisories("Name Type Severity Package Issued\n").is_empty());
+        // dnf 4 names bugfix and enhancement advisories in the type column, three columns in all
+        assert_eq!(dnf_advisories("ALBA-2026:1234 bugfix       bash-5.1.8-10.el9.x86_64\n"), [("ALBA-2026:1234".to_string(), "bash-5.1.8-10.el9.x86_64".to_string())]);
     }
 
     /// Security and ordinary updates from apt's list.

@@ -492,8 +492,9 @@ EXIT STATUS
 Changes are recorded in /var/lib/ctrlpanel/changes and the journal (journalctl -t ctrlpanel).
 One change runs at a time. A change cut off part-way (killed, power lost) is listed as interrupted
 in the history and can still be rolled back; Ctrl-C stops a change between steps and undoes it.
-Supported: Debian/Ubuntu/Proxmox (tested on Ubuntu 24.04 and 26.10; Proxmox's own tools untested),
-RHEL/Rocky/Alma/Fedora (partly tested on AlmaLinux 9 and 10), Arch/CachyOS (untested). Linux only.
+Supported and tested: Debian 12 and 13, Ubuntu 22.04 to 26.04, AlmaLinux and Rocky 8 to 10,
+CentOS Stream 9 and 10, Fedora 41 and 44, Amazon Linux 2023, Arch (Proxmox's own tools and
+CachyOS untested). Linux only.
 ";
 
 /// The product's full name, for the About box.
@@ -3913,10 +3914,13 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             match arg(1).as_str() {
                 "" => {
                     if o.json {
-                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"active": l.active, "built_in": l.default, "lsm_param": l.cmdline})).unwrap_or_default());
+                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"active": l.active, "built_in": l.builtin, "default_order": l.default, "lsm_param": l.cmdline})).unwrap_or_default());
                     } else {
                         println!("active:   {}", l.active.join(","));
-                        println!("built in: {}", if l.default.is_empty() { "unknown (no /boot/config for this kernel)".to_string() } else { l.default.join(",") });
+                        println!("built in: {}", if l.default.is_empty() { "unknown (no /boot/config for this kernel)".to_string() } else { l.builtin.join(",") });
+                        if !l.default.is_empty() {
+                            println!("default order: {}", l.default.join(","));
+                        }
                         if !l.cmdline.is_empty() {
                             println!("lsm=      {}", l.cmdline);
                         }

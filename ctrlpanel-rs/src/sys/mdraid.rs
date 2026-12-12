@@ -545,8 +545,11 @@ pub fn add_plan(ctx: &Ctx, st: &State, a: &Array, dev: &str) -> Result<Plan, Str
         return Err(format!("{dev} is mounted at {mounted}: unmount it first"));
     }
     let base = name.rsplit('/').next().unwrap_or(name);
-    if ctx.list(&format!("/sys/class/block/{base}/holders")).iter().any(|h| !h.is_empty()) {
-        return Err(format!("{dev} is in use (by {}): it can't join an array", ctx.list(&format!("/sys/class/block/{base}/holders")).join(", ")));
+    let holders: Vec<String> = ctx.list(&format!("/sys/class/block/{base}/holders")).into_iter().filter(|h| !h.is_empty()).collect();
+    if !holders.is_empty() {
+        // dm-N by device-mapper's own name (vgdemo-home), as lsblk shows it
+        let named: Vec<String> = holders.iter().map(|h| ctx.file(&format!("/sys/class/block/{h}/dm/name")).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| h.clone())).collect();
+        return Err(format!("{dev} is in use (by {}): it can't join an array", named.join(", ")));
     }
     let mut p = Plan::new(format!("Add {dev} to {}", a.dev), "storage");
     let mut former = false;
@@ -976,6 +979,10 @@ mod tests {
         assert!(add_plan(&ctx, &st, a, "/dev/vdj").unwrap_err().contains("holds linux_raid_member"), "another array's member");
         assert!(add_plan(&ctx, &st, a, "/dev/vdb").unwrap_err().contains("in md0 already"));
         assert!(add_plan(&ctx, &st, a, "vde; rm").is_err());
+        // held by LVM: named as device-mapper names it, not dm-0
+        let held = fixture("failed", Family::Debian, &[("/sys/class/block/vde/holders/dm-0/.keep", ""), ("/sys/class/block/dm-0/dm/name", "vg0-data\n")], &cmds);
+        let e = add_plan(&held, &read(&held), &read(&held).arrays[0], "/dev/vde").unwrap_err();
+        assert!(e.contains("in use (by vg0-data)"), "{e}");
         let all = "KNAME=\"vda\" SIZE=\"8589934592\" TYPE=\"disk\" FSTYPE=\"\" PTTYPE=\"gpt\" MOUNTPOINT=\"\"\nKNAME=\"vda1\" SIZE=\"8588886016\" TYPE=\"part\" FSTYPE=\"ext4\" PTTYPE=\"gpt\" MOUNTPOINT=\"/\"\nKNAME=\"vdb\" SIZE=\"268435456\" TYPE=\"disk\" FSTYPE=\"linux_raid_member\" PTTYPE=\"\" MOUNTPOINT=\"\"\nKNAME=\"vde\" SIZE=\"268435456\" TYPE=\"disk\" FSTYPE=\"\" PTTYPE=\"\" MOUNTPOINT=\"\"\nKNAME=\"vdh\" SIZE=\"104857600\" TYPE=\"disk\" FSTYPE=\"\" PTTYPE=\"\" MOUNTPOINT=\"\"\nKNAME=\"sr0\" SIZE=\"1073741312\" TYPE=\"rom\" FSTYPE=\"\" PTTYPE=\"\" MOUNTPOINT=\"\"\nKNAME=\"md0\" SIZE=\"267386880\" TYPE=\"raid1\" FSTYPE=\"\" PTTYPE=\"\" MOUNTPOINT=\"\"\n";
         let ctx3 = fixture("failed", Family::Debian, &[("/sys/class/block/vde/holders/.keep", "")], &[("lsblk -nbP -o KNAME,SIZE,TYPE,FSTYPE,PTTYPE,MOUNTPOINT", 0, all)]);
         let st3 = read(&ctx3);

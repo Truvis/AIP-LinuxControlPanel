@@ -83,7 +83,13 @@ has "$pr" "| Matches its package | matches the package" "bash matches its packag
 sshd=$(pgrep -o -x sshd)
 if [ -n "$sshd" ]; then
   pr=$("$BIN" report process "$sshd")
-  has "$pr" "aren't NAME=value" "sshd's overwritten environment is said to be"
+  # sshd writes its title over its environment when the title outgrows argv; RHEL 8's sshd, started
+  # with its crypto policy's long options, has the room and leaves the environment as it was
+  if tr '\0' '\n' < /proc/"$sshd"/environ | grep -qv '^[A-Za-z_][A-Za-z0-9_]*='; then
+    has "$pr" "aren't NAME=value" "sshd's overwritten environment is said to be"
+  else
+    hasnt "$pr" "aren't NAME=value" "sshd's intact environment isn't called overwritten"
+  fi
 fi
 
 userdel -r rp_alice 2>/dev/null; userdel -r rp_deploy 2>/dev/null; userdel -r rp_old 2>/dev/null; userdel rp_svc 2>/dev/null

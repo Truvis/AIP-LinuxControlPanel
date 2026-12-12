@@ -42,13 +42,12 @@ impl Family {
         }
     }
 
-    /// How much of this family has run against a real system, for the header: Debian and
-    /// Ubuntu end to end on real systemd; the RHEL family and Arch in booted containers (Arch's
-    /// e2e-arch.sh, systemd 262), not on bare metal; anything else not at all.
+    /// How much of this family has run against a real system, for the header: Debian, Ubuntu,
+    /// the RHEL family and Arch went through every management suite booted with systemd and the
+    /// kernel suites in VMs (tests/e2e: sweep.py, sweep_vm.py); anything else not at all.
     pub fn test_note(self) -> Option<&'static str> {
         match self {
-            Family::Debian => None,
-            Family::Rhel | Family::Arch => Some("partly tested"),
+            Family::Debian | Family::Rhel | Family::Arch => None,
             Family::Other => Some("untested"),
         }
     }

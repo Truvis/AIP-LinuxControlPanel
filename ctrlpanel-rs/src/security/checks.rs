@@ -1162,6 +1162,18 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
     Ok(plan)
 }
 
+/// How many updates `dnf check-update` lists: lines of a name.arch, a version and a repository
+/// (the "Obsoleting packages" part and wrapped lines left out).
+fn dnf_pending_count(out: &str) -> usize {
+    out.lines()
+        .take_while(|l| !l.starts_with("Obsoleting"))
+        .filter(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            w.len() == 3 && w[0].contains('.') && w[1].chars().next().is_some_and(|c| c.is_ascii_digit())
+        })
+        .count()
+}
+
 /// Security updates waiting: from apt's cached lists, dnf's security advisories, or
 /// arch-audit when it is installed.
 pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
@@ -1184,7 +1196,21 @@ pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
                 return Finding::error(format!("dnf updateinfo: {}", o.reason()));
             }
             let sec: Vec<String> = crate::sys::packages::dnf_advisories(&o.out).into_iter().map(|(a, p)| format!("{a} {p}")).collect();
-            if sec.is_empty() { Finding::pass("no pending security advisories") } else { Finding::fail(format!("{} security advisory update(s) waiting", sec.len())).items(sec) }
+            if !sec.is_empty() {
+                return Finding::fail(format!("{} security advisory update(s) waiting", sec.len())).items(sec);
+            }
+            // CentOS Stream's repositories publish no advisories (no updateinfo): with updates
+            // waiting and no advisory of any kind for them, security fixes can't be told apart
+            let all = ctx.cmd(&["dnf", "-q", "updateinfo", "list"]);
+            let pending = ctx.cmd(&["dnf", "-q", "check-update"]);
+            let waiting = if pending.code == 100 { dnf_pending_count(&pending.out) } else { 0 };
+            if waiting > 0 && all.ok() && crate::sys::packages::dnf_advisories(&all.out).is_empty() {
+                Finding::warn(format!(
+                    "{waiting} update(s) waiting, and no repository here publishes advisories (CentOS Stream ships none), so which of them fix security issues can't be told: install them all"
+                ))
+            } else {
+                Finding::pass("no pending security advisories")
+            }
         }
         Family::Arch => {
             if !ctx.have("arch-audit") {

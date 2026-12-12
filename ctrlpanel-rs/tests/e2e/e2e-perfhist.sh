@@ -47,10 +47,14 @@ echo "== on"
 "$CP" troubleshoot history on --dry-run >/tmp/p1 2>&1
 # Debian's are disabled after install; the RHEL family's enabled, but not started before a boot
 t "the preview starts the collecting timer (enables it where it isn't)" 'grep -qE "(enable --now|start) sysstat-collect.timer" /tmp/p1'
+# sysstat.service ran at boot where sysstat was installed before the boot (active, exited): what
+# counts is that `on` doesn't start it again
+since() { systemctl show -p ActiveEnterTimestampMonotonic --value sysstat.service; }
+s0=$(since)
 h on >/tmp/p2 2>&1
 ids="$(cid /tmp/p2) $ids"
 t "on: the collecting timer running and enabled, sysstat.service enabled for boot" 'active sysstat-collect.timer && enabled sysstat-collect.timer && enabled sysstat.service'
-t "  sysstat.service not started now (that would write a boot record)" '! active sysstat.service'
+t "  sysstat.service not started now (that would write a boot record)" '[ "$(since)" = "$s0" ]'
 [ -e /etc/default/sysstat ] && t "  ENABLED=\"true\" in /etc/default/sysstat" 'grep -qx "ENABLED=\"true\"" /etc/default/sysstat'
 t "  shown as recording, at boot too" '[ "$(js "(d[\"collecting\"], d[\"at_boot\"])")" = "(True, True)" ]'
 h on >/tmp/p3 2>&1; rc=$?

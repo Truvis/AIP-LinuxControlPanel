@@ -97,6 +97,7 @@ section "fstab"
 cp /etc/fstab /tmp/fstab.before
 "$CP" fstab add tmpfs /mnt/cptmp tmpfs size=1m,nofail --now --yes >/tmp/m3 2>&1
 check "fstab add --now: the entry" grep -q '^tmpfs /mnt/cptmp tmpfs size=1m,nofail 0 0$' /etc/fstab
+grep -q '^tmpfs /mnt/cptmp ' /etc/fstab || tail -4 /tmp/m3 | sed 's/^/        /'
 check "and it is mounted" findmnt /mnt/cptmp
 check "fstab lists it as mounted" sh -c "'$CP' fstab | grep /mnt/cptmp | grep -q 'mounted'"
 "$CP" fstab umount /mnt/cptmp --yes >/dev/null 2>&1

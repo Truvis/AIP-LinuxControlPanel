@@ -52,7 +52,14 @@ tn "no ERROR from sshd -T" grep -q "ERROR ssh-" $O/audit-before.txt
 section "SSH: nine settings in one reviewed batch, real sshd -t/-T and reload"
 $CP fix ssh-x11 ssh-max-auth-tries ssh-login-grace ssh-kex ssh-macs ssh-ciphers ssh-loglevel ssh-alive-interval ssh-max-startups --yes > $O/fix-ssh.txt 2>&1; rc=$?
 [ $rc -eq 0 ] && ok "batch applied" || { bad "batch failed rc=$rc"; cat $O/fix-ssh.txt; }
-t "drop-in exists, mode 0600" test "$(stat -c %a /etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf)" = 600
+# where sshd_config includes sshd_config.d (OpenSSH 8.2 and later as packaged) the settings go in a
+# drop-in; RHEL 8's sshd_config includes nothing, so they go in a managed block at its top
+INCL=no; grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d' /etc/ssh/sshd_config && INCL=yes
+if [ $INCL = yes ]; then
+    t "drop-in exists, mode 0600" test "$(stat -c %a /etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf)" = 600
+else
+    t "no Include: the managed block first in sshd_config" sh -c "head -1 /etc/ssh/sshd_config | grep -q 'BEGIN ctrlpanel-hardening'"
+fi
 t "sshd -T x11forwarding no" sh -c "sshd -T | grep -qix 'x11forwarding no'"
 t "sshd -T maxauthtries 4" sh -c "sshd -T | grep -qix 'maxauthtries 4'"
 t "loglevel left alone (INFO already passes)" sh -c "sshd -T | grep -qix 'loglevel INFO'"
@@ -71,9 +78,11 @@ expect ssh-x11 pass
 if [ $FAM = rhel ]; then expect ssh-macs na; expect ssh-ciphers na; expect ssh-kex na; else expect ssh-macs pass; expect ssh-ciphers pass; expect ssh-kex pass; fi
 $CP rollback latest --yes > $O/rollback-ssh.txt 2>&1 && ok "rolled back" || bad "rollback failed"
 tn "drop-in removed" test -e /etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf
+[ $INCL = yes ] || tn "the managed block removed" grep -q 'BEGIN ctrlpanel-hardening' /etc/ssh/sshd_config
 t "sshd -T x11forwarding $X0 again" sh -c "sshd -T | grep -qix 'x11forwarding $X0'"
 t "$SSHSVC still running" systemctl is-active --quiet $SSHSVC
 
+if [ $INCL = yes ]; then
 section "SSH: an earlier drop-in overrides ours, so verification fails and everything is undone"
 # sshd takes the first value it reads, and 00-site.conf sorts before ctrlpanel's 01- drop-in
 echo "X11Forwarding yes" > /etc/ssh/sshd_config.d/00-site.conf
@@ -82,6 +91,7 @@ $CP fix ssh-x11 --yes > $O/fix-verify-fail.txt 2>&1; rc=$?
 grep -q "verification failed" $O/fix-verify-fail.txt && ok "reason: verification failed" || { bad "no verification message"; cat $O/fix-verify-fail.txt; }
 tn "our drop-in rolled back" test -e /etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf
 rm -f /etc/ssh/sshd_config.d/00-site.conf
+fi
 
 section "SSH: root login guard"
 # Without another admin who can log in, turning off root login must be refused.

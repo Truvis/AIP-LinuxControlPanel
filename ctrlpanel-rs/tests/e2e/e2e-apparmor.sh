@@ -92,7 +92,7 @@ check "active and built-in lists shown" sh -c "grep -q '^active:.*apparmor' $O/l
 $CP mac lsm set landlock,yama,bpf --dry-run > $O/noaa.txt 2>&1 && bad "an order without apparmor should be refused" || ok "an order without apparmor is refused: $(head -1 $O/noaa.txt | cut -c1-80)"
 $CP mac lsm set selinux,apparmor --dry-run > $O/sel.txt 2>&1 && bad "selinux before apparmor should be refused" || ok "selinux before apparmor is refused"
 $CP mac lsm set landlock,lockdown,yama,apparmor,bpf --yes > $O/set.txt 2>&1 && ok "set" || { bad "failed"; cat $O/set.txt; }
-check "GRUB_CMDLINE_LINUX_DEFAULT has it, and the menu was regenerated" sh -c "grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=.*lsm=landlock,lockdown,yama,apparmor,bpf' /etc/default/grub && grep -q 'lsm=landlock,lockdown,yama,apparmor,bpf' /boot/grub/grub.cfg"
+check "GRUB_CMDLINE_LINUX_DEFAULT has it, and the menu was regenerated" sh -c "grep -qs '^GRUB_CMDLINE_LINUX_DEFAULT=.*lsm=landlock,lockdown,yama,apparmor,bpf' /etc/default/grub /etc/default/grub.d/*.cfg && grep -q 'lsm=landlock,lockdown,yama,apparmor,bpf' /boot/grub/grub.cfg"
 echo "reboot, then run phase 2"
 fi
 
@@ -103,7 +103,7 @@ check "tomoyo isn't active; apparmor is" sh -c "! grep -q tomoyo /sys/kernel/sec
 check "AppArmor still enforces tcpdump" sh -c "grep -qx 'tcpdump (enforce)' /sys/kernel/security/apparmor/profiles"
 check "ctrlpanel shows the lsm= it booted with" sh -c "$CP mac lsm | grep -q '^lsm= *landlock,lockdown,yama,apparmor,bpf'"
 $CP mac lsm reset --yes > $O/reset.txt 2>&1 && ok "lsm= removed" || { bad "failed"; cat $O/reset.txt; }
-check "gone from /etc/default/grub and grub.cfg" sh -c "! grep -q 'lsm=' /etc/default/grub && ! grep -q 'lsm=' /boot/grub/grub.cfg"
+check "gone from /etc/default/grub (and grub.d) and grub.cfg" sh -c "! grep -qs 'lsm=' /etc/default/grub /etc/default/grub.d/*.cfg && ! grep -q 'lsm=' /boot/grub/grub.cfg"
 echo "reboot, then run phase 3"
 fi
 

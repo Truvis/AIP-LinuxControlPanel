@@ -841,6 +841,9 @@ pub fn default_entry_plan(root: &Root, family: Family, e: &Entries, b: &Boot, pi
                 return Err("grubby didn't report the current default kernel, so the change couldn't be undone".into());
             }
             plan.steps.push(Step::Run { argv: vec!["grubby".into(), format!("--set-default={}", entry.id)], undo: Some(vec!["grubby".into(), format!("--set-default={}", e.current)]) });
+            // grubby exits 0 even when grub2-editenv couldn't write grubenv ("failed to get canonical
+            // path", Fedora 44 on overlayfs): read the default back
+            plan.steps.push(Step::Verify { argv: vec!["grubby".into(), "--default-kernel".into()], expect: entry.id.clone() });
         }
         EntryMode::ProxmoxPin => {
             let undo = if e.current.is_empty() { vec!["proxmox-boot-tool".to_string(), "kernel".into(), "unpin".into()] } else { vec!["proxmox-boot-tool".to_string(), "kernel".into(), "pin".into(), e.current.clone()] };
@@ -987,6 +990,11 @@ menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
         let p = default_entry_plan(&root, Family::Debian, &e, &b, "2").unwrap();
         assert_eq!(argvs(&p), vec!["proxmox-boot-tool kernel pin 6.8.12-4-pve"]);
         assert!(matches!(&p.steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "proxmox-boot-tool kernel pin 6.5.13-5-pve"));
+        // grubby: set, then read back (grubby exits 0 when grub2-editenv couldn't write grubenv)
+        let g = Entries { mode: EntryMode::Grubby, entries: vec![BootEntry { id: "/vmlinuz-6.19.10-300.fc44.x86_64".into(), title: "new".into(), default: true }, BootEntry { id: "/vmlinuz-6.18.4-200.fc44.x86_64".into(), title: "old".into(), default: false }], current: "/vmlinuz-6.19.10-300.fc44.x86_64".into(), how: String::new() };
+        let p = default_entry_plan(&root, Family::Rhel, &g, &b, "2").unwrap();
+        assert_eq!(argvs(&p), vec!["grubby --set-default=/vmlinuz-6.18.4-200.fc44.x86_64", "grubby --default-kernel reports \"/vmlinuz-6.18.4-200.fc44.x86_64\""]);
+        assert_eq!(p.steps[1], Step::Verify { argv: vec!["grubby".into(), "--default-kernel".into()], expect: "/vmlinuz-6.18.4-200.fc44.x86_64".into() });
         let _ = fs::remove_dir_all(&root.0);
     }
 

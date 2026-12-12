@@ -48,7 +48,8 @@ if [ $DROP != /dev/shm ]; then
     cp "$LIBZ" /dev/shm/libz-e2e.so
     LD_PRELOAD=/dev/shm/libz-e2e.so sleep 600 2>/dev/null & SLP2=$!
 fi
-python3 -c "import os,mmap,time; fd=os.memfd_create('e2e'); os.write(fd, b'\x90'*4096); m=mmap.mmap(fd,4096,prot=mmap.PROT_READ|mmap.PROT_EXEC); time.sleep(600)" & PY=$!
+# os.memfd_create needs Python 3.8; AlmaLinux 8's 3.6 calls glibc's (2.27 and later) through ctypes
+python3 -c "import os,mmap,time,ctypes; fd=os.memfd_create('e2e') if hasattr(os,'memfd_create') else ctypes.CDLL(None, use_errno=True).memfd_create(b'e2e', 0); os.write(fd, b'\x90'*4096); m=mmap.mmap(fd,4096,prot=mmap.PROT_READ|mmap.PROT_EXEC); time.sleep(600)" & PY=$!
 # Debian calls the service cron, RHEL crond: give whichever exists a drop-in that sets
 # LD_PRELOAD, plus a login script and a sudo rule that pass loader variables on.
 unit=cron; systemctl cat crond.service >/dev/null 2>&1 && unit=crond
@@ -70,7 +71,9 @@ check "systemd manager environment found" 'echo "$out" | grep -q "ALERT.*systemd
 check "running process with LD_PRELOAD, loaded" 'echo "$out" | grep -A1 "LD_PRELOAD=$DROP/libz-e2e.so" | grep -q "loaded"'
 check "mapping from $DROP" 'echo "$out" | grep -q "ALERT.*mapping.*$DROP/libz-e2e.so"'
 if [ $DROP != /dev/shm ]; then
-    check "noexec /dev/shm: the attempt is an alert, reported as not loaded" 'echo "$out" | grep -A1 "ALERT.*LD_PRELOAD=/dev/shm/libz-e2e.so" | grep -q "not loaded: ld.so mapped the file but couldn.t map its code"'
+    # glibc before 2.43 leaves the file's read-only first segment mapped; 2.43 (Fedora 44) leaves
+    # nothing, and the mount says why
+    check "noexec /dev/shm: the attempt is an alert, reported as not loaded" 'echo "$out" | grep -A1 "ALERT.*LD_PRELOAD=/dev/shm/libz-e2e.so" | grep -qE "not loaded: (ld.so mapped the file but couldn.t map its code|/dev/shm/libz-e2e.so is on /dev/shm, mounted noexec)"'
     check "noexec /dev/shm: no code mapping reported for it" '! echo "$out" | grep -q "mapping.*/dev/shm/libz-e2e.so"'
 fi
 check "executable memfd mapping" 'echo "$out" | grep -q "review.*mapping.*/memfd:e2e"'

@@ -361,11 +361,18 @@ impl App {
 
     /// Commands run after a change to its configuration: reload (or restart) each running
     /// unit, then make sure it is still running. A failure undoes the change.
+    ///
+    /// Beside a daemon, a one-shot unit that already ran (active, exited) is a helper, not what
+    /// reads the configuration: Fedora 44's openssh-server ships ssh-host-keys-migration.service
+    /// next to sshd.service, and restarting it skips on its condition and leaves it inactive,
+    /// which read as a failure and undid every sshd_config edit. It is restarted only where the
+    /// app has nothing else running (nftables.service, which applies its rules and exits).
     pub fn after_change(&self) -> Vec<Vec<String>> {
         // without a profile the unit's CanReload decides; a profile can say a reload isn't enough
         let reload = self.profile().is_none_or(|p| p.reload);
         let mut v = Vec::new();
-        for u in self.units.iter().filter(|u| u.running()) {
+        let daemons = self.units.iter().any(|u| u.running() && u.sub != "exited");
+        for u in self.units.iter().filter(|u| u.running() && (!daemons || u.sub != "exited")) {
             v.push(vec!["systemctl".to_string(), u.apply_verb(reload).to_string(), u.name.clone()]);
             // is-active --quiet answers with its exit status alone. It asks right after the reload: a
             // Type=simple daemon counts as started once forked (systemd.service(5)), so one that dies on
@@ -1395,6 +1402,15 @@ mod tests {
             u.socket = false;
         }
         assert_eq!(up.after_change()[0], ["systemctl", "reload", "ssh.service"]);
+        // a one-shot helper that already ran (Fedora 44's ssh-host-keys-migration.service) is
+        // left alone next to a daemon; on its own it is restarted (it applies the change by running)
+        let mut helper = up.clone();
+        let mut mig = helper.units[0].clone();
+        (mig.name, mig.active, mig.sub, mig.can_reload, mig.socket) = ("ssh-host-keys-migration.service".into(), "active".into(), "exited".into(), false, false);
+        helper.units.push(mig);
+        assert_eq!(helper.after_change(), [vec!["systemctl", "reload", "ssh.service"], vec!["systemctl", "is-active", "--quiet", "ssh.service"]]);
+        helper.units.retain(|u| u.name != "ssh.service");
+        assert_eq!(helper.after_change()[0], ["systemctl", "restart", "ssh-host-keys-migration.service"], "nothing else running");
 
         let my = &apps[0];
         assert_eq!(my.package, "");

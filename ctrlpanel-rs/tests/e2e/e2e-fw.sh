@@ -87,7 +87,7 @@ fw_active && bad "$TOOL still active after 200s" || ok "the timer turned $TOOL o
 kill $HOLD 2>/dev/null; rm -f /tmp/fw.fifo
 # The history calls a change "not confirmed" only after the timer plus a grace period, so
 # wait out the rest of those 4 minutes before checking it.
-left=$((T0 + 245 - $(date +%s))); [ "$left" -gt 0 ] && sleep "$left"   # 180 s guard + 60 s grace
+left=$((T0 + 265 - $(date +%s))); [ "$left" -gt 0 ] && sleep "$left"   # 180 s guard + 60 s grace, and a margin for a slow apply
 $CP history | head -1 | grep -q "not confirmed: its safety timer undid it" && ok "the history says the timer undid it, not that it is applied" || bad "history: $($CP history | head -1)"
 $CP rollback latest --yes > $O/fw-rollback-after-timer.txt 2>&1 && ok "rollback still works after the timer reverted" || { bad "rollback after timer failed"; cat $O/fw-rollback-after-timer.txt; }
 [ $TOOL = ufw ] && { ufw show added | grep -q "22/tcp" && bad "SSH rule left after rollback" || ok "SSH rule removed by the rollback"; }
@@ -95,13 +95,20 @@ journalctl -u 'ctrlpanel-fw-revert-*' --no-pager -n 5 2>/dev/null | sed 's/^/   
 
 echo "-- 4. sshd also listens on 2222: that port is allowed too, and taken out again by rollback"
 mkdir -p /etc/ssh/sshd_config.d
-printf 'Port 22\nPort 2222\n' > /etc/ssh/sshd_config.d/00-cptest-ports.conf; systemctl restart $SSHSVC
+# RHEL 8's sshd_config includes no sshd_config.d: there the ports go at its top
+cp -p /etc/ssh/sshd_config $O/sshd_config.before
+if grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d' /etc/ssh/sshd_config; then
+    printf 'Port 22\nPort 2222\n' > /etc/ssh/sshd_config.d/00-cptest-ports.conf
+else
+    { printf 'Port 22\nPort 2222\n'; cat $O/sshd_config.before; } > /etc/ssh/sshd_config
+fi
+systemctl restart $SSHSVC
 echo keep | $CP fix svc-firewall --yes > $O/fw-2222.txt 2>&1 && ok "kept" || { bad "failed"; cat $O/fw-2222.txt; }
 grep -q "SSH stays reachable on port 22, 2222" $O/fw-2222.txt && ok "the preview names both ports" || bad "ports not named"
 ssh_rules | grep -q 2222 && ok "2222/tcp allowed" || bad "2222 not allowed"
 $CP rollback latest --yes > $O/fw-2222-rb.txt 2>&1 && ok "rolled back" || { bad "rollback failed"; cat $O/fw-2222-rb.txt; }
 ssh_rules | grep -q 2222 && bad "2222 left behind" || ok "rollback took 2222 out again"
-rm -f /etc/ssh/sshd_config.d/00-cptest-ports.conf; systemctl restart $SSHSVC
+rm -f /etc/ssh/sshd_config.d/00-cptest-ports.conf; cp -p $O/sshd_config.before /etc/ssh/sshd_config; systemctl restart $SSHSVC
 
 if [ $TOOL = firewalld ]; then
 echo "-- 5. firewalld's default zone is drop (no ssh): ssh is added to it, then taken out"
