@@ -104,7 +104,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan temps troubleshoot controls autostart modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv vg pv disk container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan temps troubleshoot controls autostart modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -180,7 +180,26 @@ _ctrlpanel() {
                 ((n == 1)) && cand=(add)
                 ;;
             lv)
-                ((n == 1)) && cand=(grow)
+                ((n == 1)) && cand=(add remove grow)
+                ;;
+            vg)
+                ((n == 1)) && cand=(add extend remove)
+                ;;
+            pv)
+                ((n == 1)) && cand=(add remove)
+                ;;
+            disk)
+                if ((n == 1)); then
+                    cand=(table part format delete mount umount)
+                elif ((n == 3)); then
+                    case $sub in
+                        table) cand=(gpt dos) ;;
+                        format) cand=(ext4 xfs btrfs vfat swap) ;;
+                        part) cand=(all) ;;
+                    esac
+                elif ((n == 4)) && [[ $sub == part ]]; then
+                    cand=(linux swap efi)
+                fi
                 ;;
             container)
                 if ((n == 1)); then
