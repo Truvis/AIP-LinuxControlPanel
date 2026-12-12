@@ -20,7 +20,7 @@ use ratatui::widgets::{Gauge, Paragraph, Sparkline};
 
 use crate::app::{Act, Field, Level, Loader, Shared, View};
 use crate::engine::{Plan, Record, Step};
-use crate::sys::hw::{self, Smart, Temp};
+use crate::sys::hw::{self, Heat, Smart, Temp};
 use crate::sys::packages::{self, Change};
 use crate::views::{PACKAGES, SECURITY, SERVICES, USERS};
 use crate::sys::proc::{self, CpuTimes, Mem};
@@ -237,20 +237,33 @@ impl Dashboard {
             lines.push(Line::from(vec![Span::styled(format!("{name:<14}"), fg(FG)), Span::styled(format!("{level} "), fg(MUTED)), Span::styled(health.clone(), fg(c))]));
         }
         let raid_bad = raid.iter().filter(|r| r.3).count();
-        let w = area.width.saturating_sub(30).clamp(6, 20) as usize;
+        // the reading (8) and the next limit (up to " warm ~100", 10) always fit; the labels keep
+        // their length (up to 18), so sensors that differ at the end stay apart; the bar gets
+        // what is left, and goes before a label is cut
+        let inner = area.width.saturating_sub(2) as usize;
+        let longest = self.temps.iter().map(|t| t.label.chars().count()).max().unwrap_or(0).min(18);
+        let lw = longest.min(inner.saturating_sub(8 + 10)).max(8);
+        let w = match inner.saturating_sub(lw + 1 + 8 + 10) {
+            n if n < 3 => 0,
+            n => n.min(20),
+        };
         for t in &self.temps {
-            let c = [GREEN, YELLOW, RED][t.level() as usize];
-            let top = t.crit.unwrap_or(100.0).max(t.celsius);
-            let lim = match (t.high, t.crit) {
-                (_, Some(c)) => format!(" crit {c:.0}"),
-                (Some(h), None) => format!(" high {h:.0}"),
-                _ => String::new(),
+            let h = t.level();
+            let c = heat_colour(h);
+            // the reading reversed at critical, so it stands out from hot
+            let figure = if h == Heat::Critical { Style::default().fg(BG).bg(RED).add_modifier(ratatui::style::Modifier::BOLD) } else { bold(c) };
+            // what comes next: the next limit (~ where it is ctrlpanel's rule of thumb)
+            let next = match t.next() {
+                _ if h == Heat::Critical => " CRITICAL".to_string(),
+                Some(l) => format!(" {} {}{:.0}", short(l.level), if l.assumed { "~" } else { "" }, l.celsius),
+                None => format!(" {}", h.label()),
             };
             lines.push(Line::from(vec![
-                Span::styled(format!("{:<18}", crate::util::ellipsize(&t.label, 18)), fg(FG)),
-                Span::styled(format!("{:>5.1}°C ", t.celsius), bold(c)),
-                Span::styled(bar(t.celsius / top, w), fg(c)),
-                Span::styled(lim, fg(DIM)),
+                Span::styled(format!("{:<lw$} ", crate::util::ellipsize(&t.label, lw)), fg(FG)),
+                Span::styled(format!("{:>5.1}°C", t.celsius), figure),
+                Span::raw(" "),
+                Span::styled(if w >= 3 { bar(t.celsius / t.scale(), w) } else { String::new() }, fg(c)),
+                Span::styled(next, fg(if h >= Heat::Hot { c } else { DIM })),
             ]));
         }
         if lines.is_empty() {
@@ -269,6 +282,7 @@ impl Dashboard {
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(RED);
         f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
+        hit(area, Hit::Key(KeyCode::Char('c')));
     }
 
     /// Who is logged in now: user, terminal, where from, idle time, and what runs in the
@@ -702,6 +716,7 @@ impl View for Dashboard {
                 }
             }
             KeyCode::Char('s') => Act::Detail("Time synchronization".into(), crate::views::plain(&crate::sys::locale::timesync(), FG)),
+            KeyCode::Char('c') => Act::Detail("Temperatures and their limits".into(), temps_detail(&self.temps)),
             KeyCode::Char('r') => {
                 let Some(n) = &self.needs else { return Act::Status("still checking what needs a restart".into(), Level::Info) };
                 if !n.services.is_empty() {
@@ -765,6 +780,60 @@ impl View for Dashboard {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("s", "time sync"), ("l", "language, keyboard"), ("d", "disk I/O by process"), ("b", "reboot / power off"), ("r", "restart what needs it")]
+        vec![("h", "host name"), ("t", "time zone"), ("n", "NTP on/off"), ("s", "time sync"), ("c", "temperatures, limits"), ("l", "language, keyboard"), ("d", "disk I/O by process"), ("b", "reboot / power off"), ("r", "restart what needs it")]
     }
+}
+
+/// A heat level's colour: green, yellow, red; critical is red too, shown reversed.
+fn heat_colour(h: Heat) -> Color {
+    match h {
+        Heat::Good => GREEN,
+        Heat::Warm => YELLOW,
+        Heat::Hot | Heat::Critical => RED,
+    }
+}
+
+/// A level's short word for the panel.
+fn short(h: Heat) -> &'static str {
+    match h {
+        Heat::Good => "ok",
+        Heat::Warm => "warm",
+        Heat::Hot => "hot",
+        Heat::Critical => "crit",
+    }
+}
+
+/// Every sensor with its level, each limit and where the number comes from.
+fn temps_detail(temps: &[Temp]) -> Vec<Line<'static>> {
+    let mut out = vec![
+        Line::from(Span::styled("Each sensor is judged against the limits its own hardware gives. Warm: close to hot. Hot: the hardware throttles here, or its maker says it is too hot. Critical: it shuts down here, or the kernel shuts the machine down.", fg(MUTED))),
+        Line::from(Span::styled("A ~ marks ctrlpanel's rule of thumb, used where the hardware gives no number.", fg(MUTED))),
+        Line::from(""),
+    ];
+    if temps.is_empty() {
+        out.push(Line::from(Span::styled("No temperature sensors here (normal in a VM or container). On hardware, load the sensor driver: coretemp or k10temp for the CPU, drivetemp for SATA drives (modprobe drivetemp); NVMe drives report on their own.", fg(MUTED))));
+        return out;
+    }
+    for t in temps {
+        let h = t.level();
+        let mut head = vec![Span::styled(t.label.clone(), bold(FG)), Span::styled(format!("  {:.1} °C  ", t.celsius), bold(heat_colour(h))), Span::styled(h.label().to_string(), bold(heat_colour(h)))];
+        let mut from = vec![t.driver.clone()];
+        if let Some(z) = &t.zone {
+            from.push(z.clone());
+        }
+        head.push(Span::styled(format!("   {}", from.join(", ")), fg(DIM)));
+        if let Some(hi) = t.highest {
+            head.push(Span::styled(format!("   highest it remembers: {hi:.0} °C"), fg(DIM)));
+        }
+        out.push(Line::from(head));
+        for l in &t.limits {
+            let on = t.celsius >= l.celsius;
+            out.push(Line::from(vec![
+                Span::styled(format!("    {:<9}", l.level.label()), fg(heat_colour(l.level))),
+                Span::styled(format!("{}{:>4.0} °C  ", if l.assumed { "~" } else { " " }, l.celsius), if on { bold(heat_colour(l.level)) } else { fg(FG) }),
+                Span::styled(l.source.clone(), fg(if l.assumed { DIM } else { MUTED })),
+            ]));
+        }
+    }
+    out
 }

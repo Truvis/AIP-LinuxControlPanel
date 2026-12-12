@@ -11,7 +11,8 @@ in without a password on the console. Fedora Cloud needs a cloud-init seed that 
 password: give the seed image in $CTRLPANEL_VM_SEED and the password in
 $CTRLPANEL_VM_PASSWORD. $CTRLPANEL_VM_DISKS ("4x256M") adds that many blank disks after the
 others, with serial numbers ctrlpanel-1, ctrlpanel-2... (for e2e-raid.sh: md arrays need a kernel
-and block devices of their own).
+and block devices of their own). $CTRLPANEL_VM_ACPI (comma-separated .aml files) adds ACPI tables,
+such as thermal-zones.aml for e2e-temps.sh (compile thermal-zones.asl with iasl, acpica-tools).
 
   vm.py boot NAME IMAGE [MEM]   start NAME from a fresh overlay of IMAGE, wait for the login prompt, log in as root
   vm.py run NAME 'CMD' [TIMEOUT] run CMD as root in the guest, print its output, exit with its status
@@ -93,6 +94,8 @@ def boot(name, image, mem="2048"):
          *(["-drive", f"file={overlay},if=none,id=system,format=qcow2", "-device", "virtio-blk-pci,drive=system,bootindex=0"] if extra else ["-drive", f"file={overlay},if=virtio"]),
          *(["-drive", f"file={os.environ['CTRLPANEL_VM_SEED']},format=raw,if=virtio,readonly=on"] if os.environ.get("CTRLPANEL_VM_SEED") else []),
          *extra,
+         # extra ACPI tables, such as thermal zones for the temperature test (comma-separated)
+         *[a for f in os.environ.get("CTRLPANEL_VM_ACPI", "").split(",") if f for a in ("-acpitable", f"file={os.path.abspath(f)}")],
          "-nic", "user,model=virtio-net-pci",
          "-virtfs", f"local,path={WORK},mount_tag=work,security_model=none",
          "-display", "none", "-monitor", "none",

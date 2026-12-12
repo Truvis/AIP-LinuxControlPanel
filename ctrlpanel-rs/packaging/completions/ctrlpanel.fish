@@ -117,7 +117,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a profile -d 'System profiles: list
 complete -c ctrlpanel -n '__ctrlpanel_at 1 profile' -a 'list show export load'
 complete -c ctrlpanel -n '__ctrlpanel_cmd profile export' -a 'tuning checks modules holds limits firewall'
 complete -c ctrlpanel -n '__ctrlpanel_at 3 profile load' -a firewall
-complete -c ctrlpanel -n '__ctrlpanel_at 1 report' -a 'full summary security firewall network users services packages storage certificates modules tuning process'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 report' -a 'full summary security firewall network users services packages storage hardware certificates modules tuning process'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 report process' -a '(__fish_complete_pids)' -d 'process ID'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a tune -d 'Kernel settings, suggestions and profiles'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 tune' -a 'suggest apply set profiles profile buffers'
@@ -237,6 +237,8 @@ complete -c ctrlpanel -n '__ctrlpanel_cmd service limits' -a 'memory cpu tasks n
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fw add' -a 'allow deny reject limit'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 fstab; or __ctrlpanel_at 1 fw; or __ctrlpanel_at 2 pkg search' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a preload -d 'Preload libraries, loader variables, hidden processes'
+complete -c ctrlpanel -n '__ctrlpanel_at 0' -a temps -d 'Every temperature sensor, its level and limits'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 temps' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a troubleshoot -d 'What is wrong right now, worst first'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a controls -d 'Security controls: auditd, AppArmor, SELinux, fail2ban, AIDE'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 controls; or __ctrlpanel_at 2 controls' -l json -d 'JSON output'
