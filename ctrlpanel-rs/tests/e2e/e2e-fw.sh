@@ -95,13 +95,20 @@ journalctl -u 'ctrlpanel-fw-revert-*' --no-pager -n 5 2>/dev/null | sed 's/^/   
 
 echo "-- 4. sshd also listens on 2222: that port is allowed too, and taken out again by rollback"
 mkdir -p /etc/ssh/sshd_config.d
-printf 'Port 22\nPort 2222\n' > /etc/ssh/sshd_config.d/00-cptest-ports.conf; systemctl restart $SSHSVC
+# RHEL 8's sshd_config includes no sshd_config.d: there the ports go at its top
+cp -p /etc/ssh/sshd_config $O/sshd_config.before
+if grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d' /etc/ssh/sshd_config; then
+    printf 'Port 22\nPort 2222\n' > /etc/ssh/sshd_config.d/00-cptest-ports.conf
+else
+    { printf 'Port 22\nPort 2222\n'; cat $O/sshd_config.before; } > /etc/ssh/sshd_config
+fi
+systemctl restart $SSHSVC
 echo keep | $CP fix svc-firewall --yes > $O/fw-2222.txt 2>&1 && ok "kept" || { bad "failed"; cat $O/fw-2222.txt; }
 grep -q "SSH stays reachable on port 22, 2222" $O/fw-2222.txt && ok "the preview names both ports" || bad "ports not named"
 ssh_rules | grep -q 2222 && ok "2222/tcp allowed" || bad "2222 not allowed"
 $CP rollback latest --yes > $O/fw-2222-rb.txt 2>&1 && ok "rolled back" || { bad "rollback failed"; cat $O/fw-2222-rb.txt; }
 ssh_rules | grep -q 2222 && bad "2222 left behind" || ok "rollback took 2222 out again"
-rm -f /etc/ssh/sshd_config.d/00-cptest-ports.conf; systemctl restart $SSHSVC
+rm -f /etc/ssh/sshd_config.d/00-cptest-ports.conf; cp -p $O/sshd_config.before /etc/ssh/sshd_config; systemctl restart $SSHSVC
 
 if [ $TOOL = firewalld ]; then
 echo "-- 5. firewalld's default zone is drop (no ssh): ssh is added to it, then taken out"
