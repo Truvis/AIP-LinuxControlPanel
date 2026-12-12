@@ -115,7 +115,14 @@ if selinux:
 else:
     check("Access control opens on the Overview: AppArmor in words", wait_for("AppArmor at a glance", "Profiles", "enforce"))
     key("P", 1)
+    # Ubuntu ships over a hundred profiles: tcpdump's row is found by filtering
+    wait_for("AppArmor profiles", "RUNNING")
+    key("/", 0.4)
+    for c in "tcpdump":
+        key(c, 0.05)
+    key("\r", 1.0)
     check("P: the profiles, with the processes each confines", wait_for("AppArmor profiles", "tcpdump", "RUNNING"))
+    key("\x1b", 0.6)
     # page tabs in the toolbar; the buttons whose keys the key bar lists show there only
     check("  with the Overview, Profiles and LSMs tabs, and the keys in the key bar", all(c in text() for c in ["Overview", "Profiles", "LSMs", "E  edit", "n  new", "d  disable/enable"]))
     filt("tcpdump")

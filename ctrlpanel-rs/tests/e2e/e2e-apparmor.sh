@@ -110,7 +110,14 @@ fi
 if [ "$PHASE" = 3 ]; then
 section "after the second reboot: the built-in order again"
 check "no lsm= on the command line" sh -c "! grep -q 'lsm=' /proc/cmdline"
-check "tomoyo is active again" grep -q tomoyo /sys/kernel/security/lsm
+# what comes back is the kernel's default order (CONFIG_LSM): Debian's includes tomoyo, Ubuntu's
+# builds tomoyo and bpf in without enabling them, so there bpf (from the lsm= just removed) is off again
+DEF=$(sed -n 's/^CONFIG_LSM="\(.*\)"/\1/p' /boot/config-"$(uname -r)" 2>/dev/null)
+if echo ",$DEF," | grep -q ',tomoyo,'; then
+    check "tomoyo is active again" grep -q tomoyo /sys/kernel/security/lsm
+else
+    check "bpf is off again (outside this kernel's default order: $DEF)" sh -c "! grep -q bpf /sys/kernel/security/lsm"
+fi
 fi
 
 echo
