@@ -192,7 +192,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 2 raid check; or __ctrlpanel_at 2 raid 
 complete -c ctrlpanel -n '__ctrlpanel_at 1 flatpak; or __ctrlpanel_at 2 flatpak list; or __ctrlpanel_at 2 flatpak available' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 flatpak available; or __ctrlpanel_at 2 flatpak remote-delete; or __ctrlpanel_at 2 flatpak install' -a '(flatpak remotes --columns=name 2>/dev/null)'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 flatpak remove' -a '(flatpak list --columns=application 2>/dev/null)'
-complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'status setup list add delete preset nat forward masquerade ipforward bans unban'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 fw' -a 'status setup list add edit delete preset nat forward masquerade ipforward bans unban'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fw forward; or __ctrlpanel_at 2 fw masquerade' -a 'add remove'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 fw ipforward' -a 'on off'
 complete -c ctrlpanel -n '__ctrlpanel_at 3 fw forward add; or __ctrlpanel_at 3 fw forward remove' -a 'tcp udp' -d 'protocol'
