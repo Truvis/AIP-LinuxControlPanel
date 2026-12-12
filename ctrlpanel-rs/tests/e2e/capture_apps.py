@@ -22,10 +22,11 @@ OUT = "/work/shots-apps"
 # the binary under test, copied into the bound folder
 BIN = "/work/ctrlpanel"
 # Key bytes. BACKTAB is Shift+Tab (CSI Z), which goes to the previous section.
-DOWN, ENTER, ESC, BACKTAB = "\x1b[B", "\r", "\x1b", "\x1b[Z"
+DOWN, ENTER, ESC, BACKTAB, F2 = "\x1b[B", "\r", "\x1b", "\x1b[Z", "\x1bOQ"
 # ctrlpanel's editor is the first of $SUDO_EDITOR, $VISUAL and $EDITOR that is set, as for
 # sudoedit, so the two that would win over EDITOR are taken out.
-ENV = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", EDITOR="/tmp/cap-editor")
+# the Night theme whatever an earlier capture left saved (capture.py ends on Day)
+ENV = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", CTRLPANEL_THEME="Night", EDITOR="/tmp/cap-editor")
 ENV.pop("SUDO_EDITOR", None)
 ENV.pop("VISUAL", None)
 
@@ -128,10 +129,11 @@ key("v", 2); shot("02-app-nginx-config")
 # Enter on a configuration file shows it; Esc closes it.
 find("nginx.conf"); key(ENTER, 1.5); shot("03-app-nginx-file")
 key(ESC, 0.8)
-# e runs the editor on a copy of the selected file (sudoedit-style) and shows the change as a
-# preview; y applies it, with the configuration test and the reload.
+# e opens the file in the inline editor; F2 there runs the external editor on a copy of it
+# (sudoedit-style: here the scripted one) and shows the change as a preview; y applies it, with
+# the configuration test and the reload.
 edit("s/worker_connections 768/worker_connections 512/")
-key("e", 3); shot("04-app-nginx-edit-preview")
+key("e", 2); key(F2, 3); shot("04-app-nginx-edit-preview")
 key("y", 6); shot("05-app-nginx-edit-applied")
 # Effective: the configuration as nginx reads it (nginx -T); then the logs, then Overview again.
 key("v", 3); shot("06-app-nginx-effective")
@@ -144,7 +146,7 @@ find("sshd_config")
 # A bad sshd change can cut off remote access, so applying one also starts a 180-second timer
 # that puts the old file back unless the change is kept. The screen counts down; r rolls back now.
 edit("s/^#MaxAuthTries 6/MaxAuthTries 4/")
-key("e", 3); shot("09-app-sshd-edit-preview")
+key("e", 2); key(F2, 3); shot("09-app-sshd-edit-preview")
 key("y", 6); shot("10-app-sshd-keep-or-roll-back")
 key("r", 6); shot("11-app-sshd-rolled-back")
 # Kernel: the first v goes from Overview to Modules, the second to Could load, the third to
