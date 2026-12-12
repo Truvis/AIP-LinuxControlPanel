@@ -960,6 +960,8 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | A click in the status line | on a file it names (a saved report, say): opens it, Markdown formatted; elsewhere: copies the message. Shift+drag selects text in most terminals |
 | `W` (or click Columns in the toolbar) | every column at the width of its longest value, nothing cut short (`→` brings in the ones past the edge), or fitted to the screen again; remembered |
 | In a popup: `Tab`, `Enter`, `Esc` | pick a file it refers to, open it on top, go back one level (`q` closes them all) |
+| Boxes on top of boxes: `Esc`, `Ctrl-W` | a box opened from another (a form from a popup, its preview from the form) sits a step down and to the right of it, the ones under it faded; `Esc`, `n` or ‹ Back returns to the box under it as you left it, `Ctrl-W` or ✕ Close all closes them all |
+| The bar over a table: `/`, `<` `>`, `W` | filter (`Esc` clears it), sort, column widths; the section's own toggles with their keys; each control shows its key |
 | Dashboard: `b`, `r` | reboot or power off (now or scheduled), restart what needs it |
 | Processes: `p`, `z`/`c`, `s` | priority, CPUs and limits; freeze and resume; send any signal |
 | Services: `u`, `o` | edit the unit file, or its override drop-in |
