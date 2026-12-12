@@ -230,7 +230,7 @@ toggles, the hint bar's keys and every dialog button.
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters; create a scheduled job as a systemd timer or a cron.d entry |
 | 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text; Forwarding: every way logs leave the machine | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one; Crashes: core dumps with `coredumpctl info`; Forwarding: send a copy to a collector with rsyslog (UDP, TCP or TLS) or upload the journal, a test message |
 | 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections; Tools (ping, route, DNS, TCP port); the process tree limited to processes with sockets | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept); edit /etc/hosts |
-| 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it) |
+| 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space; Shares: what is served over NFS and SMB and what is mounted from other machines | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it) |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; unban an address; edit or add a limits or profile.d file |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key | refresh, upgrade, security-only upgrade, install, remove, hold a package at its version, turn a repository on or off |
 | 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; SELinux mode and booleans or AppArmor profiles; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, its state and rules | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; flip a boolean, put a profile in complain or enforce, set the SELinux mode; install a control, add audit sample rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
@@ -332,6 +332,24 @@ unless other software's chains would be saved too). Each change waits to be kept
 is in charge, `s` (or `ctrlpanel fw setup`) turns ufw or firewalld on with SSH allowed first, or
 installs one; `e` edits a hand-written ruleset's file, checked but not applied on save.
 `tests/e2e/firewall_matrix.py` runs each case on real rulesets in containers.
+
+**Shares, both ways.** Storage > Shares (or `ctrlpanel shares`) lists what this machine serves
+and mounts, and what is risky about it:
+- NFS exports from /etc/exports and /etc/exports.d, each client's access in words and whether the
+  kernel exports it now. Flagged: `no_root_squash`, `insecure`, read-write to everyone, and the
+  classic mistake of a space before "(", which gives the client the defaults and everyone else
+  the options.
+- Samba shares as `testparm` loads them, who may connect and who has a Samba password. Flagged:
+  guests who can write, SMB1 allowed, users without a password.
+- Other machines' NFS and SMB shares mounted here. Flagged: a password in /etc/fstab.
+
+`n` exports a directory (a line in /etc/exports.d/ctrlpanel.exports; `exportfs -ra` must accept
+it), `s` shares one with Samba (a marked block in smb.conf, checked by `testparm`; on SELinux the
+directory is labelled samba_share_t), and `p` sets a Samba password with `smbpasswd`, in the
+terminal, never seen by the panel. `m` mounts another machine's share through fstab with
+automount and nofail; for SMB the password is typed in the terminal and kept in a root-only
+credentials file. The server is installed and started where missing. Tested in Debian 12 and
+Fedora 44 VMs, server and client on real kernels.
 
 **Logs off the machine.** Logs > Forwarding (or `ctrlpanel logs forward`) lists every way logs
 leave: rsyslog and syslog-ng rules that send to another host, the journal's uploader, auditd's
@@ -936,6 +954,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Packages: `h` (Installed), `t`, `e` (Sources) | hold or release; a repository on or off, edit its file |
 | Security > Certificates: `n`, `x`; Access control: Enter, `m`, `c`, `e` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce |
 | Storage > Volumes and swap: `e`, `n` | extend a logical volume, add a swap file |
+| Storage > Shares: `n`, `s`, `m`, `p`, `x` | export over NFS, share with Samba, mount another machine's share, set a Samba password, remove the panel's |
 | `*` (Containers): `s`/`x`/`r`, `l`, `p`, `D` | start, stop, restart; logs; restart policy; delete a stopped one |
 
 ## Platform support

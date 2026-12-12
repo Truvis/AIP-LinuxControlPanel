@@ -10,6 +10,7 @@
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
+use ratatui::text::{Line, Span};
 
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::security::Ctx;
@@ -22,7 +23,7 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 11] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs", "Backups", "Network disks"];
+const SUBS: [&str; 12] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs", "Backups", "Network disks", "Shares"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
 /// The disk map and partitioning.
@@ -37,6 +38,8 @@ const BTRFS: usize = 8;
 const BACKUPS: usize = 9;
 /// Network disks: NBD devices and iSCSI targets (see sys::netdisk).
 const NETDISKS: usize = 10;
+/// Shares: NFS exports and Samba shares served here, other machines' shares mounted here.
+const SHARES: usize = 11;
 
 /// The Storage section.
 pub struct Storage {
@@ -82,6 +85,8 @@ pub struct Storage {
     nd: crate::sys::netdisk::State,
     /// The portal last discovered and the targets it offers, for the second iSCSI form.
     nd_found: (String, Vec<(String, String)>),
+    /// Shares served and mounted, read when Shares is shown.
+    shares: crate::sys::shares::State,
     /// RAID and Btrfs are read again every few seconds until then (seconds since 1970): a
     /// change was just made, and what it started may show a moment later.
     watch_until: u64,
@@ -90,7 +95,7 @@ pub struct Storage {
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), watch_until: 0 }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), shares: Default::default(), watch_until: 0 }
     }
 }
 
@@ -115,6 +120,7 @@ impl Storage {
             BTRFS => self.btrfs_rows(),
             BACKUPS => self.backup_rows(),
             NETDISKS => self.netdisk_rows(),
+            SHARES => self.share_rows(),
             VOLUMES => {
                 let (vgs, lvs, swaps, pvs) = &self.vols;
                 let mut v: Vec<TRow> = Vec::new();
@@ -538,6 +544,205 @@ impl Storage {
         rows
     }
 
+    /// The Shares table: warnings first, then NFS exports, Samba shares and mounts.
+    fn share_rows(&self) -> Vec<TRow> {
+        use crate::sys::shares::Level;
+        let st = &self.shares;
+        let mut rows: Vec<TRow> = Vec::new();
+        for (i, w) in st.warnings.iter().enumerate() {
+            let (label, c) = match w.level {
+                Level::Risk => ("⚠ risk", RED),
+                Level::Broken => ("⚠ broken", YELLOW),
+                Level::Note => ("note", CYAN),
+            };
+            rows.push(TRow::new(format!("w:{i}"), vec![label.into(), w.about.clone(), String::new(), w.text.clone(), String::new(), String::new()]).color(0, c).color(3, c));
+        }
+        for (i, e) in st.exports.iter().enumerate() {
+            let state = if e.live { "exported" } else if st.nfs_active { "not exported" } else { "server off" };
+            rows.push(TRow::new(format!("nfs:{i}"), vec!["NFS export".into(), e.path.clone(), if e.client == "*" { "everyone (*)".into() } else { e.client.clone() }, e.access(), state.into(), format!("{}{}", e.place, if e.ours { " (ctrlpanel)" } else { "" })]).color(4, if e.live { GREEN } else { YELLOW }).color(5, DIM));
+        }
+        for (i, sh) in st.shares.iter().enumerate() {
+            let who = if sh.guest_ok { "guests, no password".to_string() } else if sh.valid_users.is_empty() { "any Samba user".into() } else { sh.valid_users.clone() };
+            let state = if st.smb_active { "shared" } else { "Samba off" };
+            rows.push(TRow::new(format!("smb:{i}"), vec!["SMB share".into(), format!("[{}] {}", sh.name, sh.path), who, sh.access(), state.into(), format!("{}{}", crate::sys::shares::SMB_CONF, if sh.ours { " (ctrlpanel)" } else { "" })]).color(4, if st.smb_active { GREEN } else { YELLOW }).color(5, DIM));
+        }
+        for (i, m) in st.mounts.iter().enumerate() {
+            rows.push(
+                TRow::new(format!("mnt:{i}"), vec![format!("{} mount", m.kind.to_uppercase()), m.target.clone(), m.source.clone(), if m.credentials.is_empty() { String::new() } else { format!("credentials {}", m.credentials) }, if m.mounted { "mounted".into() } else if m.options.contains("x-systemd.automount") { "on first use".into() } else { "not mounted".into() }, format!("{}{}", if m.fstab { "/etc/fstab" } else { "mounted by hand" }, if m.ours { " (ctrlpanel)" } else { "" })])
+                    .color(4, if m.mounted { GREEN } else { MUTED })
+                    .color(5, DIM),
+            );
+        }
+        if st.exports.is_empty() && st.shares.is_empty() && st.mounts.is_empty() {
+            rows.push(TRow::new("none", vec![String::new(), "nothing shared or mounted: n exports a directory over NFS, s shares one with Samba, m mounts another machine's share".into()]).color(1, MUTED));
+        }
+        rows
+    }
+
+    /// What the selected Shares row is: ("nfs" | "smb" | "mnt" | "w", index).
+    fn share_sel(&self) -> Option<(String, usize)> {
+        let k = self.table.selected()?.key.clone();
+        let (kind, i) = k.split_once(':')?;
+        Some((kind.to_string(), i.parse().ok()?))
+    }
+
+    /// Keys of the Shares tab; None for keys it leaves to the section.
+    fn share_key(&mut self, k: KeyCode, sh: &Shared) -> Option<Act> {
+        use crate::sys::shares;
+        let ctx = Ctx::system(sh.distro.family);
+        let sel = self.share_sel();
+        let st = &self.shares;
+        Some(match (k, sel.as_ref().map(|(k, i)| (k.as_str(), *i))) {
+            (KeyCode::Char('n'), _) => Act::Form {
+                title: " Export a directory over NFS ".into(),
+                tag: "sh-nfs",
+                fields: vec![
+                    Field::new("Directory", "", "the directory to export (created if missing)"),
+                    Field::new("Clients", "", "who may mount it: host names, addresses, a network such as 10.0.0.0/24, *.example.com, @netgroup, or * for everyone"),
+                    Field::choice("Access", "read-only", &["read-only", "read-write"], "read-only is the default in exports(5)"),
+                    Field::new("Options", "", "optional, comma-separated: no_subtree_check, all_squash, sec=krb5p, fsid=0... (root on a client is mapped to nobody unless you add no_root_squash)"),
+                ],
+            },
+            (KeyCode::Char('s'), _) => Act::Form {
+                title: " Share a directory with Samba (SMB) ".into(),
+                tag: "sh-smb",
+                fields: vec![
+                    Field::new("Name", "", "the share's name on the network (\\\\host\\NAME); a $ at the end hides it from browsing"),
+                    Field::new("Directory", "", "the directory to share (created if missing)"),
+                    Field::choice("Access", "read-only", &["read-only", "read-write"], "Samba shares are read-only unless set otherwise"),
+                    Field::choice("Who", "these users", &["these users", "any Samba user", "guests"], "guests need no password at all"),
+                    Field { show_if: Some((3, "these users".into())), ..Field::new("Users", "", "user names and @groups, separated by spaces; each needs a Samba password (p)") },
+                ],
+            },
+            (KeyCode::Char('m'), _) => Act::Form {
+                title: " Mount another machine's share ".into(),
+                tag: "sh-mount",
+                fields: vec![
+                    Field::choice("Kind", "smb", &["smb", "nfs"], "SMB (Windows, Samba, most NAS) or NFS"),
+                    Field::new("Share", "", "SMB: //HOST/share   NFS: HOST:/path"),
+                    Field::new("Mount point", "", "the local directory it appears in, e.g. /mnt/nas (created if missing)"),
+                    Field { show_if: Some((0, "smb".into())), ..Field::new("User", "", "the user name on that server (empty or guest: no password); the password is asked for next, in the terminal") },
+                    Field { show_if: Some((0, "smb".into())), ..Field::new("Owner here", "", "optional: the local user the files belong to, so they can write") },
+                ],
+            },
+            (KeyCode::Char('p'), s) => {
+                let user = match s {
+                    Some(("smb", i)) => st.shares.get(i).map(|x| x.valid_users.split([' ', ',']).find(|u| !u.is_empty() && !u.starts_with(['@', '+', '&'])).unwrap_or("").to_string()).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                Act::Form { title: " Set a Samba password ".into(), tag: "sh-pass", fields: vec![Field::new("User", user, "a user of this machine; smbpasswd asks for the new password in the terminal next")] }
+            }
+            (KeyCode::Char('x') | KeyCode::Delete, Some(("nfs", i))) => match st.exports.get(i) {
+                Some(e) => Act::plan(shares::nfs_remove_plan(&ctx, st, &e.path, Some(&e.client))),
+                None => Act::None,
+            },
+            (KeyCode::Char('x') | KeyCode::Delete, Some(("smb", i))) => match st.shares.get(i) {
+                Some(s) => Act::plan(shares::smb_remove_plan(&ctx, st, &s.name)),
+                None => Act::None,
+            },
+            (KeyCode::Char('x') | KeyCode::Delete, Some(("mnt", i))) => match st.mounts.get(i) {
+                Some(m) => Act::plan(shares::unmount_plan(&ctx, st, &m.target)),
+                None => Act::None,
+            },
+            (KeyCode::Char('x'), _) => Act::info("select an export, a share or a mount"),
+            (KeyCode::Char('e'), s) => {
+                let path = match s {
+                    Some(("nfs", i)) => st.exports.get(i).map(|e| e.place.rsplit_once(':').map_or(e.place.clone(), |(f, _)| f.to_string())),
+                    Some(("mnt", _)) => Some("/etc/fstab".to_string()),
+                    _ => Some(shares::SMB_CONF.to_string()),
+                };
+                match path {
+                    Some(p) => Act::Edit { path: p.clone(), initial: if crate::fsys::Root::default().exists(&p) { None } else { Some(String::new()) } },
+                    None => Act::None,
+                }
+            }
+            (KeyCode::Enter, Some((kind, i))) => self.share_detail(kind, i),
+            _ => return None,
+        })
+    }
+
+    /// A row's details: what it is, in words, and what is wrong with it.
+    fn share_detail(&self, kind: &str, i: usize) -> Act {
+        let st = &self.shares;
+        let warn_for = |about: &str| -> Vec<Line<'static>> {
+            let w: Vec<Line<'static>> = st.warnings.iter().filter(|w| w.about == about).map(|w| Line::from(Span::styled(format!("  ⚠ {}", w.text), fg(match w.level { crate::sys::shares::Level::Risk => RED, crate::sys::shares::Level::Broken => YELLOW, crate::sys::shares::Level::Note => CYAN })))).collect();
+            if w.is_empty() { Vec::new() } else { [vec![Line::from(""), heading("Watch out")], w].concat() }
+        };
+        match kind {
+            "nfs" => {
+                let Some(e) = st.exports.get(i) else { return Act::None };
+                let mut l = vec![
+                    kv("Directory", e.path.clone(), CYAN),
+                    kv("Clients", if e.client == "*" { "everyone who can reach port 2049".into() } else { e.client.clone() }, FG),
+                    kv("Access", e.access(), FG),
+                    kv("Options", if e.options.is_empty() { "the defaults: ro, sync, root_squash, secure".into() } else { e.options.clone() }, MUTED),
+                    kv("Exported now", if e.live { "yes" } else { "no" }, if e.live { GREEN } else { YELLOW }),
+                    kv("Set in", e.place.clone(), DIM),
+                    kv("Set up by", if e.ours { "ctrlpanel (x removes it)" } else { "not ctrlpanel: e edits the file" }, if e.ours { GREEN } else { MUTED }),
+                ];
+                l.extend(warn_for(&format!("NFS {} to {}", e.path, e.client)));
+                Act::Detail(format!("NFS export {}", e.path), l)
+            }
+            "smb" => {
+                let Some(s) = st.shares.get(i) else { return Act::None };
+                let mut l = vec![
+                    kv("Share", format!("[{}]", s.name), CYAN),
+                    kv("Directory", s.path.clone(), FG),
+                    kv("Access", s.access(), FG),
+                    kv("Who", if s.guest_ok { "anyone, no password".into() } else if s.valid_users.is_empty() { "any user with a Samba password".into() } else { s.valid_users.clone() }, FG),
+                ];
+                if !s.comment.is_empty() {
+                    l.push(kv("Comment", s.comment.clone(), MUTED));
+                }
+                if let Some(u) = &st.smb_users {
+                    l.push(kv("Samba passwords", if u.is_empty() { "nobody has one yet (p sets one)".into() } else { u.join(", ") }, MUTED));
+                }
+                l.push(kv("Set up by", if s.ours { "ctrlpanel (x removes it)" } else { "not ctrlpanel: e edits smb.conf" }, if s.ours { GREEN } else { MUTED }));
+                l.push(Line::from(""));
+                l.push(heading("As Samba reads it (testparm -s)"));
+                for (k, v) in &s.params {
+                    l.push(kvw(k, v.clone(), 22, FG));
+                }
+                l.extend(warn_for(&format!("SMB [{}]", s.name)));
+                Act::Detail(format!("SMB share [{}]", s.name), l)
+            }
+            "mnt" => {
+                let Some(m) = st.mounts.get(i) else { return Act::None };
+                let mut l = vec![
+                    kv("From", m.source.clone(), CYAN),
+                    kv("At", m.target.clone(), FG),
+                    kv("State", if m.mounted { "mounted" } else if m.options.contains("x-systemd.automount") { "mounted on first use" } else { "not mounted" }, FG),
+                    kv("Options", m.options.clone(), MUTED),
+                ];
+                if !m.credentials.is_empty() {
+                    l.push(kv("Credentials", format!("{} (the password is kept there, not in fstab)", m.credentials), FG));
+                }
+                l.extend(warn_for(&format!("{} mount {}", m.kind.to_uppercase(), m.target)));
+                Act::Detail(format!("{} mount {}", m.kind.to_uppercase(), m.target), l)
+            }
+            _ => {
+                let Some(w) = st.warnings.get(i) else { return Act::None };
+                Act::Detail(w.about.clone(), vec![Line::from(Span::styled(w.text.clone(), fg(FG)))])
+            }
+        }
+    }
+
+    /// The Shares forms.
+    fn share_form(&mut self, tag: &str, v: &[String], sh: &Shared) -> Result<Act, String> {
+        use crate::sys::shares;
+        let ctx = Ctx::system(sh.distro.family);
+        let g = |n: usize| v.get(n).map(String::as_str).unwrap_or("").trim();
+        let st = &self.shares;
+        match tag {
+            "sh-nfs" => shares::nfs_add_plan(&ctx, st, g(0), g(1), g(2) == "read-write", g(3)),
+            "sh-smb" => shares::smb_add_plan(&ctx, st, g(0), g(1), g(2) == "read-write", if g(3) == "these users" { g(4) } else { "" }, g(3) == "guests"),
+            "sh-mount" => shares::mount_plan(&ctx, st, g(0), g(1), g(2), g(3), g(4)),
+            "sh-pass" => shares::smb_password_plan(&ctx, st, g(0)),
+            _ => return Ok(Act::None),
+        }
+        .map(Act::Confirm)
+    }
+
     /// Keys of the Network disks tab; None for keys it leaves to the section.
     fn netdisk_key(&mut self, k: KeyCode, sh: &Shared) -> Option<Act> {
         use crate::sys::netdisk;
@@ -834,6 +1039,21 @@ impl View for Storage {
                     true,
                 )
             }
+            SHARES => {
+                let st = &self.shares;
+                let nfs = if !st.nfs { "NFS server not installed".to_string() } else { format!("NFS server {}", if st.nfs_active { "running" } else { "not running" }) };
+                let smb = if !st.smb { "Samba not installed".to_string() } else { format!("Samba {}", if st.smb_active { "running" } else { "not running" }) };
+                let risks = st.warnings.iter().filter(|w| w.level == crate::sys::shares::Level::Risk).count();
+                let title = format!("Shares: {nfs} · {smb}{}", if risks > 0 { format!(" · {risks} risk{}", if risks == 1 { "" } else { "s" }) } else { String::new() });
+                self.table.render(
+                    f,
+                    body,
+                    &title,
+                    &["KIND", "WHAT", "WHO", "ACCESS", "STATE", "SET IN"],
+                    &[Constraint::Length(11), Constraint::Min(30), Constraint::Length(24), Constraint::Length(34), Constraint::Length(13), Constraint::Length(34)],
+                    true,
+                )
+            }
             NETDISKS => {
                 let st = &self.nd;
                 let title = format!("Network disks: NBD (nbd-client {}) and iSCSI (iscsiadm {})  (n NBD export · s iSCSI target · c connect now · d disconnect for now · x disconnect and forget · b at boot)", if st.nbd_client { "installed" } else { "not installed" }, if st.iscsiadm { "installed" } else { "not installed" });
@@ -914,6 +1134,11 @@ impl View for Storage {
         }
         if self.sub == NETDISKS
             && let Some(a) = self.netdisk_key(k.code, sh)
+        {
+            return a;
+        }
+        if self.sub == SHARES
+            && let Some(a) = self.share_key(k.code, sh)
         {
             return a;
         }
@@ -1097,6 +1322,9 @@ impl View for Storage {
         if i == NETDISKS {
             self.nd = crate::sys::netdisk::read(&Ctx::system(_sh.distro.family));
         }
+        if i == SHARES {
+            self.shares = crate::sys::shares::read(&Ctx::system(_sh.distro.family));
+        }
         if i == DISKS {
             self.disks.activate();
             return Act::None;
@@ -1139,6 +1367,10 @@ impl View for Storage {
             self.nd = crate::sys::netdisk::read(&Ctx::system(sh.distro.family));
             self.rebuild();
         }
+        if self.sub == SHARES {
+            self.shares = crate::sys::shares::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
         self.activate(sh);
     }
 
@@ -1153,6 +1385,7 @@ impl View for Storage {
             DISKS => self.disks.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
             BACKUPS => vec![("r", "run now"), ("t", "timer on/off"), ("l", "log"), ("e", "edit its file"), ("i", "details")],
+            SHARES => vec![("n", "export over NFS"), ("s", "share with Samba"), ("m", "mount a share"), ("p", "Samba password"), ("x", "remove the panel's"), ("e", "edit its file"), ("Enter", "details")],
             NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("c", "connect / log in now"), ("d", "disconnect / log out for now"), ("x", "disconnect / log out and forget"), ("b", "at boot on/off")],
             BTRFS => vec![("c", "scrub"), ("s", "cancel the scrub"), ("b", "balance"), ("n", "new snapshot"), ("x", "delete a snapshot"), ("z", "reset error counters"), ("i", "details")],
             RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
@@ -1193,6 +1426,9 @@ impl View for Storage {
         }
         if tag.starts_with("nd-") {
             return self.netdisk_form(tag, &v, sh);
+        }
+        if tag.starts_with("sh-") {
+            return self.share_form(tag, &v, sh);
         }
         if tag.starts_with("btrfs-") {
             use crate::sys::btrfs;

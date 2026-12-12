@@ -698,6 +698,60 @@ first run sends the journal from its start, then it follows it.
 .B logs forward test
 Log a message (logger, tag ctrlpanel, user.notice) with a marker to look for on the collector.
 .TP
+.BR shares " [" list "] [" \-\-json ]
+What this machine serves and mounts: NFS exports from /etc/exports and /etc/exports.d (each
+client with its access in words, and whether the kernel exports it now: exportfs \-v), Samba
+shares as testparm \-s loads them (path, read-only or not, who may connect, guests), the users
+with a Samba password (pdbedit \-L), and other machines' NFS and SMB shares mounted here or in
+/etc/fstab. What is risky or broken is listed after: no_root_squash, read-write to everyone,
+insecure, an option list apart from its client (a space before "("), guests who can write, SMB1
+allowed, users without a Samba password, a password in /etc/fstab. Exit 2 when something is
+risky. In the panel: Storage \(fc Shares.
+.TP
+\fBshares nfs add\fP \fIPATH CLIENTS\fP [\fBrw\fP|\fBro\fP] [\fIOPTIONS\fP]
+Export \fIPATH\fP to \fICLIENTS\fP (host names, addresses, networks such as 10.0.0.0/24,
+*.example.com, @netgroup, or * for everyone; comma-separated), read-only unless \fBrw\fP, with
+the defaults of exports(5) (sync, root_squash, secure) and any \fIOPTIONS\fP exports(5) lists.
+The line goes in
+.IR /etc/exports.d/ctrlpanel.exports ;
+exportfs \-ra re-exports and must not report an error, or the change is rolled back. The NFS
+server is installed and started where missing.
+.TP
+\fBshares nfs remove\fP \fIPATH\fP [\fICLIENT\fP]
+Stop exporting \fIPATH\fP (to \fICLIENT\fP only); exports set elsewhere are left alone.
+.TP
+\fBshares smb add\fP \fINAME PATH\fP [\fBrw\fP|\fBro\fP] [\fIUSERS\fP|\fBguest\fP]
+Share \fIPATH\fP as \fINAME\fP with Samba, read-only unless \fBrw\fP: for \fIUSERS\fP (user
+names and @groups, comma-separated), for anyone with a Samba password when none are given, or
+for guests without a password. The share is added to
+.I /etc/samba/smb.conf
+between marker lines, testparm \-s must load the result, and smbd reads it again (smbcontrol
+all reload-config). Samba is installed and started where missing; on Arch, which ships no
+smb.conf, one is created with a [global] for a standalone server.
+.TP
+\fBshares smb remove\fP \fINAME\fP
+Stop sharing \fINAME\fP (a share the panel added; the files stay).
+.TP
+\fBshares smb password\fP \fIUSER\fP
+Set \fIUSER\fP's Samba password: smbpasswd \-a asks for it in the terminal. Samba's password
+database is saved first, so a rollback puts it back. The Unix account must exist.
+.TP
+\fBshares mount nfs\fP \fIHOST\fP:/\fIPATH DIR\fP
+Mount another machine's NFS export at \fIDIR\fP: an /etc/fstab line with _netdev, nofail and
+x-systemd.automount (mounted on first use, unmounted after 10 idle minutes; a server that's down
+doesn't stop the boot), mounted now to prove it works.
+.TP
+\fBshares mount smb\fP //\fIHOST\fP/\fISHARE DIR\fP [\fIUSER\fP|\fBguest\fP] [\fIOWNER\fP]
+Mount an SMB share at \fIDIR\fP the same way, as \fIUSER\fP or as guest. The password is asked
+for in the terminal and kept in
+.IR /etc/ctrlpanel/cifs/HOST\-SHARE
+(mode 0600) through credentials=, never in /etc/fstab. \fIOWNER\fP makes the files belong to
+that local user (uid= and gid=), so they can write.
+.TP
+\fBshares unmount\fP \fIDIR\fP
+Unmount a share mounted from another machine and forget it: its fstab line, and the
+credentials file the panel made for it.
+.TP
 .BR netdisk " [" list "] [" \-\-json ]
 Network block devices: NBD devices (configured in /etc/nbdtab or connected: /sys/block/nbdN/pid),
 with their server and export, size, whether they connect at boot and where they are mounted;
