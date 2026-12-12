@@ -76,18 +76,22 @@ def setup_script(fam, proxy):
     p = proxy
     if fam == "deb":
         # the mirrors over https: a proxy that inspects TLS may refuse plain http (405)
-        net = ("sed -i 's|http://\\(archive\\|security\\|deb\\)\\.|https://\\1.|' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null; "
+        # (# delimits: with |, sed reads \\| as a literal bar instead of "or"); cloud-init writes the
+        # sources while it runs, so it is waited for first
+        net = ("cloud-init status --wait >/dev/null 2>&1; "
+               "sed -i 's#http://\\(archive\\|security\\|deb\\)\\.#https://\\1.#' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null; "
                + (f"printf 'Acquire::http::Proxy \"{p}\";\\nAcquire::https::Proxy \"{p}\";\\n' > /etc/apt/apt.conf.d/90proxy; " if p else ""))
         ca = "[ -s /work/extra-ca.crt ] && cp /work/extra-ca.crt /usr/local/share/ca-certificates/extra-ca.crt && update-ca-certificates >/dev/null 2>&1; "
-        inst = (f"export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null 2>&1; apt-get install -y -q {PKGS['deb']} >/dev/null 2>&1 || "
-                f"for x in {PKGS['deb']}; do apt-get install -y -q $x >/dev/null 2>&1 || echo MISSING $x; done")
+        # apt's output goes to /work/prep.log (the shared folder), to see why a package is missing
+        inst = (f"export DEBIAN_FRONTEND=noninteractive; apt-get update -q >>/work/prep.log 2>&1; apt-get install -y -q {PKGS['deb']} >>/work/prep.log 2>&1 || "
+                f"for x in {PKGS['deb']}; do apt-get install -y -q $x >>/work/prep.log 2>&1 || echo MISSING $x; done")
     else:
         net = (f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf; " if p else "")
         ca = "[ -s /work/extra-ca.crt ] && cp /work/extra-ca.crt /etc/pki/ca-trust/source/anchors/extra-ca.crt && update-ca-trust; "
         # EPEL for nbd and the iSCSI target on the RHEL family (Fedora has them)
         epel = "grep -q '^ID=\"\\?fedora' /etc/os-release || dnf -y -q install epel-release >/dev/null 2>&1; "
-        inst = (epel + f"dnf -y -q install {PKGS['rpm']} >/dev/null 2>&1 || "
-                f"for x in {PKGS['rpm']}; do dnf -y -q install $x >/dev/null 2>&1 || echo MISSING $x; done")
+        inst = (epel + f"dnf -y -q install {PKGS['rpm']} >>/work/prep.log 2>&1 || "
+                f"for x in {PKGS['rpm']}; do dnf -y -q install $x >>/work/prep.log 2>&1 || echo MISSING $x; done")
     return ca + net + inst + "; echo setup-done"
 
 

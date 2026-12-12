@@ -12,7 +12,8 @@ of its own, then systemd), the services the suites expect started, then each sui
 its output in OUTDIR/NAME/SUITE.log, and the command-line matrix as root and as nobody from the
 host. EXTRA_CA=FILE: a CA the containers trust (a TLS-intercepting proxy in front of the
 mirrors). OUTDIR/results.json and OUTDIR/results.md collect the counts. JOBS=N distributions at a
-time (default 3); the container is removed once its suites end (KEEP=1 keeps it).
+time (default 3); the container is removed once its suites end (KEEP=1 keeps it). Run again
+with the same OUTDIR to resume: distributions that finished are kept (FORCE=1 reruns them).
 """
 import json, os, re, shutil, subprocess, sys, threading, time
 
@@ -214,6 +215,10 @@ def main():
     gate = threading.Semaphore(int(os.environ.get("JOBS", "3")))
 
     def one(n):
+        # a distribution whose run ended (its matrix as nobody recorded) is kept; FORCE=1 reruns it
+        if not os.environ.get("FORCE") and "cli_matrix (nobody)" in results.get(n, {}).get("suites", {}):
+            print(f"{n} kept from the last run", flush=True)
+            return
         with gate:
             try:
                 run_distro(n, binary, out, results, lock)
