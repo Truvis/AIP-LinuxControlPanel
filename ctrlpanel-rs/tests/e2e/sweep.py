@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
+# SPDX-License-Identifier: MIT
+"""Every management suite on every distribution, in Docker containers booted with systemd.
+
+usage: python3 tests/e2e/sweep.py BINARY OUTDIR [NAME...]     (from ctrlpanel-rs/; root, docker)
+
+For each distribution: a privileged container whose PID 1 is sweep-boot.sh (packages, a cgroup
+of its own, then systemd), the services the suites expect started, then each suite in turn with
+its output in OUTDIR/NAME/SUITE.log, and the command-line matrix as root and as nobody from the
+host. EXTRA_CA=FILE: a CA the containers trust (a TLS-intercepting proxy in front of the
+mirrors). OUTDIR/results.json and OUTDIR/results.md collect the counts. JOBS=N distributions at a
+time (default 3); the container is removed once its suites end (KEEP=1 keeps it).
+"""
+import json, os, re, shutil, subprocess, sys, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DISTROS = {
+    "deb12": ("public.ecr.aws/docker/library/debian:12", "deb"),
+    "deb13": ("public.ecr.aws/docker/library/debian:13", "deb"),
+    "u2204": ("public.ecr.aws/ubuntu/ubuntu:22.04", "deb"),
+    "u2404": ("public.ecr.aws/ubuntu/ubuntu:24.04", "deb"),
+    "u2604": ("mirror.gcr.io/library/ubuntu:26.04", "deb"),
+    "fed41": ("quay.io/fedora/fedora:41", "rpm"),
+    "fed44": ("quay.io/fedora/fedora:44", "rpm"),
+    "alma8": ("quay.io/almalinuxorg/almalinux:8", "rpm"),
+    "alma9": ("quay.io/almalinuxorg/almalinux:9", "rpm"),
+    "alma10": ("quay.io/almalinuxorg/almalinux:10", "rpm"),
+    "rocky8": ("quay.io/rockylinux/rockylinux:8", "rpm"),
+    "cs9": ("quay.io/centos/centos:stream9", "rpm"),
+    "cs10": ("quay.io/centos/centos:stream10", "rpm"),
+    "al2023": ("public.ecr.aws/amazonlinux/amazonlinux:2023", "rpm"),
+    "arch": ("ghcr.io/archlinux/archlinux:latest", "arch"),
+}
+# in this order: the firewall last, after the suites that read it as shipped
+COMMON = ["e2e.sh", "e2e-hooks.sh", "e2e-preload.sh", "e2e-checks.sh", "e2e-persist.sh",
+          "e2e-report.sh", "e2e-apps.sh", "e2e-manage.sh", "e2e-perfhist.sh", "e2e-autofs.sh",
+          "e2e-interrupt.py", "e2e-startup.sh", "e2e-fw.sh"]
+EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch": ["e2e-arch.sh"], "deb": []}
+SKIP = {("arch", "e2e-autofs.sh"): "autofs is only in the AUR"}
+TIMEOUT = 1800
+COUNTS = [re.compile(r"(\d+) passed, (\d+) failed"), re.compile(r"passed (\d+), failed (\d+)")]
+
+
+def sh(cmd, timeout=None, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+
+
+def counts(text):
+    """(passed, failed) from the suite's last summary line, or None."""
+    for line in reversed(text.splitlines()):
+        for rx in COUNTS:
+            m = rx.search(line)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def inside(c):
+    """docker exec into the container's cgroup namespace (sweep-boot.sh gives systemd one of its
+    own; docker exec alone stays in the host's, where every path has /sw-NAME in front)."""
+    return ["docker", "exec", "-w", "/work", c, "nsenter", "-t", "1", "-C", "--"]
+
+
+def setup_services(c, fam):
+    """Start what the suites expect running; nginx without IPv6 needs its [::] listen gone."""
+    units = {"deb": "ssh cron nginx haproxy", "rpm": "sshd crond nginx haproxy",
+             "arch": "sshd cronie nginx haproxy"}[fam]
+    script = f"""
+for u in {units}; do systemctl enable --now $u >/dev/null 2>&1 || echo "start $u failed"; done
+if ! systemctl -q is-active nginx && [ ! -e /proc/net/if_inet6 ]; then
+    sed -i -E '/listen[[:space:]]+\\[::\\]/d' /etc/nginx/sites-enabled/default /etc/nginx/nginx.conf 2>/dev/null
+    systemctl restart nginx
+fi
+systemctl is-active {units} | tr '\\n' ' '
+"""
+    return sh(["docker", "exec", c, "sh", "-c", script], timeout=300).stdout.strip()
+
+
+def run_distro(name, binary, out, results, lock):
+    image, fam = DISTROS[name]
+    c = f"sw-{name}"
+    work = os.path.join(out, name, "work")
+    logs = os.path.join(out, name)
+    os.makedirs(work, exist_ok=True)
+    for f in os.listdir(HERE):
+        p = os.path.join(HERE, f)
+        if os.path.isfile(p):
+            shutil.copy(p, work)
+    shutil.copy(binary, os.path.join(work, "ctrlpanel"))
+    if os.environ.get("EXTRA_CA"):
+        shutil.copy(os.environ["EXTRA_CA"], os.path.join(work, "extra-ca.crt"))
+    import pyte, wcwidth  # the host's, for the Python suites where the distribution has none
+    for mod in (pyte, wcwidth):
+        src = os.path.dirname(mod.__file__)
+        shutil.copytree(src, os.path.join(work, "pylib", os.path.basename(src)), dirs_exist_ok=True)
+    res = {"image": image, "family": fam, "suites": {}}
+
+    def note(key, val):
+        with lock:
+            res[key] = val
+            results[name] = res
+
+    subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+    r = sh(["docker", "run", "-d", "--name", c, "--hostname", c, "--privileged", "--cgroupns=host",
+            "--tmpfs", "/run", "--tmpfs", "/run/lock", "-v", f"{work}:/work", image,
+            "sh", "/work/sweep-boot.sh", fam, c])
+    if r.returncode:
+        note("error", "can't start: " + r.stderr.strip()[-300:])
+        return
+    t0 = time.time()
+    state = ""
+    while time.time() - t0 < 1500:
+        time.sleep(10)
+        if os.path.exists(os.path.join(work, "installed")):
+            state = sh(["docker", "exec", c, "systemctl", "is-system-running"], timeout=60).stdout.strip()
+            if state in ("running", "degraded"):
+                break
+        if sh(["docker", "inspect", "-f", "{{.State.Running}}", c]).stdout.strip() != "true":
+            state = "exited"
+            break
+    blog = os.path.join(work, "boot.log")
+    missing = re.findall(r"^MISSING (\S+)", open(blog).read(), re.M) if os.path.exists(blog) else []
+    note("boot", {"state": state, "seconds": int(time.time() - t0), "missing": missing})
+    if state not in ("running", "degraded"):
+        note("error", f"didn't boot ({state})")
+        return
+    note("services", setup_services(c, fam))
+    note("systemd", sh(["docker", "exec", c, "sh", "-c", "systemctl --version | head -1"]).stdout.strip())
+    note("os", sh(["docker", "exec", c, "sh", "-c", ". /etc/os-release; echo $PRETTY_NAME"]).stdout.strip())
+    for suite in COMMON + EXTRA[fam]:
+        if (fam, suite) in SKIP:
+            res["suites"][suite] = {"skipped": SKIP[(fam, suite)]}
+            continue
+        with open(os.path.join(work, suite)) as f:
+            runner = "python3" if suite.endswith(".py") else ("bash" if "bash" in f.readline() else "sh")
+        t1 = time.time()
+        try:
+            r = sh([*inside(c), runner, f"/work/{suite}", "/work/ctrlpanel"], timeout=TIMEOUT)
+            text, rc = r.stdout + r.stderr, r.returncode
+        except subprocess.TimeoutExpired as e:
+            text, rc = (e.stdout or b"").decode(errors="replace") + "\nTIMEOUT", -1
+        with open(os.path.join(logs, suite + ".log"), "w") as f:
+            f.write(text)
+        n = counts(text)
+        fails = [l.strip() for l in text.splitlines() if re.match(r"\s*(FAIL|not ok|BAD)\b", l)]
+        with lock:
+            res["suites"][suite] = {"passed": n[0] if n else None, "failed": n[1] if n else None,
+                                    "rc": rc, "seconds": int(time.time() - t1), "fails": fails[:40]}
+            results[name] = res
+        save(out, results, lock)
+    for who, uid in (("root", []), ("nobody", ["65534"])):
+        # the matrix switches to the user itself (setpriv), and judges the answers as that user's
+        r = sh(["python3", os.path.join(HERE, "cli_matrix.py"), f"{name}-{who}", "/work/ctrlpanel", *uid, "--",
+                *inside(c)], timeout=TIMEOUT)
+        with open(os.path.join(logs, f"cli_matrix-{who}.log"), "w") as f:
+            f.write(r.stdout + r.stderr)
+        last = (r.stdout.strip().splitlines() or [""])[-1]
+        with lock:
+            res["suites"][f"cli_matrix ({who})"] = {"summary": last, "rc": r.returncode}
+    save(out, results, lock)
+    if not os.environ.get("KEEP"):
+        subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+        # the cgroup directories the container's systemd left behind
+        subprocess.run(f"find /sys/fs/cgroup/unified/{c} -depth -type d -exec rmdir {{}} + 2>/dev/null", shell=True)
+
+
+def save(out, results, lock):
+    with lock:
+        data = json.dumps(results, indent=1, sort_keys=True)
+    with open(os.path.join(out, "results.json"), "w") as f:
+        f.write(data)
+    rows = []
+    for name in sorted(results):
+        r = results[name]
+        if "error" in r:
+            rows.append(f"| {name} | {r.get('os', r['image'])} | {r['error']} |")
+            continue
+        cells = []
+        for s, v in r.get("suites", {}).items():
+            if "skipped" in v:
+                cells.append(f"{s} skipped")
+            elif "summary" in v:
+                cells.append(f"{s}: {v['summary']}")
+            else:
+                cells.append(f"{s} {v['passed']}/{(v['passed'] or 0) + (v['failed'] or 0)}" if v["passed"] is not None
+                             else f"{s} no result (rc {v['rc']})")
+        rows.append(f"| {name} | {r.get('os', r['image'])}, {r.get('systemd', '')} | {'; '.join(cells)} |")
+    with open(os.path.join(out, "results.md"), "w") as f:
+        f.write("| | system | suites |\n|---|---|---|\n" + "\n".join(rows) + "\n")
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    binary, out = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+    names = sys.argv[3:] or list(DISTROS)
+    os.makedirs(out, exist_ok=True)
+    results, lock = {}, threading.Lock()
+    if os.path.exists(os.path.join(out, "results.json")):
+        with open(os.path.join(out, "results.json")) as f:
+            results.update(json.load(f))
+    gate = threading.Semaphore(int(os.environ.get("JOBS", "3")))
+
+    def one(n):
+        with gate:
+            try:
+                run_distro(n, binary, out, results, lock)
+            except Exception as e:  # one distribution's trouble mustn't stop the others
+                with lock:
+                    results.setdefault(n, {"image": DISTROS[n][0]})["error"] = f"runner: {e!r}"
+            save(out, results, lock)
+            print(f"{n} done", flush=True)
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(open(os.path.join(out, "results.md")).read())
+
+
+if __name__ == "__main__":
+    main()

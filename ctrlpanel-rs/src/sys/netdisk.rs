@@ -78,6 +78,8 @@ pub struct State {
     pub nbd_client: bool,
     /// The nbd module is loaded.
     pub nbd_module: bool,
+    /// udevadm is installed (to wait for udev after loading the module).
+    pub udevadm: bool,
     /// The NBD devices configured or connected.
     pub nbd: Vec<Nbd>,
     /// iscsiadm is installed.
@@ -242,7 +244,7 @@ fn nbd_enabled(ctx: &Ctx, dev: &str) -> bool {
 
 /// Read the network block devices.
 pub fn read(ctx: &Ctx) -> State {
-    let mut st = State { nbd_client: ctx.have("nbd-client"), nbd_module: ctx.exists("/sys/module/nbd"), iscsiadm: ctx.have("iscsiadm"), ..Default::default() };
+    let mut st = State { nbd_client: ctx.have("nbd-client"), nbd_module: ctx.exists("/sys/module/nbd"), udevadm: ctx.have("udevadm"), iscsiadm: ctx.have("iscsiadm"), ..Default::default() };
     let mounts = ctx.file("/proc/self/mounts").unwrap_or_default();
     let mut by_dev: BTreeMap<String, Nbd> = BTreeMap::new();
     for (dev, host, export, opts) in nbdtab(&ctx.file(NBDTAB).unwrap_or_default()) {
@@ -357,9 +359,7 @@ pub fn nbd_connect_plan(ctx: &Ctx, st: &State, host: &str, export: &str, port: &
     }
     let mut plan = Plan::new(format!("Connect the NBD export {export} on {host}{} as /dev/{dev}", if port == NBD_PORT { String::new() } else { format!(":{port}") }), "netdisk");
     install_step(ctx, true, st.nbd_client, &mut plan)?;
-    if !st.nbd_module {
-        plan.steps.push(Step::Run { argv: vec!["modprobe".into(), "nbd".into()], undo: Some(vec!["true".into()]) });
-    }
+    load_module(st, &mut plan);
     let old = ctx.file(NBDTAB).unwrap_or_default();
     let mut text = old.clone();
     if !text.is_empty() && !text.ends_with('\n') {
@@ -532,6 +532,18 @@ pub fn iscsi_login_plan(ctx: &Ctx, st: &State, p: &str, target: &str, boot: bool
 /// Connect or log in now, as configured, leaving what happens at boot alone: an NBD device
 /// from its nbdtab line, an iSCSI target from its node record. For one that is configured but
 /// not connected: after a reboot with boot off, after `down`, or after a server went away.
+/// Load the nbd module when it isn't, then wait for udev: loading it adds /dev/nbd0 to nbd15,
+/// and udev probing a new device holds it open, so nbd-client right away can find it busy
+/// ("nbd0 already in use"; seen once in a Fedora 44 VM, a retry connected).
+fn load_module(st: &State, plan: &mut Plan) {
+    if !st.nbd_module {
+        plan.steps.push(Step::Run { argv: vec!["modprobe".into(), "nbd".into()], undo: Some(vec!["true".into()]) });
+        if st.udevadm {
+            plan.steps.push(Step::Run { argv: vec!["udevadm".into(), "settle".into(), "--timeout=30".into()], undo: Some(vec!["true".into()]) });
+        }
+    }
+}
+
 pub fn up_plan(st: &State, what: &str) -> Result<Plan, String> {
     let w = what.trim().trim_start_matches("/dev/");
     if let Some(n) = st.nbd.iter().find(|n| n.dev == w) {
@@ -542,9 +554,7 @@ pub fn up_plan(st: &State, what: &str) -> Result<Plan, String> {
             return Err(format!("/dev/{w} has no line in {NBDTAB} to connect from: add it with n"));
         }
         let mut plan = Plan::new(format!("Connect /dev/{w} ({} on {})", n.export, n.host), "netdisk");
-        if !st.nbd_module {
-            plan.steps.push(Step::Run { argv: vec!["modprobe".into(), "nbd".into()], undo: Some(vec!["true".into()]) });
-        }
+        load_module(st, &mut plan);
         plan.steps.push(Step::Run { argv: vec!["nbd-client".into(), w.into()], undo: Some(vec!["nbd-client".into(), "-d".into(), format!("/dev/{w}")]) });
         return Ok(plan);
     }
@@ -716,6 +726,9 @@ mod tests {
         // up: from nbdtab, loading the module when it isn't
         let p = up_plan(&st(nbd(false, "10.0.0.5", &[]), iscsi(false), false), "/dev/nbd0").unwrap();
         assert_eq!(argvs(&p), [("modprobe nbd".to_string(), "true".to_string()), ("nbd-client nbd0".into(), "nbd-client -d /dev/nbd0".into())]);
+        // with udevadm, udev's probing of the new devices is waited for before connecting
+        let p = up_plan(&State { udevadm: true, ..st(nbd(false, "10.0.0.5", &[]), iscsi(false), false) }, "nbd0").unwrap();
+        assert_eq!(argvs(&p)[..2], [("modprobe nbd".to_string(), "true".to_string()), ("udevadm settle --timeout=30".into(), "true".into())]);
         assert!(up_plan(&st(nbd(true, "10.0.0.5", &[]), iscsi(false), true), "nbd0").unwrap_err().contains("already"));
         assert!(up_plan(&st(nbd(false, "", &[]), iscsi(false), true), "nbd0").unwrap_err().contains("nbdtab"));
         let p = up_plan(&st(nbd(false, "h", &[]), iscsi(false), true), "iqn.2026-12.test:d1").unwrap();

@@ -604,6 +604,26 @@ fn mapped(root: &Root, lib: &str, maps: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The mount point holding `path` when that mount is noexec, from a mountinfo (proc_pid_mountinfo(5):
+/// the mount point is field 5, its own options field 6, octal escapes such as \040 for a space).
+/// The longest mount point that contains the path wins.
+fn noexec_mount(mountinfo: &str, path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let unescape = |s: &str| s.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            Some((unescape(f.get(4)?), f.get(5)?.split(',').any(|o| o == "noexec")))
+        })
+        .filter(|(m, _)| m == "/" || path == m || path.starts_with(&format!("{m}/")))
+        .max_by_key(|(m, _)| m.len())
+        .filter(|(_, noexec)| *noexec)
+        .map(|(m, _)| m)
+}
+
 /// Who a process is, for the messages.
 struct ProcInfo {
     /// Its process id.
@@ -700,11 +720,22 @@ pub fn processes(root: &Root) -> Scan {
                 let any: Vec<&str> = lines.iter().map(|(_, p)| *p).collect();
                 let n = libs.iter().filter(|l| mapped(root, l, &code).is_some()).count();
                 let refused = libs.iter().filter(|l| mapped(root, l, &code).is_none() && mapped(root, l, &any).is_some()).count();
+                // glibc 2.43 (Fedora 44) unmaps what it mapped when the code can't be: then only the
+                // mount says why
+                let unloaded: Vec<&str> = libs.iter().copied().filter(|l| mapped(root, l, &code).is_none()).collect();
+                let mounts = root.read_string(&format!("{base}/mountinfo")).unwrap_or_default();
+                let noexec = unloaded.iter().find_map(|l| noexec_mount(&mounts, l).map(|m| (*l, m)));
+                let missing = unloaded.iter().find(|l| l.starts_with('/') && !root.exists(l));
                 match (n, secure) {
                     (n, _) if n == libs.len() => "loaded".to_string(),
                     (0, _) if refused > 0 => "not loaded: ld.so mapped the file but couldn't map its code (a noexec mount refuses it)".to_string(),
                     (0, true) => "not loaded: secure-execution mode (setuid or file capabilities) ignores it".to_string(),
-                    (0, false) => "not loaded (missing file, or the program isn't dynamically linked)".to_string(),
+                    (0, false) if noexec.is_some() => {
+                        let (l, m) = noexec.unwrap_or_default();
+                        format!("not loaded: {l} is on {m}, mounted noexec, where ld.so can't map its code")
+                    }
+                    (0, false) if missing.is_some() => format!("not loaded: {} doesn't exist", missing.copied().unwrap_or_default()),
+                    (0, false) => "not loaded (the program isn't dynamically linked, or ld.so refused the file)".to_string(),
                     (n, _) => format!("{n} of {} loaded", libs.len()),
                 }
             };
@@ -1103,6 +1134,19 @@ mod tests {
                 ("/proc/400/comm", "sleep\n"),
                 ("/proc/400/status", "Uid:\t0\t0\t0\t0\n"),
                 ("/proc/400/maps", "55d0c0000000-55d0c0001000 r-xp 00000000 08:01 131 /usr/bin/sleep\n7f341556e000-7f341558d000 r--p 00000000 00:68 3 /dev/shm/libz-e2e.so\n"),
+                // glibc 2.43 (Fedora 44) leaves nothing mapped: the mount says why
+                ("/proc/500/environ", &env(&["LD_PRELOAD=/dev/shm/libz-x.so"])),
+                ("/proc/500/comm", "sleep\n"),
+                ("/proc/500/status", "Uid:\t0\t0\t0\t0\n"),
+                ("/proc/500/maps", "55d0c0000000-55d0c0001000 r-xp 00000000 08:01 131 /usr/bin/sleep\n"),
+                ("/proc/500/mountinfo", "22 1 0:21 / / rw,relatime - overlay overlay rw\n31 22 0:68 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k\n"),
+                ("/dev/shm/libz-x.so", ""),
+                // a file that isn't there, on a mount that allows code
+                ("/proc/600/environ", &env(&["LD_PRELOAD=/opt/gone/libgone.so"])),
+                ("/proc/600/comm", "sleep\n"),
+                ("/proc/600/status", "Uid:\t0\t0\t0\t0\n"),
+                ("/proc/600/maps", "55d0c0000000-55d0c0001000 r-xp 00000000 08:01 131 /usr/bin/sleep\n"),
+                ("/proc/600/mountinfo", "22 1 0:21 / / rw,relatime - overlay overlay rw\n31 22 0:68 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw\n"),
                 ("/usr/lib/libz.so.1", ""),
                 ("/usr/lib/libjemalloc.so.2", ""),
             ],
@@ -1117,13 +1161,25 @@ mod tests {
         root
     }
 
+    /// The longest mount point decides, with mountinfo's octal escapes.
+    #[test]
+    fn noexec_mounts() {
+        let mi = "22 1 0:21 / / rw,relatime - ext4 /dev/vda1 rw\n31 22 0:68 / /dev/shm rw,nosuid,nodev,noexec - tmpfs shm rw\n40 22 0:70 / /srv/my\\040data rw,noexec - ext4 /dev/vdb rw\n41 40 0:71 / /srv/my\\040data/ok rw - ext4 /dev/vdc rw\n";
+        assert_eq!(noexec_mount(mi, "/dev/shm/x.so").as_deref(), Some("/dev/shm"));
+        assert_eq!(noexec_mount(mi, "/dev/shmx/x.so"), None, "a prefix that isn't a directory");
+        assert_eq!(noexec_mount(mi, "/srv/my data/a.so").as_deref(), Some("/srv/my data"));
+        assert_eq!(noexec_mount(mi, "/srv/my data/ok/a.so"), None, "a mount inside it allows code");
+        assert_eq!(noexec_mount(mi, "/usr/lib/a.so"), None);
+        assert_eq!(noexec_mount(mi, "libz.so"), None, "a name ld.so searches for");
+    }
+
     /// Levels and load states per process; the odd mappings (memfd, temporary, deleted) found, the
     /// .NET memfd and a replaced library left out, and the note about stale libraries.
     #[test]
     fn processes_with_loader_variables_and_odd_mappings() {
         let root = proc_tree("procs");
         let s = processes(&root);
-        assert_eq!((s.processes, s.unreadable), (4, 0));
+        assert_eq!((s.processes, s.unreadable), (6, 0));
         let get = |what: &str| s.hits.iter().find(|h| h.what == what).unwrap_or_else(|| panic!("no {what}: {:#?}", s.hits));
         let hook = get("LD_PRELOAD=/dev/shm/.x/libhook.so");
         assert_eq!(hook.level, Level::Alert);
@@ -1132,6 +1188,10 @@ mod tests {
         let tried = get("LD_PRELOAD=/dev/shm/libz-e2e.so");
         assert!(tried.level == Level::Alert && tried.note.contains("not loaded: ld.so mapped the file but couldn't map its code"), "{tried:?}");
         assert!(!s.hits.iter().any(|h| h.kind == "mapping" && h.what == "/dev/shm/libz-e2e.so"), "a read-only mapping runs nothing");
+        let gone_map = get("LD_PRELOAD=/dev/shm/libz-x.so");
+        assert!(gone_map.note.contains("not loaded: /dev/shm/libz-x.so is on /dev/shm, mounted noexec"), "{gone_map:?}");
+        let gone = get("LD_PRELOAD=/opt/gone/libgone.so");
+        assert!(gone.note.contains("not loaded: /opt/gone/libgone.so doesn't exist"), "{gone:?}");
         let jem = get("LD_PRELOAD=/usr/lib/libjemalloc.so.2");
         assert_eq!(jem.level, if as_root() { Level::Review } else { Level::Alert }, "setuid: runs as root");
         assert!(jem.note.contains("secure-execution"), "{jem:?}");
@@ -1175,7 +1235,7 @@ mod tests {
         let mut names = raw::list_dir(&root.p("/proc")).unwrap();
         names.retain(|n| n != "." && n != "..");
         names.sort();
-        assert_eq!(names, ["100", "200", "300", "400"]);
+        assert_eq!(names, ["100", "200", "300", "400", "500", "600"]);
         assert!(raw::exists(&p) && !raw::exists(&root.p("/proc/999")));
         assert!(self_check(&root).is_empty(), "nothing hidden in a temporary tree");
         // the real /proc, as far as this test process can see it

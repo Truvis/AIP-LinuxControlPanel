@@ -15,23 +15,35 @@
 # Images come from mirrors that don't rate-limit anonymous pulls (ECR Public, Quay, GHCR).
 set -u
 cd "$(dirname "$0")/../.."
+# every release the README names, and a few older ones (IMAGES="..." picks others)
 images=(
     public.ecr.aws/docker/library/debian:11
     public.ecr.aws/docker/library/debian:12
+    public.ecr.aws/docker/library/debian:13
     public.ecr.aws/ubuntu/ubuntu:22.04
+    public.ecr.aws/ubuntu/ubuntu:24.04
+    mirror.gcr.io/library/ubuntu:26.04
     quay.io/rockylinux/rockylinux:8
+    quay.io/almalinuxorg/almalinux:8
     quay.io/almalinuxorg/almalinux:9
+    quay.io/almalinuxorg/almalinux:10
+    quay.io/centos/centos:centos7
+    quay.io/centos/centos:stream8
     quay.io/centos/centos:stream9
+    quay.io/centos/centos:stream10
     quay.io/fedora/fedora:41
+    quay.io/fedora/fedora:44
     public.ecr.aws/amazonlinux/amazonlinux:2023
+    registry.access.redhat.com/ubi9/ubi-minimal:latest
     ghcr.io/archlinux/archlinux:latest
 )
+[ -n "${IMAGES:-}" ] && read -r -a images <<< "$IMAGES"
 fuzz=0
 [ "${1:-}" = "--fuzz" ] && fuzz=1
 
 # the binary users get: linked against glibc 2.17, as packaging/release.sh builds it
 cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.17 >/dev/null || { echo "cargo-zigbuild failed (pip install cargo-zigbuild ziglang)" >&2; exit 2; }
-bin=$PWD/target/x86_64-unknown-linux-gnu/release/ctrlpanel
+bin=${CARGO_TARGET_DIR:-$PWD/target}/x86_64-unknown-linux-gnu/release/ctrlpanel
 fails=0
 for img in "${images[@]}"; do
     name=cp-compat-$(echo "$img" | sed 's|.*/||; s/[:.]/-/g')

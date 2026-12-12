@@ -169,6 +169,23 @@ pub fn in_use(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, holders: &[Stri
     why
 }
 
+/// What holds a block device (sysfs holders), by the name people know: device-mapper's own name
+/// (vgdemo-home, luks-…) for dm-N, the kernel's name for the rest (md0).
+pub fn holders_of(dev: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(format!("/sys/class/block/{dev}/holders"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let k = e.file_name().to_string_lossy().into_owned();
+            let dm = std::fs::read_to_string(format!("/sys/class/block/{k}/dm/name")).unwrap_or_default();
+            if dm.trim().is_empty() { k } else { dm.trim().to_string() }
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 /// The devices under `d` (itself included) that are in use, with why.
 pub fn busy_tree(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, root_disk: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
@@ -176,7 +193,7 @@ pub fn busy_tree(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, root_disk: &
         out.push((d.path.clone(), vec!["the system runs from this disk".into()]));
     }
     fn walk(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, out: &mut Vec<(String, Vec<String>)>) {
-        let holders: Vec<String> = std::fs::read_dir(format!("/sys/class/block/{}/holders", d.name)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let holders = holders_of(&d.name);
         let why = in_use(d, fstab, crypttab, swaps, &holders);
         if !why.is_empty() {
             out.push((d.path.clone(), why));
