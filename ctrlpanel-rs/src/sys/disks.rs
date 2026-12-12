@@ -223,9 +223,10 @@ pub fn read() -> Vec<Dev> {
     let o = run(&["lsblk", "--json", "--bytes", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL,RO"]);
     let mut devs: Vec<Dev> = parse_lsblk(&o.out).into_iter().filter(|d| (d.kind == "disk" || d.kind == "loop") && d.size > 0).collect();
     // lsblk reads file systems from udev's database, which lags a fresh mkfs (and is empty
-    // without udevd): ask blkid for the partitions it shows none on
-    for d in &mut devs {
-        // a file system on the whole disk, no partition table
+    // without udevd): ask blkid for what it shows none on, at every depth (a logical volume on a
+    // partition is a disk's grandchild; Ubuntu 24.04's udev in a slow VM left one "holding no
+    // file system" right after mkfs.btrfs)
+    fn probe(d: &mut Dev) {
         if d.fstype.is_empty() && d.children.is_empty() && safe_dev(&d.path) {
             let o = run(&["blkid", "-p", "-o", "export", &d.path]);
             let get = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(crate::util::sanitize).unwrap_or_default();
@@ -233,16 +234,9 @@ pub fn read() -> Vec<Dev> {
             d.label = get("LABEL");
             d.uuid = get("UUID");
         }
-        for c in &mut d.children {
-            if c.fstype.is_empty() && safe_dev(&c.path) {
-                let o = run(&["blkid", "-p", "-o", "export", &c.path]);
-                let get = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(crate::util::sanitize).unwrap_or_default();
-                c.fstype = get("TYPE");
-                c.label = get("LABEL");
-                c.uuid = get("UUID");
-            }
-        }
+        d.children.iter_mut().for_each(probe);
     }
+    devs.iter_mut().for_each(probe);
     devs
 }
 

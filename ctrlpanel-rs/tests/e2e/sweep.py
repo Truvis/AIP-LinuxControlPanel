@@ -59,9 +59,13 @@ def counts(text):
 
 
 def inside(c):
-    """docker exec into the container's cgroup namespace (sweep-boot.sh gives systemd one of its
-    own; docker exec alone stays in the host's, where every path has /sw-NAME in front)."""
-    return ["docker", "exec", "-w", "/work", c, "nsenter", "-t", "1", "-C", "--"]
+    """A command run in the container as a transient service of its systemd (systemd-run --wait
+    --pipe passes the output and the exit status through), as an administrator's shell would be:
+    docker exec alone leaves the process outside the container's cgroups, where every path has
+    /sw-NAME in front and systemd 257's logind can't place the caller ("Could not enable linger:
+    Protocol driver not attached")."""
+    return ["docker", "exec", c, "systemd-run", "--wait", "--pipe", "--quiet", "--collect",
+            "-p", "WorkingDirectory=/work", "--setenv=HOME=/root", "--setenv=LANG=C.UTF-8", "--"]
 
 
 def setup_services(c, fam):
@@ -69,7 +73,12 @@ def setup_services(c, fam):
     units = {"deb": "ssh cron nginx haproxy", "rpm": "sshd crond nginx haproxy",
              "arch": "sshd cronie nginx haproxy"}[fam]
     script = f"""
-for u in {units}; do systemctl enable --now $u >/dev/null 2>&1 || echo "start $u failed"; done
+# each distribution's own default for SSH: Ubuntu 22.10 and later listen through ssh.socket
+# (enabled at install), which the suites expect to find idle
+for u in {units}; do
+    case $u in ssh) systemctl -q is-enabled ssh.socket 2>/dev/null && systemctl start ssh.socket && continue ;; esac
+    systemctl enable --now $u >/dev/null 2>&1 || echo "start $u failed"
+done
 if ! systemctl -q is-active nginx && [ ! -e /proc/net/if_inet6 ]; then
     sed -i -E '/listen[[:space:]]+\\[::\\]/d' /etc/nginx/sites-enabled/default /etc/nginx/nginx.conf 2>/dev/null
     systemctl restart nginx

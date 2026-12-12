@@ -75,7 +75,9 @@ def setup_script(fam, proxy):
     """Guest setup: the proxy and its CA, then the packages (each on its own if the set fails)."""
     p = proxy
     if fam == "deb":
-        net = (f"printf 'Acquire::http::Proxy \"{p}\";\\nAcquire::https::Proxy \"{p}\";\\n' > /etc/apt/apt.conf.d/90proxy; " if p else "")
+        # the mirrors over https: a proxy that inspects TLS may refuse plain http (405)
+        net = ("sed -i 's|http://\\(archive\\|security\\|deb\\)\\.|https://\\1.|' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null; "
+               + (f"printf 'Acquire::http::Proxy \"{p}\";\\nAcquire::https::Proxy \"{p}\";\\n' > /etc/apt/apt.conf.d/90proxy; " if p else ""))
         ca = "[ -s /work/extra-ca.crt ] && cp /work/extra-ca.crt /usr/local/share/ca-certificates/extra-ca.crt && update-ca-certificates >/dev/null 2>&1; "
         inst = (f"export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null 2>&1; apt-get install -y -q {PKGS['deb']} >/dev/null 2>&1 || "
                 f"for x in {PKGS['deb']}; do apt-get install -y -q $x >/dev/null 2>&1 || echo MISSING $x; done")
