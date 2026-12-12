@@ -290,6 +290,10 @@ pub fn new_part_plan(d: &Dev, t: &Table, at: u64, size: u64, kind: &str, busy_se
     if !safe_dev(&d.path) {
         return Err("unexpected device path".into());
     }
+    // MBR has four primary slots, and the panel makes no extended partitions
+    if t.label == "dos" && t.parts.len() >= 4 {
+        return Err(format!("{}'s dos (MBR) table holds four partitions already: a gpt table holds 128", d.path));
+    }
     let (start, len) = free_space(t).into_iter().find(|(s, _)| *s == at).ok_or("that free space is gone: look again")?;
     let sectors = if size == 0 { len } else { size.div_ceil(t.sector) };
     if sectors > len {
@@ -302,7 +306,7 @@ pub fn new_part_plan(d: &Dev, t: &Table, at: u64, size: u64, kind: &str, busy_se
     };
     let mut p = Plan::new(format!("New {} partition on {} ({})", kind, d.path, crate::util::fmt_bytes(sectors * t.sector)), "storage");
     table_change(&mut p, d, true, &format!("printf '%s\\n' 'start={start}, size={sectors}, type={ty}' | sfdisk -q --append '{}'", d.path));
-    p.notes.push("only the table changes: format it next (f) to put a file system on it".into());
+    p.notes.push("only the table changes: format it next (f, or ctrlpanel disk format) to put a file system on it".into());
     Ok(p)
 }
 
@@ -350,10 +354,113 @@ pub fn format_plan(part: &Dev, fs: &str, label: &str, busy: &[(String, Vec<Strin
         argv.push(label.into());
     }
     argv.push(part.path.clone());
-    let mut p = Plan::new(format!("Make {fs} on {}", part.path), "storage").step(Step::Run { argv, undo: None });
+    // old signatures first: mkfs.btrfs and mkfs.vfat leave another file system's superblock where
+    // they don't write (xfs at offset 0 under a new btrfs), and blkid, lsblk and mount then find
+    // two and name neither
+    let mut p = Plan::new(format!("Make {fs} on {}", part.path), "storage").step(Step::Run { argv: vec!["wipefs".into(), "-q".into(), "-a".into(), part.path.clone()], undo: None }).step(Step::Run { argv, undo: None });
     p.notes.push(if part.fstype.is_empty() { "one-way: it looks empty now (no signature found)".to_string() } else { format!("one-way: the {} file system on it, and everything in it, is gone", part.fstype) });
-    p.notes.push("then mount it (m) to use it".into());
+    p.notes.push("then mount it (m, or ctrlpanel disk mount) to use it".into());
     Ok(p)
+}
+
+/// Everything the Disks view and `ctrlpanel disk` act on: the disks, their partition tables,
+/// and what on each is in use (with why).
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// Whether sfdisk is here: without it no table can be read or changed.
+    pub sfdisk: bool,
+    pub devs: Vec<Dev>,
+    pub tables: Vec<Option<Table>>,
+    pub busy: Vec<Vec<(String, Vec<String>)>>,
+}
+
+/// Read the disks, their tables, and what is in use (fstab, crypttab, swap, holders, the disk
+/// the system runs from).
+pub fn snapshot() -> Snapshot {
+    let devs = read();
+    let fstab = crate::util::read("/etc/fstab");
+    let crypttab = crate::util::read("/etc/crypttab");
+    let swaps = crate::util::read("/proc/swaps");
+    let root = root_disk(&devs);
+    let tables = devs.iter().map(table).collect();
+    let busy = devs.iter().map(|d| busy_tree(d, &fstab, &crypttab, &swaps, &root)).collect();
+    Snapshot { sfdisk: crate::util::which("sfdisk"), devs, tables, busy }
+}
+
+/// What to say when sfdisk is missing.
+pub const NO_SFDISK: &str = "sfdisk isn't installed, so partition tables can't be read or changed (Debian and Ubuntu: the fdisk package; Packages › Recommended installs it)";
+
+/// A partition's number: the digits its node ends with (sda12, nvme0n1p3, loop0p1).
+pub fn part_number(node: &str) -> u32 {
+    let digits: String = node.chars().rev().take_while(char::is_ascii_digit).collect();
+    digits.chars().rev().collect::<String>().parse().unwrap_or(0)
+}
+
+impl Snapshot {
+    /// The disk named `name` (/dev/vdb or vdb).
+    pub fn disk(&self, name: &str) -> Option<usize> {
+        self.devs.iter().position(|d| d.path == name || d.name == name)
+    }
+
+    /// The partition named `name`: its disk, its place among the disk's children, its number.
+    pub fn part(&self, name: &str) -> Option<(usize, usize, u32)> {
+        self.devs.iter().enumerate().find_map(|(di, d)| d.children.iter().position(|c| c.path == name || c.name == name).map(|ci| (di, ci, part_number(&d.children[ci].path))))
+    }
+
+    /// Any block device under a disk (a partition, a logical volume, an opened LUKS device, at any
+    /// depth) by its path, kernel name, or a link to it (/dev/VG/LV for /dev/mapper/VG-LV): the
+    /// disk it is under, and the device.
+    pub fn find(&self, name: &str) -> Option<(usize, &Dev)> {
+        let real = std::fs::canonicalize(name).ok();
+        let same = |d: &Dev| d.path == name || d.name == name || (real.is_some() && std::fs::canonicalize(&d.path).ok() == real);
+        fn walk<'a>(d: &'a Dev, same: &dyn Fn(&Dev) -> bool) -> Option<&'a Dev> {
+            d.children.iter().find_map(|c| if same(c) { Some(c) } else { walk(c, same) })
+        }
+        self.devs.iter().enumerate().find_map(|(di, d)| walk(d, &same).map(|c| (di, c)))
+    }
+
+    /// What makes this one device in use (its own entry of its disk's list).
+    pub fn busy_of(&self, di: usize, path: &str) -> Vec<(String, Vec<String>)> {
+        self.busy[di].iter().filter(|(x, _)| x == path).cloned().collect()
+    }
+}
+
+/// Mount points that are part of the running system: unmounting them here is refused.
+pub const SYSTEM_MOUNTS: [&str; 6] = ["/", "/boot", "/boot/efi", "/usr", "/var", "/home"];
+
+/// The plan that mounts partition `p` at `target` with `opts`: for this boot only, or at boot too
+/// (an /etc/fstab line by UUID, through the fstab code).
+pub fn mount_plan(ctx: &crate::security::Ctx, p: &Dev, target: &str, opts: &str, boot: bool) -> Result<Plan, String> {
+    if p.fstype.is_empty() || p.fstype == "swap" {
+        return Err(format!("{} holds no file system to mount: format it first", p.path));
+    }
+    if !target.starts_with('/') || target.contains(char::is_whitespace) || target.contains("..") {
+        return Err("Mount point: an absolute path without spaces".into());
+    }
+    let spec = if p.uuid.is_empty() { p.path.clone() } else { format!("UUID={}", p.uuid) };
+    if boot {
+        return crate::sys::manage::fstab_add(ctx, &spec, target, &p.fstype, opts, true);
+    }
+    // nofail means something only in fstab
+    let opts = if opts.is_empty() { "defaults".to_string() } else { opts.replace("nofail", "").replace(",,", ",").trim_matches(',').to_string() };
+    let opts = if opts.is_empty() { "defaults".to_string() } else { opts };
+    let mut plan = Plan::new(format!("Mount {} at {target}", p.path), "storage");
+    if !std::path::Path::new(target).exists() {
+        plan.steps.push(Step::Mkdir { path: target.to_string(), mode: 0o755 });
+    }
+    plan.steps.push(Step::run_undo(&["mount", "-o", &opts, &p.path, target], &["umount", target]));
+    plan.notes.push("for this boot only: it isn't added to /etc/fstab".into());
+    Ok(plan)
+}
+
+/// The plan that unmounts partition `p` (where it is mounted first), undone by mounting it again;
+/// the running system's own mount points are refused.
+pub fn umount_plan(p: &Dev) -> Result<Plan, String> {
+    let Some(m) = p.mounts.first() else { return Err(format!("{} isn't mounted", p.path)) };
+    if SYSTEM_MOUNTS.contains(&m.as_str()) {
+        return Err(format!("{m} is part of the running system: unmounting it here is refused"));
+    }
+    Ok(Plan::new(format!("Unmount {m}"), "storage").step(Step::run_undo(&["umount", m], &["mount", &p.path, m])).note("programs with files open there make it fail (lsof shows them)"))
 }
 
 /// Err with the reasons when anything in `busy` is in use.
@@ -402,9 +509,15 @@ mod tests {
         assert!(new_part_plan(&d, &t, 2048, 2 << 30, "linux", &[]).is_err());
         let busy = vec![("/dev/loop0p1".to_string(), vec!["mounted at /srv".to_string()])];
         assert!(new_table_plan(&d, "gpt", &busy, true).unwrap_err().contains("in use"));
+        // a fifth partition on a dos table is refused before sfdisk runs
+        let p = |n: u64| Part { node: format!("/dev/loop0p{n}"), start: 2048 * n, size: 2048, ptype: "83".into() };
+        let dos = Table { label: "dos".into(), sector: 512, first: 2048, last: 2_097_151, parts: (1..=4).map(p).collect() };
+        assert!(new_part_plan(&d, &dos, 10240, 0, "linux", &[]).unwrap_err().contains("four partitions"));
+        assert_eq!(part_number("/dev/nvme0n1p12"), 12);
         let part = Dev { name: "loop0p1".into(), path: "/dev/loop0p1".into(), fstype: "ext4".into(), ..Default::default() };
         let f = format_plan(&part, "ext4", "data", &[]).unwrap();
-        assert!(matches!(&f.steps[0], Step::Run { argv, undo: None } if argv.join(" ") == "mkfs.ext4 -q -F -L data /dev/loop0p1"));
+        assert!(matches!(&f.steps[0], Step::Run { argv, undo: None } if argv.join(" ") == "wipefs -q -a /dev/loop0p1"));
+        assert!(matches!(&f.steps[1], Step::Run { argv, undo: None } if argv.join(" ") == "mkfs.ext4 -q -F -L data /dev/loop0p1"));
         assert!(format_plan(&part, "ext4", "a b", &[]).is_err());
         let del = delete_part_plan(&d, &part, 1, &[]).unwrap();
         assert!(matches!(&del.steps[1], Step::Run { argv, .. } if argv[2].starts_with("sfdisk -q --delete '/dev/loop0' 1 && ")), "{:?}", del.steps);

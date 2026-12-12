@@ -161,7 +161,10 @@ _ctrlpanel() {
         'ca:trust or untrust a CA certificate'
         'mac:SELinux, AppArmor and LSMs: mode, booleans, ports, file contexts, modules, profiles'
         'swap:add a swap file'
-        'lv:grow a logical volume'
+        'lv:logical volumes: list, add, remove, grow'
+        'vg:volume groups: list, add, extend, remove'
+        'pv:physical volumes: list, add, remove'
+        'disk:disks: tables, partitions, file systems, mounts'
         'container:containers and VMs: list, start, stop, restart, policy, rm'
         'power:reboot or power off, now or later'
         'startup:what starts at boot, at login and on a schedule'
@@ -212,7 +215,18 @@ _ctrlpanel() {
         ca) _arguments $common '1:subcommand:(trust untrust)' '2:certificate:_files' && ret=0 ;;
         mac) _arguments $common '--json[JSON output]' '1:subcommand:(summary bool mode profile new-profile port fcontext permissive module lsm)' '*::argument:(on off enforcing permissive complain enforce disable enable remove edit local add set install reset)' && ret=0 ;;
         swap) _arguments $common '1:subcommand:(add)' '2:path:_files' '3:size: ' && ret=0 ;;
-        lv) _arguments $common '1:subcommand:(grow)' '2:volume (VG/LV): ' '3:size: ' && ret=0 ;;
+        lv) _arguments $common '--json[JSON output]' '1:subcommand:(add remove grow)' '2:volume group or VG/LV: ' '*:name or size: ' && ret=0 ;;
+        vg) _arguments $common '--json[JSON output]' '1:subcommand:(add extend remove)' '*:name or device:_files -W /dev' && ret=0 ;;
+        pv) _arguments $common '--json[JSON output]' '1:subcommand:(add remove)' '2:device:_files -W /dev' && ret=0 ;;
+        disk)
+          case $words[3] in
+            table) _arguments $common '1:subcommand:' '2:disk:_files -W /dev' '3:table:(gpt dos)' && ret=0 ;;
+            part) _arguments $common '1:subcommand:' '2:disk:_files -W /dev' '3:size (or all): ' '4:kind:(linux swap efi)' && ret=0 ;;
+            format) _arguments $common '1:subcommand:' '2:partition:_files -W /dev' '3:file system:(ext4 xfs btrfs vfat swap)' '4:label: ' && ret=0 ;;
+            mount) _arguments $common '--boot[add an /etc/fstab line too]' '1:subcommand:' '2:partition:_files -W /dev' '3:mount point:_files -/' '4:options: ' && ret=0 ;;
+            *) _arguments $common '--json[JSON output]' '1:subcommand:(table part format delete mount umount)' '2:partition or disk:_files -W /dev' && ret=0 ;;
+          esac
+          ;;
         container) _arguments $common '--json[JSON output]' '1:subcommand:(start stop restart policy rm)' '2:name: ' '3:policy:(no always unless-stopped on-failure)' && ret=0 ;;
         power) _arguments $common '1:subcommand:(reboot poweroff cancel)' '2:when:(now +5 +15 +60)' '*:message: ' && ret=0 ;;
         service) _arguments $common '1:subcommand:(start stop restart limits)' '2:service: ' '*:limit:(memory cpu tasks nice nofile)' && ret=0 ;;

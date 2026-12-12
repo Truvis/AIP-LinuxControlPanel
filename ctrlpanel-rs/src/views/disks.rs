@@ -19,7 +19,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{Act, Field, Loader};
 use crate::security::Ctx;
-use crate::sys::disks::{self, Dev, Table};
+use crate::sys::disks::{self, Snapshot};
 use crate::ui::*;
 use crate::util::fmt_bytes;
 
@@ -35,14 +35,6 @@ enum Item {
 }
 
 /// What was read: the disks, their tables, and what is in use on each.
-#[derive(Default)]
-struct Snapshot {
-    devs: Vec<Dev>,
-    tables: Vec<Option<Table>>,
-    busy: Vec<Vec<(String, Vec<String>)>>,
-}
-
-/// The Disks tab.
 #[derive(Default)]
 pub struct Disks {
     /// The latest snapshot.
@@ -76,16 +68,7 @@ impl Disks {
         if self.loader.busy() {
             return;
         }
-        self.loader.start(|| {
-            let devs = disks::read();
-            let fstab = crate::util::read("/etc/fstab");
-            let crypttab = crate::util::read("/etc/crypttab");
-            let swaps = crate::util::read("/proc/swaps");
-            let root = disks::root_disk(&devs);
-            let tables = devs.iter().map(disks::table).collect();
-            let busy = devs.iter().map(|d| disks::busy_tree(d, &fstab, &crypttab, &swaps, &root)).collect();
-            Snapshot { devs, tables, busy }
-        });
+        self.loader.start(disks::snapshot);
     }
 
     /// Take in what was read and rebuild the list.
@@ -106,7 +89,7 @@ impl Disks {
             let k = format!("disk:{}", d.path);
             self.items.insert(k.clone(), Item::Disk(di));
             rows.push(
-                TRow::new(k, vec![d.name.clone(), "disk".into(), fmt_bytes(d.size), t.as_ref().map_or_else(|| if d.fstype.is_empty() { "no table".into() } else { format!("{} (whole disk)", d.fstype) }, |t| t.label.clone()), d.model.clone(), d.mounts.join(", "), if in_use { self.snap.busy[di].iter().map(|(_, w)| w.join("; ")).next().unwrap_or_default() } else { "free to change".into() }])
+                TRow::new(k, vec![d.name.clone(), "disk".into(), fmt_bytes(d.size), t.as_ref().map_or_else(|| if !self.snap.sfdisk { "unknown (no sfdisk)".into() } else if d.fstype.is_empty() { "no table".into() } else { format!("{} (whole disk)", d.fstype) }, |t| t.label.clone()), d.model.clone(), d.mounts.join(", "), if in_use { self.snap.busy[di].iter().map(|(_, w)| w.join("; ")).next().unwrap_or_default() } else { "free to change".into() }])
                     .color(0, ACCENT)
                     .color(6, if in_use { YELLOW } else { GREEN }),
             );
@@ -115,9 +98,7 @@ impl Disks {
             if let Some(t) = &t {
                 for p in &t.parts {
                     let ci = d.children.iter().position(|c| c.path == p.node);
-                    // the partition's number: the digits the node ends with (sda12, nvme0n1p3, loop0p1)
-                    let digits: String = p.node.chars().rev().take_while(char::is_ascii_digit).collect();
-                    let num: u32 = digits.chars().rev().collect::<String>().parse().unwrap_or(0);
+                    let num = disks::part_number(&p.node);
                     if let Some(ci) = ci {
                         segs.push((p.start, Item::Part(di, ci, num)));
                     }
@@ -226,6 +207,7 @@ impl Disks {
         let s = &self.snap;
         let confirm = |name: &str| Field::new("Type to confirm", "", &format!("type {name} to go ahead"));
         match (k.code, &it) {
+            (KeyCode::Char('t' | 'n' | 'd'), _) if !s.sfdisk => Act::warn(disks::NO_SFDISK),
             (KeyCode::Char('r'), _) => {
                 self.activate();
                 Act::info("reading the disks again")
@@ -272,14 +254,11 @@ impl Disks {
                     fields: vec![Field::new("Mount point", format!("/mnt/{}", if p.label.is_empty() { &p.name } else { &p.label }), "an absolute path (made if missing)"), Field::new("Options", "defaults,nofail", "comma-separated"), Field::check("At boot too", true, "add it to /etc/fstab (by UUID)")],
                 }
             }
-            (KeyCode::Char('u'), Item::Part(di, ci, _)) => {
-                let p = &s.devs[*di].children[*ci];
-                let Some(m) = p.mounts.first() else { return Act::info("it isn't mounted") };
-                if ["/", "/boot", "/boot/efi", "/usr", "/var", "/home"].contains(&m.as_str()) {
-                    return Act::warn(format!("{m} is part of the running system: unmounting it here is refused"));
-                }
-                Act::Confirm(crate::engine::Plan::new(format!("Unmount {m}"), "storage").step(crate::engine::Step::run_undo(&["umount", m], &["mount", &p.path, m])).note("programs with files open there make it fail (lsof shows them)"))
-            }
+            (KeyCode::Char('u'), Item::Part(di, ci, _)) => match disks::umount_plan(&s.devs[*di].children[*ci]) {
+                Ok(p) => Act::Confirm(p),
+                Err(e) if e.ends_with("isn't mounted") => Act::info("it isn't mounted"),
+                Err(e) => Act::warn(e),
+            },
             _ => Act::None,
         }
     }
@@ -303,35 +282,14 @@ impl Disks {
             ("disk-format", Some(Item::Part(di, ci, _))) => {
                 let p = &s.devs[di].children[ci];
                 need(get(2), &p.name)?;
-                let busy: Vec<_> = s.busy[di].iter().filter(|(x, _)| *x == p.path).cloned().collect();
-                disks::format_plan(p, &get(0), &get(1), &busy).map(Act::Confirm)
+                disks::format_plan(p, &get(0), &get(1), &s.busy_of(di, &p.path)).map(Act::Confirm)
             }
             ("disk-delete", Some(Item::Part(di, ci, num))) => {
                 let p = &s.devs[di].children[ci];
                 need(get(0), &p.name)?;
-                let busy: Vec<_> = s.busy[di].iter().filter(|(x, _)| *x == p.path).cloned().collect();
-                disks::delete_part_plan(&s.devs[di], p, num, &busy).map(Act::Confirm)
+                disks::delete_part_plan(&s.devs[di], p, num, &s.busy_of(di, &p.path)).map(Act::Confirm)
             }
-            ("disk-mount", Some(Item::Part(di, ci, _))) => {
-                let p = &s.devs[di].children[ci];
-                let target = get(0);
-                if !target.starts_with('/') || target.contains(char::is_whitespace) || target.contains("..") {
-                    return Err("Mount point: an absolute path without spaces".into());
-                }
-                let spec = if p.uuid.is_empty() { p.path.clone() } else { format!("UUID={}", p.uuid) };
-                if get(2) == "yes" {
-                    crate::sys::manage::fstab_add(ctx, &spec, &target, &p.fstype, &get(1), true).map(Act::Confirm)
-                } else {
-                    let opts = if get(1).is_empty() { "defaults".to_string() } else { get(1).replace("nofail", "").replace(",,", ",").trim_matches(',').to_string() };
-                    let mut plan = crate::engine::Plan::new(format!("Mount {} at {target}", p.path), "storage");
-                    if !std::path::Path::new(&target).exists() {
-                        plan.steps.push(crate::engine::Step::Mkdir { path: target.clone(), mode: 0o755 });
-                    }
-                    plan.steps.push(crate::engine::Step::run_undo(&["mount", "-o", if opts.is_empty() { "defaults" } else { &opts }, &p.path, &target], &["umount", &target]));
-                    plan.notes.push("for this boot only: it isn't added to /etc/fstab".into());
-                    Ok(Act::Confirm(plan))
-                }
-            }
+            ("disk-mount", Some(Item::Part(di, ci, _))) => disks::mount_plan(ctx, &s.devs[di].children[ci], &get(0), &get(1), get(2) == "yes").map(Act::Confirm),
             _ => Ok(Act::None),
         }
     }

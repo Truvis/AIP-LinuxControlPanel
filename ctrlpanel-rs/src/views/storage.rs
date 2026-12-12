@@ -1478,6 +1478,9 @@ impl View for Storage {
             return match tag {
                 "lvm-pv" => {
                     let dev = get(0).trim().to_string();
+                    if !volumes::is_block(&dev) {
+                        return Err(format!("{dev} isn't a block device here (Disks lists them)"));
+                    }
                     volumes::pv_create_plan(&dev, &volumes::device_use(&dev), pvs)
                 }
                 "lvm-vg" => volumes::vg_create_plan(get(0).trim(), &get(1).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), pvs, vgs),
@@ -1505,7 +1508,7 @@ impl View for Storage {
             let lv = key.strip_prefix("lv:").and_then(|n| self.vols.1.iter().find(|l| format!("{}/{}", l.vg, l.name) == n)).ok_or("the volume is no longer selected")?;
             let vg = self.vols.0.iter().find(|g| g.name == lv.vg).ok_or("its volume group wasn't found")?;
             let add = volumes::parse_size(&get(0)).ok_or("Add: a size such as 5G or 500M")?;
-            return volumes::grow_plan(lv, vg, add).map(Act::Confirm);
+            return volumes::grow_plan(lv, vg, add, &volumes::fs_on(lv)).map(Act::Confirm);
         }
         if tag == "swap" {
             let path = get(0).trim().to_string();

@@ -472,7 +472,8 @@ from the file; the rollback removes it by that name. A package from a file gets 
 unless a repository carries it.
 .TP
 .BR "pkg recommended" " [" install "] [" \-\-json ]
-The tools that let the panel show more (smartmontools for disk health, pciutils and usbutils
+The tools that let the panel show more (smartmontools for disk health, fdisk for partition
+tables on Debian and Ubuntu (sfdisk), pciutils and usbutils
 for hardware, iproute2, openssl, traceroute, systemd\-coredump, the audit tools, and the
 family's package helpers), whether each is installed, and what it adds;
 .B install
@@ -1022,6 +1023,54 @@ refused.
 .BI "swap add" " PATH SIZE"
 Create a swap file (SIZE such as 2G), turn it on and add it to
 .IR /etc/fstab .
+.TP
+.BR disk " [" \-\-json ]
+Disks as in Storage \(rs Disks: each disk with its table, partitions (number, size, file system,
+label, mount points), free stretches, and what is in use and why (mounted, swap, held by LVM, RAID
+or dm-crypt, named in
+.I /etc/fstab
+or
+.IR /etc/crypttab ,
+the disk the system runs from).
+.TP
+.BI "disk table" " DISK " gpt | dos
+A new, empty partition table on a disk nothing on uses. The old table is saved and a rollback
+writes it back; a blank disk's rollback wipes the new one. Asks for the disk's name to be typed
+(\fB\-\-yes\fP skips that).
+.TP
+.BI "disk part" " DISK SIZE" | all " [" linux | swap | efi ]
+A partition of SIZE (such as 500M or 2G) in the first free stretch that holds it, or all of the
+largest stretch; refused on the disk the system runs from, and past four on a dos table. A
+rollback writes the table back as it was.
+.TP
+.BI "disk format" " PART " ext4 | xfs | btrfs | vfat | swap " [\fILABEL\fP]"
+Make a file system on a partition nothing uses: one-way. Asks for the partition's name.
+.TP
+.BI "disk delete" " PART"
+Delete a partition nothing uses; its data stays until something writes over it, and a rollback
+writes the old table back. Asks for the partition's name.
+.TP
+.BI "disk mount" " PART DIR" " [\fIOPTIONS\fP] [" \-\-boot ]
+Mount a partition's file system at DIR (made if missing) for this boot; with
+.BR \-\-boot ,
+an
+.I /etc/fstab
+line by UUID too (options default to defaults,nofail).
+.TP
+.BI "disk umount" " PART" | DIR
+Unmount it; /, /boot, /boot/efi, /usr, /var and /home are refused. A rollback mounts it again.
+.TP
+.BR pv " [" \-\-json "] | " "pv add" " \fIDEV\fP | " "pv remove" " \fIDEV\fP"
+LVM physical volumes: the list; make one of an empty, unmounted device (refused when it holds a
+file system or table); stop using one no group holds.
+.TP
+.BR vg " [" \-\-json "] | " "vg add" " \fINAME DEV\fP... | " "vg extend" " \fIVG DEV\fP | " "vg remove" " \fIVG\fP"
+Volume groups: the list; create one from unused physical volumes; add one; remove an empty group
+(a rollback creates it again on the same physical volumes).
+.TP
+.BR lv " [" \-\-json "] | " "lv add" " \fIVG NAME\fP [\fISIZE\fP|" all "] | " "lv remove" " \fIVG/LV\fP"
+Logical volumes: the list; create one of SIZE or all the free space (a rollback removes it);
+remove one nothing has open, one-way (asks for its name).
 .TP
 .BI "lv grow" " VG/LV SIZE"
 Grow a logical volume and its file system by SIZE.

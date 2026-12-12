@@ -147,12 +147,23 @@ fn valid_dev(s: &str) -> bool {
     s.starts_with("/dev/") && !s.contains("..") && s[5..].chars().all(|c| c.is_ascii_alphanumeric() || "/_-.:".contains(c)) && s.len() > 5
 }
 
-/// What a device holds now: its signature (file system, LVM2_member, a partition table...) and
-/// where it is mounted, from lsblk; empty strings for a blank, unused device.
+/// Whether `dev` is a block device on this system.
+pub fn is_block(dev: &str) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(dev).is_ok_and(|m| m.file_type().is_block_device())
+}
+
+/// What a device holds now: its own signatures (a file system, LVM2_member, swap, a partition
+/// table inside it) and where it is mounted; empty strings for a blank, unused device. blkid -p
+/// probes the device itself: lsblk's PTTYPE column names, for a partition, the table of the disk
+/// it sits in, which made every partition look taken.
 pub fn device_use(dev: &str) -> (String, String) {
-    let o = crate::util::run(&["lsblk", "-dnro", "FSTYPE,PTTYPE,MOUNTPOINTS", "--", dev]);
-    let w: Vec<&str> = o.out.split_whitespace().collect();
-    (w.iter().take(2).copied().collect::<Vec<_>>().join(" "), w.get(2).copied().unwrap_or("").to_string())
+    let b = crate::util::run(&["blkid", "-p", "-o", "export", "--", dev]);
+    let get = |k: &str| b.out.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or("").to_string();
+    let sig: Vec<String> = [get("TYPE"), get("PTTYPE")].into_iter().filter(|s| !s.is_empty()).collect();
+    let m = crate::util::run(&["lsblk", "-dno", "MOUNTPOINTS", "--", dev]);
+    let mounts: Vec<&str> = m.out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    (crate::util::sanitize(&sig.join(" ")), crate::util::sanitize(&mounts.join(", ")))
 }
 
 /// The plan that makes `dev` a physical volume. `used` is what [`device_use`] found on it.
@@ -181,11 +192,11 @@ pub fn vg_create_plan(name: &str, devs: &[String], pvs: &[Pv], vgs: &[Vg]) -> Re
         return Err(format!("there is a volume group {name} already"));
     }
     if devs.is_empty() {
-        return Err("Physical volumes: at least one (P makes one from an empty device)".into());
+        return Err("Physical volumes: at least one (P, or ctrlpanel pv add, makes one of an empty device)".into());
     }
     for d in devs {
         match pvs.iter().find(|p| &p.name == d) {
-            None => return Err(format!("{d} isn't a physical volume (P makes it one)")),
+            None => return Err(format!("{d} isn't a physical volume (P, or ctrlpanel pv add, makes it one)")),
             Some(p) if !p.vg.is_empty() => return Err(format!("{d} belongs to {} already", p.vg)),
             _ => {}
         }
@@ -198,7 +209,7 @@ pub fn vg_create_plan(name: &str, devs: &[String], pvs: &[Pv], vgs: &[Vg]) -> Re
 /// The plan that adds an unused physical volume to group `vg`.
 pub fn vg_extend_plan(vg: &str, dev: &str, pvs: &[Pv]) -> Result<Plan, String> {
     match pvs.iter().find(|p| p.name == dev) {
-        None => Err(format!("{dev} isn't a physical volume (P makes it one)")),
+        None => Err(format!("{dev} isn't a physical volume (P, or ctrlpanel pv add, makes it one)")),
         Some(p) if !p.vg.is_empty() => Err(format!("{dev} belongs to {} already", p.vg)),
         Some(p) => Ok(Plan::new(format!("Add {dev} ({}) to volume group {vg}", crate::util::fmt_bytes(p.size)), "storage").step(Step::run_undo(&["vgextend", "--", vg, dev], &["vgreduce", "--", vg, dev]))),
     }
@@ -244,7 +255,10 @@ pub fn lv_create_plan(vg: &Vg, name: &str, size: Option<u64>, lvs: &[Lv]) -> Res
     argv.extend(size_arg);
     argv.push(vg.name.clone());
     let mut p = Plan::new(format!("Create logical volume {target} ({})", size.map_or("all the free space".into(), crate::util::fmt_bytes)), "storage").step(Step::Run { argv, undo: Some(vec!["lvremove".into(), "-y".into(), target.clone()]) });
-    p.notes.push(format!("then make a file system on /dev/{target} (Disks: f, or mkfs) and mount it at boot (fstab: n)"));
+    if size.is_some() {
+        p.notes.push("LVM rounds the size up to whole extents (4 MiB unless the group was made otherwise)".into());
+    }
+    p.notes.push(format!("then make a file system on /dev/{target} (Disks: f, or ctrlpanel disk format) and mount it (Disks: m, or ctrlpanel disk mount)"));
     Ok(p)
 }
 
@@ -273,8 +287,45 @@ pub fn parse_size(s: &str) -> Option<u64> {
     (n > 0.0).then_some((n * m as f64) as u64)
 }
 
-/// The plan that grows `lv` by `add` bytes and its file system with it (`lvextend -r`).
-pub fn grow_plan(lv: &Lv, vg: &Vg, add: u64) -> Result<Plan, String> {
+/// What is on a logical volume, for growing it: the file system, where it is mounted, and for
+/// btrfs the volume's device id in the file system (btrfs resizes one device: ID:max).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FsOn {
+    pub fstype: String,
+    pub mount: Option<String>,
+    pub devid: String,
+}
+
+/// The device id `dev` has in a mounted btrfs, from `btrfs filesystem show MOUNT` ("devid N size
+/// ... path /dev/mapper/vg-lv"); "1" when it can't be told.
+pub fn btrfs_devid(show: &str, dev: &str) -> String {
+    let want = std::fs::canonicalize(dev).ok();
+    show.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w.first() == Some(&"devid")).then(|| (w.get(1).copied().unwrap_or("1"), w.last().copied().unwrap_or("")))
+        })
+        .find(|(_, path)| *path == dev || (want.is_some() && std::fs::canonicalize(path).ok() == want))
+        .map_or_else(|| "1".to_string(), |(id, _)| id.to_string())
+}
+
+/// Read what is on `lv` now.
+pub fn fs_on(lv: &Lv) -> FsOn {
+    let (sig, mounts) = device_use(&lv.path);
+    let fstype = sig.split_whitespace().next().unwrap_or("").to_string();
+    let mount = mounts.split(", ").next().filter(|m| !m.is_empty()).map(String::from);
+    let devid = match (&*fstype, &mount) {
+        ("btrfs", Some(m)) => btrfs_devid(&crate::util::run(&["btrfs", "filesystem", "show", m]).out, &lv.path),
+        _ => "1".into(),
+    };
+    FsOn { fstype, mount, devid }
+}
+
+/// The plan that grows `lv` by `add` bytes and the file system `fs` on it with it: `lvextend -r`
+/// (fsadm, or lvm2's own helper since 2.03.17) for ext4 and XFS; for btrfs, which fsadm doesn't
+/// know (Debian 12's lvm2 refuses it), lvextend and then `btrfs filesystem resize ID:max` on its
+/// mount point, which only a mounted btrfs allows.
+pub fn grow_plan(lv: &Lv, vg: &Vg, add: u64, fs: &FsOn) -> Result<Plan, String> {
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c));
     if !ok(&lv.name) || !ok(&lv.vg) {
         return Err("unexpected volume name".into());
@@ -285,9 +336,21 @@ pub fn grow_plan(lv: &Lv, vg: &Vg, add: u64) -> Result<Plan, String> {
     // whole MiB, which every extent size divides into
     let mib = add >> 20;
     let target = format!("{}/{}", lv.vg, lv.name);
-    let mut p = Plan::new(format!("Grow {target} by {}", crate::util::fmt_bytes(mib << 20)), "storage").step(Step::Run { argv: vec!["lvextend".into(), "-r".into(), "-L".into(), format!("+{mib}m"), target], undo: None });
-    p.notes.push("one-way: XFS can't shrink, and shrinking ext4 needs it unmounted; this can't be rolled back".into());
-    p.notes.push("-r grows the file system too (fsadm), while it stays mounted".into());
+    let mut p = Plan::new(format!("Grow {target} by {}", crate::util::fmt_bytes(mib << 20)), "storage");
+    if fs.fstype == "btrfs" {
+        let Some(m) = &fs.mount else { return Err(format!("{target} holds btrfs, which grows only while mounted: mount it, then grow it")) };
+        if !fs.devid.chars().all(|c| c.is_ascii_digit()) || fs.devid.is_empty() {
+            return Err("unexpected btrfs device id".into());
+        }
+        p.steps.push(Step::Run { argv: vec!["lvextend".into(), "-L".into(), format!("+{mib}m"), target], undo: None });
+        p.steps.push(Step::Run { argv: vec!["btrfs".into(), "filesystem".into(), "resize".into(), format!("{}:max", fs.devid), m.clone()], undo: None });
+        p.notes.push("one-way: this can't be rolled back".into());
+        p.notes.push(format!("btrfs grows while mounted at {m}: btrfs filesystem resize, after lvextend (fsadm doesn't know btrfs)"));
+    } else {
+        p.steps.push(Step::Run { argv: vec!["lvextend".into(), "-r".into(), "-L".into(), format!("+{mib}m"), target], undo: None });
+        p.notes.push("one-way: XFS can't shrink, and shrinking ext4 needs it unmounted; this can't be rolled back".into());
+        p.notes.push("-r grows the file system too (fsadm), while it stays mounted".into());
+    }
     Ok(p)
 }
 
@@ -299,6 +362,10 @@ pub fn swapfile_plan(ctx: &Ctx, path: &str, size: u64, fstype: &str) -> Result<P
     }
     if ctx.exists(path) {
         return Err(format!("{path} already exists"));
+    }
+    let dir = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or("/");
+    if !ctx.exists(dir) {
+        return Err(format!("{dir} doesn't exist: the swap file goes in a directory on a mounted file system"));
     }
     if size < 64 << 20 {
         return Err("at least 64 MiB".into());
@@ -379,9 +446,21 @@ mod tests {
     fn grows() {
         let vg = Vg { name: "vg0".into(), size: 100 << 30, free: 10 << 30, lvs: 1 };
         let lv = Lv { name: "root".into(), vg: "vg0".into(), ..Default::default() };
-        let p = grow_plan(&lv, &vg, 5 << 30).unwrap();
+        let ext4 = FsOn { fstype: "ext4".into(), mount: Some("/srv".into()), devid: "1".into() };
+        let p = grow_plan(&lv, &vg, 5 << 30, &ext4).unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: None } if argv.join(" ") == "lvextend -r -L +5120m vg0/root"));
-        assert!(grow_plan(&lv, &vg, 20 << 30).is_err());
-        assert!(grow_plan(&Lv { name: "a;b".into(), ..lv }, &vg, 1 << 30).is_err());
+        assert!(grow_plan(&lv, &vg, 20 << 30, &ext4).is_err());
+        assert!(grow_plan(&Lv { name: "a;b".into(), ..lv.clone() }, &vg, 1 << 30, &ext4).is_err());
+        // btrfs: lvextend without -r, then btrfs's own resize of this device, mounted only
+        let b = FsOn { fstype: "btrfs".into(), mount: Some("/data".into()), devid: "2".into() };
+        let p = grow_plan(&lv, &vg, 1 << 30, &b).unwrap();
+        let argv: Vec<String> = p.steps.iter().filter_map(|s| if let Step::Run { argv, .. } = s { Some(argv.join(" ")) } else { None }).collect();
+        assert_eq!(argv, ["lvextend -L +1024m vg0/root", "btrfs filesystem resize 2:max /data"]);
+        assert!(grow_plan(&lv, &vg, 1 << 30, &FsOn { mount: None, ..b.clone() }).unwrap_err().contains("only while mounted"));
+        assert!(grow_plan(&lv, &vg, 1 << 30, &FsOn { devid: "1;x".into(), ..b }).is_err());
+        // the device id from btrfs filesystem show
+        let show = "Label: 'd'  uuid: 1\n\tTotal devices 2 FS bytes used 144.00KiB\n\tdevid    1 size 352.00MiB used 0 path /dev/mapper/vg0-a\n\tdevid    2 size 352.00MiB used 0 path /dev/mapper/vg0-root\n";
+        assert_eq!(btrfs_devid(show, "/dev/mapper/vg0-root"), "2");
+        assert_eq!(btrfs_devid(show, "/dev/mapper/other"), "1");
     }
 }
