@@ -22,7 +22,8 @@ OUT = "/work/shots-hardening"
 BIN = "/work/ctrlpanel"
 DOWN, ENTER, ESC = "\x1b[B", "\r", "\x1b"
 # the environment of a 256-colour, truecolor terminal with a UTF-8 locale
-ENV = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8")
+# the Night theme whatever an earlier capture left saved (capture.py ends on Day)
+ENV = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
 
 # DEMO, safe to run again (setup-only first, then the capture). host0 is the container's end of
 # the link systemd-nspawn --network-veth makes; "replace" sets the address and route whether or
