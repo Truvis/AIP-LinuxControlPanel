@@ -21,6 +21,7 @@
 //! | Software RAID | /proc/mdstat and /sys/block/md*/md (degraded, sync_action, dev-*/state) | an array degraded, inactive or with a failed member; one rebuilding | md.rst |
 //! | Kernel, hardware | /sys/kernel/oops_count, taint D L M W, EDAC ce_count/ue_count, HardwareCorrupted, /sys/fs/pstore, soft/hard lockup messages | any | tainted-kernels.rst; sysfs-devices-edac; pstore ABI |
 //! | Time | adjtimex(2): TIME_ERROR means not synchronized | after 15 minutes up | adjtimex(2) |
+//! | Temperatures | hwmon tempN_input against tempN_max, crit, emergency; thermal zone trip points (hw.rs reads each driver's limits as it documents them) | at or over the hot limit (the hardware throttles) is a warning; at or over critical (it shuts down, or the kernel powers off) is critical | hwmon sysfs-interface.rst; sysfs-class-thermal ABI |
 //!
 //! Thresholds that no source gives are rules of thumb, and say so in the finding. Inside a
 //! container /proc shows much of the host (memory, CPU, pressure), and the kernel's checks
@@ -85,13 +86,14 @@ pub mod goto {
     pub const HARDWARE: Goto = Goto { section: 10, tab: 7, label: "Kernel › Hardware" };
     pub const SUGGESTIONS: Goto = Goto { section: 12, tab: 1, label: "Tuning › Suggestions" };
     pub const DASHBOARD: Goto = Goto { section: 0, tab: 0, label: "Dashboard (s: time sync)" };
+    pub const TEMPS: Goto = Goto { section: 0, tab: 0, label: "Dashboard (c: temperatures)" };
 }
 
 /// One finding.
 #[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub sev: Sev,
-    /// CPU, Memory, Filesystems, Disks, Network, Processes, Services, Kernel, Time.
+    /// CPU, Memory, Filesystems, Disks, Network, Processes, Services, Kernel, Time, Hardware.
     pub resource: &'static str,
     /// What was found, with the numbers.
     pub what: String,
@@ -756,6 +758,24 @@ pub fn time_sync(ctx: &Ctx) -> Vec<Finding> {
     Vec::new()
 }
 
+/// Temperatures at or over a sensor's hot or critical limit.
+pub fn temperatures(ctx: &Ctx) -> Vec<Finding> {
+    use crate::sys::hw::Heat;
+    crate::sys::hw::temps(&ctx.root)
+        .into_iter()
+        .filter_map(|t| {
+            let l = t.passed()?.clone();
+            let (sev, why) = match t.level() {
+                Heat::Critical => (Sev::Critical, "At this point hardware shuts itself down or is damaged, and at a critical trip point the kernel powers the machine off. Find the cause now: a stopped fan, blocked airflow, dust, a failed pump or heatsink mount."),
+                Heat::Hot => (Sev::Warn, "Above this limit the hardware throttles (runs slower) to protect itself, or its maker says it is too hot. Check the fans, airflow and dust, and what is loading it."),
+                _ => return None,
+            };
+            let rule = if l.assumed { " (a rule of thumb: the hardware gives no limit)" } else { "" };
+            Some(f(sev, "Hardware", format!("{} at {:.0} °C, at or over its {} limit of {:.0} °C: {}{rule}", t.label, t.celsius, l.level.label().to_lowercase(), l.celsius, l.source), why, goto::TEMPS))
+        })
+        .collect()
+}
+
 /// Whether swap is compressed RAM (zram): swapping there is cheap and normal.
 fn zram_swap(ctx: &Ctx) -> bool {
     ctx.root.read_string("/proc/swaps").unwrap_or_default().lines().skip(1).all(|l| l.starts_with("/dev/zram")) && ctx.root.read_string("/proc/swaps").unwrap_or_default().lines().count() > 1
@@ -776,7 +796,7 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
     // a container's own jobs too (a system container running restic)
     r.findings.extend(backups(ctx));
     if ctx.in_container {
-        r.skipped.push("kernel log, oopses, taint, EDAC, pstore, software RAID, btrfs, conntrack and time belong to the container host; memory, CPU and pressure figures may be the host's too".into());
+        r.skipped.push("kernel log, oopses, taint, EDAC, pstore, software RAID, btrfs, conntrack, time and temperatures belong to the container host; memory, CPU and pressure figures may be the host's too".into());
     } else {
         if log.is_empty() {
             r.skipped.push("the kernel log couldn't be read (needs root, or journald)".into());
@@ -787,6 +807,7 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
         r.findings.extend(btrfs(ctx));
         r.findings.extend(conntrack(ctx));
         r.findings.extend(time_sync(ctx));
+        r.findings.extend(temperatures(ctx));
     }
     // the rest of the sample window, reading procs_running each second (one reading catches a
     // moment, not a trend), then the second snapshot
@@ -949,12 +970,32 @@ mod tests {
         w("/sys/devices/system/edac/mc/mc0/ce_count", "12\n");
         w("/sys/devices/system/edac/mc/mc0/ue_count", "0\n");
         w("/sys/fs/pstore/dmesg-efi-1", "x");
+        // an NVMe drive over its threshold, a zone over its critical trip, a CPU merely warm
+        w("/sys/class/hwmon/hwmon0/name", "nvme\n");
+        w("/sys/class/hwmon/hwmon0/temp1_input", "76000\n");
+        w("/sys/class/hwmon/hwmon0/temp1_max", "75000\n");
+        w("/sys/class/hwmon/hwmon0/temp1_crit", "85000\n");
+        w("/sys/class/hwmon/hwmon1/name", "coretemp\n");
+        w("/sys/class/hwmon/hwmon1/temp1_input", "93000\n");
+        w("/sys/class/hwmon/hwmon1/temp1_label", "Package id 0\n");
+        w("/sys/class/hwmon/hwmon1/temp1_crit", "100000\n");
+        w("/sys/class/thermal/thermal_zone0/type", "soc-thermal\n");
+        w("/sys/class/thermal/thermal_zone0/temp", "96000\n");
+        w("/sys/class/thermal/thermal_zone0/trip_point_0_type", "critical\n");
+        w("/sys/class/thermal/thermal_zone0/trip_point_0_temp", "95000\n");
         let ctx = Ctx::fake(crate::fsys::Root(dir.clone()), crate::distro::Family::Debian, &[]);
         let mut all = services(&ctx);
         all.extend(pressure(&ctx).0);
         all.extend(memory(&ctx));
         all.extend(kernel_state(&ctx));
+        let heat = temperatures(&ctx);
+        all.extend(heat.clone());
         let has = |s: &str, sev: Sev| all.iter().any(|x| x.what.contains(s) && x.sev == sev);
+        // the hot drive a warning, with the limit's source; the zone critical; the warm CPU nothing
+        assert_eq!(heat.len(), 2, "{heat:#?}");
+        assert!(has("nvme temp1 at 76 °C, at or over its hot limit of 75 °C: the drive's over-temperature threshold", Sev::Warn), "{heat:#?}");
+        assert!(has("soc-thermal at 96 °C, at or over its critical limit of 95 °C: the kernel shuts the machine down here", Sev::Critical), "{heat:#?}");
+        assert!(heat.iter().all(|x| x.next == goto::TEMPS && x.resource == "Hardware"));
         assert!(has("web.service: 2 OOM kill(s)", Sev::Warn), "{all:#?}");
         assert!(has("web.service: fork refused 7 time(s)", Sev::Warn));
         assert!(has("memory full avg10", Sev::Critical));

@@ -83,7 +83,7 @@ USAGE
   ctrlpanel cleanup [--json]                  show what each clean-up task would free
   ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
   ctrlpanel checks [--markdown]               list every hardening check and its references
-  ctrlpanel report [full|summary|security|firewall|network|users|services|packages|storage|certificates|modules|tuning]
+  ctrlpanel report [full|summary|security|firewall|network|users|services|packages|storage|hardware|certificates|modules|tuning]
                                               a Markdown report of the machine, or one section of it,
                                               on standard output (diagrams in Mermaid)
   ctrlpanel report process PID                everything about one process, for an incident: signs,
@@ -112,6 +112,9 @@ USAGE
   ctrlpanel preload [--json]                  preload libraries, LD_PRELOAD and LD_AUDIT in settings and
                                               running programs, hidden processes (exit 2 on an alert)
   ctrlpanel preload off                       turn /etc/ld.so.preload off (rename it; rollback restores it)
+  ctrlpanel temps [--json]                    every temperature sensor: its level (good, warm, hot, critical)
+                                              and each limit with where it comes from (the hardware's own,
+                                              or ~ for ctrlpanel's rule of thumb)
   ctrlpanel troubleshoot [SECONDS] [--json]   what is wrong right now, worst first, with where to look next:
                                               errors, then saturation, then utilization, from a SECONDS-long
                                               sample (default 3; exit 2 on a critical finding)
@@ -621,6 +624,7 @@ fn main() -> ExitCode {
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
         Some("troubleshoot") => troubleshoot_cmd(&d, rest, &o),
+        Some("temps") => temps_cmd(&o),
         Some("controls") => controls_cmd(&d, rest, &o),
         Some("autostart") => autostart_cmd(&d, rest, &o),
         Some("scan") => scan_cmd(&d, rest, &o),
@@ -3126,6 +3130,47 @@ fn alert_code(hits: &[&sys::preload::Hit]) -> ExitCode {
 }
 
 /// Troubleshoot (sys::troubleshoot): findings worst first, and the USE grid.
+/// Every temperature sensor, its level and limits (each with where it comes from), as the
+/// Dashboard's c shows them.
+fn temps_cmd(o: &Opts) -> ExitCode {
+    use sys::hw::Heat;
+    let t = sys::hw::temps(&fsys::Root::default());
+    if o.json {
+        // each sensor with its level, for monitoring scripts
+        let v: Vec<serde_json::Value> = t
+            .iter()
+            .map(|x| {
+                let mut j = serde_json::to_value(x).unwrap_or_default();
+                j["level"] = serde_json::json!(x.level());
+                j
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    if t.is_empty() {
+        println!("no temperature sensors (normal in a VM or container; on hardware, load coretemp, k10temp or drivetemp)");
+        return ExitCode::SUCCESS;
+    }
+    let at = |x: &sys::hw::Temp, h: Heat| x.limits.iter().find(|l| l.level == h).map(|l| format!("{}{:.0}", if l.assumed { "~" } else { "" }, l.celsius)).unwrap_or_else(|| "-".into());
+    println!("{:<24} {:>7}  {:<9} {:>5} {:>5} {:>5}  DRIVER", "SENSOR", "NOW °C", "STATE", "WARM", "HOT", "CRIT");
+    for x in &t {
+        let h = x.level();
+        let color = match h {
+            Heat::Good => "32",
+            Heat::Warm => "33",
+            Heat::Hot => "31",
+            Heat::Critical => "1;7;31",
+        };
+        println!("{:<24} {:>7.1}  {} {:>5} {:>5} {:>5}  {}", util::ellipsize(&x.label, 24), x.celsius, paint(&format!("{:<9}", h.label()), color), at(x, Heat::Warm), at(x, Heat::Hot), at(x, Heat::Critical), x.driver);
+        for l in &x.limits {
+            println!("{:34}{}", "", paint(&format!("{} {:.0}: {}", l.level.label().to_lowercase(), l.celsius, l.source), "2"));
+        }
+    }
+    println!("{}", paint("~: ctrlpanel's rule of thumb, where the hardware gives no number", "2"));
+    ExitCode::SUCCESS
+}
+
 fn troubleshoot_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     if rest.first().is_some_and(|w| w == "history") {
         return history_cmd(d, &rest[1..], o);

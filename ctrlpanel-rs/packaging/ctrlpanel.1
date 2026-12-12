@@ -84,7 +84,7 @@ left out and what this machine lacks is noted.
 loads its firewall rules instead, as a change that waits to be kept.
 .SS Reports
 .TP
-.BR report " [" full | summary | security | firewall | network | users | services | packages | storage | certificates | modules | tuning ]
+.BR report " [" full | summary | security | firewall | network | users | services | packages | storage | hardware | certificates | modules | tuning ]
 A Markdown report of the machine on standard output: the full snapshot (the default), or one
 section. The header names the machine's addresses, MACs and hardware and stamps the time with its
 zone and whether the clock is synchronized. The summary lists the high-severity failures to fix
@@ -1223,6 +1223,14 @@ and the panel no longer opens for you; \fBon\fP removes it.
 .TP
 .BR "autostart allowed" " [\fIUSER\fP]"
 Exit 0 if the panel opens for USER (default: you), 1 if not; what the hook asks.
+.TP
+.BR temps " [" \-\-json ]
+Every temperature sensor (hwmon and thermal zones) with its level: good, warm (close to hot), hot
+(the hardware throttles here, or its maker says it is too hot) or critical (it shuts down here, or
+the kernel shuts the machine down). Each limit says where it comes from: the driver's own (coretemp's
+Tcontrol and TjMax, NVMe's over-temperature threshold and CCTEMP, a drive's SCT limits, a thermal
+zone's passive, hot and critical trip points), or, marked ~, ctrlpanel's rule of thumb where the
+hardware gives none. The Dashboard's \fBc\fP shows the same.
 .TP
 .BR troubleshoot " [\fISECONDS\fP] [" \-\-json ]
 What is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups,

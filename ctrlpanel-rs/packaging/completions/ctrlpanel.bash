@@ -71,6 +71,7 @@ _ctrlpanel() {
             mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
+            temps) cand+=(--json) ;;
             troubleshoot) [[ $sub != history || n -le 3 ]] && cand+=(--json) ;;
             controls) [[ $sub != install ]] && cand+=(--json) ;;
             autostart) [[ -z $sub || $sub == status ]] && cand+=(--json) ;;
@@ -103,7 +104,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan troubleshoot controls autostart modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan temps troubleshoot controls autostart modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -140,7 +141,7 @@ _ctrlpanel() {
                 ;;
             report)
                 if ((n == 1)); then
-                    cand=(full summary security firewall network users services packages storage certificates modules tuning process)
+                    cand=(full summary security firewall network users services packages storage hardware certificates modules tuning process)
                 elif ((n == 2)) && [[ $sub == process ]]; then
                     mapfile -t cand < <(ls /proc | grep -E '^[0-9]+$')
                 fi

@@ -182,6 +182,7 @@ _ctrlpanel() {
         'netdisk:network block devices: NBD exports and iSCSI targets'
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
+        'temps:every temperature sensor, its level and limits'
         'troubleshoot:what is wrong right now, worst first'
         'controls:security controls: auditd, AppArmor, SELinux, fail2ban, AIDE'
         'autostart:open the panel on SSH logins, for everyone or chosen users and groups'
@@ -200,12 +201,13 @@ _ctrlpanel() {
         fix) _arguments $common '--failed[every failing check that is safe in bulk]' '*:check:_ctrlpanel_checks' && ret=0 ;;
         rollback) _arguments $common '1:change:_ctrlpanel_changes' && ret=0 ;;
         history) _arguments '--json[JSON output]' && ret=0 ;;
+        temps) _arguments '--json[JSON output]' && ret=0 ;;
         cleanup)
           _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
         profile) _arguments $common '1:subcommand:(list show export load)' '2:file or name:_files -g "*.json"' '*:area:(tuning checks modules holds limits firewall)' && ret=0 ;;
-        report) _arguments '1:section:(full summary security firewall network users services packages storage certificates modules tuning process)' '2:process ID:_pids' && ret=0 ;;
+        report) _arguments '1:section:(full summary security firewall network users services packages storage hardware certificates modules tuning process)' '2:process ID:_pids' && ret=0 ;;
         sshkey) _arguments $common '--json[JSON output]' '1:user or subcommand:(add remove fix)' '*::argument:' && ret=0 ;;
         ca) _arguments $common '1:subcommand:(trust untrust)' '2:certificate:_files' && ret=0 ;;
         mac) _arguments $common '--json[JSON output]' '1:subcommand:(summary bool mode profile new-profile port fcontext permissive module lsm)' '*::argument:(on off enforcing permissive complain enforce disable enable remove edit local add set install reset)' && ret=0 ;;

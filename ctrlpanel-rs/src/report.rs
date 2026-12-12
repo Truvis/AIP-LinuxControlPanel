@@ -21,7 +21,7 @@ use crate::sys;
 use crate::util::{fmt_bytes, sanitize};
 
 /// The sections, in report order: id, title.
-pub const SECTIONS: [(&str, &str); 11] = [
+pub const SECTIONS: [(&str, &str); 12] = [
     ("summary", "Summary"),
     ("security", "Hardening audit"),
     ("firewall", "Firewall and exposure"),
@@ -30,6 +30,7 @@ pub const SECTIONS: [(&str, &str); 11] = [
     ("services", "Services"),
     ("packages", "Packages and updates"),
     ("storage", "Storage"),
+    ("hardware", "Hardware health"),
     ("certificates", "TLS certificates"),
     ("modules", "Kernel modules"),
     ("tuning", "Kernel tuning"),
@@ -437,7 +438,7 @@ fn holder_short(process: &str) -> String {
 /// Summary: what a reader acting on the report needs first. The score and how it is counted,
 /// the headline numbers, and the high-severity failures with their fixes (NIST SP 800-115
 /// section 8: findings with a risk rating and a recommended mitigation).
-fn summary(a: &Audit, fw: &Fw, listeners: &[sys::net::Listener], upd: &Result<Vec<sys::packages::Update>, String>, disks: &[DiskRow], certs: Option<&[sys::certs::Cert]>) -> String {
+fn summary(a: &Audit, fw: &Fw, listeners: &[sys::net::Listener], upd: &Result<Vec<sys::packages::Update>, String>, disks: &[DiskRow], certs: Option<&[sys::certs::Cert]>, temps: Option<&[sys::hw::Temp]>) -> String {
     let mut s = String::from("## Summary\n\n");
     if let Some(sc) = security::score(&a.cat, &a.findings) {
         let _ = writeln!(s, "```text\nHardening score  {} {sc}%\n```\n\n{}\n", bar(sc as f64 / 100.0, 30), score_method(a));
@@ -459,6 +460,15 @@ fn summary(a: &Audit, fw: &Fw, listeners: &[sys::net::Listener], upd: &Result<Ve
         vec!["Failed services".into(), match &failed { Ok(f) if f.is_empty() => "none".into(), Ok(f) => format!("**{}**: {}", f.len(), f.join(", ")), Err(_) => "unknown (systemd isn't running)".into() }],
         vec!["File systems 90% full or more".into(), if full.is_empty() { "none".into() } else { format!("**{}**", full.join(", ")) }],
     ];
+    if let Some(temps) = temps {
+        let over: Vec<String> = temps.iter().filter(|t| t.level() >= sys::hw::Heat::Hot).map(|t| format!("{} {:.0} °C ({} at {:.0})", t.label, t.celsius, t.level().label().to_lowercase(), t.passed().map_or(0.0, |l| l.celsius))).collect();
+        let v = match (temps.is_empty(), over.is_empty()) {
+            (true, _) => "no sensors (normal in a VM)".to_string(),
+            (false, true) => format!("none ({} sensor{})", temps.len(), if temps.len() == 1 { "" } else { "s" }),
+            _ => format!("**{}**", over.join(", ")),
+        };
+        rows.push(vec!["Temperatures at or over a hot or critical limit".into(), v]);
+    }
     if let Some(certs) = certs {
         let now = crate::util::now_epoch() as i64;
         let soon: Vec<String> = certs.iter().filter(|c| c.expires > 0 && c.expires - now < 30 * 86_400).map(|c| format!("{} ({})", c.name, if c.expires < now { "expired".into() } else { format!("{} days", (c.expires - now) / 86_400) })).collect();
@@ -992,6 +1002,48 @@ fn storage_section(disks: &[DiskRow]) -> String {
     s
 }
 
+/// Hardware health: every temperature with its level and each limit's source, then SMART.
+fn hardware_section(temps: &[sys::hw::Temp], smart: Option<&[sys::hw::Smart]>, in_container: bool) -> String {
+    use sys::hw::Heat;
+    let mut s = String::from("## Hardware health\n\n");
+    if in_container {
+        s.push_str("This runs in a container: the sensors and drives belong to its host.\n\n");
+        return s;
+    }
+    s.push_str("Each sensor is judged against the limits its own hardware gives: warm is close to hot; hot is where the hardware throttles, or its maker says it is too hot; critical is where it shuts down, or the kernel shuts the machine down. A ~ marks ctrlpanel's rule of thumb, used where the hardware gives no number.\n\n");
+    if temps.is_empty() {
+        s.push_str("No temperature sensors (normal in a VM). On hardware, load the sensor driver: coretemp or k10temp for the CPU, drivetemp for SATA drives; NVMe drives report on their own.\n\n");
+    } else {
+        let at = |t: &sys::hw::Temp, h: Heat| t.limits.iter().find(|l| l.level == h).map(|l| format!("{}{:.0} °C", if l.assumed { "~" } else { "" }, l.celsius)).unwrap_or_else(|| "n/a".into());
+        let rows: Vec<Vec<String>> = temps
+            .iter()
+            .map(|t| {
+                let h = t.level();
+                let state = if h >= Heat::Hot { format!("**{}**", h.label()) } else { h.label().to_string() };
+                let from: Vec<String> = t.limits.iter().map(|l| format!("{}: {}", l.level.label().to_lowercase(), l.source)).collect();
+                let mut name = t.label.clone();
+                if let Some(z) = &t.zone {
+                    name.push_str(&format!(" ({z})"));
+                }
+                vec![name, t.driver.clone(), format!("{:.1} °C", t.celsius), state, at(t, Heat::Warm), at(t, Heat::Hot), at(t, Heat::Critical), from.join("; ")]
+            })
+            .collect();
+        s.push_str(&table(&["Sensor", "Driver", "Now", "State", "Warm at", "Hot at", "Critical at", "Where the limits come from"], &rows));
+        s.push('\n');
+    }
+    s.push_str("### Drives (SMART)\n\n");
+    match smart {
+        None => s.push_str("Not read: smartctl needs root and the smartmontools package.\n\n"),
+        Some([]) => s.push_str("No drive answered smartctl (virtual disks usually don't).\n\n"),
+        Some(d) => {
+            let rows: Vec<Vec<String>> = d.iter().map(|x| vec![x.dev.clone(), x.model.clone(), match x.passed { Some(true) => "passed".into(), Some(false) => "**FAILING**".into(), None => "n/a".into() }, x.celsius.map(|c| format!("{c:.0} °C")).unwrap_or_else(|| "n/a".into())]).collect();
+            s.push_str(&table(&["Drive", "Model", "SMART health", "Temperature"], &rows));
+            s.push('\n');
+        }
+    }
+    s
+}
+
 /// The certificates the report covers: server ones (from configurations, Let's Encrypt and the
 /// listening ports), and CAs only where something other than the trust store uses them.
 fn report_certs(d: &Distro, listeners: &[sys::net::Listener]) -> Vec<sys::certs::Cert> {
@@ -1098,6 +1150,9 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     let upd = if want("summary") || want("packages") { sys::packages::updates(d.family) } else { Ok(Vec::new()) };
     let disks = if want("summary") || want("storage") { disk_rows(&sys::storage::mounts(false)) } else { Vec::new() };
     let certs = (want("summary") || want("certificates")).then(|| report_certs(d, &listeners));
+    // the container host's sensors aren't this system's
+    let temps = (want("summary") || want("hardware")).then(|| if ctx.in_container { Vec::new() } else { sys::hw::temps(&ctx.root) });
+    let smart = (want("hardware") && crate::util::is_root() && crate::util::which("smartctl") && !ctx.in_container).then(sys::hw::smart);
     if section == "full" {
         s.push_str("Sections: ");
         // links to the headings, as GitHub and most viewers anchor them
@@ -1107,7 +1162,7 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     if let Some(a) = &audit
         && want("summary")
     {
-        s.push_str(&summary(a, &fw, &listeners, &upd, &disks, certs.as_deref()));
+        s.push_str(&summary(a, &fw, &listeners, &upd, &disks, certs.as_deref(), if ctx.in_container { None } else { temps.as_deref() }));
     }
     if let Some(a) = &audit
         && want("security")
@@ -1133,6 +1188,9 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     }
     if want("storage") {
         s.push_str(&storage_section(&disks));
+    }
+    if want("hardware") {
+        s.push_str(&hardware_section(temps.as_deref().unwrap_or(&[]), smart.as_deref(), ctx.in_container));
     }
     if let Some(c) = &certs
         && want("certificates")
@@ -1179,6 +1237,25 @@ pub fn save(dir: &str, section: &str, text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hardware health: each sensor's level and limits with their sources, ~ for a rule of
+    /// thumb, hot in bold; the summary's row; SMART unread said so; a container says whose.
+    #[test]
+    fn hardware_health() {
+        use sys::hw::{Heat, Limit, Temp};
+        let l = |level, celsius, source: &str, assumed| Limit { level, celsius, source: source.into(), assumed };
+        let temps = vec![
+            Temp { label: "CPU package".into(), driver: "coretemp".into(), celsius: 54.0, read: vec![("temp1_crit".into(), 100.0)], limits: vec![l(Heat::Warm, 90.0, "10 °C under the critical limit (ctrlpanel's margin)", true), l(Heat::Critical, 100.0, "TjMax (temp1_crit)", false)], zone: None, highest: None },
+            Temp { label: "acpitz temp1".into(), driver: "acpitz".into(), celsius: 88.0, read: Vec::new(), limits: vec![l(Heat::Hot, 85.0, "passive trip point (thermal_zone0 trip_point_2)", false), l(Heat::Critical, 105.0, "critical trip point", false)], zone: Some("thermal_zone0".into()), highest: None },
+        ];
+        let s = hardware_section(&temps, None, false);
+        assert!(s.contains("| CPU package | coretemp | 54.0 °C | good | ~90 °C | n/a | 100 °C | warm: 10 °C under the critical limit (ctrlpanel's margin); critical: TjMax (temp1_crit) |"), "{s}");
+        assert!(s.contains("| acpitz temp1 (thermal_zone0) | acpitz | 88.0 °C | **hot** | n/a | 85 °C | 105 °C |"), "{s}");
+        assert!(s.contains("Not read: smartctl needs root"));
+        assert!(hardware_section(&[], Some(&[]), false).contains("No temperature sensors") && hardware_section(&[], Some(&[]), false).contains("No drive answered"));
+        assert!(hardware_section(&temps, None, true).contains("belong to its host") && !hardware_section(&temps, None, true).contains("CPU package"));
+        assert_eq!(SECTIONS.iter().position(|x| x.0 == "hardware"), Some(8));
+    }
 
     /// ufw's verbose status: status, incoming policy, rules with ranges and lists, v6 lines left out.
     #[test]
