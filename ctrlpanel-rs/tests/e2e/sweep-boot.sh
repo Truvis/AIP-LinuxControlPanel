@@ -18,7 +18,7 @@ rpm="systemd dbus openssh-server openssh-clients sudo cronie nginx haproxy firew
      iproute kmod libcap sysstat autofs diffutils gnupg2 passwd util-linux chkconfig findutils
      which tar less"
 arch="systemd systemd-sysvcompat openssh sudo cronie nginx haproxy ufw python python-pyte procps-ng
-      iproute2 kmod libcap sysstat diffutils gnupg pacman-contrib util-linux less"
+      iproute2 kmod libcap sysstat diffutils gnupg pacman-contrib arch-audit util-linux less"
 # a TLS-intercepting proxy in front of the mirrors: its CA (EXTRA_CA in sweep.py) trusted first
 ca() {
     [ -s /work/extra-ca.crt ] || return 0

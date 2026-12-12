@@ -293,7 +293,7 @@ impl MacView {
             Page::Lsm => match &self.lsm {
                 Some(l) => {
                     let mut names: Vec<String> = l.active.clone();
-                    names.extend(l.default.iter().filter(|d| !l.active.contains(d)).cloned());
+                    names.extend(l.builtin.iter().filter(|d| !l.active.contains(d)).cloned());
                     names
                         .iter()
                         .map(|n| {
@@ -698,7 +698,7 @@ impl MacView {
                 Act::Form {
                     title: " LSM order (lsm=) ".into(),
                     tag: "lsm-order",
-                    fields: vec![Field::new("Order", cur, &format!("comma-separated, from the next boot; built in: {}", if l.default.is_empty() { "unknown".to_string() } else { l.default.join(",") }))],
+                    fields: vec![Field::new("Order", cur, &format!("comma-separated, from the next boot; built in: {}", if l.builtin.is_empty() { "unknown".to_string() } else { l.builtin.join(",") }))],
                 }
             }
             KeyCode::Char('x') => self.lsm_plan(None),

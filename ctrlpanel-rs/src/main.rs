@@ -3913,10 +3913,13 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             match arg(1).as_str() {
                 "" => {
                     if o.json {
-                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"active": l.active, "built_in": l.default, "lsm_param": l.cmdline})).unwrap_or_default());
+                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"active": l.active, "built_in": l.builtin, "default_order": l.default, "lsm_param": l.cmdline})).unwrap_or_default());
                     } else {
                         println!("active:   {}", l.active.join(","));
-                        println!("built in: {}", if l.default.is_empty() { "unknown (no /boot/config for this kernel)".to_string() } else { l.default.join(",") });
+                        println!("built in: {}", if l.default.is_empty() { "unknown (no /boot/config for this kernel)".to_string() } else { l.builtin.join(",") });
+                        if !l.default.is_empty() {
+                            println!("default order: {}", l.default.join(","));
+                        }
                         if !l.cmdline.is_empty() {
                             println!("lsm=      {}", l.cmdline);
                         }
