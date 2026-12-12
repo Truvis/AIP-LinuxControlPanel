@@ -448,7 +448,7 @@ fn about_lines() -> Vec<Line<'static>> {
 
 /// `s` broken into lines of at most `width` characters at spaces (a longer word gets a line of
 /// its own).
-fn wrap_words(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_words(s: &str, width: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in s.split_whitespace() {
         match out.last_mut() {
@@ -2898,7 +2898,7 @@ impl App {
             parts
         };
         // the pages: "Show", then each set of tabs, the one shown filled in the section's colour
-        let tab_parts = || -> Vec<(Span<'static>, Option<Hit>)> {
+        let tab_parts = |keys: bool| -> Vec<(Span<'static>, Option<Hit>)> {
             let mut parts: Vec<(Span<'static>, Option<Hit>)> = vec![(Span::raw(" "), None), label("Show  ", None)];
             let mut set = 0;
             for c in &tabs {
@@ -2906,10 +2906,15 @@ impl App {
                     parts.push(sep());
                 }
                 set = c.tab;
-                parts.extend(tab_spans(c));
+                parts.extend(tab_spans(c, keys));
                 parts.push((Span::styled(" ", Style::new().bg(PANEL)), None));
             }
             parts
+        };
+        // the tabs with their keys when they fit, else their names alone
+        let tabs_fit = |w: u16| {
+            let full = tab_parts(true);
+            if full.iter().map(|(s, _)| s.width()).sum::<usize>() <= w as usize { full } else { tab_parts(false) }
         };
         // framed when there is room: the frame and its title say what the row is for
         let (tab_row, row) = if area.height >= 3 {
@@ -2929,10 +2934,10 @@ impl App {
         let width: usize = full.iter().map(|(s, _)| s.width()).sum();
         let mut parts = if width > row.width as usize { build(false) } else { full };
         match tab_row {
-            Some(t) => clickable_line(f, t, tab_parts(), Style::new().bg(PANEL)),
+            Some(t) => clickable_line(f, t, tabs_fit(t.width), Style::new().bg(PANEL)),
             // one row: the tabs first, the filter after them
             None if !tabs.is_empty() => {
-                let mut v = tab_parts();
+                let mut v = tabs_fit(row.width);
                 if info.is_some() || !chips.is_empty() {
                     v.push(sep());
                     v.extend(parts.into_iter().skip(1));
@@ -4114,7 +4119,8 @@ impl Config {
 /// A page's tab: its key, then its name ("auditd (D)" drops the "(D)" the key already says).
 /// The page shown is filled in the section's colour and marked ▸; the others sit on the darker
 /// selection shade, like the tabs of an app's section.
-fn tab_spans(c: &Chip) -> Vec<(Span<'static>, Option<Hit>)> {
+/// With `keys` off (a row too narrow for them), only the names: the key bar still says them.
+fn tab_spans(c: &Chip, keys: bool) -> Vec<(Span<'static>, Option<Hit>)> {
     let key = match c.key {
         KeyCode::Char(k) => k.to_string(),
         KeyCode::Enter => "Enter".into(),
@@ -4122,12 +4128,20 @@ fn tab_spans(c: &Chip) -> Vec<(Span<'static>, Option<Hit>)> {
     };
     let name = c.label.strip_suffix(&format!(" ({key})")).unwrap_or(&c.label).to_string();
     let hit = Some(Hit::Key(c.key));
+    let mut v = Vec::new();
     if c.on {
         let s = Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD);
-        vec![(Span::styled(format!(" {key} "), s), hit.clone()), (Span::styled(format!("▸ {name} "), s), hit)]
+        if keys {
+            v.push((Span::styled(format!(" {key} "), s), hit.clone()));
+        }
+        v.push((Span::styled(format!("{}▸ {name} ", if keys { "" } else { " " }), s), hit));
     } else {
-        vec![(Span::styled(format!(" {key} "), Style::new().fg(ACCENT).bg(SEL).add_modifier(Modifier::BOLD)), hit.clone()), (Span::styled(format!("  {name} "), Style::new().fg(FG).bg(SEL)), hit)]
+        if keys {
+            v.push((Span::styled(format!(" {key} "), Style::new().fg(ACCENT).bg(SEL).add_modifier(Modifier::BOLD)), hit.clone()));
+        }
+        v.push((Span::styled(format!(" {name} "), Style::new().fg(FG).bg(SEL)), hit));
     }
+    v
 }
 
 fn chip_span(c: &Chip) -> (Span<'static>, Option<Hit>) {

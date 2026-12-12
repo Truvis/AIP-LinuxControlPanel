@@ -1121,8 +1121,15 @@ profiles, and the service that loads them at boot), \fBfail2ban\fP (with the ssh
 reading the journal where there is no auth log; on the RHEL family it comes from EPEL), or
 \fBaide\fP (its first database built and a daily check scheduled).
 .TP
-.BR "controls auditd" " [" rules | files | samples ]
-The kernel's audit status and the loaded rules with what each records, the files in
+.BR "controls auditd" " [" summary ]
+auditd in words: on, off or locked until reboot; whether
+.B \-a task,never
+turns system\-call recording off; lost records, the queue, the failure mode, login ids, early boot
+and rules.d files that hold no rules. Then the loaded rules grouped by what they record (by key),
+each recording or stopped.
+.TP
+.BR "controls auditd" " " rules | files | samples
+The kernel's audit status and every loaded rule with what it records, the files in
 .IR /etc/audit/rules.d ,
 or the sample rule sets audit-userspace ships (in
 .IR /usr/share/audit-rules ,
@@ -1143,6 +1150,19 @@ path\-include in
 .B controls auditd stig
 Add the STIG set the samples' README names: 10\-base\-config, 30\-stig, 31\-privileged and
 99\-finalize.
+.TP
+.B controls auditd privileged
+Write
+.I 31\-privileged.rules
+from the setuid, setgid and file\-capability programs found (the STIG set's copy only says how to
+generate it), a rule each for 32\- and 64\-bit calls, and load the rules.
+.TP
+.B controls auditd syscalls\-on
+Comment out
+.B \-a task,never
+in the rules.d files that have it (Fedora's audit.rules does): with it loaded, no system\-call rule
+or file watch records anything for processes started after it. Processes already running stay
+unrecorded until they restart.
 .TP
 .BI "controls auditd remove " FILE
 Take a file out of rules.d and load the rest.

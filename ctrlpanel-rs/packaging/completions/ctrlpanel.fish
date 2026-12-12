@@ -242,7 +242,7 @@ complete -c ctrlpanel -n '__ctrlpanel_at 0' -a controls -d 'Security controls: a
 complete -c ctrlpanel -n '__ctrlpanel_at 1 controls; or __ctrlpanel_at 2 controls' -l json -d 'JSON output'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 controls' -a 'list install auditd fail2ban aide'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 controls install' -a 'auditd apparmor fail2ban aide'
-complete -c ctrlpanel -n '__ctrlpanel_at 2 controls auditd' -a 'rules files samples get-samples add stig remove'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 controls auditd' -a 'summary rules files samples get-samples add stig privileged syscalls-on remove'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 controls fail2ban' -a 'jails on off unban'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 controls aide' -a 'rules check update'
 complete -c ctrlpanel -n '__ctrlpanel_at 0' -a autostart -d 'Open the panel on SSH logins'
