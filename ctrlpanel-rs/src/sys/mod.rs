@@ -82,6 +82,7 @@ pub mod fwpresets;
 pub mod containers;
 // SELinux and AppArmor.
 pub mod mac;
+pub mod macsum;
 // LVM volumes (grow) and swap (add a swap file).
 pub mod volumes;
 // Disks and partitions: the map, new tables and partitions, file systems.

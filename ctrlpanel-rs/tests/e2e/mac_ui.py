@@ -73,10 +73,17 @@ for _ in range(3):   # Checks, Change history, Certificates, Access control
     key("v", 1.5)
 
 if selinux:
-    check("Access control opens on the SELinux booleans", wait_for("SELinux:", "booleans"))
-    check("  with a chip for each page", all(c in text() for c in ["Booleans (B)", "Ports (P)", "File contexts (F)", "Permissive domains (D)", "Policy modules (M)", "LSMs (L)"]))
+    check("Access control opens on the Overview: SELinux in words", wait_for("SELinux at a glance", "Mode", "enforcing:", t=180))
+    check("  with a tab for each page", all(c in text() for c in ["Overview", "Booleans", "Ports", "File contexts", "Permissive domains", "Policy modules", "LSMs"]))
+    check("  today's denials, or that there are none", wait_for("Denials") and ("Denials today" in text() or "nothing was refused today" in text()))
+    key("B", 1)
+    check("B: the booleans, described, with their state at boot", wait_for("SELinux booleans", "WHAT IT ALLOWS", "AT BOOT", t=120))
+    key("c", 1.5)
+    check("  c: only the changed ones", "c: changed only" in text())
+    key("c", 1)
     key("F", 1)
-    check("F: the local file-context rules, read in the background", wait_for("SELinux file contexts") and wait_for("no local rules", t=120))
+    # a fresh guest has none; one with local rules (a share labelled samba_share_t) lists them
+    check("F: the local file-context rules, read in the background", wait_for("SELinux file contexts") and (wait_for("no local rules", t=60) or "PATH (REGEX)" in text()))
     key("n", 1.5)
     check("  n: the add form, with the file types to pick from", "Label files for SELinux" in text() and "all files" in text())
     key("\x1b", 0.8)
@@ -102,11 +109,15 @@ if selinux:
     key("P", 1)
     check("P: the port labels", wait_for("SELinux port labels", "PROTO", "tcp", t=120))
     key("P", 1)
-    check("P again: back to the booleans", wait_for("booleans", "Enter or space"))
+    check("P again: back to the booleans", wait_for("SELinux booleans", "Enter or space"))
+    key("O", 1)
+    check("O: the Overview again", wait_for("SELinux at a glance"))
 else:
-    check("Access control opens on the AppArmor profiles", wait_for("AppArmor profiles", "tcpdump"))
-    # page chips in the toolbar; the buttons whose keys the key bar lists show there only
-    check("  with the Profiles and LSMs chips, and the keys in the key bar", all(c in text() for c in ["Profiles (P)", "LSMs (L)", "E  edit", "n  new", "d  disable/enable"]))
+    check("Access control opens on the Overview: AppArmor in words", wait_for("AppArmor at a glance", "Profiles", "enforce"))
+    key("P", 1)
+    check("P: the profiles, with the processes each confines", wait_for("AppArmor profiles", "tcpdump", "RUNNING"))
+    # page tabs in the toolbar; the buttons whose keys the key bar lists show there only
+    check("  with the Overview, Profiles and LSMs tabs, and the keys in the key bar", all(c in text() for c in ["Overview", "Profiles", "LSMs", "E  edit", "n  new", "d  disable/enable"]))
     filt("tcpdump")
     key("E", 2)
     check("E opens tcpdump's profile in the editor", "profile tcpdump" in text())

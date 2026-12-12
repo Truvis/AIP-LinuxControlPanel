@@ -10,18 +10,24 @@
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
 use crate::app::{Act, Field, Loader};
 use crate::distro::Family;
+use crate::sys::controls::Tone;
 use crate::sys::mac::{self, FContext, FcAction, Lsm, Mac, ModAction, PortLabel, SeModule};
+use crate::sys::macsum::{self, Denial, Label, Summary};
 use crate::ui::*;
 
 /// A page of the tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Page {
-    /// SELinux booleans, or AppArmor profiles.
+    /// What is enforced, in words, and the recent denials.
     #[default]
+    Overview,
+    /// SELinux booleans, or AppArmor profiles.
     Main,
     Ports,
     Files,
@@ -73,13 +79,18 @@ pub struct MacView {
     page_table: TableView,
     /// The file-context rule whose type is being changed.
     fc_edit: Option<FContext>,
+    /// The overview: the state in words, denials, local changes, boolean descriptions.
+    summary: Option<Summary>,
+    summary_loader: Loader<Summary>,
+    /// Booleans: only those changed from the policy, or not kept at boot.
+    changed_only: bool,
 }
 
 /// The pages each kind has: (page, label, key).
 fn pages(kind: &str) -> &'static [(Page, &'static str, char)] {
     match kind {
-        "selinux" => &[(Page::Main, "Booleans", 'B'), (Page::Ports, "Ports", 'P'), (Page::Files, "File contexts", 'F'), (Page::Permissive, "Permissive domains", 'D'), (Page::Modules, "Policy modules", 'M'), (Page::Lsm, "LSMs", 'L')],
-        "apparmor" => &[(Page::Main, "Profiles", 'P'), (Page::Lsm, "LSMs", 'L')],
+        "selinux" => &[(Page::Overview, "Overview", 'O'), (Page::Main, "Booleans", 'B'), (Page::Ports, "Ports", 'P'), (Page::Files, "File contexts", 'F'), (Page::Permissive, "Permissive domains", 'D'), (Page::Modules, "Policy modules", 'M'), (Page::Lsm, "LSMs", 'L')],
+        "apparmor" => &[(Page::Overview, "Overview", 'O'), (Page::Main, "Profiles", 'P'), (Page::Lsm, "LSMs", 'L')],
         _ => &[(Page::Lsm, "LSMs", 'L')],
     }
 }
@@ -88,6 +99,28 @@ fn pages(kind: &str) -> &'static [(Page, &'static str, char)] {
 fn executable(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// A denial in full: who, what, how often, why, what would fix it, and the records.
+fn denial_lines(d: &Denial) -> Vec<Line<'static>> {
+    let mut l = vec![
+        kv("Program", d.who.clone(), FG),
+        kv("Refused", d.what.clone(), FG),
+        kv("Times", format!("{}{}", d.count, if d.allowed { " (logged, not refused: permissive or complain)" } else { "" }), if d.allowed { YELLOW } else { RED }),
+    ];
+    if d.last > 0 {
+        l.push(kv("Last", crate::util::fmt_local(d.last), FG));
+    }
+    if !d.cause.is_empty() {
+        l.push(kv("Why", d.cause.clone(), FG));
+    }
+    l.push(kv("Fix", d.fix.clone(), GREEN));
+    l.push(Line::from(""));
+    l.push(heading("The records"));
+    for r in &d.raw {
+        l.push(Line::from(Span::styled(format!("  {r}"), fg(MUTED))));
+    }
+    l
 }
 
 impl MacView {
@@ -106,7 +139,12 @@ impl MacView {
         if !self.loader.busy() {
             self.loader.start(mac::read);
         }
-        if self.page != Page::Main {
+        if let Some(m) = self.mac.clone()
+            && !self.summary_loader.busy()
+        {
+            self.summary_loader.start(move || macsum::read(&m));
+        }
+        if !matches!(self.page, Page::Main | Page::Overview) {
             self.load(self.page);
         }
     }
@@ -120,7 +158,7 @@ impl MacView {
             Page::Permissive => self.page_loader.start(|| Got::Permissive(mac::permissive())),
             Page::Modules => self.page_loader.start(|| Got::Modules(mac::semodules())),
             Page::Lsm => self.page_loader.start(|| Got::Lsm(mac::read_lsm(&crate::fsys::Root::default()))),
-            Page::Main => self.loading = None,
+            Page::Main | Page::Overview => self.loading = None,
         }
     }
 
@@ -129,7 +167,7 @@ impl MacView {
         self.page = page;
         self.page_table = TableView::default();
         let have = match page {
-            Page::Main => true,
+            Page::Main | Page::Overview => true,
             Page::Ports => self.ports.is_some(),
             Page::Files => self.files.is_some(),
             Page::Permissive => self.permissive.is_some(),
@@ -153,11 +191,73 @@ impl MacView {
         if self.page == Page::Main { &mut self.table } else { &mut self.page_table }
     }
 
+    /// The booleans or profiles, with what the summary adds: a boolean's description and
+    /// state at boot, a profile's running processes.
+    fn rebuild_main(&mut self) {
+        let Some(m) = &self.mac else { return };
+        let info = self.summary.as_ref();
+        let rows = m
+            .rules
+            .iter()
+            .filter_map(|r| {
+                let c = match r.state.as_str() {
+                    "on" | "enforce" => GREEN,
+                    "complain" => YELLOW,
+                    "disabled" => RED,
+                    "off" => DIM,
+                    _ => FG,
+                };
+                if m.kind == "selinux" {
+                    let b = info.and_then(|s| s.booleans.get(&r.name));
+                    let changed = b.is_some_and(|b| b.local || b.on != b.boot);
+                    if self.changed_only && !changed {
+                        return None;
+                    }
+                    let boot = b.map(|b| if b.boot { "on" } else { "off" }).unwrap_or("");
+                    let note = match b {
+                        Some(b) if b.on != b.boot => "not kept: set without -P",
+                        Some(b) if b.local => "changed here",
+                        _ => "",
+                    };
+                    let row = TRow::new(r.name.clone(), vec![r.name.clone(), r.state.clone(), boot.into(), note.into(), b.map(|b| b.desc.clone()).unwrap_or_default()]).color(1, c).color(3, YELLOW);
+                    Some(if changed { row.color(0, YELLOW) } else { row })
+                } else {
+                    let n = info.and_then(|s| s.running.get(&r.name)).copied().unwrap_or(0);
+                    Some(TRow::new(r.name.clone(), vec![r.name.clone(), r.state.clone(), if n > 0 { n.to_string() } else { String::new() }, r.file.clone()]).color(1, c))
+                }
+            })
+            .collect();
+        self.table.set_rows(rows);
+    }
+
+    /// The overview's table: the denials.
+    fn rebuild_overview(&mut self) {
+        let Some(s) = &self.summary else { return };
+        let rows = s
+            .denials
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                // today's: the time says it
+                let when = if d.last > 0 { crate::util::fmt_local(d.last).rsplit(' ').next().unwrap_or("").to_string() } else { String::new() };
+                TRow::new(i.to_string(), vec![d.who.clone(), d.count.to_string(), when, d.what.clone(), d.fix.clone()]).color(0, if d.allowed { YELLOW } else { RED })
+            })
+            .collect();
+        self.page_table.set_rows(rows);
+    }
+
+    /// The denial selected on the overview.
+    fn denial_sel(&self) -> Option<Denial> {
+        let i = self.page_table.selected()?.key.parse::<usize>().ok()?;
+        self.summary.as_ref()?.denials.get(i).cloned()
+    }
+
     /// Fill the page's table from what was read.
     fn rebuild(&mut self) {
         let err = |e: &String| vec![TRow::new("err", vec![e.clone()]).color(0, DIM)];
         let rows: Vec<TRow> = match self.page {
-            Page::Main => return,
+            Page::Main => return self.rebuild_main(),
+            Page::Overview => return self.rebuild_overview(),
             Page::Ports => match &self.ports {
                 Some(Ok(v)) => v.iter().enumerate().map(|(i, l)| TRow::new(i.to_string(), vec![l.ty.clone(), l.proto.clone(), l.ports.clone(), l.local.clone()]).color(3, YELLOW)).collect(),
                 Some(Err(e)) => err(e),
@@ -223,36 +323,33 @@ impl MacView {
             }
             self.rebuild();
         }
-        if let Some(m) = self.loader.poll() {
-            let rows = m
-                .rules
-                .iter()
-                .map(|r| {
-                    let c = match r.state.as_str() {
-                        "on" | "enforce" => GREEN,
-                        "complain" => YELLOW,
-                        "disabled" => RED,
-                        "off" => DIM,
-                        _ => FG,
-                    };
-                    TRow::new(r.name.clone(), vec![r.name.clone(), r.state.clone(), r.file.clone()]).color(1, c)
-                })
-                .collect();
-            self.table.set_rows(rows);
-            // with neither SELinux nor AppArmor, the LSMs are what there is to show
-            if m.kind.is_empty() && self.page == Page::Main {
-                self.mac = Some(m);
-                self.show(Page::Lsm);
-                return;
+        if let Some(s) = self.summary_loader.poll() {
+            self.summary = Some(s);
+            self.rebuild_main();
+            if self.page == Page::Overview {
+                self.rebuild_overview();
             }
+        }
+        if let Some(m) = self.loader.poll() {
+            // the summary reads the rest (semanage takes seconds)
+            if !self.summary_loader.busy() {
+                let m2 = m.clone();
+                self.summary_loader.start(move || macsum::read(&m2));
+            }
+            let empty = m.kind.is_empty();
             self.mac = Some(m);
+            self.rebuild_main();
+            // with neither SELinux nor AppArmor, the LSMs are what there is to show
+            if empty && matches!(self.page, Page::Main | Page::Overview) {
+                self.show(Page::Lsm);
+            }
         }
     }
 
     /// The page's title, with what its keys do.
     fn title(&self) -> String {
         let what = match self.page {
-            Page::Main => "",
+            Page::Main | Page::Overview => "",
             Page::Ports => "SELinux port labels (n: label a port · x: remove a local one)",
             Page::Files => "SELinux file contexts: the local rules (n: add · e: change the type · x: remove)",
             Page::Permissive => "SELinux permissive domains (n: make one permissive · x: enforce a local one again)",
@@ -278,6 +375,10 @@ impl MacView {
             return;
         };
         let title = self.title();
+        if self.page == Page::Overview && !m.kind.is_empty() {
+            return self.draw_overview(f, area);
+        }
+        let m = self.mac.as_ref().expect("read above");
         match (m.kind.as_str(), self.page) {
             (_, Page::Lsm) if self.lsm.is_none() => placeholder(f, area, "Linux security modules", &format!("{} reading", spinner()), MUTED),
             (_, Page::Lsm) => self.page_table.render(f, area, &title, &["LSM", "STATE", "BUILT-IN #", "KIND"], &[Constraint::Length(16), Constraint::Length(8), Constraint::Length(11), Constraint::Min(20)], true),
@@ -293,15 +394,21 @@ impl MacView {
             ("selinux", Page::Permissive) => self.page_table.render(f, area, &title, &["DOMAIN", "SET BY"], &[Constraint::Length(40), Constraint::Min(20)], true),
             ("selinux", Page::Modules) => self.page_table.render(f, area, &title, &["MODULE", "PRIORITY", "KIND", "STATE"], &[Constraint::Min(30), Constraint::Length(9), Constraint::Length(8), Constraint::Length(9)], true),
             ("selinux", _) => {
-                let t = format!("SELinux: {} now, {} at boot · booleans (Enter or space: on/off · m: mode)", m.mode, if m.boot_mode.is_empty() { "?" } else { &m.boot_mode });
-                self.table.render(f, area, &t, &["BOOLEAN", "STATE", ""], &[Constraint::Min(40), Constraint::Length(8), Constraint::Length(1)], true);
+                let described = self.summary.as_ref().is_some_and(|s| !s.booleans.is_empty());
+                let t = format!(
+                    "SELinux booleans: {} now, {} at boot{} (Enter or space: on/off · c: changed only · m: mode)",
+                    m.mode,
+                    if m.boot_mode.is_empty() { "?" } else { &m.boot_mode },
+                    if described { "" } else if self.summary_loader.busy() { " · reading their descriptions" } else { "" }
+                );
+                self.table.render(f, area, &t, &["BOOLEAN", "NOW", "AT BOOT", "", "WHAT IT ALLOWS"], &[Constraint::Length(36), Constraint::Length(5), Constraint::Length(8), Constraint::Length(26), Constraint::Min(30)], true);
             }
             ("apparmor", _) => self.table.render(
                 f,
                 area,
                 "AppArmor profiles (c: complain · e: enforce · d: disable/enable · E: edit · o: local overrides · n: new · x: remove)",
-                &["PROFILE", "MODE", "FILE"],
-                &[Constraint::Length(48), Constraint::Length(12), Constraint::Min(20)],
+                &["PROFILE", "MODE", "RUNNING", "FILE"],
+                &[Constraint::Length(48), Constraint::Length(12), Constraint::Length(8), Constraint::Min(20)],
                 true,
             ),
             _ => placeholder(f, area, "Access control", "neither SELinux nor AppArmor is active in this kernel", MUTED),
@@ -323,6 +430,7 @@ impl MacView {
             return Act::None;
         }
         match self.page {
+            Page::Overview => self.overview_key(&kind, k.code),
             Page::Main => self.main_key(&kind, k.code),
             Page::Ports => self.ports_key(k.code),
             Page::Files => self.files_key(k.code),
@@ -339,6 +447,12 @@ impl MacView {
         let sel = self.table.selected().map(|r| r.key.clone());
         let rule = sel.and_then(|n| m.rules.iter().find(|r| r.name == n).cloned());
         match (kind, code) {
+            ("selinux", KeyCode::Char('c')) => {
+                self.changed_only = !self.changed_only;
+                self.table = TableView::default();
+                self.rebuild_main();
+                Act::None
+            }
             ("selinux", KeyCode::Enter | KeyCode::Char(' ')) => match rule {
                 Some(r) => Act::plan(mac::boolean_plan(&r.name, r.state != "on")),
                 None => Act::None,
@@ -376,6 +490,87 @@ impl MacView {
             },
             ("apparmor", KeyCode::Char('x')) => rule.map_or(Act::None, |r| Act::plan(mac::remove_profile_plan(&r))),
             _ => Act::None,
+        }
+    }
+
+    /// The overview: Enter says why a denial happened and what would fix it; l labels the port
+    /// or files (the narrow fix), f turns on the boolean audit2why names.
+    fn overview_key(&mut self, kind: &str, code: KeyCode) -> Act {
+        let Some(d) = self.denial_sel() else { return Act::None };
+        match code {
+            KeyCode::Enter => Act::Detail("Denial".into(), denial_lines(&d)),
+            KeyCode::Char('f') if kind == "selinux" => match d.booleans.first() {
+                Some(b) => Act::plan(mac::boolean_plan(b, true)),
+                None => Act::info("no boolean allows this: l labels the port or files where that helps, else a policy module does"),
+            },
+            KeyCode::Char('l') if kind == "selinux" => match d.label {
+                Some(Label::Port { ty, proto, port }) => Act::Prepare {
+                    title: "Reading SELinux's port labels".into(),
+                    job: Box::new(move || mac::ports().and_then(|labels| mac::port_plan(&labels, &ty, &proto, &port, true))),
+                },
+                Some(Label::Files { path, ty }) => Act::Prepare {
+                    title: "Reading SELinux's file contexts".into(),
+                    job: Box::new(move || {
+                        let exists = mac::relabel_path(&path).is_some_and(|p| std::path::Path::new(&p).exists());
+                        mac::fcontexts().and_then(|local| mac::fcontext_plan(&local, &path, "all files", &ty, FcAction::Add, exists))
+                    }),
+                },
+                None => Act::info("no label is known to fix this one: the fix column says what would"),
+            },
+            // AppArmor: the profile that refused it, as on the Profiles page
+            KeyCode::Char('c' | 'o' | 'E') if kind == "apparmor" => {
+                let Some(rule) = self.mac.as_ref().and_then(|m| m.rules.iter().find(|r| r.name == d.subject).cloned()) else {
+                    return Act::info(format!("{}: no loaded profile of that name", d.subject));
+                };
+                match code {
+                    KeyCode::Char('c') => Act::plan(mac::profile_plan(&rule, false)),
+                    _ if rule.file.is_empty() => Act::info(format!("{}: no file in /etc/apparmor.d defines it", rule.name)),
+                    KeyCode::Char('E') => Act::Edit { path: rule.file, initial: None },
+                    _ => match mac::local_override(&rule.file, &crate::util::read(&rule.file)) {
+                        Some(path) => {
+                            let initial = (!std::path::Path::new(&path).exists()).then(|| format!("# Site-specific rules for {} (package updates keep this file).\n", rule.name));
+                            Act::Edit { path, initial }
+                        }
+                        None => Act::info(format!("{} doesn't include a local/ override file: E edits the profile itself", rule.name)),
+                    },
+                }
+            }
+            _ => Act::None,
+        }
+    }
+
+    /// The overview: the summary box, then the denials.
+    fn draw_overview(&mut self, f: &mut Frame, area: Rect) {
+        let Some(s) = &self.summary else {
+            let what = if self.kind() == "selinux" { "SELinux: reading the booleans, the local changes and today's denials (semanage takes a few seconds)…" } else { "AppArmor: reading the profiles, the processes they confine and today's denials…" };
+            placeholder(f, area, "Access control", &format!("{} {what}", spinner()), MUTED);
+            return;
+        };
+        let label = 14usize;
+        let width = (area.width as usize).saturating_sub(4 + label).max(20);
+        let mut text: Vec<Line> = Vec::new();
+        for (tone, l, t) in &s.lines {
+            let c = match tone {
+                Tone::Good => GREEN,
+                Tone::Note => FG,
+                Tone::Warn => YELLOW,
+                Tone::Bad => RED,
+            };
+            for (n, part) in crate::app::wrap_words(t, width).into_iter().enumerate() {
+                let head = if n == 0 { format!("{l:<w$}", w = label) } else { " ".repeat(label) };
+                text.push(Line::from(vec![Span::styled(head, fg(MUTED)), Span::styled(part, fg(c))]));
+            }
+        }
+        let h = (text.len() as u16 + 2).min(area.height.saturating_sub(6) / 2 + 2);
+        let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Min(4)]).areas(area);
+        let what = if self.kind() == "selinux" { "SELinux at a glance" } else { "AppArmor at a glance" };
+        f.render_widget(Paragraph::new(text).block(block(what, false)), top);
+        let busy = if self.summary_loader.busy() { format!(" {}", spinner()) } else { String::new() };
+        let keys = if self.kind() == "selinux" { "Enter: why · l: label (narrowest) · f: the boolean" } else { "Enter: why · o: local overrides · E: edit · c: complain" };
+        if s.denials.is_empty() {
+            placeholder(f, rest, &format!("Denials today{busy}"), "nothing was refused today", GREEN);
+        } else {
+            self.page_table.render(f, rest, &format!("Denials today, newest first ({keys}){busy}"), &["PROGRAM", "TIMES", "LAST", "REFUSED", "WHAT WOULD FIX IT"], &[Constraint::Length(22), Constraint::Length(5), Constraint::Length(6), Constraint::Length(40), Constraint::Min(40)], true);
         }
     }
 
@@ -594,6 +789,7 @@ impl MacView {
             v.clear();
         }
         v.extend(match (m.kind.as_str(), self.page) {
+            ("selinux", Page::Main) => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only)],
             ("apparmor", Page::Main) => vec![Chip::button("✎ Edit (E)", KeyCode::Char('E')), Chip::button("+ New (n)", KeyCode::Char('n'))],
             (_, Page::Files) => vec![Chip::button("+ Add (n)", KeyCode::Char('n'))],
             (_, Page::Modules) => vec![Chip::button("+ Install (i)", KeyCode::Char('i'))],
@@ -611,7 +807,9 @@ impl MacView {
             ("selinux", Page::Files) => vec![("n", "add"), ("e", "change type"), ("x", "remove")],
             ("selinux", Page::Permissive) => vec![("n", "make permissive"), ("x", "enforce again")],
             ("selinux", Page::Modules) => vec![("Enter", "enable/disable"), ("i", "install"), ("x", "remove local")],
-            ("selinux", _) => vec![("Enter/space", "boolean on/off"), ("m", "mode")],
+            ("selinux", Page::Overview) => vec![("Enter", "why, and the fix"), ("l", "label (narrowest)"), ("f", "the boolean"), ("B", "booleans")],
+            ("apparmor", Page::Overview) => vec![("Enter", "why, and what to do"), ("o", "local overrides"), ("E", "edit profile"), ("c", "complain mode"), ("P", "profiles")],
+            ("selinux", _) => vec![("Enter/space", "boolean on/off"), ("c", "changed only"), ("m", "mode")],
             ("apparmor", _) => vec![("c", "complain"), ("e", "enforce"), ("d", "disable/enable"), ("E", "edit"), ("o", "local overrides"), ("n", "new"), ("x", "remove")],
             _ => vec![],
         }

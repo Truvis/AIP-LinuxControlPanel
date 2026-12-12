@@ -536,7 +536,18 @@ Volumes and swap: `P` a physical volume from an empty device, `g` a volume group
 for one, `l` a logical volume, `x` removes a logical volume nothing uses (after its name is
 typed: one-way), an empty group or an unused physical volume. In Packages, `l` installs a
 package file. In Startup › Scheduled, a new job can run once at a date and time. In Security ›
-Access control, SELinux has pages for its booleans (`B`), port labels (`P`: `n` labels a port,
+Access control, both SELinux and AppArmor open on an Overview (`O`): the mode in words (and
+when the mode now differs from the one at boot), the policy, the booleans changed from the
+policy or set without `-P`, the changes made with semanage (from `semanage export`), or
+AppArmor's profiles by mode, the processes they confine and programs that run without the
+profile they have; then today's denials, grouped by program and what was refused, each with why
+(audit2why) and the narrowest fix first. For SELinux, `l` labels the port or the files where the
+service's type is known (sshd on 2222: the port as `ssh_port_t`; a Samba share left `var_t`:
+`samba_share_t`), and `f` turns on the boolean audit2why names, said to be wider (`nis_enabled`
+lets every confined service bind any unreserved port). For AppArmor, `o` opens the refusing
+profile's local overrides, `E` the profile, `c` puts it in complain mode. The booleans page has
+each boolean's description, its state at boot, and `c` for the changed ones only; AppArmor's
+profiles show how many running processes each confines. SELinux also has pages for its booleans (`B`), port labels (`P`: `n` labels a port,
 `x` removes a local label), file contexts (`F`: `n` adds a local rule, `e` changes its type, `x`
 removes it, each relabelling the files with `restorecon`), permissive domains (`D`: `n`, `x`),
 policy modules (`M`: Enter enables or disables, `i` installs a .cil or .pp at priority 400, `x`
