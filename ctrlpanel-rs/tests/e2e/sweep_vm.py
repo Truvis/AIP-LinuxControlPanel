@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 TRUValue Information Security
+# truvis.thornton@truv.is
+# https://truv.is
+# SPDX-License-Identifier: MIT
+"""The suites that need a kernel of their own, in QEMU guests (qemu_vm.py), one guest at a time.
+
+usage: python3 tests/e2e/sweep_vm.py GUEST IMAGE BINARY OUTDIR [GROUP...]   (from ctrlpanel-rs/)
+
+GUEST names the guest and its family: deb (Debian, Ubuntu: AppArmor) or rpm (Fedora, the RHEL
+family: SELinux), as NAME:FAMILY (u2404:deb, alma9:rpm). IMAGE is a cloud image; first a guest
+is prepared from it once (the packages every group needs, through PROXY with EXTRA_CA trusted,
+pyte in /work/pylib), saved as OUTDIR/NAME-prep.qcow2, then each group boots a fresh overlay of
+that with the blank disks or ACPI tables it needs, runs its suites (with the reboots some take)
+and powers off. OUTDIR/NAME.json and OUTDIR/NAME/GROUP-N.log hold the results.
+
+The environment qemu_vm.py reads still applies: CTRLPANEL_VM_SEED and CTRLPANEL_VM_PASSWORD for
+cloud images that need a root password. PROXY=http://10.0.2.2:PORT is a proxy the guest reaches
+the mirrors through; ACPI_THERMAL=thermal-zones.aml (iasl thermal-zones.asl) for the temps group.
+"""
+import json, os, re, shutil, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PKGS = {
+    "deb": "python3 lvm2 xfsprogs btrfs-progs dosfstools e2fsprogs fdisk mdadm nbd-client nbd-server "
+           "open-iscsi tgt smbclient cron gnupg openssh-server",
+    "rpm": "python3 lvm2 xfsprogs btrfs-progs dosfstools e2fsprogs util-linux mdadm iscsi-initiator-utils "
+           "nbd scsi-target-utils samba-client policycoreutils-python-utils cronie gnupg2 openssh-server audit",
+}
+B = "/work/ctrlpanel"
+
+
+def groups(fam):
+    """GROUP: (blank disks, ACPI tables, steps); a step is a command (with its timeout) or 'reboot'."""
+    mac = ([(f"sh /work/e2e-selinux.sh {B}", 3000), ("python3 /work/mac_ui.py", 900)] if fam == "rpm" else
+           [(f"sh /work/e2e-apparmor.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-apparmor.sh {B} 2", 600), "reboot",
+            (f"sh /work/e2e-apparmor.sh {B} 3", 600), ("python3 /work/mac_ui.py", 900)])
+    return {
+        "disks": ("4x1G", "", [(f"sh /work/e2e-disks.sh {B}", 3600), (f"python3 /work/disks_ui.py {B}", 1200)]),
+        "raid": ("4x256M", "", [(f"sh /work/e2e-raid.sh {B}", 2400), (f"python3 /work/raid_ui.py {B}", 900)]),
+        "mac": ("", "", mac + [(f"sh /work/e2e-mac-overview.sh {B}", 1500)]),
+        "kernel": ("", "", [(f"sh /work/e2e-modules.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-modules.sh {B} 2", 600),
+                            ("python3 /work/modules_ui.py", 900), (f"sh /work/e2e-troubleshoot.sh {B}", 1500),
+                            ("python3 /work/troubleshoot_ui.py", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
+                            ("python3 /work/rootscan_ui.py", 900), (f"sh /work/e2e-checks.sh {B}", 900)]),
+        "temps": ("", os.environ.get("ACPI_THERMAL", ""), [(f"sh /work/e2e-temps.sh {B}", 900), ("python3 /work/temps_ui.py", 600)]),
+        "netdisk": ("", "", [("sh /work/netdisk-servers.sh", 600), (f"sh /work/e2e-netdisk.sh before {B}", 2400), "reboot",
+                             ("sh /work/netdisk-servers.sh", 600), (f"sh /work/e2e-netdisk.sh after {B}", 1200),
+                             (f"python3 /work/netdisk_ui.py {B}", 1200)]),
+        "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200)]),
+        "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 3000),
+                              (f"python3 /work/controls_ui.py {B}", 900)]),
+    }
+
+
+COUNTS = [re.compile(r"(\d+) passed, (\d+) failed"), re.compile(r"passed (\d+), failed (\d+)")]
+
+
+def vm(*args, timeout=None, env=None):
+    r = subprocess.run(["python3", os.path.join(HERE, "qemu_vm.py"), *args], capture_output=True, text=True,
+                       timeout=timeout, env=env)
+    return r.returncode, r.stdout + r.stderr
+
+
+def counts(text):
+    for line in reversed(text.splitlines()):
+        for rx in COUNTS:
+            m = rx.search(line)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def setup_script(fam, proxy):
+    """Guest setup: the proxy and its CA, then the packages (each on its own if the set fails)."""
+    p = proxy
+    if fam == "deb":
+        # the mirrors over https: a proxy that inspects TLS may refuse plain http (405)
+        net = ("sed -i 's|http://\\(archive\\|security\\|deb\\)\\.|https://\\1.|' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null; "
+               + (f"printf 'Acquire::http::Proxy \"{p}\";\\nAcquire::https::Proxy \"{p}\";\\n' > /etc/apt/apt.conf.d/90proxy; " if p else ""))
+        ca = "[ -s /work/extra-ca.crt ] && cp /work/extra-ca.crt /usr/local/share/ca-certificates/extra-ca.crt && update-ca-certificates >/dev/null 2>&1; "
+        inst = (f"export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null 2>&1; apt-get install -y -q {PKGS['deb']} >/dev/null 2>&1 || "
+                f"for x in {PKGS['deb']}; do apt-get install -y -q $x >/dev/null 2>&1 || echo MISSING $x; done")
+    else:
+        net = (f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf; " if p else "")
+        ca = "[ -s /work/extra-ca.crt ] && cp /work/extra-ca.crt /etc/pki/ca-trust/source/anchors/extra-ca.crt && update-ca-trust; "
+        # EPEL for nbd and the iSCSI target on the RHEL family (Fedora has them)
+        epel = "grep -q '^ID=\"\\?fedora' /etc/os-release || dnf -y -q install epel-release >/dev/null 2>&1; "
+        inst = (epel + f"dnf -y -q install {PKGS['rpm']} >/dev/null 2>&1 || "
+                f"for x in {PKGS['rpm']}; do dnf -y -q install $x >/dev/null 2>&1 || echo MISSING $x; done")
+    return ca + net + inst + "; echo setup-done"
+
+
+def main():
+    if len(sys.argv) < 5:
+        sys.exit(__doc__)
+    guest, image, binary, out = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), os.path.abspath(sys.argv[4])
+    name, _, fam = guest.partition(":")
+    fam = fam or "deb"
+    all_groups = groups(fam)
+    want = sys.argv[5:] or list(all_groups)
+    logs = os.path.join(out, name)
+    work = os.path.join(out, name + "-work")
+    vmdir = os.path.join(out, "vm")
+    for d in (logs, work, vmdir):
+        os.makedirs(d, exist_ok=True)
+    for f in os.listdir(HERE):
+        p = os.path.join(HERE, f)
+        if os.path.isfile(p):
+            shutil.copy(p, work)
+    shutil.copytree(os.path.join(HERE, "rk"), os.path.join(work, "rk"), dirs_exist_ok=True)
+    shutil.copy(binary, os.path.join(work, "ctrlpanel"))
+    if os.environ.get("EXTRA_CA"):
+        shutil.copy(os.environ["EXTRA_CA"], os.path.join(work, "extra-ca.crt"))
+    import pyte, wcwidth  # the host's: guests without a pyte package get it from /work/pylib
+    for mod in (pyte, wcwidth):
+        src = os.path.dirname(mod.__file__)
+        shutil.copytree(src, os.path.join(work, "pylib", os.path.basename(src)), dirs_exist_ok=True)
+    env = dict(os.environ, CTRLPANEL_VM_DIR=vmdir, CTRLPANEL_WORK=work)
+    env.pop("CTRLPANEL_VM_DISKS", None)
+    env.pop("CTRLPANEL_VM_ACPI", None)
+    resf = os.path.join(out, name + ".json")
+    res = json.load(open(resf)) if os.path.exists(resf) else {}
+
+    def save():
+        with open(resf, "w") as f:
+            json.dump(res, f, indent=1)
+
+    prep = os.path.join(vmdir, f"{name}-prep.qcow2")
+    if not os.path.exists(prep):
+        code, o = vm("boot", f"{name}-prep", image, "3072", timeout=1800, env=env)
+        if code:
+            res["error"] = "prep didn't boot: " + o[-400:]
+            save()
+            sys.exit(1)
+        code, o = vm("run", f"{name}-prep", setup_script(fam, os.environ.get("PROXY", "")), "2400", timeout=2500, env=env)
+        res["prep"] = {"missing": re.findall(r"MISSING (\S+)", o), "done": "setup-done" in o}
+        _, o2 = vm("run", f"{name}-prep", ". /etc/os-release; echo $PRETTY_NAME; uname -r; systemctl --version | head -1; "
+                   "(getenforce || aa-status --enabled && echo apparmor) 2>/dev/null", "120", timeout=200, env=env)
+        res["system"] = " / ".join(l.strip() for l in o2.splitlines() if l.strip())[:300]
+        vm("stop", f"{name}-prep", timeout=600, env=env)
+        save()
+    for g in want:
+        disks, acpi, steps = all_groups[g]
+        genv = dict(env, CTRLPANEL_VM_DISKS=disks) if disks else dict(env)
+        if acpi:
+            genv["CTRLPANEL_VM_ACPI"] = acpi
+        vname = f"{name}-{g}"
+        t0 = time.time()
+        code, o = vm("boot", vname, prep, "3072", timeout=1800, env=genv)
+        entry = {"steps": []}
+        if code:
+            entry["error"] = "didn't boot: " + o[-300:]
+            res[g] = entry
+            save()
+            continue
+        for i, step in enumerate(steps):
+            if step == "reboot":
+                code, o = vm("reboot", vname, timeout=1200, env=genv)
+                entry["steps"].append({"step": "reboot", "rc": code})
+                continue
+            cmd, tmo = step
+            code, o = vm("run", vname, f"cd /work && PYTHONPATH=/work/pylib {cmd}", str(tmo), timeout=tmo + 120, env=genv)
+            with open(os.path.join(logs, f"{g}-{i}.log"), "w") as f:
+                f.write(f"$ {cmd}\n{o}")
+            n = counts(o)
+            fails = [l.strip() for l in o.splitlines() if re.match(r"\s*(FAIL|not ok)\b", l)]
+            entry["steps"].append({"step": cmd.split()[1].rsplit("/", 1)[-1] + (" " + cmd.split()[-1] if cmd.split()[-1] in ("1", "2", "3", "before", "after", "--stig") else ""),
+                                   "rc": code, "passed": n[0] if n else None, "failed": n[1] if n else None, "fails": fails[:30]})
+            res[g] = entry
+            save()
+        vm("stop", vname, timeout=600, env=genv)
+        for f in os.listdir(vmdir):
+            if f.startswith(vname + "-disk") or f == vname + ".qcow2":
+                os.remove(os.path.join(vmdir, f))
+        entry["minutes"] = round((time.time() - t0) / 60, 1)
+        res[g] = entry
+        save()
+        print(g, json.dumps(entry)[:600], flush=True)
+
+
+if __name__ == "__main__":
+    main()

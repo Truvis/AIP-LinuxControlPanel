@@ -70,7 +70,9 @@ check "systemd manager environment found" 'echo "$out" | grep -q "ALERT.*systemd
 check "running process with LD_PRELOAD, loaded" 'echo "$out" | grep -A1 "LD_PRELOAD=$DROP/libz-e2e.so" | grep -q "loaded"'
 check "mapping from $DROP" 'echo "$out" | grep -q "ALERT.*mapping.*$DROP/libz-e2e.so"'
 if [ $DROP != /dev/shm ]; then
-    check "noexec /dev/shm: the attempt is an alert, reported as not loaded" 'echo "$out" | grep -A1 "ALERT.*LD_PRELOAD=/dev/shm/libz-e2e.so" | grep -q "not loaded: ld.so mapped the file but couldn.t map its code"'
+    # glibc before 2.43 leaves the file's read-only first segment mapped; 2.43 (Fedora 44) leaves
+    # nothing, and the mount says why
+    check "noexec /dev/shm: the attempt is an alert, reported as not loaded" 'echo "$out" | grep -A1 "ALERT.*LD_PRELOAD=/dev/shm/libz-e2e.so" | grep -qE "not loaded: (ld.so mapped the file but couldn.t map its code|/dev/shm/libz-e2e.so is on /dev/shm, mounted noexec)"'
     check "noexec /dev/shm: no code mapping reported for it" '! echo "$out" | grep -q "mapping.*/dev/shm/libz-e2e.so"'
 fi
 check "executable memfd mapping" 'echo "$out" | grep -q "review.*mapping.*/memfd:e2e"'

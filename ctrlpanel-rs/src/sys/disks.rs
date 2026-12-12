@@ -169,6 +169,23 @@ pub fn in_use(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, holders: &[Stri
     why
 }
 
+/// What holds a block device (sysfs holders), by the name people know: device-mapper's own name
+/// (vgdemo-home, luks-…) for dm-N, the kernel's name for the rest (md0).
+pub fn holders_of(dev: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(format!("/sys/class/block/{dev}/holders"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let k = e.file_name().to_string_lossy().into_owned();
+            let dm = std::fs::read_to_string(format!("/sys/class/block/{k}/dm/name")).unwrap_or_default();
+            if dm.trim().is_empty() { k } else { dm.trim().to_string() }
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 /// The devices under `d` (itself included) that are in use, with why.
 pub fn busy_tree(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, root_disk: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
@@ -176,7 +193,7 @@ pub fn busy_tree(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, root_disk: &
         out.push((d.path.clone(), vec!["the system runs from this disk".into()]));
     }
     fn walk(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, out: &mut Vec<(String, Vec<String>)>) {
-        let holders: Vec<String> = std::fs::read_dir(format!("/sys/class/block/{}/holders", d.name)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let holders = holders_of(&d.name);
         let why = in_use(d, fstab, crypttab, swaps, &holders);
         if !why.is_empty() {
             out.push((d.path.clone(), why));
@@ -206,9 +223,10 @@ pub fn read() -> Vec<Dev> {
     let o = run(&["lsblk", "--json", "--bytes", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL,RO"]);
     let mut devs: Vec<Dev> = parse_lsblk(&o.out).into_iter().filter(|d| (d.kind == "disk" || d.kind == "loop") && d.size > 0).collect();
     // lsblk reads file systems from udev's database, which lags a fresh mkfs (and is empty
-    // without udevd): ask blkid for the partitions it shows none on
-    for d in &mut devs {
-        // a file system on the whole disk, no partition table
+    // without udevd): ask blkid for what it shows none on, at every depth (a logical volume on a
+    // partition is a disk's grandchild; Ubuntu 24.04's udev in a slow VM left one "holding no
+    // file system" right after mkfs.btrfs)
+    fn probe(d: &mut Dev) {
         if d.fstype.is_empty() && d.children.is_empty() && safe_dev(&d.path) {
             let o = run(&["blkid", "-p", "-o", "export", &d.path]);
             let get = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(crate::util::sanitize).unwrap_or_default();
@@ -216,16 +234,9 @@ pub fn read() -> Vec<Dev> {
             d.label = get("LABEL");
             d.uuid = get("UUID");
         }
-        for c in &mut d.children {
-            if c.fstype.is_empty() && safe_dev(&c.path) {
-                let o = run(&["blkid", "-p", "-o", "export", &c.path]);
-                let get = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(crate::util::sanitize).unwrap_or_default();
-                c.fstype = get("TYPE");
-                c.label = get("LABEL");
-                c.uuid = get("UUID");
-            }
-        }
+        d.children.iter_mut().for_each(probe);
     }
+    devs.iter_mut().for_each(probe);
     devs
 }
 

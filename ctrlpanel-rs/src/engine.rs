@@ -1038,9 +1038,16 @@ impl Engine {
                     return Err(format!("verification failed: {}", o.reason()));
                 }
                 // The command worked but reports another effective value: an earlier or overriding setting
-                // (for sshd, an Include read first, or a Match block) wins over the one just written.
+                // (for sshd, an Include read first, or a Match block) wins over the one just written, or the
+                // tool said it applied a change it didn't (grubby --set-default exits 0 when grub2-editenv
+                // can't write grubenv, as on Fedora 44 with its root on overlayfs).
                 if !o.out.lines().any(|l| l.trim().eq_ignore_ascii_case(expect)) {
-                    return Err(format!("verification failed: the effective value is not \"{expect}\" (an earlier or overriding setting wins)"));
+                    let got = o.out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("nothing");
+                    return Err(format!(
+                        "verification failed: {} reports \"{}\", not \"{expect}\" (an earlier or overriding setting wins, or the tool didn't apply the change)",
+                        argv.join(" "),
+                        crate::util::sanitize(got)
+                    ));
                 }
             }
             Step::Symlink { path, target } => {

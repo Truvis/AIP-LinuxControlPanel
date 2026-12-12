@@ -188,6 +188,54 @@ pub fn parse_last(text: &str) -> HashMap<String, i64> {
     out
 }
 
+/// The size of one record in /var/log/lastlog (glibc's <lastlog.h> on 64-bit Linux, where
+/// __WORDSIZE_TIME64_COMPAT32 keeps ll_time an int32): time, ll_line[32], ll_host[256].
+const LASTLOG_REC: usize = 292;
+/// The size of one record in /var/log/wtmp (glibc's struct utmp on 64-bit Linux): ut_type (a
+/// short) at 0, ut_user[32] at 44, ut_tv.tv_sec (an int32) at 340.
+const UTMP_REC: usize = 384;
+
+/// /var/log/lastlog read without the lastlog tool: one record per UID, at UID * 292, so only the
+/// records of the accounts named are read (the file is sparse, and huge for high UIDs). `uids`
+/// pairs each account with its UID; a zero time means it never logged in.
+pub fn read_lastlog_file(path: &str, uids: &[(String, u32)]) -> Option<HashMap<String, i64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut out = HashMap::new();
+    let mut rec = [0u8; LASTLOG_REC];
+    for (name, uid) in uids {
+        let at = *uid as u64 * LASTLOG_REC as u64;
+        if at + LASTLOG_REC as u64 > len || f.seek(SeekFrom::Start(at)).is_err() || f.read_exact(&mut rec).is_err() {
+            continue;
+        }
+        let t = i32::from_ne_bytes([rec[0], rec[1], rec[2], rec[3]]);
+        if t > 0 {
+            out.insert(name.clone(), t as i64);
+        }
+    }
+    Some(out)
+}
+
+/// /var/log/wtmp's login records (ut_type USER_PROCESS, 7): account -> its newest login.
+pub fn parse_wtmp(bytes: &[u8]) -> HashMap<String, i64> {
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for r in bytes.chunks_exact(UTMP_REC) {
+        if i16::from_ne_bytes([r[0], r[1]]) != 7 {
+            continue;
+        }
+        let user = &r[44..76];
+        let name = String::from_utf8_lossy(&user[..user.iter().position(|&b| b == 0).unwrap_or(user.len())]).into_owned();
+        let t = i32::from_ne_bytes([r[340], r[341], r[342], r[343]]) as i64;
+        if name.is_empty() || t <= 0 {
+            continue;
+        }
+        let e = out.entry(sanitize(&name)).or_insert(t);
+        *e = (*e).max(t);
+    }
+    out
+}
+
 /// When each account last logged in, as far as the records say: lastlog2 or lastlog, and the
 /// login history (wtmp, or wtmpdb where it replaced it), the newest of them. An account missing
 /// from the map never logged in; None when no record could be read at all.
@@ -202,6 +250,22 @@ pub fn last_login_times() -> Option<HashMap<String, i64>> {
             break;
         }
     }
+    // Debian 13's and Ubuntu 26.04's images keep /var/log/lastlog and /var/log/wtmp but install
+    // none of lastlog, lastlog2, last or wtmpdb: read the files themselves
+    if !read_any {
+        let uids: Vec<(String, u32)> = read("/etc/passwd")
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                Some((f.first()?.to_string(), f.get(2)?.parse().ok()?))
+            })
+            .collect();
+        if let Some(m) = read_lastlog_file("/var/log/lastlog", &uids) {
+            out = m;
+            read_any = true;
+        }
+    }
+    let mut history = false;
     for argv in [&["last", "-F", "-w"][..], &["wtmpdb", "last", "-F"][..]] {
         let o = run(argv);
         if o.ok() && !o.out.trim().is_empty() {
@@ -209,11 +273,18 @@ pub fn last_login_times() -> Option<HashMap<String, i64>> {
                 let e = out.entry(k).or_insert(v);
                 *e = (*e).max(v);
             }
-            read_any = true;
+            history = true;
             break;
         }
     }
-    read_any.then_some(out)
+    if !history && let Ok(bytes) = std::fs::read("/var/log/wtmp") {
+        for (k, v) in parse_wtmp(&bytes) {
+            let e = out.entry(k).or_insert(v);
+            *e = (*e).max(v);
+        }
+        history = true;
+    }
+    (read_any || history).then_some(out)
 }
 
 /// One sudo rule (a user specification, sudoers(5)): who it names as written (a user, a
@@ -500,6 +571,36 @@ mod tests {
         for sh in ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/bin/sync", "/sbin/shutdown", "/sbin/halt", ""] {
             assert!(!login_shell(sh), "{sh}");
         }
+    }
+
+    /// The binary records read without their tools: lastlog at UID * 292 (sparse, short files
+    /// and never-logged-in zeros), wtmp's USER_PROCESS records with the newest per account.
+    #[test]
+    fn binary_login_records() {
+        let dir = std::env::temp_dir().join(format!("cp-lastlog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lastlog");
+        let mut ll = vec![0u8; LASTLOG_REC * 1002];
+        ll[1000 * LASTLOG_REC..1000 * LASTLOG_REC + 4].copy_from_slice(&1_765_000_000i32.to_ne_bytes());
+        std::fs::write(&path, &ll).unwrap();
+        let uids = [("alice".to_string(), 1000), ("bob".to_string(), 1001), ("far".to_string(), 70_000)];
+        let m = read_lastlog_file(path.to_str().unwrap(), &uids).unwrap();
+        assert_eq!(m.get("alice"), Some(&1_765_000_000));
+        assert!(!m.contains_key("bob"), "zero: never logged in");
+        assert!(!m.contains_key("far"), "past the end of the file");
+        assert!(read_lastlog_file(dir.join("none").to_str().unwrap(), &uids).is_none(), "no file: nothing read");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = |kind: i16, user: &str, t: i32| {
+            let mut r = vec![0u8; UTMP_REC];
+            r[0..2].copy_from_slice(&kind.to_ne_bytes());
+            r[44..44 + user.len()].copy_from_slice(user.as_bytes());
+            r[340..344].copy_from_slice(&t.to_ne_bytes());
+            r
+        };
+        let w = [rec(2, "reboot", 1_700_000_000), rec(7, "alice", 1_700_000_100), rec(8, "", 1_700_000_200), rec(7, "alice", 1_760_000_000), rec(7, "carol", 1_750_000_000)].concat();
+        let m = parse_wtmp(&w);
+        assert_eq!((m.get("alice"), m.get("carol"), m.get("reboot")), (Some(&1_760_000_000), Some(&1_750_000_000), None));
+        assert!(parse_wtmp(&w[..UTMP_REC - 1]).is_empty(), "a torn record is skipped");
     }
 
     /// lastlog's table as Ubuntu 24.04 and AlmaLinux 9 print it, and last -F's history.
