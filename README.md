@@ -12,7 +12,7 @@ and can roll it back.
 |---|---|
 | **Version** | 0.6.0 |
 | **Language** | Rust 2024 edition, Rust 1.88 or newer, [ratatui](https://ratatui.rs) on a patched crossterm |
-| **Runs on** | Linux with systemd (Debian/Ubuntu tested, RHEL family partly tested, Arch command line tested); the command line also in containers without systemd (Debian 11 and 12, Ubuntu 22.04, Rocky 8, Alma 9, CentOS Stream 9, Fedora 41, Amazon Linux 2023, Arch) |
+| **Runs on** | Linux with systemd (Debian/Ubuntu tested, RHEL family partly tested, Arch command line tested); the command line also in containers without systemd (Debian 11 and 12, Ubuntu 22.04, Rocky 8, Alma 9, CentOS Stream 8, 9 and 10, CentOS 7, Fedora 41, Amazon Linux 2023, Arch); on the end-of-life CentOS 7 and Stream 8 the repository catalog points the dead mirrors at vault.centos.org |
 | **Footprint** | one binary of about 3 MB; no daemon, no agent, no listening port |
 | **Privilege model** | read-only without root; changes need `sudo` |
 | **License** | MIT |

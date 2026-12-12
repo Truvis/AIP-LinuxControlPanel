@@ -249,10 +249,16 @@ pub fn refresh_plan(f: Family) -> Option<crate::engine::Plan> {
 }
 
 /// Install packages without prompting; pacman's --needed skips those already up to date.
+/// dnf, or yum where there is no dnf (CentOS 7 and RHEL 7).
+pub fn rpm_manager() -> &'static str {
+    if !crate::util::which("dnf") && crate::util::which("yum") { "yum" } else { "dnf" }
+}
+
 pub fn install_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
     let mut a: Vec<String> = match f {
         Family::Debian => vec!["apt-get".into(), "-y".into(), "install".into()],
-        Family::Rhel => vec!["dnf".into(), "-y".into(), "install".into()],
+        // CentOS 7 has yum, not dnf
+        Family::Rhel => vec![rpm_manager().into(), "-y".into(), "install".into()],
         Family::Arch => vec!["pacman".into(), "-S".into(), "--noconfirm".into(), "--needed".into()],
         Family::Other => return None,
     };
@@ -264,7 +270,7 @@ pub fn install_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
 pub fn remove_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
     let mut a: Vec<String> = match f {
         Family::Debian => vec!["apt-get".into(), "-y".into(), "remove".into()],
-        Family::Rhel => vec!["dnf".into(), "-y".into(), "remove".into()],
+        Family::Rhel => vec![rpm_manager().into(), "-y".into(), "remove".into()],
         Family::Arch => vec!["pacman".into(), "-R".into(), "--noconfirm".into()],
         Family::Other => return None,
     };

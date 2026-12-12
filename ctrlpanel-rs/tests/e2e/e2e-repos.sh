@@ -15,13 +15,13 @@
 # back, then the addition, and the files must be byte for byte as before. Then: a key file another
 # entry names is kept on removal, MariaDB and MySQL can't be on together, a stale stored key is
 # written again by a refresh, and on the 8 releases the module streams are turned off and reset.
-#   sh e2e-repos.sh [path to ctrlpanel]
+#   sh e2e-repos.sh [path to ctrlpanel]   (OWN_ONLY=1: only the distribution's own; ONLY=id,id: only those third-party entries)
 
 set -u
 CP=${1:-/work/ctrlpanel}
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "  ok    $1"; }
-bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
+bad() { fail=$((fail + 1)); echo "  FAIL  $1"; [ -s /tmp/kev.txt ] && sed 's/^/        /' /tmp/kev.txt && rm -f /tmp/kev.txt; true; }
 check() { d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 section() { echo; echo "== $1"; }
 state() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; print(next((r['state'] for r in json.load(sys.stdin) if r['id']=='$1'), 'missing'))" 2>/dev/null || "$CP" pkg repos 2>/dev/null | awk -v id="$1" '$2==id{print $1; f=1} END{if(!f) print "missing"}'; }
@@ -38,11 +38,15 @@ on() {
 off() { "$CP" pkg repo off "$1" --yes >/tmp/r.out 2>&1; }
 back() { "$CP" rollback latest --yes >/tmp/rb.out 2>&1; }
 # the repository key check's status is $1
-kstat() { [ "$("$CP" audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c['status'] for c in json.load(sys.stdin)['checks'] if c['id']=='upd-repo-keys'))")" = "$1" ]; }
+kstat() {
+    got=$("$CP" audit --json 2>/dev/null | python3 -c "import json,sys; c=next(c for c in json.load(sys.stdin)['checks'] if c['id']=='upd-repo-keys'); print(c['status']); print(c.get('detail','')); print(chr(10).join(str(i) for i in c.get('items',[]))[:800])")
+    # on a mismatch the check's evidence is kept for bad() to print
+    [ "$(echo "$got" | head -1)" = "$1" ] || { echo "$got" | tail -n +2 > /tmp/kev.txt; return 1; }
+}
 # roll back the fix only when it applied (else the newest earlier change would go)
 fixed_back() { grep -q '^applied' /tmp/f.out && back; }
 # the third-party entries offered here and not set up yet (keyed or a distribution package)
-offered() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,sys; print(' '.join(r['id'] for r in json.load(sys.stdin) if r['origin']=='thirdparty' and r['state']=='off'))"; }
+offered() { "$CP" pkg repos --json 2>/dev/null | python3 -c "import json,os,sys; only=[x for x in os.environ.get('ONLY','').split(',') if x]; print(' '.join(r['id'] for r in json.load(sys.stdin) if r['origin']=='thirdparty' and r['state']=='off' and (not only or r['id'] in only)))"; }
 # the files a plan in $1 wrote (the preview lists each step)
 wrote() { grep -o "/etc/[^ ]*\.\(sources\|repo\)" "$1" | sort -u; }
 # add, check, refresh, remove, then roll back the removal and the addition: every step's result
@@ -50,6 +54,14 @@ wrote() { grep -o "/etc/[^ ]*\.\(sources\|repo\)" "$1" | sort -u; }
 # $2: the command that checks the package manager reads what was written (given the files), $3:
 # what it checks.
 cycle() {
+    r=$1 reads=$2 what=$3
+    keys0=$(rpm -q gpg-pubkey --qf '%{VERSION} ' 2>/dev/null)
+    cycle_ "$@"
+    keys1=$(rpm -q gpg-pubkey --qf '%{VERSION} ' 2>/dev/null)
+    # rpm's trust as it was (keys a step imported and a rollback left behind show here)
+    [ "$keys0" = "$keys1" ] || echo "        rpm's trusted keys changed in the $r cycle: [$keys0] -> [$keys1]"
+}
+cycle_() {
     r=$1 reads=$2 what=$3
     on "$r"
     if ! grep -q 'reads it at its next refresh\|epel-release' /tmp/r.out; then bad "$r added: $(tail -3 /tmp/r.out | tr '\n' ' ')"; return; fi
@@ -322,6 +334,33 @@ fedora | almalinux | rocky | centos | rhel)
         else
             check "$cr is on by default here" is $cr on
         fi
+    elif [ "$ID" = centos ]; then
+        section "CentOS Stream's own"
+        check "baseos, appstream and extras-common are on" sh -c "'$CP' pkg repos | grep -q '^on .*baseos ' && '$CP' pkg repos | grep -q '^on .*appstream ' && '$CP' pkg repos | grep -q '^on .*extras-common '"
+        check "baseos can't be turned off" sh -c "! '$CP' pkg repo off baseos --yes >/tmp/m.out 2>&1 && grep -q 'needed by the system' /tmp/m.out"
+        for r in crb highavailability nfv rt resilientstorage; do
+            is $r off || { bad "$r isn't off by default: $(state $r)"; continue; }
+            on $r
+            check "$r on: dnf lists it enabled" enabled $r
+            check "  and reads it" dnf -q makecache --repo=$r
+            back
+            check "  rollback: byte for byte" same
+        done
+        on epel
+        check "EPEL: crb turned on first, then epel-release installed from extras-common" sh -c "enabled() { dnf repolist --enabled 2>/dev/null | awk '{print \$1}' | grep -qx \"\$1\"; }; enabled crb && enabled epel && rpm -q epel-release"
+        if [ "${VERSION_ID%%.*}" = 9 ]; then
+            on epel-next
+            check "EPEL Next (Stream 9): epel-next-release installed, read by dnf" sh -c "rpm -q epel-next-release && dnf -q makecache --repo=epel-next"
+            back
+            check "  rollback: epel-next-release removed" sh -c "! rpm -q epel-next-release"
+        else
+            check "no EPEL Next on Stream ${VERSION_ID%%.*}" sh -c "'$CP' pkg repos | grep -q ' epel-next ' && exit 1 || exit 0"
+        fi
+        back
+        check "rollback: epel-release removed and crb off again, byte for byte" sh -c "! rpm -q epel-release && [ \"\$(find /etc/yum.repos.d /etc/dnf/repos.override.d /etc/pki/rpm-gpg -type f 2>/dev/null | sort | xargs cat 2>/dev/null | sha256sum)\" = \"$ORIG\" ]"
+    fi
+    if [ "${OWN_ONLY:-0}" = 1 ]; then
+        echo; echo "passed $pass, failed $fail"; [ "$fail" = 0 ]; exit $?
     fi
     section "third party: every entry offered here added, read by dnf, refreshed, removed and rolled back"
     # dnf reads each section it wrote (repo_gpgcheck=1 ones verify their signed repomd), and the

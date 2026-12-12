@@ -687,6 +687,8 @@ already added. Every change is previewed and rolled back byte for byte.
 | Ubuntu (and ID_LIKE=ubuntu) | **main**, **restricted**, **universe**, **multiverse**; **-updates**, **-security**, **-backports**, -proposed; source packages; Ubuntu Pro ESM, ddebs and the retired Partner archive (shown) | the same; components spread over lines of their own (22.04's sources.list) are read and changed per suite | the same, with PHP from the ondrej/php PPA |
 | Fedora | **fedora**, **updates**, updates-testing, **fedora-cisco-openh264**, updates-archive; Fedora's third-party set (google-chrome, PyCharm, NVIDIA driver, Steam) | `enabled=` in the `.repo` file, or in dnf5's override where `dnf config-manager setopt` set it | RPM Fusion free and nonfree, Docker CE, Microsoft, HashiCorp, PostgreSQL 18 to 14 (PGDG), Node.js, Grafana, Elastic, Falco, Tailscale, Kubernetes, Jenkins |
 | AlmaLinux, Rocky | **baseos**, **appstream**, **extras**, crb (**on in AlmaLinux 10**; powertools in the 8 releases), highavailability, resilientstorage (9), rt, nfv, sap, saphana, plus; Rocky's security and devel | `enabled=` | EPEL (the distribution's epel-release, CRB or PowerTools first), RPM Fusion (EPEL first), ELRepo, Microsoft, HashiCorp, and the databases, servers and tools listed for RHEL |
+| CentOS Stream 9, 10 | **baseos**, **appstream**, **extras-common** (the SIGs' centos-release-* packages and epel-release), crb, highavailability, nfv, rt, resilientstorage | `enabled=` | EPEL (epel-release from extras-common, CRB first), EPEL Next (Stream 9 only: there is none for 10), RPM Fusion (EPEL first), ELRepo, Docker CE, HashiCorp, and the databases, servers and tools listed for RHEL |
+| CentOS Stream 8, CentOS 7 (end of life) | 8: **baseos**, **appstream**, **extras**, **extras-common**, powertools, ha, nfv, rt, resilientstorage; 7: **base**, **updates**, **extras**, centosplus | `enabled=`; and **vault**: the mirrors are gone (dnf and yum fail on mirrorlist.centos.org), so it points every CentOS .repo file at vault.centos.org (7.9.2009, 8-stream), keeping each original line in a `#ctrlpanel-was:` comment, checks `makecache`, and turning it off puts the files back byte for byte. The preview says no update comes any more | EPEL on Stream 8; on 7 none (dnf's place is yum's there, and the vendors stopped) |
 | RHEL | **BaseOS**, **AppStream**, CodeReady Linux Builder, High Availability, Resilient Storage (9), Real Time | `subscription-manager repos` (it rewrites redhat.repo) | EPEL (CodeReady Linux Builder first), RPM Fusion, ELRepo, Docker CE, Microsoft, HashiCorp, PostgreSQL 18 to 14, Node.js, nginx.org, MariaDB, MySQL, Redis, MongoDB, PHP (Remi's safe repository, EPEL first), Grafana, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner, Jenkins |
 | Arch, CachyOS | **core**, **extra**, multilib, core-testing and extra-testing (together), multilib-testing, gnome-unstable, kde-unstable; staging (never turned on); CachyOS's tiers (shown) | the section and its directives commented in or out, added above the repositories it tests when missing; then `pacman -Syu` | Chaotic-AUR shown only |
 
@@ -731,7 +733,12 @@ any package. `upd-repo-keys` lists the keys rpm trusts that neither an enabled r
 file nor a key file a package installed in /etc/pki/rpm-gpg names, and its fix takes them out
 (`rpmkeys --delete` on rpm 6, `rpm -e gpg-pubkey-...` before), keeping a copy that the rollback
 imports again. Removing a third-party repository through the catalog takes the key rpm imported
-for it out too, when no other repository names it.
+for it out too, when no other repository names it; for one set up by a release package (EPEL),
+the keys in the files that package and those requiring it brought (epel-next-release on CentOS
+Stream 9). Its rollback reinstalls the very build that was removed, and a prerequisite's package
+goes in the same dnf transaction (`dnf install epel-release epel-next-release`, as EPEL's
+instructions have it): installed one after the other, the second would be EPEL's own newer build,
+whose installation imports EPEL's key behind the change's back.
 
 Packages › Flatpak lists the remotes (with their installation, and whether they are unsigned or
 disabled), then the installed apps and runtimes. `n` adds a remote to the system-wide
