@@ -125,6 +125,20 @@ That installs `/usr/local/bin/ctrlpanel`, the man page and bash/zsh/fish complet
 root, `sh packaging/install.sh --user --bin target/release/ctrlpanel` installs under `~/.local`
 instead (the panel is then read-only until run with sudo).
 
+**Without root** the panel opens read-only: what a normal account can read is shown, and what it
+can't says so ("root needed: it is another user's process", "unknown without root") rather than
+an error number or an empty list. Anything that changes the system opens a Root needed box, as
+does a click on the read-only label in the header:
+- `y` restarts the panel as root with sudo, or doas, which asks for the password in the
+  terminal;
+- if it refuses (a wrong password, an account it doesn't allow), the read-only panel comes back
+  and says why;
+- where the session has no terminal of its own (started by `su -c` or `setsid`), sudo can't ask
+  for a password: the box says so, and `y` works only where none is needed;
+- with neither installed, the box says to log in as root.
+
+Every section and tab has been opened as a normal user with no screen showing a raw error.
+
 **Other hosts:** build once and push the binary with `install.sh`, which needs nothing else from
 the tree. The binary needs the target's glibc to be the build machine's or newer, so build on
 the oldest distribution you run (or use `sh packaging/release.sh` for a glibc 2.17 build, see

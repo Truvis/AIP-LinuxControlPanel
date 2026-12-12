@@ -669,12 +669,41 @@ fn tui(d: Distro, dry: bool) -> ExitCode {
     if d.family == Family::Other {
         eprintln!("ctrlpanel: {} isn't a supported family; views work, but package and hardening features are limited", d.name);
     }
-    let sh = app::Shared { distro: d, is_root: util::is_root(), dry_run: dry, summary: Default::default() };
-    match app::run_tui(sh) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("ctrlpanel: {e}");
-            ExitCode::from(1)
+    let mut notice = None;
+    loop {
+        let sh = app::Shared { distro: d.clone(), is_root: util::is_root(), dry_run: dry, summary: Default::default(), notice: notice.take() };
+        match app::run_tui(sh) {
+            Ok(false) => return ExitCode::SUCCESS,
+            // Asked from the panel ("Root needed"): run it again as root, with the same arguments,
+            // through sudo (or doas), which asks for the password on the terminal the panel just
+            // gave back. A refusal brings the read-only panel back with the reason.
+            Ok(true) => {
+                let Some(helper) = app::root_helper() else {
+                    notice = Some("neither sudo nor doas is installed: log in as root (su -) to make changes".into());
+                    continue;
+                };
+                // this binary; after an upgrade in place its old path reads "... (deleted)", so
+                // the one on PATH then
+                let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| "ctrlpanel".into());
+                println!("ctrlpanel: restarting as root with {helper}");
+                // Without a terminal of its own (su -c, setsid) the helper can't ask for a
+                // password: -n makes it fail at once instead, unless it needs none.
+                let tty = app::has_tty();
+                let mut cmd = std::process::Command::new(helper);
+                if !tty {
+                    cmd.arg("-n");
+                }
+                match cmd.arg("--").arg(&exe).args(std::env::args_os().skip(1)).status() {
+                    Ok(s) if s.success() => return ExitCode::SUCCESS,
+                    Ok(_) if !tty => notice = Some(format!("{helper} can't ask for a password: this session has no terminal of its own (su -c, setsid); log in over SSH or run `{helper} ctrlpanel` from a login shell. Still read-only")),
+                    Ok(s) => notice = Some(format!("{helper} didn't start the panel as root ({}): still read-only", s.code().map_or("stopped by a signal".to_string(), |c| format!("exit {c}")))),
+                    Err(e) => notice = Some(format!("{helper} couldn't run ({e}): still read-only")),
+                }
+            }
+            Err(e) => {
+                eprintln!("ctrlpanel: {e}");
+                return ExitCode::from(1);
+            }
         }
     }
 }
