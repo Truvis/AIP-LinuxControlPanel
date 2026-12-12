@@ -341,6 +341,11 @@ USAGE
   ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
                                               add a rule (ACTION: allow, deny, reject, limit);
                                               keep it within 180 seconds or it is undone
+  ctrlpanel fw edit N ACTION PORT [tcp|udp|any] [from ADDRESS]
+                                              change rule N in place (deleted and added in one change,
+                                              with the same keep-or-revert guard)
+  ctrlpanel fw edit N as RULE...              change rule N to RULE as the tool writes it (ufw: the
+                                              words after `ufw`; firewalld: port, service or rich rule)
   ctrlpanel fw delete N                       delete rule N of `ctrlpanel fw`, with the same keep
   ctrlpanel fw preset                         the rule sets: presets by task, and what listens now
   ctrlpanel fw preset NAME|listening [from ADDRESS] [only]
@@ -2937,6 +2942,23 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 (None, Ok((title, wants))) => fwpresets::plan(&ctx, &st, &title, &wants, if from == "any" { "" } else { &from }, only, util::systemd_timer()),
             }
         }
+        // a rule changed in place: new fields, or (`as`) the rule as the tool writes it
+        ("fw", Some("edit")) => m::fw_rules(&ctx).and_then(|(tool, have)| {
+            let n: usize = arg(1).parse().map_err(|_| "give the rule's number from `ctrlpanel fw`".to_string())?;
+            let old = have.get(n).ok_or_else(|| format!("there is no rule {n}"))?;
+            let st = sys::firewall::state(&ctx);
+            let new = if arg(2) == "as" {
+                m::fw_raw_rule(&tool, &rest[3.min(rest.len())..].join(" "))?
+            } else {
+                let from = if arg(5) == "from" { arg(6) } else { arg(5) };
+                let proto = if arg(4).is_empty() { "any".to_string() } else { arg(4) };
+                sys::firewall::rule(&ctx, &st, &arg(2), &arg(3), &proto, &from)?
+            };
+            if new.text == old.text {
+                return Err("nothing changed".into());
+            }
+            sys::firewall::replace_plan(&ctx, &st, old, &new, util::systemd_timer())
+        }),
         ("fw", Some("delete")) => m::fw_rules(&ctx).and_then(|(_, have)| {
             // N is the rule's position in `ctrlpanel fw`, read again just now.
             let n: usize = arg(1).parse().map_err(|_| "give the rule's number from `ctrlpanel fw`".to_string())?;

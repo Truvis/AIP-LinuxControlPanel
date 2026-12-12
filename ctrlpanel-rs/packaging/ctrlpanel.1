@@ -808,6 +808,29 @@ Add a rule: allow, deny, reject (or limit, with ufw) a port, a range like 6000:6
 service name, from anywhere or from an address or network.
 Like every firewall change it waits to be kept; a timer undoes it after 180 seconds.
 .TP
+\fBfw edit\fP \fIN ACTION PORT\fP [\fBtcp\fP|\fBudp\fP|\fBany\fP] [\fBfrom\fP \fIADDRESS\fP]
+Change rule
+.I N
+of
+.B ctrlpanel fw
+in place: the old rule taken out and the new one added as one change, kept or undone like any
+other firewall change.
+.TP
+\fBfw edit\fP \fIN\fP \fBas\fP \fIRULE...\fP
+Change rule
+.I N
+to
+.I RULE
+as the tool writes it, for rules the fields above can't describe (an interface, an app profile,
+a rich rule with logging or a limit): for ufw, the words after
+.B ufw
+(as
+.B ufw show added
+prints them, a comment in quotes); for firewalld,
+.BI "port " P / PROTO ,
+.BI "service " NAME
+or a rich rule. The tool checks it as it is added; a refusal rolls the change back.
+.TP
 \fBfw delete\fP \fIN\fP
 Delete rule
 .I N

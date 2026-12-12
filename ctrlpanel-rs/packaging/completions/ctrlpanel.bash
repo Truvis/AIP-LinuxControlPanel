@@ -445,7 +445,7 @@ _ctrlpanel() {
                 ;;
             fw)
                 if ((n == 1)); then
-                    cand=(status setup list add delete preset nat forward masquerade ipforward bans unban)
+                    cand=(status setup list add edit delete preset nat forward masquerade ipforward bans unban)
                 elif ((n == 2)) && [[ $sub == forward || $sub == masquerade ]]; then
                     cand=(add remove)
                 elif ((n == 2)) && [[ $sub == ipforward ]]; then

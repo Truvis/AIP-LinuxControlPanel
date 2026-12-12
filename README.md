@@ -344,7 +344,11 @@ ports Docker publishes past ufw, rules that won't come back after a reboot. Rule
 changed and removed whichever is in charge: through ufw or firewalld; into a hand-written
 nftables input chain (tagged with a `ctrlpanel:` comment, kept in `/etc/nftables.d/ctrlpanel.nft`
 which the main configuration loads last, checked with `nft -c -f`); or with iptables (saved
-unless other software's chains would be saved too). Each change waits to be kept. Where nothing
+unless other software's chains would be saved too). Network › Rules (`r` from Firewall) adds,
+edits in place and deletes them, as does `ctrlpanel fw add|edit|delete`; a ufw or firewalld rule
+the fields can't describe (an interface rule, an app profile, a rich rule with logging or a
+limit) is edited as the tool writes it, and the tool checks it as it goes in. Each change waits
+to be kept. Where nothing
 is in charge, `s` (or `ctrlpanel fw setup`) turns ufw or firewalld on with SSH allowed first, or
 installs one; `e` edits a hand-written ruleset's file, checked but not applied on save.
 `tests/e2e/firewall_matrix.py` runs each case on real rulesets in containers.

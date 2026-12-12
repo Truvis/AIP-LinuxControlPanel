@@ -675,7 +675,8 @@ pub fn ufw_rules(out: &str) -> Vec<Rule> {
     out.lines()
         .filter_map(|l| l.trim().strip_prefix("ufw "))
         .map(|r| {
-            let words: Vec<String> = r.split_whitespace().map(str::to_string).collect();
+            // a comment comes quoted ('web test'): one word, without its quotes
+            let words: Vec<String> = crate::sys::firewall::shell_words(r);
             let mut add = vec!["ufw".to_string()];
             add.extend(words.iter().cloned());
             let mut del = vec!["ufw".to_string(), "delete".to_string()];
@@ -700,6 +701,56 @@ pub fn firewalld_rules(ports: &str, services: &str, rich: &str) -> Vec<Rule> {
         out.push(Rule { text: r.to_string(), add: both("--add-rich-rule", r), del: both("--remove-rich-rule", r) });
     }
     out
+}
+
+/// A rule written as `tool` writes it, for rules the form can't show (an interface, an app
+/// profile, a rich rule with logging or a limit): ufw's words after `ufw` (as `ufw show added`
+/// prints them, quotes kept together), or firewalld's `port P/PROTO`, `service NAME` or rich rule
+/// (`rule ...`). The tool checks it when it is added: a refusal rolls the change back.
+pub fn fw_raw_rule(tool: &str, text: &str) -> Result<Rule, String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 600 || text.chars().any(|c| c.is_control()) {
+        return Err("the rule: one line, as the firewall tool writes it".into());
+    }
+    match tool {
+        "ufw" => {
+            let words = crate::sys::firewall::shell_words(text);
+            let first = words.first().map(String::as_str).unwrap_or("");
+            if !matches!(first, "allow" | "deny" | "reject" | "limit" | "route" | "insert" | "prepend") {
+                return Err("a ufw rule starts with allow, deny, reject, limit or route (ufw(8)): what follows `ufw`".into());
+            }
+            if matches!(first, "insert" | "prepend") {
+                return Err("write the rule itself; its place in the list stays as it was".into());
+            }
+            let mut add = vec!["ufw".to_string()];
+            add.extend(words.iter().cloned());
+            let mut del = vec!["ufw".to_string(), "delete".to_string()];
+            del.extend(words);
+            Ok(Rule { text: text.to_string(), add: vec![add], del: vec![del] })
+        }
+        "firewalld" => {
+            let both = |flag: &str, v: &str| -> Vec<Vec<String>> { vec![vec!["firewall-cmd".into(), format!("{flag}={v}")], vec!["firewall-cmd".into(), "--permanent".into(), format!("{flag}={v}")]] };
+            if let Some(p) = text.strip_prefix("port ") {
+                let p = p.trim();
+                if !p.split_once('/').is_some_and(|(n, pr)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '-') && matches!(pr, "tcp" | "udp" | "sctp" | "dccp")) {
+                    return Err("port PORT/PROTOCOL, such as port 8080/tcp or port 6000-6007/udp".into());
+                }
+                return Ok(Rule { text: format!("port {p}"), add: both("--add-port", p), del: both("--remove-port", p) });
+            }
+            if let Some(n) = text.strip_prefix("service ") {
+                let n = n.trim();
+                if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                    return Err("service NAME, as firewall-cmd --get-services lists them".into());
+                }
+                return Ok(Rule { text: format!("service {n}"), add: both("--add-service", n), del: both("--remove-service", n) });
+            }
+            if text.starts_with("rule ") || text == "rule" {
+                return Ok(Rule { text: text.to_string(), add: both("--add-rich-rule", text), del: both("--remove-rich-rule", text) });
+            }
+            Err("port P/PROTOCOL, service NAME, or a rich rule (rule family=... accept), as firewalld lists them".into())
+        }
+        t => Err(format!("rules of {t} are edited through the form (ctrlpanel's own rules)")),
+    }
 }
 
 /// The rules added to the firewall in charge, with the tool's name (see sys::firewall::rules):
@@ -890,6 +941,32 @@ pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
 mod tests {
     use super::*;
     use crate::fsys::Root;
+
+    /// ufw show added with a comment: the comment one argument, so delete gets it right.
+    #[test]
+    fn ufw_comment_rules() {
+        let r = ufw_rules("Added user rules (see 'ufw status' for running firewall):\nufw allow 9999/tcp comment 'web test'\nufw allow 22/tcp\n");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].del[0], ["ufw", "delete", "allow", "9999/tcp", "comment", "web test"].map(String::from).to_vec());
+        assert_eq!(r[1].add[0], ["ufw", "allow", "22/tcp"].map(String::from).to_vec());
+    }
+
+    /// Rules edited as the tool writes them: ufw's words (a quoted comment kept as one), firewalld's
+    /// port, service and rich-rule forms; what isn't one is refused.
+    #[test]
+    fn raw_rules() {
+        let r = fw_raw_rule("ufw", "allow in on eth0 to any port 8082 proto tcp comment 'web test'").unwrap();
+        assert_eq!(r.add, [["ufw", "allow", "in", "on", "eth0", "to", "any", "port", "8082", "proto", "tcp", "comment", "web test"].map(String::from).to_vec()]);
+        assert_eq!(r.del[0][..3], ["ufw".to_string(), "delete".into(), "allow".into()]);
+        assert!(fw_raw_rule("ufw", "insert 1 allow 22").is_err() && fw_raw_rule("ufw", "status").is_err() && fw_raw_rule("ufw", "allow 22\nreset").is_err());
+        let r = fw_raw_rule("firewalld", "rule family=\"ipv4\" source address=\"192.0.2.0/24\" port port=\"8443\" protocol=\"tcp\" log prefix=\"web \" level=\"info\" accept").unwrap();
+        assert_eq!(r.add[1], ["firewall-cmd".to_string(), "--permanent".into(), format!("--add-rich-rule={}", r.text)]);
+        assert_eq!(r.del[0], ["firewall-cmd".to_string(), format!("--remove-rich-rule={}", r.text)]);
+        assert_eq!(fw_raw_rule("firewalld", "port 6000-6007/udp").unwrap().add[0], ["firewall-cmd".to_string(), "--add-port=6000-6007/udp".into()]);
+        assert_eq!(fw_raw_rule("firewalld", "service https").unwrap().text, "service https");
+        assert!(fw_raw_rule("firewalld", "port 80").is_err() && fw_raw_rule("firewalld", "service a;b").is_err() && fw_raw_rule("firewalld", "masquerade").is_err());
+        assert!(fw_raw_rule("nftables", "allow 22").is_err());
+    }
 
     /// dnf 4's and dnf5's search output (captured on AlmaLinux 9 and Fedora 41): names without
     /// the arch, dots in names kept, headers and continuation lines skipped; dnf without `--`.

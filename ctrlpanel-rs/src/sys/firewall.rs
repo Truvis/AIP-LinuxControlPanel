@@ -644,18 +644,19 @@ pub fn ipt_rules(bin: &str, out: &str) -> Vec<Rule> {
 }
 
 /// Split an iptables -S line into words, keeping a double-quoted string as one word.
-fn shell_words(s: &str) -> Vec<String> {
+pub(crate) fn shell_words(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut quoted = false;
+    // the quote that is open: " (iptables -S) or ' (ufw show added writes comments that way)
+    let mut quote: Option<char> = None;
     let mut any = false;
     for c in s.chars() {
         match c {
-            '"' => {
-                quoted = !quoted;
+            '"' | '\'' if quote.is_none() || quote == Some(c) => {
+                quote = if quote.is_none() { Some(c) } else { None };
                 any = true;
             }
-            ' ' if !quoted => {
+            ' ' if quote.is_none() => {
                 if any {
                     out.push(std::mem::take(&mut cur));
                     any = false;
