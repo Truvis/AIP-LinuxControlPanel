@@ -530,13 +530,13 @@ impl ControlsView {
 
     /// The page chips and the page's buttons.
     pub fn chips(&self) -> Vec<Chip> {
-        let mut v: Vec<Chip> = PAGES.iter().map(|(p, label, key)| Chip::new(format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
+        let mut v: Vec<Chip> = PAGES.iter().map(|(p, label, key)| Chip::tab(1, format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
         v.extend(match self.page {
             Page::Overview => vec![Chip::button("+ Install (i)", KeyCode::Char('i'))],
             Page::Audit => vec![
-                Chip::new("Loaded (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
-                Chip::new("Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
-                Chip::new("Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
+                Chip::tab(2, "Loaded (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
+                Chip::tab(2, "Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
+                Chip::tab(2, "Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
                 Chip::button("+ STIG set (S)", KeyCode::Char('S')),
             ],
             Page::Fail2ban => vec![Chip::button("⇄ On/off (Enter)", KeyCode::Enter), Chip::button("Unban (u)", KeyCode::Char('u'))],
