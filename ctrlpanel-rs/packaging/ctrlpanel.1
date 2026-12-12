@@ -1058,6 +1058,33 @@ Run aide \-\-check now and list what was added, removed and changed; exit 2 when
 .B controls aide update
 Accept the system as it is as AIDE's new baseline: a new database replaces the old one, which is
 kept so a rollback puts it back.
+.BR autostart " [" status "] [" \-\-json ]
+Whether the panel opens when someone logs in over SSH, and for whom, with the hooks in place.
+.TP
+.BR "autostart on all" | \fIUSER\fP | @\fIGROUP\fP...
+Open the panel on interactive SSH logins, for everyone or for these users and members of these
+groups (kept in
+.IR /etc/ctrlpanel/autostart.conf ).
+A login shell reads the hook
+.I /etc/profile.d/zz\-ctrlpanel\-autostart.sh
+(bash, sh, and zsh where its zprofile reads /etc/profile), a marked block in
+.I /etc/zsh/zprofile
+where it doesn't (Debian, Ubuntu), and
+.I /etc/fish/conf.d/zz\-ctrlpanel\-autostart.fish
+for fish. The hook runs the panel only when sshd allocated a terminal (SSH_TTY), standard input
+and output are terminals and the shell is interactive: never for \fBssh host command\fP, scp,
+sftp or rsync, nor inside the panel itself. Quitting the panel leaves the shell.
+.TP
+.B autostart off
+Stop opening the panel on SSH logins: the hooks and the configuration go.
+.TP
+.BR "autostart me on" | off
+For your own account only, without root: \fBoff\fP creates
+.I ~/.config/ctrlpanel/no\-autostart
+and the panel no longer opens for you; \fBon\fP removes it.
+.TP
+.BR "autostart allowed" " [\fIUSER\fP]"
+Exit 0 if the panel opens for USER (default: you), 1 if not; what the hook asks.
 .TP
 .BR troubleshoot " [\fISECONDS\fP] [" \-\-json ]
 What is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups,

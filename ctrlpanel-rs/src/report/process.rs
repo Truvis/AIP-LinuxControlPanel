@@ -189,14 +189,28 @@ fn maps(text: &str) -> (BTreeMap<String, Mapped>, MapCounts) {
 
 /// The executable's SHA-256, read through /proc/PID/exe: that opens the program the process runs
 /// even when its file has been deleted or replaced since (proc_pid_exe(5)).
+/// Why a /proc file couldn't be read, in words rather than an OS error number: another user's
+/// process is root's to look into (proc(5): a ptrace access-mode check), and a process that is gone
+/// has nothing left to read.
+fn unreadable(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "root needed: it is another user's process".into(),
+        std::io::ErrorKind::NotFound => "gone: the process has exited".into(),
+        _ => {
+            let t = e.to_string();
+            t.split(" (os error").next().unwrap_or(&t).to_string()
+        }
+    }
+}
+
 fn exe_sha256(pid: i32) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut f = std::fs::File::open(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::open(format!("/proc/{pid}/exe")).map_err(|e| unreadable(&e))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = f.read(&mut buf).map_err(|e| unreadable(&e))?;
         if n == 0 {
             break;
         }
@@ -453,7 +467,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
             s.push_str(&table(&["Region permissions", "Regions", "File or area"], &rows));
         }
         Err(e) => {
-            let _ = writeln!(s, "Can't read /proc/{pid}/maps: {e}");
+            let _ = writeln!(s, "Can't read /proc/{pid}/maps: {}", unreadable(&e));
         }
     }
     s.push('\n');
@@ -484,7 +498,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
             }
         }
         Err(e) => {
-            let _ = writeln!(s, "Can't read /proc/{pid}/environ: {e}");
+            let _ = writeln!(s, "Can't read /proc/{pid}/environ: {}", unreadable(&e));
         }
     }
     s.push('\n');
@@ -500,7 +514,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
                 }
             }
             Err(e) => {
-                let _ = writeln!(s, "can't read: {e}");
+                let _ = writeln!(s, "can't read: {}", unreadable(&e));
             }
         }
         s.push_str("```\n\n");

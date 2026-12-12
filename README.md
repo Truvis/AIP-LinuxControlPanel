@@ -125,6 +125,20 @@ That installs `/usr/local/bin/ctrlpanel`, the man page and bash/zsh/fish complet
 root, `sh packaging/install.sh --user --bin target/release/ctrlpanel` installs under `~/.local`
 instead (the panel is then read-only until run with sudo).
 
+**Without root** the panel opens read-only: what a normal account can read is shown, and what it
+can't says so ("root needed: it is another user's process", "unknown without root") rather than
+an error number or an empty list. Anything that changes the system opens a Root needed box, as
+does a click on the read-only label in the header:
+- `y` restarts the panel as root with sudo, or doas, which asks for the password in the
+  terminal;
+- if it refuses (a wrong password, an account it doesn't allow), the read-only panel comes back
+  and says why;
+- where the session has no terminal of its own (started by `su -c` or `setsid`), sudo can't ask
+  for a password: the box says so, and `y` works only where none is needed;
+- with neither installed, the box says to log in as root.
+
+Every section and tab has been opened as a normal user with no screen showing a raw error.
+
 **Other hosts:** build once and push the binary with `install.sh`, which needs nothing else from
 the tree. The binary needs the target's glibc to be the build machine's or newer, so build on
 the oldest distribution you run (or use `sh packaging/release.sh` for a glibc 2.17 build, see
@@ -288,6 +302,19 @@ that isn't installed offers its installation as the usual preview. One that is o
   the system as it is, with the old one kept so a rollback puts it back.
 
 `ctrlpanel controls` does the same from the command line.
+
+**Open on SSH login.** Settings (or `ctrlpanel autostart on all`, or `on alice @wheel`) makes the
+panel open when someone logs in over SSH: everyone, or the users and groups named. It opens only
+for an interactive login with a terminal of at least 60x17, so `ssh host command`, `ssh -t host
+command`, scp, sftp, rsync and scripts that ask for a terminal with no size get the plain shell.
+Quitting the panel leaves the person at their shell. Each shell gets a hook it reads at login:
+- sh and bash: /etc/profile.d;
+- zsh: the same where its zprofile reads /etc/profile (the RHEL family, Arch), and a marked
+  block in /etc/zsh/zprofile where it doesn't (Debian, Ubuntu);
+- fish: /etc/fish/conf.d.
+
+Anyone can opt out for themselves without root (`ctrlpanel autostart me off`). Tested over real
+SSH logins with bash, zsh and fish on Ubuntu 24.04, Debian 12, AlmaLinux 9, Fedora 44 and Arch.
 
 **Firewall, whatever runs it.** Having `nft` or `iptables` installed isn't a firewall: Debian and
 Ubuntu install nftables with its service off (Debian's default `/etc/nftables.conf` accepts

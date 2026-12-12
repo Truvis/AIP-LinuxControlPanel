@@ -633,6 +633,9 @@ fn users_section() -> String {
     for a in &acc {
         let keys = sys::users::authorized_key_count(&a.home);
         let has_pw = matches!(a.password.as_str(), "set" | "EMPTY");
+        // without root, the shadow file and other people's ~/.ssh can't be read: their ways in
+        // are unknown, not none
+        let blind = shadow.is_empty() && !crate::util::is_root();
         if !(a.uid == 0 || sys::users::login_shell(&a.shell) || has_pw || keys > 0) {
             quiet += 1;
             continue;
@@ -645,7 +648,9 @@ fn users_section() -> String {
         if keys > 0 {
             ways.push(format!("SSH key{} ({keys})", if keys == 1 { "" } else { "s" }));
         }
-        if ways.is_empty() {
+        if ways.is_empty() && blind {
+            ways.push("unknown without root (passwords and SSH keys can't be read)".into());
+        } else if ways.is_empty() {
             ways.push(if sys::users::login_shell(&a.shell) { "shell only: su or sudo from another account".into() } else { "none".into() });
         }
         let aging = sys::aging::parse(&shadow, &a.name);
@@ -727,8 +732,22 @@ fn users_section() -> String {
     }
     // root itself is root: its own rows say nothing
     root_rows.retain(|r| r[0] != "root");
+    // the sudo rules can't be read without root: the usual sudo groups' members still can be
+    let sudo_unread = rules.is_empty() && sys::users::sudoers().iter().any(|l| l.contains("(root needed)"));
+    if sudo_unread {
+        for g in ["sudo", "wheel", "admin"] {
+            for n in members(g) {
+                if n != "root" {
+                    root_rows.push(vec![n, format!("member of {g}"), "usually all commands (the rule that says so needs root to read)".into(), "unknown".into(), "/etc/group".into()]);
+                }
+            }
+        }
+    }
     root_rows.sort_by(|a, b| a[0].cmp(&b[0]));
     s.push_str("Accounts that sudo lets run commands as root (groups expanded to their members) and members of groups that are as good as root. root itself is left out.\n\n");
+    if sudo_unread {
+        s.push_str("**The sudo rules can't be read without root** (/etc/sudoers is root's): this lists the members of the usual sudo groups; run the report as root for the rules themselves.\n\n");
+    }
     s.push_str(&if root_rows.is_empty() { "Nobody but root (no sudo rules or privileged groups could be read).\n".into() } else { table(&["Account", "How", "What it allows", "Password asked", "Where"], &root_rows) });
     if !lesser.is_empty() {
         let _ = writeln!(s, "\nOther privileged groups: {}.", lesser.join("; "));
