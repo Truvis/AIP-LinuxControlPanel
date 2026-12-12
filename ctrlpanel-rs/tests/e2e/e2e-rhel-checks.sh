@@ -43,13 +43,19 @@ if [ "${NOTOOL:-0}" = 1 ]; then
     dnf -y -q install crypto-policies-scripts >/dev/null 2>&1
 fi
 update-crypto-policies --set LEGACY >/dev/null 2>&1
+legacy_ssh=$(cksum < /etc/crypto-policies/back-ends/openssh.config)
 s=$(status upd-crypto-policy)
 check "LEGACY: upd-crypto-policy fails ($s)" [ "$s" = fail ]
 "$CP" fix upd-crypto-policy --yes >/tmp/c1 2>&1
 check "its fix sets DEFAULT" sh -c "[ \"\$(update-crypto-policies --show)\" = DEFAULT ]"
 s=$(status upd-crypto-policy)
 check "then it passes ($s)" [ "$s" = pass ]
-check "the policy files follow (OpenSSH's back end names no SHA-1 signatures)" sh -c "! grep -qi 'ssh-rsa,' /etc/crypto-policies/back-ends/openssh.config"
+# the back ends are regenerated: RHEL 9's DEFAULT drops SHA-1 signatures (ssh-rsa); RHEL 8's
+# DEFAULT still names ssh-rsa, so there the file only has to differ from LEGACY's
+check "the policy files follow (OpenSSH's back end is no longer LEGACY's)" sh -c "[ \"\$(cksum < /etc/crypto-policies/back-ends/openssh.config)\" != '$legacy_ssh' ]"
+if [ "$(rpm -E %rhel)" != 8 ]; then
+    check "  and names no SHA-1 signatures" sh -c "! grep -qi 'ssh-rsa,' /etc/crypto-policies/back-ends/openssh.config"
+fi
 "$CP" rollback latest --yes >/tmp/c2 2>&1
 check "rollback: LEGACY again" sh -c "[ \"\$(update-crypto-policies --show)\" = LEGACY ]"
 update-crypto-policies --set DEFAULT >/dev/null 2>&1

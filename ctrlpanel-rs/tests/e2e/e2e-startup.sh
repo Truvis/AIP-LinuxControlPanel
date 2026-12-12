@@ -250,6 +250,8 @@ rb; t "executable again" test -x /etc/cron.daily/cpdemo
 rm -f /etc/cron.daily/cpdemo
 
 section "kernel modules at boot: a line in /etc, and a vendor file masked with /dev/null"
+# the RHEL family's container images have no /etc/modules-load.d (installed systems do)
+mkdir -p /etc/modules-load.d
 printf 'loop\ndummy\n' > /etc/modules-load.d/cpdemo.conf; cp /etc/modules-load.d/cpdemo.conf $O/mod.orig
 $CP startup off module:/etc/modules-load.d/cpdemo.conf:dummy --yes >$O/last.txt 2>&1 && ok "dummy turned off" || { bad "failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 t "line prefixed (a comment for modules-load.d)" grep -qx "#ctrlpanel-off# dummy" /etc/modules-load.d/cpdemo.conf

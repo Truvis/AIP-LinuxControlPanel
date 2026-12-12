@@ -96,7 +96,13 @@ pub fn owner_of(family: &str, table: &str, chain: &str) -> Owner {
         Owner::Ufw
     } else if table == "firewalld" {
         Owner::Firewalld
-    } else if matches!(family, "ip" | "ip6") && matches!(table, "filter" | "nat" | "mangle" | "raw" | "security") && chain.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c == '-' || c.is_ascii_digit()) {
+    } else if (matches!(family, "ip" | "ip6") && matches!(table, "filter" | "nat" | "mangle" | "raw" | "security")
+        // ebtables-nft's and arptables-nft's tables: made by the tools (firewalld 0.9 on RHEL 8
+        // leaves them, empty, after it stops), with chains named the same way
+        || family == "bridge" && matches!(table, "filter" | "nat" | "broute")
+        || family == "arp" && table == "filter")
+        && chain.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c == '-' || c.is_ascii_digit())
+    {
         Owner::IptablesNft
     } else {
         Owner::Own
@@ -429,7 +435,9 @@ pub fn state(ctx: &Ctx) -> State {
                 st.v6 |= fam_v6;
                 st.why.push(format!("{} {} chain {}: {} ({})", c.family, c.table, c.name, if c.policy.as_deref() == Some("drop") { "policy drop".to_string() } else { format!("ends in {}", c.last.clone().unwrap_or_default()) }, o.label()));
             }
-            if o == Owner::Own && c.hook.as_deref() == Some("input") && !c.dormant {
+            // traffic to this machine passes ip, ip6 and inet input hooks; a bridge family's input
+            // hook sees frames bridged to it, an arp family's ARP
+            if o == Owner::Own && c.hook.as_deref() == Some("input") && !c.dormant && matches!(c.family.as_str(), "ip" | "ip6" | "inet") {
                 own_inputs.push(c);
             }
             if o == Owner::IptablesNft && c.name == "INPUT" && (c.rules > c.ufw_jumps || c.policy.as_deref() == Some("drop")) {
@@ -1020,6 +1028,16 @@ mod tests {
         assert_eq!(s.manager, Manager::Nftables, "an input chain of one's own is in charge even when it accepts");
         let s2 = state(&ctx(&[("nft -j list ruleset", 0, r#"{"nftables": []}"#)]));
         assert_eq!(s2.manager, Manager::None);
+        // the empty tables iptables-nft, ebtables-nft and arptables-nft make (AlmaLinux 8 after
+        // firewalld stops): no firewall, not a hand-written one
+        let tools = |fam: &str, table: &str| format!(r#"{{"table": {{"family": "{fam}", "name": "{table}", "handle": 1}}}}, {{"chain": {{"family": "{fam}", "table": "{table}", "name": "INPUT", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}}}}"#);
+        let empty = format!(r#"{{"nftables": [{}, {}, {}, {}]}}"#, tools("ip", "filter"), tools("ip6", "filter"), tools("bridge", "filter"), tools("arp", "filter"));
+        let s3 = state(&ctx(&[("nft -j list ruleset", 0, &empty)]));
+        assert_eq!(s3.manager, Manager::None, "{:?}", s3.why);
+        assert!(!s3.v4 && !s3.v6);
+        // a bridge table of one's own with an input hook still isn't the host's firewall
+        let own_bridge = format!(r#"{{"nftables": [{}]}}"#, tools("bridge", "mybr").replace("INPUT", "in"));
+        assert_eq!(state(&ctx(&[("nft -j list ruleset", 0, &own_bridge)])).manager, Manager::None);
         assert!(s2.warnings.iter().any(|w| w.contains("not a firewall")), "{:?}", s2.warnings);
         assert!(s2.summary().contains("OFF"));
 

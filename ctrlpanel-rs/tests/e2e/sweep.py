@@ -140,9 +140,14 @@ def run_distro(name, binary, out, results, lock):
     note("services", setup_services(c, fam))
     note("systemd", sh(["docker", "exec", c, "sh", "-c", "systemctl --version | head -1"]).stdout.strip())
     note("os", sh(["docker", "exec", c, "sh", "-c", ". /etc/os-release; echo $PRETTY_NAME"]).stdout.strip())
+    # pyte needs Python 3.8 (AlmaLinux and Rocky 8 have 3.6)
+    py38 = sh([*inside(c), "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], timeout=120).returncode == 0
     for suite in COMMON + EXTRA[fam]:
         if (fam, suite) in SKIP:
             res["suites"][suite] = {"skipped": SKIP[(fam, suite)]}
+            continue
+        if suite == "e2e-interrupt.py" and not py38:
+            res["suites"][suite] = {"skipped": "pyte needs Python 3.8"}
             continue
         with open(os.path.join(work, suite)) as f:
             runner = "python3" if suite.endswith(".py") else ("bash" if "bash" in f.readline() else "sh")

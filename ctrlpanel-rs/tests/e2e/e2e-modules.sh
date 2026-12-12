@@ -54,6 +54,11 @@ ip link del cpwg0
 
 section "a reference from a program (a process holding /dev/net/tun open) refuses the unload"
 modprobe tun
+if [ ! -e /sys/module/tun/refcnt ]; then
+    # built into the kernel (Ubuntu's generic kernel): nothing to unload, and the panel says why
+    $CP modules unload tun --yes > $O/tun.txt 2>&1 && bad "should be refused" || ok "refused: $(head -1 $O/tun.txt | cut -c1-100)"
+    check "tun is built in here, and it says so" grep -q "built in" $O/tun.txt
+else
 sleep 300 3<>/dev/net/tun & HOLD=$!
 sleep 1
 $CP modules unload tun --yes > $O/tun.txt 2>&1 && bad "should be refused" || ok "refused: $(head -1 $O/tun.txt | cut -c1-100)"
@@ -61,6 +66,7 @@ check "it names tun and the references that aren't modules" grep -q "tun is in u
 kill $HOLD; wait $HOLD 2>/dev/null; sleep 1
 $CP modules unload tun --yes > $O/tun2.txt 2>&1 && ok "once the program is gone, it unloads" || { bad "failed"; cat $O/tun2.txt; }
 rb
+fi
 
 section "several modules at once"
 modprobe -r dummy 2>/dev/null; modprobe -r wireguard vxlan 2>/dev/null
