@@ -30,6 +30,8 @@ pub struct Tool {
 /// The tools, in the order they are listed.
 pub const TOOLS: &[Tool] = &[
     Tool { probe: "smartctl", debian: "smartmontools", rhel: "smartmontools", arch: "smartmontools", adds: "disk health (SMART) and drive temperatures on the Dashboard" },
+    // part of util-linux, which every RHEL-family and Arch system has; its own package on Debian
+    Tool { probe: "sfdisk", debian: "fdisk", rhel: "", arch: "", adds: "partition tables in Storage › Disks and `ctrlpanel disk`: reading them, new tables and partitions, deleting" },
     Tool { probe: "lspci", debian: "pciutils", rhel: "pciutils", arch: "pciutils", adds: "PCI devices in Kernel > Hardware" },
     Tool { probe: "lsusb", debian: "usbutils", rhel: "usbutils", arch: "usbutils", adds: "USB devices in Kernel > Hardware" },
     Tool { probe: "ss", debian: "iproute2", rhel: "iproute", arch: "iproute2", adds: "sockets, listening ports, connections and traffic by process in Network" },

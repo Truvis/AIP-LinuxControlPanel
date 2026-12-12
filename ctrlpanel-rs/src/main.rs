@@ -414,6 +414,24 @@ USAGE
                                               SELinux policy modules
   ctrlpanel mac lsm [set ORDER | reset]       the kernel's security modules; lsm= at boot
   ctrlpanel swap add PATH SIZE                a swap file (SIZE such as 2G), on now and at boot
+  ctrlpanel disk [--json]                     disks, partitions, free space and what is in use (Storage › Disks)
+  ctrlpanel disk table DISK gpt|dos           a new, empty partition table (type the disk's name, or --yes)
+  ctrlpanel disk part DISK SIZE|all [linux|swap|efi]
+                                              a partition in the first free stretch that holds SIZE
+                                              (all: the largest)
+  ctrlpanel disk format PART ext4|xfs|btrfs|vfat|swap [LABEL]
+                                              a file system: one-way (type the partition's name, or --yes)
+  ctrlpanel disk delete PART                  delete a partition (type its name, or --yes); a rollback
+                                              writes the old table back
+  ctrlpanel disk mount PART DIR [OPTIONS] [--boot]
+                                              mount it now; --boot adds an /etc/fstab line by UUID too
+  ctrlpanel disk umount PART|DIR              unmount it (the system's own mount points are refused)
+  ctrlpanel pv [--json] | pv add DEV | pv remove DEV
+                                              LVM physical volumes: list, make one of an empty device, stop
+  ctrlpanel vg [--json] | vg add NAME DEV... | vg extend VG DEV | vg remove VG
+                                              volume groups: list, create, add a physical volume, remove
+  ctrlpanel lv [--json] | lv add VG NAME [SIZE|all] | lv remove VG/LV
+                                              logical volumes: list, create, remove (type its name, or --yes)
   ctrlpanel lv grow VG/LV SIZE                grow a logical volume and its file system by SIZE
   ctrlpanel container [--json]                Docker and Podman containers and libvirt VMs
   ctrlpanel container start|stop|restart NAME start, stop or restart one
@@ -644,7 +662,8 @@ fn main() -> ExitCode {
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
         Some("proc") => proc_cmd(rest, &o),
-        Some(c @ ("sshkey" | "ca" | "mac" | "swap" | "lv" | "container" | "power")) => admin_cmd(&d, c, rest, &o),
+        Some(c @ ("sshkey" | "ca" | "mac" | "swap" | "lv" | "vg" | "pv" | "container" | "power")) => admin_cmd(&d, c, rest, &o),
+        Some("disk") => disk_cmd(&d, rest, &o),
         Some("completions") => completions(rest),
         Some("manpage") => manpage(rest),
         Some(other) => {
@@ -3485,6 +3504,155 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
 
 /// The SSH key, CA trust, SELinux/AppArmor, swap and LVM, container and power commands: the
 /// panel's actions on these, through the same plans.
+/// Apply a one-way or table-changing plan the way the panel does: the preview, then the
+/// device's name typed to go ahead (--yes skips the question, --dry-run only previews).
+fn apply_typed(engine: &Engine, plan: &Plan, o: &Opts, name: &str) -> ExitCode {
+    if o.yes || o.dry {
+        return apply(engine, plan, o);
+    }
+    let mut p = plan.clone();
+    engine.snapshot(&mut p);
+    print_preview(engine, &p);
+    print!("Type {name} to go ahead (anything else cancels): ");
+    let _ = io::stdout().flush();
+    let mut typed = String::new();
+    if io::stdin().lock().read_line(&mut typed).is_err() || typed.trim() != name {
+        println!("cancelled: nothing was changed");
+        return ExitCode::from(1);
+    }
+    match engine.apply(&p) {
+        Ok(rec) => {
+            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint("failed:", "31;1"));
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Disks as in Storage › Disks: the list, a new partition table, a partition, a file system, a
+/// deletion, a mount (for this boot, or --boot for every boot too), an unmount. The same plans
+/// and the same refusals as the panel's keys.
+fn disk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::disks;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let sub = rest.first().map(String::as_str);
+    let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
+    let s = disks::snapshot();
+    if matches!(sub, None | Some("list")) {
+        if o.json {
+            let v: Vec<serde_json::Value> = s
+                .devs
+                .iter()
+                .enumerate()
+                .map(|(di, d)| {
+                    let t = s.tables[di].as_ref();
+                    let sector = t.map_or(512, |t| t.sector);
+                    serde_json::json!({
+                        "path": d.path, "size": d.size, "model": d.model, "table": t.map(|t| t.label.clone()), "fstype": d.fstype,
+                        "partitions": d.children.iter().map(|c| serde_json::json!({"path": c.path, "number": disks::part_number(&c.path), "size": c.size, "fstype": c.fstype, "label": c.label, "uuid": c.uuid, "mounts": c.mounts})).collect::<Vec<_>>(),
+                        "free": t.map(disks::free_space).unwrap_or_default().iter().map(|(st, l)| serde_json::json!({"start": st, "size": l * sector})).collect::<Vec<_>>(),
+                        "in_use": s.busy[di].iter().map(|(p, w)| serde_json::json!({"device": p, "why": w})).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            return ExitCode::SUCCESS;
+        }
+        if !s.sfdisk {
+            eprintln!("{}", paint(&format!("note: {}", disks::NO_SFDISK), "33"));
+        }
+        for (di, d) in s.devs.iter().enumerate() {
+            let t = s.tables[di].as_ref();
+            let none = if !s.sfdisk { "unknown" } else if d.fstype.is_empty() { "no table" } else { &d.fstype };
+            println!("{:<16} {:>10}  {:<8} {}", d.path, util::fmt_bytes(d.size), t.map_or_else(|| none.to_string(), |t| t.label.clone()), d.model);
+            for c in &d.children {
+                let busy = s.busy_of(di, &c.path).into_iter().flat_map(|(_, w)| w).collect::<Vec<_>>().join("; ");
+                println!("  {:<14} {:>10}  {:<8} {:<12} {}", c.path, util::fmt_bytes(c.size), if c.fstype.is_empty() { "-" } else { &c.fstype }, c.label, if busy.is_empty() { c.mounts.join(", ") } else { busy });
+            }
+            if let Some(t) = t {
+                for (_, l) in disks::free_space(t) {
+                    println!("  {:<14} {:>10}  free", "", util::fmt_bytes(l * t.sector));
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    if !util::is_root() && !o.dry {
+        return fail(format!("ctrlpanel disk {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
+    }
+    if matches!(sub, Some("table" | "part" | "delete")) && !s.sfdisk {
+        return fail(disks::NO_SFDISK.to_string());
+    }
+    let engine = Engine::new(fsys::Root::default(), o.dry);
+    let disk = |n: &str| s.disk(n).ok_or_else(|| format!("no disk {} (ctrlpanel disk lists them)", util::sanitize(n)));
+    // a partition of a disk's table (delete); any device under a disk, such as a logical volume
+    // (format, mount, umount)
+    let part = |n: &str| s.part(n).filter(|&(di, ci, _)| s.devs[di].children[ci].kind == "part").ok_or_else(|| format!("no partition {} (ctrlpanel disk lists them)", util::sanitize(n)));
+    let dev = |n: &str| s.find(n).ok_or_else(|| format!("no partition or volume {} (ctrlpanel disk lists them)", util::sanitize(n)));
+    let r: Result<(Plan, Option<String>), String> = match sub {
+        // a new, empty table: typed confirmation, as in the panel
+        Some("table") => disk(&arg(1)).and_then(|di| {
+            let d = &s.devs[di];
+            disks::new_table_plan(d, &arg(2), &s.busy[di], s.tables[di].is_some()).map(|p| (p, Some(d.name.clone())))
+        }),
+        // SIZE (or all) in the first free stretch it fits in
+        Some("part") => disk(&arg(1)).and_then(|di| {
+            // the system's own disk first, whatever free space it has
+            if let Some((p, why)) = s.busy[di].iter().find(|(_, w)| w.iter().any(|x| x.starts_with("the system runs from"))) {
+                return Err(format!("{p}: {}", why.join("; ")));
+            }
+            let t = s.tables[di].as_ref().ok_or_else(|| format!("{} has no partition table: ctrlpanel disk table {} gpt", s.devs[di].path, s.devs[di].path))?;
+            let size = match arg(2).as_str() {
+                "" => return Err("usage: ctrlpanel disk part DISK SIZE|all [linux|swap|efi]".into()),
+                "all" => 0,
+                x => sys::volumes::parse_size(x).ok_or("SIZE: such as 500M or 2G, or all")?,
+            };
+            let free = disks::free_space(t);
+            // all: the largest stretch; a size: the first that holds it
+            let at = if size == 0 { free.iter().max_by_key(|f| f.1) } else { free.iter().find(|f| f.1 * t.sector >= size) };
+            let (at, _) = at.ok_or_else(|| format!("no free stretch on {} holds {}", s.devs[di].path, if size == 0 { "a partition".to_string() } else { util::fmt_bytes(size) }))?;
+            let kind = if arg(3).is_empty() { "linux".to_string() } else { arg(3) };
+            if !["linux", "swap", "efi"].contains(&kind.as_str()) {
+                return Err("KIND: linux, swap or efi".into());
+            }
+            disks::new_part_plan(&s.devs[di], t, *at, size, &kind, &s.busy[di]).map(|p| (p, None))
+        }),
+        Some("format") => dev(&arg(1)).and_then(|(di, p)| disks::format_plan(p, &arg(2), &arg(3), &s.busy_of(di, &p.path)).map(|pl| (pl, Some(p.name.clone())))),
+        Some("delete") => part(&arg(1)).and_then(|(di, ci, num)| {
+            let p = &s.devs[di].children[ci];
+            disks::delete_part_plan(&s.devs[di], p, num, &s.busy_of(di, &p.path)).map(|pl| (pl, Some(p.name.clone())))
+        }),
+        Some("mount") => dev(&arg(1)).and_then(|(_, p)| {
+            let opts = if arg(3).is_empty() { if o.boot { "defaults,nofail".to_string() } else { "defaults".to_string() } } else { arg(3) };
+            disks::mount_plan(&Ctx::system(d.family), p, &arg(2), &opts, o.boot).map(|p| (p, None))
+        }),
+        // a partition, or the place it is mounted
+        Some("umount") => {
+            let want = arg(1);
+            fn mounted_at<'a>(d: &'a sys::disks::Dev, m: &str) -> Option<&'a sys::disks::Dev> {
+                d.children.iter().find_map(|c| if c.mounts.iter().any(|x| x == m) { Some(c) } else { mounted_at(c, m) })
+            }
+            let found = s.find(&want).map(|(_, p)| p).or_else(|| s.devs.iter().find_map(|d| mounted_at(d, want.trim_end_matches('/')).or_else(|| mounted_at(d, &want))));
+            match found {
+                Some(p) => disks::umount_plan(p).map(|p| (p, None)),
+                None => Err(format!("no partition {} and nothing mounted there", util::sanitize(&want))),
+            }
+        }
+        _ => Err(format!("unknown command: ctrlpanel disk {}; see `ctrlpanel --help`", util::sanitize(sub.unwrap_or("")))),
+    };
+    match r {
+        Ok((p, Some(name))) => apply_typed(&engine, &p, o, &name),
+        Ok((p, None)) => apply(&engine, &p, o),
+        Err(e) => fail(e),
+    }
+}
+
 fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let fail = |e: String| {
         eprintln!("{e}");
@@ -3493,7 +3661,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // the listings only read; every other form changes something
-    let reads = matches!((cmd, sub), ("mac" | "container", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix")))
+    let reads = matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix")))
         || (cmd == "mac" && matches!(sub, Some("port" | "fcontext" | "permissive" | "module" | "lsm")) && arg(1).is_empty());
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
@@ -3780,12 +3948,97 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             }
             None => Err("usage: ctrlpanel swap add PATH SIZE  (SIZE such as 2G or 512M)".into()),
         },
+        // LVM as in Storage › Volumes: the lists, then each change the panel's keys make
+        ("pv" | "vg" | "lv", None) => {
+            let (vgs, lvs, _, pvs) = sys::volumes::read();
+            let v: Vec<serde_json::Value> = match cmd {
+                "pv" => pvs.iter().map(|p| serde_json::json!({"name": p.name, "vg": p.vg, "size": p.size})).collect(),
+                "vg" => vgs.iter().map(|g| serde_json::json!({"name": g.name, "size": g.size, "free": g.free, "lvs": g.lvs})).collect(),
+                _ => lvs.iter().map(|l| serde_json::json!({"vg": l.vg, "name": l.name, "size": l.size, "path": l.path, "origin": l.origin, "open": l.open})).collect(),
+            };
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else if v.is_empty() {
+                println!("no {}", match cmd { "pv" => "physical volumes", "vg" => "volume groups", _ => "logical volumes" });
+            } else {
+                for p in &pvs {
+                    if cmd == "pv" {
+                        println!("{:<24} {:>10}  {}", p.name, util::fmt_bytes(p.size), if p.vg.is_empty() { "(no group)" } else { &p.vg });
+                    }
+                }
+                for g in &vgs {
+                    if cmd == "vg" {
+                        println!("{:<24} {:>10}  {:>10} free  {} logical volume(s)", g.name, util::fmt_bytes(g.size), util::fmt_bytes(g.free), g.lvs);
+                    }
+                }
+                for l in &lvs {
+                    if cmd == "lv" {
+                        println!("{:<24} {:>10}  {}{}", format!("{}/{}", l.vg, l.name), util::fmt_bytes(l.size), if l.open { "open" } else { "-" }, if l.origin.is_empty() { String::new() } else { format!("  snapshot of {}", l.origin) });
+                    }
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("pv", Some("add")) => {
+            if !sys::volumes::is_block(&arg(1)) {
+                return fail(format!("{} isn't a block device here (ctrlpanel disk lists them)", util::sanitize(&arg(1))));
+            }
+            let (_, _, _, pvs) = sys::volumes::read();
+            sys::volumes::pv_create_plan(&arg(1), &sys::volumes::device_use(&arg(1)), &pvs)
+        }
+        ("pv", Some("remove")) => match sys::volumes::read().3.iter().find(|p| p.name == arg(1)) {
+            Some(p) => sys::volumes::pv_remove_plan(p),
+            None => Err(format!("{} isn't a physical volume", util::sanitize(&arg(1)))),
+        },
+        ("vg", Some("add")) => {
+            let (vgs, _, _, pvs) = sys::volumes::read();
+            sys::volumes::vg_create_plan(&arg(1), rest.get(2..).unwrap_or(&[]), &pvs, &vgs)
+        }
+        ("vg", Some("extend")) => {
+            let (vgs, _, _, pvs) = sys::volumes::read();
+            if !vgs.iter().any(|g| g.name == arg(1)) {
+                return fail(format!("no volume group {}", util::sanitize(&arg(1))));
+            }
+            sys::volumes::vg_extend_plan(&arg(1), &arg(2), &pvs)
+        }
+        ("vg", Some("remove")) => {
+            let (vgs, _, _, pvs) = sys::volumes::read();
+            match vgs.iter().find(|g| g.name == arg(1)) {
+                Some(g) => sys::volumes::vg_remove_plan(g, &pvs),
+                None => Err(format!("no volume group {}", util::sanitize(&arg(1)))),
+            }
+        }
+        ("lv", Some("add")) => {
+            let (vgs, lvs, _, _) = sys::volumes::read();
+            match vgs.iter().find(|g| g.name == arg(1)) {
+                None => Err(format!("no volume group {}", util::sanitize(&arg(1)))),
+                Some(vg) => {
+                    let size = match arg(3).as_str() {
+                        "" | "all" => Ok(None),
+                        x => sys::volumes::parse_size(x).map(Some).ok_or_else(|| "usage: ctrlpanel lv add VG NAME [SIZE|all]  (SIZE such as 500M or 2G)".to_string()),
+                    };
+                    size.and_then(|size| sys::volumes::lv_create_plan(vg, &arg(2), size, &lvs))
+                }
+            }
+        }
+        ("lv", Some("remove")) => {
+            let (_, lvs, _, _) = sys::volumes::read();
+            let want = arg(1);
+            return match lvs.iter().find(|l| format!("{}/{}", l.vg, l.name) == want) {
+                // one-way: the panel's typed confirmation, unless --yes
+                Some(lv) => match sys::volumes::lv_remove_plan(lv) {
+                    Ok(p) => apply_typed(&Engine::new(fsys::Root::default(), o.dry), &p, o, &lv.name),
+                    Err(e) => fail(e),
+                },
+                None => fail(format!("no logical volume {} (give it as VG/LV)", util::sanitize(&want))),
+            };
+        }
         ("lv", Some("grow")) => {
             let (vgs, lvs, _, _) = sys::volumes::read();
             let want = arg(1);
             match (lvs.iter().find(|l| format!("{}/{}", l.vg, l.name) == want), sys::volumes::parse_size(&arg(2))) {
                 (Some(lv), Some(add)) => match vgs.iter().find(|g| g.name == lv.vg) {
-                    Some(vg) => sys::volumes::grow_plan(lv, vg, add),
+                    Some(vg) => sys::volumes::grow_plan(lv, vg, add, &sys::volumes::fs_on(lv)),
                     None => Err(format!("volume group {} wasn't found", lv.vg)),
                 },
                 (None, _) => Err(format!("no logical volume {} (give it as VG/LV)", util::sanitize(&want))),
