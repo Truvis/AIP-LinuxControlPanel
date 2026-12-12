@@ -87,6 +87,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `sshkey fix USER` | Fix the owner and permissions of `~/.ssh` and the keys file | `--yes`, `--dry-run` | yes |
 | `ca trust FILE`, `ca untrust FILE` | Add a CA certificate to the system trust store, or remove one added there | `--yes`, `--dry-run` | yes |
 | `mac` | SELinux or AppArmor: mode, booleans or profiles | `--json` | no |
+| `mac summary` | SELinux or AppArmor in words: the mode now and at boot, the policy, booleans on and changed from the policy (or set without -P), the changes made with semanage, AppArmor's profiles by mode and the processes they confine; then today's denials, grouped, each with why (audit2why) and the narrowest fix: a port or file label for the services whose types are known, then the boolean | `--json` | to read the denials and semanage |
 | `mac bool NAME on\|off` | Set an SELinux boolean, now and at boot | `--yes`, `--dry-run` | yes |
 | `mac mode enforcing\|permissive` | The SELinux mode, now and at boot | `--yes`, `--dry-run` | yes |
 | `mac profile NAME complain\|enforce\|disable\|enable\|remove\|edit\|local` | An AppArmor profile's mode; disable or enable it; remove one ctrlpanel created; edit it or its `local/` overrides (checked, then loaded) | `--yes`, `--dry-run` | yes |

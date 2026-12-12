@@ -970,6 +970,12 @@ the trust store's directory).
 .BR mac " [" \-\-json ]
 SELinux or AppArmor: the mode, and the booleans or profiles.
 .TP
+.BR "mac summary" " [" \-\-json ]
+SELinux or AppArmor in words: the mode now and at boot, the policy, the booleans changed from
+the policy or set without \-P, the changes made with semanage, AppArmor's profiles by mode and
+the processes they confine. Then today's denials, grouped, each with why (audit2why) and the
+narrowest fix: a port or file label where the service's type is known, then the boolean.
+.TP
 .BR "mac bool" " \fINAME\fP " on | off
 Set an SELinux boolean, now and at boot.
 .TP

@@ -158,7 +158,7 @@ _ctrlpanel() {
                 ;;
             mac)
                 if ((n == 1)); then
-                    cand=(bool mode profile new-profile port fcontext permissive module lsm)
+                    cand=(summary bool mode profile new-profile port fcontext permissive module lsm)
                 elif ((n == 2)) && [[ $sub == mode ]]; then
                     cand=(enforcing permissive)
                 elif ((n == 2)) && [[ $sub == port || $sub == permissive ]]; then

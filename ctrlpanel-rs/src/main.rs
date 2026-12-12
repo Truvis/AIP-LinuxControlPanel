@@ -395,6 +395,7 @@ USAGE
   ctrlpanel sshkey fix USER                   fix the owner and permissions of ~/.ssh and the keys file
   ctrlpanel ca trust|untrust FILE             add a CA certificate to the system trust store, or remove one
   ctrlpanel mac [--json]                      SELinux or AppArmor: mode, booleans or profiles
+  ctrlpanel mac summary [--json]              SELinux or AppArmor in words: mode, changes, today's denials and their fixes
   ctrlpanel mac bool NAME on|off              set an SELinux boolean (now and at boot)
   ctrlpanel mac mode enforcing|permissive     SELinux mode, now and at boot
   ctrlpanel mac profile NAME complain|enforce|disable|enable|remove|edit|local
@@ -3506,6 +3507,40 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 println!("{} {}{}", m.kind, m.mode, if m.boot_mode.is_empty() { String::new() } else { format!(" (at boot: {})", m.boot_mode) });
                 for r in &m.rules {
                     println!("  {:<40} {}", r.name, r.state);
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ("mac", Some("summary")) => {
+            let m = sys::mac::read();
+            let s = sys::macsum::read(&m);
+            if o.json {
+                let tone = |t: sys::controls::Tone| format!("{t:?}").to_lowercase();
+                let lines: Vec<serde_json::Value> = s.lines.iter().map(|(t, l, v)| serde_json::json!({"tone": tone(*t), "label": l, "text": v})).collect();
+                let denials: Vec<serde_json::Value> = s
+                    .denials
+                    .iter()
+                    .map(|d| serde_json::json!({"program": d.who, "refused": d.what, "times": d.count, "last": d.last, "logged_only": d.allowed, "why": d.cause, "fix": d.fix, "booleans": d.booleans, "records": d.raw}))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"kind": m.kind, "summary": lines, "denials": denials, "local_changes": s.local})).unwrap_or_default());
+            } else if m.kind.is_empty() {
+                println!("neither SELinux nor AppArmor is active");
+            } else {
+                for (t, l, v) in &s.lines {
+                    let c = match t {
+                        sys::controls::Tone::Good => "32",
+                        sys::controls::Tone::Note => "0",
+                        sys::controls::Tone::Warn => "33",
+                        sys::controls::Tone::Bad => "31",
+                    };
+                    println!("{} {}", paint(&format!("{l:<13}"), "2"), paint(v, c));
+                }
+                for d in &s.denials {
+                    println!("\n{} {} x{}{}", paint(&d.who, "1"), d.what, d.count, if d.allowed { paint(" (logged only)", "33") } else { String::new() });
+                    if !d.cause.is_empty() {
+                        println!("  why: {}", d.cause);
+                    }
+                    println!("  fix: {}", paint(&d.fix, "32"));
                 }
             }
             return ExitCode::SUCCESS;

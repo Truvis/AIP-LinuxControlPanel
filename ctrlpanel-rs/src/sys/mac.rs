@@ -242,8 +242,33 @@ pub fn boolean_plan(name: &str, on: bool) -> Result<Plan, String> {
     Ok(p)
 }
 
+/// aa-complain, aa-enforce and aa-disable come in apparmor-utils on Debian and Ubuntu (not
+/// installed on a Debian 12 cloud image: found in a VM) and with apparmor on Arch: when they are
+/// missing, a plan that uses them installs them first (removed again by a rollback).
+fn with_aa_utils(mut p: Plan, have: bool, family: crate::distro::Family) -> Result<Plan, String> {
+    if have {
+        return Ok(p);
+    }
+    let pkg = if family == crate::distro::Family::Arch { "apparmor" } else { "apparmor-utils" };
+    let inst = crate::sys::packages::install_argv(family, &[pkg]).ok_or("aa-complain isn't installed (apparmor-utils) and no supported package manager was found")?;
+    let rm = crate::sys::packages::remove_argv(family, &[pkg]);
+    p.steps.insert(0, Step::Run { argv: inst, undo: rm });
+    p.notes.push(format!("{pkg} is installed first: aa-complain, aa-enforce and aa-disable come with it"));
+    Ok(p)
+}
+
+/// Whether the aa-* tools are here, and the family to install them with.
+fn aa_utils() -> (bool, crate::distro::Family) {
+    (crate::util::which("aa-complain"), crate::distro::detect().family)
+}
+
 /// The plan that puts AppArmor profile `r` in complain (logs, allows) or enforce mode.
 pub fn profile_plan(r: &Rule, enforce: bool) -> Result<Plan, String> {
+    let (have, fam) = aa_utils();
+    with_aa_utils(profile_plan_for(r, enforce)?, have, fam)
+}
+
+fn profile_plan_for(r: &Rule, enforce: bool) -> Result<Plan, String> {
     if r.file.is_empty() {
         return Err(format!("{}: no file in /etc/apparmor.d defines it (a profile loaded by a program, such as a snap's, is managed by that program)", r.name));
     }
@@ -592,6 +617,12 @@ pub fn declared_name(text: &str) -> Option<String> {
     })
 }
 
+/// The plan that disables a profile (aa-disable) or enables a disabled one (aa-enforce).
+pub fn disable_plan(r: &Rule, disable: bool) -> Result<Plan, String> {
+    let (have, fam) = aa_utils();
+    with_aa_utils(disable_plan_for(r, disable)?, have, fam)
+}
+
 /// Profiles disabled through /etc/apparmor.d/disable (aa-disable links the profile's file
 /// there, which keeps it from loading at boot): each (profile file, its text) as a rule named
 /// by the profile it declares.
@@ -614,7 +645,7 @@ pub fn local_override(file: &str, text: &str) -> Option<String> {
 
 /// Disable profile `r` (unloaded, and kept from loading at boot), undone by putting it back in
 /// the mode it had; or enable a disabled one in enforce mode.
-pub fn disable_plan(r: &Rule, disable: bool) -> Result<Plan, String> {
+fn disable_plan_for(r: &Rule, disable: bool) -> Result<Plan, String> {
     if r.file.is_empty() {
         return Err(format!("{}: no file in /etc/apparmor.d defines it (a profile loaded by a program, such as a snap's, is managed by that program)", r.name));
     }
@@ -803,8 +834,12 @@ mod tests {
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "setsebool -P httpd_can_network_connect on" && u.join(" ") == "setsebool -P httpd_can_network_connect off"));
         assert!(boolean_plan("x; rm", true).is_err());
         let r = Rule { name: "/usr/sbin/cupsd".into(), state: "enforce".into(), file: "/etc/apparmor.d/usr.sbin.cupsd".into() };
-        assert!(matches!(&profile_plan(&r, false).unwrap().steps[0], Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd"));
-        assert!(profile_plan(&Rule { file: String::new(), ..r }, false).is_err());
+        assert!(matches!(&profile_plan_for(&r, false).unwrap().steps[0], Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd"));
+        assert!(profile_plan_for(&Rule { file: String::new(), ..r.clone() }, false).is_err());
+        // Debian 12's cloud image has no aa-complain: apparmor-utils comes first, and goes on a rollback
+        let p = with_aa_utils(profile_plan_for(&r, false).unwrap(), false, crate::distro::Family::Debian).unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "apt-get -y install apparmor-utils" && u.iter().any(|w| w == "apparmor-utils")), "{:?}", p.steps[0]);
+        assert_eq!(with_aa_utils(profile_plan_for(&r, false).unwrap(), true, crate::distro::Family::Debian).unwrap().steps.len(), 1);
         let m = mode_plan("Enforcing", "SELINUX=enforcing\n", "permissive").unwrap();
         assert!(matches!(&m.steps[0], Step::Run { argv, .. } if argv.join(" ") == "setenforce 0"));
         assert!(mode_plan("Enforcing", "", "disabled").is_err());
@@ -878,7 +913,7 @@ mod tests {
     #[test]
     fn apparmor_changes() {
         let r = Rule { name: "/usr/bin/man".into(), state: "complain".into(), file: "/etc/apparmor.d/usr.bin.man".into() };
-        let d = disable_plan(&r, true).unwrap();
+        let d = disable_plan_for(&r, true).unwrap();
         assert!(matches!(&d.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "aa-disable /etc/apparmor.d/usr.bin.man" && u.join(" ") == "aa-complain /etc/apparmor.d/usr.bin.man"));
         // Debian 12's tcpdump profile, disabled (aa-disable's link in disable/), and man's
         let off = disabled_profiles(&[
@@ -893,8 +928,8 @@ mod tests {
         assert_eq!(local_override("/etc/apparmor.d/usr.bin.tcpdump", "  #include <local/usr.bin.tcpdump>\n").as_deref(), Some("/etc/apparmor.d/local/usr.bin.tcpdump"));
         assert_eq!(local_override("/etc/apparmor.d/x", "  include if exists <local/x>\n").as_deref(), Some("/etc/apparmor.d/local/x"));
         assert_eq!(local_override("/etc/apparmor.d/x", "  # see local/README\n"), None);
-        assert!(matches!(&disable_plan(&off[0], false).unwrap().steps[0], Step::Run { argv, undo: Some(u) } if argv[0] == "aa-enforce" && u[0] == "aa-disable"));
-        assert!(disable_plan(&off[0], true).unwrap_err().contains("already"));
+        assert!(matches!(&disable_plan_for(&off[0], false).unwrap().steps[0], Step::Run { argv, undo: Some(u) } if argv[0] == "aa-enforce" && u[0] == "aa-disable"));
+        assert!(disable_plan_for(&off[0], true).unwrap_err().contains("already"));
         let p = new_profile_plan("myapp", "/usr/local/bin/myapp", true, false, true).unwrap();
         assert!(matches!(&p.steps[0], Step::Write { path, content, .. } if path == "/etc/apparmor.d/ctrlpanel.myapp" && content.contains("abi <abi/3.0>,") && content.contains("profile myapp /usr/local/bin/myapp flags=(complain) {")));
         assert_eq!(p.steps[1], Step::Check { argv: vec!["apparmor_parser".into(), "-Q".into(), "-K".into(), "/etc/apparmor.d/ctrlpanel.myapp".into()] });
