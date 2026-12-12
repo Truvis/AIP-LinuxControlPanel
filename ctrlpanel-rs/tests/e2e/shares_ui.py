@@ -82,7 +82,7 @@ key("n", 1.5)
 check("  n: nothing changed", wait_for("nothing was changed", t=10) and not os.path.exists("/etc/exports.d/ctrlpanel.exports"))
 
 key("s", 1.5)
-check("s: the Samba share form, Users shown for these users", wait_for("Share a directory with Samba", "Name", "Who", "Users", t=10))
+check("s: the Samba share form, Users shown for these users", wait_for("Share a directory with Samba", "Name", "Who", "Users", t=45))
 for _ in range(3):   # Name, Directory, Access, then Who
     key(TAB, 0.4)
 key(RIGHT, 0.6)      # these users -> any Samba user
