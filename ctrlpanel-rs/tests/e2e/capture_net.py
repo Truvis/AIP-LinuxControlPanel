@@ -20,7 +20,8 @@ OUT = "/work/shots-net"
 BIN = "/work/ctrlpanel"
 DOWN, ENTER, ESC, BACKTAB = "\x1b[B", "\r", "\x1b", "\x1b[Z"
 # the environment of a 256-colour, truecolor terminal with a UTF-8 locale
-ENV = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8")
+# the Night theme whatever an earlier capture left saved (capture.py ends on Day)
+ENV = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
 
 os.makedirs(OUT, exist_ok=True)
 # ctrlpanel on a new pseudo-terminal (the parent gets the master end, fd), sized on the master:
