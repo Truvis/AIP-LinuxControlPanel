@@ -81,6 +81,10 @@ pub enum Ctl {
     Pacman { section: &'static str, include: &'static str, before: &'static [&'static str], needs: &'static [&'static str] },
     /// Shown, not changed by ctrlpanel (the reason is in `warn`).
     Info,
+    /// An end-of-life CentOS (7, Stream 8) pointed at vault.centos.org, where its mirrors'
+    /// content moved: the dead mirrorlist lines are commented out and a baseurl on the vault
+    /// put in their place, each changed line keeping the original in a comment above it.
+    Vault,
     /// A third-party repository.
     Third(&'static Third),
 }
@@ -232,6 +236,162 @@ fn after_el8(e: &Env) -> bool {
     e.major != "8"
 }
 
+/// Release 7 (CentOS 7).
+fn el7(e: &Env) -> bool {
+    e.major == "7"
+}
+
+/// Releases 9 and later.
+fn el9_up(e: &Env) -> bool {
+    e.major.parse::<u32>().is_ok_and(|m| m >= 9)
+}
+
+/// Releases 8 and later (EPEL and the vendors' el8+ trees).
+fn el8_up(e: &Env) -> bool {
+    e.major.parse::<u32>().is_ok_and(|m| m >= 8)
+}
+
+/// Release 9 only (EPEL Next: there is none for 10).
+fn el9(e: &Env) -> bool {
+    e.major == "9"
+}
+
+/// The end-of-life CentOS releases: 7 and Stream 8.
+fn centos_eol(e: &Env) -> bool {
+    e.id == "centos" && matches!(e.major.as_str(), "7" | "8")
+}
+
+/// Where the content of CentOS 7 and CentOS Stream 8 went when they reached their end of life:
+/// vault.centos.org keeps the last tree (7.9.2009, 8-stream; each path checked to answer).
+pub fn vault_base(major: &str) -> Option<&'static str> {
+    match major {
+        "7" => Some("https://vault.centos.org/7.9.2009/"),
+        "8" => Some("https://vault.centos.org/8-stream/"),
+        _ => None,
+    }
+}
+
+/// The marker above a line the vault change replaced, holding the original.
+const WAS: &str = "#ctrlpanel-was: ";
+
+/// A CentOS 7 or Stream 8 .repo file pointed at the vault: a mirrorlist on mirrorlist.centos.org
+/// is commented out, a baseurl (or the commented one the file offers) on mirror.centos.org is
+/// moved to the vault, and a section with only a mirrorlist gets the vault path its `repo=`
+/// names. Each changed or added line follows a `#ctrlpanel-was:` line with what was there, so
+/// `unvault` puts the file back. Returns the text and how many sections changed.
+pub fn vault_rewrite(text: &str, major: &str) -> (String, usize) {
+    let Some(vault) = vault_base(major) else { return (text.to_string(), 0) };
+    let mirror = |u: &str| -> Option<String> {
+        let rest = u.strip_prefix("http://mirror.centos.org/").or_else(|| u.strip_prefix("https://mirror.centos.org/"))?;
+        // 7: centos/$releasever/os/$basearch/; 8: $contentdir/$stream/BaseOS/$basearch/os/; any
+        // other tree (CentOS 7's kernels in altarch/7/kernel/) keeps its path on the vault
+        match rest.strip_prefix("centos/$releasever/").or_else(|| rest.strip_prefix("$contentdir/$stream/")).or_else(|| rest.strip_prefix("centos/$stream/")) {
+            Some(r) => Some(format!("{vault}{r}")),
+            None => Some(format!("https://vault.centos.org/{rest}")),
+        }
+    };
+    // the vault path a mirrorlist's repo= stands for, when the section has no baseurl to move
+    let from_list = |u: &str| -> Option<String> {
+        let repo = u.split(['?', '&']).find_map(|p| p.strip_prefix("repo="))?;
+        Some(match (major, repo) {
+            ("7", r) => format!("{vault}{r}/$basearch/"),
+            ("8", "extras-extras-common") => format!("{vault}extras/$basearch/extras-common/"),
+            ("8", r) => format!("{vault}{r}/$basearch/os/"),
+            _ => return None,
+        })
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut changed = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        // a section: its lines up to the next header
+        let start = i;
+        i += 1;
+        while i < lines.len() && !lines[i].trim_start().starts_with('[') {
+            i += 1;
+        }
+        let sec = &lines[start..i];
+        let list = sec.iter().find_map(|l| l.trim().strip_prefix("mirrorlist=").filter(|u| u.contains("mirrorlist.centos.org")));
+        let has_base = sec.iter().any(|l| mirror(l.trim().trim_start_matches('#').trim_start().strip_prefix("baseurl=").unwrap_or("")).is_some());
+        let mut touched = false;
+        for l in sec {
+            let t = l.trim();
+            if list.is_some() && t.strip_prefix("mirrorlist=").is_some_and(|u| u.contains("mirrorlist.centos.org")) {
+                out.push(format!("{WAS}{l}"));
+                if !has_base {
+                    // the vault path in the mirrorlist's place
+                    if let Some(u) = list.and_then(from_list) {
+                        out.push(format!("baseurl={u}"));
+                    }
+                } else {
+                    out.push(String::new());
+                }
+                touched = true;
+                continue;
+            }
+            if let Some(u) = t.trim_start_matches('#').trim_start().strip_prefix("baseurl=").and_then(mirror) {
+                out.push(format!("{WAS}{l}"));
+                out.push(format!("baseurl={u}"));
+                touched = true;
+                continue;
+            }
+            out.push(l.to_string());
+        }
+        if touched {
+            changed += 1;
+        }
+    }
+    // a blank line stood in for a commented mirrorlist: take those out again
+    let mut text: String = out.iter().fold(String::new(), |mut acc, l| {
+        if !(l.is_empty() && acc.lines().last().is_some_and(|p| p.starts_with(WAS) && p.contains("mirrorlist="))) {
+            acc.push_str(l);
+            acc.push('\n');
+        }
+        acc
+    });
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    (text, changed)
+}
+
+/// A file `vault_rewrite` changed, put back: each `#ctrlpanel-was:` line's original returns in
+/// place of the line after it (the mirrorlist lines had none after them).
+pub fn unvault(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut n = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(orig) = lines[i].strip_prefix(WAS) {
+            out.push(orig);
+            n += 1;
+            // the line it stood for: a baseurl we wrote (a mirrorlist had none)
+            if lines.get(i + 1).is_some_and(|l| l.starts_with("baseurl=https://vault.centos.org/")) {
+                i += 1;
+            }
+        } else {
+            out.push(lines[i]);
+        }
+        i += 1;
+    }
+    (out.join("\n") + "\n", n)
+}
+
+/// The .repo files the vault change concerns: those that point at CentOS's mirrors or, once
+/// changed, at the vault.
+fn vault_files(ctx: &Ctx) -> Vec<(String, String)> {
+    let mut names: Vec<String> = ctx.list("/etc/yum.repos.d").into_iter().filter(|n| n.ends_with(".repo")).collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|n| format!("/etc/yum.repos.d/{n}"))
+        .filter_map(|p| ctx.file(&p).map(|t| (p, t)))
+        .filter(|(_, t)| t.contains("mirrorlist.centos.org") || t.contains("mirror.centos.org") || t.contains(WAS))
+        .collect()
+}
+
 /// The apt entries the package manager reads, with whether each file is deb822.
 fn apt_files(ctx: &Ctx) -> Vec<(String, String, bool)> {
     let mut v = Vec::new();
@@ -374,6 +534,16 @@ fn override_sets_enabled(text: &str, id: &str) -> bool {
 pub fn state(ctx: &Ctx, e: &Env, k: &Known) -> State {
     match k.ctl {
         Ctl::Info => State::Shown,
+        Ctl::Vault => {
+            let files = vault_files(ctx);
+            if files.is_empty() {
+                State::Unavailable("no CentOS .repo file points at mirror.centos.org or the vault".into())
+            } else if files.iter().all(|(_, t)| !t.lines().any(|l| l.trim_start().starts_with("mirrorlist=") && l.contains("mirrorlist.centos.org"))) && files.iter().any(|(_, t)| t.contains(WAS)) {
+                State::On
+            } else {
+                State::Off
+            }
+        }
         Ctl::AptComponent(c) => {
             // by suite: on for a suite when any of its entries has it (a component can have a line of its own)
             let foreign = foreign_uris(ctx);
@@ -543,6 +713,23 @@ pub fn set_series_plan(ctx: &Ctx, id: &str, on: bool, series: Option<&str>, fetc
     let mut plan = Plan::new(format!("{verb} {title}"), "packages");
     match k.ctl {
         Ctl::Info => unreachable!("handled above"),
+        Ctl::Vault => {
+            for (path, text) in vault_files(ctx) {
+                let (new, n) = if on { vault_rewrite(&text, &e.major) } else { unvault(&text) };
+                if n > 0 {
+                    plan.steps.push(Step::Write { mode: mode_of(ctx, &path), path, content: new });
+                }
+            }
+            if plan.steps.is_empty() {
+                return Err("no CentOS .repo file to change".into());
+            }
+            if on {
+                // the vault answers before the change is kept (CentOS 7 has yum, Stream 8 dnf)
+                let pm = if e.major == "7" { "yum" } else { "dnf" };
+                plan.steps.push(Step::check(&[pm, "-q", "makecache"]));
+                plan.notes.push(format!("{} reached its end of life: the vault keeps its last packages, and no update or security fix comes any more. Move to a maintained release (CentOS Stream 9 or 10, RHEL, AlmaLinux, Rocky Linux)", if e.major == "7" { "CentOS 7 (June 30, 2024)" } else { "CentOS Stream 8 (May 31, 2024)" }));
+            }
+        }
         Ctl::AptComponent(c) => {
             let foreign = foreign_uris(ctx);
             for (path, text, deb822) in apt_files(ctx) {
@@ -820,9 +1007,45 @@ fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Pla
         }
     }
     match &t.how {
-        How::Package { pkg } if on => plan.steps.push(Step::run_undo(&["dnf", "-y", "install", pkg], &["dnf", "-y", "remove", pkg])),
+        How::Package { pkg } if on => {
+            // a prerequisite's package (epel-release before EPEL Next's) goes in the same
+            // transaction, as EPEL's instructions have it (dnf install epel-release
+            // epel-next-release): resolved before the prerequisite's repository is on, both come
+            // from the distribution. Installed after it, dnf would take the newer build from
+            // EPEL itself and import EPEL's key, which a rollback can't take back.
+            let joined = match plan.steps.last_mut() {
+                Some(Step::Run { argv, undo: Some(u) }) if argv.len() > 3 && argv[..3] == ["dnf", "-y", "install"] && u.len() > 3 && u[..3] == ["dnf", "-y", "remove"] => {
+                    argv.push(pkg.to_string());
+                    u.push(pkg.to_string());
+                    true
+                }
+                _ => false,
+            };
+            if !joined {
+                plan.steps.push(Step::run_undo(&["dnf", "-y", "install", pkg], &["dnf", "-y", "remove", pkg]));
+            }
+        }
         How::Package { pkg } => {
-            plan.steps.push(Step::run_undo(&["dnf", "-y", "remove", pkg], &["dnf", "-y", "install", pkg]));
+            // a rollback puts back the build that was removed (its name-version-release.arch),
+            // not whatever is newest by then: with EPEL on, that would be EPEL's own build of
+            // epel-next-release, and installing it imports EPEL's key
+            let q = ctx.cmd(&["rpm", "-q", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}", pkg]);
+            let back = q.out.trim().to_string();
+            let back = if q.ok() && back.starts_with(pkg) && !back.contains(char::is_whitespace) { back } else { pkg.to_string() };
+            plan.steps.push(Step::run_undo(&["dnf", "-y", "remove", pkg], &["dnf", "-y", "install", &back]));
+            // the keys rpm imported from the key files the package brought (EPEL's, once a
+            // package from EPEL was installed) leave rpm's trust with it
+            // dnf removes what requires it too (epel-next-release requires epel-release on
+            // CentOS Stream 9): their files go in the same transaction
+            let mut pkgs = vec![pkg.to_string()];
+            pkgs.extend(ctx.cmd(&["rpm", "-q", "--whatrequires", pkg, "--qf", "%{NAME}\n"]).out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(' ')).map(String::from));
+            let mut owned: Vec<String> = Vec::new();
+            for p in &pkgs {
+                owned.extend(ctx.cmd(&["rpm", "-ql", p]).out.lines().map(str::trim).filter(|l| l.starts_with('/')).map(String::from));
+            }
+            let keys: Vec<&str> = owned.iter().map(String::as_str).filter(|f| f.starts_with("/etc/pki/rpm-gpg/")).collect();
+            let except: Vec<&str> = owned.iter().map(String::as_str).filter(|f| f.ends_with(".repo") || f.starts_with("/etc/pki/rpm-gpg/")).collect();
+            rpm_trust_out(ctx, e, k.name, &keys, &except, plan);
             plan.notes.push("packages already installed from it stay installed".into());
         }
         How::Keyed { fingerprints, published, setup } => {
@@ -878,34 +1101,44 @@ fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Pla
                     plan.notes.push(format!("resets the distribution's {m} module, turned off when it was added"));
                 }
                 // rpm trusts the keys dnf imported from it for every package: out too, unless
-                // another repository names them. First, so that a rollback has put the key file
-                // back before it imports the key again.
+                // another repository names them
                 if e.family == Family::Rhel {
-                    let vars = |x: &str| x.replace("$releasever_major", &e.major).replace("$releasever", &e.major).replace("$basearch", &e.arch).replace("$arch", &e.arch);
+                    let keys: Vec<&str> = s.keys.iter().map(|(_, p)| *p).collect();
                     let mut except: Vec<&str> = removing.clone();
-                    except.extend(s.keys.iter().map(|(_, p)| *p));
-                    if let Some(others) = crate::security::extra::rpm_named(ctx, &vars, &except) {
-                        let major = crate::security::extra::rpm_major(ctx);
-                        let mut first = Vec::new();
-                        for rk in crate::security::extra::rpm_keys(ctx) {
-                            let fprs: Vec<String> = crate::sys::pgp::certificates(rk.armored.as_bytes()).unwrap_or_default().into_iter().map(|c| c.fpr).collect();
-                            let from = s.keys.iter().map(|(_, p)| *p).find(|p| ctx.root.read(p).ok().and_then(|b| crate::sys::pgp::certificates(&b).ok()).is_some_and(|cs| cs.iter().any(|c| fprs.contains(&c.fpr))));
-                            if let Some(path) = from
-                                && !fprs.iter().any(|f| others.contains(f))
-                            {
-                                let del: Vec<&str> = if major >= 6 { vec!["rpmkeys", "--delete", &rk.version] } else { vec!["rpm", "-e", &rk.nvr] };
-                                first.push(Step::run_undo(&del, &["rpmkeys", "--import", path]));
-                                plan.notes.push(format!("takes {} ({}) out of rpm's trust too: rpm imported it for {}, and no other repository names it", rk.nvr, rk.summary, k.name));
-                            }
-                        }
-                        plan.steps.splice(0..0, first);
-                    }
+                    except.extend(keys.iter().copied());
+                    rpm_trust_out(ctx, e, k.name, &keys, &except, plan);
                 }
                 plan.notes.push("packages already installed from it stay installed".into());
             }
         }
     }
     Ok(())
+}
+
+/// Steps, put first in `plan`, that take out of rpm's trust the keys it imported from key files
+/// `keys` (rpm trusts an imported key for every package), unless a repository file other than
+/// `except` names them. First, so that a rollback has put the key file back (the files written
+/// again, or the package installed again) before it imports the key.
+fn rpm_trust_out(ctx: &Ctx, e: &Env, name: &str, keys: &[&str], except: &[&str], plan: &mut Plan) {
+    if keys.is_empty() {
+        return;
+    }
+    let vars = |x: &str| x.replace("$releasever_major", &e.major).replace("$releasever", &e.major).replace("$basearch", &e.arch).replace("$arch", &e.arch);
+    let Some(others) = crate::security::extra::rpm_named(ctx, &vars, except) else { return };
+    let major = crate::security::extra::rpm_major(ctx);
+    let mut first = Vec::new();
+    for rk in crate::security::extra::rpm_keys(ctx) {
+        let fprs: Vec<String> = crate::sys::pgp::certificates(rk.armored.as_bytes()).unwrap_or_default().into_iter().map(|c| c.fpr).collect();
+        let from = keys.iter().find(|p| ctx.root.read(p).ok().and_then(|b| crate::sys::pgp::certificates(&b).ok()).is_some_and(|cs| cs.iter().any(|c| fprs.contains(&c.fpr))));
+        if let Some(path) = from
+            && !fprs.iter().any(|f| others.contains(f))
+        {
+            let del: Vec<&str> = if major >= 6 { vec!["rpmkeys", "--delete", &rk.version] } else { vec!["rpm", "-e", &rk.nvr] };
+            first.push(Step::run_undo(&del, &["rpmkeys", "--import", path]));
+            plan.notes.push(format!("takes {} ({}) out of rpm's trust too: rpm imported it for {name}, and no other repository names it", rk.nvr, rk.summary));
+        }
+    }
+    plan.steps.splice(0..0, first);
 }
 
 /// A repository file other than `except` that names key file `key` (Signed-By=, signed-by=,
@@ -1077,6 +1310,7 @@ const FEDORA_REPOS: &str = "https://docs.fedoraproject.org/en-US/quick-docs/fedo
 const FEDORA_3RD: &str = "https://docs.fedoraproject.org/en-US/workstation-working-group/third-party-repos/";
 const ALMA_REPOS: &str = "https://wiki.almalinux.org/repos/AlmaLinux.html";
 const ROCKY_REPOS: &str = "https://docs.rockylinux.org/10/teams/rel_eng/repo/";
+const CENTOS_REPOS: &str = "https://gitlab.com/redhat/centos-stream/rpms/centos-stream-repos";
 const RHEL_REPOS: &str = "https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/package_manifest/repositories";
 
 /// Every repository the catalog knows, for every release.
@@ -1132,6 +1366,28 @@ pub static KNOWN: &[Known] = &[
     k("plus", "Plus", EL, Origin::Optional, "Patched replacements of core packages (a .plus suffix) and extra builds", "replaces packages from BaseOS and AppStream with changed versions", Ctl::Dnf("plus"), ROCKY_REPOS),
     k("security", "Security", &["rocky"], Origin::Optional, "Urgent security fixes ahead of the upstream ones, replaced by the official updates", "", Ctl::Dnf("security"), ROCKY_REPOS),
     k("devel", "Devel", &["rocky"], Origin::Optional, "The build root and i686 packages, unsupported", "Rocky: \"DO NOT LEAVE ENABLED\": turn it off again when done", Ctl::Dnf("devel"), ROCKY_REPOS),
+    // ---- CentOS Stream 9 and 10 (centos.repo, centos-addons.repo) and Stream 8 (a file per
+    // repository), as the centos-stream-repos package installs them, read on each release's
+    // image; CentOS 7's CentOS-Base.repo. 7 and Stream 8 are past their end of life: their
+    // mirrors are gone and the vault entry points them at vault.centos.org.
+    Known { required: true, only: el8_up, ..k("baseos", "BaseOS", &["centos"], Origin::Default, "The core operating system", "", Ctl::Dnf("baseos"), CENTOS_REPOS) },
+    Known { required: true, only: el8_up, ..k("appstream", "AppStream", &["centos"], Origin::Default, "Applications, language runtimes and databases", "", Ctl::Dnf("appstream"), CENTOS_REPOS) },
+    Known { only: el9_up, ..k("crb", "CRB (CodeReady Linux Builder)", &["centos"], Origin::Optional, "Libraries and tools for building software; many EPEL packages need it", "", Ctl::Dnf("crb"), CENTOS_REPOS) },
+    Known { only: el8, ..k("powertools", "PowerTools", &["centos"], Origin::Optional, "Libraries and tools for building software (CRB's name in Stream 8); many EPEL packages need it", "", Ctl::Dnf("powertools"), CENTOS_REPOS) },
+    Known { only: el8_up, ..k("extras-common", "Extras (common)", &["centos"], Origin::Default, "The CentOS SIGs' release packages (centos-release-ceph-*, -gluster*, -nfv-*, -kmods, -hyperscale, -openstack...) and epel-release", "", Ctl::Dnf("extras-common"), CENTOS_REPOS) },
+    Known { only: el8, ..k("extras", "Extras", &["centos"], Origin::Default, "Stream 8's extras repository", "", Ctl::Dnf("extras"), CENTOS_REPOS) },
+    Known { only: el9_up, ..k("highavailability", "HighAvailability", &["centos"], Origin::Optional, "Cluster failover (pacemaker, corosync)", "", Ctl::Dnf("highavailability"), CENTOS_REPOS) },
+    Known { only: el8, ..k("ha", "HighAvailability", &["centos"], Origin::Optional, "Cluster failover (pacemaker, corosync)", "", Ctl::Dnf("ha"), CENTOS_REPOS) },
+    Known { only: el8_up, ..k("nfv", "NFV", &["centos"], Origin::Optional, "Real-time for network functions virtualisation", "", Ctl::Dnf("nfv"), CENTOS_REPOS) },
+    Known { only: el8_up, ..k("rt", "RT", &["centos"], Origin::Optional, "The real-time kernel", "", Ctl::Dnf("rt"), CENTOS_REPOS) },
+    Known { only: el8_up, ..k("resilientstorage", "ResilientStorage", &["centos"], Origin::Optional, "Shared and clustered storage (GFS2)", "", Ctl::Dnf("resilientstorage"), CENTOS_REPOS) },
+    Known { required: true, only: el7, ..k("base", "Base", &["centos"], Origin::Default, "CentOS 7's packages as released (7.9.2009)", "", Ctl::Dnf("base"), CENTOS_REPOS) },
+    Known { only: el7, ..k("updates", "Updates", &["centos"], Origin::Default, "CentOS 7's updates, the last of them from June 2024", "", Ctl::Dnf("updates"), CENTOS_REPOS) },
+    Known { only: el7, ..k("extras", "Extras", &["centos"], Origin::Default, "Additional packages for CentOS 7", "", Ctl::Dnf("extras"), CENTOS_REPOS) },
+    Known { only: el7, ..k("centosplus", "CentOSPlus", &["centos"], Origin::Optional, "Replacements of base packages with extra features", "replaces packages from base and updates", Ctl::Dnf("centosplus"), CENTOS_REPOS) },
+    Known { only: centos_eol, ..k("vault", "vault.centos.org (end of life)", &["centos"], Origin::Optional, "Points the repositories at vault.centos.org, where the content of CentOS 7 and Stream 8 moved at their end of life: dnf and yum work again (no updates come any more)", "", Ctl::Vault, "https://vault.centos.org/") },
+    Known { only: el8_up, ..k("epel", "EPEL (Extra Packages for Enterprise Linux)", &["centos"], Origin::ThirdParty, "Fedora-built extra packages for RHEL's family, which never replace its own; from epel-release in extras-common", "needs CRB (PowerTools on Stream 8), which is turned on with it", Ctl::Third(&third("repo=epel-|/epel/", &["crb", "powertools"], How::Package { pkg: "epel-release" })), "https://docs.fedoraproject.org/en-US/epel/getting-started/") },
+    Known { only: el9, ..k("epel-next", "EPEL Next", &["centos"], Origin::ThirdParty, "EPEL packages rebuilt against CentOS Stream 9 where Stream is ahead of RHEL; from epel-next-release (there is none for Stream 10)", "", Ctl::Third(&third("repo=epel-next-", &["epel"], How::Package { pkg: "epel-next-release" })), "https://docs.fedoraproject.org/en-US/epel/epel-about-next/") },
     // ---- RHEL: subscription-manager owns the repositories (redhat.repo is rewritten)
     Known { required: true, ..k("baseos", "BaseOS", &["rhel"], Origin::Default, "The core operating system", "", Ctl::SubMan("rhel-{m}-for-{arch}-baseos-rpms"), RHEL_REPOS) },
     Known { required: true, ..k("appstream", "AppStream", &["rhel"], Origin::Default, "Applications, language runtimes and databases", "", Ctl::SubMan("rhel-{m}-for-{arch}-appstream-rpms"), RHEL_REPOS) },
@@ -1144,9 +1400,9 @@ pub static KNOWN: &[Known] = &[
     k("epel", "EPEL (Extra Packages for Enterprise Linux)", &["rhel"], Origin::ThirdParty, "Fedora-built extra packages for RHEL, which never replace its own", "needs CodeReady Linux Builder, which is turned on with it", Ctl::Third(&third("repo=epel-|/epel/", &["crb"], How::Keyed { fingerprints: &["94E2 79EB 8D8F 25B2 1810 ADF1 21EA 45AB 2F86 D6A1", "FF8A D134 4597 106E CE81 3B91 8A38 72BF 3228 467C", "7D8D 15CB FC4E 6268 8591 FB26 33D9 8517 E37E D158"], published: true, setup: v::epel_rhel })), "https://fedoraproject.org/security/"),
     k("rpmfusion-free", "RPM Fusion free", &["fedora"], Origin::ThirdParty, "Free software Fedora can't ship (patent-encumbered codecs and the like)", "", Ctl::Third(&third("rpmfusion.org/metalink?repo=free", &[], How::Keyed { fingerprints: &["E9A4 91A3 DE24 7814 E7E0 67EA E06F 8ECD D651 FF2E"], published: true, setup: v::rpmfusion_free })), "https://rpmfusion.org/keys"),
     k("rpmfusion-nonfree", "RPM Fusion nonfree", &["fedora"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware, Steam)", "", Ctl::Third(&third("rpmfusion.org/metalink?repo=nonfree", &[], How::Keyed { fingerprints: &["79BD B88F 9BBF 7391 0FD4 095B 6A2A F961 9484 3C65"], published: true, setup: v::rpmfusion_nonfree })), "https://rpmfusion.org/keys"),
-    k("rpmfusion-free", "RPM Fusion free", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Free software RHEL's family can't ship (patent-encumbered codecs and the like)", "needs EPEL, which is set up with it", Ctl::Third(&third("rpmfusion.org/metalink?repo=free", &["epel"], How::Keyed { fingerprints: &["8379 35CD 19E1 23AA 7F8A 8E69 979F 0C69 158B 3811", "EDC0 0FE7 418C 9DF7 EF49 91A4 7403 EA33 2964 58F3", "5FC4 AE73 FC2B 08B9 DFE7 EB99 0C84 89D8 DB85 DDD7"], published: true, setup: v::rpmfusion_free })), "https://rpmfusion.org/keys"),
-    k("rpmfusion-nonfree", "RPM Fusion nonfree", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware)", "needs EPEL, which is set up with it", Ctl::Third(&third("rpmfusion.org/metalink?repo=nonfree", &["epel"], How::Keyed { fingerprints: &["CF9F D59F 61D6 6121 46CD AC8E 14B6 792D BDDA 8475", "BB24 128A 4BB3 C335 2C0B 75A2 E417 4E6B AAB2 12EA", "06DE E60A C32C 1F08 1BD5 47DB F447 105D 1BC7 B804"], published: true, setup: v::rpmfusion_nonfree })), "https://rpmfusion.org/keys"),
-    k("elrepo", "ELRepo", &["almalinux", "rocky", "rhel"], Origin::ThirdParty, "Hardware drivers as kernel modules (storage, network, graphics) and newer kernels (kernel-lt, kernel-ml)", "", Ctl::Third(&third("elrepo.org", &[], How::Keyed { fingerprints: &["B8A7 5587 4DA2 40C9 DAC4 E715 5160 0989 EAA3 1D4A", "96C0 104F 6315 4731 1E0B B1AE 309B C305 BAAD AE52"], published: true, setup: v::elrepo })), "https://elrepo.org/wiki/doku.php?id=key"),
+    k("rpmfusion-free", "RPM Fusion free", &["almalinux", "rocky", "rhel", "centos"], Origin::ThirdParty, "Free software RHEL's family can't ship (patent-encumbered codecs and the like)", "needs EPEL, which is set up with it", Ctl::Third(&third("rpmfusion.org/metalink?repo=free", &["epel"], How::Keyed { fingerprints: &["8379 35CD 19E1 23AA 7F8A 8E69 979F 0C69 158B 3811", "EDC0 0FE7 418C 9DF7 EF49 91A4 7403 EA33 2964 58F3", "5FC4 AE73 FC2B 08B9 DFE7 EB99 0C84 89D8 DB85 DDD7"], published: true, setup: v::rpmfusion_free })), "https://rpmfusion.org/keys"),
+    k("rpmfusion-nonfree", "RPM Fusion nonfree", &["almalinux", "rocky", "rhel", "centos"], Origin::ThirdParty, "Redistributable software that isn't free (drivers, firmware)", "needs EPEL, which is set up with it", Ctl::Third(&third("rpmfusion.org/metalink?repo=nonfree", &["epel"], How::Keyed { fingerprints: &["CF9F D59F 61D6 6121 46CD AC8E 14B6 792D BDDA 8475", "BB24 128A 4BB3 C335 2C0B 75A2 E417 4E6B AAB2 12EA", "06DE E60A C32C 1F08 1BD5 47DB F447 105D 1BC7 B804"], published: true, setup: v::rpmfusion_nonfree })), "https://rpmfusion.org/keys"),
+    k("elrepo", "ELRepo", &["almalinux", "rocky", "rhel", "centos"], Origin::ThirdParty, "Hardware drivers as kernel modules (storage, network, graphics) and newer kernels (kernel-lt, kernel-ml)", "", Ctl::Third(&third("elrepo.org", &[], How::Keyed { fingerprints: &["B8A7 5587 4DA2 40C9 DAC4 E715 5160 0989 EAA3 1D4A", "96C0 104F 6315 4731 1E0B B1AE 309B C305 BAAD AE52"], published: true, setup: v::elrepo })), "https://elrepo.org/wiki/doku.php?id=key"),
     k("docker", "Docker CE", &["fedora", "rhel", "centos"], Origin::ThirdParty, "Docker Engine, its CLI, containerd and the buildx and compose plugins", "", Ctl::Third(&third("download.docker.com", &[], How::Keyed { fingerprints: &["060A 61C5 1B55 8A7F 742B 77AA C52F EB6B 621E 9F35"], published: true, setup: v::docker_rpm })), "https://docs.docker.com/engine/install/fedora/"),
     k("microsoft", "Microsoft packages", &["debian", "ubuntu", "fedora", "rhel", "almalinux", "rocky"], Origin::ThirdParty, "Microsoft's packages: .NET, PowerShell, SQL Server tools, Defender for Endpoint and more", "", Ctl::Third(&third("packages.microsoft.com/*/prod", &[], How::Keyed { fingerprints: &["BC52 8686 B50D 79E3 39D3 721C EB3E 94AD BE12 29CF", "AA86 F75E 427A 19DD 3334 6403 EE4D 7792 F748 182B"], published: true, setup: v::microsoft })), "https://learn.microsoft.com/en-us/linux/packages"),
     k("hashicorp", "HashiCorp", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Terraform, Vault, Consul, Nomad, Packer and HashiCorp's other tools", "", Ctl::Third(&third("releases.hashicorp.com", &[], How::Keyed { fingerprints: &["D55C 0D1A C78A 8D81 26CB 631C FC9C A96A CA02 6560"], published: true, setup: v::hashicorp })), "https://www.hashicorp.com/trust/security"),
@@ -1606,6 +1862,210 @@ pub fn apt_edit_skip(text: &str, deb822: bool, part: AptPart, add: bool, codenam
 mod tests {
     use super::*;
 
+    /// CentOS 7's CentOS-Base.repo and CentOS-CR.repo, and CentOS Stream 8's BaseOS,
+    /// Extras-common and HighAvailability files, as the images ship them.
+    const C7_BASE: &str = r#"# CentOS-Base.repo
+#
+# The mirror system uses the connecting IP address of the client and the
+# update status of each mirror to pick mirrors that are updated to and
+# geographically close to the client.  You should use this for CentOS updates
+# unless you are manually picking other mirrors.
+#
+# If the mirrorlist= does not work for you, as a fall back you can try the 
+# remarked out baseurl= line instead.
+#
+#
+
+[base]
+name=CentOS-$releasever - Base
+mirrorlist=http://mirrorlist.centos.org/?release=$releasever&arch=$basearch&repo=os&infra=$infra
+#baseurl=http://mirror.centos.org/centos/$releasever/os/$basearch/
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+
+#released updates 
+[updates]
+name=CentOS-$releasever - Updates
+mirrorlist=http://mirrorlist.centos.org/?release=$releasever&arch=$basearch&repo=updates&infra=$infra
+#baseurl=http://mirror.centos.org/centos/$releasever/updates/$basearch/
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+
+#additional packages that may be useful
+[extras]
+name=CentOS-$releasever - Extras
+mirrorlist=http://mirrorlist.centos.org/?release=$releasever&arch=$basearch&repo=extras&infra=$infra
+#baseurl=http://mirror.centos.org/centos/$releasever/extras/$basearch/
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+
+#additional packages that extend functionality of existing packages
+[centosplus]
+name=CentOS-$releasever - Plus
+mirrorlist=http://mirrorlist.centos.org/?release=$releasever&arch=$basearch&repo=centosplus&infra=$infra
+#baseurl=http://mirror.centos.org/centos/$releasever/centosplus/$basearch/
+gpgcheck=1
+enabled=0
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+
+"#;
+    const C7_CR: &str = r#"# CentOS-CR.repo
+#
+# The Continuous Release ( CR )  repository contains rpms that are due in the next
+# release for a specific CentOS Version ( eg. next release in CentOS-7 ); these rpms
+# are far less tested, with no integration checking or update path testing having
+# taken place. They are still built from the upstream sources, but might not map 
+# to an exact upstream distro release.
+#
+# These packages are made available soon after they are built, for people willing 
+# to test their environments, provide feedback on content for the next release, and
+# for people looking for early-access to next release content.
+#
+# The CR repo is shipped in a disabled state by default; its important that users 
+# understand the implications of turning this on. 
+#
+# NOTE: We do not use a mirrorlist for the CR repos, to ensure content is available
+#       to everyone as soon as possible, and not need to wait for the external
+#       mirror network to seed first. However, many local mirrors will carry CR repos
+#       and if desired you can use one of these local mirrors by editing the baseurl
+#       line in the repo config below.
+#
+
+[cr]
+name=CentOS-$releasever - cr
+baseurl=http://mirror.centos.org/centos/$releasever/cr/$basearch/
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+enabled=0
+"#;
+    const C8_BASEOS: &str = r#"# CentOS-Stream-BaseOS.repo
+#
+# The mirrorlist system uses the connecting IP address of the client and the
+# update status of each mirror to pick current mirrors that are geographically
+# close to the client.  You should use this for CentOS updates unless you are
+# manually picking other mirrors.
+#
+# If the mirrorlist does not work for you, you can try the commented out
+# baseurl line instead.
+
+[baseos]
+name=CentOS Stream $releasever - BaseOS
+mirrorlist=http://mirrorlist.centos.org/?release=$stream&arch=$basearch&repo=BaseOS&infra=$infra
+#baseurl=http://mirror.centos.org/$contentdir/$stream/BaseOS/$basearch/os/
+gpgcheck=1
+enabled=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial
+"#;
+    const C8_EXTRAS_COMMON: &str = r#"# CentOS-Stream-Extras-common.repo
+#
+# The mirrorlist system uses the connecting IP address of the client and the
+# update status of each mirror to pick current mirrors that are geographically
+# close to the client.  You should use this for CentOS updates unless you are
+# manually picking other mirrors.
+#
+# If the mirrorlist does not work for you, you can try the commented out
+# baseurl line instead.
+
+[extras-common]
+name=CentOS Stream $releasever - Extras common packages
+mirrorlist=http://mirrorlist.centos.org/?release=$stream&arch=$basearch&repo=extras-extras-common
+#baseurl=http://mirror.centos.org/$contentdir/$stream/extras/$basearch/extras-common/
+gpgcheck=1
+enabled=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-SIG-Extras
+
+"#;
+    const C8_HA: &str = r#"# CentOS-Stream-HighAvailability.repo
+#
+# The mirrorlist system uses the connecting IP address of the client and the
+# update status of each mirror to pick current mirrors that are geographically
+# close to the client.  You should use this for CentOS updates unless you are
+# manually picking other mirrors.
+#
+# If the mirrorlist does not work for you, you can try the commented out
+# baseurl line instead.
+
+[ha]
+name=CentOS Stream $releasever - HighAvailability
+mirrorlist=http://mirrorlist.centos.org/?release=$stream&arch=$basearch&repo=HighAvailability&infra=$infra
+#baseurl=http://mirror.centos.org/$contentdir/$stream/HighAvailability/$basearch/os/
+gpgcheck=1
+enabled=0
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial
+"#;
+
+    /// The vault rewrite: mirrorlists commented out, the offered baseurl moved to the vault (or,
+    /// without one, the path repo= names), every change undone exactly by unvault.
+    #[test]
+    fn centos_vault() {
+        let (t, n) = vault_rewrite(C7_BASE, "7");
+        assert_eq!(n, 4, "base, updates, extras, centosplus");
+        assert!(t.contains("baseurl=https://vault.centos.org/7.9.2009/os/$basearch/") && t.contains("baseurl=https://vault.centos.org/7.9.2009/updates/$basearch/"), "{t}");
+        assert!(!t.lines().any(|l| l.starts_with("mirrorlist=")), "no live mirrorlist is left");
+        assert!(t.contains("#ctrlpanel-was: mirrorlist=http://mirrorlist.centos.org/?release=$releasever&arch=$basearch&repo=os&infra=$infra"));
+        assert_eq!(unvault(&t).0, C7_BASE, "unvault puts the file back as it was");
+        // CR has an active baseurl on the old mirror
+        let (t, n) = vault_rewrite(C7_CR, "7");
+        assert_eq!(n, 1);
+        assert!(t.contains("baseurl=https://vault.centos.org/7.9.2009/cr/$basearch/"), "{t}");
+        assert_eq!(unvault(&t).0, C7_CR);
+        let (t, _) = vault_rewrite(C8_BASEOS, "8");
+        assert!(t.contains("baseurl=https://vault.centos.org/8-stream/BaseOS/$basearch/os/"), "{t}");
+        assert_eq!(unvault(&t).0, C8_BASEOS);
+        // extras-common has only a mirrorlist: its repo= gives the path
+        let (t, n) = vault_rewrite(C8_EXTRAS_COMMON, "8");
+        assert_eq!(n, 1);
+        assert!(t.contains("baseurl=https://vault.centos.org/8-stream/extras/$basearch/extras-common/"), "{t}");
+        assert_eq!(unvault(&t).0, C8_EXTRAS_COMMON);
+        let (t, _) = vault_rewrite(C8_HA, "8");
+        assert!(t.contains("baseurl=https://vault.centos.org/8-stream/HighAvailability/$basearch/os/"), "{t}");
+        assert_eq!(unvault(&t).0, C8_HA);
+        // CentOS 7's kernel repositories live in another tree, kept as it is on the vault
+        let kernel = "[centos-kernel]\nname=CentOS LTS Kernels for $basearch\nmirrorlist=http://mirrorlist.centos.org/?release=$releasever&arch=$basearch&repo=kernel&infra=$infra\n#baseurl=http://mirror.centos.org/altarch/7/kernel/$basearch/\nenabled=0\n";
+        let (t, _) = vault_rewrite(kernel, "7");
+        assert!(t.contains("baseurl=https://vault.centos.org/altarch/7/kernel/$basearch/") && !t.contains("7.9.2009/kernel"), "{t}");
+        assert_eq!(unvault(&t).0, kernel);
+        // a maintained release, or a file already on the vault, isn't touched
+        assert_eq!(vault_rewrite(C7_BASE, "9").1, 0);
+        let (t, _) = vault_rewrite(C7_BASE, "7");
+        assert_eq!(vault_rewrite(&t, "7").1, 0, "a second rewrite changes nothing");
+    }
+
+    /// What the catalog offers on each CentOS: Stream 9 and 10 their own repositories, EPEL
+    /// (and EPEL Next on 9 only), ELRepo and RPM Fusion; Stream 8 PowerTools and ha; 7 its
+    /// base, updates and extras; the end-of-life two the vault.
+    #[test]
+    fn centos_catalog() {
+        let ids = |major: &str| -> Vec<&str> {
+            let e = Env { id: "centos".into(), like: vec!["rhel".into(), "fedora".into()], version: major.into(), major: major.into(), codename: String::new(), family: Family::Rhel, arch: "x86_64".into(), series: String::new() };
+            KNOWN.iter().filter(|k| applies(k, &e)).map(|k| k.id).collect()
+        };
+        let s9 = ids("9");
+        for id in ["baseos", "appstream", "crb", "extras-common", "highavailability", "nfv", "rt", "resilientstorage", "epel", "epel-next", "elrepo", "rpmfusion-free", "rpmfusion-nonfree", "docker"] {
+            assert!(s9.contains(&id), "Stream 9 lacks {id}: {s9:?}");
+        }
+        assert!(!s9.contains(&"vault") && !s9.contains(&"powertools") && !s9.contains(&"ha"));
+        let s10 = ids("10");
+        assert!(s10.contains(&"epel") && s10.contains(&"crb") && !s10.contains(&"epel-next"), "{s10:?}");
+        let s8 = ids("8");
+        for id in ["baseos", "appstream", "powertools", "extras", "extras-common", "ha", "vault", "epel"] {
+            assert!(s8.contains(&id), "Stream 8 lacks {id}: {s8:?}");
+        }
+        assert!(!s8.contains(&"crb") && !s8.contains(&"highavailability"));
+        let c7 = ids("7");
+        for id in ["base", "updates", "extras", "centosplus", "vault"] {
+            assert!(c7.contains(&id), "CentOS 7 lacks {id}: {c7:?}");
+        }
+        assert!(!c7.contains(&"baseos") && !c7.contains(&"crb") && !c7.contains(&"epel"), "{c7:?}");
+        // every id once per release
+        for (m, v) in [("7", &c7), ("8", &s8), ("9", &s9), ("10", &s10)] {
+            let mut d = v.clone();
+            d.sort();
+            d.dedup();
+            assert_eq!(d.len(), v.len(), "an id twice on CentOS {m}: {v:?}");
+        }
+    }
+
     const PACMAN: &str = "[options]
 HoldPkg     = pacman glibc
 Architecture = auto
@@ -1778,6 +2238,29 @@ deb-src http://deb.debian.org/debian bookworm-updates main non-free-firmware
     }
 
     const RPMQA: &str = "rpm -qa --qf ii \t%{NAME}\t%{VERSION}-%{RELEASE}\n";
+
+    /// CentOS Stream 9: its own repositories from centos.repo; EPEL turns crb on first and
+    /// installs epel-release; EPEL Next installs epel-next-release in EPEL's transaction (both
+    /// from extras-common, before EPEL is on).
+    #[test]
+    fn centos_stream() {
+        let files = [
+            ("/etc/os-release", "NAME=\"CentOS Stream\"\nVERSION=\"9\"\nID=\"centos\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"9\"\n"),
+            ("/etc/yum.repos.d/centos.repo", "[baseos]\nname=CentOS Stream $releasever - BaseOS\nmetalink=https://mirrors.centos.org/metalink?repo=centos-baseos-$stream&arch=$basearch&protocol=https,http\nenabled=1\n\n[crb]\nname=CentOS Stream $releasever - CRB\nmetalink=https://mirrors.centos.org/metalink?repo=centos-crb-$stream&arch=$basearch&protocol=https,http\nenabled=0\n"),
+            ("/etc/yum.repos.d/centos-addons.repo", "[extras-common]\nname=CentOS Stream $releasever - Extras packages\nmetalink=https://mirrors.centos.org/metalink?repo=centos-extras-sig-extras-common-$stream&arch=$basearch&protocol=https,http\nenabled=1\n"),
+        ];
+        let ctx = system("centos9", Family::Rhel, &files, &[("uname -m", 0, "x86_64\n"), (RPMQA, 0, "")]);
+        let cat = catalog(&ctx);
+        let st = |id: &str| cat.iter().find(|(k, _, _)| k.id == id).map(|(_, s, _)| s.clone()).unwrap();
+        assert_eq!((st("baseos"), st("extras-common"), st("crb"), st("epel"), st("epel-next")), (State::On, State::On, State::Off, State::Off, State::Off));
+        assert!(set_plan(&ctx, "baseos", false, &no_fetch).unwrap_err().contains("needed by the system"));
+        let p = set_plan(&ctx, "epel", true, &no_fetch).unwrap();
+        assert!(written(&p, "/etc/yum.repos.d/centos.repo").is_some_and(|t| t.contains("[crb]\nname=CentOS Stream $releasever - CRB\nmetalink=https://mirrors.centos.org/metalink?repo=centos-crb-$stream&arch=$basearch&protocol=https,http\nenabled=1")), "crb first");
+        assert_eq!(p.steps.last(), Some(&Step::run_undo(&["dnf", "-y", "install", "epel-release"], &["dnf", "-y", "remove", "epel-release"])));
+        let p = set_plan(&ctx, "epel-next", true, &no_fetch).unwrap();
+        assert_eq!(p.steps.last(), Some(&Step::run_undo(&["dnf", "-y", "install", "epel-release", "epel-next-release"], &["dnf", "-y", "remove", "epel-release", "epel-next-release"])), "one transaction: {:?}", p.steps);
+        assert!(!cat.iter().any(|(k, _, _)| k.id == "vault"), "no vault on a maintained release");
+    }
 
     /// AlmaLinux 9: states from the .repo files; CRB on with the smallest edit; BaseOS can't be
     /// turned off; EPEL turns CRB on first, then installs the distribution's epel-release.

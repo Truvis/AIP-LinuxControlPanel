@@ -752,6 +752,7 @@ fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::Stat
         Ctl::SubMan(id) => format!("subscription-manager repos --enable/--disable ({id})"),
         Ctl::Pacman { section, .. } => format!("the [{section}] section of /etc/pacman.conf, commented in or out with its directives"),
         Ctl::Info => "ctrlpanel doesn't change it".into(),
+        Ctl::Vault => "the CentOS .repo files: each mirrorlist on mirrorlist.centos.org commented out and a baseurl on vault.centos.org in its place, the original kept in a #ctrlpanel-was: comment above it; then a makecache to see the vault answer".into(),
         Ctl::Third(t) => match &t.how {
             How::Package { pkg } => format!("the distribution's own signed {pkg} package"),
             How::Keyed { fingerprints, published, .. } => format!(

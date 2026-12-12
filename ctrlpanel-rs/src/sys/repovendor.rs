@@ -239,6 +239,11 @@ pub fn epel_rhel(e: &Env) -> Option<Setup> {
 
 /// ELRepo, exactly as its elrepo-release package defines it (http mirrors; every package is
 /// signature-checked). EL8 and EL9 also need the 2009 key for packages released before 2025.
+/// ELRepo's own elrepo-release package lists its mirrors over plain http, with a mirrorlist on
+/// http://mirrors.elrepo.org; elrepo.org and the three mirrors answer the same paths over https
+/// (checked for el8, el9 and el10), so they are written with https and the mirrorlist, which has
+/// no https, is left out: the metadata can't be changed on the way (the packages are signed
+/// either way).
 pub fn elrepo(e: &Env) -> Option<Setup> {
     let m = e.major.as_str();
     // el8 has no aarch64 tree
@@ -254,7 +259,7 @@ pub fn elrepo(e: &Env) -> Option<Setup> {
         _ => return None,
     };
     let repo = format!(
-        "### Name: ELRepo.org Community Enterprise Linux Repository for el{m}\n### URL: https://elrepo.org/\n\n[elrepo]\nname=ELRepo.org Community Enterprise Linux Repository - el{m}\nbaseurl=http://elrepo.org/linux/elrepo/el{m}/$basearch/\n\thttp://mirrors.coreix.net/elrepo/elrepo/el{m}/$basearch/\n\thttp://mirror.rackspace.com/elrepo/elrepo/el{m}/$basearch/\n\thttp://linux-mirrors.fnal.gov/linux/elrepo/elrepo/el{m}/$basearch/\nmirrorlist=http://mirrors.elrepo.org/mirrors-elrepo.el{m}\nenabled=1\ncountme=1\ngpgcheck=1\ngpgkey={gpgkey}\n"
+        "### Name: ELRepo.org Community Enterprise Linux Repository for el{m}\n### URL: https://elrepo.org/\n\n[elrepo]\nname=ELRepo.org Community Enterprise Linux Repository - el{m}\nbaseurl=https://elrepo.org/linux/elrepo/el{m}/$basearch/\n\thttps://mirrors.coreix.net/elrepo/elrepo/el{m}/$basearch/\n\thttps://mirror.rackspace.com/elrepo/elrepo/el{m}/$basearch/\n\thttps://linux-mirrors.fnal.gov/linux/elrepo/elrepo/el{m}/$basearch/\nenabled=1\ncountme=1\ngpgcheck=1\ngpgkey={gpgkey}\n"
     );
     Some(Setup { keys, files: vec![("/etc/yum.repos.d/elrepo.repo", repo)], ..Default::default() })
 }
