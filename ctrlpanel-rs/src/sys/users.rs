@@ -217,6 +217,20 @@ pub fn read_lastlog_file(path: &str, uids: &[(String, u32)]) -> Option<HashMap<S
     Some(out)
 }
 
+/// The last `max` bytes of a file of fixed-size records (where wtmp was never rotated, its newest
+/// logins are at its end), starting on a record's boundary.
+fn read_tail(path: &str, max: u64, rec: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let skip = len.saturating_sub(max);
+    let skip = skip + (rec as u64 - skip % rec as u64) % rec as u64;
+    f.seek(SeekFrom::Start(skip)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 /// /var/log/wtmp's login records (ut_type USER_PROCESS, 7): account -> its newest login.
 pub fn parse_wtmp(bytes: &[u8]) -> HashMap<String, i64> {
     let mut out: HashMap<String, i64> = HashMap::new();
@@ -277,7 +291,7 @@ pub fn last_login_times() -> Option<HashMap<String, i64>> {
             break;
         }
     }
-    if !history && let Ok(bytes) = std::fs::read("/var/log/wtmp") {
+    if !history && let Some(bytes) = read_tail("/var/log/wtmp", 64 << 20, UTMP_REC) {
         for (k, v) in parse_wtmp(&bytes) {
             let e = out.entry(k).or_insert(v);
             *e = (*e).max(v);
@@ -601,6 +615,16 @@ mod tests {
         let m = parse_wtmp(&w);
         assert_eq!((m.get("alice"), m.get("carol"), m.get("reboot")), (Some(&1_760_000_000), Some(&1_750_000_000), None));
         assert!(parse_wtmp(&w[..UTMP_REC - 1]).is_empty(), "a torn record is skipped");
+        // the tail of a long file: whole records, the newest ones
+        let dir2 = std::env::temp_dir().join(format!("cp-wtmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let wp = dir2.join("wtmp");
+        std::fs::write(&wp, &w).unwrap();
+        let tail = read_tail(wp.to_str().unwrap(), (UTMP_REC * 2 + 10) as u64, UTMP_REC).unwrap();
+        assert_eq!(tail.len(), UTMP_REC * 2, "two whole records");
+        assert_eq!(parse_wtmp(&tail).get("carol"), Some(&1_750_000_000));
+        assert_eq!(read_tail(wp.to_str().unwrap(), 1 << 20, UTMP_REC).unwrap().len(), w.len(), "a short file whole");
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// lastlog's table as Ubuntu 24.04 and AlmaLinux 9 print it, and last -F's history.
