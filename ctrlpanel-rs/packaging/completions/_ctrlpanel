@@ -175,6 +175,7 @@ _ctrlpanel() {
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
         'troubleshoot:what is wrong right now, worst first'
+        'controls:security controls: auditd, AppArmor, SELinux, fail2ban, AIDE'
         'scan:rootkit scan (deep: every PID and port, packages verified)'
         'modules:kernel modules: settings, problems, what could load'
         'completions:print a shell completion script'
@@ -317,6 +318,18 @@ _ctrlpanel() {
             _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces"))' && ret=0
+          fi
+          ;;
+        controls)
+          if (( CURRENT == 4 )); then
+            case $words[3] in
+              install) _values 'control' auditd apparmor fail2ban aide && ret=0 ;;
+              auditd) _values 'auditd' 'rules[the loaded rules]' 'files[the files in rules.d]' 'samples[the sample rule sets]' 'get-samples[bring the samples back where dpkg leaves them out]' 'add[add sample rule files]' 'stig[add the STIG set]' 'remove[remove a rules.d file]' && ret=0 ;;
+              fail2ban) _values 'fail2ban' 'jails[the jails]' 'on[turn a jail on]' 'off[turn a jail off]' 'unban[let an address in again]' && ret=0 ;;
+              aide) _values 'aide' 'rules[what it watches]' 'check[check now]' 'update[accept as the new baseline]' && ret=0 ;;
+            esac
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"every control and its state" install\:"install a control" auditd\:"audit rules and sample rule sets" fail2ban\:"jails and banned addresses" aide\:"file integrity database"))' && ret=0
           fi
           ;;
         troubleshoot)

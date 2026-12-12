@@ -125,6 +125,24 @@ USAGE
                                               /etc/default/sysstat on Debian and Ubuntu)
   ctrlpanel troubleshoot history every MIN    a sample every MIN minutes: 1 2 5 10 15 20 30 60
   ctrlpanel troubleshoot history keep DAYS    keep DAYS days (sysstat's HISTORY)
+  ctrlpanel controls [--json]                 security controls: auditd, AppArmor, SELinux, fail2ban and
+                                              AIDE, each installed or not, its state and its rules
+  ctrlpanel controls install TOOL             install one: auditd, apparmor, fail2ban, aide
+  ctrlpanel controls auditd [rules|files|samples]
+                                              the loaded audit rules, the files in /etc/audit/rules.d, or
+                                              the distribution's sample rule sets
+  ctrlpanel controls auditd add SAMPLE...     add sample rule files to rules.d and load them (augenrules)
+  ctrlpanel controls auditd get-samples       bring the sample rule sets back where dpkg leaves
+                                              /usr/share/doc out (minimized images)
+  ctrlpanel controls auditd stig              add the STIG set: 10-base-config, 30-stig, 31-privileged,
+                                              99-finalize
+  ctrlpanel controls auditd remove FILE       take a file out of rules.d and load the rest
+  ctrlpanel controls fail2ban [jails]         the jails, what each bans, and the ones that are off
+  ctrlpanel controls fail2ban on|off JAIL     turn a jail on or off (jail.d/60-ctrlpanel-JAIL.local)
+  ctrlpanel controls fail2ban unban JAIL IP   let an address in again
+  ctrlpanel controls aide [rules]             AIDE's database, schedule and what it watches
+  ctrlpanel controls aide check               run AIDE's check now (exit 2 when something changed)
+  ctrlpanel controls aide update              accept the system as it is as the new baseline
   ctrlpanel scan [deep] [--json]              rootkit scan: mounts over /proc/PID, sockets hidden from
                                               /proc/net, eBPF and packet filters, ftrace hooks, known
                                               files, hidden directory entries, taint, immutable files;
@@ -559,6 +577,7 @@ fn main() -> ExitCode {
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
         Some("troubleshoot") => troubleshoot_cmd(&d, rest, &o),
+        Some("controls") => controls_cmd(&d, rest, &o),
         Some("scan") => scan_cmd(&d, rest, &o),
         Some("modules") => modules_cmd(&d, rest, &o),
         Some("apps") => apps_cmd(&d, rest, &o),
@@ -2118,6 +2137,176 @@ fn history_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => return fail("usage: ctrlpanel troubleshoot history [DAY | days | on | off | every MINUTES | keep DAYS] [--json]".into()),
+    };
+    match plan {
+        Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+        Err(e) => fail(e),
+    }
+}
+
+/// Security controls (sys::controls): the overview, installs, and each control's rules.
+fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::controls::{self, Health, Tool};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let ctx = Ctx::system(d.family);
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let changes = matches!(words.as_slice(), ["install", _] | ["auditd" | "audit", "add" | "remove", ..] | ["auditd" | "audit", "stig" | "get-samples"] | ["fail2ban", "on" | "off" | "unban", ..] | ["aide", "update"]);
+    if changes && !util::is_root() && !o.dry {
+        return fail("changing a security control needs root (try --dry-run to preview)".into());
+    }
+    let json = |v: serde_json::Value| println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    let plan = match words.as_slice() {
+        [] | ["list"] => {
+            let rows = controls::overview(&ctx);
+            if o.json {
+                json(serde_json::to_value(&rows).unwrap_or_default());
+            } else {
+                for r in &rows {
+                    let c = match r.health {
+                        Health::Good => "32",
+                        Health::Partial => "33",
+                        Health::Missing => "31",
+                        Health::NotHere => "2",
+                    };
+                    println!("{} {}", paint(&format!("{:<9}", r.tool.name()), "1"), paint(&r.state, c));
+                    for x in [&r.rules, &r.boot].into_iter().filter(|x| !x.is_empty()) {
+                        println!("{:10}{}", "", paint(x, "2"));
+                    }
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        ["install", t] => match Tool::parse(t) {
+            Some(t) => controls::install_plan(&ctx, t),
+            None => Err(format!("no control {}: auditd, apparmor, selinux, fail2ban, aide", util::sanitize(t))),
+        },
+        ["auditd" | "audit", rest @ ..] => {
+            let page = controls::audit_page(&ctx);
+            match rest {
+                [] | ["rules"] => {
+                    if o.json {
+                        json(serde_json::to_value(&page).unwrap_or_default());
+                    } else {
+                        for (k, v) in &page.status {
+                            println!("{} {v}", paint(&format!("{k:<24}"), "2"));
+                        }
+                        println!("\n{} rules {}", page.rules.len(), paint(&page.rules_from, "2"));
+                        for (r, what) in &page.rules {
+                            println!("{r}\n{:4}{}", "", paint(what, "2"));
+                        }
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                ["files"] | ["samples"] => {
+                    let files = if rest == ["files"] { &page.files } else { &page.samples };
+                    if o.json {
+                        json(serde_json::to_value(files).unwrap_or_default());
+                    } else {
+                        if rest == ["samples"] {
+                            println!("{}", if !page.samples_note.is_empty() { paint(&page.samples_note.replace("(g gets them back)", "(ctrlpanel controls auditd get-samples gets them back)"), "33") } else if page.sample_dir.is_empty() { "no sample rule sets on this system".to_string() } else { paint(&page.sample_dir, "2") });
+                        }
+                        for f in files {
+                            let mark = if f.added { paint(" added", "32") } else { String::new() };
+                            println!("{:<44} {:>4} rules{mark}  {}", f.name, f.rules, paint(&f.about, "2"));
+                        }
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                ["add", names @ ..] if !names.is_empty() => controls::add_samples_plan(&ctx, &page, names),
+                ["get-samples"] => controls::get_samples_plan(&ctx),
+                ["stig"] => {
+                    let missing: Vec<&str> = controls::STIG_SET.iter().copied().filter(|n| !page.files.iter().any(|f| f.name == *n)).collect();
+                    if missing.is_empty() { Err("the STIG set's four files are already in /etc/audit/rules.d".into()) } else { controls::add_samples_plan(&ctx, &page, &missing) }
+                }
+                ["remove", name] => match page.files.iter().find(|f| f.name == *name) {
+                    Some(f) => controls::remove_rules_plan(&ctx, f),
+                    None => Err(format!("no {} in /etc/audit/rules.d", util::sanitize(name))),
+                },
+                _ => return fail("usage: ctrlpanel controls auditd [rules | files | samples | get-samples | add SAMPLE... | stig | remove FILE]".into()),
+            }
+        }
+        ["fail2ban", rest @ ..] => match rest {
+            [] | ["jails"] => {
+                let f = controls::fail2ban(&ctx);
+                if o.json {
+                    json(serde_json::to_value(&f).unwrap_or_default());
+                } else if !f.installed {
+                    println!("fail2ban is not installed: ctrlpanel controls install fail2ban");
+                } else {
+                    println!("fail2ban {}{}", if f.running { paint("running", "32") } else { paint("not running", "33") }, if f.error.is_empty() { String::new() } else { format!(" ({})", f.error) });
+                    for j in &f.jails {
+                        println!("{} on   {} banned now, {} ever; {} failing now, {} failed", paint(&format!("{:<24}", j.name), "1"), j.banned_now, j.banned_total, j.failed_now, j.failed_total);
+                        if !j.banned.is_empty() {
+                            println!("{:29}{}", "", j.banned.join(" "));
+                        }
+                    }
+                    for (n, _) in f.sections.iter().filter(|(n, on)| *on && !f.jails.iter().any(|j| &j.name == n)) {
+                        println!("{}", paint(&format!("{n:<24} on in the configuration, not running"), "33"));
+                    }
+                    let off: Vec<&str> = f.sections.iter().filter(|(n, on)| !on && !f.jails.iter().any(|j| &j.name == n)).map(|(n, _)| n.as_str()).collect();
+                    if !off.is_empty() {
+                        println!("{}", paint(&format!("off ({}): {}", off.len(), off.join(" ")), "2"));
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            [w @ ("on" | "off"), jail] => controls::jail_plan(&ctx, jail, *w == "on"),
+            ["unban", jail, ip] => controls::unban_plan(jail, ip),
+            _ => return fail("usage: ctrlpanel controls fail2ban [jails | on JAIL | off JAIL | unban JAIL IP]".into()),
+        },
+        ["aide", rest @ ..] => match rest {
+            [] | ["rules"] => {
+                let a = controls::aide_page(&ctx);
+                if o.json {
+                    json(serde_json::to_value(&a).unwrap_or_default());
+                } else if !a.installed {
+                    println!("AIDE is not installed: ctrlpanel controls install aide");
+                } else {
+                    match &a.db {
+                        Some((p, t, n)) => println!("database  {p} from {} ({})", util::fmt_local(*t), util::fmt_bytes(*n)),
+                        None => println!("database  none yet: ctrlpanel controls install aide builds it"),
+                    }
+                    println!("checked   {}", a.scheduled.clone().unwrap_or_else(|| "by nothing on a schedule".into()));
+                    for l in &a.last {
+                        println!("{:10}{}", "", paint(l, "2"));
+                    }
+                    if rest == ["rules"] {
+                        for r in &a.rules {
+                            println!("{:<44} {:<30} {}", r.path, r.group, paint(&r.file, "2"));
+                        }
+                    } else {
+                        println!("watches   {} selection lines in {} (ctrlpanel controls aide rules)", a.rules.len(), a.conf);
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            ["check"] => {
+                return match controls::aide_check(&ctx) {
+                    Ok(r) => {
+                        if o.json {
+                            json(serde_json::to_value(&r).unwrap_or_default());
+                        } else {
+                            for l in &r.summary {
+                                println!("{l}");
+                            }
+                            for (list, w, c) in [(&r.added, "added", "32"), (&r.removed, "removed", "31"), (&r.changed, "changed", "33")] {
+                                for p in list {
+                                    println!("{} {p}", paint(&format!("{w:<8}"), c));
+                                }
+                            }
+                        }
+                        if r.code == 0 { ExitCode::SUCCESS } else { ExitCode::from(2) }
+                    }
+                    Err(e) => fail(e),
+                };
+            }
+            ["update"] => controls::aide_update_plan(&ctx),
+            _ => return fail("usage: ctrlpanel controls aide [rules | check | update]".into()),
+        },
+        _ => return fail("usage: ctrlpanel controls [list | install TOOL | auditd ... | fail2ban ... | aide ...] (ctrlpanel --help lists them)".into()),
     };
     match plan {
         Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),

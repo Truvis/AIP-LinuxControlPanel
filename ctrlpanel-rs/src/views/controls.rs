@@ -1,0 +1,572 @@
+// Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
+// SPDX-License-Identifier: MIT
+
+//! Security › Controls: one row per security control (auditd, AppArmor, SELinux, fail2ban,
+//! AIDE) saying whether it is here and doing its job, and a page each for the ones the panel
+//! manages here: auditd's loaded rules, rule files and the distribution's sample rule sets;
+//! fail2ban's jails and banned addresses; AIDE's database, what it watches and a check run now.
+//! A control that isn't installed offers its installation. AppArmor and SELinux open Access
+//! control, which manages their profiles and policy.
+
+use std::collections::HashMap;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Rect};
+use ratatui::text::{Line, Span};
+
+use crate::app::{Act, Field, Loader};
+use crate::distro::Family;
+use crate::security::{Ctx, Status};
+use crate::sys::controls::{self, AidePage, AideReport, AuditPage, F2b, Health, Overview, Tool};
+use crate::ui::*;
+
+/// The pages: the overview and one per managed control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Overview,
+    Audit,
+    Fail2ban,
+    Aide,
+}
+
+/// The pages with their chip labels and keys (A, R, T and W are the panel's own).
+const PAGES: [(Page, &str, char); 4] = [(Page::Overview, "Overview", 'O'), (Page::Audit, "auditd", 'D'), (Page::Fail2ban, "fail2ban", 'F'), (Page::Aide, "AIDE", 'I')];
+
+/// What auditd's page lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AuditList {
+    /// The rules loaded now.
+    #[default]
+    Rules,
+    /// The files in /etc/audit/rules.d.
+    Files,
+    /// The distribution's sample rule sets.
+    Samples,
+}
+
+/// A page read in the background.
+enum Got {
+    Audit(AuditPage),
+    F2b(F2b),
+    Aide(AidePage),
+}
+
+#[derive(Default)]
+pub struct ControlsView {
+    family: Option<Family>,
+    /// The overview rows, once read.
+    rows: Vec<Overview>,
+    loader: Loader<Vec<Overview>>,
+    /// The overview table.
+    pub table: TableView,
+    page: Page,
+    audit: Option<AuditPage>,
+    f2b: Option<F2b>,
+    aide: Option<AidePage>,
+    page_loader: Loader<Got>,
+    /// The table of the page shown, when it isn't the overview.
+    page_table: TableView,
+    audit_list: AuditList,
+    /// The last `aide --check` run here, and the run in progress.
+    aide_report: Option<Result<AideReport, String>>,
+    aide_loader: Loader<Result<AideReport, String>>,
+    /// The hardening checks' verdicts, by id, from the Checks tab.
+    checks: HashMap<String, Status>,
+}
+
+/// The overview's colour for a control's health.
+fn health_color(h: Health) -> ratatui::style::Color {
+    match h {
+        Health::Good => GREEN,
+        Health::Partial => YELLOW,
+        Health::Missing => RED,
+        Health::NotHere => DIM,
+    }
+}
+
+impl ControlsView {
+    /// The tab, for a distribution family.
+    pub fn new(family: Family) -> ControlsView {
+        ControlsView { family: Some(family), ..Default::default() }
+    }
+
+    fn family(&self) -> Family {
+        self.family.unwrap_or(Family::Other)
+    }
+
+    /// The Checks tab's verdicts, for the overview's CHECKS column.
+    pub fn set_checks(&mut self, v: HashMap<String, Status>) {
+        self.checks = v;
+        self.rebuild();
+    }
+
+    /// Read the overview again, and the page shown.
+    pub fn activate(&mut self) {
+        let fam = self.family();
+        if !self.loader.busy() {
+            self.loader.start(move || controls::overview(&Ctx::system(fam)));
+        }
+        if self.page != Page::Overview {
+            self.load(self.page);
+        }
+    }
+
+    /// Start reading a page.
+    fn load(&mut self, page: Page) {
+        let fam = self.family();
+        match page {
+            Page::Audit => self.page_loader.start(move || Got::Audit(controls::audit_page(&Ctx::system(fam)))),
+            Page::Fail2ban => self.page_loader.start(move || Got::F2b(controls::fail2ban(&Ctx::system(fam)))),
+            Page::Aide => self.page_loader.start(move || Got::Aide(controls::aide_page(&Ctx::system(fam)))),
+            Page::Overview => {}
+        }
+    }
+
+    /// Show a page, reading it afresh.
+    fn show(&mut self, page: Page) {
+        self.page = page;
+        self.page_table = TableView::default();
+        if page == Page::Overview {
+            self.activate();
+        } else {
+            self.load(page);
+            self.rebuild_page();
+        }
+    }
+
+    /// Take in what finished reading.
+    pub fn poll(&mut self) {
+        if let Some(r) = self.loader.poll() {
+            self.rows = r;
+            self.rebuild();
+        }
+        if let Some(g) = self.page_loader.poll() {
+            match g {
+                Got::Audit(a) => self.audit = Some(a),
+                Got::F2b(f) => self.f2b = Some(f),
+                Got::Aide(a) => self.aide = Some(a),
+            }
+            self.rebuild_page();
+        }
+        if let Some(r) = self.aide_loader.poll() {
+            self.aide_report = Some(r);
+            self.rebuild_page();
+        }
+    }
+
+    /// The CHECKS column: how the hardening checks about a control stand.
+    fn checks_cell(&self, t: Tool) -> String {
+        if t.checks().is_empty() {
+            return "none".into();
+        }
+        let got: Vec<Status> = t.checks().iter().filter_map(|id| self.checks.get(*id).copied()).collect();
+        if got.is_empty() {
+            return "see Checks".into();
+        }
+        let n = |s: Status| got.iter().filter(|x| **x == s).count();
+        let mut parts = Vec::new();
+        for (s, w) in [(Status::Fail, "fail"), (Status::Warn, "warn"), (Status::Pass, "pass"), (Status::Na, "n/a")] {
+            if n(s) > 0 {
+                parts.push(format!("{} {w}", n(s)));
+            }
+        }
+        parts.join(", ")
+    }
+
+    /// Refill the overview.
+    fn rebuild(&mut self) {
+        let rows = self
+            .rows
+            .iter()
+            .map(|o| {
+                let checks = self.checks_cell(o.tool);
+                let cc = if checks.contains("fail") { RED } else if checks.contains("warn") { YELLOW } else if checks.contains("pass") { GREEN } else { DIM };
+                TRow::new(o.tool.id(), vec![o.tool.name().into(), o.state.clone(), o.rules.clone(), o.boot.clone(), checks, o.tool.what().into()]).color(1, health_color(o.health)).color(4, cc)
+            })
+            .collect();
+        self.table.set_rows(rows);
+    }
+
+    /// Refill the page's table.
+    fn rebuild_page(&mut self) {
+        let rows: Vec<TRow> = match self.page {
+            Page::Overview => return,
+            Page::Audit => match (&self.audit, self.audit_list) {
+                (None, _) => Vec::new(),
+                (Some(a), AuditList::Rules) => a.rules.iter().enumerate().map(|(i, (r, d))| TRow::new(i.to_string(), vec![r.clone(), d.clone()])).collect(),
+                (Some(a), AuditList::Files) => a.files.iter().map(|f| TRow::new(f.name.clone(), vec![f.name.clone(), f.rules.to_string(), f.about.clone()])).collect(),
+                (Some(a), AuditList::Samples) => a
+                    .samples
+                    .iter()
+                    .map(|s| {
+                        let stig = controls::STIG_SET.contains(&s.name.as_str());
+                        TRow::new(s.name.clone(), vec![s.name.clone(), s.rules.to_string(), if s.added { "added".into() } else { String::new() }, if stig { "STIG set".into() } else { String::new() }, s.about.clone()]).color(2, GREEN)
+                    })
+                    .collect(),
+            },
+            Page::Fail2ban => match &self.f2b {
+                None => Vec::new(),
+                Some(f) => {
+                    let mut v: Vec<TRow> = f
+                        .jails
+                        .iter()
+                        .map(|j| {
+                            TRow::new(j.name.clone(), vec![j.name.clone(), "on".into(), j.banned_now.to_string(), j.banned_total.to_string(), j.failed_now.to_string(), j.failed_total.to_string(), j.watches.clone()])
+                                .color(1, GREEN)
+                                .color(2, if j.banned_now > 0 { YELLOW } else { FG })
+                        })
+                        .collect();
+                    // the configured jails that aren't running, after the running ones
+                    for (name, on) in &f.sections {
+                        if !f.jails.iter().any(|j| &j.name == name) {
+                            let state = if *on && f.running { "on, not running" } else if *on { "on in the configuration" } else { "off" };
+                            v.push(TRow::new(name.clone(), vec![name.clone(), state.into(), String::new(), String::new(), String::new(), String::new(), String::new()]).color(1, if *on { YELLOW } else { DIM }));
+                        }
+                    }
+                    v
+                }
+            },
+            Page::Aide => match (&self.aide_report, &self.aide) {
+                (Some(Ok(r)), _) => r
+                    .added
+                    .iter()
+                    .map(|p| (p, "added", GREEN))
+                    .chain(r.removed.iter().map(|p| (p, "removed", RED)))
+                    .chain(r.changed.iter().map(|p| (p, "changed", YELLOW)))
+                    .map(|(p, w, c)| TRow::new(format!("{w}:{p}"), vec![p.clone(), w.into()]).color(1, c))
+                    .collect(),
+                (_, Some(a)) => a.rules.iter().enumerate().map(|(i, r)| TRow::new(i.to_string(), vec![r.path.clone(), r.group.clone(), r.file.clone()]).color(0, if r.path.starts_with('!') { DIM } else { FG })).collect(),
+                _ => Vec::new(),
+            },
+        };
+        self.page_table.set_rows(rows);
+    }
+
+    /// The title of the page shown: what the control is doing, and the keys.
+    fn title(&self) -> String {
+        let busy = if self.page_loader.busy() || self.aide_loader.busy() { format!(" {}", spinner()) } else { String::new() };
+        match self.page {
+            Page::Overview => format!("Security controls{} (Enter: open, or install what's missing · i: install)", if self.loader.busy() { format!(" {}", spinner()) } else { String::new() }),
+            Page::Audit => {
+                let Some(a) = &self.audit else { return format!("auditd{busy}") };
+                let st = |k: &str| a.status.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                let on = match st("enabled").as_str() {
+                    "2" => "auditing on, rules locked until reboot",
+                    "1" => "auditing on",
+                    "0" => "auditing off",
+                    _ => "status unknown (root reads it)",
+                };
+                let what = match self.audit_list {
+                    AuditList::Rules => format!("{} rules {}", a.rules.len(), if a.rules_from.is_empty() { String::new() } else { format!("({})", a.rules_from) }),
+                    AuditList::Files => format!("{} files in /etc/audit/rules.d (Enter: read · x: remove)", a.files.len()),
+                    AuditList::Samples if a.samples.is_empty() => if a.samples_note.is_empty() { "no sample rule sets on this system".into() } else { a.samples_note.clone() },
+                    AuditList::Samples => format!("sample rule sets in {} (Enter: read · a: add · S: add the STIG set)", a.sample_dir),
+                };
+                format!("auditd: {on} · lost {} · {what}{busy}", if st("lost").is_empty() { "?".into() } else { st("lost") })
+            }
+            Page::Fail2ban => match &self.f2b {
+                None => format!("fail2ban{busy}"),
+                Some(f) if !f.installed => "fail2ban is not installed (i: install it with the sshd jail on)".into(),
+                Some(f) => {
+                    let banned: u64 = f.jails.iter().map(|j| j.banned_now).sum();
+                    let err = if f.error.is_empty() { String::new() } else { format!(" · {}", f.error) };
+                    format!("fail2ban: {} · {} jails running, {banned} banned now{err} (Enter: turn a jail on/off · u: unban · b: banned list){busy}", if f.running { "running" } else { "not running" }, f.jails.len())
+                }
+            },
+            Page::Aide => {
+                if self.aide_loader.busy() {
+                    return format!("AIDE: checking every watched file against the database (minutes on a large system){busy}");
+                }
+                let Some(a) = &self.aide else { return format!("AIDE{busy}") };
+                if !a.installed {
+                    return "AIDE is not installed (i: install it, build its database and schedule a daily check)".into();
+                }
+                let db = match &a.db {
+                    Some((p, t, n)) => format!("database {p} from {} ({})", crate::util::fmt_local(*t), crate::util::fmt_bytes(*n)),
+                    None => "no database yet (i: initialise)".into(),
+                };
+                let sched = a.scheduled.clone().map(|s| format!("checked by {s}")).unwrap_or_else(|| "no scheduled check".into());
+                match &self.aide_report {
+                    Some(Ok(r)) => format!("AIDE check: {} added, {} removed, {} changed · {db} (w: what it watches · u: accept as the new baseline){busy}", r.added.len(), r.removed.len(), r.changed.len()),
+                    Some(Err(e)) => format!("AIDE check failed: {e}"),
+                    None => format!("AIDE: {db} · {sched} · {} selection lines (c: check now · u: update the database){busy}", a.rules.len()),
+                }
+            }
+        }
+    }
+
+    /// The page shown.
+    pub fn draw(&mut self, f: &mut Frame, area: Rect) {
+        let title = self.title();
+        match self.page {
+            Page::Overview if self.rows.is_empty() => placeholder(f, area, "Security controls", &format!("{} looking for auditd, AppArmor, SELinux, fail2ban and AIDE…", spinner()), MUTED),
+            Page::Overview => self.table.render(f, area, &title, &["CONTROL", "STATE", "RULES", "AT BOOT", "CHECKS", "WHAT IT DOES"], &[Constraint::Length(10), Constraint::Length(36), Constraint::Length(30), Constraint::Length(18), Constraint::Length(14), Constraint::Min(30)], true),
+            Page::Audit => match self.audit_list {
+                AuditList::Rules => self.page_table.render(f, area, &title, &["RULE", "RECORDS"], &[Constraint::Min(50), Constraint::Length(50)], true),
+                AuditList::Files => self.page_table.render(f, area, &title, &["FILE", "RULES", "ABOUT"], &[Constraint::Length(36), Constraint::Length(6), Constraint::Min(30)], true),
+                AuditList::Samples => self.page_table.render(f, area, &title, &["SAMPLE", "RULES", "", "SET", "ABOUT"], &[Constraint::Length(40), Constraint::Length(6), Constraint::Length(6), Constraint::Length(9), Constraint::Min(30)], true),
+            },
+            Page::Fail2ban => self.page_table.render(f, area, &title, &["JAIL", "STATE", "BANNED", "EVER BANNED", "FAILING", "FAILED", "WATCHES"], &[Constraint::Length(24), Constraint::Length(24), Constraint::Length(7), Constraint::Length(12), Constraint::Length(8), Constraint::Length(7), Constraint::Min(30)], true),
+            Page::Aide => match &self.aide_report {
+                Some(Ok(_)) => self.page_table.render(f, area, &title, &["ENTRY", "WHAT"], &[Constraint::Min(50), Constraint::Length(10)], true),
+                _ => self.page_table.render(f, area, &title, &["WATCHES (! skips)", "ATTRIBUTES", "FILE"], &[Constraint::Min(40), Constraint::Length(30), Constraint::Length(36)], true),
+            },
+        }
+    }
+
+    /// The table shown, for the / filter.
+    pub fn table_mut(&mut self) -> &mut TableView {
+        if self.page == Page::Overview { &mut self.table } else { &mut self.page_table }
+    }
+
+    /// The selected overview row's tool.
+    fn selected_tool(&self) -> Option<Tool> {
+        let id = self.table.selected()?.key.clone();
+        Tool::parse(&id)
+    }
+
+    /// Offer a tool's installation: the plan is worked out in the background (the package
+    /// manager is asked what it has).
+    fn install(&self, t: Tool) -> Act {
+        let fam = self.family();
+        Act::Prepare { title: format!("Preparing {}'s installation", t.name()), job: Box::new(move || controls::install_plan(&Ctx::system(fam), t)) }
+    }
+
+    /// The page keys, then the page's own.
+    pub fn key(&mut self, k: KeyEvent) -> Act {
+        if let KeyCode::Char(c) = k.code
+            && let Some((page, _, _)) = PAGES.iter().find(|(_, _, key)| *key == c)
+        {
+            self.show(*page);
+            return Act::None;
+        }
+        if self.table_mut().nav(k.code) {
+            return Act::None;
+        }
+        if k.code == KeyCode::Char('r') {
+            self.activate();
+            return Act::None;
+        }
+        match self.page {
+            Page::Overview => self.overview_key(k.code),
+            Page::Audit => self.audit_key(k.code),
+            Page::Fail2ban => self.f2b_key(k.code),
+            Page::Aide => self.aide_key(k.code),
+        }
+    }
+
+    fn overview_key(&mut self, k: KeyCode) -> Act {
+        let Some(t) = self.selected_tool() else { return Act::None };
+        let row = self.rows.iter().find(|o| o.tool == t).cloned();
+        match k {
+            KeyCode::Enter => match (t, row) {
+                // their profiles and policy are Access control's
+                (Tool::AppArmor, Some(o)) if o.installed && o.health != Health::NotHere => Act::Open(crate::views::SECURITY, 3),
+                (Tool::Selinux, Some(o)) if o.health != Health::NotHere => Act::Open(crate::views::SECURITY, 3),
+                (_, Some(o)) if o.health == Health::NotHere => Act::info(format!("{}: {}", t.name(), o.state)),
+                (Tool::AppArmor, _) => self.install(t),
+                (_, Some(o)) if !o.installed => self.install(t),
+                (Tool::Auditd, _) => {
+                    self.show(Page::Audit);
+                    Act::None
+                }
+                (Tool::Fail2ban, _) => {
+                    self.show(Page::Fail2ban);
+                    Act::None
+                }
+                (Tool::Aide, _) => {
+                    self.show(Page::Aide);
+                    Act::None
+                }
+                _ => Act::None,
+            },
+            KeyCode::Char('i') => match row {
+                Some(o) if o.installed && !(t == Tool::Aide && o.health == Health::Partial && o.state.contains("no database")) && !(t == Tool::Auditd && o.state.contains("not running")) => Act::info(format!("{} is already installed", t.name())),
+                _ => self.install(t),
+            },
+            _ => Act::None,
+        }
+    }
+
+    /// The selected row's key on a page.
+    fn page_key_sel(&self) -> Option<String> {
+        self.page_table.selected().map(|r| r.key.clone())
+    }
+
+    fn audit_key(&mut self, k: KeyCode) -> Act {
+        let fam = self.family();
+        match k {
+            KeyCode::Char('l') | KeyCode::Char('f') | KeyCode::Char('s') => {
+                self.audit_list = match k {
+                    KeyCode::Char('f') => AuditList::Files,
+                    KeyCode::Char('s') => AuditList::Samples,
+                    _ => AuditList::Rules,
+                };
+                self.page_table = TableView::default();
+                self.rebuild_page();
+                Act::None
+            }
+            KeyCode::Char('i') => self.install(Tool::Auditd),
+            KeyCode::Char('g') => Act::plan(controls::get_samples_plan(&Ctx::system(fam))),
+            KeyCode::Enter => {
+                let (Some(a), Some(sel)) = (&self.audit, self.page_key_sel()) else { return Act::None };
+                let file = match self.audit_list {
+                    AuditList::Files => a.files.iter().find(|f| f.name == sel),
+                    AuditList::Samples => a.samples.iter().find(|f| f.name == sel),
+                    AuditList::Rules => {
+                        let Some((r, d)) = sel.parse::<usize>().ok().and_then(|i| a.rules.get(i)) else { return Act::None };
+                        return Act::Detail("Audit rule".into(), vec![kv("Rule", r.clone(), FG), kv("Records", d.clone(), FG)]);
+                    }
+                };
+                let Some(f) = file else { return Act::None };
+                let text = std::fs::read_to_string(&f.path).unwrap_or_else(|e| format!("can't read {}: {e}", f.path));
+                let mut l = vec![heading(&f.path)];
+                if let Some(w) = controls::sample_warning(&f.name, &text) {
+                    l.push(Line::from(Span::styled(format!("  {w}"), fg(YELLOW))));
+                }
+                l.push(Line::from(""));
+                l.extend(text.lines().map(|x| Line::from(Span::styled(crate::util::sanitize(x), fg(if x.trim_start().starts_with('#') { MUTED } else { FG })))));
+                Act::Detail(f.name.clone(), l)
+            }
+            KeyCode::Char('a') if self.audit_list == AuditList::Samples => {
+                let (Some(a), Some(sel)) = (&self.audit, self.page_key_sel()) else { return Act::None };
+                Act::plan(controls::add_samples_plan(&Ctx::system(fam), a, &[sel.as_str()]))
+            }
+            KeyCode::Char('S') => {
+                let Some(a) = &self.audit else { return Act::None };
+                let missing: Vec<&str> = controls::STIG_SET.iter().copied().filter(|n| !a.files.iter().any(|f| f.name == *n)).collect();
+                if missing.is_empty() {
+                    return Act::info("the STIG set's four files are already in /etc/audit/rules.d");
+                }
+                Act::plan(controls::add_samples_plan(&Ctx::system(fam), a, &missing))
+            }
+            KeyCode::Char('x') if self.audit_list == AuditList::Files => {
+                let (Some(a), Some(sel)) = (&self.audit, self.page_key_sel()) else { return Act::None };
+                match a.files.iter().find(|f| f.name == sel) {
+                    Some(f) => Act::plan(controls::remove_rules_plan(&Ctx::system(fam), f)),
+                    None => Act::None,
+                }
+            }
+            _ => Act::None,
+        }
+    }
+
+    fn f2b_key(&mut self, k: KeyCode) -> Act {
+        let fam = self.family();
+        let Some(f) = &self.f2b else { return Act::None };
+        if !f.installed {
+            return if k == KeyCode::Char('i') { self.install(Tool::Fail2ban) } else { Act::None };
+        }
+        let sel = self.page_key_sel();
+        let jail = sel.as_ref().and_then(|s| f.jails.iter().find(|j| &j.name == s));
+        match k {
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let Some(name) = sel else { return Act::None };
+                let on = jail.is_none() && !f.sections.iter().any(|(n, on)| *n == name && *on);
+                Act::plan(controls::jail_plan(&Ctx::system(fam), &name, on))
+            }
+            KeyCode::Char('b') => {
+                let Some(j) = jail else { return Act::info("that jail isn't running") };
+                let mut l = vec![heading(&format!("Banned now in {}", j.name))];
+                l.extend(j.banned.iter().map(|ip| Line::from(Span::styled(format!("  {ip}"), fg(FG)))));
+                if j.banned.is_empty() {
+                    l.push(Line::from(Span::styled("  nobody", fg(MUTED))));
+                }
+                l.push(Line::from(""));
+                l.push(kv("Watches", j.watches.clone(), MUTED));
+                Act::Detail(format!("fail2ban {}", j.name), l)
+            }
+            KeyCode::Char('u') => {
+                let Some(j) = jail else { return Act::info("that jail isn't running") };
+                if j.banned.is_empty() {
+                    return Act::info(format!("nobody is banned in {}", j.name));
+                }
+                let ips: Vec<&str> = j.banned.iter().map(String::as_str).collect();
+                Act::Form { title: format!("Unban an address in {}", j.name), fields: vec![Field::new("Jail", j.name.clone(), "the jail"), Field::choice("Address", ips[0], &ips, "the address to let in again")], tag: "f2b-unban" }
+            }
+            _ => Act::None,
+        }
+    }
+
+    fn aide_key(&mut self, k: KeyCode) -> Act {
+        let fam = self.family();
+        match k {
+            KeyCode::Char('i') => self.install(Tool::Aide),
+            KeyCode::Char('c') => {
+                if self.aide_loader.busy() {
+                    return Act::info("a check is already running");
+                }
+                if !self.aide.as_ref().is_some_and(|a| a.installed && a.db.is_some()) {
+                    return Act::warn("AIDE needs a database to check against: i initialises it");
+                }
+                self.aide_loader.start(move || controls::aide_check(&Ctx::system(fam)));
+                self.aide_report = None;
+                self.page_table = TableView::default();
+                self.rebuild_page();
+                Act::info("AIDE is checking every watched file; the result shows here when it finishes")
+            }
+            KeyCode::Char('w') => {
+                self.aide_report = None;
+                self.page_table = TableView::default();
+                self.rebuild_page();
+                Act::None
+            }
+            KeyCode::Char('u') => Act::Prepare { title: "Preparing AIDE's database update".into(), job: Box::new(move || controls::aide_update_plan(&Ctx::system(fam))) },
+            _ => Act::None,
+        }
+    }
+
+    /// The unban form.
+    pub fn form(&mut self, tag: &str, values: &[String]) -> Result<Act, String> {
+        match (tag, values) {
+            ("f2b-unban", [jail, ip]) => Ok(Act::plan(controls::unban_plan(jail.trim(), ip.trim()))),
+            _ => Ok(Act::None),
+        }
+    }
+
+    /// The page chips and the page's buttons.
+    pub fn chips(&self) -> Vec<Chip> {
+        let mut v: Vec<Chip> = PAGES.iter().map(|(p, label, key)| Chip::new(format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
+        v.extend(match self.page {
+            Page::Overview => vec![Chip::button("+ Install (i)", KeyCode::Char('i'))],
+            Page::Audit => vec![
+                Chip::new("Loaded (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
+                Chip::new("Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
+                Chip::new("Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
+                Chip::button("+ STIG set (S)", KeyCode::Char('S')),
+            ],
+            Page::Fail2ban => vec![Chip::button("⇄ On/off (Enter)", KeyCode::Enter), Chip::button("Unban (u)", KeyCode::Char('u'))],
+            Page::Aide => vec![Chip::button("▶ Check now (c)", KeyCode::Char('c')), Chip::button("Update database (u)", KeyCode::Char('u'))],
+        });
+        v
+    }
+
+    /// The keys.
+    pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        match self.page {
+            Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D F I", "pages"), ("r", "look again")],
+            Page::Audit => vec![("l f s", "loaded, files, samples"), ("a", "add sample"), ("S", "STIG set"), ("x", "remove file"), ("g", "get samples back"), ("Enter", "read")],
+            Page::Fail2ban => vec![("Enter", "jail on/off"), ("u", "unban"), ("b", "banned list"), ("i", "install")],
+            Page::Aide => vec![("c", "check now"), ("u", "update database"), ("w", "what it watches"), ("i", "install")],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page keys don't take the panel's own (A about, R refresh, T theme, W columns) nor the
+    /// pages' action keys.
+    #[test]
+    fn page_keys() {
+        for (_, _, k) in PAGES {
+            assert!(!['A', 'R', 'T', 'W', 'S'].contains(&k), "{k}");
+            assert!(k.is_ascii_uppercase());
+        }
+    }
+}

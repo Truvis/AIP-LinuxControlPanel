@@ -743,6 +743,25 @@ fn usbguard_and_aide() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// AlmaLinux 9 ships aide-check.timer disabled: the fix turns it on instead of adding the
+/// panel's own, and once on it counts as the schedule.
+#[test]
+fn aide_shipped_timer() {
+    let root = tree("aidetimer", &[("/var/lib/aide/aide.db.gz", "x")]);
+    let all = "systemctl show --property=Id,LoadState,UnitFileState,ActiveState dailyaidecheck.timer aide-check.timer aidecheck.timer ctrlpanel-aidecheck.timer";
+    let shipped = "systemctl show --property=Id,LoadState,UnitFileState,ActiveState dailyaidecheck.timer aide-check.timer aidecheck.timer";
+    let off = "LoadState=not-found\nUnitFileState=\n\nId=aide-check.timer\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n\nLoadState=not-found\nUnitFileState=\n";
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[("aide --version", 0, "AIDE 0.19.2"), (all, 0, &format!("{off}\nLoadState=not-found\nUnitFileState=\n")), (shipped, 0, off), ("rpm -qa --qf %{NAME}\\t%{VERSION}-%{RELEASE}\\n", 0, "aide\t0.19.2-7.el9\n")]);
+    let p = format!("{:?}", plan_fix(&ctx, &[&check("int-aide")]).unwrap());
+    assert!(p.contains("\"enable\", \"--now\", \"aide-check.timer\"") && !p.contains("ctrlpanel-aidecheck"), "{p}");
+    let on = off.replace("UnitFileState=disabled", "UnitFileState=enabled");
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[("aide --version", 0, "AIDE 0.19.2"), (all, 0, &format!("{on}\nLoadState=not-found\nUnitFileState=\n")), (shipped, 0, &on)]);
+    let f = evaluate(&ctx, &check("int-aide"));
+    assert_eq!(f.status, Status::Pass, "{}", f.detail);
+    assert!(f.detail.contains("aide-check.timer"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// USBGuard's fix keeps the daemon masked until a non-empty policy exists; the faillock fix
 /// checks that the module really reached the stack.
 #[test]
