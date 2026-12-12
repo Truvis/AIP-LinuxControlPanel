@@ -204,7 +204,14 @@ pub fn root_disk(devs: &[Dev]) -> String {
 /// The disks, with their partitions and file systems (loop devices only when they back a file).
 pub fn read() -> Vec<Dev> {
     let o = run(&["lsblk", "--json", "--bytes", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL,RO"]);
-    let mut devs: Vec<Dev> = parse_lsblk(&o.out).into_iter().filter(|d| (d.kind == "disk" || d.kind == "loop") && d.size > 0).collect();
+    // zram is compressed memory, not a disk to partition (Volumes and swap shows it)
+    let mut devs: Vec<Dev> = parse_lsblk(&o.out).into_iter().filter(|d| (d.kind == "disk" || d.kind == "loop") && d.size > 0 && !d.name.starts_with("zram")).collect();
+    // lsblk names swap's place "[SWAP]": not a mount point (in use as swap says it)
+    fn no_swap_mark(d: &mut Dev) {
+        d.mounts.retain(|m| m != "[SWAP]");
+        d.children.iter_mut().for_each(no_swap_mark);
+    }
+    devs.iter_mut().for_each(no_swap_mark);
     // lsblk reads file systems from udev's database, which lags a fresh mkfs (and is empty
     // without udevd): ask blkid for the partitions it shows none on
     for d in &mut devs {
@@ -377,11 +384,16 @@ pub struct Snapshot {
 /// Read the disks, their tables, and what is in use (fstab, crypttab, swap, holders, the disk
 /// the system runs from).
 pub fn snapshot() -> Snapshot {
-    let devs = read();
+    let mut devs = read();
+    // the system's disk first, network and loop devices last, the rest in name order
+    let root = root_disk(&devs);
+    devs.sort_by(|a, b| {
+        let rank = |d: &Dev| (d.name != root, d.name.starts_with("nbd") || d.name.starts_with("loop"));
+        rank(a).cmp(&rank(b)).then_with(|| crate::ui::natural(&a.name, &b.name))
+    });
     let fstab = crate::util::read("/etc/fstab");
     let crypttab = crate::util::read("/etc/crypttab");
     let swaps = crate::util::read("/proc/swaps");
-    let root = root_disk(&devs);
     let tables = devs.iter().map(table).collect();
     let busy = devs.iter().map(|d| busy_tree(d, &fstab, &crypttab, &swaps, &root)).collect();
     Snapshot { sfdisk: crate::util::which("sfdisk"), devs, tables, busy }
