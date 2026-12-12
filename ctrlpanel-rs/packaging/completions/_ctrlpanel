@@ -168,6 +168,7 @@ _ctrlpanel() {
         'flatpak:Flatpak remotes, apps and runtimes'
         'autofs:autofs mount points, maps and shares'
         'raid:software RAID arrays, their members, checks and monitoring'
+        'logs:logs sent off this machine: rsyslog to a collector, the journal uploaded'
         'btrfs:btrfs space, device errors, scrub, balance and snapshots'
         'backups:backup jobs: last success, schedule, where to; run now, timer on or off'
         'ldap:where accounts come from; join or leave an LDAP directory through SSSD'
@@ -258,6 +259,23 @@ _ctrlpanel() {
           fi
           ;;
         autofs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"mount points, maps and shares" add-dir\:"a new automount directory" add\:"a share under a mount point" add-direct\:"a direct mount" remove\:"remove a share or a mount point" start\:"start autofs and at boot"))' && ret=0 ;;
+        logs)
+          # words[1] is logs: CURRENT 2 is forward, 3 its action, 4 a host (add) or a forward (remove)
+          if (( CURRENT == 2 )); then
+            _values 'logs' 'forward[what sends logs off this machine]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == forward ]]; then
+            _values 'forward' 'list[every way logs leave]' 'add[send a copy to a collector]' 'remove[stop a forward the panel set up]' 'upload[upload the journal]' 'test[log a test message]' && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[3] == remove ]]; then
+            local -a targets=(journal ${(f)"$(_ctrlpanel_run logs forward --json | awk -F'"' '$2 == "target" { print $4 }')"})
+            _wanted forwards expl 'forward' compadd -a targets && ret=0
+          elif (( CURRENT == 5 )) && [[ $words[3] == add ]]; then
+            _values 'protocol' 'udp[sent or lost]' 'tcp[queued while the collector is down]' 'tls[encrypted, the collector checked]' && ret=0
+          elif (( CURRENT == 6 )) && [[ $words[3] == add ]]; then
+            _files && ret=0
+          else
+            _arguments $common '--json[JSON output]' && ret=0
+          fi
+          ;;
         raid) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"md arrays and their members" check\:"start a check of an array" repair\:"start a repair of an array" idle\:"stop a check or repair" remove\:"take a member out" add\:"add a disk" conf\:"record the arrays in mdadm.conf" monitor\:"start mdadm'"'"'s monitor" schedule\:"check the arrays on a schedule"))' '2:array:_files -W /dev -g "md*"' '3:device:_files -W /dev' && ret=0 ;;
         netdisk)
           if (( CURRENT == 4 )) && [[ $words[2] == nbd ]]; then

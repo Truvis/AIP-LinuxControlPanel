@@ -664,6 +664,40 @@ command runs as its user in a transient service (systemd\-run), its output in th
 \fBbackups enable\fP|\fBdisable\fP \fIJOB\fP
 Turn a job's timer on (enable \-\-now) or off; a rollback turns it back.
 .TP
+.BR "logs forward" " [" list "] [" \-\-json ]
+Every way logs leave this machine: rsyslog and syslog\-ng rules that send to another host,
+systemd\-journal\-upload and its URL, auditd's remote plugin (au\-remote), and log\-shipping
+agents that run; for each, where to, how, and the file that sets it. Also rsyslog's version,
+whether it runs and whether it reads the journal (imjournal, or imuxsock with journald's
+ForwardToSyslog=yes): if it doesn't, only what programs send to syslog themselves is forwarded.
+In the panel: Logs \(fc Forwarding.
+.TP
+\fBlogs forward add\fP \fIHOST\fP[:\fIPORT\fP] [\fBudp\fP|\fBtcp\fP|\fBtls\fP] [\fICAFILE\fP]
+Send a copy of every message to a collector with rsyslog:
+.I /etc/rsyslog.d/60\-ctrlpanel\-forward\-HOST.conf
+with one omfwd action, checked with rsyslogd \-N1 before rsyslog restarts (rsyslog is installed
+and started if it isn't). TCP (the default, port 514) and TLS (port 6514) retry for ever and
+queue while the collector is down (on disk in rsyslog's work directory when rsyslog stops, up to
+1 GB), so the messages go when it is back; a restart of rsyslog meanwhile loses the one message
+it was retrying. UDP sends or loses. TLS uses the gtls driver (rsyslog\-gnutls, installed if missing) and checks that the
+collector's certificate is signed by \fICAFILE\fP and names \fIHOST\fP; rsyslog older than
+8.2108 takes the CA file only in global(), which the panel sets unless another file does.
+.TP
+\fBlogs forward remove\fP \fIHOST\fP|\fBjournal\fP
+Stop a forward the panel set up: remove its rsyslog file, or (\fBjournal\fP) the journal's upload.
+Forwards set up elsewhere are left alone, with where to change them.
+.TP
+\fBlogs forward upload\fP \fIURL\fP [\fIKEY CERT CA\fP]
+Upload the journal with systemd\-journal\-upload to systemd\-journal\-remote at \fIURL\fP
+(http:// or https://, port 19532):
+.I /etc/systemd/journal\-upload.conf.d/60\-ctrlpanel.conf
+and the service enabled. https needs this machine's key and certificate and the CA that signed
+the collector's; the service runs as a dynamic user, so the key must be readable by it. The
+first run sends the journal from its start, then it follows it.
+.TP
+.B logs forward test
+Log a message (logger, tag ctrlpanel, user.notice) with a marker to look for on the collector.
+.TP
 .BR netdisk " [" list "] [" \-\-json ]
 Network block devices: NBD devices (configured in /etc/nbdtab or connected: /sys/block/nbdN/pid),
 with their server and export, size, whether they connect at boot and where they are mounted;

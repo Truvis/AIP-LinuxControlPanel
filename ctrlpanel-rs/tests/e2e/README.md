@@ -67,6 +67,9 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12, Debian 13, Fedora 45, no systemd | not booted: `cli_matrix.py` and `tui_fuzz.py --wrap` from the host, `e2e-deploy.sh` with `--as-pid2` | 105 each |
 | all seven | `cli_matrix.py` as root and as an unprivileged user, `tui_fuzz.py` (root with `--dry-run`, and nobody) | 105 cases plus the check that none recorded a change (skipped as a user where a change history exists: it is root-only), every session clean |
 | all seven | `e2e-deploy.sh deb` (Ubuntu, Debian) or `rpm` (AlmaLinux, Fedora): install.sh, the package, the completions | Ubuntu 24.04 65 (zsh and fish installed), 26.10 60; AlmaLinux 9 and 10 64; Debian 12 and 13 58; Fedora 45 63 |
+| Debian 12, Ubuntu 24.04 and AlmaLinux 9 booted, sending to a Debian 13 collector container (rsyslog 8.2504 with UDP and TCP 514 and TLS 6514, systemd-journal-remote on 19532 and 19533) | `e2e-logfwd.sh SENDER COLLECTOR BIN`: TCP, UDP and TLS deliver; TLS with the wrong CA or the wrong name delivers nothing; with the collector down, messages logged meanwhile arrive once it is back, and those queued across a restart of rsyslog (the one being retried at the restart is lost: reported as known); remove and rollback stop delivery; the journal uploaded over http and https arrives | 39 each |
+| AlmaLinux 8 (rsyslog 8.2102) booted | `e2e-logfwd-old-rsyslog.sh`: the CA in global() and delivery over TLS; a second TLS forward shares it, one with another CA is refused, and the one holding it can't be removed first | 9 |
+| AlmaLinux 10, plain container | `logfwd_ui.py`: Logs › Forwarding, the add form (CA field only for TLS), preview, the row marked as the panel's, x, t | 13 |
 
 ## 1. Root filesystems
 

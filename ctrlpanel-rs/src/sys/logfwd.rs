@@ -22,6 +22,11 @@
 //!   set once, so the panel sets it only where nothing else does.
 //! - `rsyslogd -N1` checks the whole configuration (exit 1 on an error, 0 otherwise) before
 //!   rsyslog restarts; a failure undoes the change.
+//! - Tested against a collector (tests/e2e/e2e-logfwd.sh, rsyslog 8.2302, 8.2310 and 8.2312):
+//!   messages logged while it is down all arrive once it is back; across a restart of rsyslog
+//!   the queued ones are saved and arrive, but the one the suspended action was retrying is lost
+//!   (a message held by a worker at shutdown, the case rsyslog PR #7773 deals with for a full
+//!   queue).
 //!
 //! systemd-journal-upload (journal-upload.conf(5); the binary reads
 //! /etc/systemd/journal-upload.conf.d/*.conf on systemd 239 and later): `URL=`, and for https
@@ -114,8 +119,9 @@ pub struct State {
     pub gets_journal: bool,
     /// rsyslog's TLS driver (rsyslog-gnutls) is installed.
     pub gtls: bool,
-    /// A file other than the panel's sets global(DefaultNetstreamDriverCAFile=).
-    pub global_ca: Option<String>,
+    /// The file that sets global(DefaultNetstreamDriverCAFile=), and the CA file it names (the
+    /// panel's own forwards included): rsyslog before 8.2108 takes the CA only there, once.
+    pub global_ca: Option<(String, String)>,
     /// systemd-journal-upload is installed.
     pub upload: bool,
     /// It runs.
@@ -124,14 +130,18 @@ pub struct State {
     pub upload_url: Option<(String, String)>,
     /// systemd runs the machine.
     pub systemd: bool,
-    /// The distribution family.
-    #[serde(skip)]
-    pub family: Option<Family>,
 }
 
 /// A host name or address: letters, digits, dots, dashes, colons (IPv6), not starting with a dash.
 pub fn valid_host(s: &str) -> bool {
     !s.is_empty() && s.len() <= 253 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c))
+}
+
+/// A file path the panel may write into a configuration: absolute, no quote, backslash or control
+/// character (a newline would start a line of its own in journal-upload.conf, a quote would end
+/// rsyslog's string).
+fn safe_path(p: &str) -> bool {
+    p.starts_with('/') && !p.chars().any(|c| c == '"' || c == '\\' || c.is_control())
 }
 
 /// A host as a file name and queue name part.
@@ -159,7 +169,7 @@ fn has_gtls(ctx: &Ctx) -> bool {
 
 /// What forwards logs here now.
 pub fn read(ctx: &Ctx) -> State {
-    let mut st = State { family: Some(ctx.family), systemd: ctx.exists("/run/systemd/system"), ..Default::default() };
+    let mut st = State { systemd: ctx.exists("/run/systemd/system"), ..Default::default() };
     st.rsyslog = ctx.have("rsyslogd");
     st.rsyslog_version = if st.rsyslog { parse_version(&ctx.cmd(&["rsyslogd", "-v"]).out) } else { None };
     st.gtls = has_gtls(ctx);
@@ -171,7 +181,7 @@ pub fn read(ctx: &Ctx) -> State {
     let conf = logging::rsyslog(ctx);
     let forward_to_syslog = logging::journal(ctx, None).get("ForwardToSyslog") == "yes";
     st.gets_journal = conf.imjournal || (conf.imuxsock && forward_to_syslog);
-    st.global_ca = conf.files.iter().find(|f| !f.contains(PREFIX) && ctx.file(f).is_some_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.to_ascii_lowercase().contains("defaultnetstreamdrivercafile")))).cloned();
+    st.global_ca = conf.files.iter().find_map(|f| global_ca_in(&ctx.file(f)?).map(|ca| (f.clone(), ca)));
     for r in conf.rules.iter().filter(|r| r.dest.kind == Kind::Remote) {
         let ours = r.file.starts_with(&format!("{RSYSLOG_DIR}/{PREFIX}"));
         let queued = ctx.file(&r.file).is_some_and(|t| t.contains("queue.filename"));
@@ -201,9 +211,29 @@ pub fn read(ctx: &Ctx) -> State {
     st
 }
 
-/// The rsyslog drop-in for a destination. `per_action_ca`: the CA file goes on the action
-/// (8.2108 and later), else in global().
-pub fn forward_conf(host: &str, port: u16, proto: Proto, ca: &str, per_action_ca: bool) -> String {
+/// The CA file a configuration sets with global(DefaultNetstreamDriverCAFile="..."), outside
+/// comments.
+fn global_ca_in(text: &str) -> Option<String> {
+    text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
+        let i = l.to_ascii_lowercase().find("defaultnetstreamdrivercafile")?;
+        let v = l[i..].split_once('=')?.1.trim_start().strip_prefix('"')?;
+        Some(v.split('"').next()?.to_string())
+    })
+}
+
+/// Where a TLS forward's CA file is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaAt {
+    /// On the action (StreamDriver.CAFile, rsyslog 8.2108 and later).
+    Action,
+    /// In global(), written with the forward (older rsyslog, nothing sets it yet).
+    Global,
+    /// Already in global(), set elsewhere to the same file: nothing to write.
+    Inherited,
+}
+
+/// The rsyslog drop-in for a destination; `at`: where its CA file is set (TLS).
+pub fn forward_conf(host: &str, port: u16, proto: Proto, ca: &str, at: CaAt) -> String {
     let q = slug(host);
     let mut s = format!("# written by ctrlpanel: a copy of every message to {host}:{port} over {}", proto.label());
     if proto == Proto::Udp {
@@ -211,13 +241,13 @@ pub fn forward_conf(host: &str, port: u16, proto: Proto, ca: &str, per_action_ca
     } else {
         s.push_str(&format!(",\n# kept in a queue on disk (ctrlpanel-fwd-{q}.* in rsyslog's work directory, at most {QUEUE_MAX}) while {host} can't be reached\n"));
     }
-    if proto == Proto::Tls && !per_action_ca {
+    if proto == Proto::Tls && at == CaAt::Global {
         s.push_str(&format!("global(DefaultNetstreamDriverCAFile=\"{ca}\")\n"));
     }
     s.push_str(&format!("*.* action(type=\"omfwd\" target=\"{host}\" port=\"{port}\" protocol=\"{}\"", if proto == Proto::Udp { "udp" } else { "tcp" }));
     if proto == Proto::Tls {
         s.push_str(&format!("\n    StreamDriver=\"gtls\" StreamDriverMode=\"1\" StreamDriverAuthMode=\"x509/name\" StreamDriverPermittedPeers=\"{host}\""));
-        if per_action_ca {
+        if at == CaAt::Action {
             s.push_str(&format!(" StreamDriver.CAFile=\"{ca}\""));
         }
     }
@@ -250,7 +280,7 @@ pub fn add_plan(ctx: &Ctx, st: &State, host: &str, port: Option<u16>, proto: Pro
         return Err(format!("logs go to {host} already ({file}): remove that first"));
     }
     let ca = ca.trim();
-    if proto == Proto::Tls && (!ca.starts_with('/') || !ctx.exists(ca)) {
+    if proto == Proto::Tls && (!safe_path(ca) || !ctx.exists(ca)) {
         return Err(format!("CA file: the certificate that signed {host}'s (a PEM file that exists here)"));
     }
     let family = ctx.family;
@@ -269,17 +299,26 @@ pub fn add_plan(ctx: &Ctx, st: &State, host: &str, port: Option<u16>, proto: Pro
         plan.steps.push(install_step(family, &pkgs)?);
         plan.notes.push(format!("installs {}", pkgs.join(" and ")));
     }
-    // the CA on the action from 8.2108; before, in global(), which may be set only once
-    let per_action = st.rsyslog_version.is_none_or(|v| v >= (8, 2108));
-    if proto == Proto::Tls && !per_action
-        && let Some(f) = &st.global_ca
+    // the CA on the action from 8.2108; before, in global(), which may be set only once: a
+    // second TLS forward shares the CA that is there, or is refused
+    let at = match (st.rsyslog_version.is_none_or(|v| v >= (8, 2108)), &st.global_ca) {
+        (true, _) => CaAt::Action,
+        (false, None) => CaAt::Global,
+        (false, Some((_, set))) if set == ca => CaAt::Inherited,
+        (false, Some((f, set))) => {
+            let (a, b) = st.rsyslog_version.unwrap_or_default();
+            return Err(format!("rsyslog {a}.{b} takes one CA file for every TLS forward, in global(): {f} sets {set}. Use that CA (or one file holding both), or update rsyslog to 8.2108 or later"));
+        }
+    };
+    if proto == Proto::Tls && at == CaAt::Inherited
+        && let Some((f, _)) = &st.global_ca
     {
-        return Err(format!("rsyslog {}.{} takes the CA file only in global(), which {f} sets already: put {ca} there", st.rsyslog_version.map_or(0, |v| v.0), st.rsyslog_version.map_or(0, |v| v.1)));
+        plan.notes.push(format!("rsyslog takes one CA file for every TLS forward before 8.2108: this one uses {ca}, as set in {f}"));
     }
     if !ctx.exists(RSYSLOG_DIR) {
         plan.steps.push(Step::Mkdir { path: RSYSLOG_DIR.into(), mode: 0o755 });
     }
-    plan.steps.push(Step::Write { path: file, content: forward_conf(host, port, proto, ca, per_action), mode: 0o644 });
+    plan.steps.push(Step::Write { path: file, content: forward_conf(host, port, proto, ca, at), mode: 0o644 });
     plan.steps.push(Step::check(&["rsyslogd", "-N1"]));
     if st.rsyslog_active {
         plan.after.push(owned(&["systemctl", "restart", "rsyslog.service"]));
@@ -295,7 +334,7 @@ pub fn add_plan(ctx: &Ctx, st: &State, host: &str, port: Option<u16>, proto: Pro
         Proto::Tls => plan.notes.push(format!("the collector's certificate must name {host} (x509/name) and be signed by {ca}; it listens with TLS on {port}")),
     }
     if proto != Proto::Udp {
-        plan.notes.push(format!("while {host} can't be reached, messages wait on disk in rsyslog's work directory (up to {QUEUE_MAX}) and go when it is back; a crash or power loss can lose what is still in memory"));
+        plan.notes.push(format!("while {host} can't be reached, messages wait in a queue, kept on disk in rsyslog's work directory when rsyslog stops (up to {QUEUE_MAX}), and go when it is back. Still lost: the one message rsyslog is retrying if rsyslog restarts meanwhile, and what is in memory at a crash or power loss"));
     }
     if st.rsyslog && !st.gets_journal {
         plan.notes.push("rsyslog doesn't read the journal here (no imjournal, and journald's ForwardToSyslog isn't yes): only what programs send to syslog themselves is forwarded".into());
@@ -312,13 +351,20 @@ pub fn remove_plan(st: &State, what: &str) -> Result<Plan, String> {
     if what == "journal" || what == "journal-upload" || st.upload_url.as_ref().is_some_and(|(u, _)| u == what) {
         return upload_off_plan(st);
     }
+    // a row's whole target ("logs.example.net:514", "[2001:db8::5]:514"), or a host name
     let host = what.split(':').next().unwrap_or(what).trim_start_matches('[').trim_end_matches(']');
-    let Some(f) = st.forwards.iter().find(|f| f.via == "rsyslog" && f.ours && f.target.split(':').next() == Some(host)) else {
+    let Some(f) = st.forwards.iter().find(|f| f.via == "rsyslog" && f.ours && (f.target == what || f.target.split(':').next() == Some(host))) else {
         return match st.forwards.iter().find(|f| f.target.split(':').next() == Some(host)) {
             Some(f) => Err(format!("{} sends to {} from {}, which the panel didn't write: edit it there", f.via, f.target, f.place)),
             None => Err(format!("no forward to {}", crate::util::sanitize(what))),
         };
     };
+    // before 8.2108 the panel's first TLS forward holds the CA for the others in its global()
+    if st.global_ca.as_ref().is_some_and(|(g, _)| *g == f.file)
+        && let Some(other) = st.forwards.iter().find(|o| o.ours && o.file != f.file && o.how.contains("TLS"))
+    {
+        return Err(format!("{} sets the CA file that the TLS forward to {} uses too (rsyslog before 8.2108 takes it once, in global()): remove that one first", f.file, other.target));
+    }
     let mut plan = Plan::new(format!("Stop sending log messages to {} (rsyslog)", f.target), "logfwd").step(Step::Remove { path: f.file.clone() }).step(Step::check(&["rsyslogd", "-N1"]));
     if st.rsyslog_active {
         plan.after.push(owned(&["systemctl", "restart", "rsyslog.service"]));
@@ -355,7 +401,7 @@ pub fn upload_plan(ctx: &Ctx, st: &State, url: &str, key: &str, cert: &str, ca: 
     if https {
         for (what, path, key_name) in [("Client key", key, "ServerKeyFile"), ("Client certificate", cert, "ServerCertificateFile"), ("CA file", ca, "TrustedCertificateFile")] {
             let path = path.trim();
-            if !path.starts_with('/') || !ctx.exists(path) {
+            if !safe_path(path) || !ctx.exists(path) {
                 return Err(format!("{what}: a PEM file that exists here (https needs this machine's key and certificate, and the CA that signed the collector's)"));
             }
             conf.push_str(&format!("{key_name}={path}\n"));
@@ -402,6 +448,27 @@ pub fn upload_off_plan(st: &State) -> Result<Plan, String> {
     Ok(plan)
 }
 
+/// Log a test message (user.notice, tag ctrlpanel) with a marker to look for on the collector:
+/// "ctrlpanel test 1797040000-4242 from HOST". It goes the way every program's messages go, so
+/// it reaches each forward that takes user.notice.
+pub fn send_test() -> Result<String, String> {
+    let host = crate::util::read("/proc/sys/kernel/hostname").trim().to_string();
+    let msg = format!("ctrlpanel test {}-{} from {host}", crate::util::now_epoch(), std::process::id());
+    let o = crate::util::run(&["logger", "-t", "ctrlpanel", "-p", "user.notice", &msg]);
+    if o.ok() { Ok(msg) } else { Err(format!("logger failed: {}", o.reason())) }
+}
+
+/// rsyslog and journal-upload in a few words: "rsyslog 8.2302 running, reads the journal;
+/// journal-upload not installed".
+pub fn summary(st: &State) -> String {
+    let r = match (st.rsyslog, st.rsyslog_active, st.rsyslog_version) {
+        (false, _, _) => "rsyslog not installed".to_string(),
+        (true, a, v) => format!("rsyslog {} {}{}", v.map_or("?".into(), |(a, b)| format!("{a}.{b}")), if a { "running" } else { "not running" }, if st.gets_journal { ", reads the journal" } else { ", doesn't read the journal" }),
+    };
+    let u = if st.upload { if st.upload_active { "journal-upload running" } else { "journal-upload installed" } } else { "journal-upload not installed" };
+    format!("{r}; {u}")
+}
+
 /// One line per forward, for the command line.
 pub fn describe(st: &State) -> Vec<String> {
     let mut v = Vec::new();
@@ -445,32 +512,41 @@ mod tests {
         assert!(!valid_host("") && !valid_host("-oProxy") && !valid_host("a b") && !valid_host("x\"y"));
         assert!(valid_url("http://collector:19532") && valid_url("https://logs.example.net:19532/upload") && valid_url("http://[2001:db8::5]:19532"));
         assert!(!valid_url("ftp://x") && !valid_url("http://") && !valid_url("http://a b") && !valid_url("http://x:port"));
+        assert!(safe_path("/etc/pki/ca.pem") && !safe_path("ca.pem") && !safe_path("/x\"y") && !safe_path("/x\nURL=http://evil") && !safe_path("/x\\y"));
     }
 
     /// TCP: the reliable-forwarding queue; UDP: none; TLS: the driver, the mode that turns it on,
     /// the peer's name, and the CA on the action or in global() by version.
     #[test]
     fn drop_ins() {
-        let tcp = forward_conf("logs.example.net", 514, Proto::Tcp, "", true);
+        let tcp = forward_conf("logs.example.net", 514, Proto::Tcp, "", CaAt::Action);
         assert!(tcp.contains("*.* action(type=\"omfwd\" target=\"logs.example.net\" port=\"514\" protocol=\"tcp\""));
         for p in ["action.resumeRetryCount=\"-1\"", "queue.type=\"LinkedList\"", "queue.filename=\"ctrlpanel-fwd-logs.example.net\"", "queue.maxDiskSpace=\"1g\"", "queue.saveOnShutdown=\"on\""] {
             assert!(tcp.contains(p), "{p}: {tcp}");
         }
         assert!(!tcp.contains("StreamDriver"));
-        let udp = forward_conf("10.0.0.5", 514, Proto::Udp, "", true);
+        let udp = forward_conf("10.0.0.5", 514, Proto::Udp, "", CaAt::Action);
         assert!(udp.contains("protocol=\"udp\")") && !udp.contains("queue."), "{udp}");
-        let tls = forward_conf("logs.example.net", 6514, Proto::Tls, "/etc/pki/ca.pem", true);
+        let tls = forward_conf("logs.example.net", 6514, Proto::Tls, "/etc/pki/ca.pem", CaAt::Action);
         assert!(tls.contains("protocol=\"tcp\"") && tls.contains("StreamDriver=\"gtls\" StreamDriverMode=\"1\" StreamDriverAuthMode=\"x509/name\" StreamDriverPermittedPeers=\"logs.example.net\" StreamDriver.CAFile=\"/etc/pki/ca.pem\""), "{tls}");
         assert!(!tls.contains("global("));
-        let old = forward_conf("logs.example.net", 6514, Proto::Tls, "/etc/pki/ca.pem", false);
+        let old = forward_conf("logs.example.net", 6514, Proto::Tls, "/etc/pki/ca.pem", CaAt::Global);
         assert!(old.contains("global(DefaultNetstreamDriverCAFile=\"/etc/pki/ca.pem\")\n*.* action(") && !old.contains("StreamDriver.CAFile"), "{old}");
+        assert_eq!(global_ca_in(&old).as_deref(), Some("/etc/pki/ca.pem"));
+        assert_eq!(global_ca_in("# global(DefaultNetstreamDriverCAFile=\"/x\")\n"), None);
+        let shared = forward_conf("b.example.net", 6514, Proto::Tls, "/etc/pki/ca.pem", CaAt::Inherited);
+        assert!(!shared.contains("global(") && !shared.contains("CAFile") && shared.contains("StreamDriver=\"gtls\""), "{shared}");
         // what the panel writes reads back as a forward, through the same parser as the Logs section
-        let d = logging::parse_action(tcp.lines().skip_while(|l| l.starts_with('#')).collect::<Vec<_>>().join(" ").trim_start_matches("*.* "));
-        assert_eq!(d.kind, Kind::Remote);
+        let back = |conf: &str| logging::parse_action(conf.lines().filter(|l| !l.starts_with('#') && !l.starts_with("global(")).collect::<Vec<_>>().join(" ").trim_start_matches("*.* "));
+        let d = back(&tcp);
+        assert_eq!((d.kind, d.target.as_str(), d.note.as_str()), (Kind::Remote, "logs.example.net:514", "TCP"));
+        assert_eq!(back(&tls).note, "TLS");
+        assert_eq!(back(&old).note, "TLS");
+        assert_eq!(back(&udp).note, "UDP");
     }
 
     fn st(rsyslog: bool, version: Option<(u32, u32)>, gtls: bool) -> State {
-        State { rsyslog, rsyslog_version: version, gtls, rsyslog_active: rsyslog, gets_journal: true, systemd: true, family: Some(Family::Debian), ..Default::default() }
+        State { rsyslog, rsyslog_version: version, gtls, rsyslog_active: rsyslog, gets_journal: true, systemd: true, ..Default::default() }
     }
 
     #[test]
@@ -490,8 +566,22 @@ mod tests {
         let p = add_plan(&ctx, &st(true, Some((8, 2102)), true), "logs.example.net", None, Proto::Tls, "/etc/pki/ca.pem").unwrap();
         assert!(p.steps.iter().any(|s| matches!(s, Step::Write { content, .. } if content.contains("global(DefaultNetstreamDriverCAFile"))));
         let mut taken = st(true, Some((8, 2102)), true);
-        taken.global_ca = Some("/etc/rsyslog.conf".into());
-        assert!(add_plan(&ctx, &taken, "logs.example.net", None, Proto::Tls, "/etc/pki/ca.pem").unwrap_err().contains("global()"));
+        taken.global_ca = Some(("/etc/rsyslog.conf".into(), "/etc/pki/other.pem".into()));
+        assert!(add_plan(&ctx, &taken, "logs.example.net", None, Proto::Tls, "/etc/pki/ca.pem").unwrap_err().contains("one CA file for every TLS forward"));
+        // the same CA as global() already names: shared, nothing written to global()
+        taken.global_ca = Some(("/etc/rsyslog.conf".into(), "/etc/pki/ca.pem".into()));
+        let p = add_plan(&ctx, &taken, "logs.example.net", None, Proto::Tls, "/etc/pki/ca.pem").unwrap();
+        assert!(p.steps.iter().any(|s| matches!(s, Step::Write { content, .. } if !content.contains("global(") && !content.contains("CAFile"))));
+        assert!(p.notes.iter().any(|n| n.contains("as set in /etc/rsyslog.conf")));
+        // and the forward that holds it can't go first
+        let mut two = st(true, Some((8, 2102)), true);
+        two.global_ca = Some((forward_file("a.example.net"), "/etc/pki/ca.pem".into()));
+        two.forwards = vec![
+            Forward { via: "rsyslog".into(), target: "a.example.net:6514".into(), how: "TCP, TLS".into(), file: forward_file("a.example.net"), ours: true, ..Default::default() },
+            Forward { via: "rsyslog".into(), target: "b.example.net:6514".into(), how: "TCP, TLS".into(), file: forward_file("b.example.net"), ours: true, ..Default::default() },
+        ];
+        assert!(remove_plan(&two, "a.example.net").unwrap_err().contains("remove that one first"));
+        assert!(remove_plan(&two, "b.example.net").is_ok());
         // no rsyslog: installed and started; on Arch: refused
         let p = add_plan(&ctx, &State { rsyslog_active: false, ..st(false, None, false) }, "10.0.0.5", Some(1514), Proto::Udp, "").unwrap();
         let runs: Vec<String> = p.steps.iter().filter_map(|s| match s { Step::Run { argv, .. } => Some(argv.join(" ")), _ => None }).collect();

@@ -214,7 +214,7 @@ toggles, the hint bar's keys and every dialog button.
 | 2 | Processes | CPU, memory, threads; per process: executable, cgroup, every namespace (flagged when it differs from PID 1), capabilities, seccomp, NoNewPrivs, open files, sockets. A SIGNS column flags processes that hide what they are: a user process named like a kernel thread, a program running from memory, a temporary directory or a deleted file, raw or packet sockets (BPFDoor-style backdoors). Disk I/O: which processes read and write storage now (also a click on the Dashboard's Disk I/O panel). Tree: every process under its parent for triage, with user, age, CPU, memory, listening ports, remote hosts, signs, threads, disk rates, open files and sockets; Enter for everything, including the chain of parents and the raw /proc files | TERM, KILL, HUP, freeze and resume, any signal; set priority (nice), scheduling policy, I/O class, CPU affinity, OOM adjustment and the open-files limit, each undone by the old value; open the scripts and files it refers to; "Suspicious only" |
 | 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it; set resource limits (memory, CPU, tasks, nice, open files) |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters; create a scheduled job as a systemd timer or a cron.d entry |
-| 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one; Crashes: core dumps with `coredumpctl info` |
+| 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text; Forwarding: every way logs leave the machine | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one; Crashes: core dumps with `coredumpctl info`; Forwarding: send a copy to a collector with rsyslog (UDP, TCP or TLS) or upload the journal, a test message |
 | 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections; Tools (ping, route, DNS, TCP port); the process tree limited to processes with sockets | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept); edit /etc/hosts |
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it) |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; unban an address; edit or add a limits or profile.d file |
@@ -278,6 +278,23 @@ unless other software's chains would be saved too). Each change waits to be kept
 is in charge, `s` (or `ctrlpanel fw setup`) turns ufw or firewalld on with SSH allowed first, or
 installs one; `e` edits a hand-written ruleset's file, checked but not applied on save.
 `tests/e2e/firewall_matrix.py` runs each case on real rulesets in containers.
+
+**Logs off the machine.** Logs > Forwarding (or `ctrlpanel logs forward`) lists every way logs
+leave: rsyslog and syslog-ng rules that send to another host, the journal's uploader, auditd's
+remote plugin and running log-shipping agents, each with the file that sets it. `a` sends a copy
+of every message to a collector with rsyslog, as one drop-in checked by `rsyslogd -N1` before
+rsyslog restarts:
+- TCP, the default, and TLS retry for ever and queue while the collector is down (on disk when
+  rsyslog stops, up to 1 GB), so what was logged meanwhile arrives once it is back; a restart of
+  rsyslog during the outage loses the one message it was retrying (tested: rsyslog 8.2302 to
+  8.2312). UDP is sent or lost;
+- TLS checks that the collector's certificate names it and is signed by the CA given, and the
+  panel installs rsyslog's TLS driver where it is missing;
+- where rsyslog doesn't read the journal, the preview says only what programs send to syslog
+  will go.
+
+`u` uploads the journal itself with systemd-journal-upload, and `t` logs a test message to look
+for on the collector. Forwards the panel didn't write are shown, not touched.
 
 **System profiles.** Settings > System profile (or `ctrlpanel profile export NAME`) saves chosen
 areas of a machine's configuration to a JSON file: tuning values that differ from the defaults,
@@ -849,6 +866,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Services: `u`, `o` | edit the unit file, or its override drop-in |
 | Users: `p`, `e`, `F`; SSH keys: `n`, `x`, `f` | password, aging and expiry, reset failed logins; add, remove a key, fix permissions |
 | Logs > Journal: `f`, `e`, `p`, `K`, `a` | filters; errors this boot, errors in the previous boot, kernel, everything |
+| Logs > Forwarding: `a`, `u`, `x`, `t` | send to a collector (rsyslog), upload the journal, remove the panel's forward, log a test message |
 | Startup > Scheduled: `n` | a new job (systemd timer or cron) |
 | Packages: `h` (Installed), `t`, `e` (Sources) | hold or release; a repository on or off, edit its file |
 | Security > Certificates: `n`, `x`; Access control: Enter, `m`, `c`, `e` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce |

@@ -314,7 +314,13 @@ pub fn parse_action(a: &str) -> Dest {
             },
             "omfwd" => {
                 let port = p.get("port").map(|x| format!(":{x}")).unwrap_or_default();
-                let proto = p.get("protocol").map(|x| x.to_ascii_uppercase()).unwrap_or_else(|| "UDP".into());
+                let mut proto = p.get("protocol").map(|x| x.to_ascii_uppercase()).unwrap_or_else(|| "UDP".into());
+                // a TLS stream driver in mode 1 (the mode that turns TLS on)
+                let driver = p.get("streamdriver").or_else(|| p.get("streamdriver.name")).map(|x| x.to_ascii_lowercase());
+                let mode = p.get("streamdrivermode").or_else(|| p.get("streamdriver.mode"));
+                if proto == "TCP" && driver.is_some_and(|x| x == "gtls" || x == "ossl") && mode.is_some_and(|m| m == "1") {
+                    proto = "TLS".into();
+                }
                 d(Kind::Remote, &format!("{}{port}", p.get("target").map(String::as_str).unwrap_or("?")), &proto)
             }
             "omrelp" => d(Kind::Remote, &format!("{}{}", p.get("target").map(String::as_str).unwrap_or("?"), p.get("port").map(|x| format!(":{x}")).unwrap_or_default()), "RELP"),
