@@ -175,6 +175,7 @@ _ctrlpanel() {
         'autofs:autofs mount points, maps and shares'
         'raid:software RAID arrays, their members, checks and monitoring'
         'logs:logs sent off this machine: rsyslog to a collector, the journal uploaded'
+        'shares:NFS exports and Samba shares served here, other shares mounted here'
         'btrfs:btrfs space, device errors, scrub, balance and snapshots'
         'backups:backup jobs: last success, schedule, where to; run now, timer on or off'
         'ldap:where accounts come from; join or leave an LDAP directory through SSSD'
@@ -278,6 +279,32 @@ _ctrlpanel() {
             _values 'protocol' 'udp[sent or lost]' 'tcp[queued while the collector is down]' 'tls[encrypted, the collector checked]' && ret=0
           elif (( CURRENT == 6 )) && [[ $words[3] == add ]]; then
             _files && ret=0
+          else
+            _arguments $common '--json[JSON output]' && ret=0
+          fi
+          ;;
+        shares)
+          # words[1] is shares: CURRENT 2 is nfs, smb, mount or unmount, 3 its action
+          if (( CURRENT == 2 )); then
+            _values 'shares' 'list[what is shared and mounted]' 'nfs[NFS exports]' 'smb[Samba shares]' 'mount[mount another machine share]' 'unmount[unmount one and forget it]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == nfs ]]; then
+            _values 'nfs' 'add[export a directory]' 'remove[stop exporting it]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == smb ]]; then
+            _values 'smb' 'add[share a directory]' 'remove[stop sharing it]' 'password[set a Samba password]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == mount ]]; then
+            _values 'kind' 'nfs[HOST:/path]' 'smb[//HOST/share]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == unmount ]]; then
+            _directories && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == smb && $words[3] == password ]]; then
+            _users && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[3] == add ]]; then
+            [[ $words[2] == nfs ]] && _directories && ret=0
+          elif (( CURRENT == 5 )) && [[ $words[2] == smb && $words[3] == add ]]; then
+            _directories && ret=0
+          elif (( CURRENT == 6 )) && [[ $words[3] == add ]]; then
+            _values 'access' 'ro[read-only]' 'rw[read-write]' && ret=0
+          elif (( CURRENT == 5 )) && [[ $words[2] == mount ]]; then
+            _directories && ret=0
           else
             _arguments $common '--json[JSON output]' && ret=0
           fi

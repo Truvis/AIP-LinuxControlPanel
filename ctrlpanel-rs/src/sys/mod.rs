@@ -128,3 +128,5 @@ pub mod users;
 pub mod directory;
 /// Network block devices: NBD (nbd-client) and iSCSI (iscsiadm).
 pub mod netdisk;
+/// Shares: NFS exports and Samba shares served here, and other machines' shares mounted here.
+pub mod shares;

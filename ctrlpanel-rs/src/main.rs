@@ -328,6 +328,25 @@ USAGE
                                               upload the journal with systemd-journal-upload (https
                                               needs this machine's key and certificate and the CA)
   ctrlpanel logs forward test                 log a test message (logger) to look for on the collector
+  ctrlpanel shares [--json]                   what this machine serves over NFS and SMB (Samba), other
+                                              machines' shares mounted here, and what is risky about them
+  ctrlpanel shares nfs add PATH CLIENTS [rw|ro] [OPTIONS]
+                                              export PATH to CLIENTS (hosts, 10.0.0.0/24, *.example.com,
+                                              @netgroup, * for everyone; comma-separated), read-only by
+                                              default, in /etc/exports.d/ctrlpanel.exports
+  ctrlpanel shares nfs remove PATH [CLIENT]   stop exporting PATH (to CLIENT), the panel's exports only
+  ctrlpanel shares smb add NAME PATH [rw|ro] [USERS|guest]
+                                              share PATH as NAME with Samba: for USERS (user names and
+                                              @groups, comma-separated), anyone with a Samba password, or
+                                              guests without one
+  ctrlpanel shares smb remove NAME            stop sharing NAME, the panel's shares only
+  ctrlpanel shares smb password USER          set USER's Samba password (smbpasswd asks for it)
+  ctrlpanel shares mount nfs HOST:/PATH DIR   mount another machine's NFS export at DIR (fstab, automount)
+  ctrlpanel shares mount smb //HOST/SHARE DIR [USER|guest] [OWNER]
+                                              mount an SMB share at DIR as USER (the password is asked for
+                                              and kept in a root-only credentials file) or as guest; files
+                                              owned by OWNER here
+  ctrlpanel shares unmount DIR                unmount a share and forget it (its fstab line and credentials)
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -610,6 +629,7 @@ fn main() -> ExitCode {
         Some("btrfs") => btrfs_cmd(&d, rest, &o),
         Some("backups") => backups_cmd(&d, rest, &o),
         Some("logs") => logs_cmd(&d, rest, &o),
+        Some("shares") => shares_cmd(&d, rest, &o),
         Some(c @ ("user" | "group" | "fstab" | "pkg" | "fw")) => manage_cmd(&d, c, rest, &o),
         Some("service") => service_cmd(rest, &o),
         Some("system") => system_cmd(rest, &o),
@@ -792,6 +812,14 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
     match engine.apply(plan) {
         Ok(rec) => {
             println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
+            if let Some((cmd, args)) = plan.then_run.split_first() {
+                let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
+                if !ok {
+                    eprintln!("{} {} didn't finish; the change itself stays (undo it with `ctrlpanel rollback {}`)", paint("note:", "33"), cmd, rec.id);
+                    return ExitCode::from(1);
+                }
+            }
             if let Some(k) = &plan.keep {
                 println!("{}", paint(&format!("Open a NEW session and check that you can still connect. Type 'keep' within {}s or the change is rolled back.", k.secs), "33;1"));
                 print!("> ");
@@ -1665,6 +1693,79 @@ fn logs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         ["upload", url] => logfwd::upload_plan(&ctx, &st, url, "", "", ""),
         ["upload", url, key, cert, ca] => logfwd::upload_plan(&ctx, &st, url, key, cert, ca),
         _ => Err("usage: ctrlpanel logs forward [list] | add HOST[:PORT] [udp|tcp|tls] [CAFILE] | remove HOST|journal | upload URL [KEY CERT CA] | test".into()),
+    };
+    plan_or_fail(plan, o)
+}
+
+/// Shares (sys::shares): NFS exports and Samba shares served here, Samba passwords, and other
+/// machines' shares mounted here.
+fn shares_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::shares::{self, Level};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let changes = !matches!(words.as_slice(), [] | ["list"]);
+    if changes && !util::is_root() && !o.dry {
+        return fail("changing shares needs root (try --dry-run to preview)".into());
+    }
+    let ctx = Ctx::system(d.family);
+    let st = shares::read(&ctx);
+    let access = |w: Option<&&str>| match w.copied() {
+        None | Some("ro") => Ok(false),
+        Some("rw") => Ok(true),
+        Some(x) => Err(format!("{}: rw or ro", util::sanitize(x))),
+    };
+    let plan = match words.as_slice() {
+        [] | ["list"] => {
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("{}", paint(&format!("NFS: {}", if !st.nfs { "server not installed".to_string() } else { format!("server {}", if st.nfs_active { "running" } else { "not running" }) }), "1"));
+            for e in &st.exports {
+                println!("  {:<28} {:<20} {:<40} {}{}{}", e.path, e.client, e.access(), e.place, if e.live { "" } else { "  (not exported now)" }, if e.ours { "  (ctrlpanel)" } else { "" });
+            }
+            println!("{}", paint(&format!("SMB: {}", if !st.smb { "Samba not installed".to_string() } else { format!("{} {}", st.smb_unit, if st.smb_active { "running" } else { "not running" }) }), "1"));
+            for s in &st.shares {
+                println!("  [{}] {:<24} {:<36} {}{}", s.name, s.path, s.access(), if s.valid_users.is_empty() { "any Samba user".to_string() } else { s.valid_users.clone() }, if s.ours { "  (ctrlpanel)" } else { "" });
+            }
+            if let Some(u) = &st.smb_users {
+                println!("  Samba passwords: {}", if u.is_empty() { "none".to_string() } else { u.join(", ") });
+            }
+            println!("{}", paint("Mounted from other machines", "1"));
+            for m in &st.mounts {
+                println!("  {:<5} {:<30} {:<24} {}{}{}", m.kind.to_uppercase(), m.source, m.target, if m.mounted { "mounted" } else { "not mounted" }, if m.fstab { ", in fstab" } else { "" }, if m.ours { "  (ctrlpanel)" } else { "" });
+            }
+            for w in &st.warnings {
+                let c = match w.level {
+                    Level::Risk => "31",
+                    Level::Broken => "33",
+                    Level::Note => "36",
+                };
+                println!("{}  {}: {}", paint(&format!("{:<6}", format!("{:?}", w.level).to_lowercase()), c), w.about, w.text);
+            }
+            return if st.warnings.iter().any(|w| w.level == Level::Risk) { ExitCode::from(2) } else { ExitCode::SUCCESS };
+        }
+        ["nfs", "add", path, clients, more @ ..] if more.len() <= 2 => match access(more.first()) {
+            Ok(rw) => shares::nfs_add_plan(&ctx, &st, path, clients, rw, more.get(1).copied().unwrap_or("")),
+            Err(e) => Err(e),
+        },
+        ["nfs", "remove", path] => shares::nfs_remove_plan(&ctx, &st, path, None),
+        ["nfs", "remove", path, client] => shares::nfs_remove_plan(&ctx, &st, path, Some(client)),
+        ["smb", "add", name, path, more @ ..] if more.len() <= 2 => match access(more.first()) {
+            Ok(rw) => {
+                let who = more.get(1).copied().unwrap_or("");
+                shares::smb_add_plan(&ctx, &st, name, path, rw, if who == "guest" { "" } else { who }, who == "guest")
+            }
+            Err(e) => Err(e),
+        },
+        ["smb", "remove", name] => shares::smb_remove_plan(&ctx, &st, name),
+        ["smb", "password", user] => shares::smb_password_plan(&ctx, &st, user),
+        ["mount", kind @ ("nfs" | "smb"), source, target, more @ ..] if more.len() <= 2 => shares::mount_plan(&ctx, &st, kind, source, target, more.first().copied().unwrap_or(""), more.get(1).copied().unwrap_or("")),
+        ["unmount", target] => shares::unmount_plan(&ctx, &st, target),
+        _ => Err("usage: ctrlpanel shares [list] | nfs add PATH CLIENTS [rw|ro] [OPTIONS] | nfs remove PATH [CLIENT] | smb add NAME PATH [rw|ro] [USERS|guest] | smb remove NAME | smb password USER | mount nfs HOST:/PATH DIR | mount smb //HOST/SHARE DIR [USER|guest] [OWNER] | unmount DIR".into()),
     };
     plan_or_fail(plan, o)
 }

@@ -87,6 +87,7 @@ _ctrlpanel() {
             btrfs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             backups) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             logs) [[ $sub == forward && (n -eq 2 || ${args[2]-} == list) ]] && cand+=(--json) ;;
+            shares) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             ldap) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
             netdisk) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             system) [[ -z $sub ]] && cand+=(--json) ;;
@@ -102,7 +103,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs ldap netdisk fw preload scan troubleshoot controls autostart modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan troubleshoot controls autostart modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -402,6 +403,30 @@ _ctrlpanel() {
                     cand=(udp tcp tls)
                 elif ((n == 5)) && [[ ${args[2]-} == add ]]; then
                     mapfile -t cand < <(compgen -f -- "${cur:-/etc/}")
+                fi
+                ;;
+            shares)
+                if ((n == 1)); then
+                    cand=(list nfs smb mount unmount)
+                elif ((n == 2)) && [[ $sub == nfs ]]; then
+                    cand=(add remove)
+                elif ((n == 2)) && [[ $sub == smb ]]; then
+                    cand=(add remove password)
+                elif ((n == 2)) && [[ $sub == mount ]]; then
+                    cand=(nfs smb)
+                elif ((n == 2)) && [[ $sub == unmount ]]; then
+                    # the network mounts
+                    mapfile -t cand < <(awk '$3 ~ /^(nfs4?|cifs|smb3)$/ { print $2 }' /proc/mounts /etc/fstab 2>/dev/null | sort -u)
+                elif ((n == 3)) && [[ $sub == smb && ${args[2]-} == password ]]; then
+                    mapfile -t cand < <(compgen -u -- "$cur")
+                elif ((n == 3)) && [[ ${args[2]-} == add || $sub == mount ]]; then
+                    mapfile -t cand < <(compgen -d -- "${cur:-/srv/}")
+                elif ((n == 4)) && [[ ${args[2]-} == add ]]; then
+                    [[ $sub == smb ]] && mapfile -t cand < <(compgen -d -- "${cur:-/srv/}")
+                elif ((n == 5)) && [[ ${args[2]-} == add ]]; then
+                    cand=(rw ro)
+                elif ((n == 4)) && [[ $sub == mount ]]; then
+                    mapfile -t cand < <(compgen -d -- "${cur:-/mnt/}")
                 fi
                 ;;
             raid)
