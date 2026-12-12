@@ -142,14 +142,31 @@ def tabs(section, first_wait, names, waits=None):
 
 pump(8)  # the first screen, the startup security scan, and apps discovery
 if ONLY == "storage-vm":
-    # Storage's kernel-backed tabs (RAID, Btrfs, Network disks), in a VM with them set up
+    # Storage's kernel-backed tabs (Disks with real partitions, RAID, Btrfs, Network disks), in a
+    # VM with them set up (capture-vm-setup.sh)
     key("7", 3)
-    for _ in range(7):
+    for _ in range(5):
         key("v", 1.2)
+    pump(30)  # Disks reads every disk in the background (slow in an emulated VM)
+    shot("14f-storage-disks")
+    key("v", 1.2)
+    key("v", 1.2)
     shot("14h-storage-raid")
     key("v", 2); shot("14i-storage-btrfs")
     key("v", 2)
     key("v", 2); shot("14k-storage-network-disks")
+    key("q", 1)
+    sys.exit(0)
+if ONLY == "security-vm":
+    # Security's Access control and Controls, in a VM with SELinux enforcing, a denial (sshd on an
+    # unlabelled port) and the STIG audit rules loaded (README: Screenshots)
+    key("0", 12)  # the checks run when Security opens
+    for _ in range(3):
+        key("v", 2)
+    pump(20)  # the overview reads the denials (ausearch, audit2why)
+    shot("32c-security-access-control")
+    key("v", 4); shot("32-security-controls")
+    key("D", 4); shot("32b-security-controls-auditd")
     key("q", 1)
     sys.exit(0)
 if ONLY == "history":
@@ -269,6 +286,8 @@ key("?", 1); shot("25-help")
 key(ESC, 0.5)
 key("T", 1.5); shot("26-theme-day")
 key("q", 1)
+# T saved Day as the theme: put Night back for the captures that come after this one
+subprocess.run(["sed", "-i", "s/^theme=.*/theme=Night/", os.path.expanduser("~/.config/ctrlpanel/config")])
 try:
     os.kill(pid, 9)
 except ProcessLookupError:

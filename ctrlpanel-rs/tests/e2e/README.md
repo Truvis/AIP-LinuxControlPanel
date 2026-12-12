@@ -454,12 +454,13 @@ behind a TLS-inspecting proxy, install its CA in the guest first).
 The screens in `screenshots/` come from `capture.py`, a tour of every section and tab with the
 dialogs and previews worth showing (each declined), in a booted Ubuntu 24.04 container
 (privileged, cgroup2 mounted, systemd as PID 1, hostname web01) with nginx, sshd, cron, ufw,
-chrony, autofs, restic, mdadm, btrfs-progs, lvm2 and flatpak installed:
+chrony, autofs, restic, mdadm, btrfs-progs, lvm2, flatpak, sudo and fdisk installed (without sudo
+the sudo rules screen is empty; without fdisk, Disks reads no partition tables):
 
 ```bash
 mkdir -p work-cap/shots && cp target/release/ctrlpanel tests/e2e/capture.py work-cap/
 docker run -d --name cap2404 --hostname web01 --privileged -v "$PWD/work-cap:/work" ubuntu:24.04 \
-  sh -c 'apt-get update && apt-get install -y systemd systemd-sysv python3 openssh-server nginx cron ufw chrony autofs restic mdadm btrfs-progs lvm2 flatpak; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
+  sh -c 'apt-get update && apt-get install -y systemd systemd-sysv python3 openssh-server nginx cron ufw chrony autofs restic mdadm btrfs-progs lvm2 flatpak sudo fdisk; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
 docker exec cap2404 python3 /work/capture.py --setup      # demo accounts, keys, jobs, maps, rules, logins
 docker exec cap2404 python3 /work/capture.py              # about 5 minutes
 python3 tests/e2e/render.py work-cap/shots screenshots     # needs pyte and rsvg-convert
@@ -467,10 +468,25 @@ python3 tests/e2e/render.py work-cap/shots screenshots     # needs pyte and rsvg
 
 A container without IPv6 needs nginx's `listen [::]:80` taken out, and auditd can't run in one
 (disable it); the automount daemon needs the host kernel's autofs (the maps show either way).
-RAID, Btrfs and Network disks come from a Fedora 44 VM (`qemu_vm.py`, two blank disks) with a
-RAID 1 array mounted, its btrfs root with a read-only snapshot, and `netdisk-servers.sh`'s NBD
-export and iSCSI target connected: `python3 /work/capture.py /work/ctrlpanel /work/shots-vm
---only storage-vm`, rendered the same way.
+Disks, RAID, Btrfs and Network disks come from a Fedora 44 VM (`qemu_vm.py`, four blank 1 GiB
+disks: `CTRLPANEL_VM_DISKS=4x1G`) set up by `capture-vm-setup.sh` (mdadm, nbd,
+scsi-target-utils, iscsi-initiator-utils, lvm2, xfsprogs and dosfstools installed): a gpt disk
+with ext4 mounted, xfs, swap on and an EFI partition, a dos disk with btrfs and an LVM physical
+volume, a RAID 1 array of the other two mounted, a read-only snapshot of the btrfs root, and
+`netdisk-servers.sh`'s NBD export and iSCSI target connected: `python3 /work/capture.py
+/work/ctrlpanel /work/shots-vm --only storage-vm`, rendered the same way. Security's Access
+control and Controls come from the same VM with SELinux enforcing, a denial made by sshd on a
+port the policy doesn't give it (`Port 2223` in an sshd_config.d file) and the STIG audit rules
+(`ctrlpanel controls auditd stig`): `--only security-vm`.
+
+Without systemd-nspawn, the booted Docker container above stands in for the nspawn machines of
+the sections below: `capture_apps.py`, `capture_manage.py` and `capture_hardening.py` run in it
+(add haproxy for the apps); for the hardening screens a veth pair gives it the `host0` link
+(`ip link add ve-cap type veth peer name host0 netns $(docker inspect -f '{{.State.Pid}}' NAME)`,
+then 10.42.0.1/24 on `ve-cap`); `capture_net.py` runs in a second one with netplan.io and
+network-manager, after `e2e-net.sh` (whose change history is best moved aside first: it ends with
+a change it cut off on purpose, which the panel then reports at start). The theme pictures come
+from `capture_themes.py`: its capture step in the container, its tile step on the host.
 
 The network, firewall, hardening and audit screens (`screenshots/hardening/`) come from
 `capture_hardening.py` in Ubuntu 24.04, booted with a network link instead of
