@@ -82,6 +82,45 @@ naming the selected row, a double click on a row in every section, a popup's act
 | AlmaLinux 8 (rsyslog 8.2102) booted | `e2e-logfwd-old-rsyslog.sh`: the CA in global() and delivery over TLS; a second TLS forward shares it, one with another CA is refused, and the one holding it can't be removed first | 9 |
 | AlmaLinux 10, plain container | `logfwd_ui.py`: Logs › Forwarding, the add form (CA field only for TLS), preview, the row marked as the panel's, x, t | 13 |
 
+## Every distribution at once
+
+Three runners cover the supported distributions in one go (from `ctrlpanel-rs/`, as root, with
+Docker; the release build, `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17`,
+runs on all of them):
+
+```bash
+bash tests/e2e/compat.sh --fuzz        # 19 images: the CLI matrix as root and as nobody, the fuzzer
+```
+
+```bash
+EXTRA_CA=/path/to/proxy-ca.crt JOBS=3 python3 tests/e2e/sweep.py BINARY OUTDIR      # 15 booted containers
+```
+
+```bash
+PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed.iso CTRLPANEL_VM_PASSWORD=ctrlpanel \
+  python3 tests/e2e/sweep_vm.py u2404:deb noble-server-cloudimg-amd64.img BINARY OUTDIR
+```
+
+- `compat.sh` starts each image with `sleep infinity` (no systemd, most tools missing), so every
+  fallback path runs; `IMAGES="..."` picks other images.
+- `sweep.py` boots each distribution in a privileged Docker container whose PID 1 is
+  `sweep-boot.sh`: it installs the packages the suites need (OpenSSH, cron, nginx, haproxy, ufw
+  or firewalld, sysstat, autofs, D-Bus...), moves itself into a cgroup2 directory of its own and
+  a cgroup namespace rooted there, then starts systemd. On a cgroup v1 host every container that
+  mounts cgroup2 sees the same root, and two systemds sharing it stop each other's units. Each
+  suite then runs as a transient service of that systemd (`systemd-run --wait --pipe`), as an
+  administrator's shell would: a process `docker exec` starts sits outside the container's
+  cgroups, where systemd 257's logind refuses it ("Protocol driver not attached"). The command
+  line matrix runs as root and as nobody too. Results go to `OUTDIR/results.json` and
+  `results.md`, each suite's output to `OUTDIR/NAME/SUITE.log`; run it again on the same OUTDIR to
+  resume (`FORCE=1` reruns finished distributions).
+- `sweep_vm.py` runs the suites that need a kernel of their own (disks and LVM, RAID, AppArmor or
+  SELinux, kernel modules, troubleshooting, the rootkit scan, temperatures, NBD and iSCSI, shares,
+  the controls) in a QEMU guest through `qemu_vm.py`: it prepares a guest from a cloud image once
+  (the packages, through the proxy, with apt pointed at https), then boots a fresh overlay per
+  group with the blank disks or ACPI tables the group needs. A guest whose kernel has no 9p (the
+  RHEL family) gets the work folder as a read-only CD (`CTRLPANEL_WORK_ISO=1`).
+
 ## 1. Root filesystems
 
 Ubuntu 24.04 (on a Debian/Ubuntu host with debootstrap):

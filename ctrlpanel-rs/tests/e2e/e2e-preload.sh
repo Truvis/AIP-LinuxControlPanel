@@ -48,7 +48,8 @@ if [ $DROP != /dev/shm ]; then
     cp "$LIBZ" /dev/shm/libz-e2e.so
     LD_PRELOAD=/dev/shm/libz-e2e.so sleep 600 2>/dev/null & SLP2=$!
 fi
-python3 -c "import os,mmap,time; fd=os.memfd_create('e2e'); os.write(fd, b'\x90'*4096); m=mmap.mmap(fd,4096,prot=mmap.PROT_READ|mmap.PROT_EXEC); time.sleep(600)" & PY=$!
+# os.memfd_create needs Python 3.8; AlmaLinux 8's 3.6 calls glibc's (2.27 and later) through ctypes
+python3 -c "import os,mmap,time,ctypes; fd=os.memfd_create('e2e') if hasattr(os,'memfd_create') else ctypes.CDLL(None, use_errno=True).memfd_create(b'e2e', 0); os.write(fd, b'\x90'*4096); m=mmap.mmap(fd,4096,prot=mmap.PROT_READ|mmap.PROT_EXEC); time.sleep(600)" & PY=$!
 # Debian calls the service cron, RHEL crond: give whichever exists a drop-in that sets
 # LD_PRELOAD, plus a login script and a sudo rule that pass loader variables on.
 unit=cron; systemctl cat crond.service >/dev/null 2>&1 && unit=crond

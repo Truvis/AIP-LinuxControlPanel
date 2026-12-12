@@ -65,6 +65,9 @@ systemctl enable --now demoapp.service >/dev/null 2>&1
 # sshd is socket-activated (Ubuntu 22.10 on)
 WC=$(grep -o 'worker_connections *[0-9]*' /etc/nginx/nginx.conf | head -1)
 SOCKET=no; systemctl is-enabled --quiet ssh.socket 2>/dev/null && SOCKET=yes
+# behind ssh.socket the first connection starts ssh.service, which then keeps running: stop it,
+# so the socket alone listens, as before anyone logged in (an earlier suite's SSH logins start it)
+[ $SOCKET = yes ] && systemctl stop ssh.service 2>/dev/null
 list=$($C apps)
 check "nginx discovered, running, with its check" 'echo "$list" | grep -E "^nginx .*running.*check: nginx -t"'
 check "haproxy discovered" 'echo "$list" | grep -q "^haproxy"'

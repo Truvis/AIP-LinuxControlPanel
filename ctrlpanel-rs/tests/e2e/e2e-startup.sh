@@ -204,7 +204,7 @@ $CP startup off desktop:/etc/xdg/autostart/cpdemo.desktop --yes > $O/desk-off.tx
 t "Hidden=true added" grep -qx "Hidden=true" /etc/xdg/autostart/cpdemo.desktop
 rb; t "rollback restores the exact file" same /etc/xdg/autostart/cpdemo.desktop $O/desktop.orig
 mkdir -p /home/alice/.config/autostart; cp $O/desktop.orig /home/alice/.config/autostart/cpdemo.desktop; chown -R alice:alice /home/alice/.config; chmod 600 /home/alice/.config/autostart/cpdemo.desktop
-$CP startup off desktop:/home/alice/.config/autostart/cpdemo.desktop --yes >/dev/null 2>&1 && ok "alice's copy turned off" || bad "user copy failed"
+$CP startup off desktop:/home/alice/.config/autostart/cpdemo.desktop --yes >$O/last.txt 2>&1 && ok "alice's copy turned off" || { bad "user copy failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 t "still owned by alice, mode 600" test "$(stat -c '%U %a' /home/alice/.config/autostart/cpdemo.desktop)" = "alice 600"
 rb
 # alice swaps her autostart folder for a link to the system folder: root writing "her" file
@@ -243,7 +243,7 @@ crontab -u alice -r; rm -f /tmp/cpdemo-cron-a /tmp/cpdemo-cron-b
 
 section "cron.daily script: the executable bit decides"
 mkdir -p /etc/cron.daily; printf '#!/bin/sh\nexit 0\n' > /etc/cron.daily/cpdemo; chmod 755 /etc/cron.daily/cpdemo
-$CP startup off periodic:/etc/cron.daily/cpdemo --yes >/dev/null 2>&1 && ok "turned off" || bad "failed"
+$CP startup off periodic:/etc/cron.daily/cpdemo --yes >$O/last.txt 2>&1 && ok "turned off" || { bad "failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 tn "no longer executable, so run-parts skips it" test -x /etc/cron.daily/cpdemo
 if [ $FAM = debian ]; then tn "Debian's run-parts --test leaves it out" sh -c "run-parts --test /etc/cron.daily | grep -q /cpdemo$"; fi
 rb; t "executable again" test -x /etc/cron.daily/cpdemo
@@ -251,14 +251,14 @@ rm -f /etc/cron.daily/cpdemo
 
 section "kernel modules at boot: a line in /etc, and a vendor file masked with /dev/null"
 printf 'loop\ndummy\n' > /etc/modules-load.d/cpdemo.conf; cp /etc/modules-load.d/cpdemo.conf $O/mod.orig
-$CP startup off module:/etc/modules-load.d/cpdemo.conf:dummy --yes >/dev/null 2>&1 && ok "dummy turned off" || bad "failed"
+$CP startup off module:/etc/modules-load.d/cpdemo.conf:dummy --yes >$O/last.txt 2>&1 && ok "dummy turned off" || { bad "failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 t "line prefixed (a comment for modules-load.d)" grep -qx "#ctrlpanel-off# dummy" /etc/modules-load.d/cpdemo.conf
 rb; t "rollback restores the file" same /etc/modules-load.d/cpdemo.conf $O/mod.orig
 rm -f /etc/modules-load.d/cpdemo.conf
 mkdir -p /usr/lib/modules-load.d; echo vhost_net > /usr/lib/modules-load.d/cpdemo-vendor.conf
-$CP startup off modfile:cpdemo-vendor.conf --yes >/dev/null 2>&1 && ok "vendor file turned off" || bad "failed"
+$CP startup off modfile:cpdemo-vendor.conf --yes >$O/last.txt 2>&1 && ok "vendor file turned off" || { bad "failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 t "/etc link to /dev/null" test "$(readlink /etc/modules-load.d/cpdemo-vendor.conf)" = /dev/null
-$CP startup on modfile:cpdemo-vendor.conf --yes >/dev/null 2>&1 && ok "turned back on" || bad "on failed"
+$CP startup on modfile:cpdemo-vendor.conf --yes >$O/last.txt 2>&1 && ok "turned back on" || { bad "on failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 tn "link removed" test -L /etc/modules-load.d/cpdemo-vendor.conf
 rb; t "rolling back 'on' recreates the link" test "$(readlink /etc/modules-load.d/cpdemo-vendor.conf)" = /dev/null
 rb; tn "rolling back 'off' removes it" test -L /etc/modules-load.d/cpdemo-vendor.conf
@@ -275,13 +275,13 @@ t "logind unmasked and running for the rest" test "$(ac systemd-logind.service)"
 fi
 section "lingering and user units enabled for every user"
 loginctl disable-linger alice >/dev/null 2>&1
-$CP startup on linger:alice --yes >/dev/null 2>&1 && ok "lingering on" || bad "failed"
+$CP startup on linger:alice --yes >$O/last.txt 2>&1 && ok "lingering on" || { bad "failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 t "linger file exists" test -e /var/lib/systemd/linger/alice
 rb; tn "rollback: off" test -e /var/lib/systemd/linger/alice
 printf '[Unit]\nDescription=cpdemo user unit\n[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=default.target\n' > /etc/systemd/user/cpdemo-user.service
 systemctl --global enable cpdemo-user.service >/dev/null 2>&1
 t "listed" test -n "$(item "i['id']=='global-unit:cpdemo-user.service'")"
-$CP startup off global-unit:cpdemo-user.service --yes >/dev/null 2>&1 && ok "off for every user" || bad "failed"
+$CP startup off global-unit:cpdemo-user.service --yes >$O/last.txt 2>&1 && ok "off for every user" || { bad "failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 tn "link gone" test -e /etc/systemd/user/default.target.wants/cpdemo-user.service
 rb; t "rollback: link back" test -L /etc/systemd/user/default.target.wants/cpdemo-user.service
 systemctl --global disable cpdemo-user.service >/dev/null 2>&1; rm -f /etc/systemd/user/cpdemo-user.service
@@ -317,7 +317,7 @@ t "update-grub ran after the edit" grep -q "console=ttyS0 intel_iommu=on" /boot/
 rb; t "rollback restores the file" same /etc/default/grub.d/50-cloudimg-settings.cfg $O/cloud.orig
 t "and runs update-grub again" sh -c "! grep -q intel_iommu /boot/grub/grub.cfg"
 $CP startup param remove root --yes > $O/grub-root.txt 2>&1 && bad "root= must be refused" || ok "root= refused"
-$CP startup timeout 2 --yes >/dev/null 2>&1 && ok "menu timeout set" || bad "timeout failed"
+$CP startup timeout 2 --yes >$O/last.txt 2>&1 && ok "menu timeout set" || { bad "timeout failed"; tail -4 $O/last.txt | sed 's/^/        /'; }
 t "menu timeout 2" grep -qx "set timeout=2" /boot/grub/grub.cfg
 rb; t "rollback: timeout 5" grep -qx "set timeout=5" /boot/grub/grub.cfg
 # an unterminated quote: sh -n must reject the file, and the change must be undone
