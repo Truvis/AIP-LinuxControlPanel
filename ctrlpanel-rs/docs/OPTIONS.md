@@ -390,7 +390,7 @@ Startup:
 | `R` | refresh |
 | `?` | the keys of this section |
 | `A`, or a click on About in the header | the About box: version, copyright, website, contact, GitHub |
-| `T` | next colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura (and turns Auto off); in Settings a drop-down list; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
+| `T` | next colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora, Terminal (and turns Auto off); in Settings a drop-down list; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
 | a click in the status line | on a file the message names (a report just saved, a settings file): opens it in a popup, a Markdown file formatted (headings, tables, lists, code; `e` opens the text in the editor); anywhere else: copies the message (to the terminal's clipboard with OSC 52) |
 | `W`, or a click on Columns in the toolbar | table columns at full width: each as wide as its longest value, fixed and last columns too, nothing cut short; `→` brings in the columns past the right edge (it jumps straight to a column wider than the rest of the screen). `W` again fits them to the screen. Saved as `wide_columns=on` in the settings file |
 | `,` (or click Settings in the header) | Settings: colour theme, animations, the section to open at; saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`; as root, root's own home's, never a home kept from the user by sudo or su), as `theme=` (a theme, or `auto`), `motion=on\|off`, `start=`, `day_theme=`, `night_theme=`, `day_start=HH:MM` and `night_start=HH:MM` lines |
@@ -415,7 +415,7 @@ Startup:
 | Variable | Effect |
 |---|---|
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
-| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper or Sakura (any case); otherwise the one saved in Settings (or with `T`) |
+| `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora or Terminal (any case); otherwise the one saved in Settings (or with `T`) |
 | `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |

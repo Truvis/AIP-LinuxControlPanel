@@ -64,7 +64,7 @@ const fn hex(v: u32) -> Color {
 /// RED, YELLOW, BG, PANEL, SEL, BORDER, ZEBRA), what each colour becomes. Everything is drawn in the
 /// first theme's colours and recoloured just before the frame goes out ([`recolor`]), so every
 /// view follows without knowing about themes.
-pub const THEMES: [(&str, [Color; 14]); 20] = [
+pub const THEMES: [(&str, [Color; 14]); 30] = [
     ("Night", BASE),
     ("Day", [hex(0x2b2f3a), hex(0x8a8f99), hex(0x5c6370), hex(0x2f5fd0), hex(0x7a3fc0), hex(0x0b7a99), hex(0x2f7d32), hex(0xc62839), hex(0x9a6700), hex(0xf5f5f2), hex(0xe4e4de), hex(0xcfdcf5), hex(0xb8bcc8), hex(0xebebe6)]),
     ("High contrast", [hex(0xffffff), hex(0xa0a0a0), hex(0xd0d0d0), hex(0x4fc3ff), hex(0xe08cff), hex(0x00e5ff), hex(0x3cff5a), hex(0xff4d4d), hex(0xffd400), hex(0x000000), hex(0x1c1c1c), hex(0x003a8c), hex(0x808080), hex(0x111111)]),
@@ -105,6 +105,34 @@ pub const THEMES: [(&str, [Color; 14]); 20] = [
     ("Paper", [hex(0x2d2a26), hex(0x9a9183), hex(0x6e675c), hex(0x1f5fae), hex(0x7b3fa0), hex(0x0f7c80), hex(0x3d7a1f), hex(0xb3261e), hex(0x8a6100), hex(0xfaf6ee), hex(0xf0eadc), hex(0xdbe5f3), hex(0xcfc6b4), hex(0xf5f0e5)]),
     // light: cherry-blossom pinks
     ("Sakura", [hex(0x3a2e33), hex(0xa8949c), hex(0x7a6670), hex(0xc2185b), hex(0x8e44ad), hex(0x00838f), hex(0x2e7d32), hex(0xc62828), hex(0x9a6200), hex(0xfff5f7), hex(0xfbe9ee), hex(0xf6cfdc), hex(0xe8c3cf), hex(0xfdeff3)]),
+    // colour-safe: the hues of Okabe and Ito's Color Universal Design palette
+    // (jfly.uni-koeln.de/color), so good, caution and bad stay apart with red-green and
+    // blue-yellow colour blindness (checked by simulation in the tests): good bluish green,
+    // caution yellow, bad vermillion
+    ("Colour-safe", [hex(0xe8e8e8), hex(0x7a7a7a), hex(0xa8a8a8), hex(0x56b4e9), hex(0xcc79a7), hex(0x0072b2), hex(0x009e73), hex(0xd55e00), hex(0xf0e442), hex(0x111418), hex(0x1c2026), hex(0x24415e), hex(0x3a4049), hex(0x161a1f)]),
+    // light colour-safe: on white the palette's light hues fall below 3:1, and its vermillion and
+    // a dark yellow merge for protanopia, so good is blue, caution ochre and bad a dark crimson
+    // (chosen by searching for the widest simulated separation that keeps 3:1)
+    ("Colour-safe light", [hex(0x1c1c1c), hex(0x8a8a8a), hex(0x5a5a5a), hex(0x0072b2), hex(0xa3507f), hex(0x005a8c), hex(0x0077b2), hex(0x80002a), hex(0xa58d12), hex(0xfbfbf8), hex(0xecebe6), hex(0xcfe2f3), hex(0xc8c6bf), hex(0xf4f3ee)]),
+    // pure black for OLED screens and dark rooms, cool blue accents
+    ("Midnight", [hex(0xd8dee9), hex(0x566070), hex(0x8a94a6), hex(0x5aa9ff), hex(0xb48cff), hex(0x4fd6e8), hex(0x7bd88f), hex(0xff6b6b), hex(0xf5c86a), hex(0x000000), hex(0x0c0f14), hex(0x16243a), hex(0x262c36), hex(0x07090c)]),
+    // light: black on white, every colour at 7:1 or more (WCAG AAA)
+    ("High contrast light", [hex(0x000000), hex(0x595959), hex(0x303030), hex(0x0040c0), hex(0x6a1b9a), hex(0x005f73), hex(0x1b5e20), hex(0xb00020), hex(0x7a4f00), hex(0xffffff), hex(0xeeeeee), hex(0xc5dcff), hex(0x767676), hex(0xf6f6f6)]),
+    // light: sand and terracotta
+    ("Desert", [hex(0x3b2f24), hex(0x9c8a74), hex(0x6e5c48), hex(0xb5531d), hex(0x8a4f9e), hex(0x1f7a7a), hex(0x4f7a1f), hex(0xb3261e), hex(0x8f5f00), hex(0xf4ead8), hex(0xe9dcc3), hex(0xe7c9a0), hex(0xc9b593), hex(0xefe3cc)]),
+    // light: cool ice blues
+    ("Arctic", [hex(0x1f2a37), hex(0x8796a8), hex(0x566577), hex(0x1565c0), hex(0x6a4fb5), hex(0x00796b), hex(0x2e7d32), hex(0xc62828), hex(0x8d6e00), hex(0xf3f7fb), hex(0xe3ebf3), hex(0xcde0f5), hex(0xbccbdb), hex(0xeaf1f8)]),
+    // dark warm metal: copper and verdigris
+    ("Copper", [hex(0xf0e2d6), hex(0x7d6658), hex(0xa8907f), hex(0xe08a4f), hex(0xc79ad6), hex(0x6fc2b8), hex(0xa5c96b), hex(0xff6f61), hex(0xf2c14e), hex(0x1b1412), hex(0x261c19), hex(0x4a2f24), hex(0x3d2d27), hex(0x211815)]),
+    // deep navy and gold
+    ("Royal", [hex(0xe6e9f5), hex(0x5d6690), hex(0x8a92bb), hex(0xe6b450), hex(0xa98cf2), hex(0x64c8e6), hex(0x7fd18b), hex(0xff6b7a), hex(0xf2c94c), hex(0x0e1330), hex(0x171d42), hex(0x26326e), hex(0x2c3566), hex(0x121838)]),
+    // northern lights: green and violet over a dark sea
+    ("Aurora", [hex(0xe3f2ec), hex(0x5b7a74), hex(0x88a8a0), hex(0x5ef2b4), hex(0xb48cff), hex(0x6fd3ff), hex(0x7ee787), hex(0xff7b8a), hex(0xf9d56e), hex(0x0b1418), hex(0x122027), hex(0x173a3f), hex(0x24363a), hex(0x0e191d)]),
+    // the terminal's own colours: its foreground and background, its sixteen-colour palette
+    // for the accents, so the panel follows whatever scheme the terminal has (and works where
+    // it can't show 24-bit colour); the selection and bars are its bright black. Cyan rather
+    // than blue for focus: many palettes' blue is too dark to read on black
+    ("Terminal", [Color::Reset, Color::DarkGray, Color::Reset, Color::Cyan, Color::Magenta, Color::Cyan, Color::Green, Color::Red, Color::Yellow, Color::Reset, Color::Reset, Color::DarkGray, Color::DarkGray, Color::Reset]),
 ];
 
 /// The decorated themes' places in [`THEMES`].
@@ -189,8 +217,12 @@ pub fn recolor(buf: &mut ratatui::buffer::Buffer) {
     }
     let to = &THEMES[t].1;
     let map = |c: Color| BASE.iter().position(|b| *b == c).map_or(c, |i| to[i]);
+    // text in the background colour sits on a coloured pill (DRY RUN, a key cap): where the
+    // background is the terminal's own, "default" as a text colour would be its light
+    // foreground, so it is black instead
+    let terminal_bg = !matches!(to[9], Color::Rgb(..));
     for cell in &mut buf.content {
-        cell.fg = map(cell.fg);
+        cell.fg = if terminal_bg && cell.fg == BG && cell.bg != BG { Color::Black } else { map(cell.fg) };
         cell.bg = map(cell.bg);
     }
 }
@@ -1251,6 +1283,11 @@ mod tests {
         let mut names = std::collections::BTreeSet::new();
         for (name, c) in THEMES {
             assert!(names.insert(name), "{name} twice");
+            // the terminal's own colours have no value to measure: it chose them
+            if !matches!(c[9], Color::Rgb(..)) {
+                assert!(c.iter().all(|x| !matches!(x, Color::Rgb(..))), "{name}: mixes RGB with the terminal's colours");
+                continue;
+            }
             let (fg, dim, bg, sel) = (c[0], c[1], c[9], c[11]);
             assert!(contrast(fg, bg) >= 7.0, "{name}: text {:.1}", contrast(fg, bg));
             assert!(contrast(fg, sel) >= 4.5, "{name}: text on selection {:.1}", contrast(fg, sel));
@@ -1259,6 +1296,62 @@ mod tests {
                 assert!(contrast(c[slot], bg) >= 3.0, "{name}: {k} {:.1}", contrast(c[slot], bg));
             }
         }
+    }
+
+    /// A colour as someone with protanopia, deuteranopia or tritanopia sees it: Machado,
+    /// Oliveira and Fernandes (2009), "A Physiologically-based Model for Simulation of Color
+    /// Vision Deficiency", Table 1 at severity 1.0
+    /// (inf.ufrgs.br/~oliveira/pubs_files/CVD_Simulation/CVD_Simulation.html). The matrices are
+    /// applied to linear RGB, as the model's implementations do (the page doesn't say).
+    fn simulate(c: Color, m: &[[f64; 3]; 3]) -> [f64; 3] {
+        let Color::Rgb(r, g, b) = c else { panic!("RGB only") };
+        let lin = |v: u8| {
+            let x = v as f64 / 255.0;
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        };
+        let v = [lin(r), lin(g), lin(b)];
+        let mut out = [0.0; 3];
+        for (i, row) in m.iter().enumerate() {
+            out[i] = (row[0] * v[0] + row[1] * v[1] + row[2] * v[2]).clamp(0.0, 1.0);
+        }
+        out
+    }
+
+    /// CIE L*a*b* of a linear RGB triple (sRGB primaries, D65 white).
+    fn lab(v: [f64; 3]) -> [f64; 3] {
+        let x = 0.4124 * v[0] + 0.3576 * v[1] + 0.1805 * v[2];
+        let y = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+        let z = 0.0193 * v[0] + 0.1192 * v[1] + 0.9505 * v[2];
+        let f = |t: f64| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 };
+        let (fx, fy, fz) = (f(x / 0.95047), f(y), f(z / 1.08883));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// The colour-safe themes keep good, caution and bad apart for each kind of dichromacy: at
+    /// least 20 apart in CIE76 ΔE*ab once simulated (about where colours stop reading as shades
+    /// of one another), where the Night theme's green and red, for comparison, fall far closer
+    /// for deuteranopia.
+    #[test]
+    fn colour_safe_themes_survive_colour_blindness() {
+        const PROTAN: [[f64; 3]; 3] = [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]];
+        const DEUTAN: [[f64; 3]; 3] = [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]];
+        const TRITAN: [[f64; 3]; 3] = [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]];
+        let de = |a: Color, b: Color, m: &[[f64; 3]; 3]| {
+            let (x, y) = (lab(simulate(a, m)), lab(simulate(b, m)));
+            ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2)).sqrt()
+        };
+        for name in ["Colour-safe", "Colour-safe light"] {
+            let c = THEMES.iter().find(|t| t.0 == name).unwrap().1;
+            let (good, bad, caution) = (c[6], c[7], c[8]);
+            for (kind, m) in [("protanopia", &PROTAN), ("deuteranopia", &DEUTAN), ("tritanopia", &TRITAN)] {
+                for (pair, a, b) in [("good/bad", good, bad), ("good/caution", good, caution), ("bad/caution", bad, caution)] {
+                    let d = de(a, b, m);
+                    assert!(d >= 20.0, "{name}, {kind}: {pair} only {d:.1} apart");
+                }
+            }
+        }
+        // the reason they exist: the default theme's green and red come close for deuteranopia
+        assert!(de(GREEN, RED, &DEUTAN) < de(THEMES.iter().find(|t| t.0 == "Colour-safe").unwrap().1[6], THEMES.iter().find(|t| t.0 == "Colour-safe").unwrap().1[7], &DEUTAN));
     }
 
     use super::*;
@@ -1415,8 +1508,9 @@ mod tests {
         assert_eq!(buf[(1, 0)].fg, Color::Rgb(1, 2, 3), "not a palette colour: kept");
         set_theme(0);
         assert_eq!(theme_named("High Contrast"), Some(2));
-        // every theme gives every palette colour a distinct value from its background
-        for (n, c) in THEMES {
+        // every RGB theme gives every palette colour a distinct value from its background (the
+        // terminal theme's "default" text and background are the terminal's two colours)
+        for (n, c) in THEMES.iter().filter(|t| matches!(t.1[9], Color::Rgb(..))) {
             assert!(c.iter().enumerate().all(|(i, x)| i == 9 || *x != c[9]), "{n}");
         }
     }

@@ -228,8 +228,11 @@ toggles, the hint bar's keys and every dialog button.
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
 
 The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying uses the terminal's
-clipboard, also over SSH). Twenty colour themes, picked from a drop-down list in Settings, two of them with
-drawn neon and starship-console backgrounds and three light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock.
+clipboard, also over SSH). Thirty colour themes, picked from a drop-down list in Settings, two of them with
+drawn neon and starship-console backgrounds and seven light ones, each held to WCAG contrast, and an Auto setting that switches between a day and a night theme by the clock. Two are colour-safe:
+good, caution and bad stay apart for protanopia, deuteranopia and tritanopia (a test simulates
+each with Machado, Oliveira and Fernandes's 2009 model). Terminal uses the terminal's own
+sixteen colours, so the panel follows its scheme and works where 24-bit colour doesn't.
 
 **Reports.** `ctrlpanel report` (or Report in the header) writes a Markdown snapshot of the
 machine for an audit trail, a ticket or a change review. The header identifies the machine as an
@@ -592,7 +595,14 @@ systemd-nspawn, with demo entries created for the capture). The full sets are in
 The first eight themes (Settings, `,`, or `T` to cycle; Neon and Starship came later), each with a process's details open. Captured
 with `--dry-run` in a pseudo-terminal rather than the test containers.
 
-![Eight of the twenty colour themes](ctrlpanel-rs/screenshots/themes.png)
+![Eight of the thirty colour themes](ctrlpanel-rs/screenshots/themes.png)
+
+The ten newest, on the Dashboard: Colour-safe and Colour-safe light (Okabe and Ito's hues,
+checked against simulated colour blindness), Midnight (pure black for OLED screens), High
+contrast light (7:1 for every colour), Desert, Arctic, Copper, Royal, Aurora and Terminal (the
+terminal's own palette).
+
+![The ten newest colour themes](ctrlpanel-rs/screenshots/themes-new.png)
 
 ### Going deep into a running process
 
