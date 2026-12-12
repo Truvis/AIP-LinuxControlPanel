@@ -21,7 +21,9 @@ such as thermal-zones.aml for e2e-temps.sh (compile thermal-zones.asl with iasl,
   vm.py reboot NAME             reboot the guest and log in again (the overlay keeps its state)
 
 The work folder ($CTRLPANEL_WORK, the folder with ctrlpanel and the test scripts) is shared into
-the guest over 9p; `run` mounts it at /work. The overlay disk, the serial socket and QEMU's log
+the guest over 9p; `run` mounts it at /work. Kernels without 9p (the RHEL family's) get it as a
+read-only CD made at boot (genisoimage, volume CPWORK) when $CTRLPANEL_WORK_ISO is set: `run`
+copies it to /work the first time; what a test writes there stays in the guest. The overlay disk, the serial socket and QEMU's log
 go next to this script's state folder ($CTRLPANEL_VM_DIR, default ./vm).
 """
 import os, re, signal, socket, subprocess, sys, time
@@ -78,6 +80,11 @@ def boot(name, image, mem="2048"):
     if os.path.exists(sp):
         os.remove(sp)
     log = open(os.path.join(HERE, f"{name}.qemu.log"), "w")
+    # the work folder as a CD too, for kernels without 9p (Rock Ridge keeps modes and long names)
+    iso = None
+    if os.environ.get("CTRLPANEL_WORK_ISO"):
+        iso = os.path.join(HERE, f"{name}-work.iso")
+        subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-V", "CPWORK", "-o", iso, WORK], check=True)
     # blank disks: "N" or "NxSIZE"
     extra = []
     spec = os.environ.get("CTRLPANEL_VM_DISKS", "")
@@ -98,6 +105,7 @@ def boot(name, image, mem="2048"):
          *[a for f in os.environ.get("CTRLPANEL_VM_ACPI", "").split(",") if f for a in ("-acpitable", f"file={os.path.abspath(f)}")],
          "-nic", "user,model=virtio-net-pci",
          "-virtfs", f"local,path={WORK},mount_tag=work,security_model=none",
+         *(["-drive", f"file={iso},media=cdrom,readonly=on"] if iso else []),
          "-display", "none", "-monitor", "none",
          "-serial", f"unix:{sp},server=on,wait=off",
          "-pidfile", os.path.join(HERE, f"{name}.pid")],
@@ -119,7 +127,8 @@ def boot(name, image, mem="2048"):
 def run(name, cmd, timeout=600):
     s = connect(name)
     tag = f"CPEND{int(time.time() * 1000)}"
-    mount = "mountpoint -q /work || { mkdir -p /work; mount -t 9p -o trans=virtio,version=9p2000.L work /work; }"
+    mount = ("mountpoint -q /work || [ -e /work/.from-cd ] || { mkdir -p /work; mount -t 9p -o trans=virtio,version=9p2000.L work /work 2>/dev/null"
+             " || { mkdir -p /mnt/cpwork && mount -o ro LABEL=CPWORK /mnt/cpwork && cp -a /mnt/cpwork/. /work/ && touch /work/.from-cd && umount /mnt/cpwork; }; }")
     s.sendall(f"{mount}; ( {cmd} ) 2>&1; echo {tag} $?\n".encode())
     out = read_until(s, rf"{tag} (\d+)", timeout)
     # the last sentinel with a status is the real one (an echoed command line has "$?")
