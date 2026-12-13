@@ -72,6 +72,7 @@ _ctrlpanel() {
             sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             temps) cand+=(--json) ;;
+            smart) [[ -z $sub || ! $sub =~ ^(test|abort|on)$ ]] && cand+=(--json --wake) ;;
             troubleshoot) [[ $sub != history || n -le 3 ]] && cand+=(--json) ;;
             controls) [[ $sub != install ]] && cand+=(--json) ;;
             autostart) [[ -z $sub || $sub == status ]] && cand+=(--json) ;;
@@ -104,7 +105,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv vg pv disk container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan temps troubleshoot controls autostart modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv vg pv disk container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan temps smart troubleshoot controls autostart modules completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -451,6 +452,17 @@ _ctrlpanel() {
                     cand=(rw ro)
                 elif ((n == 4)) && [[ $sub == mount ]]; then
                     mapfile -t cand < <(compgen -d -- "${cur:-/mnt/}")
+                fi
+                ;;
+            smart)
+                if ((n == 1)); then
+                    # the subcommands, or a drive: disks and NVMe controllers
+                    cand=(test abort on)
+                    mapfile -t -O ${#cand[@]} cand < <(ls /sys/block 2>/dev/null | sed -n 's/^\(nvme[0-9]*\)n[0-9]*$/\1/p; /^sd[a-z]*$/p' | sort -u)
+                elif ((n == 2)) && [[ $sub =~ ^(test|abort|on)$ ]]; then
+                    mapfile -t cand < <(ls /sys/block 2>/dev/null | sed -n 's/^\(nvme[0-9]*\)n[0-9]*$/\1/p; /^sd[a-z]*$/p' | sort -u)
+                elif ((n == 3)) && [[ $sub == test ]]; then
+                    cand=(short long)
                 fi
                 ;;
             raid)

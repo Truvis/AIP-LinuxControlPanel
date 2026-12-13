@@ -133,3 +133,4 @@ pub mod directory;
 pub mod netdisk;
 /// Shares: NFS exports and Samba shares served here, and other machines' shares mounted here.
 pub mod shares;
+pub mod smart;

@@ -1326,12 +1326,38 @@ and the panel no longer opens for you; \fBon\fP removes it.
 Exit 0 if the panel opens for USER (default: you), 1 if not; what the hook asks.
 .TP
 .BR temps " [" \-\-json ]
-Every temperature sensor (hwmon and thermal zones) with its level: good, warm (close to hot), hot
+Every temperature sensor with its level: good, warm (close to hot), hot
 (the hardware throttles here, or its maker says it is too hot) or critical (it shuts down here, or
-the kernel shuts the machine down). Each limit says where it comes from: the driver's own (coretemp's
-Tcontrol and TjMax, NVMe's over-temperature threshold and CCTEMP, a drive's SCT limits, a thermal
-zone's passive, hot and critical trip points), or, marked ~, ctrlpanel's rule of thumb where the
-hardware gives none. The Dashboard's \fBc\fP shows the same.
+the kernel shuts the machine down). The sensors: hwmon and thermal zones; batteries (the
+power\-supply class); NVIDIA GPUs (\fBnvidia\-smi\fP); the BMC's sensors (\fBipmitool\fP, as
+root); and, as root with smartctl, the drives that have no hwmon sensor of their own. Each limit
+says where it comes from: the driver's own (coretemp's Tcontrol and TjMax, NVMe's
+over-temperature threshold and CCTEMP, a drive's SCT limits, a thermal zone's passive, hot and
+critical trip points, a battery's charging limit, a GPU's slowdown and shutdown temperatures, the
+BMC's upper thresholds), or, marked ~, ctrlpanel's rule of thumb where the hardware gives none.
+Below the table: what would read more (drivetemp for SATA drives, the motherboard's sensor chip).
+The Dashboard's \fBc\fP shows the same.
+.TP
+.BR smart " [\fIDRIVE\fP] [" \-\-wake "] [" \-\-json ]
+SMART health of every drive (SATA, SAS, USB and NVMe; virtual disks have none), as root with
+smartctl (smartmontools 7.0 or later): the drive's own verdict, its temperature, power-on time,
+bad sectors (reallocated, pending and uncorrectable; NVMe media errors; SCSI grown defects), wear,
+and the last self-test, worst first. With a
+.IR DRIVE
+(sda, /dev/sda, nvme0): everything about it, every attribute, the NVMe health log and the
+self-test log, and what each finding means. A spun-down drive isn't woken (smartctl \-n standby)
+unless \-\-wake. Exits 2 when a drive is failing. Storage \(rs Disk health shows the same.
+.TP
+.BI "smart test" " DRIVE " short | long
+Start a self-test: the drive runs it on its own and keeps working; a short one takes minutes,
+a long one reads the whole surface (hours on a large disk drive). The result goes in its
+self-test log. Refused while one runs, or for a drive that says it can't.
+.TP
+.BI "smart abort" " DRIVE"
+Stop the self-test running on a drive.
+.TP
+.BI "smart on" " DRIVE"
+Turn SMART on, with attribute autosave (ATA and SCSI; NVMe's is always on).
 .TP
 .BR troubleshoot " [\fISECONDS\fP] [" \-\-json ]
 What is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups,
@@ -1448,6 +1474,11 @@ both.
 With
 .BR "modules add" :
 load the module at every boot.
+.TP
+.B \-\-wake
+With
+.BR smart :
+read a spun-down drive too (it spins up).
 .SS Shell integration
 .TP
 .BR completions " " bash | zsh | fish

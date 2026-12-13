@@ -115,7 +115,7 @@ def filt(word):
 try:
     pump(5)
     key("7", 3)          # Storage
-    for _ in range(9):   # v steps through its tabs: Mounts ... Backups
+    for _ in range(10):  # v steps through its tabs: Mounts ... Backups
         key("v", 1.2)
     check("Storage › Backups lists the restic job, its timer off", wait_for("Backups:", UNIT, "restic", t=30) and row_says("off", 5))
     filt(UNIT)

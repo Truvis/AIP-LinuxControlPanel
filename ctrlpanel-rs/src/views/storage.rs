@@ -23,23 +23,25 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 12] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Automount", "RAID", "Btrfs", "Backups", "Network disks", "Shares"];
+const SUBS: [&str; 13] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Disk health", "Automount", "RAID", "Btrfs", "Backups", "Network disks", "Shares"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
 /// The disk map and partitioning.
 const DISKS: usize = 5;
+/// SMART: each drive's health, self-tests (see views::diskhealth).
+const HEALTH: usize = 6;
 /// autofs: mount points and their maps.
-const AUTOMOUNT: usize = 6;
+const AUTOMOUNT: usize = 7;
 /// Software RAID: md arrays and their members.
-const RAID: usize = 7;
+const RAID: usize = 8;
 /// Btrfs: space, devices and their errors, scrub, snapshots.
-const BTRFS: usize = 8;
+const BTRFS: usize = 9;
 /// Backups: the jobs found, their last success, whether they are due.
-const BACKUPS: usize = 9;
+const BACKUPS: usize = 10;
 /// Network disks: NBD devices and iSCSI targets (see sys::netdisk).
-const NETDISKS: usize = 10;
+const NETDISKS: usize = 11;
 /// Shares: NFS exports and Samba shares served here, other machines' shares mounted here.
-const SHARES: usize = 11;
+const SHARES: usize = 12;
 
 /// The Storage section.
 pub struct Storage {
@@ -65,6 +67,8 @@ pub struct Storage {
     vols: (Vec<crate::sys::volumes::Vg>, Vec<crate::sys::volumes::Lv>, Vec<crate::sys::volumes::Swap>, Vec<crate::sys::volumes::Pv>),
     /// The Disks tab: the map and the partitioning.
     disks: crate::views::disks::Disks,
+    /// The Disk health tab: SMART.
+    health: crate::views::diskhealth::DiskHealth,
     /// Disk usage: the file or directory a permissions or owner form is for.
     perm: Option<crate::sys::fileperm::Info>,
     /// autofs as configured, read when Automount is shown.
@@ -95,7 +99,7 @@ pub struct Storage {
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), shares: Default::default(), watch_until: 0 }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), health: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), shares: Default::default(), watch_until: 0 }
     }
 }
 
@@ -937,6 +941,10 @@ impl View for Storage {
     /// file says running).
     fn tick(&mut self, sh: &Shared) {
         let now = crate::util::now_epoch();
+        // a self-test running: read the drives again every 30 seconds to show how far it is
+        if self.sub == HEALTH && self.health.testing() && now.is_multiple_of(30) {
+            self.health.activate();
+        }
         let busy = match self.sub {
             RAID => self.raid.arrays.iter().any(|a| !matches!(a.action.as_str(), "" | "idle" | "frozen")),
             BTRFS => self.btr.filesystems.iter().any(|f| f.scrub.status == "running" || !f.balance.is_empty()),
@@ -959,6 +967,7 @@ impl View for Storage {
 
     fn poll(&mut self, _sh: &Shared) {
         self.disks.poll();
+        self.health.poll();
         if let Some((m, d, e)) = self.loader.poll() {
             self.mounts = m;
             self.devices = d;
@@ -980,6 +989,10 @@ impl View for Storage {
         let body = area;
         if self.sub == DISKS {
             self.disks.draw(f, body);
+            return;
+        }
+        if self.sub == HEALTH {
+            self.health.draw(f, body);
             return;
         }
         match self.sub {
@@ -1108,6 +1121,9 @@ impl View for Storage {
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         if self.sub == DISKS {
             return self.disks.key(k);
+        }
+        if self.sub == HEALTH {
+            return self.health.key(k);
         }
         if self.table.nav(k.code) {
             return Act::None;
@@ -1329,6 +1345,10 @@ impl View for Storage {
             self.disks.activate();
             return Act::None;
         }
+        if i == HEALTH {
+            self.health.activate();
+            return Act::None;
+        }
         if self.sub == 2 && self.entries.is_empty() {
             self.rescan();
         } else {
@@ -1342,6 +1362,9 @@ impl View for Storage {
         self.watch_until = crate::util::now_epoch() + 15;
         if self.sub == DISKS {
             self.disks.activate();
+        }
+        if self.sub == HEALTH {
+            self.health.activate();
         }
         if self.sub == VOLUMES {
             self.vols = crate::sys::volumes::read();
@@ -1383,6 +1406,7 @@ impl View for Storage {
             3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
             VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
+            HEALTH => self.health.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
             BACKUPS => vec![("r", "run now"), ("t", "timer on/off"), ("l", "log"), ("e", "edit its file"), ("i", "details")],
             SHARES => vec![("n", "export over NFS"), ("s", "share with Samba"), ("m", "mount a share"), ("p", "Samba password"), ("x", "remove the panel's"), ("e", "edit its file"), ("Enter", "details")],
@@ -1395,7 +1419,11 @@ impl View for Storage {
 
     /// The current table, for the / filter.
     fn table(&mut self) -> Option<&mut TableView> {
-        if self.sub == DISKS { Some(&mut self.disks.table) } else { Some(&mut self.table) }
+        match self.sub {
+            DISKS => Some(&mut self.disks.table),
+            HEALTH => Some(&mut self.health.table),
+            _ => Some(&mut self.table),
+        }
     }
 
     /// The fstab form has /etc/fstab behind it.

@@ -1003,7 +1003,7 @@ fn storage_section(disks: &[DiskRow]) -> String {
 }
 
 /// Hardware health: every temperature with its level and each limit's source, then SMART.
-fn hardware_section(temps: &[sys::hw::Temp], smart: Option<&[sys::hw::Smart]>, in_container: bool) -> String {
+fn hardware_section(temps: &[sys::hw::Temp], smart: Option<&[sys::smart::Drive]>, hints: &[String], in_container: bool) -> String {
     use sys::hw::Heat;
     let mut s = String::from("## Hardware health\n\n");
     if in_container {
@@ -1031,14 +1031,39 @@ fn hardware_section(temps: &[sys::hw::Temp], smart: Option<&[sys::hw::Smart]>, i
         s.push_str(&table(&["Sensor", "Driver", "Now", "State", "Warm at", "Hot at", "Critical at", "Where the limits come from"], &rows));
         s.push('\n');
     }
+    for h in hints {
+        s.push_str(&format!("- {h}\n"));
+    }
+    if !hints.is_empty() {
+        s.push('\n');
+    }
     s.push_str("### Drives (SMART)\n\n");
     match smart {
         None => s.push_str("Not read: smartctl needs root and the smartmontools package.\n\n"),
         Some([]) => s.push_str("No drive answered smartctl (virtual disks usually don't).\n\n"),
         Some(d) => {
-            let rows: Vec<Vec<String>> = d.iter().map(|x| vec![x.dev.clone(), x.model.clone(), match x.passed { Some(true) => "passed".into(), Some(false) => "**FAILING**".into(), None => "n/a".into() }, x.celsius.map(|c| format!("{c:.0} °C")).unwrap_or_else(|| "n/a".into())]).collect();
-            s.push_str(&table(&["Drive", "Model", "SMART health", "Temperature"], &rows));
+            use sys::smart::Level;
+            let rows: Vec<Vec<String>> = d
+                .iter()
+                .map(|x| {
+                    let health = match x.level() {
+                        Level::Failing => format!("**{}**", x.health()),
+                        _ => x.health(),
+                    };
+                    let na = || "n/a".to_string();
+                    vec![x.dev.clone(), x.model.clone(), health, x.celsius.map(|c| format!("{c:.0} °C")).unwrap_or_else(na), x.hours.map(sys::smart::hours_text).unwrap_or_else(na), x.bad_sectors().map(|b| b.to_string()).unwrap_or_else(na), x.wear.map(|w| format!("{w}%")).unwrap_or_else(na), x.last_test()]
+                })
+                .collect();
+            s.push_str(&table(&["Drive", "Model", "SMART health", "Temperature", "Powered on", "Bad sectors", "Wear", "Last self-test"], &rows));
             s.push('\n');
+            // everything below a passing verdict, worst first, with what it means
+            let notes: Vec<String> = d.iter().flat_map(|x| x.issues().into_iter().filter(|i| i.level >= Level::Note).map(move |i| format!("- {} {}: {}. {}\n", x.dev, i.level.label(), i.what, i.why))).collect();
+            for n in &notes {
+                s.push_str(n);
+            }
+            if !notes.is_empty() {
+                s.push('\n');
+            }
         }
     }
     s
@@ -1151,8 +1176,16 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     let disks = if want("summary") || want("storage") { disk_rows(&sys::storage::mounts(false)) } else { Vec::new() };
     let certs = (want("summary") || want("certificates")).then(|| report_certs(d, &listeners));
     // the container host's sensors aren't this system's
-    let temps = (want("summary") || want("hardware")).then(|| if ctx.in_container { Vec::new() } else { sys::hw::temps(&ctx.root) });
-    let smart = (want("hardware") && crate::util::is_root() && crate::util::which("smartctl") && !ctx.in_container).then(sys::hw::smart);
+    // the hardware section reads every sensor (GPUs, the BMC, SMART as root); the summary the
+    // sysfs ones
+    let hw_all = (want("hardware") && !ctx.in_container && ctx.root.is_real()).then(|| sys::hw::everything(&ctx.root));
+    let temps = (want("summary") || want("hardware")).then(|| match &hw_all {
+        _ if ctx.in_container => Vec::new(),
+        Some((t, _)) => t.clone(),
+        None => sys::hw::temps(&ctx.root),
+    });
+    let smart = (want("hardware") && crate::util::is_root() && crate::util::which("smartctl") && !ctx.in_container).then(|| hw_all.as_ref().map(|h| h.1.clone()).unwrap_or_default());
+    let hints = if want("hardware") && !ctx.in_container { sys::hw::hints(&ctx.root, temps.as_deref().unwrap_or(&[])) } else { Vec::new() };
     if section == "full" {
         s.push_str("Sections: ");
         // links to the headings, as GitHub and most viewers anchor them
@@ -1190,7 +1223,7 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
         s.push_str(&storage_section(&disks));
     }
     if want("hardware") {
-        s.push_str(&hardware_section(temps.as_deref().unwrap_or(&[]), smart.as_deref(), ctx.in_container));
+        s.push_str(&hardware_section(temps.as_deref().unwrap_or(&[]), smart.as_deref(), &hints, ctx.in_container));
     }
     if let Some(c) = &certs
         && want("certificates")
@@ -1248,12 +1281,12 @@ mod tests {
             Temp { label: "CPU package".into(), driver: "coretemp".into(), celsius: 54.0, read: vec![("temp1_crit".into(), 100.0)], limits: vec![l(Heat::Warm, 90.0, "10 °C under the critical limit (ctrlpanel's margin)", true), l(Heat::Critical, 100.0, "TjMax (temp1_crit)", false)], zone: None, highest: None },
             Temp { label: "acpitz temp1".into(), driver: "acpitz".into(), celsius: 88.0, read: Vec::new(), limits: vec![l(Heat::Hot, 85.0, "passive trip point (thermal_zone0 trip_point_2)", false), l(Heat::Critical, 105.0, "critical trip point", false)], zone: Some("thermal_zone0".into()), highest: None },
         ];
-        let s = hardware_section(&temps, None, false);
+        let s = hardware_section(&temps, None, &[], false);
         assert!(s.contains("| CPU package | coretemp | 54.0 °C | good | ~90 °C | n/a | 100 °C | warm: 10 °C under the critical limit (ctrlpanel's margin); critical: TjMax (temp1_crit) |"), "{s}");
         assert!(s.contains("| acpitz temp1 (thermal_zone0) | acpitz | 88.0 °C | **hot** | n/a | 85 °C | 105 °C |"), "{s}");
         assert!(s.contains("Not read: smartctl needs root"));
-        assert!(hardware_section(&[], Some(&[]), false).contains("No temperature sensors") && hardware_section(&[], Some(&[]), false).contains("No drive answered"));
-        assert!(hardware_section(&temps, None, true).contains("belong to its host") && !hardware_section(&temps, None, true).contains("CPU package"));
+        assert!(hardware_section(&[], Some(&[]), &[], false).contains("No temperature sensors") && hardware_section(&[], Some(&[]), &[], false).contains("No drive answered"));
+        assert!(hardware_section(&temps, None, &[], true).contains("belong to its host") && !hardware_section(&temps, None, &[], true).contains("CPU package"));
         assert_eq!(SECTIONS.iter().position(|x| x.0 == "hardware"), Some(8));
     }
 

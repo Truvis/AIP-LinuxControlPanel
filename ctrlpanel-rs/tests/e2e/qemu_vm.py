@@ -11,7 +11,9 @@ in without a password on the console. Fedora Cloud needs a cloud-init seed that 
 password: give the seed image in $CTRLPANEL_VM_SEED and the password in
 $CTRLPANEL_VM_PASSWORD. $CTRLPANEL_VM_DISKS ("4x256M") adds that many blank disks after the
 others, with serial numbers ctrlpanel-1, ctrlpanel-2... (for e2e-raid.sh: md arrays need a kernel
-and block devices of their own). $CTRLPANEL_VM_ACPI (comma-separated .aml files) adds ACPI tables,
+and block devices of their own). $CTRLPANEL_VM_DISK_BUS ("sata,nvme,scsi") puts those disks on
+other buses in order (virtio for the rest): QEMU's SATA and NVMe drives answer SMART (e2e-smart.sh).
+$CTRLPANEL_VM_ACPI (comma-separated .aml files) adds ACPI tables,
 such as thermal-zones.aml for e2e-temps.sh (compile thermal-zones.asl with iasl, acpica-tools).
 
   vm.py boot NAME IMAGE [MEM]   start NAME from a fresh overlay of IMAGE, wait for the login prompt, log in as root
@@ -85,15 +87,28 @@ def boot(name, image, mem="2048"):
     if os.environ.get("CTRLPANEL_WORK_ISO"):
         iso = os.path.join(HERE, f"{name}-work.iso")
         subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-V", "CPWORK", "-o", iso, WORK], check=True)
-    # blank disks: "N" or "NxSIZE"
+    # blank disks: "N" or "NxSIZE"; CTRLPANEL_VM_DISK_BUS gives each one's bus in order
+    # (virtio, sata, nvme or scsi; virtio for the rest): QEMU's SATA and NVMe drives answer
+    # SMART, and its NVMe controller reports a temperature
     extra = []
     spec = os.environ.get("CTRLPANEL_VM_DISKS", "")
+    buses = [b for b in os.environ.get("CTRLPANEL_VM_DISK_BUS", "").split(",") if b]
     if spec:
         n, _, size = spec.partition("x")
+        if "sata" in buses:
+            extra += ["-device", "ahci,id=ahci0"]
+        if "scsi" in buses:
+            extra += ["-device", "virtio-scsi-pci,id=scsi0"]
         for i in range(1, int(n) + 1):
             d = os.path.join(HERE, f"{name}-disk{i}.qcow2")
             subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", d, size or "256M"], check=True)
-            extra += ["-drive", f"file={d},if=none,id=extra{i},format=qcow2", "-device", f"virtio-blk-pci,drive=extra{i},serial=ctrlpanel-{i}"]
+            bus = buses[i - 1] if i <= len(buses) else "virtio"
+            dev = {
+                "sata": f"ide-hd,drive=extra{i},bus=ahci0.{i - 1},serial=ctrlpanel-{i},model=CTRLPANEL-SATA-{i}",
+                "nvme": f"nvme,drive=extra{i},serial=ctrlpanel-{i}",
+                "scsi": f"scsi-hd,drive=extra{i},bus=scsi0.0,serial=ctrlpanel-{i}",
+            }.get(bus, f"virtio-blk-pci,drive=extra{i},serial=ctrlpanel-{i}")
+            extra += ["-drive", f"file={d},if=none,id=extra{i},format=qcow2", "-device", dev]
     subprocess.Popen(
         ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "4", "-m", mem,
          # with blank disks, the system disk is named first in the boot order (the firmware

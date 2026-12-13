@@ -334,7 +334,11 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `autostart off` | Stop opening it: the hooks and the configuration go | `--yes`, `--dry-run` | yes |
 | `autostart me on\|off` | For your own account: `off` creates ~/.config/ctrlpanel/no-autostart, `on` removes it | | no |
 | `autostart allowed [USER]` | Exit 0 if the panel opens for USER (default: you); what the hook asks | | no |
-| `temps` | Every temperature sensor (hwmon and thermal zones): its level (good, warm, hot, critical) and each limit with where it comes from: the driver's own (coretemp Tcontrol and TjMax, NVMe over-temperature threshold and CCTEMP, a drive's SCT limits, thermal trip points), or `~` for ctrlpanel's rule of thumb where the hardware gives none | `--json` | no |
+| `temps` | Every temperature sensor: hwmon and thermal zones, batteries, NVIDIA GPUs (nvidia-smi), the BMC (ipmitool, as root) and, as root with smartctl, the drives with no hwmon sensor. Its level (good, warm, hot, critical) and each limit with where it comes from: the driver's own (coretemp Tcontrol and TjMax, NVMe over-temperature threshold and CCTEMP, a drive's SCT limits, thermal trip points, a battery's charging limit, a GPU's slowdown and shutdown temperatures, the BMC's upper thresholds), or `~` for ctrlpanel's rule of thumb where the hardware gives none; then what would read more (drivetemp, the motherboard's sensor chip) | `--json` | no |
+| `smart [DRIVE]` | SMART health of every drive (as root, smartmontools 7.0+): the drive's verdict, temperature, power-on time, bad sectors, wear, last self-test, worst first; with a DRIVE (sda, nvme0) everything about it: every attribute, the NVMe health log, the self-test log, what each finding means. A spun-down drive isn't woken without `--wake`. Exit 2 when a drive is failing | `--wake`, `--json` | no |
+| `smart test DRIVE short\|long` | Start a self-test; the drive runs it on its own (a rollback aborts it) | `--yes`, `--dry-run` | yes |
+| `smart abort DRIVE` | Stop the self-test running on a drive | `--yes`, `--dry-run` | yes |
+| `smart on DRIVE` | Turn SMART on, with attribute autosave (ATA and SCSI) | `--yes`, `--dry-run` | yes |
 | `troubleshoot [SECONDS]` | What is wrong right now, worst first (errors, then saturation, then utilization), each with why and where to look next, and the USE grid, from a SECONDS-long sample (default 3); exits 2 on a critical finding | `--json` | to read every process and the kernel log |
 | `troubleshoot history [DAY]` | Performance history from sysstat (sar): a day's samples (CPU, I/O wait, memory in use, swapping, load, blocked tasks, the busiest disk, the network) with peaks and restarts. DAY: the newest (default), `today`, `yesterday`, `-N` days back or `YYYY-MM-DD`; `--json` for the status and the day |
 | `troubleshoot history days` | The days recorded, with their files and sizes |
@@ -379,6 +383,7 @@ root or systemd).
 | `--yes` | `-y` | every change | don't ask before applying. Firewall changes, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
 | `--now` | | `startup enable`, `startup disable`, `modules add` | also start or stop the unit now; load the module now |
 | `--boot` | | `modules add` | load the module at every boot |
+| `--wake` | | `smart` | read a spun-down drive too (it spins up) |
 | `--all` | | `startup` | list every unit file, not only those that start at boot |
 | `--json` | | `audit`, `history`, `cleanup`, `startup`, `startup boot`, `startup entries`, `startup guests` | machine-readable output |
 | `--fail-only` | | `audit` | only failing checks |

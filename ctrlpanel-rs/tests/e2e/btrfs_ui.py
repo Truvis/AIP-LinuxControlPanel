@@ -101,7 +101,7 @@ snap = ""
 try:
     pump(5)
     key("7", 3)          # Storage
-    for _ in range(8):   # v steps through its tabs: Mounts ... Btrfs
+    for _ in range(9):   # v steps through its tabs: Mounts ... Btrfs
         key("v", 1.2)
     check("Storage › Btrfs lists uitest at /mnt/b with both devices", wait_for("Btrfs:", "uitest", "/mnt/b", f"/dev/{D1}", f"/dev/{D2}", "never scrubbed", t=30))
     filt("uitest")

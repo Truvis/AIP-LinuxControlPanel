@@ -91,7 +91,7 @@ def action():
 try:
     pump(5)
     key("7", 3)          # Storage
-    for _ in range(7):   # v steps through its tabs: Mounts ... RAID
+    for _ in range(8):   # v steps through its tabs: Mounts ... RAID
         key("v", 1.2)
     check("Storage › RAID lists md0, raid1, ok, with both members", wait_for("RAID:", "/dev/md0", "raid1", "2/2 members", f"/dev/{D1}", f"/dev/{D2}", t=30))
     check("  the title says whether it is monitored and checked on a schedule", "monitored" in text() and "schedule" in text())

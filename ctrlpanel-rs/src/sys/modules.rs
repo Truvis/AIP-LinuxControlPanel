@@ -374,6 +374,19 @@ pub fn add_plan(root: &Root, a: &Add, known: bool, builtin: bool, parms: &[(Stri
     Ok(p)
 }
 
+/// Load a module now and at every boot, with no parameters: the plan `ctrlpanel modules add
+/// NAME` makes, for the places that offer one module (drivetemp from Storage › Disk health).
+/// Reads the module inventory: run it off the UI thread.
+pub fn add_now_and_boot(root: &Root, name: &str) -> Result<crate::engine::Plan, String> {
+    let n = norm(name);
+    let inv = inventory(root);
+    let known = valid_name(&n) && crate::util::run(&["modinfo", "--", &n]).ok();
+    let built_in = inv.dir.as_deref().is_some_and(|dir| builtin(root, dir).contains(&n));
+    let at_boot = inv.modules.iter().find(|m| m.name == n).map(|m| m.at_boot.clone()).unwrap_or_default();
+    let loaded = proc_modules(root).contains(&n);
+    add_plan(root, &Add { name: n, params: Vec::new(), now: true, boot: true }, known, built_in, &[], loaded, &at_boot)
+}
+
 /// The modprobe.d directories in the order modprobe reads them, highest precedence first;
 /// /lib/modprobe.d is for systems without a merged /usr.
 pub const MODPROBE_DIRS: [&str; 5] = ["/etc/modprobe.d", "/run/modprobe.d", "/usr/local/lib/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d"];

@@ -78,10 +78,10 @@ pub mod goto {
     pub const CONNECTIONS: Goto = Goto { section: 5, tab: 2, label: "Network › Connections" };
     pub const MOUNTS: Goto = Goto { section: 6, tab: 0, label: "Storage › Mounts" };
     pub const DISK_USAGE: Goto = Goto { section: 6, tab: 2, label: "Storage › Disk usage" };
-    pub const DISKS: Goto = Goto { section: 6, tab: 5, label: "Storage › Disks (SMART)" };
-    pub const RAID: Goto = Goto { section: 6, tab: 7, label: "Storage › RAID" };
-    pub const BTRFS: Goto = Goto { section: 6, tab: 8, label: "Storage › Btrfs" };
-    pub const BACKUPS: Goto = Goto { section: 6, tab: 9, label: "Storage › Backups" };
+    pub const DISK_HEALTH: Goto = Goto { section: 6, tab: 6, label: "Storage › Disk health (SMART)" };
+    pub const RAID: Goto = Goto { section: 6, tab: 8, label: "Storage › RAID" };
+    pub const BTRFS: Goto = Goto { section: 6, tab: 9, label: "Storage › Btrfs" };
+    pub const BACKUPS: Goto = Goto { section: 6, tab: 10, label: "Storage › Backups" };
     pub const KERNEL: Goto = Goto { section: 10, tab: 0, label: "Kernel › Overview" };
     pub const HARDWARE: Goto = Goto { section: 10, tab: 7, label: "Kernel › Hardware" };
     pub const SUGGESTIONS: Goto = Goto { section: 12, tab: 1, label: "Tuning › Suggestions" };
@@ -682,7 +682,7 @@ pub fn kernel_log(log: &str) -> Vec<Finding> {
     let io = log.lines().filter(|l| l.contains(" error, dev ") || l.contains("I/O error")).count();
     if io > 0 {
         let line = log.lines().find(|l| l.contains(" error, dev ") || l.contains("I/O error")).unwrap_or("").trim().chars().take(160).collect::<String>();
-        v.push(f(Sev::Critical, "Disks", format!("{io} I/O error(s) in the kernel log this boot: {line}"), "A device failed reads or writes: a failing disk, cable or controller. Back up, then check its SMART data.", goto::DISKS));
+        v.push(f(Sev::Critical, "Disks", format!("{io} I/O error(s) in the kernel log this boot: {line}"), "A device failed reads or writes: a failing disk, cable or controller. Back up, then check its SMART data.", goto::DISK_HEALTH));
     }
     for (pat, sev, what, why, next) in [
         ("blocked for more than", Sev::Critical, "hung task(s)", "A task waited on the kernel (usually storage or NFS) for minutes (kernel/hung_task.c).", goto::JOURNAL),
@@ -760,9 +760,14 @@ pub fn time_sync(ctx: &Ctx) -> Vec<Finding> {
 
 /// Temperatures at or over a sensor's hot or critical limit.
 pub fn temperatures(ctx: &Ctx) -> Vec<Finding> {
+    heat(&crate::sys::hw::temps(&ctx.root))
+}
+
+/// The sensors at or over their hot or critical limit.
+fn heat(temps: &[crate::sys::hw::Temp]) -> Vec<Finding> {
     use crate::sys::hw::Heat;
-    crate::sys::hw::temps(&ctx.root)
-        .into_iter()
+    temps
+        .iter()
         .filter_map(|t| {
             let l = t.passed()?.clone();
             let (sev, why) = match t.level() {
@@ -774,6 +779,22 @@ pub fn temperatures(ctx: &Ctx) -> Vec<Finding> {
             Some(f(sev, "Hardware", format!("{} at {:.0} °C, at or over its {} limit of {:.0} °C: {}{rule}", t.label, t.celsius, l.level.label().to_lowercase(), l.celsius, l.source), why, goto::TEMPS))
         })
         .collect()
+}
+
+/// Drives whose SMART data shows failure or damage (sys::smart): failing is critical, signs of
+/// wear a warning; notes (a cable's CRC errors, SMART off) stay in Storage › Disk health.
+pub fn drives_found(drives: &[crate::sys::smart::Drive]) -> Vec<Finding> {
+    use crate::sys::smart::Level;
+    let mut v = Vec::new();
+    for d in drives {
+        let issues: Vec<_> = d.issues().into_iter().filter(|i| i.level >= Level::Warn).collect();
+        let Some(worst) = issues.first() else { continue };
+        let sev = if worst.level == Level::Failing { Sev::Critical } else { Sev::Warn };
+        let what: Vec<&str> = issues.iter().map(|i| i.what.as_str()).collect();
+        let model = if d.model.is_empty() { String::new() } else { format!(" ({})", d.model) };
+        v.push(f(sev, "Disks", format!("{}{model}: {}", d.dev, what.join("; ")), &worst.why, goto::DISK_HEALTH));
+    }
+    v
 }
 
 /// Whether swap is compressed RAM (zram): swapping there is cheap and normal.
@@ -795,6 +816,12 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
     r.findings.extend(services(ctx));
     // a container's own jobs too (a system container running restic)
     r.findings.extend(backups(ctx));
+    // the sensors read through commands and SMART (ipmitool can take seconds): read during the
+    // sample window, on a thread of their own
+    let hwread = (!ctx.in_container && ctx.root.is_real()).then(|| {
+        let root = ctx.root.clone();
+        std::thread::spawn(move || crate::sys::hw::everything(&root))
+    });
     if ctx.in_container {
         r.skipped.push("kernel log, oopses, taint, EDAC, pstore, software RAID, btrfs, conntrack, time and temperatures belong to the container host; memory, CPU and pressure figures may be the host's too".into());
     } else {
@@ -807,7 +834,9 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
         r.findings.extend(btrfs(ctx));
         r.findings.extend(conntrack(ctx));
         r.findings.extend(time_sync(ctx));
-        r.findings.extend(temperatures(ctx));
+        if hwread.is_none() {
+            r.findings.extend(temperatures(ctx));
+        }
     }
     // the rest of the sample window, reading procs_running each second (one reading catches a
     // moment, not a trend), then the second snapshot
@@ -827,6 +856,11 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
         let (mut found, mut grid) = rates(&a, &b, r.sampled, zram_swap(ctx));
         r.findings.append(&mut found);
         r.grid.append(&mut grid);
+    }
+    if let Some(h) = hwread {
+        let (temps, drives) = h.join().unwrap_or_default();
+        r.findings.extend(heat(&temps));
+        r.findings.extend(drives_found(&drives));
     }
     if let Some(row) = prow {
         r.grid.push(row);
