@@ -82,6 +82,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12, Ubuntu 24.04 and AlmaLinux 9 booted, sending to a Debian 13 collector container (rsyslog 8.2504 with UDP and TCP 514 and TLS 6514, systemd-journal-remote on 19532 and 19533) | `e2e-logfwd.sh SENDER COLLECTOR BIN`: TCP, UDP and TLS deliver; TLS with the wrong CA or the wrong name delivers nothing; with the collector down, messages logged meanwhile arrive once it is back, and those queued across a restart of rsyslog (the one being retried at the restart is lost: reported as known); remove and rollback stop delivery; the journal uploaded over http and https arrives | 39 each |
 | AlmaLinux 8 (rsyslog 8.2102) booted | `e2e-logfwd-old-rsyslog.sh`: the CA in global() and delivery over TLS; a second TLS forward shares it, one with another CA is refused, and the one holding it can't be removed first | 9 |
 | AlmaLinux 10, plain container | `logfwd_ui.py`: Logs › Forwarding, the add form (CA field only for TLS), preview, the row marked as the panel's, x, t | 13 |
+| Ubuntu 22.04 (iptables-nft, ufw off), Ubuntu 24.04 (ufw), AlmaLinux 9 (firewalld), Debian 13 (nftables), booted Docker containers | `e2e-fwrules.sh CTRLPANEL MODE`: a field server's rules rebuilt by `fw-interfaces-lab.sh` (WireGuard's port and forwarding from wg-quick's PostUp lines, a bond, Docker's chains) shown by interface with each rule's source, the policies once for both families, a rule added on one interface and kept; ufw's full form and its housekeeping rules left out; firewalld refusing an interface outside the default zone; nftables iifname rules on their tabs. `fwrules_ui.py` (Ubuntu 22.04): Network › Rules tabs, n on wg0, x | 10, 5, 4, 7; 20 |
 
 ## Every distribution at once
 
@@ -360,6 +361,17 @@ The screens in `screenshots/manage/` come from `capture_manage.py` in the same c
 adds two ufw rules and two demo fstab lines for the screens and removes them again):
 `echo 'python3 /work/capture_manage.py' > work/queue/cap.sh`, then
 `python3 tests/e2e/render.py work/shots-manage screenshots/manage`.
+
+### Firewall rules by interface
+
+`fw-interfaces-lab.sh` rebuilds the rules of a server in the field (iptables-nft with ufw installed
+and off): WireGuard's port and forwarding from wg-quick's PostUp lines in a stand-in
+`/etc/wireguard/wg0.conf`, a bond forwarding into the tunnel, and Docker's chains for docker0 and
+a compose bridge. Dummy links stand in for the interfaces (bridges where the container can't load
+the dummy module); nothing is routed. `sh fw-interfaces-lab.sh undo` takes it all away.
+`e2e-fwrules.sh CTRLPANEL MODE` uses it for `iptables` and sets up the others itself (`ufw`,
+`firewalld`, `nftables`); each adds a rule on an interface and answers the keep prompt with
+`echo keep |`. `fwrules_ui.py` drives the TUI over the same rules and answers it with k.
 
 ### Network interfaces
 
