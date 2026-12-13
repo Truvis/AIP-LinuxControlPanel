@@ -154,6 +154,8 @@ pub enum Act {
     /// Copy text to the clipboard (the panel's, and the terminal's through OSC 52): public
     /// keys and fingerprints, never a secret.
     Copy(String),
+    /// Open one of the shell's own forms or a file (the Settings section's rows).
+    Panel(Panel),
     /// Open a file in the user's editor; `initial` is the content for a new file (None: the
     /// file as it is). The result goes to [`View::edited`].
     Edit {
@@ -162,6 +164,22 @@ pub enum Act {
         /// The content for a new file; None opens the file as it is.
         initial: Option<String>,
     },
+}
+
+/// What the Settings section asks the shell to open: the forms the shell answers itself, and
+/// files shown formatted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Panel {
+    /// The Settings form, with field `.0` in focus.
+    Settings(usize),
+    /// The Report form, with this report ("full" or a report::SECTIONS id) chosen.
+    Report(String),
+    /// Export a system profile.
+    ProfileExport,
+    /// Load a system profile.
+    ProfileLoad,
+    /// Show a file (Markdown formatted).
+    File(String),
 }
 
 /// One line of a form: a label, the value being edited, and a hint shown for it.
@@ -444,19 +462,16 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
     Ok(r)
 }
 
-/// The header's About label (A, or a click, opens it).
-const ABOUT_LABEL: &str = " About ";
-/// The header's Settings label, just left of About.
-const SETTINGS_LABEL: &str = " ⚙ Settings ";
 /// The tag of the Settings form, which the App answers itself.
 const SETTINGS_TAG: &str = "settings";
 
 /// Settings' choices for opening the panel on SSH logins.
 const AUTOSTART_MODES: [&str; 3] = ["off", "everyone", "these users and groups"];
-/// The header's Report label, left of Settings.
-const REPORT_LABEL: &str = " ▤ Report ";
 /// The tag of the Report form, which the App answers itself.
 const REPORT_TAG: &str = "report";
+
+/// The header's rows (of its three) for the host line and the meters.
+const HEADER_ROWS: (u16, u16) = (1, 2);
 
 /// The tag of the Export profile form, which the App answers itself.
 const PROFILE_EXPORT_TAG: &str = "profile-export";
@@ -550,14 +565,16 @@ fn draw_need_root(f: &mut Frame, area: Rect, what: &str) {
     popup(f, r, "Root needed", YELLOW, text, 0, &buttons);
 }
 
-/// The About box, centered: the product, its version and one line on what it is; the
-/// copyright and license; the website, contact and GitHub; and an OK button.
-fn draw_about(f: &mut Frame, area: Rect) {
+/// The Settings section's About page: the mark when there is room (`room` lines), the product,
+/// its version and one line on what it is; the copyright and license; the website, contact and
+/// GitHub; then where the panel keeps what it writes. `width` centres the blocks of links.
+pub(crate) fn about_page(width: usize, room: usize) -> Vec<Line<'static>> {
     let links = [("Website", env!("CARGO_PKG_HOMEPAGE")), ("Contact", crate::CONTACT), ("GitHub", env!("CARGO_PKG_REPOSITORY"))];
+    let settings = config_dir().map(|d| d.join("config").display().to_string()).unwrap_or_else(|| "not kept (no HOME)".into());
+    let kept = [("Settings", settings), ("Changes", "/var/lib/ctrlpanel/changes".to_string()), ("Reports", crate::report::default_dir()), ("Profiles", crate::sysprofile::DIR.to_string())];
     // the links are a left-aligned block, centred as a whole
-    let link_w = links.iter().map(|(_, v)| 10 + v.chars().count()).max().unwrap_or(0);
-    let w = (link_w as u16 + 14).max(62).min(area.width.saturating_sub(2));
-    let pad = " ".repeat((w.saturating_sub(8) as usize).saturating_sub(link_w) / 2);
+    let link_w = links.iter().map(|(_, v)| v.chars().count()).chain(kept.iter().map(|(_, v)| v.chars().count())).max().unwrap_or(0) + 10;
+    let pad = " ".repeat(width.saturating_sub(link_w) / 2);
     let mut text = vec![
         Line::from(Span::styled(format!("◆ {}", crate::PRODUCT), bold(ACCENT))).centered(),
         Line::from(Span::styled(concat!("ctrlpanel  version ", env!("CARGO_PKG_VERSION")), fg(FG))).centered(),
@@ -570,17 +587,21 @@ fn draw_about(f: &mut Frame, area: Rect) {
     for (k, v) in links {
         text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(CYAN))]));
     }
+    text.push(Line::from(""));
+    text.push(Line::from(Span::styled("Where the panel keeps what it writes", bold(FG))).centered());
+    for (k, v) in kept {
+        text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(FG))]));
+    }
     text.extend([Line::from(""), Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered()]);
-    // the mark on top, when the window has room for it as well
+    // the mark on top, when there is room for it as well
     let mark = crate::logo::lines();
-    if area.height as usize >= text.len() + mark.len() + 1 + POPUP_CHROME as usize {
+    if room > text.len() + mark.len() {
         let mut with = mark.into_iter().map(Line::centered).collect::<Vec<_>>();
         with.push(Line::from(""));
         with.append(&mut text);
         text = with;
     }
-    let r = area.centered(Constraint::Length(w), Constraint::Length((text.len() as u16 + POPUP_CHROME).min(area.height)));
-    popup(f, r, "About", ACCENT, text, 0, &[("OK", KeyCode::Enter, ACCENT)]);
+    text
 }
 
 // ------------------------------------------------------------------------------- dialogs
@@ -711,9 +732,6 @@ enum Dialog {
         /// The key help, scrollable.
         pane: TextPane,
     },
-    /// The About box: product, version, copyright, website, contact and GitHub; any of
-    /// Enter, Esc, q or A closes it.
-    About,
 }
 
 /// The running TUI: the views, the dialog on top, and the status line.
@@ -797,6 +815,8 @@ pub struct App {
     restart_sudo: bool,
     /// An Act from a box is being handled: a box it opens goes on top of that one (see `back`).
     nesting: bool,
+    /// The header's live meters, sampled once a second.
+    meters: crate::meters::Meters,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -855,7 +875,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false, nesting: false }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -953,6 +973,7 @@ impl App {
                     set_theme(i);
                 }
                 last_tick = Instant::now();
+                self.meters.sample();
                 self.views[0].tick(&self.sh);
                 if self.cur != 0 {
                     self.views[self.cur].tick(&self.sh);
@@ -1261,6 +1282,19 @@ impl App {
         }
         match a {
             Act::None => {}
+            Act::Panel(p) => match p {
+                Panel::Settings(focus) => self.open_settings(focus),
+                Panel::Report(section) => self.open_report(&section),
+                Panel::ProfileExport => self.open_profile_export(),
+                Panel::ProfileLoad => self.open_profile_load(),
+                Panel::File(path) => match file_detail(&path) {
+                    Ok(d) => {
+                        self.origin = self.cur;
+                        self.dialog = Some(d);
+                    }
+                    Err(e) => self.set_status(e, Level::Warn),
+                },
+            },
             Act::Copy(text) => self.copy(text),
             Act::Prepare { title, job } => {
                 self.origin = self.cur;
@@ -1713,7 +1747,7 @@ impl App {
                 pane.set(self.help_lines());
                 self.dialog = Some(Dialog::Help { pane });
             }
-            KeyCode::Char('A') => self.open_about(),
+            KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
             // every column in full, or fitted to the screen; remembered like the theme
             KeyCode::Char('W') => {
                 set_wide(!wide());
@@ -1724,7 +1758,7 @@ impl App {
                     Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
                 }
             }
-            KeyCode::Char(',') => self.open_settings(),
+            KeyCode::Char(',') => self.open_settings_tab(0),
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
                 let name = THEMES[theme()].0;
@@ -1986,10 +2020,6 @@ impl App {
                     }
                 }
             }
-            Dialog::About => match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'A' | ' ') => {}
-                _ => self.dialog = Some(Dialog::About),
-            },
             Dialog::NeedRoot { what } => match (k.code, root_helper()) {
                 (KeyCode::Char('y') | KeyCode::Enter, Some(_)) => {
                     self.restart_sudo = true;
@@ -2230,7 +2260,7 @@ impl App {
     fn help_lines(&self) -> Vec<Line<'static>> {
         let mut v = vec![heading("Everywhere")];
         for (k, d) in [
-            ("1-9 0 - = +", "jump to a section (or click it)"),
+            ("1-9 0 - = + * ! ,", "jump to a section (or click it)"),
             ("Tab / Shift-Tab", "next / previous section"),
             ("Left Right", "previous / next tab of the section (or click a tab)"),
             ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
@@ -2240,11 +2270,12 @@ impl App {
             ("< >", "sort by the previous / next column (or click a column header)"),
             ("R", "refresh this section"),
             ("?", "this help"),
-            ("A", "about ctrlpanel (or click About in the header)"),
+            ("A", "about ctrlpanel: Settings › About (or click the mark at the top left)"),
             ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
             ("status bar", "a click on a file it names opens it (a Markdown report formatted); elsewhere copies the message. Shift+drag selects text in most terminals"),
             ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
-            (",", "settings: theme, animations, the section to open at (or click Settings in the header)"),
+            (",", "the Settings section: theme, animations, where to open, reports, About"),
+            ("header meters", "a click on CPU, memory, load, disk, network or temperature opens where it is broken down"),
             ("q / Ctrl-C", "quit"),
         ] {
             v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
@@ -2340,10 +2371,8 @@ impl App {
                 }
             }
             Hit::Filter if self.dialog.is_none() && self.views[cur].table().is_some() => self.filtering = true,
-            Hit::About if self.dialog.is_none() => self.open_about(),
+            Hit::About if self.dialog.is_none() => self.open_settings_tab(crate::views::settings::ABOUT),
             Hit::ReadOnly if self.dialog.is_none() => self.need_root("Changing anything"),
-            Hit::Settings if self.dialog.is_none() => self.open_settings(),
-            Hit::Report if self.dialog.is_none() => self.open_report(),
             // a file the status line names: open it, a report formatted
             Hit::File(path) if self.dialog.is_none() => match file_detail(&path) {
                 Ok(d) => self.dialog = Some(d),
@@ -2500,9 +2529,17 @@ impl App {
         self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions, links: Vec::new(), sel: None, file: None, proc: None });
     }
 
-    /// Open the About box.
-    fn open_about(&mut self) {
-        self.dialog = Some(Dialog::About);
+    /// Show the Settings section at tab `t` (Settings, Report or About).
+    fn open_settings_tab(&mut self, t: usize) {
+        let i = crate::views::SETTINGS;
+        if i >= self.views.len() {
+            return;
+        }
+        self.switch(i);
+        self.side_on_sub = true;
+        self.side_focus = false;
+        let a = self.views[i].set_tab(t, &self.sh);
+        self.handle(a);
     }
 
     /// Not root: say what needs it and offer the restart as root.
@@ -2513,7 +2550,7 @@ impl App {
 
     /// Open Settings: the panel's own defaults, kept for next time. Its form is answered here,
     /// not by a view (the tag "settings").
-    fn open_settings(&mut self) {
+    fn open_settings(&mut self, focus: usize) {
         let c = Config::load();
         let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
         let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
@@ -2549,7 +2586,8 @@ impl App {
         }
         self.origin = self.cur;
         self.dropdown = None;
-        self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
+        let focus = if focus < fields.len() && shown(&fields, focus) { focus } else { 0 };
+        self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus, tag: SETTINGS_TAG, error: String::new(), edit: false });
     }
 
     /// Whether a point is on the terminal panel's screen.
@@ -2627,13 +2665,15 @@ impl App {
         self.dialog = Some(Dialog::Form { title: "Load a system profile".into(), fields, focus: 0, tag: PROFILE_LOAD_TAG, error: String::new(), edit: false });
     }
 
-    /// The Report form: which section (or the full report) and where to save it.
-    fn open_report(&mut self) {
+    /// The Report form: which section (or the full report, `section` chosen to start with) and
+    /// where to save it.
+    fn open_report(&mut self, section: &str) {
         let mut choices: Vec<String> = vec!["full: every section".into()];
         choices.extend(crate::report::SECTIONS.iter().map(|(id, t)| format!("{id}: {t}")));
         let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+        let first = refs.iter().copied().find(|c| c.split(':').next() == Some(section)).unwrap_or(refs[0]);
         let fields = vec![
-            Field::choice("Report", refs[0], &refs, "a Markdown snapshot: tables, usage bars, and the firewall's traffic path as a Mermaid diagram"),
+            Field::choice("Report", first, &refs, "a Markdown snapshot: tables, usage bars, and the firewall's traffic path as a Mermaid diagram"),
             Field::new("Save in", crate::report::default_dir(), "a folder; the file is named after the section, the host and the time, mode 0600"),
         ];
         self.origin = self.cur;
@@ -2728,7 +2768,10 @@ impl App {
         f.render_widget(Paragraph::new(crate::logo::mini()), mark);
         hit(mark, Hit::About);
         let after = mark.x + mark.width + 1 - header.x;
-        self.draw_header(f, Rect { x: header.x + after, y: header.y + 1, width: header.width.saturating_sub(after + 1), height: 1 });
+        // the host on the middle row, the live meters under it
+        let row = |y: u16| Rect { x: header.x + after, y: header.y + y, width: header.width.saturating_sub(after + 1), height: 1 };
+        self.draw_header(f, row(HEADER_ROWS.0));
+        crate::meters::draw(f, Rect { x: row(0).x + 1, ..row(HEADER_ROWS.1) }, &self.meters);
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
         // (The built-in sections list their sub-sections in the sidebar tree; an app's section
@@ -2792,7 +2835,7 @@ impl App {
             clear_hits();
             let depth = self.back.len().min(4);
             if self.back.is_empty() {
-                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. } | Dialog::About);
+                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. });
                 hit(area, if shows { Hit::Close } else { Hit::Inert });
             } else {
                 // the boxes underneath, each a step down and to the right of the one before and
@@ -3040,18 +3083,12 @@ impl App {
         let note = fam.test_note().map(|note| Span::styled(format!(" ({}: {note})", fam.label()), fg(YELLOW)));
         let tail = Span::styled(format!("  {kernel}  up {up}"), fg(MUTED));
         let right = vec![
-            Span::styled(REPORT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
-            Span::raw(" "),
-            Span::styled(SETTINGS_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
-            Span::raw(" "),
-            Span::styled(ABOUT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
-            Span::raw(" "),
             if self.sh.dry_run { Span::styled(" DRY RUN ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)) } else { Span::raw("") },
             if self.sh.is_root { Span::styled(" root ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)) } else { Span::styled(" read-only ", Style::new().fg(BG).bg(MUTED)) },
             Span::styled(format!(" {} ", local_time()), fg(MUTED)),
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
-        // two columns between the two sides, so the kernel version never runs into Report
+        // two columns between the two sides, so the uptime never runs into the markers
         let [l, _, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(2), Constraint::Length(rw)]).areas(area);
         // short of room, the family note goes first (the kernel and uptime say more)
         let width = |v: &[Span]| v.iter().map(|s| s.width()).sum::<usize>();
@@ -3061,15 +3098,9 @@ impl App {
             spans.push(n);
         }
         spans.push(tail);
-        // The Report, Settings and About labels are the first things on the right.
-        let rw0 = REPORT_LABEL.chars().count() as u16;
-        let sw = SETTINGS_LABEL.chars().count() as u16;
-        hit(Rect { x: r.x, y: r.y, width: rw0.min(r.width), height: 1 }, Hit::Report);
-        hit(Rect { x: r.x + rw0 + 1, y: r.y, width: sw.min(r.width.saturating_sub(rw0 + 1)), height: 1 }, Hit::Settings);
-        hit(Rect { x: r.x + rw0 + 1 + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(rw0 + sw + 2)), height: 1 }, Hit::About);
         if !self.sh.is_root {
-            // after Report, Settings, About and the DRY RUN label when there is one
-            let x = rw0 + 1 + sw + 1 + ABOUT_LABEL.chars().count() as u16 + 1 + if self.sh.dry_run { 9 } else { 0 };
+            // after the DRY RUN label when there is one
+            let x = if self.sh.dry_run { 9 } else { 0 };
             hit(Rect { x: r.x + x, y: r.y, width: 11u16.min(r.width.saturating_sub(x)), height: 1 }, Hit::ReadOnly);
         }
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
@@ -3104,7 +3135,7 @@ impl App {
     /// The section list with each one's key and badge, scrolled to keep the current section in
     /// view; the discovered apps follow an "Apps" separator.
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        const KEYS: [&str; 15] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!"];
+        const KEYS: [&str; 16] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!", ","];
         let w = area.width.saturating_sub(2) as usize;
         let rows = self.side_rows();
         let height = area.height.saturating_sub(2) as usize;
@@ -3281,7 +3312,6 @@ impl App {
                 h.push(("Esc", if self.back.is_empty() { "cancel" } else { "back" }));
                 h
             }
-            Some(Dialog::About) => vec![("Enter/Esc", "ok")],
             Some(Dialog::NeedRoot { .. }) => if root_helper().is_some() { vec![("y", "restart as root"), ("n/Esc", "stay read-only")] } else { vec![("Enter/Esc", "ok")] },
             Some(Dialog::Detail { links, file, .. }) => {
                 let mut h = vec![("↑↓", "scroll")];
@@ -3464,7 +3494,6 @@ impl App {
                 let body = popup(f, big, "Help", ACCENT, Vec::new(), 0, &[("Esc  Close", KeyCode::Esc, MUTED)]);
                 pane.render_bare(f, body);
             }
-            Some(Dialog::About) => draw_about(f, area),
             Some(Dialog::NeedRoot { what }) => draw_need_root(f, area, what),
             Some(Dialog::Editor { path, text, warned, .. }) => {
                 let changed = text.changed();
@@ -4031,7 +4060,7 @@ type FieldLayout = (usize, u16, Vec<(u16, u16, u16)>);
 /// As root, root's own (its home from /etc/passwd): under sudo or su, HOME and XDG_CONFIG_HOME
 /// can still be the user's, and root writing there would follow a link the user planted (to
 /// /etc/shadow, say) when it saves the settings.
-fn config_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     if crate::util::is_root() {
         let home = crate::util::read("/etc/passwd").lines().find_map(|l| {
             let f: Vec<&str> = l.split(':').collect();
@@ -4050,26 +4079,26 @@ const START_AT: [(&str, usize); 5] = [("Dashboard", 0), ("Processes", 1), ("Serv
 /// The panel's defaults, kept in `config` (key=value lines) in the config folder. Earlier
 /// versions kept only the theme, in `theme`: that is still read when there is no `config`.
 #[derive(Clone, Debug, PartialEq)]
-struct Config {
+pub(crate) struct Config {
     /// The colour theme's name (one of THEMES).
-    theme: String,
+    pub(crate) theme: String,
     /// Whether animations play.
-    motion: bool,
+    pub(crate) motion: bool,
     /// The section opened at start (a name in START_AT).
-    start: String,
+    pub(crate) start: String,
     /// The theme follows the time of day: `day_theme` from `day_start`, `night_theme` from
     /// `night_start` (local time, minutes after midnight).
-    auto: bool,
+    pub(crate) auto: bool,
     /// The daytime theme's name, for `auto`.
-    day_theme: String,
+    pub(crate) day_theme: String,
     /// The night theme's name, for `auto`.
-    night_theme: String,
+    pub(crate) night_theme: String,
     /// When day starts, in minutes after midnight (07:00 is 420).
-    day_start: u32,
+    pub(crate) day_start: u32,
     /// When night starts, in minutes after midnight (19:00 is 1140).
-    night_start: u32,
+    pub(crate) night_start: u32,
     /// Tables show every column in full (W).
-    wide: bool,
+    pub(crate) wide: bool,
 }
 
 /// The theme choice that follows the time of day.
@@ -4171,7 +4200,7 @@ impl Config {
     }
 
     /// The saved settings: `config`, else the old `theme` file, else the defaults.
-    fn load() -> Config {
+    pub(crate) fn load() -> Config {
         let Some(d) = config_dir() else { return Config::default() };
         if let Ok(t) = std::fs::read_to_string(d.join("config")) {
             return Config::parse(&t);

@@ -69,7 +69,9 @@ def tabs(n):
 
 
 pump(5)
+# , opens the Settings section on its Settings tab; Enter on its first row opens the form
 key(",", 1.5)
+key("\r", 1.5)
 check("Settings has Open on SSH login", wait_for("Settings", "Open on SSH login"))
 check("  the users field hidden while it is off", "Users and groups" not in text())
 tabs(3)  # Colour theme, Animations, Open at, then Open on SSH login
@@ -80,6 +82,7 @@ check("Enter previews opening it for everyone", wait_for("Open ctrlpanel on SSH 
 check("  with the hook and its conditions", "zz-ctrlpanel-autostart.sh" in text())
 key("n", 1)
 key(",", 1.5)
+key("\r", 1.5)
 tabs(3)
 key("\x1b[C", 0.4)
 key("\x1b[C", 0.6)  # these users and groups
@@ -91,6 +94,7 @@ key("\r", 2)
 check("a bad name is refused", wait_for("isn't a user or group name"))
 key("\x1b", 0.5)
 key(",", 1.5)
+key("\r", 1.5)
 key("\r", 2)
 check("saving with it unchanged previews nothing", "Preview" not in text() and "settings saved" in text())
 key("q", 1)

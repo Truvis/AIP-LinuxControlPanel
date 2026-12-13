@@ -104,8 +104,8 @@ def close_all():
 
 pump(4)
 
-# 1. The frame of the global popups: About, Settings, Help
-for k, title in (("A", "About"), (",", "Settings"), ("?", "Help")):
+# 1. The frame of the global popups: Settings (, opens its section, Enter its form), Help
+for k, title in ((",\r", "Settings"), ("?", "Help")):
     key(k, 0.8)
     check(f"{title}: popup with a title band", popup_open() and f"◆  {title}" in screen())
     close_all()
