@@ -734,3 +734,36 @@ too). Two things the runs found about the tools themselves: restic 0.19 stops wh
 neither `$HOME` nor `$XDG_CACHE_HOME` (0.18 only warned), so the test unit sets
 `CacheDirectory=` and `RESTIC_CACHE_DIR`; and a `Persistent=true` timer's stamp file is written
 when the timer first starts, so its LastTriggerUSec is not proof of a run.
+
+## Package upgrades in booted containers
+
+`e2e-upgrades.sh` runs in a sweep container (sweep-boot.sh as PID 1). A local HTTP repository
+plays the mirror, so every case happens for certain:
+
+- **Stale lists:** the client reads the mirror's index; the mirror then replaces lab-conf 2.0
+  with 2.1 and deletes 2.0. A plain `apt-get upgrade` (or dnf with cached metadata) asks for
+  2.0 and gets a 404, as a server did in the field. `ctrlpanel pkg upgrade` refreshes first and
+  works.
+- **Configuration file:** an edited conffile is kept, with the package's copy next to it.
+- **Lock:** a dpkg lock held for 25 seconds is waited for.
+- **Full upgrade:** a package that needs another removed is kept back by an upgrade and
+  installed by a full upgrade, whose preview names the removal.
+- **Held, phased, interrupted:** held and phased packages (apt 2.7.11+), an interrupted dpkg and
+  its repair.
+- **Security only, nothing left:** security-only upgrades, and the "nothing to do" exit.
+
+`upgrades_ui.py` checks Packages › Updates (how old the lists are, held packages, the U and D
+previews, F).
+
+Results, 2026-12-13 (the binary built with `cargo zigbuild` for glibc 2.17):
+
+| System | e2e-upgrades.sh |
+|---|---|
+| Ubuntu 22.04 | 27/27; a real security update (tar, from jammy-security) installed by `pkg upgrade security`; upgrades_ui.py 8/8 |
+| Ubuntu 24.04 | 28/28 (phasing included) |
+| Debian 12 | 27/27 |
+| Debian 13 | 28/28 (phasing included) |
+| AlmaLinux 8, 9 (a 2021 image, 107 updates), 10 | 10/10 each |
+| Fedora 41 (dnf5, end of life: nothing to do), 44 (dnf5) | 10/10 each |
+| Arch | 2/2 (up to date after an earlier run that upgraded with the keyring first) |
+| CentOS 7 (no systemd) | the preview names the end of life and `pkg repo on vault` |

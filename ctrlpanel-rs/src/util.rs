@@ -89,7 +89,9 @@ impl Output {
     pub fn reason(&self) -> String {
         // stderr first: that's where tools explain a failure. stdout second, for tools that print
         // their errors there (`ufw`, some `firewall-cmd` messages).
-        let note = |l: &str| ["Created symlink ", "Removed \"", "Removed '", "Removed /", "Synchronizing state of ", "Executing: "].iter().any(|p| l.starts_with(p));
+        // progress and housekeeping lines, not the failure: systemctl's, and yum's on a system
+        // without the C.UTF-8 locale (CentOS 7)
+        let note = |l: &str| ["Created symlink ", "Removed \"", "Removed '", "Removed /", "Synchronizing state of ", "Executing: ", "Failed to set locale", "Loaded plugins:", "Determining fastest mirrors"].iter().any(|p| l.starts_with(p));
         self.err
             .lines()
             .chain(self.out.lines())
@@ -140,6 +142,9 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
     //   `less` when they think a human is reading.
     // - DEBIAN_FRONTEND=noninteractive: apt and dpkg never open a debconf dialog; they take the
     //   default answers instead of waiting on a closed stdin.
+    // - UCF_FORCE_CONFFOLD=1: a configuration file ucf manages (not a dpkg conffile) that was
+    //   changed here is kept without asking (ucf(1)); ucf before 3.0047 (Debian 12, Ubuntu 24.04)
+    //   doesn't follow dpkg's --force-confold.
     // found the way `which` finds it (PATH, then the sbin and bin directories), so a program
     // `which` reports is one that runs, under a reduced PATH (sudo's secure_path) too
     let spawned = Command::new(bin_path(argv[0]))
@@ -153,6 +158,7 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
         .env("PAGER", "cat")
         .env("NO_COLOR", "1")
         .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("UCF_FORCE_CONFFOLD", "1")
         .envs(env.iter().copied())
         .spawn();
     // Spawning fails before anything runs. Map the two common cases to the exit codes a shell

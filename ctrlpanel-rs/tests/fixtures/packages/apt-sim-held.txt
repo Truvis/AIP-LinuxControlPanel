@@ -1,0 +1,39 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages have been kept back:
+  gcc-12-base libgcc-s1 libstdc++6
+The following packages will be upgraded:
+  libc-bin libc6 libgssapi-krb5-2 libk5crypto3 libkrb5-3 libkrb5support0
+  libncurses6 libncursesw6 libssl3 libtinfo6 ncurses-base ncurses-bin
+  perl-base tar
+14 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.
+Inst ncurses-bin [6.3-2ubuntu0.3] (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf ncurses-bin (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Inst perl-base [5.34.0-3ubuntu1.10] (5.34.0-3ubuntu1.11 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf perl-base (5.34.0-3ubuntu1.11 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Inst tar [1.34+dfsg-1ubuntu0.1.22.04.6] (1.34+dfsg-1ubuntu0.1.22.04.7 Ubuntu:22.04/jammy-security [amd64])
+Conf tar (1.34+dfsg-1ubuntu0.1.22.04.7 Ubuntu:22.04/jammy-security [amd64])
+Inst libc6 [2.35-0ubuntu3.18] (2.35-0ubuntu3.19 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libc6 (2.35-0ubuntu3.19 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Inst libc-bin [2.35-0ubuntu3.18] (2.35-0ubuntu3.19 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libc-bin (2.35-0ubuntu3.19 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Inst ncurses-base [6.3-2ubuntu0.3] (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [all])
+Conf ncurses-base (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [all])
+Inst libk5crypto3 [1.19.2-2ubuntu0.10] (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libk5crypto3 (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Inst libkrb5support0 [1.19.2-2ubuntu0.10] (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64]) [libkrb5-3:amd64 ]
+Conf libkrb5support0 (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64]) [libkrb5-3:amd64 ]
+Inst libkrb5-3 [1.19.2-2ubuntu0.10] (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64]) [libgssapi-krb5-2:amd64 ]
+Conf libkrb5-3 (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64]) [libgssapi-krb5-2:amd64 ]
+Inst libgssapi-krb5-2 [1.19.2-2ubuntu0.10] (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libgssapi-krb5-2 (1.19.2-2ubuntu0.12 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Inst libssl3 [3.0.2-0ubuntu1.30] (3.0.2-0ubuntu1.31 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libssl3 (3.0.2-0ubuntu1.31 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Inst libncurses6 [6.3-2ubuntu0.3] (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64]) []
+Inst libncursesw6 [6.3-2ubuntu0.3] (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64]) []
+Inst libtinfo6 [6.3-2ubuntu0.3] (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libtinfo6 (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libncurses6 (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
+Conf libncursesw6 (6.3-2ubuntu0.4 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])
