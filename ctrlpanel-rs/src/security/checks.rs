@@ -1697,7 +1697,7 @@ pub fn rk_ebpf_detect(ctx: &Ctx, _: &Check) -> Finding {
     if let Some(f) = rk_kernel_na(ctx) {
         return f;
     }
-    let log = if ctx.have("dmesg") { ctx.cmd(&["dmesg"]).out } else { String::new() };
+    let log = crate::sys::hiding::kernel_log(ctx).text();
     let (hits, summary) = crate::sys::rootscan::ebpf(ctx, &log);
     rk_finding(&hits, &format!("no hidden eBPF program or rootkit map ({summary})"), false)
 }
@@ -1723,9 +1723,78 @@ pub fn rk_taint_detect(ctx: &Ctx, _: &Check) -> Finding {
     if let Some(f) = rk_kernel_na(ctx) {
         return f;
     }
-    let log = if ctx.have("dmesg") { ctx.cmd(&["dmesg"]).out } else { String::new() };
+    let log = crate::sys::hiding::kernel_log(ctx).text();
     let (hits, summary) = crate::sys::rootscan::taint(ctx, &log);
     rk_finding(&hits, &summary, true)
+}
+
+/// The kernel log cleared since boot, worse when what was cleared says a module tainted it.
+pub fn rk_kernel_log_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    let (hits, summary) = crate::sys::hiding::log_cleared(&crate::sys::hiding::kernel_log(ctx));
+    rk_finding(&hits, &summary, true)
+}
+
+/// eBPF programs that call bpf_probe_write_user, bpf_override_return or bpf_send_signal.
+pub fn rk_ebpf_helpers_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    let (hits, summary) = crate::sys::hiding::ebpf_helpers(ctx);
+    rk_finding(&hits, &format!("no eBPF program can write into a process's memory ({summary})"), false)
+}
+
+/// Kprobes on system calls, listing and /proc functions, or on the symbol lookup.
+pub fn rk_kprobes_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    let (hits, summary) = crate::sys::hiding::kprobes(ctx);
+    rk_finding(&hits, &format!("no kprobe on a system call, listing or /proc function ({summary})"), false)
+}
+
+/// Modules ftrace knows that /proc/modules doesn't list.
+pub fn rk_hidden_modules_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = no_modules(ctx) {
+        return f;
+    }
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    let (hits, summary) = crate::sys::hiding::hidden_modules(ctx);
+    rk_finding(&hits, &format!("every module with code in ftrace's list is in /proc/modules ({summary})"), true)
+}
+
+/// Mounts over /proc/PID and files mounted over programs, in every mount namespace.
+pub fn rk_mount_ns_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::hiding::mount_namespaces(ctx);
+    rk_finding(&hits, &format!("no mount hides a process or replaces a program ({summary})"), true)
+}
+
+/// The dynamic loader still names /etc/ld.so.preload, and the core programs share it.
+pub fn rk_loader_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::hiding::loader(ctx);
+    rk_finding(&hits, &format!("the loader names /etc/ld.so.preload and the core programs use it ({summary})"), true)
+}
+
+/// wtmp, btmp and lastlog: no blanked or cut records, no logins in the future.
+pub fn rk_login_records_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::hiding::login_records(ctx, crate::util::now_epoch() as i64);
+    if summary.starts_with("no wtmp") || summary.starts_with("logins are kept in wtmpdb") {
+        return Finding::na(summary);
+    }
+    rk_finding(&hits, &format!("the login records are whole ({summary})"), true)
+}
+
+/// Processes that disguise what they run.
+pub fn rk_masquerade_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if !ctx.is_root && !ctx.is_fake() {
+        return Finding::na("needs root to read every process");
+    }
+    let (hits, summary) = crate::sys::rootscan::process_signs(ctx);
+    rk_finding(&hits, &format!("no process disguises what it runs ({summary})"), true)
 }
 
 /// Immutable or append-only persistence files.

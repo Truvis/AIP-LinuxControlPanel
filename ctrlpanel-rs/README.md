@@ -1036,22 +1036,33 @@ difference. Each check follows a family seen in the wild:
 | Check | The two views | Shows | Reference |
 |---|---|---|---|
 | Mounts over /proc/PID | mountinfo | a process hidden by a bind mount | ATT&CK T1564.013 |
+| Mount namespaces | every namespace's mountinfo: mounts over /proc/PID, a file mounted over a program (`/usr/bin/ps`, a library) | hiding or swapping a tool in a namespace the scan doesn't run in | ATT&CK T1564.013, T1036.005 |
+| Process signs | each process: kernel-thread names without PF_KTHREAD, memfd, temporary, dotted ("...") or deleted programs, BPFDoor's ten disguises, argv[0] naming another file than `/proc/PID/exe` (by device and inode, in the process's own root), the loader started directly | BPFDoor, KV Botnet, PUMAKIT | Sandfly; Elastic; ATT&CK T1036.004, T1036.005 |
+| Loader | glibc's loader still contains `/etc/ld.so.preload`; the shell and the investigator's tools share one PT_INTERP | OrBit patches the loader to read `/lib/libntpVnQE6mk/.l` instead | Intezer, Stormshield |
+| Login records | wtmp and btmp as whole 384-byte records, no blank record between real ones, no login in the future; lastlog too | log cleaners (zap2, mig-logcleaner) | utmp(5); ATT&CK T1070.002 |
+| Kernel log | `/dev/kmsg` from its oldest record vs where `dmesg` starts (SEEK_DATA); only the kernel's own records count (a program's write to `/dev/kmsg` gets LOG_USER) | `dmesg -C` after a module load: an alert when the cleared records show a taint | printk.c; ATT&CK T1070.002 |
 | Hidden sockets | `/proc/net` (read directly) vs netlink (`ss`) | tcp4_seq_show hooks: Reptile, Syslogk, LinkPro | AhnLab, Avast, Synacktiv |
 | Packet filters | `ss -0pb` | BPFDoor's magic-packet filter (0x7255, 0x5293, 0x39393939) | Trend Micro; ATT&CK T1205.002 |
-| eBPF | `bpf(BPF_PROG_GET_NEXT_ID)` vs each process's bpf-prog descriptors in fdinfo; map names; pins; the bpf_probe_write_user warning | LinkPro hiding its programs | Synacktiv; Elastic |
+| eBPF | `bpf(BPF_PROG_GET_NEXT_ID)` vs `PROG_GET_FD_BY_ID` on every ID and each process's bpf-prog descriptors in fdinfo; LinkPro's map names (as the kernel keeps them, 15 characters); pins; the bpf_probe_write_user warning (kernels up to 6.13) | LinkPro hiding its programs | Synacktiv; Datadog; Elastic |
+| eBPF helpers | each program's translated instructions: the helpers its calls reach, by address from `/proc/kallsyms` | bpf_probe_write_user (TripleCross, ebpfkit, boopkit) an alert; bpf_override_return and bpf_send_signal a review | syscall.c; Datadog |
+| Kprobes | `/sys/kernel/debug/kprobes/list` | probes on system call, listing and /proc functions, and on kallsyms_lookup_name | kprobes.c |
+| Hidden modules | the `[module]` of each function in ftrace's `available_filter_functions` vs `/proc/modules` | a module unlinked from the module list (Diamorphine, Reptile) | ftrace.c, tree_lookup.c |
 | ftrace hooks | `enabled_functions`: an IPMODIFY callback on a system call, filldir, seq_show or vfs function | PUMAKIT, KoviD, Caraxes | ftrace.rst; Elastic |
 | Known files | stat() vs the directory's listing, for paths the reports name | Reptile, Symbiote, BPFDoor, Syslogk, Mélofée, PUMAKIT, LinkPro, Skidmap, Diamorphine | the vendors' reports |
 | Directory link counts | st_nlink − 2 vs the subdirectories getdents64 shows (ext4, XFS, tmpfs) | names hidden by filldir hooks | ATT&CK T1564.001 |
-| Kernel taint | `/proc/sys/kernel/tainted`; modules named in taint messages, missing now | force-loaded and hidden modules | tainted-kernels.rst |
+| Kernel taint | `/proc/sys/kernel/tainted`; modules named in taint messages, missing now; taint letters the log printed (module messages, `Tainted:` fields) that the value lacks: writing the file only adds bits | force-loaded and hidden modules; a taint reset by kernel code (Singularity) | tainted-kernels.rst; proc_taint() |
 | Immutable files | FS_IOC_GETFLAGS on cron, keys, startup files | locked persistence | ATT&CK T1222.002 |
 | Under kthreadd | a user process whose parent is PID 2 | PUMAKIT's commands | Elastic |
-| Hidden processes (deep) | kill(0) and getpriority over every PID vs the /proc listing, threads mapped to their process | Diamorphine, PUMAKIT, KoviD | unhide(8) |
+| Hidden processes (deep) | kill(0) and getpriority over every PID vs the /proc listing, threads mapped to their process; Diamorphine's PF_INVISIBLE (0x01000000) named on one found | Diamorphine, PUMAKIT, KoviD | unhide(8); diamorphine.h |
 | Hidden ports (deep) | bind() on every TCP and UDP port vs `/proc/net` | sockets hidden from both | unhide-tcp(8) |
 | Packages (deep) | ls, ps, ss, sshd, login, sudo, kmod and 40 more, libc, ld.so, libkeyutils, liblzma and other core libraries, every PAM module, against dpkg --verify, rpm -V or pacman -Qkk | trojaned tools (Skidmap), libraries (Ebury), PAM modules | ATT&CK T1554, T1556.003 |
 
 `S` in the tab runs the deep scan. The quick checks are also Security checks (`rk-*`). A clean
-scan is evidence, not proof: a rootkit that hooks both views agrees with itself, and KoviD resets
-the taint flags. Nothing in the scan runs or loads anything; the bind probe holds each port for
+scan is evidence, not proof: a rootkit that hooks both views agrees with itself. Singularity, for
+one, filters reads of `/dev/kmsg`, `kallsyms` and `enabled_functions`, resets the taint mask and
+takes itself out of the module tree ftrace's names come from (the kprobe list and
+`available_filter_functions` aren't filtered). Kernels from 6.14 no longer log a warning for
+bpf_probe_write_user, which is why the helper check reads the programs themselves. Nothing in the scan runs or loads anything; the bind probe holds each port for
 an instant.
 
 Kernel › Could load, and `ctrlpanel modules`, show what decides module loading: the autoload
@@ -1504,7 +1515,15 @@ Details that matter:
 | `rk-ebpf` | No eBPF program hides from the kernel's list | high | guidance |  |  |  |  |  | ATT&CK T1014; Synacktiv (LinkPro); Elastic Security Labs; include/uapi/linux/bpf.h |
 | `rk-ftrace` | No ftrace hook can redirect a system call or listing function | high | guidance |  |  |  |  |  | ATT&CK T1014; Documentation/trace/ftrace.rst; Elastic Security Labs (PUMAKIT) |
 | `rk-known-files` | No files of known Linux rootkits, no hidden directory entries | high | guidance |  |  |  |  |  | ATT&CK T1014, T1564.001; the vendors' reports cited in sys::rootscan |
-| `rk-taint` | No module was forced into the kernel, none left only a taint message | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c |
+| `rk-taint` | No module was forced into the kernel, none left only a taint message, no taint cleared | medium | guidance |  |  |  |  |  | ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c; proc_taint() (kernel/sysctl.c, kernel/panic.c from 6.17); Singularity reset_tainted.c |
+| `rk-kernel-log` | The kernel log hasn't been cleared since boot | medium | guidance |  |  |  |  |  | ATT&CK T1070.002; kernel/printk/printk.c (devkmsg_open, SEEK_DATA); util-linux dmesg |
+| `rk-ebpf-helpers` | No eBPF program can write into a process's memory | high | guidance |  |  |  |  |  | ATT&CK T1014; kernel/bpf/syscall.c bpf_insn_prepare_dump(); Datadog Security Labs (eBPF rootkit detection primitives); kernel commit b28573ebfabe |
+| `rk-kprobes` | No kprobe watches a system call or listing function | medium | guidance |  |  |  |  |  | ATT&CK T1014; kernel/kprobes.c; Documentation/trace/kprobes.rst |
+| `rk-hidden-modules` | Every module with code in the kernel is in the module list | high | guidance |  |  |  |  |  | ATT&CK T1014; kernel/trace/ftrace.c; kernel/module/tree_lookup.c |
+| `rk-mount-ns` | No mount hides a process or replaces a program, in any namespace | high | guidance |  |  |  |  |  | ATT&CK T1564.013, T1036.005; proc_pid_mountinfo(5) |
+| `rk-loader` | The dynamic loader isn't patched, and core programs use it | high | guidance |  |  |  |  |  | ATT&CK T1574.006; Intezer and Stormshield (OrBit); elf(5) PT_INTERP |
+| `rk-login-records` | Login records aren't blanked or cut | medium | guidance |  |  |  |  |  | ATT&CK T1070.002, T1070.006; utmp(5); glibc bits/utmp.h |
+| `rk-masquerade` | No process disguises what it runs | high | guidance |  |  |  |  |  | ATT&CK T1036.004, T1036.005, T1620, T1564.001; Sandfly Security (BPFDoor); Elastic Security Labs |
 | `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 | `auth-pam-stack` | PAM loads only packaged modules and never lets anyone in | high | guidance |  |  |  |  |  | ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury) |
 | `persist-udev-run` | udev rules run only packaged programs | high | guidance |  |  |  |  |  | ATT&CK T1546.017; Aon (sedexp, 2024); CISA CM0138 |

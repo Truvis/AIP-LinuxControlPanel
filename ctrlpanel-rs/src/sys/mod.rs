@@ -122,6 +122,9 @@ pub mod pkgverify;
 pub mod proc;
 // The rootkit scan: cross-views of processes, sockets, eBPF, ftrace, files and taint.
 pub mod rootscan;
+// More rootkit cross-views: the kernel log, taint resets, eBPF helpers, kprobes, hidden
+// modules, mount namespaces, the loader, login records.
+pub mod hiding;
 // Everything that starts automatically, and how to change it.
 pub mod startup;
 // Block devices, mounts and disk usage.

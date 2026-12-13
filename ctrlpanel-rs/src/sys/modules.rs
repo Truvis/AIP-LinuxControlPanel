@@ -969,7 +969,7 @@ pub fn parse_modinfo(out: &str) -> Vec<BTreeMap<String, String>> {
 /// A match is weak evidence on its own: each name is one Makefile line (Reptile and KoviD
 /// make it a build variable), and most of these families unlink themselves from the module
 /// list, which the hidden-module check catches whatever the name. A clean name proves nothing.
-pub const ROOTKIT_NAMES: [(&str, &str, &str); 12] = [
+pub const ROOTKIT_NAMES: [(&str, &str, &str); 14] = [
     ("diamorphine", "Diamorphine", "github.com/m0nad/Diamorphine, Makefile obj-m"),
     ("reptile_module", "Reptile (payload)", "github.com/f0rb1dd3n/Reptile, kernel/Kbuild MODNAME; AhnLab ASEC 55785"),
     ("reptile", "Reptile (kmatryoshka loader)", "github.com/f0rb1dd3n/Reptile, kernel/kmatryoshka/Kbuild TARGET"),
@@ -982,6 +982,8 @@ pub const ROOTKIT_NAMES: [(&str, &str, &str); 12] = [
     ("rootkit", "Nuk3Gh0st (and many tutorial rootkits)", "github.com/juanschallibaum/Nuk3Gh0st, Makefile obj-m"),
     ("T1547006", "Atomic Red Team test module (T1547.006)", "redcanaryco/atomic-red-team atomics/T1547.006"),
     ("T1014", "Atomic Red Team test module (T1014)", "redcanaryco/atomic-red-team atomics/T1014"),
+    ("vl_stealth", "VoidLink", "Elastic Security Labs, Illuminating VoidLink"),
+    ("amd_mem_encrypt", "VoidLink (its decoy name: AMD memory encryption is built into the kernel, not a module)", "Elastic Security Labs, Illuminating VoidLink"),
 ];
 
 /// How far a loaded module can be trusted, worst first.
