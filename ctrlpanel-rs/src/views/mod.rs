@@ -45,6 +45,8 @@ mod storage;
 mod disks;
 // Storage > Disk health (SMART).
 mod diskhealth;
+// An app's Activity tab.
+mod appactivity;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
 // Tuning: common kernel settings, suggestions for this machine, profiles

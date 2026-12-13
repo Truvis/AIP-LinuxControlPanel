@@ -153,6 +153,46 @@ or Arch ones) plus the command-line matrix as root and as nobody (counted as two
 checks 22; temperatures 23 and 13; AppArmor 41 and 6 after the reboot; the Access control overview 9;
 network disks 42 before the reboot; shares 52.
 
+## Apps › Activity against real servers
+
+`apps-lab.sh deb|rpm` sets up the servers Activity reads in a sweep container (started the way
+`sweep.py` starts one: `sweep-boot.sh` as PID 1, then systemd), each with a little data and
+steady traffic from `lab-traffic.service`: nginx on 80 with PHP-FPM behind it and no status page,
+Apache on 8080 (Debian's mod_status as shipped, none on RHEL), HAProxy on 8000 in front of both with
+its stats socket at level admin, Squid on 3128, MariaDB (root by unix socket), PostgreSQL (peer
+login, pgbench's tables), Redis with `requirepass` (the panel must find it), Memcached, Postfix
+relaying to a closed port so mail stays deferred, Dovecot, Unbound on 5353 with its control socket,
+BIND on 53 and fail2ban. Dovecot and Memcached listen on 127.0.0.1 (a container may have no IPv6).
+
+    docker run -d --name lab-deb --hostname lab-deb --privileged --cgroupns=host --tmpfs /run \
+        --tmpfs /run/lock -v $WORK:/work IMAGE sh /work/sweep-boot.sh deb lab-deb
+    docker exec lab-deb sh /work/apps-lab.sh deb
+    docker exec lab-deb sh /work/e2e-appstats.sh /work/ctrlpanel
+    docker exec lab-deb sh -c 'PYTHONPATH=/work/pylib python3 /work/appstats_ui.py /work/ctrlpanel'
+
+`e2e-appstats.sh` reads every app and compares the panel's figures with the app's own (mysql,
+psql, redis-cli DBSIZE, postqueue, the HAProxy socket, stub_status, mod_status, memcached,
+unbound-control); runs each action (a statement killed and a query cancelled while their client
+waits, a session ended, HAProxy servers drained, taken out and back, a message held, rolled back
+and deleted, `delete ALL` refused, a ban lifted, caches flushed) and each set-up (nginx's status page,
+Apache's on RHEL), with their rollbacks; and checks that Redis's password shows on no command line
+(`ps`, sampled while the panel reads), in the JSON or in the change history. `appstats_ui.py`
+opens MariaDB's Activity tab from the sidebar, stops a running statement with x after its preview,
+checks the login form shows the password as dots, and adds nginx's status page with s.
+
+| Lab | Servers | e2e-appstats.sh | appstats_ui.py |
+|---|---|---|---|
+| Ubuntu 24.04 (systemd 255) | nginx 1.24, Apache 2.4.58, HAProxy 2.8, Squid 6.14, MariaDB 10.11, PostgreSQL 16, Redis 7.0, Memcached 1.6.24, Postfix 3.8, Dovecot 2.3, Unbound 1.19, BIND 9.18, fail2ban 1.0 | 93 passed | 12 passed |
+| AlmaLinux 9 (systemd 252) | the same from AlmaLinux 9 and EPEL; Apache's status page set up by the panel | 96 passed | |
+
+What the labs turned up, now handled: the containers' cgroups have no memory or io controller
+(memory and I/O come from the processes then); Postfix bounces mail to an `.invalid` domain at
+once (the lab relays to a closed port instead); RHEL's unbound.conf already includes conf.d; RHEL's
+named reads /etc/rndc.key only when it is root:named 0640 (rndc-confgen -a as root makes it 0600,
+and the panel now says so when rndc is refused); `postsuper -d ALL` would delete every message, so
+ALL is refused as a queue id; and a server HAProxy takes out of maintenance is UP only once its
+health check passes.
+
 ## 1. Root filesystems
 
 Ubuntu 24.04 (on a Debian/Ubuntu host with debootstrap):

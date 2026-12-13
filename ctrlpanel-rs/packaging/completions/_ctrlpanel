@@ -252,14 +252,18 @@ _ctrlpanel() {
         startup) _ctrlpanel_startup && ret=0 ;;
         apps)
           # CURRENT 3 is the word after the subcommand.
-          if (( CURRENT == 3 )) && [[ $words[2] == (show|check|edit|reload) ]]; then
+          if (( CURRENT == 3 )) && [[ $words[2] == (show|stats|act|setup|check|edit|reload) ]]; then
             local -a ids=(${(f)"$(_ctrlpanel_run apps | awk '{ print $1 }')"})
             _wanted apps expl 'app' compadd -a ids && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == act ]]; then
+            _values 'action' kill-query kill cancel terminate drain maint ready flush deliver hold release delete flush-cache unban kick && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == setup ]]; then
+            _values 'set-up' status-page control && ret=0
           elif (( CURRENT == 4 )) && [[ $words[2] == edit ]]; then
             local -a files=(${(f)"$(_ctrlpanel_run apps show $words[3] | awk '$NF ~ /^\// && $1 != "listening:" { print $2 }')"})
             _wanted files expl 'configuration file' compadd -a files && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((show\:"one app" check\:"run its configuration check" edit\:"edit a configuration file" reload\:"check, then reload"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((show\:"one app" stats\:"what it is doing, its findings and lists" act\:"an action on a row of its stats" setup\:"turn on a status page or control socket" check\:"run its configuration check" edit\:"edit a configuration file" reload\:"check, then reload"))' && ret=0
           fi
           ;;
         user)

@@ -176,6 +176,9 @@ guest ids like `pve-lxc:101` or `docker:web`; both are printed by the listing co
 | `apps check APP` | Run the app's own configuration check (`nginx -t`, `sshd -t`, `haproxy -c -f ...`, `apache2ctl configtest`, ...) | | for some apps |
 | `apps edit APP FILE` | Edit a configuration file (or a new one in the app's directories) in `$SUDO_EDITOR`/`$VISUAL`/`$EDITOR` as the sudo user on a private copy, then preview, write, check, reload; any failure undoes it; sshd changes need confirmation within 180 s | `--yes`, `--dry-run` | yes |
 | `apps reload APP` | Check, then reload (or restart) the running units | `--yes`, `--dry-run` | yes |
+| `apps stats APP [SECONDS]` | What the app is doing, from its own interfaces (stub_status and access logs, mod_status, the HAProxy socket, GLOBAL STATUS, pg_stat views, Redis INFO, Memcached stats, postqueue, doveadm, unbound-control, rndc, fail2ban-client, Squid's cache manager; a Prometheus /metrics page for other apps) read twice SECONDS apart (default 2) for rates; CPU, memory, disk I/O, connections; findings against its limits with whose threshold each is; its sessions, servers, queue or top paths. Exit 2 on a critical finding | `--json` | no |
+| `apps act APP ACTION [ROW]` | An action on a row of `apps stats`: kill-query, kill (MariaDB); cancel, terminate (PostgreSQL); drain, maint, ready (HAProxy); flush, deliver, hold, release, delete (Postfix; ALL refused); flush-cache (Unbound, BIND); unban (fail2ban); kick (Dovecot) | `--yes`, `--dry-run` | yes |
+| `apps setup APP status-page\|control` | Turn on what `apps stats` offers: nginx's or Apache's status page (local only), Unbound's control socket; checked, reloaded, undone if either fails | `--yes`, `--dry-run` | yes |
 
 ### Network interfaces
 

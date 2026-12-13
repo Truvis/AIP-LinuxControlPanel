@@ -175,12 +175,19 @@ pub struct Field {
     pub choices: Vec<String>,
     /// Shown only while field `.0` holds the value `.1`; hidden, it is submitted empty.
     pub show_if: Option<(usize, String)>,
+    /// A password: drawn as dots, never copied with Ctrl-C.
+    pub secret: bool,
 }
 
 impl Field {
     /// A text field with its label, starting value and hint.
     pub fn new(label: &str, value: impl Into<String>, hint: &str) -> Field {
-        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None }
+        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None, secret: false }
+    }
+
+    /// A password field: what is typed shows as dots and stays out of the clipboard.
+    pub fn secret(label: &str, hint: &str) -> Field {
+        Field { secret: true, ..Field::new(label, "", hint) }
     }
 
     /// A field that takes one of `choices` (the value starts as given, or the first choice).
@@ -1516,7 +1523,7 @@ impl App {
             let typed = match &self.dialog {
                 Some(Dialog::Editor { text, .. }) => Some(text.copy_text()),
                 Some(Dialog::Input { value, .. }) => Some(value.clone()),
-                Some(Dialog::Form { fields, focus, .. }) => Some(fields.get(*focus).map(|f| f.value.clone()).unwrap_or_default()),
+                Some(Dialog::Form { fields, focus, .. }) => Some(fields.get(*focus).filter(|f| !f.secret).map(|f| f.value.clone()).unwrap_or_default()),
                 None if self.filtering => self.views[self.cur].table().map(|t| t.filter.clone()),
                 _ => None,
             };
@@ -3505,8 +3512,9 @@ impl App {
                     } else {
                         // the value, the cursor, and the rest of the box filled
                         let shown_v: String = {
-                            let n = f.value.chars().count();
-                            if n + 2 > box_w { f.value.chars().skip(n + 2 - box_w).collect() } else { f.value.clone() }
+                            let v = if f.secret { "•".repeat(f.value.chars().count()) } else { f.value.clone() };
+                            let n = v.chars().count();
+                            if n + 2 > box_w { v.chars().skip(n + 2 - box_w).collect() } else { v }
                         };
                         let used = shown_v.chars().count() + 1 + usize::from(on);
                         let mut spans = vec![Span::styled(format!(" {shown_v}"), if on { Style::new().fg(FG).bg(SEL).add_modifier(Modifier::BOLD) } else { Style::new().fg(FG).bg(BG) })];
@@ -4220,6 +4228,7 @@ pub fn undo_lines(rec: &Record) -> Vec<String> {
             Undo::Resymlink { path, target } => format!("ln -s {target} {path}"),
             Undo::Rename { from, to } => format!("mv {from} {to}"),
             Undo::Irreversible { what } => format!("! can't undo: {what}"),
+            Undo::Socket { path, send } => format!("send \"{send}\" to {path}"),
         })
         .collect();
     for a in &rec.after {

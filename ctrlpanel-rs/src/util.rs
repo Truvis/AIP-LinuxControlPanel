@@ -121,6 +121,12 @@ pub fn run_owned(argv: &[String]) -> Output {
 /// reading them one after the other could deadlock with a chatty program. When the timeout
 /// passes the child is killed and reaped, so no zombie is left behind.
 pub fn run_timeout(argv: &[&str], timeout: Duration) -> Output {
+    run_env_timeout(argv, &[], timeout)
+}
+
+/// [`run_timeout`] with extra environment variables (`PGPASSFILE` naming a private file, say);
+/// never a secret itself in a variable another process could read.
+pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -> Output {
     // Nothing to run: report failure rather than panicking on argv[0].
     if argv.is_empty() {
         return Output { code: 1, ..Default::default() };
@@ -147,6 +153,7 @@ pub fn run_timeout(argv: &[&str], timeout: Duration) -> Output {
         .env("PAGER", "cat")
         .env("NO_COLOR", "1")
         .env("DEBIAN_FRONTEND", "noninteractive")
+        .envs(env.iter().copied())
         .spawn();
     // Spawning fails before anything runs. Map the two common cases to the exit codes a shell
     // would give, so callers can tell "not installed" (127) from "couldn't run" (126).

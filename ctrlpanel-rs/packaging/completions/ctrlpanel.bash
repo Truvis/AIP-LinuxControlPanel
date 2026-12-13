@@ -78,7 +78,7 @@ _ctrlpanel() {
             autostart) [[ -z $sub || $sub == status ]] && cand+=(--json) ;;
             scan) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
-            apps) [[ -z $sub || $sub == show ]] && cand+=(--json) ;;
+            apps) [[ -z $sub || $sub == show || $sub == stats ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat ]] && cand+=(--json) ;;
@@ -273,7 +273,7 @@ _ctrlpanel() {
                 ;;
             apps)
                 if ((n == 1)); then
-                    cand=(show check edit reload)
+                    cand=(show stats act setup check edit reload)
                 elif ((n == 2)); then
                     # app ids: the first column of the app list
                     mapfile -t cand < <(_ctrlpanel_run apps | awk '{ print $1 }')
@@ -282,6 +282,10 @@ _ctrlpanel() {
                     # configuration file, or a link's target), the path being field 2. A unit line whose
                     # command ends in an absolute path gets through as well and offers its state word.
                     mapfile -t cand < <(_ctrlpanel_run apps show "${args[2]}" | awk '$NF ~ /^\// && $1 != "listening:" { print $2 }')
+                elif ((n == 3)) && [[ $sub == act ]]; then
+                    cand=(kill-query kill cancel terminate drain maint ready flush deliver hold release delete flush-cache unban kick)
+                elif ((n == 3)) && [[ $sub == setup ]]; then
+                    cand=(status-page control)
                 fi
                 ;;
             user)

@@ -278,6 +278,58 @@ Files that look like private keys are refused.
 .TP
 .BI "apps reload" " APP"
 Check the configuration, then reload (or restart, for apps that can't reload) the running units.
+.TP
+.BI "apps stats" " APP" " \fR[\fP\fISECONDS\fP\fR] [\fP\-\-json\fR]\fP"
+What the app is doing, read twice
+.I SECONDS
+apart (default 2) so counters become rates: its own figures (nginx's stub_status and access
+log, Apache's mod_status, HAProxy's stats socket, MariaDB's and MySQL's GLOBAL STATUS and
+process list, PostgreSQL's pg_stat views, Redis's INFO and slow log, Memcached's stats,
+Postfix's queue, Dovecot's logged\-in users, Unbound's and BIND's counters, fail2ban's jails,
+Squid's cache manager; a Prometheus /metrics page on its own ports for other apps), its CPU,
+memory, disk I/O and connections, what they mean against its limits (each with the rule and
+whose default it is: Netdata, Datadog, Zabbix, Elastic, Percona PMM, Checkmk), and its
+sessions, servers, queue or top paths. Databases are reached as root without a password where
+the distribution allows it (MariaDB's unix socket, PostgreSQL's peer login) and Redis with the
+password in its own configuration, kept in memory. Exits 2 on a critical finding.
+.TP
+.BI "apps act" " APP ACTION" " \fR[\fP\fIROW\fP\fR]\fP"
+An action on a row of
+.BR "apps stats" :
+.B kill\-query
+and
+.B kill
+(MariaDB, a session id),
+.B cancel
+and
+.B terminate
+(PostgreSQL, a PID),
+.BR drain ,
+.B maint
+and
+.B ready
+(HAProxy, BACKEND/SERVER, through its stats socket at level admin; a rollback restores the
+state),
+.BR flush ,
+.BR deliver ,
+.BR hold ,
+.B release
+and
+.B delete
+(Postfix, a queue id; ALL is refused),
+.B flush\-cache
+(Unbound, BIND),
+.B unban
+(fail2ban, "JAIL ADDRESS"),
+.B kick
+(Dovecot, a user).
+.TP
+.BI "apps setup" " APP" " status\-page\fR|\fPcontrol"
+Turn on what
+.B apps stats
+offers: a status page for nginx (stub_status on its own loopback server) or Apache (mod_status,
+local requests only), or Unbound's local control socket. Checked with the app's own test and
+reloaded; either failing undoes it.
 .SS Network interfaces
 Each interface is traced to the tool that configures it: NetworkManager (its device state and
 profile, whatever storage the profile uses: keyfile, ifcfg, or netplan on Ubuntu),

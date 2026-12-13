@@ -165,6 +165,17 @@ pub enum Step {
         #[serde(default)]
         start: u64,
     },
+    /// Send one command line to a local unix control socket (HAProxy's stats socket at level
+    /// admin) and read its reply: any reply text is an error message, nothing means done.
+    /// `undo`, if given, is sent on rollback.
+    Socket {
+        /// The socket's absolute path.
+        path: String,
+        /// The command line.
+        send: String,
+        /// The command that reverses it; None: one-way.
+        undo: Option<String>,
+    },
 }
 
 impl Step {
@@ -192,6 +203,7 @@ impl Step {
         match self {
             Step::Delete { .. } | Step::Signal { .. } => false,
             Step::Run { undo, .. } => undo.is_some(),
+            Step::Socket { undo, .. } => undo.is_some(),
             _ => true,
         }
     }
@@ -213,6 +225,7 @@ impl Step {
             Step::Unlink { path } => format!("unlink {path}"),
             Step::Rename { from, to } => format!("mv {from} {to}"),
             Step::Signal { pid, sig, .. } => format!("kill -{sig} {pid}"),
+            Step::Socket { path, send, .. } => format!("\"{send}\" to {path}"),
         }
     }
 }
@@ -451,6 +464,13 @@ pub enum Undo {
     Irreversible {
         /// What was done, in words ("deleted /path", the command line).
         what: String,
+    },
+    /// Send a command to a control socket (the inverse of a [`Step::Socket`]).
+    Socket {
+        /// The socket's absolute path.
+        path: String,
+        /// The command line.
+        send: String,
     },
 }
 
@@ -748,6 +768,7 @@ impl Engine {
                     out.push(pl(Pk::Cmd, format!("remove the link {path} (-> {to}; rollback recreates it)")));
                 }
                 Step::Signal { pid, sig, label, .. } => out.push(pl(Pk::Cmd, format!("kill -{sig} {pid}   ({label})"))),
+                Step::Socket { path, send, undo } => out.push(pl(Pk::Cmd, format!("send \"{send}\" to {path}{}", undo.as_ref().map(|u| format!("   (rollback: \"{u}\")")).unwrap_or_default()))),
                 Step::Rename { from, to } => out.push(pl(Pk::Cmd, format!("mv {from} {to}   (rollback renames it back)"))),
             }
         }
@@ -1109,6 +1130,16 @@ impl Engine {
                 }
                 undo.push(Undo::Irreversible { what: format!("signal {sig} to {pid} ({label})") });
             }
+            Step::Socket { path, send, undo: back } => {
+                let reply = crate::sys::appstats::net::unix(&self.root.p(path).to_string_lossy(), send)?;
+                if !reply.trim().is_empty() {
+                    return Err(format!("{path}: {}", reply.trim()));
+                }
+                undo.push(match back {
+                    Some(b) => Undo::Socket { path: path.clone(), send: b.clone() },
+                    None => Undo::Irreversible { what: format!("\"{send}\" to {path}") },
+                });
+            }
         }
         Ok(())
     }
@@ -1194,6 +1225,10 @@ impl Engine {
                 Ok(())
             }
             Undo::Irreversible { .. } => Ok(()),
+            Undo::Socket { path, send } => match crate::sys::appstats::net::unix(&self.root.p(path).to_string_lossy(), send)? {
+                r if r.trim().is_empty() => Ok(()),
+                r => Err(format!("{path}: {}", r.trim())),
+            },
         }
     }
 

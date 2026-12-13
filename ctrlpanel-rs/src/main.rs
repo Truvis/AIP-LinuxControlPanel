@@ -186,6 +186,16 @@ USAGE
                                               services, with where its configuration lives
   ctrlpanel apps show APP [--json]            one app: units, ports, configuration files and whether
                                               they differ from the package
+  ctrlpanel apps stats APP [SECONDS] [--json] what the app is doing: its own figures (requests, queries,
+                                              connections, queues, cache hits) as rates over SECONDS
+                                              (default 2), what they mean against its limits, its
+                                              sessions, servers or queue (exit 2 on a critical finding)
+  ctrlpanel apps act APP ACTION [ROW]         an app's action on a row of `apps stats`: kill-query, kill,
+                                              cancel, terminate, drain, maint, ready, flush, deliver,
+                                              hold, release, delete, flush-cache, reload, unban, kick
+  ctrlpanel apps setup APP status-page|control
+                                              turn on what `apps stats` offers: nginx's or Apache's
+                                              status page (local only), Unbound's control socket
   ctrlpanel apps check APP                    run the app's own configuration check (nginx -t, sshd -t...)
   ctrlpanel apps edit APP FILE                edit a configuration file in $EDITOR, then check, reload,
                                               and undo the change if either fails
@@ -1363,6 +1373,56 @@ fn find_app(d: &Distro, id: Option<&String>) -> Result<sys::apps::App, String> {
         .ok_or_else(|| format!("no app {}: `ctrlpanel apps` lists them ({})", util::sanitize(id), apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")))
 }
 
+/// `apps stats`: the headline figures, what was found (worst first, each with its rule), the
+/// lists, where it was all read from, and what could be set up.
+fn print_stats(a: &sys::apps::App, x: &sys::appstats::Sample) {
+    use sys::appstats::Level;
+    let color = |l: Level| match l {
+        Level::Crit => "1;31",
+        Level::Warn => "33",
+        Level::Note => "36",
+        Level::Ok => "32",
+    };
+    println!("{} ({})", paint(&a.title, "1"), a.id);
+    for g in &x.signals {
+        println!("  {:<18} {}", g.label, if g.level > Level::Ok { paint(&g.text, color(g.level)) } else { g.text.clone() });
+    }
+    if !x.insights.is_empty() {
+        println!();
+    }
+    for i in &x.insights {
+        println!("  {} {}", paint(&format!("{:<5}", i.level.label()), color(i.level)), i.what);
+        if i.level > Level::Ok {
+            println!("        {}", paint(&i.why, "2"));
+        }
+        println!("        {}", paint(&format!("rule: {}", i.rule), "2"));
+    }
+    for l in x.lists.iter().filter(|l| !l.rows.is_empty()) {
+        println!("\n{}", paint(&l.title, "1"));
+        let w: Vec<usize> = (0..l.cols.len()).map(|c| l.rows.iter().map(|r| r.cells.get(c).map_or(0, |v| v.chars().count())).chain([l.cols[c].len()]).max().unwrap_or(0).min(48)).collect();
+        let line = |cells: Vec<String>| cells.iter().enumerate().map(|(i, c)| format!("{:<1$}", util::ellipsize(c, w[i]), w[i])).collect::<Vec<_>>().join("  ").trim_end().to_string();
+        println!("  {}", paint(&line(l.cols.clone()), "2"));
+        for r in l.rows.iter().take(25) {
+            let t = line(r.cells.clone());
+            println!("  {}", if r.level > Level::Ok { paint(&t, color(r.level)) } else { t });
+        }
+        if l.rows.len() > 25 {
+            println!("  {}", paint(&format!("... {} more (--json has them all)", l.rows.len() - 25), "2"));
+        }
+    }
+    for e in &x.errors {
+        println!("\n{}", paint(&format!("! {e}"), "33"));
+    }
+    for o in &x.offers {
+        println!("{}", paint(&format!("+ {} (ctrlpanel apps setup {} {}: {})", o.what, a.id, o.id, o.cost), "36"));
+    }
+    println!("\n{}", paint(&format!("read from: {}", x.sources.join("; ")), "2"));
+    let acts = sys::appstats::actions(&a.id);
+    if !acts.is_empty() {
+        println!("{}", paint(&format!("actions (ctrlpanel apps act {} ACTION ROW): {}", a.id, acts.iter().map(|(n, _, w)| format!("{n}: {w}")).collect::<Vec<_>>().join("; ")), "2"));
+    }
+}
+
 /// The apps subcommands: list, show, check, reload and edit.
 fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     let fail = |e: String| {
@@ -1416,6 +1476,50 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 println!("  {:<14} {}{link}", state, c.path);
             }
             ExitCode::SUCCESS
+        }
+        Some("stats") => {
+            let a = match find_app(d, rest.get(1)) {
+                Ok(a) => a,
+                Err(e) => return fail(e),
+            };
+            let secs = match rest.get(2).map(|s| s.parse::<f64>()) {
+                None => 2.0,
+                Some(Ok(s)) if (0.0..=60.0).contains(&s) => s,
+                _ => return fail("usage: ctrlpanel apps stats APP [SECONDS] [--json]  (SECONDS: 0 to 60, between the two reads rates come from)".into()),
+            };
+            // two reads: counters become rates, and the checks see what changed in between
+            let mut sess = sys::appstats::Session::default();
+            let _ = sys::appstats::read(&a, &mut sess);
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            let x = sys::appstats::read(&a, &mut sess);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&x).unwrap_or_default());
+            } else {
+                print_stats(&a, &x);
+            }
+            if x.level() == sys::appstats::Level::Crit { ExitCode::from(2) } else { ExitCode::SUCCESS }
+        }
+        Some(verb @ ("act" | "setup")) => {
+            let a = match find_app(d, rest.get(1)) {
+                Ok(a) => a,
+                Err(e) => return fail(e),
+            };
+            let Some(what) = rest.get(2) else {
+                let acts = sys::appstats::actions(&a.id);
+                return fail(if verb == "act" {
+                    if acts.is_empty() { format!("{} has no actions", a.title) } else { format!("usage: ctrlpanel apps act {} ACTION [ROW]; actions: {}", a.id, acts.iter().map(|(n, l, w)| format!("{n}{} ({w})", if l.is_empty() { String::new() } else { format!(" on {l}") })).collect::<Vec<_>>().join("; ")) }
+                } else {
+                    format!("usage: ctrlpanel apps setup {} status-page|control  (what `apps stats` offers)", a.id)
+                });
+            };
+            if !util::is_root() && !o.dry {
+                return fail("this needs root (try --dry-run to preview)".into());
+            }
+            let mut sess = sys::appstats::Session::default();
+            // the read finds the app's socket, login and status page
+            let _ = sys::appstats::read(&a, &mut sess);
+            let plan = if verb == "act" { sys::appstats::action_plan(&a, what, rest.get(3).map_or("", String::as_str), &sess) } else { sys::appstats::offer_plan(&a, what, &sess) };
+            plan_or_fail(plan, o)
         }
         Some("check") => {
             let a = match find_app(d, rest.get(1)) {
