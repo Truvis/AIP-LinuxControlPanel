@@ -324,7 +324,10 @@ fn fstab_write(ctx: &Ctx, plan: &mut Plan, content: String) {
     if ctx.have("findmnt") {
         // The error count now: the check fails only if the new file has more, so a file that already
         // had errors can still be edited. On failure it prints the [E] lines with their entries.
-        let base = fstab_errors(&ctx.cmd(&["findmnt", "--verify"]).out).unwrap_or(0);
+        // (the summary is on stderr: read from stdout alone, the count was always 0, and an entry
+        // already broken, such as Amazon Linux's LABEL=/ in a container, blocked every change)
+        let v = ctx.cmd(&["findmnt", "--verify"]);
+        let base = fstab_errors(&format!("{}\n{}", v.out, v.err)).unwrap_or(0);
         // findmnt prints each entry's problems on stdout and the summary on stderr
         let script = format!(
             r#"n=$(findmnt --verify 2>&1 >/dev/null | awk -F', ' '/parse error/ {{ split($1, a, " "); split($2, b, " "); n = a[1] + b[1] }} END {{ print n + 0 }}'); [ "$n" -le {base} ] || {{ findmnt --verify 2>/dev/null | awk '/^[^ ]/ {{ t = $0 }} /\[E\]/ {{ sub(/^ *\[E\] */, ""); print t ": " $0 }}' >&2; exit 1; }}"#
@@ -1070,6 +1073,11 @@ mod tests {
         assert!(matches!(&p.steps[0], Step::Mkdir { path, .. } if path == "/mnt/scratch"));
         assert!(matches!(&p.steps[1], Step::Write { content, .. } if content.ends_with("tmpfs /mnt/scratch tmpfs size=64m,nofail 0 0\n")));
         assert!(matches!(&p.steps[2], Step::Check { argv } if argv[2].contains("-le 0")));
+        // an entry already broken (Amazon Linux's LABEL=/ in a container) sets the bar: the change
+        // may not add errors, but isn't blocked by that one
+        let broken = Ctx::fake(tree("fstab-broken", &[("/etc/fstab", text)]), Family::Rhel, &[("findmnt --verify", 1, "/\n   [E] unreachable on boot required source: LABEL=/\n\n0 parse errors, 1 error, 0 warnings\n"), ("systemctl", 0, "")]);
+        let p2 = fstab_add(&broken, "tmpfs", "/mnt/scratch", "tmpfs", "size=64m,nofail", false).unwrap();
+        assert!(p2.steps.iter().any(|s| matches!(s, Step::Check { argv } if argv[2].contains("-le 1"))), "{:?}", p2.steps);
         assert!(matches!(p.steps.last(), Some(Step::Run { argv, .. }) if argv.join(" ") == "mount --target /mnt/scratch"));
         assert_eq!(p.after, [owned(&["systemctl", "daemon-reload"])]);
         assert!(fstab_add(&ctx, "UUID=x", "/", "ext4", "", false).is_err() && fstab_add(&ctx, "UUID=x", "rel", "ext4", "", false).is_err());

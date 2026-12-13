@@ -44,8 +44,10 @@ def groups(fam):
                             (f"python3 /work/troubleshoot_ui.py {B}", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
                             (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 900)]),
         "temps": ("", os.environ.get("ACPI_THERMAL", ""), [(f"sh /work/e2e-temps.sh {B}", 900), ("python3 /work/temps_ui.py", 600)]),
-        "netdisk": ("", "", [("sh /work/netdisk-servers.sh", 600), (f"sh /work/e2e-netdisk.sh before {B}", 2400), "reboot",
-                             ("sh /work/netdisk-servers.sh", 600), (f"sh /work/e2e-netdisk.sh after {B}", 1200),
+        "netdisk": ("", "", [("sh /work/netdisk-servers.sh", 600), (f"sh /work/e2e-netdisk.sh before {B}", 2400),
+                             # the servers start at boot (enabled): run again they would restart under the
+                             # clients that reconnected at boot
+                             "reboot", (f"sh /work/e2e-netdisk.sh after {B}", 1200),
                              (f"python3 /work/netdisk_ui.py {B}", 1200)]),
         "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200)]),
         "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 3000),

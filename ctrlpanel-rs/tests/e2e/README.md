@@ -121,6 +121,37 @@ PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed
   group with the blank disks or ACPI tables the group needs. A guest whose kernel has no 9p (the
   RHEL family) gets the work folder as a read-only CD (`CTRLPANEL_WORK_ISO=1`).
 
+### Results (2026-12-13)
+
+`compat.sh --fuzz`: the 19 images in its list, each 300 of 300 command-line cases as root and as
+nobody, the fuzzer 6 of 6.
+
+`sweep.py`: 17735 checks, none failed. Each distribution ran the suites in `COMMON` (and the RPM
+or Arch ones) plus the command-line matrix as root and as nobody (counted as two suites):
+
+| Distribution | systemd | Suites | Checks passed | Skipped |
+|---|---|---|---|---|
+| Debian 12 (bookworm) | systemd 252 | 15 | 1183 |  |
+| Debian 13 (trixie) | systemd 257 | 15 | 1183 |  |
+| Ubuntu 22.04.5 LTS | systemd 249 | 15 | 1183 |  |
+| Ubuntu 24.04.5 LTS | systemd 255 | 15 | 1183 |  |
+| Ubuntu 26.04.1 LTS | systemd 259 | 15 | 1182 |  |
+| AlmaLinux 8.10 (Cerulean Leopard) | systemd 239 | 17 | 1165 | e2e-interrupt.py (pyte needs Python 3.8) |
+| AlmaLinux 9.9 (Chartreuse Bobcat) | systemd 252 | 18 | 1192 |  |
+| AlmaLinux 10.3 (Mauve Lion) | systemd 257 | 18 | 1193 |  |
+| Rocky Linux 8.10 (Green Obsidian) | systemd 239 | 17 | 1165 | e2e-interrupt.py (pyte needs Python 3.8) |
+| CentOS Stream 9 | systemd 252 | 18 | 1182 |  |
+| CentOS Stream 10 (Coughlan) | systemd 257 | 18 | 1183 |  |
+| Fedora Linux 41 | systemd 256 | 18 | 1194 |  |
+| Fedora Linux 44 | systemd 259 | 18 | 1194 |  |
+| Amazon Linux 2023.12.20261204 | systemd 252 | 18 | 1185 |  |
+| Arch Linux | systemd 262 | 15 | 1168 | e2e-autofs.sh (autofs is only in the AUR) |
+
+`sweep_vm.py`, Ubuntu 24.04 (kernel 6.8, systemd 255, AppArmor 4): disks 130 and the panel 18; RAID
+42 and 14; modules 43, 5 after the reboot; troubleshooting 19 and 6; rootkit scan 22; the security
+checks 22; temperatures 23 and 13; AppArmor 41 and 6 after the reboot; the Access control overview 9;
+network disks 42 before the reboot; shares 52.
+
 ## 1. Root filesystems
 
 Ubuntu 24.04 (on a Debian/Ubuntu host with debootstrap):
