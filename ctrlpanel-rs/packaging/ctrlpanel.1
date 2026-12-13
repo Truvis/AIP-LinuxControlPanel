@@ -1032,8 +1032,42 @@ Remove a key by its fingerprint; the key this session logged in with is refused.
 .TP
 .BI "sshkey fix" " USER"
 Fix the owner and permissions of
+.IR ~/.ssh ,
+the keys file and each key pair in it (the private key 0600, its .pub 0644).
+.TP
+.BR "sshkey pairs" " [\fIUSER\fP] [" \-\-json ]
+The key pairs in each account's
 .I ~/.ssh
-and the keys file.
+(or USER's), found by content whatever their names: type and size, fingerprint, comment, format,
+whether a passphrase protects them, and what is wrong (permissions ssh refuses, DSA, short RSA, no
+passphrase); then this server's host keys.
+.TP
+.BI "sshkey new" " USER [TYPE] [NAME]"
+Make a key pair for USER: TYPE is ed25519 (the default), rsa (4096 bits), ecdsa (P-256) or
+ecdsa384 (P-384); NAME is the file name in
+.I ~/.ssh
+(id_ed25519, id_rsa or id_ecdsa by default). ssh-keygen runs in the terminal as USER and asks for
+the passphrase itself, so ctrlpanel never sees it.
+.TP
+.BI "sshkey import" " USER [NAME] [PUBFILE]"
+Import a private key read from standard input (OpenSSH, PEM or PKCS#8; pasted at a terminal it
+isn't echoed) as NAME, with its public half next to it: read from the key itself, from PUBFILE, or
+worked out with ssh-keygen. PuTTY and ssh.com keys are refused with how to convert them, DSA keys
+refused. The preview never shows the key, and the change history keeps only its hash.
+.TP
+.BI "sshkey export" " USER NAME [PATH]"
+Print the key's public line. With PATH, copy the private key there as a new 0600 file belonging to
+whoever ran sudo; a rollback deletes the copy.
+.TP
+.BI "sshkey passphrase" " USER NAME"
+Set or change the key's passphrase: ssh-keygen \-p runs in the terminal as USER.
+.TP
+.BI "sshkey delete" " USER NAME"
+Delete the private key and its .pub for good: no copy is kept.
+.TP
+.BR "sshkey hostkeys" " [" \-\-json ]
+This server's host keys with their fingerprints, the known_hosts line and the DNS SSHFP record for
+each (RFC 4255), for clients to check the server by.
 .TP
 .BR "ca trust" | untrust " \fIFILE\fP"
 Add a CA certificate (PEM) to the system trust store, or remove one that was added (a file in

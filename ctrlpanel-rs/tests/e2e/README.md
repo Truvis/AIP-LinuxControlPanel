@@ -85,6 +85,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12 (audit 3.0.9, kernel 6.1) and Fedora 44 (audit 4.1.4, kernel 6.19, SELinux enforcing) in QEMU | `e2e-auditd-rules.sh CTRLPANEL audit-triggers.sh`: the default file (`watch` on a file and a folder, `rule add`, a refused rule rolled back, `rule remove`, `pick`, a set added over picked rules), each of the 18 sample sets loaded alone with every key in the kernel and each key with a harmless trigger found by `ausearch -k` (the rest named as untried), the lockdown set previewed only, all sets at once with every trigger run and no record lost | 127 of 128 and 124 of 125 in the full runs; the one left (a trigger caught by a more specific rule first) fixed and passing on both |
 | the same two VMs (Fedora with semanage installed from the release's packages) | `controls_ui.py`: Security's tree (Controls, then auditd, AppArmor, SELinux, fail2ban, AIDE; no Access control), auditd's pages on the "Show" bar, My rules, ctrlpanel's sets first in Samples, a set previewed as its own file, rules picked (space) and previewed into the default file, the rule form; `mac_ui.py`: AppArmor's or SELinux's pages under Controls, and the other one saying what this kernel enforces | 39 and 39; 12 (AppArmor, Debian) and 18 (SELinux, Fedora) |
 | Ubuntu 22.04 (iptables-nft, ufw off), Ubuntu 24.04 (ufw), AlmaLinux 9 (firewalld), Debian 13 (nftables), booted Docker containers | `e2e-fwrules.sh CTRLPANEL MODE`: a field server's rules rebuilt by `fw-interfaces-lab.sh` (WireGuard's port and forwarding from wg-quick's PostUp lines, a bond, Docker's chains) shown by interface with each rule's source, the policies once for both families, a rule added on one interface and kept; ufw's full form and its housekeeping rules left out; firewalld refusing an interface outside the default zone; nftables iifname rules on their tabs. `fwrules_ui.py` (Ubuntu 22.04): Network › Rules tabs, n on wg0, x | 10, 5, 4, 7; 20 |
+| Ubuntu 22.04 and 24.04, Debian 12 and 13, AlmaLinux 9 and 10, Fedora 44, Arch (OpenSSH 8.9 to 10.6), plain containers | `e2e-sshkeys.sh CTRLPANEL`: keys of every format ssh-keygen writes (OpenSSH, PEM, PKCS#8; ed25519, RSA, ECDSA P-256 and P-384; with and without a passphrase; RSA 1024; on Arch the ML-DSA-44 + Ed25519 hybrid) imported from stdin, their .pub, fingerprints, sizes, comments and passphrase state checked against `ssh-keygen -l` and `-y`; no line of a key in a preview, the change history or the journal; an encrypted PEM key refused without its .pub and taken with it; public, PuTTY and cut-short keys refused; a key others can read flagged and fixed; export to stdout and to a 0600 file, rolled back; `new` and `passphrase` with ssh-keygen reading the passphrase itself, as the account; delete; host key fingerprints and SSHFP records against `ssh-keygen -l` and `-r`. `sshkeys_ui.py` (Ubuntu 22.04, Arch): Users › Key pairs, a key imported by bracketed paste (counted, never drawn), c through OSC 52, n with ssh-keygen in the panel's terminal, E refused until ticked, x after the name is typed | 55 each, 59 on Arch; 25 |
 
 ## Every distribution at once
 
@@ -374,6 +375,15 @@ the dummy module); nothing is routed. `sh fw-interfaces-lab.sh undo` takes it al
 `e2e-fwrules.sh CTRLPANEL MODE` uses it for `iptables` and sets up the others itself (`ufw`,
 `firewalld`, `nftables`); each adds a rule on an interface and answers the keep prompt with
 `echo keep |`. `fwrules_ui.py` drives the TUI over the same rules and answers it with k.
+
+### SSH key pairs
+
+`e2e-sshkeys.sh` makes its own test keys with ssh-keygen, imports them for a throwaway account
+(keylab, removed at the end) and compares what ctrlpanel reports with what ssh-keygen says about
+the same files. The passphrases in it are test values typed into ssh-keygen's own prompts on
+stdin (there is no terminal under `docker exec`), the way a person types them at the terminal;
+ctrlpanel never reads them. `sshkeys_ui.py` needs pyte and runs the panel in a pseudo-terminal, so
+ssh-keygen prompts on that terminal and the test answers there.
 
 ### Network interfaces
 
