@@ -35,7 +35,7 @@ echo "kernel $(uname -r), $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 
 section "a clean system"
 scan
-check "the quick scan ran its 21 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 21, [r['check'] for r in d['ran']]"
+check "the quick scan ran its 26 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 26, [r['check'] for r in d['ran']]"
 if [ "$(alerts)" = "" ]; then ok "no alert"; else bad "alerts on a clean system:"; alerts; fi
 for c in "Kernel log" "eBPF helpers" "Kprobes" "Hidden modules" "Mount namespaces" "Loader" "Login records" "Process signs"; do
     echo "        $c: $(summary "$c")"

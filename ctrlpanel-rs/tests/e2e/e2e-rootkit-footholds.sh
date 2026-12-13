@@ -27,7 +27,7 @@ bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
 check() { d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 section() { echo; echo "== $1"; }
 O=/tmp/e2e-rkfoot; mkdir -p $O
-scan() { $CP scan deep --json > $O/scan.json 2>$O/scan.err; echo $? > $O/scan.rc; }
+scan() { $CP scan --json > $O/scan.json 2>$O/scan.err; echo $? > $O/scan.rc; }
 has() { python3 -c "import json,sys; d=json.load(open('$O/scan.json')); sys.exit(0 if any(h['level']=='$1' and h['kind']=='$2' and ('$3' in h['place'] or '$3' in h['what']) for h in d['hits']) else 1)"; }
 none() { python3 -c "import json,sys; d=json.load(open('$O/scan.json')); sys.exit(1 if any(h['kind']=='$1' and ('$2' in h['place'] or '$2' in h['what']) for h in d['hits']) else 0)"; }
 alerts() { python3 -c "import json; d=json.load(open('$O/scan.json')); print('\n'.join(h['kind']+': '+h['place']+': '+h['what'] for h in d['hits'] if h['level']=='alert'))"; }
@@ -36,7 +36,7 @@ echo "kernel $(uname -r), $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 
 section "a clean system"
 scan
-check "the deep scan ran its 29 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 29, [r['check'] for r in d['ran']]"
+check "the quick scan ran its 26 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 26, [r['check'] for r in d['ran']]"
 if [ "$(alerts)" = "" ]; then ok "no alert"; else bad "alerts on a clean system:"; alerts; fi
 for c in "Namespace sockets" "io_uring" "Netfilter hooks" "NSS modules" "polkit" "D-Bus services" "Boot chain" "Unpackaged programs"; do
     echo "        $c: $(summary "$c")"

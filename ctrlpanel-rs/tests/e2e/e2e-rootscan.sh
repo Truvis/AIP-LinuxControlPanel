@@ -27,7 +27,7 @@ echo "kernel $(uname -r), $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 
 section "a clean system: no alert"
 scan
-check "the quick scan ran every check" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 21, d['ran']"
+check "the quick scan ran every check" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 26, d['ran']"
 if [ "$(alerts)" = "" ]; then ok "no alert"; else bad "alerts on a clean system:"; alerts; fi
 check "exit 0" test "$(cat $O/scan.rc)" = 0
 
