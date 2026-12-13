@@ -484,6 +484,19 @@ fn can_change(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
+/// The rules in the other files of rules.d (all but `except`), normalised, with their file: the
+/// kernel refuses a rule it already has ("File exists"), and the whole load fails with it.
+fn rules_elsewhere(ctx: &Ctx, except: &str) -> Vec<(String, String)> {
+    let dir = crate::sys::controls::RULES_D;
+    let mut out = Vec::new();
+    for n in ctx.list(dir).into_iter().filter(|n| n.ends_with(".rules") && *n != except) {
+        for l in ctx.file(&format!("{dir}/{n}")).unwrap_or_default().lines().filter(|l| is_rule(l)) {
+            out.push((n.clone(), norm(l)));
+        }
+    }
+    out
+}
+
 /// The plan that appends rules to the default file and loads the rules: each with its comment
 /// lines, under a line saying where it came from. Rules already in the file are left out; none
 /// left is refused.
@@ -491,8 +504,15 @@ pub fn add_rules_plan(ctx: &Ctx, existing: Option<&str>, rules: &[SampleRule], s
     can_change(ctx)?;
     let mut text = existing.map(str::to_string).unwrap_or_else(|| CUSTOM_HEADER.to_string());
     let have: Vec<String> = text.lines().filter(|l| is_rule(l)).map(norm).collect();
-    let new: Vec<&SampleRule> = rules.iter().filter(|r| !have.contains(&norm(&r.rule))).collect();
+    let custom_name = CUSTOM.rsplit('/').next().unwrap_or(CUSTOM);
+    let elsewhere = rules_elsewhere(ctx, custom_name);
+    let from = |r: &SampleRule| elsewhere.iter().find(|(_, x)| *x == norm(&r.rule)).map(|(f, _)| f.clone());
+    let new: Vec<&SampleRule> = rules.iter().filter(|r| !have.contains(&norm(&r.rule)) && from(r).is_none()).collect();
+    let loaded: Vec<String> = rules.iter().filter_map(from).collect();
     if new.is_empty() {
+        if let Some(f) = loaded.first() {
+            return Err(format!("{} already loaded from {f}: nothing to add", if rules.len() == 1 { "that rule is" } else { "those rules are" }));
+        }
         return Err(if rules.len() == 1 { format!("{CUSTOM} has that rule already") } else { format!("{CUSTOM} has those rules already") });
     }
     if !text.ends_with('\n') {
@@ -515,8 +535,13 @@ pub fn add_rules_plan(ctx: &Ctx, existing: Option<&str>, rules: &[SampleRule], s
         k.dedup();
         plan.notes.push(format!("ausearch -k {} -i shows what {} recorded", k[0], if k.len() == 1 { "it" } else { "each key" }));
     }
-    if rules.len() > new.len() {
-        plan.notes.push(format!("{} already in {CUSTOM}: left as they are", rules.len() - new.len()));
+    if !loaded.is_empty() {
+        let mut files = loaded.clone();
+        files.dedup();
+        plan.notes.push(format!("{} already loaded from {}: left out (the kernel refuses a rule twice)", loaded.len(), files.join(", ")));
+    }
+    if rules.len() > new.len() + loaded.len() {
+        plan.notes.push(format!("{} already in {CUSTOM}: left as they are", rules.len() - new.len() - loaded.len()));
     }
     Ok(plan)
 }
@@ -582,9 +607,26 @@ pub fn add_set_plan(ctx: &Ctx, set: &Set, files: &[String], m: &Machine, homes: 
         return Err(format!("{} isn't for this machine: {why}", set.file));
     }
     let (text, dropped) = prepared(set, m, homes);
+    // a rule another file already loads (picked into the default file, say) is commented out:
+    // the kernel refuses a rule twice, and the whole load fails with it
+    let elsewhere = rules_elsewhere(ctx, set.file);
+    let mut twice = 0;
+    let text: String = text
+        .lines()
+        .map(|l| match elsewhere.iter().find(|(_, x)| is_rule(l) && *x == norm(l)) {
+            Some((f, _)) => {
+                twice += 1;
+                format!("## left out by ctrlpanel: already in {f}\n# {l}\n")
+            }
+            None => format!("{l}\n"),
+        })
+        .collect();
     let mut plan = Plan::new(format!("Add the {} audit rules ({})", set.title, set.file), "controls").step(Step::Write { path: format!("{}/{}", crate::sys::controls::RULES_D, set.file), content: text, mode: 0o640 });
     load_steps(&mut plan);
     plan.notes.push(format!("{}: {}", set.title, set.noise));
+    if twice > 0 {
+        plan.notes.push(format!("{twice} rule{} already loaded by another file in rules.d: commented out here", if twice == 1 { "" } else { "s" }));
+    }
     if !dropped.is_empty() {
         let n = dropped.len();
         plan.notes.push(format!("{n} rule{} left out, commented with why: paths and system calls this machine doesn't have (other distributions' places)", if n == 1 { "" } else { "s" }));

@@ -14,12 +14,15 @@
 LAB_UID=1001
 id cplab >/dev/null 2>&1 || useradd -u $LAB_UID -m -s /bin/sh cplab >/dev/null 2>&1
 has() { command -v "$1" >/dev/null 2>&1; }
+# a tool that is there and runs (a package unpacked without its libraries isn't)
+runs() { "$@" >/dev/null 2>&1; }
 # a person who logged in, acting as root (sudo keeps the login uid): auid 1001, euid 0
 as_admin() { sh -c 'echo '$LAB_UID' > /proc/self/loginuid && exec "$@"' sh "$@"; }
 # a person who logged in, as themselves: auid and uid 1001
 as_user() { sh -c 'echo '$LAB_UID' > /proc/self/loginuid && exec setpriv --reuid='$LAB_UID' --regid='$LAB_UID' --clear-groups "$@"' sh "$@"; }
 # a service started at boot: no login uid
-as_service() { has systemd-run || return 2; systemd-run --wait -q "$@" >/dev/null 2>&1; }
+# (203: the service couldn't start the program, as SELinux refuses a daemon running ssh on Fedora)
+as_service() { has systemd-run || return 2; systemd-run --wait -q "$@" >/dev/null 2>&1; [ $? -eq 203 ] && return 2; return 0; }
 # make a file in a folder that exists and take it away again
 poke() { [ -d "$1" ] || return 2; touch "$1/ctrlpanel-test${2:-}" && rm -f "$1/ctrlpanel-test${2:-}"; }
 # open an existing file for writing without changing it (touch opens with O_WRONLY|O_CREAT)
@@ -28,6 +31,8 @@ touchx() { [ -e "$1" ] || return 2; touch "$1"; }
 run_from() { [ -d "$1" ] || return 2; cp /bin/true "$1/cp-x" && "$1/cp-x"; rm -f "$1/cp-x"; }
 
 trigger() {
+    # local: the caller keeps its own t (the time the trigger started) and the rest
+    local t v j p l n d
     case $1 in
     cp_persist_cron) poke /etc/cron.d ;;
     cp_persist_at) has at || return 2; j=$(echo true | at now + 1 hour 2>&1 | awk '/^job/ {print $2}'); [ -n "$j" ] && atrm "$j" ;;
@@ -69,7 +74,7 @@ trigger() {
     cp_impair_mac) poke /etc/apparmor.d || touchx /etc/selinux/config ;;
     cp_impair_bootcfg) touchx /etc/default/grub ;;
     cp_stealth_timestomp) touch /var/tmp/cp-ts && as_admin touch -d 2001-01-01 /var/tmp/cp-ts; rm -f /var/tmp/cp-ts ;;
-    cp_stealth_ptrace) has strace || return 2; sleep 20 & p=$!; as_admin timeout 2 strace -p $p >/dev/null 2>&1; kill $p 2>/dev/null; true ;;
+    cp_stealth_ptrace) runs strace -V || return 2; sleep 20 & p=$!; as_admin timeout 2 strace -p $p >/dev/null 2>&1; kill $p 2>/dev/null; true ;;
     cp_stealth_execveat) has python3 || return 2; python3 -c 'import os; fd=os.open("/bin/true",os.O_RDONLY); os.execve(fd,["true"],{})' ;;
     cp_stealth_bindmount) mkdir -p /var/tmp/cp-a /var/tmp/cp-b && as_admin mount --bind /var/tmp/cp-a /var/tmp/cp-b && umount /var/tmp/cp-b; rmdir /var/tmp/cp-a /var/tmp/cp-b ;;
     cp_exec_tmp) run_from /var/tmp ;;
@@ -96,19 +101,42 @@ trigger() {
     cpb_persist_systemd) poke /run/systemd/system .service ;;
     cpb_persist_udev) poke /usr/lib/udev/rules.d .rules ;;
     cpb_privesc_root_exec) has sudo || return 2; as_admin sudo -n id >/dev/null ;;
-    cpb_privesc_user_emul) as_admin setpriv --reuid=65534 --regid=65534 --clear-groups true ;;
+    cpb_privesc_user_emul) as_user passwd --help >/dev/null 2>&1; true ;;
     cpb_stealth_memfd) has python3 || return 2; python3 -c 'import os; os.memfd_create("cp")' ;;
-    cpb_stealth_ptrace) has strace || return 2; strace -o /dev/null true ;;
+    cpb_stealth_ptrace) runs strace -V || return 2; strace -o /dev/null true ;;
     cpb_exec_svc) as_service -p User=daemon /bin/true ;;
     cpb_escape_ns) as_admin unshare -m true ;;
     cpb_escape_mount) mkdir -p /var/tmp/cp-m && as_admin mount -t tmpfs none /var/tmp/cp-m && umount /var/tmp/cp-m; rmdir /var/tmp/cp-m ;;
     cpb_rootkit_kallsyms) as_user head -1 /proc/kallsyms >/dev/null ;;
-    cpb_c2_raw_socket) has ping || return 2; ping -c1 -W1 127.0.0.1 >/dev/null 2>&1; true ;;
+    cpb_c2_raw_socket) has python3 || return 2; python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP).close()' ;;
     cpb_impair_boot) poke /boot ;;
     cpb_rootkit_modfile) poke "/usr/lib/modules/$(uname -r)" ;;
     *) return 2 ;;
     esac
 }
+
+# x86_64's legacy system calls, made directly (coreutils uses the *at calls the other sets
+# watch): chmod 90, utimes 235, unlink 87, link 86, open 2, close 3.
+legacy() { python3 -c 'import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+n, args = int(sys.argv[1]), [a.encode() if not a.isdigit() else int(a, 8) for a in sys.argv[2:]]
+r = libc.syscall(n, *args)
+if n == 2 and r >= 0: libc.syscall(3, r)' "$@"; }
+trigger_legacy() {
+    has python3 || return 2
+    case $1 in
+    cp_privesc_setuid) cp /bin/true /var/tmp/cp-s && legacy 90 /var/tmp/cp-s 4755; rm -f /var/tmp/cp-s ;;
+    cp_stealth_timestomp) touch /var/tmp/cp-u && as_admin python3 -c 'import ctypes; t=(ctypes.c_long*4)(1,0,1,0); ctypes.CDLL(None).syscall(235, b"/var/tmp/cp-u", t)'; rm -f /var/tmp/cp-u ;;
+    cp_impair_log_delete) touch /var/log/cp-test && as_admin sh -c "$(declare -f legacy); legacy 87 /var/log/cp-test"; rm -f /var/log/cp-test ;;
+    cp_impair_history) [ -f /root/.bash_history ] || touch /root/.bash_history; legacy 86 /root/.bash_history /root/cp-hl; rm -f /root/cp-hl ;;
+    cp_impact_backup_delete) [ -d /var/backups ] || return 2; touch /var/backups/cp-test && as_admin sh -c "$(declare -f legacy); legacy 87 /var/backups/cp-test"; rm -f /var/backups/cp-test ;;
+    cp_cred_shadow) as_admin sh -c "$(declare -f legacy); legacy 2 /etc/shadow 0" ;;
+    *) return 2 ;;
+    esac
+}
+
+# The trigger for a key of a set: set 45 watches the legacy calls, the others the usual ones.
+trigger_in() { case $1 in 45-*) trigger_legacy "$2" ;; *) trigger "$2" ;; esac; }
 
 # The keys of a rules file in rules.d, in file order (trigger says which it has a test for).
 triggers_for() {

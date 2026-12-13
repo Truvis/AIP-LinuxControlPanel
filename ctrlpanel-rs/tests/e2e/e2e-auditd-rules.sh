@@ -68,6 +68,16 @@ echo "remove"
 check "! grep -q lab_raw $C && ! auditctl -l | grep -q lab_raw" "rule remove: gone from the file and the kernel"
 check "! grep -q 'added with ctrlpanel controls auditd rule add' $C" "  with its comment"
 
+echo "pick"
+"$CP" controls auditd pick 30-ctrlpanel-persist-sched.rules cp_persist_cron --yes >/tmp/a.txt 2>&1
+check "grep -q 'key=cp_persist_cron' $C && loaded cp_persist_cron" "a set's cron rules copied into the default file and loaded"
+check "grep -B1 'key=cp_persist_cron' $C | grep -q '^# .*T1053.003'" "  each with its comment and ATT&CK ID"
+"$CP" controls auditd add 30-ctrlpanel-persist-sched.rules --yes >/tmp/a.txt 2>&1
+check "[ -f $D/30-ctrlpanel-persist-sched.rules ] && grep -q '^## left out by ctrlpanel: already in 50-ctrlpanel-custom.rules' $D/30-ctrlpanel-persist-sched.rules" "  then the whole set: loads, its picked copies commented out (a rule loaded twice fails)"
+"$CP" controls auditd remove 30-ctrlpanel-persist-sched.rules --yes >/dev/null 2>&1
+for k in cp_persist_cron; do "$CP" controls auditd rule remove $k --yes >/dev/null 2>&1; done
+while grep -q 'key=cp_persist_cron' $C 2>/dev/null; do "$CP" controls auditd rule remove cp_persist_cron --yes >/dev/null 2>&1 || break; done
+
 echo "ctrlpanel's sample sets"
 mapfile -t sets < <("$CP" controls auditd samples 2>/dev/null | awk '/ctrlpanel:/ {print $1}')
 check "[ \${#sets[@]} -ge 8 ]" "${#sets[@]} sets listed"
@@ -92,7 +102,7 @@ for s in "${sets[@]}"; do
     skipped=""
     for k in $(triggers_for "$s"); do
         t=$(since); sleep 1
-        trigger "$k" >/dev/null 2>&1
+        trigger_in "$s" "$k" >/dev/null 2>&1
         if [ $? -eq 2 ]; then skipped="$skipped $k"; continue; fi
         sleep 1
         check "[ \$(recent $k \"$t\") -gt 0 ]" "  $k: its trigger is recorded"
@@ -113,13 +123,12 @@ check "augenrules --load >/tmp/a.txt 2>&1 && ! grep -qi error /tmp/a.txt" "every
 n=$(auditctl -l | wc -l)
 echo "        $n rules loaded ($base before)"
 lost0=$(auditctl -s | awk '/^lost/ {print $2}')
-for s in "${sets[@]}"; do for k in $(triggers_for "$s"); do trigger "$k" >/dev/null 2>&1; done; done
+for s in "${sets[@]}"; do [ -f "$D/$s" ] || continue; for k in $(triggers_for "$s"); do trigger_in "$s" "$k" >/dev/null 2>&1; done; done
 sleep 2
 lost1=$(auditctl -s | awk '/^lost/ {print $2}')
 check "[ \"$lost0\" = \"$lost1\" ]" "  every trigger run with all of them loaded: no record lost ($lost0 lost before, $lost1 after)"
 "$CP" controls auditd pick 30-ctrlpanel-persist-sched.rules cp_persist_cron --yes >/tmp/a.txt 2>&1
-check "grep -q 'key=cp_persist_cron' $C" "pick: a set's cron rules copied into the default file, with their comments"
-check "grep -B1 'key=cp_persist_cron' $C | grep -q '^# .*T1053.003'" "  each with its comment and ATT&CK ID"
+check "grep -q 'already loaded from\\|already in' /tmp/a.txt" "pick with the whole set loaded: told the rules are there already, nothing broken"
 for s in "${sets[@]}"; do "$CP" controls auditd remove "$s" --yes >/dev/null 2>&1; done
 rm -f $C
 augenrules --load >/dev/null 2>&1
