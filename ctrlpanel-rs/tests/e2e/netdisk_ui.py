@@ -104,7 +104,7 @@ def until(cond, t=30):
 try:
     pump(8)
     key("7", 5)                # Storage
-    for _ in range(10):        # v steps through its tabs to Network disks
+    for _ in range(11):        # v steps through its tabs to Network disks
         key("v", 1.5)
     check("Storage › Network disks", wait_for("Network disks: NBD", "n NBD export", t=30))
     key("n", 2)

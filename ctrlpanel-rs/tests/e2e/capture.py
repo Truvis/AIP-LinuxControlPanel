@@ -149,6 +149,9 @@ if ONLY == "storage-vm":
         key("v", 1.2)
     pump(30)  # Disks reads every disk in the background (slow in an emulated VM)
     shot("14f-storage-disks")
+    key("v", 2)
+    pump(20)  # Disk health reads each drive with smartctl
+    shot("14l-storage-disk-health")
     key("v", 1.2)
     key("v", 1.2)
     shot("14h-storage-raid")
@@ -228,7 +231,7 @@ key("n", 1.5); shot("13k-network-port-forward-form")
 key(ESC, 0.6); key("v", 0.8)
 
 tabs("7", 3, ["14-storage", "14b-storage-block-devices", "14c-storage-disk-usage", "14d-storage-fstab",
-              "14e-storage-volumes", "14f-storage-disks", "14g-storage-automount", None, None,
+              "14e-storage-volumes", "14f-storage-disks", None, "14g-storage-automount", None, None,
               "14j-storage-backups", None],
      {"14c-storage-disk-usage": 3, "14j-storage-backups": 2.5})
 

@@ -16,7 +16,16 @@
 //! | hwmonN/device | the device the sensor belongs to (an NVMe controller, a SCSI disk) | same |
 //! | /sys/class/thermal/thermal_zoneN/type, temp | a thermal zone (ACPI acpitz, ARM cpu-thermal...) and its temperature | Documentation/ABI/testing/sysfs-class-thermal |
 //! | trip_point_K_type, trip_point_K_temp | critical (the kernel shuts the machine down), hot, passive (the kernel starts slowing the device), active (fans) | same; drivers/thermal/thermal_core.c |
-//! | `smartctl -j -H -A /dev/X` | smart_status.passed, temperature.current, model_name | smartctl(8), JSON output |
+//! | /sys/class/power_supply/X/temp, temp_max, temp_alert_max | a battery's (or UPS's) temperature in tenths of a degree; the maximum for charging; the alert point | Documentation/ABI/testing/sysfs-class-power |
+//! | `smartctl -j -x` (sys::smart) | temperature.current and its limits, for drives with no hwmon sensor | smartctl(8); smartmontools ataprint.cpp, nvmeprint.cpp, scsiprint.cpp |
+//! | `nvidia-smi -q -d TEMPERATURE` | GPU Current Temp; GPU Target Temperature, Max Operating Temp, Slowdown Temp, Shutdown Temp | NVIDIA's nvidia-smi documentation |
+//! | `ipmitool -c sensor` | the BMC's sensors: name, reading, units, status, then lower non-recoverable, lower critical, lower non-critical, upper non-critical, upper critical, upper non-recoverable | ipmitool lib/ipmi_sensor.c (the CSV writer) |
+//!
+//! The kernel also registers a battery as an hwmon device of its own name (power_supply_hwmon.c);
+//! those are read from the power-supply class instead, where each limit says what it is. The
+//! commands are slower than sysfs and run in the background (the Dashboard: the GPUs and the
+//! BMC every minute, SMART with the drives every 30 minutes); a drive with an hwmon sensor
+//! (nvme, drivetemp) is read there, not twice.
 //!
 //! A thermal zone also appears in hwmon, named after its type with '-' as '_' and one tempK per
 //! zone of that type in registration order (drivers/thermal/thermal_hwmon.c), unless it opts out
@@ -35,12 +44,15 @@
 //! | drivetemp | max and crit from the drive's SCT data table (ATA8-ACS): recommended maximum and maximum limit | hot at max, critical at crit; without them hot at 60 °C, the drive-reported operating maximum in drive manuals (Seagate Exos) | drivers/hwmon/drivetemp.c |
 //! | others | max, crit, emergency as the sysfs interface defines them | three limits: warm, hot, critical; two: hot and critical; one: max is hot, crit or emergency critical | sysfs-interface.rst |
 //! | thermal zones | passive and hot trip points; critical | hot at the lower of passive and hot; critical at critical | sysfs-class-thermal; thermal_core.c |
+//! | batteries | temp_max: the highest temperature it may charge at; temp_alert_max: where its driver raises an alert | hot at the lower; without them warm at 45 and hot at 60 °C, the charge and discharge limits Li-ion cell datasheets give | sysfs-class-power |
+//! | smartctl | op_limit_max: the recommended maximum (ATA SCT or device statistics) or NVMe WCTEMP; limit_max: SCT's limit; critical_limit_max: NVMe CCTEMP; drive_trip: SCSI | hot at op_limit_max; critical at the others; without them hot at 60 °C for disk drives, 70 °C for SATA SSDs (their manuals' operating maximum) | smartmontools source |
+//! | nvidia-smi | Target Temperature; Max Operating Temp (it slows clocks above it); Slowdown Temp (it throttles hard); Shutdown Temp | warm at target; hot at the lower of max operating and slowdown; critical at shutdown | nvidia-smi documentation |
+//! | IPMI (the BMC) | upper non-critical, upper critical, upper non-recoverable | hot at non-critical; critical at critical (non-recoverable where no critical is set) | IPMI v2.0 sensor thresholds; ipmitool |
 //!
 //! Warm starts 10 °C under the next limit where nothing gives a warm limit, and a sensor with no
 //! limit at all uses 80 °C hot and 95 °C critical. Both are ctrlpanel's rules of thumb and say so.
 
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::fsys::Root;
 
@@ -170,6 +182,32 @@ pub fn thresholds(driver: &str, read: &[(&str, f64, String)]) -> Vec<Limit> {
             add(Heat::Hot, max, "the drive's recommended maximum operating temperature (SCT)");
             add(Heat::Critical, crit, "the drive's maximum temperature limit (SCT)");
         }
+        "battery" => {
+            add(Heat::Hot, get("max"), "the battery's maximum temperature for charging: charging stops above it (temp_max)");
+            add(Heat::Hot, get("alert"), "the battery's alert temperature: its driver notifies the system above it (temp_alert_max)");
+        }
+        "nvidia-smi" => {
+            add(Heat::Warm, get("target"), "the GPU's target temperature: its boost and fans aim to hold it there");
+            add(Heat::Hot, get("maxop"), "the GPU's maximum operating temperature: it slows its clocks above it");
+            add(Heat::Hot, get("slowdown"), "the GPU's slowdown temperature: it throttles hard here");
+            add(Heat::Critical, get("shutdown"), "the GPU's shutdown temperature: it turns itself off here");
+        }
+        "ipmi" => {
+            add(Heat::Hot, get("unc"), "the BMC's upper non-critical threshold (a warning)");
+            add(Heat::Critical, get("uc"), "the BMC's upper critical threshold");
+            if get("uc").is_none() {
+                add(Heat::Critical, get("unr"), "the BMC's upper non-recoverable threshold: damage is expected here");
+            }
+        }
+        "smart-nvme" => {
+            add(Heat::Hot, max, "WCTEMP, the drive's warning composite temperature: it throttles above it");
+            add(Heat::Critical, crit, "CCTEMP, the drive's critical composite temperature: it may shut down or lose data");
+        }
+        "smart-hdd" | "smart-ssd" => {
+            add(Heat::Hot, max, "the drive's recommended maximum operating temperature (SCT or device statistics)");
+            add(Heat::Critical, crit, "the drive's maximum temperature limit (SCT)");
+        }
+        "smart-scsi" => add(Heat::Critical, crit, "the drive's trip temperature: it reports a failure above it"),
         _ => match (max, crit, emerg) {
             (Some(m), Some(cr), Some(e)) => {
                 add(Heat::Warm, Some(m), "the sensor's max");
@@ -202,8 +240,13 @@ pub fn thresholds(driver: &str, read: &[(&str, f64, String)]) -> Vec<Limit> {
     if !has(&c, Heat::Hot) && !has(&c, Heat::Critical) {
         if zen {
             c.push((Heat::Hot, 95.0, "AMD's Tjmax for most Ryzen desktop CPUs (the 7950X 95 °C, the 7950X3D 89 °C); the driver gives no limit on Zen".into(), true));
-        } else if driver == "drivetemp" {
+        } else if matches!(driver, "drivetemp" | "smart-hdd" | "smart-scsi") {
             c.push((Heat::Hot, 60.0, "the drive-reported operating maximum in drive manuals (Seagate Exos: 60 °C); the drive gives no limit".into(), true));
+        } else if driver == "smart-ssd" {
+            c.push((Heat::Hot, 70.0, "the operating maximum SATA SSD manuals give (70 °C); the drive gives no limit".into(), true));
+        } else if driver == "battery" {
+            c.push((Heat::Warm, 45.0, "the charging limit Li-ion cell datasheets give (0 to 45 °C); the battery gives no limit".into(), true));
+            c.push((Heat::Hot, 60.0, "the discharge limit Li-ion cell datasheets give (up to 60 °C); the battery gives no limit".into(), true));
         } else {
             c.push((Heat::Hot, 80.0, "ctrlpanel's default: the sensor gives no limit".into(), true));
             c.push((Heat::Critical, 95.0, "ctrlpanel's default: the sensor gives no limit".into(), true));
@@ -299,6 +342,10 @@ pub fn temps(root: &Root) -> Vec<Temp> {
         let hw = format!("/sys/class/hwmon/{h}");
         let driver = root.read_string(&format!("{hw}/name")).unwrap_or_default().trim().to_string();
         drivers.push(driver.clone());
+        // a battery's hwmon twin (power_supply_hwmon.c): read from the power-supply class below
+        if std::fs::canonicalize(root.p(&format!("{hw}/device"))).is_ok_and(|p| p.to_string_lossy().contains("/power_supply/")) {
+            continue;
+        }
         let dev = device_name(root, &hw);
         // the zones this hwmon device stands for: those of its type, tempK for the Kth
         let mine: Vec<usize> = zs.iter().enumerate().filter(|(_, z)| !z.kind.is_empty() && z.kind.replace('-', "_") == driver).map(|(i, _)| i).collect();
@@ -352,57 +399,198 @@ pub fn temps(root: &Root) -> Vec<Temp> {
         let read = zone_read(z);
         v.push(Temp { limits: thresholds("thermal", &read), label, driver: "thermal".into(), celsius: c, read: read.iter().map(|r| (r.2.clone(), r.1)).collect(), zone: Some(z.name.clone()), highest: None });
     }
-    let rank = |t: &Temp| match t.driver.as_str() {
-        "coretemp" | "k10temp" | "zenpower" => 0,
-        "thermal" if t.label.to_lowercase().contains("cpu") => 0,
-        "nvme" | "drivetemp" => 1,
-        _ => 2,
-    };
-    v.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| crate::ui::natural(&a.label, &b.label)));
+    v.extend(batteries(root));
+    sort(&mut v);
     v
 }
 
-/// One drive's SMART verdict.
-#[derive(Clone, Debug, Serialize)]
-pub struct Smart {
-    /// The device: /dev/sda, /dev/nvme0.
-    pub dev: String,
-    /// Its model.
-    pub model: String,
-    /// The overall health self-assessment passed (None: not reported).
-    pub passed: Option<bool>,
-    /// The drive's own temperature.
-    pub celsius: Option<f64>,
+/// CPU first, then drives, then graphics, then the rest; by label within each.
+pub fn sort(v: &mut [Temp]) {
+    let rank = |t: &Temp| match t.driver.as_str() {
+        "coretemp" | "k10temp" | "zenpower" => 0,
+        "thermal" if t.label.to_lowercase().contains("cpu") => 0,
+        "nvme" | "drivetemp" | "smartctl" => 1,
+        "nvidia-smi" | "amdgpu" | "radeon" | "nouveau" | "i915" | "xe" => 2,
+        _ => 3,
+    };
+    v.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| crate::ui::natural(&a.label, &b.label)));
 }
 
-/// smartctl's JSON for one drive.
-pub fn parse_smart(dev: &str, json: &str) -> Option<Smart> {
-    let v: Value = serde_json::from_str(json).ok()?;
-    Some(Smart {
-        dev: dev.to_string(),
-        model: v.get("model_name").and_then(Value::as_str).unwrap_or("").to_string(),
-        passed: v.get("smart_status").and_then(|s| s.get("passed")).and_then(Value::as_bool),
-        celsius: v.get("temperature").and_then(|t| t.get("current")).and_then(Value::as_f64),
+/// Batteries' and UPSes' own temperatures, from the power-supply class (tenths of a degree).
+fn batteries(root: &Root) -> Vec<Temp> {
+    let mut v = Vec::new();
+    for n in root.list("/sys/class/power_supply") {
+        let d = format!("/sys/class/power_supply/{n}");
+        let kind = root.read_string(&format!("{d}/type")).unwrap_or_default().trim().to_string();
+        if kind != "Battery" && kind != "UPS" {
+            continue;
+        }
+        let tenth = |f: &str| root.read_string(&format!("{d}/{f}")).and_then(|s| s.trim().parse::<f64>().ok()).map(|x| x / 10.0);
+        let Some(c) = tenth("temp").filter(|c| *c > -40.0 && *c < 150.0) else { continue };
+        let read: Vec<(&str, f64, String)> = [("max", "temp_max"), ("alert", "temp_alert_max")].into_iter().filter_map(|(k, f)| tenth(f).filter(|x| plausible(*x)).map(|x| (k, x, f.to_string()))).collect();
+        v.push(Temp { label: format!("{} {n}", if kind == "UPS" { "UPS" } else { "Battery" }), driver: "power_supply".into(), celsius: c, read: read.iter().map(|r| (r.2.clone(), r.1)).collect(), limits: thresholds("battery", &read), zone: None, highest: None });
+    }
+    v
+}
+
+/// The number before " C" in an nvidia-smi value ("45 C"); None for "N/A".
+fn deg_c(v: &str) -> Option<f64> {
+    v.trim().strip_suffix('C').and_then(|x| x.trim().parse::<f64>().ok())
+}
+
+/// `nvidia-smi -q -d TEMPERATURE`: one reading per GPU (and its memory, where the GPU gives
+/// the memory a limit), with the limits the driver reports.
+pub fn parse_nvidia(out: &str) -> Vec<Temp> {
+    let mut gpus: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for l in out.lines() {
+        // a GPU's section starts at the margin with its PCI address: "GPU 00000000:01:00.0"
+        if let Some(addr) = l.strip_prefix("GPU ").filter(|a| a.contains(':') && !a.contains(" : ")) {
+            let a = addr.trim();
+            let short = a.split_once(':').filter(|(dom, _)| dom.chars().all(|c| c == '0')).map_or(a, |(_, r)| r);
+            gpus.push((short.to_string(), Vec::new()));
+        } else if let (Some(g), Some((k, v))) = (gpus.last_mut(), l.split_once(" : ")) {
+            g.1.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let mut v = Vec::new();
+    for (addr, kv) in gpus {
+        let get = |k: &str| kv.iter().find(|(x, _)| x == k).and_then(|(_, v)| deg_c(v));
+        if let Some(c) = get("GPU Current Temp") {
+            let read: Vec<(&str, f64, String)> = [("target", "GPU Target Temperature"), ("maxop", "GPU Max Operating Temp"), ("slowdown", "GPU Slowdown Temp"), ("shutdown", "GPU Shutdown Temp")].into_iter().filter_map(|(k, f)| get(f).filter(|x| plausible(*x)).map(|x| (k, x, f.to_string()))).collect();
+            v.push(Temp { label: format!("NVIDIA GPU {addr}"), driver: "nvidia-smi".into(), celsius: c, read: read.iter().map(|r| (r.2.clone(), r.1)).collect(), limits: thresholds("nvidia-smi", &read), zone: None, highest: None });
+        }
+        if let (Some(c), Some(m)) = (get("Memory Current Temp"), get("Memory Max Operating Temp").filter(|x| plausible(*x))) {
+            let read = vec![("maxop", m, "Memory Max Operating Temp".to_string())];
+            v.push(Temp { label: format!("NVIDIA GPU {addr} memory"), driver: "nvidia-smi".into(), celsius: c, read: vec![("Memory Max Operating Temp".into(), m)], limits: thresholds("nvidia-smi", &read), zone: None, highest: None });
+        }
+    }
+    v
+}
+
+/// `ipmitool -c sensor`: the BMC's temperature sensors (units "degrees C") with the upper
+/// thresholds it sets. The columns: name, reading, units, status, lnr, lc, lnc, unc, uc, unr;
+/// "na" where a threshold isn't set.
+pub fn parse_ipmi(out: &str) -> Vec<Temp> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            if f.len() < 10 || f[2] != "degrees C" {
+                return None;
+            }
+            let c = f[1].parse::<f64>().ok()?;
+            let read: Vec<(&str, f64, String)> = [("unc", 7, "upper non-critical"), ("uc", 8, "upper critical"), ("unr", 9, "upper non-recoverable")].into_iter().filter_map(|(k, i, what)| f[i].parse::<f64>().ok().filter(|x| plausible(*x)).map(|x| (k, x, what.to_string()))).collect();
+            Some(Temp { label: format!("BMC {}", f[0]), driver: "ipmi".into(), celsius: c, read: read.iter().map(|r| (r.2.clone(), r.1)).collect(), limits: thresholds("ipmi", &read), zone: None, highest: None })
+        })
+        .collect()
+}
+
+/// NVIDIA GPUs through nvidia-smi, where it is installed (the proprietary driver has no hwmon
+/// sensor; amdgpu, nouveau and i915 do).
+pub fn gpu_temps() -> Vec<Temp> {
+    if !crate::util::which("nvidia-smi") {
+        return Vec::new();
+    }
+    let o = crate::util::run_timeout(&["nvidia-smi", "-q", "-d", "TEMPERATURE"], std::time::Duration::from_secs(10));
+    if o.code == 0 { parse_nvidia(&o.out) } else { Vec::new() }
+}
+
+/// The BMC's device nodes (the ipmi_devintf module, with ipmi_si talking to the BMC).
+const IPMI_DEVS: [&str; 3] = ["/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0"];
+
+/// The BMC's temperature sensors through ipmitool, as root where the BMC's device exists.
+pub fn ipmi_temps(root: &Root) -> Vec<Temp> {
+    if !crate::util::is_root() || !crate::util::which("ipmitool") || !IPMI_DEVS.iter().any(|p| root.exists(p)) {
+        return Vec::new();
+    }
+    parse_ipmi(&crate::util::run_timeout(&["ipmitool", "-c", "sensor"], std::time::Duration::from_secs(30)).out)
+}
+
+/// The sensors read through commands, slower than sysfs: GPUs and the BMC, both at once.
+pub fn command_temps(root: &Root) -> Vec<Temp> {
+    std::thread::scope(|s| {
+        let g = s.spawn(gpu_temps);
+        let mut v = ipmi_temps(root);
+        v.extend(g.join().unwrap_or_default());
+        v
     })
 }
 
-/// SMART health of every physical drive, when smartctl is installed and this runs as root
-/// (it opens the devices). Partitions, loop, RAM and device-mapper devices are skipped.
-pub fn smart() -> Vec<Smart> {
-    if !crate::util::is_root() || !crate::util::which("smartctl") {
-        return Vec::new();
-    }
-    let root = Root::default();
-    root.list("/sys/block")
-        .into_iter()
-        .filter(|d| d.starts_with("sd") || d.starts_with("hd") || (d.starts_with("nvme") && d.contains('n')))
+/// The drives SMART read that have no hwmon sensor of their own (nvme, drivetemp) in `have`;
+/// a sleeping drive isn't read, so it has none.
+pub fn smart_temps(drives: &[crate::sys::smart::Drive], have: &[Temp]) -> Vec<Temp> {
+    drives
+        .iter()
         .filter_map(|d| {
-            // nvme0n1 → the controller nvme0, which SMART reports on
-            let dev = if d.starts_with("nvme") { format!("/dev/{}", d.split('n').take(2).collect::<Vec<_>>().join("n")) } else { format!("/dev/{d}") };
-            let o = crate::util::run_timeout(&["smartctl", "-j", "-H", "-A", &dev], std::time::Duration::from_secs(10));
-            parse_smart(&dev, &o.out)
+            let c = d.celsius.filter(|_| !d.asleep)?;
+            if have.iter().any(|t| (t.driver == "nvme" && t.label.split(' ').next() == Some(d.name.as_str())) || (t.driver == "drivetemp" && t.label == d.name)) {
+                return None;
+            }
+            let rule = match d.protocol.as_str() {
+                "NVMe" => "smart-nvme",
+                "SCSI" => "smart-scsi",
+                _ if d.rotation == Some(0) => "smart-ssd",
+                _ => "smart-hdd",
+            };
+            let read: Vec<(&str, f64, String)> = d
+                .temp_limits
+                .iter()
+                .filter_map(|(k, x)| {
+                    let lvl = match k.as_str() {
+                        "op_limit_max" => "max",
+                        "limit_max" | "critical_limit_max" | "drive_trip" => "crit",
+                        _ => return None,
+                    };
+                    plausible(*x).then(|| (lvl, *x, format!("temperature.{k}")))
+                })
+                .collect();
+            Some(Temp { label: d.name.clone(), driver: "smartctl".into(), celsius: c, read: read.iter().map(|r| (r.2.clone(), r.1)).collect(), limits: thresholds(rule, &read), zone: None, highest: d.highest })
         })
         .collect()
+}
+
+/// Every temperature at once, for the readers that run once (`ctrlpanel temps`, Troubleshoot,
+/// the report): sysfs, the GPUs and the BMC, and the drives with no sensor of their own (SMART,
+/// as root), with the drives as SMART read them. Commands run only on the real system.
+pub fn everything(root: &Root) -> (Vec<Temp>, Vec<crate::sys::smart::Drive>) {
+    let mut t = temps(root);
+    if !root.is_real() {
+        return (t, Vec::new());
+    }
+    let (drives, cmd) = std::thread::scope(|s| {
+        let d = s.spawn(crate::sys::smart::scan);
+        let c = command_temps(root);
+        (d.join().unwrap_or_default(), c)
+    });
+    let st = smart_temps(&drives, &t);
+    t.extend(cmd);
+    t.extend(st);
+    sort(&mut t);
+    (t, drives)
+}
+
+/// What would read more sensors here, in words: SATA drives with no live sensor (drivetemp),
+/// and a PC whose motherboard sensor chip has no driver loaded (no fan readings, no BMC).
+pub fn hints(root: &Root, temps: &[Temp]) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut blocks = root.list("/sys/block");
+    blocks.sort_by(|a, b| crate::ui::natural(a, b));
+    let sata: Vec<String> = blocks.into_iter().filter(|b| b.starts_with("sd") && root.read_string(&format!("/sys/block/{b}/device/vendor")).is_some_and(|x| x.trim() == "ATA")).filter(|b| !temps.iter().any(|t| t.driver == "drivetemp" && &t.label == b)).collect();
+    if !sata.is_empty() && !root.exists("/sys/module/drivetemp") {
+        let rel = crate::sys::modules::release(root);
+        let has = crate::sys::modules::module_dir(root, &rel).is_some_and(|d| root.read_string(&format!("{d}/modules.dep")).is_some_and(|s| s.lines().any(|l| l.split(':').next().is_some_and(|m| m.ends_with("/drivetemp.ko") || m.contains("/drivetemp.ko.")))));
+        if has {
+            v.push(format!("{}: no live temperature sensor. The drivetemp module reads each SATA drive's own (`ctrlpanel modules add drivetemp`, or Storage › Disk health: d); on some drives a read resets the spin-down timer (drivetemp.rst).", sata.join(", ")));
+        } else if !temps.iter().any(|t| t.driver == "smartctl") {
+            v.push(format!("{}: no temperature sensor, and this kernel has no drivetemp module; smartctl (smartmontools, as root) reads the drives' own.", sata.join(", ")));
+        }
+    }
+    let bare = root.read_string("/proc/cpuinfo").is_some_and(|c| !c.lines().any(|l| l.starts_with("flags") && l.split_whitespace().any(|w| w == "hypervisor")));
+    let board = root.exists("/sys/class/dmi/id/board_vendor");
+    let fans = root.list("/sys/class/hwmon").iter().any(|h| root.list(&format!("/sys/class/hwmon/{h}")).iter().any(|f| f.starts_with("fan") && f.ends_with("_input")));
+    if bare && board && !fans && !IPMI_DEVS.iter().any(|p| root.exists(p)) {
+        v.push("No fan or motherboard sensor is read: the board's sensor chip has no driver loaded. sensors-detect (lm-sensors) finds the chip and names its module (nct6775 for Nuvoton chips, it87 for ITE).".into());
+    }
+    v
 }
 
 #[cfg(test)]
@@ -566,11 +754,109 @@ mod tests {
         assert_eq!(temps(&tree("thermal2", &files2)).iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["x86_pkg_temp"]);
     }
 
-    /// smartctl's JSON: model, the health verdict and the temperature.
+    /// Batteries from the power-supply class, their hwmon twin skipped; the limits a battery
+    /// gives, or the Li-ion rules of thumb; mains adapters left out.
     #[test]
-    fn smartctl_json() {
-        let s = parse_smart("/dev/sda", r#"{"model_name":"Samsung SSD 870","smart_status":{"passed":true},"temperature":{"current":33}}"#).unwrap();
-        assert_eq!((s.model.as_str(), s.passed, s.celsius), ("Samsung SSD 870", Some(true), Some(33.0)));
-        assert!(parse_smart("/dev/sdb", "not json").is_none());
+    fn batteries_read() {
+        let root = tree(
+            "battery",
+            &[
+                ("/sys/class/power_supply/BAT0/type", "Battery\n"),
+                ("/sys/class/power_supply/BAT0/temp", "312\n"),
+                ("/sys/class/power_supply/BAT0/temp_max", "500\n"),
+                ("/sys/class/power_supply/BAT1/type", "Battery\n"),
+                ("/sys/class/power_supply/BAT1/temp", "465\n"),
+                ("/sys/class/power_supply/AC/type", "Mains\n"),
+                ("/sys/class/power_supply/AC/temp", "300\n"),
+                ("/sys/devices/x/power_supply/BAT0/type", "Battery\n"),
+                ("/sys/class/hwmon/hwmon4/name", "BAT0\n"),
+                ("/sys/class/hwmon/hwmon4/temp1_input", "31200\n"),
+            ],
+        );
+        std::os::unix::fs::symlink(root.p("/sys/devices/x/power_supply/BAT0"), root.p("/sys/class/hwmon/hwmon4/device")).unwrap();
+        let t = temps(&root);
+        assert_eq!(t.iter().map(|x| (x.label.as_str(), x.celsius)).collect::<Vec<_>>(), [("Battery BAT0", 31.2), ("Battery BAT1", 46.5)]);
+        assert_eq!(lv(&t[0].limits), [(Heat::Warm, 40.0, true), (Heat::Hot, 50.0, false)]);
+        assert!(t[0].limits[1].source.contains("charging stops"));
+        assert_eq!(lv(&t[1].limits), [(Heat::Warm, 45.0, true), (Heat::Hot, 60.0, true)]);
+        assert_eq!(t[1].level(), Heat::Warm);
+    }
+
+    /// nvidia-smi: each GPU by its PCI address, warm at its target, hot at the lower of max
+    /// operating and slowdown, critical at shutdown; memory only where it has a limit.
+    #[test]
+    fn nvidia() {
+        let out = "==============NVSMI LOG==============\n\nTimestamp                                 : Sun Dec 13 00:40:00 2026\nDriver Version                            : 550.54.14\n\nAttached GPUs                             : 2\nGPU 00000000:01:00.0\n    Temperature\n        GPU Current Temp                  : 67 C\n        GPU T.Limit Temp                  : N/A\n        GPU Shutdown Temp                 : 98 C\n        GPU Slowdown Temp                 : 95 C\n        GPU Max Operating Temp            : 93 C\n        GPU Target Temperature            : 83 C\n        Memory Current Temp               : N/A\n        Memory Max Operating Temp         : N/A\n\nGPU 00000000:41:00.0\n    Temperature\n        GPU Current Temp                  : 85 C\n        GPU Shutdown Temp                 : 90 C\n        GPU Slowdown Temp                 : 87 C\n        GPU Max Operating Temp            : 83 C\n        GPU Target Temperature            : N/A\n        Memory Current Temp               : 80 C\n        Memory Max Operating Temp         : 95 C\n";
+        let t = parse_nvidia(out);
+        assert_eq!(t.iter().map(|x| (x.label.as_str(), x.celsius, x.level())).collect::<Vec<_>>(), [("NVIDIA GPU 01:00.0", 67.0, Heat::Good), ("NVIDIA GPU 41:00.0", 85.0, Heat::Hot), ("NVIDIA GPU 41:00.0 memory", 80.0, Heat::Good)]);
+        assert_eq!(lv(&t[0].limits), [(Heat::Warm, 83.0, false), (Heat::Hot, 93.0, false), (Heat::Critical, 98.0, false)]);
+        assert_eq!(lv(&t[1].limits), [(Heat::Warm, 73.0, true), (Heat::Hot, 83.0, false), (Heat::Critical, 90.0, false)]);
+        assert_eq!(lv(&t[2].limits), [(Heat::Warm, 85.0, true), (Heat::Hot, 95.0, false)]);
+        assert!(parse_nvidia("No devices were found\n").is_empty());
+    }
+
+    /// ipmitool's CSV: temperature sensors only, a reading of na skipped, hot at upper
+    /// non-critical, critical at upper critical (non-recoverable where no critical is set).
+    #[test]
+    fn ipmi() {
+        let out = "CPU1 Temp,38.000,degrees C,ok,0.000,0.000,5.000,85.000,90.000,90.000\nSystem Temp,30.000,degrees C,ok,-9.000,-7.000,-5.000,80.000,85.000,90.000\nPeripheral Temp,na,degrees C,na,na,na,na,na,na,na\nFAN1,3400.000,RPM,ok,300.000,500.000,700.000,25300.000,25400.000,25500.000\nInlet Temp,24.000,degrees C,ok,na,-7.000,3.000,na,na,42.000\nDIMMA1 Temp,91.000,degrees C,cr,na,na,na,na,90.000,na\n";
+        let t = parse_ipmi(out);
+        assert_eq!(t.iter().map(|x| (x.label.as_str(), x.level())).collect::<Vec<_>>(), [("BMC CPU1 Temp", Heat::Good), ("BMC System Temp", Heat::Good), ("BMC Inlet Temp", Heat::Good), ("BMC DIMMA1 Temp", Heat::Critical)]);
+        assert_eq!(lv(&t[0].limits), [(Heat::Warm, 75.0, true), (Heat::Hot, 85.0, false), (Heat::Critical, 90.0, false)]);
+        assert_eq!(lv(&t[2].limits), [(Heat::Warm, 32.0, true), (Heat::Critical, 42.0, false)]);
+        assert!(t[2].limits[1].source.contains("non-recoverable"));
+    }
+
+    /// SMART temperatures for the drives with no hwmon sensor, with the limits each protocol
+    /// reports; a covered drive and a sleeping one are left out.
+    #[test]
+    fn smart_drive_temps() {
+        use crate::sys::smart::Drive;
+        let d = |name: &str, proto: &str, rot: Option<u64>, c: f64, lim: &[(&str, f64)], asleep: bool| Drive { name: name.into(), protocol: proto.into(), rotation: rot, celsius: Some(c), temp_limits: lim.iter().map(|(k, x)| (k.to_string(), *x)).collect(), asleep, ..Default::default() };
+        let drives = [
+            d("sda", "ATA", Some(7200), 41.0, &[("op_limit_max", 60.0), ("limit_max", 70.0)], false),
+            d("sdb", "ATA", Some(7200), 38.0, &[], false),
+            d("sdc", "ATA", Some(0), 66.0, &[], false),
+            d("sdd", "ATA", Some(5400), 30.0, &[], true),
+            d("nvme0", "NVMe", Some(0), 50.0, &[("op_limit_max", 82.0), ("critical_limit_max", 85.0)], false),
+            d("nvme1", "NVMe", Some(0), 83.0, &[("op_limit_max", 82.0), ("critical_limit_max", 85.0)], false),
+            d("sde", "SCSI", Some(10000), 40.0, &[("drive_trip", 65.0)], false),
+        ];
+        let have = |label: &str, driver: &str| Temp { label: label.into(), driver: driver.into(), celsius: 40.0, read: vec![], limits: vec![], zone: None, highest: None };
+        let t = smart_temps(&drives, &[have("sdb", "drivetemp"), have("nvme0 Composite", "nvme")]);
+        assert_eq!(t.iter().map(|x| (x.label.as_str(), x.level())).collect::<Vec<_>>(), [("sda", Heat::Good), ("sdc", Heat::Warm), ("nvme1", Heat::Hot), ("sde", Heat::Good)]);
+        assert_eq!(lv(&t[0].limits), [(Heat::Warm, 50.0, true), (Heat::Hot, 60.0, false), (Heat::Critical, 70.0, false)]);
+        assert_eq!(lv(&t[1].limits), [(Heat::Warm, 60.0, true), (Heat::Hot, 70.0, true)]);
+        assert!(t[2].limits[1].source.starts_with("WCTEMP"));
+        assert_eq!(lv(&t[3].limits), [(Heat::Warm, 55.0, true), (Heat::Critical, 65.0, false)]);
+    }
+
+    /// The hints: SATA drives with no drivetemp sensor where the module exists, and a bare-metal
+    /// PC with no fan readings and no BMC; neither in a VM or with a sensor chip loaded.
+    #[test]
+    fn sensor_hints() {
+        let base = [
+            ("/sys/block/sda/device/vendor", "ATA     \n"),
+            ("/sys/block/sdb/device/vendor", "ATA     \n"),
+            ("/sys/block/sdc/device/vendor", "SEAGATE \n"),
+            ("/proc/sys/kernel/osrelease", "6.8.0-1\n"),
+            ("/lib/modules/6.8.0-1/modules.dep", "kernel/drivers/hwmon/drivetemp.ko.zst:\nkernel/drivers/hwmon/nct6775.ko.zst: kernel/drivers/hwmon/nct6775-core.ko.zst\n"),
+            ("/proc/cpuinfo", "processor\t: 0\nflags\t\t: fpu vme de pse\n"),
+            ("/sys/class/dmi/id/board_vendor", "ASUSTeK COMPUTER INC.\n"),
+        ];
+        let sdb = Temp { label: "sdb".into(), driver: "drivetemp".into(), celsius: 40.0, read: vec![], limits: vec![], zone: None, highest: None };
+        let h = hints(&tree("hints", &base), std::slice::from_ref(&sdb));
+        assert_eq!(h.len(), 2, "{h:?}");
+        assert!(h[0].starts_with("sda: no live temperature sensor. The drivetemp module"), "{h:?}");
+        assert!(h[1].contains("sensors-detect"));
+        // a VM, with drivetemp loaded: nothing
+        let mut vm: Vec<(&str, &str)> = base.iter().filter(|(p, _)| *p != "/proc/cpuinfo").copied().collect();
+        vm.push(("/proc/cpuinfo", "flags\t\t: fpu vme hypervisor\n"));
+        vm.push(("/sys/module/drivetemp/refcnt", "0\n"));
+        assert!(hints(&tree("hints-vm", &vm), &[]).is_empty());
+        // a sensor chip with fans: no board hint
+        let mut chip: Vec<(&str, &str)> = base.to_vec();
+        chip.push(("/sys/class/hwmon/hwmon2/fan1_input", "900\n"));
+        assert_eq!(hints(&tree("hints-chip", &chip), &[sdb]).len(), 1);
     }
 }

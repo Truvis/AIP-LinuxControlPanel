@@ -23,15 +23,16 @@ import json, os, re, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKGS = {
     "deb": "python3 lvm2 xfsprogs btrfs-progs dosfstools e2fsprogs fdisk mdadm nbd-client nbd-server "
-           "open-iscsi tgt smbclient cron gnupg openssh-server",
+           "open-iscsi tgt smbclient cron gnupg openssh-server smartmontools",
     "rpm": "python3 lvm2 xfsprogs btrfs-progs dosfstools e2fsprogs util-linux mdadm iscsi-initiator-utils "
-           "nbd scsi-target-utils samba-client policycoreutils-python-utils cronie gnupg2 openssh-server audit",
+           "nbd scsi-target-utils samba-client policycoreutils-python-utils cronie gnupg2 openssh-server audit smartmontools",
 }
 B = "/work/ctrlpanel"
 
 
 def groups(fam):
-    """GROUP: (blank disks, ACPI tables, steps); a step is a command (with its timeout) or 'reboot'."""
+    """GROUP: (blank disks, ACPI tables, steps); a step is a command (with its timeout) or 'reboot'.
+    Blank disks are "NxSIZE", or "NxSIZE:BUS,BUS..." for disks on other buses (qemu_vm.py)."""
     mac = ([(f"sh /work/e2e-selinux.sh {B}", 3000), ("python3 /work/mac_ui.py", 900)] if fam == "rpm" else
            [(f"sh /work/e2e-apparmor.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-apparmor.sh {B} 2", 600), "reboot",
             (f"sh /work/e2e-apparmor.sh {B} 3", 600), ("python3 /work/mac_ui.py", 900)])
@@ -43,6 +44,8 @@ def groups(fam):
                             ("python3 /work/modules_ui.py", 900), (f"sh /work/e2e-troubleshoot.sh {B}", 1500),
                             (f"python3 /work/troubleshoot_ui.py {B}", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
                             (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 900)]),
+        # QEMU's SATA and NVMe drives answer SMART; its SCSI disk doesn't
+        "smart": ("3x1G:sata,nvme,scsi", "", [(f"sh /work/e2e-smart.sh {B}", 900), (f"python3 /work/diskhealth_ui.py {B}", 900)]),
         "temps": ("", os.environ.get("ACPI_THERMAL", ""), [(f"sh /work/e2e-temps.sh {B}", 900), ("python3 /work/temps_ui.py", 600)]),
         "netdisk": ("", "", [("sh /work/netdisk-servers.sh", 600), (f"sh /work/e2e-netdisk.sh before {B}", 2400),
                              # the servers start at boot (enabled): run again they would restart under the
@@ -50,7 +53,8 @@ def groups(fam):
                              "reboot", (f"sh /work/e2e-netdisk.sh after {B}", 1200),
                              (f"python3 /work/netdisk_ui.py {B}", 1200)]),
         "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200)]),
-        "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 3000),
+        # AIDE builds and checks its database: well over an hour under emulation (TCG)
+        "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 7200),
                               (f"python3 /work/controls_ui.py {B}", 900)]),
     }
 
@@ -124,6 +128,7 @@ def main():
         shutil.copytree(src, os.path.join(work, "pylib", os.path.basename(src)), dirs_exist_ok=True)
     env = dict(os.environ, CTRLPANEL_VM_DIR=vmdir, CTRLPANEL_WORK=work)
     env.pop("CTRLPANEL_VM_DISKS", None)
+    env.pop("CTRLPANEL_VM_DISK_BUS", None)
     env.pop("CTRLPANEL_VM_ACPI", None)
     resf = os.path.join(out, name + ".json")
     res = json.load(open(resf)) if os.path.exists(resf) else {}
@@ -148,7 +153,10 @@ def main():
         save()
     for g in want:
         disks, acpi, steps = all_groups[g]
-        genv = dict(env, CTRLPANEL_VM_DISKS=disks) if disks else dict(env)
+        genv = dict(env)
+        if disks:
+            genv["CTRLPANEL_VM_DISKS"], _, bus = disks.partition(":")
+            genv["CTRLPANEL_VM_DISK_BUS"] = bus
         if acpi:
             genv["CTRLPANEL_VM_ACPI"] = acpi
         vname = f"{name}-{g}"

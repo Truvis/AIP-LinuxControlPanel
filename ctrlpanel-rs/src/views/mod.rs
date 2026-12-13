@@ -43,6 +43,8 @@ mod startup;
 mod storage;
 // Storage > Disks.
 mod disks;
+// Storage > Disk health (SMART).
+mod diskhealth;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
 // Tuning: common kernel settings, suggestions for this machine, profiles
@@ -69,6 +71,10 @@ pub const SERVICES: usize = 2;
 pub const USERS: usize = 7;
 /// Packages' place in `all`.
 pub const PACKAGES: usize = 8;
+/// Storage's place in the list.
+pub const STORAGE: usize = 6;
+/// Storage's Disk health tab.
+pub const DISK_HEALTH: usize = 6;
 /// Security's place in `all`.
 pub const SECURITY: usize = 9;
 /// Tuning's place in `all`.

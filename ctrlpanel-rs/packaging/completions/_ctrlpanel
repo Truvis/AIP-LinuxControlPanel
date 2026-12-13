@@ -186,6 +186,7 @@ _ctrlpanel() {
         'fw:firewall rules: list, add, delete'
         'preload:preload libraries, loader variables and hidden processes'
         'temps:every temperature sensor, its level and limits'
+        'smart:SMART health of every drive; self-tests'
         'troubleshoot:what is wrong right now, worst first'
         'controls:security controls: auditd, AppArmor, SELinux, fail2ban, AIDE'
         'autostart:open the panel on SSH logins, for everyone or chosen users and groups'
@@ -205,6 +206,7 @@ _ctrlpanel() {
         rollback) _arguments $common '1:change:_ctrlpanel_changes' && ret=0 ;;
         history) _arguments '--json[JSON output]' && ret=0 ;;
         temps) _arguments '--json[JSON output]' && ret=0 ;;
+        smart) _arguments $common '--json[JSON output]' '--wake[read a spun-down drive too]' '1:drive or subcommand:((test\:"start a self-test" abort\:"stop the self-test" on\:"turn SMART on"))' '2:drive:_files -W /dev -g "sd*~*[0-9]|nvme<->"' '3:kind:(short long)' && ret=0 ;;
         cleanup)
           _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
