@@ -78,6 +78,7 @@ pub mod repovendor;
 // Flatpak remotes, apps and runtimes.
 pub mod flatpak;
 // autofs: the master map, mount points and their maps.
+pub mod auditrules;
 pub mod autofs;
 // Firewall rule sets: presets by task, and one built from what listens.
 pub mod fwpresets;

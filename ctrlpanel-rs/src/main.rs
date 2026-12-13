@@ -139,10 +139,22 @@ USAGE
   ctrlpanel controls [--json]                 security controls: auditd, AppArmor, SELinux, fail2ban and
                                               AIDE, each installed or not, its state and its rules
   ctrlpanel controls install TOOL             install one: auditd, apparmor, fail2ban, aide
-  ctrlpanel controls auditd [rules|files|samples]
-                                              the loaded audit rules, the files in /etc/audit/rules.d, or
-                                              the distribution's sample rule sets
+  ctrlpanel controls auditd [rules|mine|files|samples]
+                                              the loaded audit rules, your own (the default file
+                                              50-ctrlpanel-custom.rules), the files in /etc/audit/rules.d,
+                                              or the sample sets: ctrlpanel's, one per kind of attack, and
+                                              the distribution's
   ctrlpanel controls auditd add SAMPLE...     add sample rule files to rules.d and load them (augenrules)
+  ctrlpanel controls auditd pick SAMPLE [KEY...]
+                                              copy a sample's rules (or those with these keys), with their
+                                              comments, into the default file and load them
+  ctrlpanel controls auditd watch PATH [PERMS] [KEY]
+                                              record access to a file or folder (PERMS of r w x a, default
+                                              wa; x alone: a program being run) in the default file
+  ctrlpanel controls auditd rule add -- RULE...
+                                              add one rule as written (auditctl(8) syntax) to the default
+                                              file (the -- keeps its -a, -F and -S words out of the options)
+  ctrlpanel controls auditd rule remove KEY   take a rule (by key or text) and its comment out of it
   ctrlpanel controls auditd get-samples       bring the sample rule sets back where dpkg leaves
                                               /usr/share/doc out (minimized images)
   ctrlpanel controls auditd stig              add the STIG set: 10-base-config, 30-stig, 31-privileged,
@@ -2597,12 +2609,71 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     }
                     return ExitCode::SUCCESS;
                 }
+                ["mine"] => {
+                    let rules = sys::auditrules::parse_rules(page.custom.as_deref().unwrap_or(""));
+                    if o.json {
+                        json(serde_json::Value::Array(rules.iter().map(|r| serde_json::json!({"rule": r.rule, "key": r.key, "attack": r.attack, "comment": r.comment})).collect()));
+                    } else if rules.is_empty() {
+                        println!("no rules of your own in {} yet: ctrlpanel controls auditd watch PATH, rule add RULE or pick SET", sys::auditrules::CUSTOM);
+                    } else {
+                        for r in &rules {
+                            println!("{}  {}\n{:4}{}", paint(&format!("{:<28}", r.key), "1"), r.rule, "", paint(&r.what(), "2"));
+                        }
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                ["rule", "add", words @ ..] if !words.is_empty() => {
+                    let rule = words.join(" ");
+                    if !rule.starts_with("-a ") && !rule.starts_with("-w ") {
+                        return fail("a rule starts with -a (a system-call or path rule) or -w (a watch): see auditctl(8)".into());
+                    }
+                    let r = sys::auditrules::SampleRule { comment: vec!["added with ctrlpanel controls auditd rule add".into()], key: sys::auditrules::rule_key(&rule), attack: Vec::new(), broad: false, rule };
+                    sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &[r], "added from the command line")
+                }
+                ["rule", "remove", what] => {
+                    let text = page.custom.clone().unwrap_or_default();
+                    let rules = sys::auditrules::parse_rules(&text);
+                    match rules.iter().find(|r| r.key == *what || r.rule.split_whitespace().collect::<Vec<_>>() == what.split_whitespace().collect::<Vec<_>>()) {
+                        Some(r) => sys::auditrules::remove_rule_plan(&ctx, &text, &r.rule),
+                        None => Err(format!("{} has no rule with key or text {}", sys::auditrules::CUSTOM, util::sanitize(what))),
+                    }
+                }
+                ["watch", path, more @ ..] => {
+                    let perms = more.first().copied().unwrap_or("wa");
+                    let key = more.get(1).map(|k| k.to_string()).unwrap_or_else(|| sys::auditrules::key_for(path));
+                    let watch = if perms == "x" { sys::auditrules::Watch::Program } else { sys::auditrules::Watch::Path };
+                    sys::auditrules::build(watch, path, perms, "", sys::auditrules::Who::Anyone, &key, &["b64"]).and_then(|lines| {
+                        let rules: Vec<sys::auditrules::SampleRule> = lines.into_iter().map(|l| sys::auditrules::SampleRule { comment: vec![format!("{path}: {perms} (added with ctrlpanel controls auditd watch)")], key: key.clone(), attack: Vec::new(), broad: false, rule: l }).collect();
+                        sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &rules, "added from the command line")
+                    })
+                }
+                ["pick", name, keys @ ..] => {
+                    let text = match sys::auditrules::set(name) {
+                        Some(set) => set.text.to_string(),
+                        None => match page.samples.iter().find(|f| f.name == *name) {
+                            Some(f) => std::fs::read_to_string(&f.path).unwrap_or_default(),
+                            None => return fail(format!("no sample set {} (ctrlpanel controls auditd samples lists them)", util::sanitize(name))),
+                        },
+                    };
+                    let all = sys::auditrules::parse_rules(&text);
+                    let rules: Vec<sys::auditrules::SampleRule> = all.into_iter().filter(|r| (r.rule.starts_with("-a") || r.rule.starts_with("-w")) && (keys.is_empty() || keys.contains(&r.key.as_str()))).collect();
+                    if rules.is_empty() {
+                        return fail(format!("{} has no rules with key {}", util::sanitize(name), util::sanitize(&keys.join(" "))));
+                    }
+                    let set_file = sys::auditrules::set(name).map_or(name.to_string(), |s| s.file.to_string());
+                    let rules: Vec<sys::auditrules::SampleRule> = rules.into_iter().filter(|r| sys::auditrules::rule_calls(&r.rule).iter().all(|c| sys::auditrules::has_call(if r.rule.contains("arch=b32") { "b32" } else { "b64" }, c))).collect();
+                    sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &rules, &format!("picked from {set_file}"))
+                }
                 ["files"] | ["samples"] => {
                     let files = if rest == ["files"] { &page.files } else { &page.samples };
                     if o.json {
                         json(serde_json::to_value(files).unwrap_or_default());
                     } else {
                         if rest == ["samples"] {
+                            for set in sys::auditrules::SETS {
+                                let added = page.files.iter().any(|f| f.name == set.file);
+                                println!("{:<44} {:>4} rules{}  {}", set.file, sys::auditrules::parse_rules(set.text).len(), if added { paint(" added", "32") } else { String::new() }, paint(&format!("ctrlpanel: {}: {}", set.title, set.noise), "2"));
+                            }
                             println!("{}", if !page.samples_note.is_empty() { paint(&page.samples_note.replace("(g gets them back)", "(ctrlpanel controls auditd get-samples gets them back)"), "33") } else if page.sample_dir.is_empty() { "no sample rule sets on this system".to_string() } else { paint(&page.sample_dir, "2") });
                         }
                         for f in files {
@@ -2611,6 +2682,10 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                         }
                     }
                     return ExitCode::SUCCESS;
+                }
+                ["add", name] if sys::auditrules::set(name).is_some() => {
+                    let files: Vec<String> = page.files.iter().map(|f| f.name.clone()).collect();
+                    sys::auditrules::add_set_plan(&ctx, sys::auditrules::set(name).expect("checked"), &files, &sys::auditrules::has_call)
                 }
                 ["add", names @ ..] if !names.is_empty() => controls::add_samples_plan(&ctx, &page, names),
                 ["get-samples"] => controls::get_samples_plan(&ctx),
@@ -2624,7 +2699,7 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     Some(f) => controls::remove_rules_plan(&ctx, f),
                     None => Err(format!("no {} in /etc/audit/rules.d", util::sanitize(name))),
                 },
-                _ => return fail("usage: ctrlpanel controls auditd [summary | rules | files | samples | get-samples | add SAMPLE... | stig | privileged | syscalls-on | remove FILE]".into()),
+                _ => return fail("usage: ctrlpanel controls auditd [summary | rules | mine | files | samples | get-samples | add SAMPLE... | pick SAMPLE [KEY...] | watch PATH [PERMS] [KEY] | rule add RULE | rule remove KEY | stig | privileged | syscalls-on | remove FILE]".into()),
             }
         }
         ["fail2ban", rest @ ..] => match rest {

@@ -2700,7 +2700,18 @@ impl App {
             main = rest;
         }
         // The toolbar holds the filter, the on/off toggles and the sort; actions are in the key bar.
-        let chips: Vec<Chip> = self.views[self.cur].chips().into_iter().filter(|c| !c.button).collect();
+        let mut chips: Vec<Chip> = self.views[self.cur].chips().into_iter().filter(|c| !c.button).collect();
+        // A sub-section's pages (auditd's rules, files, samples) get the "Show" bar an app's tabs
+        // have, above the filter, so every set of tabs looks and works the same; a short window
+        // keeps them in the toolbar's row instead.
+        if chips.iter().any(|c| c.tab > 0) && main.height >= 14 {
+            let (pages, rest): (Vec<Chip>, Vec<Chip>) = chips.into_iter().partition(|c| c.tab > 0);
+            chips = rest;
+            let tabs: Vec<(String, bool, Hit, u8)> = pages.iter().map(|c| (c.label.clone(), c.on, Hit::Key(c.key), c.tab)).collect();
+            let [t, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(main);
+            self.draw_show_bar(f, t, &tabs, "the key in brackets, or click a tab", "");
+            main = rest;
+        }
         // the section's note (what needs root, counts...), shown beside its tabs before
         let note = if self.cur < self.fixed { self.views[self.cur].tab_note(&self.sh) } else { String::new() };
         if !note.is_empty() && self.views[self.cur].table().is_none() && chips.is_empty() {
@@ -2787,31 +2798,42 @@ impl App {
     fn draw_tabs(&self, f: &mut Frame, area: Rect) {
         let v = &self.views[self.cur];
         let cur = v.tab();
-        // framed like the filter bar under it: the tabs on the middle row, the shown one filled
-        // in the section's colour, and its underline on the frame's lower edge
+        let tabs: Vec<(String, bool, Hit, u8)> = v.tabs().iter().enumerate().map(|(i, n)| (n.to_string(), i == cur, Hit::Tab(i), 1)).collect();
+        self.draw_show_bar(f, area, &tabs, "← → or click a tab", &v.tab_note(&self.sh));
+    }
+
+    /// A row of tabs in a "Show" frame: an app's tabs, and the pages of a section's sub-section
+    /// (auditd's rules, files and samples), drawn alike. The shown tab is filled in the section's
+    /// colour with its underline on the frame's lower edge; each is (name, shown, what a click
+    /// does, its set: sets are parted by a bar).
+    fn draw_show_bar(&self, f: &mut Frame, area: Rect, tabs: &[(String, bool, Hit, u8)], hint: &str, note: &str) {
         let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(" Show ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))).style(Style::new().bg(PANEL));
         let inner = block.inner(area);
         f.render_widget(block, area);
         let strip = Rect { height: 1, ..inner };
         let mut parts = vec![(Span::raw(" "), None)];
         // where the current tab sits, for the underline (from the frame's left edge)
-        let (mut x, mut under) = (2usize, (0usize, 0usize));
-        for (i, n) in v.tabs().iter().enumerate() {
-            let (text, style) = if i == cur {
+        let (mut x, mut under, mut set) = (2usize, (0usize, 0usize), 0u8);
+        for (n, on, h, s) in tabs {
+            if set != 0 && *s != set {
+                parts.push((Span::styled("│ ", Style::new().fg(DIM).bg(PANEL)), None));
+                x += 2;
+            }
+            set = *s;
+            let (text, style) = if *on {
                 (format!(" ▸ {n}  "), Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD))
             } else {
                 (format!("   {n}  "), Style::new().fg(FG).bg(SEL))
             };
             let w = text.chars().count();
-            if i == cur {
+            if *on {
                 under = (x, w);
             }
-            parts.push((Span::styled(text, style), Some(Hit::Tab(i))));
+            parts.push((Span::styled(text, style), Some(h.clone())));
             parts.push((Span::raw(" "), None));
             x += w + 1;
         }
-        parts.push((Span::styled(" ← → or click a tab ", Style::new().fg(MUTED).bg(PANEL)), None));
-        let note = v.tab_note(&self.sh);
+        parts.push((Span::styled(format!(" {hint} "), Style::new().fg(MUTED).bg(PANEL)), None));
         if !note.is_empty() {
             parts.push((Span::styled(format!("  {note}"), Style::new().fg(YELLOW).bg(PANEL)), None));
         }
@@ -4304,9 +4326,9 @@ mod tests {
     /// line down while tabs of the parent's level follow, and doesn't after the last one.
     #[test]
     fn tree_branches() {
-        let sec = Nested(&["Checks", "Change history", "Certificates", "Access control", "Controls", "auditd", "fail2ban", "AIDE"], &[0, 0, 0, 0, 0, 1, 1, 1]);
-        let b: Vec<String> = (0..8).map(|t| tree_branch(&sec, t)).collect();
-        assert_eq!(b, ["  ├ ", "  ├ ", "  ├ ", "  ├ ", "  └ ", "    ├ ", "    ├ ", "    └ "]);
+        let sec = Nested(&["Checks", "Change history", "Certificates", "Controls", "auditd", "AppArmor", "SELinux", "fail2ban", "AIDE"], &[0, 0, 0, 0, 1, 1, 1, 1, 1]);
+        let b: Vec<String> = (0..9).map(|t| tree_branch(&sec, t)).collect();
+        assert_eq!(b, ["  ├ ", "  ├ ", "  ├ ", "  └ ", "    ├ ", "    ├ ", "    ├ ", "    ├ ", "    └ "]);
         // a nested group in the middle keeps its parent's line
         let mid = Nested(&["A", "a1", "a2", "B"], &[0, 1, 1, 0]);
         let b: Vec<String> = (0..4).map(|t| tree_branch(&mid, t)).collect();
