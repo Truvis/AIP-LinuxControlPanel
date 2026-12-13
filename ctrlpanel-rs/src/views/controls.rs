@@ -621,7 +621,9 @@ impl ControlsView {
         if self.table_mut().nav(k.code) {
             return Act::None;
         }
-        if k.code == KeyCode::Char('r') {
+        // r looks again on the overview; on auditd's page it picks rules from a sample (R, the
+        // panel's own refresh, reads any page again)
+        if k.code == KeyCode::Char('r') && self.page == Page::Overview {
             self.activate();
             return Act::None;
         }
