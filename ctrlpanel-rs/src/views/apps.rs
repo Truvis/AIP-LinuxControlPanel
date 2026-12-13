@@ -22,11 +22,15 @@ use crate::ui::*;
 use crate::util::{fmt_bytes, run, sanitize, which};
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 5] = ["Overview", "Config", "Effective", "Logs", "Processes"];
+const SUBS: [&str; 6] = ["Overview", "Activity", "Config", "Effective", "Logs", "Processes"];
+/// Activity: what the app is doing, read every 2 seconds (see views::appactivity).
+const ACTIVITY: usize = 1;
 /// The index of the Config sub-view, a table.
-const CONFIG: usize = 1;
+const CONFIG: usize = 2;
+/// The effective configuration.
+const EFFECTIVE: usize = 3;
 /// Processes: the app's processes as a tree, live, with a raw drill-down; a table.
-const PROCS: usize = 4;
+const PROCS: usize = 5;
 
 /// What an app section loads in the background.
 struct Data {
@@ -71,6 +75,8 @@ pub struct AppView {
     data: Option<Data>,
     /// Processes: the app's processes as a tree (see views::ptree).
     ptree: crate::views::ptree::ProcTree,
+    /// Activity: its live figures, insights and actions.
+    activity: crate::views::appactivity::Activity,
 
 }
 
@@ -80,7 +86,7 @@ impl AppView {
         // the Processes tab: this app's processes (its units' cgroups), as a tree
         let a = app.clone();
         let ptree = crate::views::ptree::ProcTree::new(crate::views::ptree::Scope::Pids(std::sync::Arc::new(move || apps::app_pids(&a))));
-        AppView { app, sub: 0, table: TableView::default(), text: TextPane::default(), loader: Loader::default(), data: None, ptree }
+        AppView { app, sub: 0, table: TableView::default(), text: TextPane::default(), loader: Loader::default(), data: None, ptree, activity: Default::default() }
     }
 
     /// Where `n` puts a new file: the selected file's directory if it is one of the app's,
@@ -139,7 +145,7 @@ impl AppView {
                     l.push(kvw("Reference", d, 16, MUTED));
                 }
                 l.push(Line::from(""));
-                l.push(Line::from("v: configuration files, effective configuration, log.  r: reload  c: check the configuration now"));
+                l.push(Line::from("v: activity (live figures and actions), configuration files, effective configuration, log.  r: reload  c: check the configuration now"));
                 self.text.set(l);
             }
             CONFIG => {
@@ -170,7 +176,8 @@ impl AppView {
                     .collect();
                 self.table.set_rows(rows);
             }
-            2 => {
+            ACTIVITY => {}
+            EFFECTIVE => {
                 let mut l = Vec::new();
                 match &self.data {
                     None => l.push(Line::from(spinner())),
@@ -293,6 +300,7 @@ impl View for AppView {
     /// Take in a finished load, with the rediscovered app replacing the old one.
     fn poll(&mut self, _sh: &Shared) {
         self.ptree.poll();
+        self.activity.poll();
         if let Some(mut d) = self.loader.poll() {
             if let Some(a) = d.app.take() {
                 self.app = a;
@@ -317,6 +325,7 @@ impl View for AppView {
                 self.table.render(f, body, &title, &["STATE", "FILE", "SIZE", "NOTE"], &[Constraint::Length(9), Constraint::Min(30), Constraint::Length(9), Constraint::Length(28)], true)
             }
             PROCS => self.ptree.draw(f, body, &format!("{}: its processes", self.app.title)),
+            ACTIVITY => self.activity.draw(f, body, &self.app),
             s => self.text.render(f, body, &format!("{}: {}", self.app.title, SUBS[s]), true),
         }
     }
@@ -327,6 +336,7 @@ impl View for AppView {
         match k.code {
             // the tree's keys and the process popup's actions, but c and r: check and reload
             _ if self.sub == PROCS && !matches!(k.code, KeyCode::Char('c' | 'r')) => self.ptree.key(k).unwrap_or(Act::None),
+            _ if self.sub == ACTIVITY && !matches!(k.code, KeyCode::Char('c' | 'r')) => self.activity.key(k, &self.app),
             KeyCode::Char('c') => self.check_now(),
             KeyCode::Char('r') => Act::Confirm(apps::service_plan(&self.app, "reload")),
             KeyCode::Enter if self.sub == CONFIG => self.selected().map_or(Act::None, |c| self.view_file(c)),
@@ -409,14 +419,36 @@ impl View for AppView {
             self.ptree.refresh();
             return Act::None;
         }
+        if i == ACTIVITY {
+            self.activity.refresh(&self.app);
+            return Act::None;
+        }
         self.rebuild();
         Act::None
     }
 
-    /// Processes: a new sample each second while shown.
+    /// Processes: a new sample each second while shown; Activity every two seconds.
     fn tick(&mut self, _sh: &Shared) {
         if self.sub == PROCS {
             self.ptree.refresh();
+        }
+        if self.sub == ACTIVITY && crate::util::now_epoch().is_multiple_of(2) {
+            self.activity.refresh(&self.app);
+        }
+    }
+
+    /// The login form of Activity.
+    fn form(&mut self, tag: &str, v: Vec<String>, _sh: &Shared) -> Result<Act, String> {
+        Ok(if tag == "login" { self.activity.form(&v, &self.app) } else { Act::None })
+    }
+
+    /// An action or set-up finished: read the activity again.
+    fn applied(&mut self, sh: &Shared) {
+        if self.sub == ACTIVITY {
+            self.activity.forget();
+            self.activity.refresh(&self.app);
+        } else {
+            self.activate(sh);
         }
     }
 
@@ -429,6 +461,10 @@ impl View for AppView {
             h
         } else if self.sub == CONFIG {
             vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]
+        } else if self.sub == ACTIVITY {
+            let mut v = self.activity.hints(&self.app.id);
+            v.push(("r", "reload the app"));
+            v
         } else {
             vec![("c", "check config"), ("r", "reload")]
         }
@@ -439,6 +475,7 @@ impl View for AppView {
         match self.sub {
             CONFIG => Some(&mut self.table),
             PROCS => Some(&mut self.ptree.table),
+            ACTIVITY => Some(&mut self.activity.table),
             _ => None,
         }
     }

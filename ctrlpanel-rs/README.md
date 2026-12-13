@@ -261,6 +261,7 @@ ctrlpanel report [SECTION]                  a Markdown report: the full snapshot
                                             hardware, certificates, modules or tuning (Mermaid diagrams,
                                             usage bars)
 ctrlpanel temps [--json]                    every temperature sensor, its level and each limit's source
+ctrlpanel apps stats APP | apps act APP ACTION ROW   what an app is doing; act on a session, server or message
 ctrlpanel report process PID                everything about one process for an incident (E in the panel)
 ctrlpanel system [hostname|timezone|ntp|locale|keymap|restart-services ...]   the Dashboard's settings
 ctrlpanel proc PID | proc signal PID SIGNAL | proc set PID KEY VALUE...  a process, as in Processes
@@ -610,7 +611,7 @@ list. Added to that: everything in the app's own directory under `/etc` (generat
 `EnvironmentFile=` or names on its command line, and its drop-ins. Files that look like private
 keys are listed but never shown or edited.
 
-For 27 well-known programs ctrlpanel also knows the command that checks a configuration
+For 28 well-known programs ctrlpanel also knows the command that checks a configuration
 (`nginx -t`, `apache2ctl configtest`, `sshd -t`, `haproxy -c -f`, `postfix check`,
 `named-checkconf`, `unbound-checkconf`, `testparm -s`, `rsyslogd -N1`, `chronyd -p`,
 `dockerd --validate`, `caddy validate`, `fail2ban-client -t`, `vector validate`, ...), the
@@ -630,6 +631,52 @@ that puts the old file back after 180 seconds unless you keep the change, so a s
 drops can't leave you locked out; the timer first checks the file still holds that change.
 
 ![An nginx configuration edit, previewed with its check and reload](screenshots/apps/04-app-nginx-edit-preview.png)
+
+### Activity
+
+Each app's Activity tab (and `ctrlpanel apps stats APP`) shows what it is doing, read every two
+seconds from its own interface the way its own tools read it, and what that means:
+
+| App | Read from | What it shows | Actions (keys) |
+|---|---|---|---|
+| nginx | stub_status (found in `nginx -T`), the access log | requests a second, active, reading, writing and idle connections, dropped connections; requests, 4xx and 5xx a minute, top paths, top clients, status codes, recent errors | `s` adds a status page on the loopback address |
+| Apache | mod_status `?auto` on its own port, the access log | requests a second, workers by state (the scoreboard), the same log lists | `s` turns mod_status on (Debian) or adds `/server-status` (RHEL), local only |
+| HAProxy | its stats socket | requests, connections of maxconn, servers up, each server's state, check, sessions, rate, 5xx and queue; frontends | `d` drain, `m` maintenance, `u` back (rollback restores the state) |
+| MariaDB / MySQL | GLOBAL STATUS, the process list, replica status | queries a second, sessions of max_connections, slow queries, buffer-pool hits, the longest statement, replication threads and lag | `x` KILL QUERY, `X` KILL CONNECTION |
+| PostgreSQL | pg_stat_database, pg_stat_activity, pg_stat_replication | transactions a second, sessions of max_connections, cache hits, deadlocks, long queries, idle transactions, transaction ID age, standbys | `x` cancel the query, `X` end the session |
+| Redis / Valkey | INFO and SLOWLOG over its protocol | commands a second, clients of maxclients, memory of maxmemory, key hits, rejected connections, the last RDB save, keyspace, slow log | |
+| Memcached | `stats` | gets a second, hits, connections of the limit, memory, evictions | |
+| Postfix | `postqueue -j` | deferred, active and held messages, each with its age and why it waits | `f` flush, `n` deliver one, `h` hold, `H` release, `X` delete |
+| Dovecot | `doveadm who` | who is logged in, over what, from where | `X` disconnect a user |
+| Unbound, BIND | `unbound-control stats_noreset`, `rndc status` | queries, cache hits, queries waiting; zones, recursive and TCP clients | `F` empty the cache |
+| fail2ban | `fail2ban-client status` | each jail's failures and bans, the banned addresses | `u` lift a ban |
+| Squid | its cache manager (localhost only, as shipped) | requests, hit ratio, clients | |
+| anything else | a Prometheus or OpenMetrics `/metrics` page on its own ports, if it has one | requests and 5xx where it reports them, its metric families | |
+
+Every app also gets its CPU, memory, disk I/O and tasks (its units' cgroups, or its processes
+where the cgroup has no memory or io controller) and its TCP connections by client.
+
+Counters become rates between two reads, and a counter that went down (a restart, FLUSH STATUS)
+gives no rate for that interval. Each finding states the figure, the threshold and whose default
+it is, and holds until the figure is back past a lower point (hysteresis, as Netdata's alerts
+do): connections at 80% and 90% of max_connections (Netdata, Datadog, Percona PMM, Elastic), slow
+queries over 10 per 10 seconds (Netdata), replica lag 10 and 30 seconds (Netdata), PostgreSQL
+cache hits under 90% (Zabbix; Elastic uses 99%, Netdata 60%), any deadlock (Zabbix, Elastic), a
+query active over 5 minutes (Elastic), Redis memory at 70% and 90% of maxmemory (Datadog), any
+rejected connection (Zabbix, Netdata, Elastic), a failed RDB save (Netdata), 5xx at 2% and 5% of a
+minute with at least 120 requests (Netdata), a HAProxy server down, a queue over 10 and a frontend
+at 80% of its limit (Zabbix), Postfix's deferred queue at 10 and 20 (Checkmk). Where none of them
+sets a default (idle transactions, Apache's busy workers), the finding says so.
+
+Logging in needs no password where the distribution allows it: MariaDB's root account uses its
+unix socket (MariaDB 10.4 and later, Debian, Ubuntu and RHEL packages), PostgreSQL lets the
+postgres user in by peer login (Debian's pg_createcluster and RHEL's postgresql-setup), and
+root's own `~/.my.cnf`, `/etc/mysql/debian.cnf` and `~/.pgpass` are used where they exist. Redis's
+password is read from its own configuration (`requirepass`, or a default user's password) and
+sent over its socket. Where none of that works, `p` asks for a login, kept in memory for the
+session: it is handed to mysql or psql in a 0600 file under /run/ctrlpanel that is removed when
+the client exits, and never put on a command line, in an environment variable, in the change
+history or in JSON output.
 
 ## Network interfaces
 
@@ -1961,7 +2008,7 @@ interfaces come from sysfs and getifaddrs.
   socket-activated sshd and a local unit on Ubuntu 24.04 (dpkg), and on AlmaLinux 9 and 10 with a
   stand-in unit (`rpm -qf`, `rpm -qc`, `rpm -V`); their images have no server software and their
   mirrors weren't reachable. pacman's backup list is parsed from its documented output and
-  unit-tested only. Of the 27 profiles' check commands, `nginx -t`, `haproxy -c` and `sshd -t`
+  unit-tested only. Of the 28 profiles' check commands, `nginx -t`, `haproxy -c` and `sshd -t`
   ran; the others come from each program's manual (Docker's `--validate`, Caddy's `validate`,
   Fail2Ban's `-t` and Vector's `validate --no-environment` were checked against their current
   documentation). Apache's `a2ensite`/`a2dissite` toggles are unit-tested, not run. The editor

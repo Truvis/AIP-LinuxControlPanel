@@ -255,7 +255,7 @@ toggles, the hint bar's keys and every dialog button.
 | + | Tuning | 84 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | ! | Troubleshoot | what is wrong right now, worst first (errors, then saturation, then utilization), each with why it matters and where to look next; the USE grid from 3 s of sampling; History: what sysstat (sar) recorded, day by day (CPU, memory, load, the busiest disk, the network, charted over the day and listed, with the times the machine started) | go to the view that narrows a finding down; step through the days; turn recording on or off, set how often it samples and how many days it keeps |
-| | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 21 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`) | edit a file (checked, reloaded, undone on failure), toggle sites and modules |
+| | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 22 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`); Activity: what each app is doing, from its own interfaces (requests and status codes, queries and sessions, servers, the mail queue, cache hits), what that means against its limits with whose threshold each is, its CPU, memory, I/O and connections | edit a file (checked, reloaded, undone on failure), toggle sites and modules; stop a query, end a session, drain a server, hold or delete a message, lift a ban; turn on a status page as one checked, reversible change |
 
 The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying uses the terminal's
 clipboard, also over SSH). Thirty colour themes, picked from a drop-down list in Settings, two of them with
@@ -1015,11 +1015,11 @@ than about version 240, some views have less detail.
 
 ### Tests
 
-- `cargo test`: 496 unit tests (494 run by default; `sys::modules::real_tree` needs
+- `cargo test`: 513 unit tests (511 run by default; `sys::modules::real_tree` needs
   `CTRLPANEL_KROOT` pointing at a real module tree, and `sys::repocat::tests::vendor_urls` lists
   the vendors' URLs for `repo_urls.py`). Whole plans run inside a temporary root directory with
   scripted command output, so apply and rollback are tested without touching the build machine.
-  Verified on this commit with Rust 1.97: 494 passed, 0 failed, 2 ignored.
+  Verified on this commit with Rust 1.97: 511 passed, 0 failed, 2 ignored.
 - `src/fuzz_tests.rs`: randomized parser, reader and plan tests.
 - `src/doc_tests.rs`: the man page, completions, `OPTIONS.md` and package versions checked
   against `--help` and `Cargo.toml`.

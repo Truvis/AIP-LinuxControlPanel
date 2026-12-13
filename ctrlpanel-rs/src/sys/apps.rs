@@ -97,7 +97,7 @@ impl Profile {
 /// app's names, so the order would matter if names overlapped; none do (no name is listed
 /// twice). Checks that name a file (haproxy, caddy, lighttpd, promtool) test the packaged
 /// default path: a unit started with another file gets the default checked, not its own.
-pub static PROFILES: [Profile; 27] = [
+pub static PROFILES: [Profile; 28] = [
     p("nginx", "nginx", &["nginx", "nginx-core", "nginx-full", "nginx-light", "nginx-extras", "nginx-mainline"], &["/etc/nginx"])
         .check(&["nginx", "-t"])
         .dump(&[("nginx -T", &["nginx", "-T"])])
@@ -161,6 +161,7 @@ pub static PROFILES: [Profile; 27] = [
         .doc("my_print_defaults(1)"),
     p("postgresql", "PostgreSQL", &["postgresql", "postgresql-common", "postgresql-server"], &["/etc/postgresql"]).doc("pg_ctl(1): reload rereads postgresql.conf and pg_hba.conf"),
     p("redis", "Redis", &["redis-server", "redis", "valkey"], &["/etc/redis", "/etc/redis.conf", "/etc/valkey"]).restart(),
+    p("memcached", "Memcached", &["memcached"], &["/etc/memcached.conf", "/etc/sysconfig/memcached"]).restart(),
     p("cron", "cron", &["cron", "cronie"], &["/etc/crontab", "/etc/cron.d"]).doc("cron rereads its files every minute"),
     p("nfs", "NFS server", &["nfs-kernel-server", "nfs-utils", "nfs-server"], &["/etc/exports", "/etc/exports.d", "/etc/nfs.conf"]),
     p("unattended-upgrades", "Unattended upgrades", &["unattended-upgrades"], &["/etc/apt/apt.conf.d/50unattended-upgrades", "/etc/apt/apt.conf.d/20auto-upgrades"])

@@ -1,0 +1,61 @@
+Squid Object Cache: Version 6.14
+Build Info: Ubuntu linux
+Service Name: squid
+Start Time:	Sun, 13 Dec 2026 01:10:31 GMT
+Current Time:	Sun, 13 Dec 2026 01:13:11 GMT
+Connection information for squid:
+	Number of clients accessing cache:	1
+	Number of HTTP requests received:	134
+	Number of ICP messages received:	0
+	Number of ICP messages sent:	0
+	Number of queued ICP replies:	0
+	Number of HTCP messages received:	0
+	Number of HTCP messages sent:	0
+	Request failure ratio:	 0.00
+	Average HTTP requests per minute since start:	50.2
+	Average ICP messages per minute since start:	0.0
+	Select loop called: 1348 times, 118.739 ms avg
+Cache information for squid:
+	Hits as % of all requests:	5min: 99.0%, 60min: 99.0%
+	Hits as % of bytes sent:	5min: 94.1%, 60min: 94.1%
+	Memory hits as % of hit requests:	5min: 87.8%, 60min: 87.8%
+	Disk hits as % of hit requests:	5min: 0.0%, 60min: 0.0%
+	Storage Swap size:	0 KB
+	Storage Swap capacity:	 0.0% used,  0.0% free
+	Storage Mem size:	216 KB
+	Storage Mem capacity:	 0.1% used, 99.9% free
+	Mean Object Size:	0.00 KB
+	Requests given to unlinkd:	0
+Median Service Times (seconds)  5 min    60 min:
+	HTTP Requests (All):   0.00000  0.00000
+	Cache Misses:          0.00000  0.00000
+	Cache Hits:            0.00000  0.00000
+	Near Hits:             0.00000  0.00000
+	Not-Modified Replies:  0.00000  0.00000
+	DNS Lookups:           0.00000  0.00000
+	ICP Queries:           0.00000  0.00000
+Resource usage for squid:
+	UP Time:	160.060 seconds
+	CPU Time:	0.123 seconds
+	CPU Usage:	0.08%
+	CPU Usage, 5 minute avg:	0.08%
+	CPU Usage, 60 minute avg:	0.08%
+	Maximum Resident Size: 99024 KB
+	Page faults with physical i/o: 1
+Memory accounted for:
+	Total accounted:            0 KB
+	memPoolAlloc calls:         0
+	memPoolFree calls:          0
+File descriptor usage for squid:
+	Maximum number of file descriptors:   1024
+	Largest file desc currently in use:     13
+	Number of file desc currently in use:    7
+	Files queued for open:                   0
+	Available number of file descriptors: 1017
+	Reserved number of file descriptors:   100
+	Store Disk files open:                   0
+Internal Data Structures:
+	    53 StoreEntries
+	    53 StoreEntries with MemObjects
+	     1 Hot Object Cache Items
+	     0 on-disk objects

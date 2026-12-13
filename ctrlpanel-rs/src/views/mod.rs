@@ -43,6 +43,8 @@ mod startup;
 mod storage;
 // Storage > Disks.
 mod disks;
+// An app's Activity tab.
+mod appactivity;
 // accounts, groups, sudo rules, SSH keys, recent and failed logins
 mod users;
 // Tuning: common kernel settings, suggestions for this machine, profiles
