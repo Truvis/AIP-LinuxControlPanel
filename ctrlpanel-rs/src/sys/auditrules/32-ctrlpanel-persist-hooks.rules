@@ -1,0 +1,68 @@
+## 32-ctrlpanel-persist-hooks.rules (specific tier)
+## Detects: code that runs on an event rather than a schedule: shell start-up files, the
+##   environment file, login MOTD scripts, XDG autostart, udev rules, kernel-module load
+##   config, package-manager hooks, logrotate scripts and the global git config.
+## ATT&CK: T1546.004 Unix Shell Configuration Modification, T1546.017 Udev Rules,
+##   T1547.013 XDG Autostart Entries, T1547.006 Kernel Modules and Extensions,
+##   T1546.016 Installer Packages, T1037 Boot or Logon Initialization Scripts (MOTD),
+##   T1546 Event Triggered Execution (logrotate, git hooksPath).
+## Noise: low to medium (package upgrades touch profile.d, udev and modprobe.d; editors).
+## Sources: N23 (shell_profiles, environment, udev, modprobe, software_mgmt); BFZ;
+##   AQUA-PERFCTL (~/.profile, /etc/profile PATH change); ATT&CK T1546.017 and T1546.016 pages.
+##
+## /etc/profile: sourced by every login shell; perfctl prepends a trojan bin dir to PATH here. [T1546.004] src: N23; AQUA-PERFCTL. test: touch /etc/profile
+-a always,exit -F arch=b64 -F path=/etc/profile -F perm=wa -F key=cp_persist_shellrc
+## b32 twin of the /etc/profile watch. [T1546.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/profile -F perm=wa -F key=cp_persist_shellrc
+## /etc/profile.d drop-ins (every login shell sources *.sh here). [T1546.004] src: N23; BFZ. test: touch /etc/profile.d/ctrlpanel-test.sh && rm /etc/profile.d/ctrlpanel-test.sh
+-a always,exit -F arch=b64 -F dir=/etc/profile.d -F perm=wa -F key=cp_persist_shellrc
+## b32 twin of the profile.d watch. [T1546.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/profile.d -F perm=wa -F key=cp_persist_shellrc
+## Debian/Ubuntu/Arch system bashrc (interactive shells). [T1546.004] src: N23 (lists /etc/bashrc only). test: touch /etc/bash.bashrc
+-a always,exit -F arch=b64 -F path=/etc/bash.bashrc -F perm=wa -F key=cp_persist_shellrc
+## RHEL/Fedora system bashrc. [T1546.004] src: N23; BFZ. test: touch /etc/bashrc
+-a always,exit -F arch=b64 -F path=/etc/bashrc -F perm=wa -F key=cp_persist_shellrc
+## /etc/environment (pam_env): an LD_PRELOAD= line here preloads a library into every PAM session. [T1574.006, T1546.004] src: N23 (environment). test: touch /etc/environment
+-a always,exit -F arch=b64 -F path=/etc/environment -F perm=wa -F key=cp_persist_shellrc
+## b32 twin of the /etc/environment watch. [T1574.006] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/environment -F perm=wa -F key=cp_persist_shellrc
+## root's .bashrc (every interactive root shell, including sudo -i). [T1546.004] src: AQUA-PERFCTL (sources ~/.bashrc). test: touch /root/.bashrc
+-a always,exit -F arch=b64 -F path=/root/.bashrc -F perm=wa -F key=cp_persist_shellrc
+## root's .profile; perfctl appends a line that starts /root/.config/cron/perfcc at login. [T1546.004] src: AQUA-PERFCTL. test: touch /root/.profile
+-a always,exit -F arch=b64 -F path=/root/.profile -F perm=wa -F key=cp_persist_shellrc
+## root's .bash_profile (RHEL default; takes precedence over .profile). [T1546.004] src: N23 (profile family). test: touch /root/.bash_profile
+-a always,exit -F arch=b64 -F path=/root/.bash_profile -F perm=wa -F key=cp_persist_shellrc
+## zsh system config dir on Debian/Ubuntu (/etc/zsh/zshrc, zprofile); absent unless zsh is installed. [T1546.004] src: N23 (/etc/zsh). test: touch /etc/zsh/ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/etc/zsh -F perm=wa -F key=cp_persist_shellrc
+## Debian/Ubuntu dynamic MOTD: pam_motd runs every script here as root at each SSH or console login. [T1037] src: [INFERENCE] from pam_motd behaviour; not in N23/AUS/BFZ. test: touch /etc/update-motd.d/99-ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/etc/update-motd.d -F perm=wa -F key=cp_persist_motd
+## b32 twin of the update-motd.d watch. [T1037] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/update-motd.d -F perm=wa -F key=cp_persist_motd
+## System-wide XDG autostart (desktops only; absent on most servers). [T1547.013] src: ATT&CK T1547.013. test: touch /etc/xdg/autostart/ctrlpanel-test.desktop && rm it
+-a always,exit -F arch=b64 -F dir=/etc/xdg/autostart -F perm=wa -F key=cp_persist_xdg
+## Admin udev rules: a RUN+= key runs a program as root on a device event (including at boot). [T1546.017] src: N23 (udev); ATT&CK T1546.017. test: touch /etc/udev/rules.d/99-ctrlpanel-test.rules && rm it
+-a always,exit -F arch=b64 -F dir=/etc/udev/rules.d -F perm=wa -F key=cp_persist_udev
+## b32 twin of the udev rules watch. [T1546.017] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/udev/rules.d -F perm=wa -F key=cp_persist_udev
+## Modules loaded at every boot (systemd-modules-load); a rootkit module name here survives reboot. [T1547.006] src: N23 (modprobe). test: touch /etc/modules-load.d/ctrlpanel-test.conf && rm it
+-a always,exit -F arch=b64 -F dir=/etc/modules-load.d -F perm=wa -F key=cp_persist_modconf
+## b32 twin of the modules-load.d watch. [T1547.006] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/modules-load.d -F perm=wa -F key=cp_persist_modconf
+## modprobe.d: "install X /path" runs an arbitrary command whenever module X is requested; also blacklist tampering. [T1547.006] src: N23 (modprobe). test: touch /etc/modprobe.d/ctrlpanel-test.conf && rm it
+-a always,exit -F arch=b64 -F dir=/etc/modprobe.d -F perm=wa -F key=cp_persist_modconf
+## b32 twin of the modprobe.d watch. [T1547.006] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/modprobe.d -F perm=wa -F key=cp_persist_modconf
+## Debian/Ubuntu /etc/modules (legacy boot module list). [T1547.006] src: [INFERENCE] Debian kmod docs. test: touch /etc/modules
+-a always,exit -F arch=b64 -F path=/etc/modules -F perm=wa -F key=cp_persist_modconf
+## APT hooks (APT::Update::Pre-Invoke, DPkg::Pre-Invoke run commands as root on every apt run). [T1546.016] src: N23 (/etc/apt software_mgmt); ATT&CK T1546.016. test: touch /etc/apt/apt.conf.d/99ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/etc/apt/apt.conf.d -F perm=wa -F key=cp_persist_pkghook
+## dpkg config (pre-invoke= / post-invoke= options run commands around every dpkg call). [T1546.016] src: [INFERENCE] dpkg.cfg(5). test: touch /etc/dpkg/dpkg.cfg.d/ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/etc/dpkg/dpkg.cfg.d -F perm=wa -F key=cp_persist_pkghook
+## DNF/YUM plugin configuration (RHEL/Fedora); enabling a plugin that runs code. [T1546.016] src: N23 (/etc/dnf). test: touch /etc/dnf/plugins/ctrlpanel-test.conf && rm it
+-a always,exit -F arch=b64 -F dir=/etc/dnf/plugins -F perm=wa -F key=cp_persist_pkghook
+## pacman hooks (Arch): Exec= runs as root on matching transactions. [T1546.016] src: [INFERENCE] alpm-hooks(5). test: mkdir -p /etc/pacman.d/hooks first; touch a file there
+-a always,exit -F arch=b64 -F dir=/etc/pacman.d/hooks -F perm=wa -F key=cp_persist_pkghook
+## logrotate configs: prerotate/postrotate scripts run as root daily. [T1546] src: [INFERENCE] logrotate(8). test: touch /etc/logrotate.d/ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/etc/logrotate.d -F perm=wa -F key=cp_persist_logrotate
+## Global git config: core.hooksPath here makes every git command run attacker hooks. Per-repo .git/hooks cannot be listed statically. [T1546] src: [INFERENCE] githooks(5). test: touch /etc/gitconfig
+-a always,exit -F arch=b64 -F path=/etc/gitconfig -F perm=wa -F key=cp_persist_gitcfg

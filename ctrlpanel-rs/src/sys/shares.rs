@@ -783,7 +783,7 @@ pub fn smb_add_plan(ctx: &Ctx, st: &State, name: &str, path: &str, writable: boo
     }
     if st.selinux {
         // smbd may only use files labelled samba_share_t (or a few other types): label the
-        // directory with a local rule, as Security > Access control would
+        // directory with a local rule, as Security > Controls > SELinux would
         let spec = format!("{path}(/.*)?");
         let plain = !path.chars().any(|c| ".()[]{}*+?^$|".contains(c));
         let local = if ctx.have("semanage") && !ctx.is_fake() { crate::sys::mac::fcontexts().unwrap_or_default() } else { Vec::new() };

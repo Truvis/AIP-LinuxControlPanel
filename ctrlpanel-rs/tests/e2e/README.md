@@ -82,6 +82,8 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12, Ubuntu 24.04 and AlmaLinux 9 booted, sending to a Debian 13 collector container (rsyslog 8.2504 with UDP and TCP 514 and TLS 6514, systemd-journal-remote on 19532 and 19533) | `e2e-logfwd.sh SENDER COLLECTOR BIN`: TCP, UDP and TLS deliver; TLS with the wrong CA or the wrong name delivers nothing; with the collector down, messages logged meanwhile arrive once it is back, and those queued across a restart of rsyslog (the one being retried at the restart is lost: reported as known); remove and rollback stop delivery; the journal uploaded over http and https arrives | 39 each |
 | AlmaLinux 8 (rsyslog 8.2102) booted | `e2e-logfwd-old-rsyslog.sh`: the CA in global() and delivery over TLS; a second TLS forward shares it, one with another CA is refused, and the one holding it can't be removed first | 9 |
 | AlmaLinux 10, plain container | `logfwd_ui.py`: Logs › Forwarding, the add form (CA field only for TLS), preview, the row marked as the panel's, x, t | 13 |
+| Debian 12 (audit 3.0.9, kernel 6.1) and Fedora 44 (audit 4.1.4, kernel 6.19, SELinux enforcing) in QEMU | `e2e-auditd-rules.sh CTRLPANEL audit-triggers.sh`: the default file (`watch` on a file and a folder, `rule add`, a refused rule rolled back, `rule remove`, `pick`, a set added over picked rules), each of the 18 sample sets loaded alone with every key in the kernel and each key with a harmless trigger found by `ausearch -k` (the rest named as untried), the lockdown set previewed only, all sets at once with every trigger run and no record lost | 127 of 128 and 124 of 125 in the full runs; the one left (a trigger caught by a more specific rule first) fixed and passing on both |
+| the same two VMs (Fedora with semanage installed from the release's packages) | `controls_ui.py`: Security's tree (Controls, then auditd, AppArmor, SELinux, fail2ban, AIDE; no Access control), auditd's pages on the "Show" bar, My rules, ctrlpanel's sets first in Samples, a set previewed as its own file, rules picked (space) and previewed into the default file, the rule form; `mac_ui.py`: AppArmor's or SELinux's pages under Controls, and the other one saying what this kernel enforces | 39 and 39; 12 (AppArmor, Debian) and 18 (SELinux, Fedora) |
 | Ubuntu 22.04 (iptables-nft, ufw off), Ubuntu 24.04 (ufw), AlmaLinux 9 (firewalld), Debian 13 (nftables), booted Docker containers | `e2e-fwrules.sh CTRLPANEL MODE`: a field server's rules rebuilt by `fw-interfaces-lab.sh` (WireGuard's port and forwarding from wg-quick's PostUp lines, a bond, Docker's chains) shown by interface with each rule's source, the policies once for both families, a rule added on one interface and kept; ufw's full form and its housekeeping rules left out; firewalld refusing an interface outside the default zone; nftables iifname rules on their tabs. `fwrules_ui.py` (Ubuntu 22.04): Network › Rules tabs, n on wg0, x | 10, 5, 4, 7; 20 |
 | Ubuntu 22.04 and 24.04, Debian 12 and 13, AlmaLinux 9 and 10, Fedora 44, Arch (OpenSSH 8.9 to 10.6), plain containers | `e2e-sshkeys.sh CTRLPANEL`: keys of every format ssh-keygen writes (OpenSSH, PEM, PKCS#8; ed25519, RSA, ECDSA P-256 and P-384; with and without a passphrase; RSA 1024; on Arch the ML-DSA-44 + Ed25519 hybrid) imported from stdin, their .pub, fingerprints, sizes, comments and passphrase state checked against `ssh-keygen -l` and `-y`; no line of a key in a preview, the change history or the journal; an encrypted PEM key refused without its .pub and taken with it; public, PuTTY and cut-short keys refused; a key others can read flagged and fixed; export to stdout and to a 0600 file, rolled back; `new` and `passphrase` with ssh-keygen reading the passphrase itself, as the account; delete; host key fingerprints and SSHFP records against `ssh-keygen -l` and `-r`. `sshkeys_ui.py` (Ubuntu 22.04, Arch): Users › Key pairs, a key imported by bracketed paste (counted, never drawn), c through OSC 52, n with ssh-keygen in the panel's terminal, E refused until ticked, x after the name is typed | 55 each, 59 on Arch; 25 |
 
@@ -568,6 +570,34 @@ python3 tests/e2e/qemu_vm.py run deb12 'python3 /work/mac_ui.py' 900
 
 `mac_ui.py` needs pyte in the guest (`dnf install python3-pyte`, `apt-get install python3-pyte`;
 behind a TLS-inspecting proxy, install its CA in the guest first).
+
+## auditd rule sets in QEMU
+
+auditd needs a kernel of its own (a container's audit is its host's), so `e2e-auditd-rules.sh`
+runs in the same VMs: Fedora Cloud has auditd, Debian's nocloud image needs `auditd` and
+`libauparse0` installed (`apt-get download` them in a Debian 12 container and `dpkg -i` them from
+the work folder if the guest has no network). It drives the CLI: the default file filled by
+`watch`, `rule add` and `pick`, a rule the kernel refuses rolled back with the old rules loaded
+again, a rule removed with its comment, then every one of ctrlpanel's sample sets added on its
+own, its keys checked in `auditctl -l`, each key it has a harmless trigger for tried
+(`audit-triggers.sh`: a file made and removed where persistence goes, a setuid bit set on a copy
+of /bin/true, /etc/shadow read by a person acting as root, a copy of /bin/true run from /var/tmp,
+a sysctl written back with its own value...) and found with `ausearch -k KEY`, then every set at
+once with all the triggers run and no record lost. The triggers that need a person write a
+login uid to /proc/self/loginuid; those that need a service use `systemd-run`.
+
+```bash
+mkdir -p work && cp target/x86_64-unknown-linux-gnu/release/ctrlpanel tests/e2e/e2e-auditd-rules.sh tests/e2e/audit-triggers.sh work/
+python3 tests/e2e/qemu_vm.py run fed44 'bash /work/e2e-auditd-rules.sh /work/ctrlpanel /work/audit-triggers.sh' 2400
+```
+
+What it found, fixed in the panel: a set naming a program that isn't installed (`exe=` on dash
+or perl on Fedora) is refused by the kernel, which stops the whole load, so such rules are left
+out; a rule loaded twice (picked into the default file, then its set added) fails the load with
+"File exists", so a rule another rules.d file loads is left out or commented. And about testing
+audit: `ausearch --start` takes the date and the time as two words in the locale's format;
+`auditctl -l` prints a watch without an ABI as `-w`; the kernel keeps the first matching rule's
+key, so a trigger meant for a broad rule must not match a specific one first.
 
 ## Test setups worth knowing
 

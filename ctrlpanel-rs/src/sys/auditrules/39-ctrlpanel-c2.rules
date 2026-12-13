@@ -1,0 +1,52 @@
+## 39-ctrlpanel-c2.rules (specific tier)
+## Detects: outbound IPv4/IPv6 connections made directly by shells and netcat-family tools
+##   (reverse shells), raw and packet sockets (backdoors that sniff for magic packets),
+##   classic-BPF socket filters being attached (BPFDoor, Symbiote-style hiding), and
+##   listening sockets opened by shells.
+## ATT&CK: TA0011 Command and Control: T1059.004 Unix Shell (reverse shell), T1095
+##   Non-Application Layer Protocol, T1205.002 Socket Filters, T1571 Non-Standard Port.
+## Noise: low (bash and netcat rarely connect over IP; DHCP clients and tcpdump attach
+##   socket filters).
+## Sources: N23 (network_connect_4/6 a2=16/28, raw_network_socket_created a0=17 a1=3,
+##   socket_bpf_filter_attached a1=1 a2=26); N23old (remote_shell: connect by bash);
+##   ESL-BPF (raw socket + BPF filter + magic packet); INTZ-SYMB (SO_ATTACH_FILTER hook);
+##   ASEC-REPTILE (magic-packet activation); AQUA-KINSING-LT (Perl reverse shell to port 1337).
+## Limits: auditd sees the syscall and the SOCKADDR record (decode saddr= for IP and port),
+##   never the payload; UDP sendto()/sendmsg() without connect() and io_uring IORING_OP_CONNECT
+##   are not covered here (see 46-ctrlpanel-io_uring.rules). a2 is the sockaddr length:
+##   16 = sockaddr_in (IPv4), 28 = sockaddr_in6 (IPv6); AF_UNIX connects are excluded by it.
+##
+## IPv4 connect() made by bash itself: /dev/tcp reverse shells. Normal bash never connects over IP. [T1059.004] src: N23old (remote_shell); [new] a2 filter. test: bash -c 'exec 3<>/dev/tcp/127.0.0.1/22; exec 3>&-' (needs sshd listening, or use any open local port)
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/bash -F key=cp_c2_shell_connect
+## IPv6 connect() made by bash. [T1059.004] src: N23old; [new]. test: bash -c 'exec 3<>/dev/tcp/::1/22'
+-a always,exit -F arch=b64 -S connect -F a2=28 -F exe=/usr/bin/bash -F key=cp_c2_shell_connect
+## IPv4 connect() by gawk (/inet/tcp special files give awk a reverse-shell primitive). [T1059.004] src: [new]. test: gawk 'BEGIN{s="/inet/tcp/0/127.0.0.1/22"; print "" |& s; close(s)}'
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/gawk -F key=cp_c2_shell_connect
+## IPv4 connect() by OpenBSD netcat (Debian/Ubuntu real file). [T1095] src: N23old. test: nc.openbsd -z 127.0.0.1 22
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/nc.openbsd -F key=cp_c2_netcat_connect
+## IPv4 connect() by traditional netcat (supports -e /bin/sh). [T1095] src: N23old. test: nc.traditional -z 127.0.0.1 22
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/nc.traditional -F key=cp_c2_netcat_connect
+## IPv4 connect() by ncat (RHEL/Fedora). [T1095] src: N23old. test: ncat -z 127.0.0.1 22
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/ncat -F key=cp_c2_netcat_connect
+## IPv4 connect() by socat. [T1095] src: N23old. test: socat -u /dev/null TCP:127.0.0.1:22
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/socat -F key=cp_c2_netcat_connect
+## IPv4 connect() by busybox (busybox nc, wget and telnet applets used by Mirai-family droppers). [T1095, T1105] src: AKAMAI-MIRAI. test: busybox nc 127.0.0.1 22 </dev/null (if installed)
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/busybox -F key=cp_c2_netcat_connect
+## b32 twin: IPv4 connect() from any 32-bit process (32-bit implants are rare on x86_64/arm64 servers). On old glibc, 32-bit x86 programs connect through socketcall(); see 45-ctrlpanel-x86_64.rules. [T1095] src: N23 (b32 connect). test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S connect -F a2=16 -F key=cp_c2_shell_connect
+## AF_PACKET (17) socket with SOCK_RAW (a1 & 3 == 3; &= ignores SOCK_CLOEXEC/NONBLOCK flags): link-layer sniffing as used by BPFDoor. DHCP clients use SOCK_DGRAM or RAW too; see the comment in the report. [T1205.002, T1040] src: N23 (a0=17 a1=3); ESL-BPF; [new] &= flag-proof test. test: sudo tcpdump -c1 -i lo
+-a always,exit -F arch=b64 -S socket -F a0=17 -F a1&=3 -F key=cp_c2_packet_socket
+## b32 twin of the AF_PACKET raw socket rule. [T1205.002] src: N23. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S socket -F a0=17 -F a1&=3 -F key=cp_c2_packet_socket
+## AF_INET (2) SOCK_RAW socket by a non-root uid that is not a human session (ICMP tunnels, raw backdoors). ping uses SOCK_DGRAM ICMP or file capabilities and normally runs with a login uid. [T1095] src: N23 (raw_network_socket_created); [new] filter. test: sudo systemd-run --wait -p User=daemon -p AmbientCapabilities=CAP_NET_RAW python3 -c 'import socket; socket.socket(2,3,1)'
+-a always,exit -F arch=b64 -S socket -F a0=2 -F a1&=3 -F auid=unset -F key=cp_c2_raw_socket
+## setsockopt(SOL_SOCKET=1, SO_ATTACH_FILTER=26): a classic BPF program attached to a socket (BPFDoor magic-packet filter; Symbiote hooks this call to hide its traffic from libpcap). [T1205.002] src: N23 (socket_bpf_filter_attached); ESL-BPF; INTZ-SYMB. test: sudo tcpdump -c1 -i lo port 22
+-a always,exit -F arch=b64 -S setsockopt -F a1=1 -F a2=26 -F key=cp_c2_sockfilter
+## b32 twin of the socket filter rule. [T1205.002] src: N23. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S setsockopt -F a1=1 -F a2=26 -F key=cp_c2_sockfilter
+## listen() by bash or a netcat-family tool (bind shells); bash cannot listen, so this mostly fires for nc -l and socat LISTEN. [T1059.004, T1571] src: [new]. test: timeout 1 nc.openbsd -l 127.0.0.1 40001
+-a always,exit -F arch=b64 -S listen -F exe=/usr/bin/nc.openbsd -F key=cp_c2_bind_shell
+## listen() by ncat (RHEL/Fedora). [T1571] src: [new]. test: timeout 1 ncat -l 127.0.0.1 40001
+-a always,exit -F arch=b64 -S listen -F exe=/usr/bin/ncat -F key=cp_c2_bind_shell
+## listen() by socat. [T1571] src: [new]. test: timeout 1 socat TCP-LISTEN:40001 -
+-a always,exit -F arch=b64 -S listen -F exe=/usr/bin/socat -F key=cp_c2_bind_shell

@@ -1,0 +1,37 @@
+## 42-ctrlpanel-impact.rules (specific tier)
+## Detects: destruction and hijacking: secure-delete and wipe tools, raw writes to block
+##   devices, deletion of backups and snapshots, and the CPU-tuning steps XMRig-style miners
+##   take (huge pages, MSR writes).
+## ATT&CK: TA0040 Impact: T1485 Data Destruction, T1561.001/.002 Disk Content and Structure
+##   Wipe, T1490 Inhibit System Recovery, T1496.001 Compute Hijacking.
+## Noise: low (wipe tools and raw device writes are rare outside provisioning).
+## Out of scope for auditd: ransomware-style mass rename/encrypt detection needs rate logic
+##   (auditd has no thresholds; renames are hot), and miner pool connections need the
+##   destination port (not filterable in-kernel; decode SOCKADDR in the SIEM instead).
+## Sources: BFZ (T1485-adjacent dd watch); MS-XOR (overwrites files with null bytes);
+##   TM-KINSING and GIB-TNT (miner deployment, competitor killing); AQUA-PERFCTL (XMRig).
+##
+## shred run by anyone (overwrite-then-delete of logs, keys, evidence). [T1485, T1685.006] src: [new]. test: echo x > /tmp/cp-sh && shred -u /tmp/cp-sh
+-a always,exit -F arch=b64 -F path=/usr/bin/shred -F perm=x -F key=cp_impact_wipe_tool
+## wipefs run by anyone (erases filesystem, RAID and partition signatures). [T1561.002] src: [new]. test: wipefs --help
+-a always,exit -F arch=b64 -F path=/usr/sbin/wipefs -F perm=x -F key=cp_impact_wipe_tool
+## blkdiscard run by anyone (TRIM a whole device: instant, unrecoverable on SSDs). [T1561.001] src: [new]. test: blkdiscard --help
+-a always,exit -F arch=b64 -F path=/usr/sbin/blkdiscard -F perm=x -F key=cp_impact_wipe_tool
+## openat() of a block device for writing (a2 & O_WRONLY|O_RDWR) by a logged-in human: dd of=/dev/sdX, MBR/GPT overwrite, mkfs. [T1561.001, T1561.002] src: BFZ (dd exec watch); [new] filetype=block form. test: sudo dd if=/dev/sda of=/dev/null bs=512 count=1 (read: no event); write test only on a scratch loop device: sudo losetup -f --show /tmp/cp.img, then dd to it
+-a always,exit -F arch=b64 -S openat -F a2&03 -F filetype=block -F auid>=1000 -F auid!=unset -F key=cp_impact_blockdev
+## b32 twin of the block-device write rule. [T1561] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S openat -F a2&03 -F filetype=block -F auid>=1000 -F auid!=unset -F key=cp_impact_blockdev
+## Same, for root processes without a login session (ransomware or wiper launched from a service exploit). udisks, LVM and multipath also do this at boot. [T1561] src: [new]. test: sudo systemd-run --wait dd if=/dev/zero of=/dev/loopN bs=512 count=1 (scratch loop device only)
+-a always,exit -F arch=b64 -S openat -F a2&03 -F filetype=block -F auid=unset -F uid=0 -F success=1 -F key=cp_impact_blockdev
+## Deletion or rename inside /var/backups by a logged-in human (Debian's daily backups of passwd, dpkg status, etc.). The cron job that rotates them runs with auid unset or 0. [T1490] src: [new]. test: sudo touch /var/backups/cp-test && sudo rm /var/backups/cp-test
+-a always,exit -F arch=b64 -S unlinkat,renameat,renameat2 -F dir=/var/backups -F auid>=1000 -F auid!=unset -F key=cp_impact_backup_delete
+## LVM tool execution by a logged-in human (lvremove of snapshots; all lv* commands are links to lvm, so a path= on lvremove would never fire). [T1490] src: [new]; KSRC audit_watch.c (symlinks). test: sudo lvm version
+-a always,exit -F arch=b64 -F path=/usr/sbin/lvm -F perm=x -F auid>=1000 -F auid!=unset -F key=cp_impact_backup_delete
+## Huge-page reservation (vm.nr_hugepages): XMRig/RandomX setup scripts in coinminer kits set it. Procfs sysctl watch: verify after load. [T1496.001] src: TM-KINSING; GIB-TNT; [INFERENCE] from published miner scripts. test: sudo sysctl -w vm.nr_hugepages=$(cat /proc/sys/vm/nr_hugepages)
+-a always,exit -F arch=b64 -F path=/proc/sys/vm/nr_hugepages -F perm=w -F key=cp_impact_miner_tune
+## Huge-page reservation through sysfs (Outlaw's kswapd0 writes /sys/devices/system/node/node*/hugepages/; node0 and 2 MiB pages exist on nearly every x86_64 and 4K-page arm64 host). [T1496.001] src: ESL-OUTLAW. test: sudo sh -c 'f=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages; v=$(cat $f); echo $v > $f'
+-a always,exit -F arch=b64 -F path=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages -F perm=w -F key=cp_impact_miner_tune
+## Per-NUMA-node variant of the same knob (node0). [T1496.001] src: ESL-OUTLAW. test: sudo sh -c 'f=/sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages; v=$(cat $f); echo $v > $f'
+-a always,exit -F arch=b64 -F path=/sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages -F perm=w -F key=cp_impact_miner_tune
+## Writes to MSR device files (RandomX "MSR mod" disables prefetchers through /dev/cpu/N/msr after loading the msr module). The dir exists only once msr or cpuid is loaded; ctrlpanel drops the line otherwise and the module load is still caught by cp_rootkit_module. [T1496.001] src: [INFERENCE] XMRig documentation. test: sudo modprobe msr; sudo rdmsr 0x10 (read: no event); writes only in a test VM
+-a always,exit -F arch=b64 -F dir=/dev/cpu -F perm=w -F key=cp_impact_miner_tune

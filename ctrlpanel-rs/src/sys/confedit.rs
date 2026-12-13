@@ -153,7 +153,7 @@ pub fn handling(path: &str, have: impl Fn(&str) -> bool) -> Handling {
             }
             None => {
                 h.after.push(v(&["systemctl", "try-reload-or-restart", "apparmor.service"]));
-                h.note = "every profile is reloaded to pick it up; nothing checks it first, and a profile that no longer parses keeps its old rules (Security > Access control shows which)".into();
+                h.note = "every profile is reloaded to pick it up; nothing checks it first, and a profile that no longer parses keeps its old rules (Security > Controls > AppArmor shows which)".into();
             }
         }
     } else if is("/etc/crontab") || under("/etc/cron.d/") {

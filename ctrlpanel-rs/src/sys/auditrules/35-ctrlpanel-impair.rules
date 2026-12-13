@@ -1,0 +1,74 @@
+## 35-ctrlpanel-impair.rules (specific tier)
+## Detects: tampering with the audit system itself, deletion or truncation of logs and the
+##   journal, shell history destruction, immutable/append-only flag changes, SELinux/AppArmor
+##   being switched off, and boot parameters that disable auditing or the LSM.
+## ATT&CK v19+ (Defense Impairment, TA0112): T1685.004 Disable or Modify Linux Audit System Log
+##   (formerly T1562.012), T1685.006 Clear Linux or Mac System Logs (formerly T1070.002),
+##   T1685 Disable or Modify Tools (formerly T1562.001), T1690 Prevent Command History Logging
+##   (formerly T1562.003); plus T1070.003 Clear Command History and T1222.002 Linux and Mac
+##   File and Directory Permissions Modification.
+## Noise: low (logrotate and journald run with auid unset or are carved out by exe).
+## Hard-wired records you get without rules: CONFIG_CHANGE (any rule or enable change),
+##   DAEMON_END/DAEMON_ABORT (auditd), SERVICE_STOP (systemd stopping auditd.service),
+##   MAC_STATUS (SELinux enforce toggles), AppArmor STATUS records (profile removal).
+## Sources: N23 (auditlog, auditconfig, audittools); AUS/30-pci-dss-v31 (10.5.5);
+##   AUS/30-ospp-v42 (access-audit-trail); BFZ (audittools); TM-KINSING (chattr -i on
+##   ld.so.preload); GIB-TNT and TM-TNT (chattr renamed to zzhcht); MS-XOR (truncates files);
+##   ATT&CK April 2026 update (T1562 -> T1685 move).
+##
+## Audit configuration: rules.d, auditd.conf, plugins.d. [T1685.004] src: N23 (auditconfig); AUS/30-pci-dss-v31. test: touch /etc/audit/rules.d/ctrlpanel-test.rules && rm it
+-a always,exit -F arch=b64 -F dir=/etc/audit -F perm=wa -F key=cp_impair_audit_cfg
+## b32 twin of the /etc/audit watch. [T1685.004] src: N23. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/audit -F perm=wa -F key=cp_impair_audit_cfg
+## libaudit client config. [T1685.004] src: N23 (auditconfig). test: touch /etc/libaudit.conf
+-a always,exit -F arch=b64 -F path=/etc/libaudit.conf -F perm=wa -F key=cp_impair_audit_cfg
+## Writes, truncation, renames and deletes of the audit trail by anything but auditd (auditd's own syscalls are never audited). [T1685.004, T1685.006] src: AUS/30-pci-dss-v31 (10.5.5-modification-audit). test: sudo touch /var/log/audit/ctrlpanel-test && sudo rm /var/log/audit/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/var/log/audit -F perm=wa -F key=cp_impair_audit_log
+## b32 twin of the audit trail watch. [T1685.004] src: AUS/30-pci-dss-v31. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/var/log/audit -F perm=wa -F key=cp_impair_audit_log
+## auditctl execution: rule deletion (-D), disabling (-e 0) or a different rule load. Boot-time augenrules runs it with auid unset; ctrlpanel's own runs show here too. [T1685.004] src: BFZ (audittools); N23old. test: auditctl -s
+-a always,exit -F arch=b64 -F path=/usr/sbin/auditctl -F perm=x -F key=cp_impair_audit_tool
+## b32 twin of the auditctl exec watch. [T1685.004] src: BFZ. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/sbin/auditctl -F perm=x -F key=cp_impair_audit_tool
+## Deleting, renaming or truncating anything under /var/log by a logged-in human (rm, shred-then-rm, truncate -s0). logrotate runs with auid unset or 0 and is not matched. [T1685.006] src: BFZ (T1070 rmdir/unlink by auid=0); [new] dir + auid filter. test: sudo touch /var/log/cp-test && sudo rm /var/log/cp-test
+-a always,exit -F arch=b64 -S unlinkat,renameat,renameat2,truncate -F dir=/var/log -F auid>=1000 -F auid!=unset -F key=cp_impair_log_delete
+## b32 twin of the /var/log deletion rule. [T1685.006] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S unlinkat,renameat,renameat2,truncate -F dir=/var/log -F auid>=1000 -F auid!=unset -F key=cp_impair_log_delete
+## Shell-redirect truncation of logs (": > /var/log/secure"): openat with O_TRUNC (a2 & 01000) under /var/log, any user. [T1685.006] src: [new]. test: sudo sh -c ': > /var/log/cp-test' && sudo rm /var/log/cp-test
+-a always,exit -F arch=b64 -S openat -F a2&01000 -F dir=/var/log -F key=cp_impair_log_delete
+## b32 twin of the O_TRUNC rule. [T1685.006] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S openat -F a2&01000 -F dir=/var/log -F key=cp_impair_log_delete
+## Carve-out: journald deletes its own archived files when it reaches SystemMaxUse. [n/a] src: [new]. test: journalctl --rotate (journald's own unlinks stay silent)
+-a never,exit -F arch=b64 -S unlinkat -F dir=/var/log/journal -F exe=/usr/lib/systemd/systemd-journald
+## Journal file deletion by anything else (journalctl --vacuum-*, rm). [T1685.006] src: [new]. test: sudo journalctl --vacuum-time=1s (removes archived journal files; run only in a test VM)
+-a always,exit -F arch=b64 -S unlinkat,renameat,renameat2,truncate -F dir=/var/log/journal -F key=cp_impair_journal
+## Logging configuration: rsyslog (config change can drop or redirect auth logs). [T1685] src: [new]. test: touch /etc/rsyslog.conf (if present)
+-a always,exit -F arch=b64 -F path=/etc/rsyslog.conf -F perm=wa -F key=cp_impair_logcfg
+## rsyslog drop-ins. [T1685] src: [new]. test: touch /etc/rsyslog.d/ctrlpanel-test.conf && rm it
+-a always,exit -F arch=b64 -F dir=/etc/rsyslog.d -F perm=wa -F key=cp_impair_logcfg
+## root's bash history deleted, hard/soft-linked over, or truncated by path (rm, ln, truncate(2)). [T1070.003, T1690] src: [new]. test: sudo cp /root/.bash_history /tmp/h; sudo rm /root/.bash_history; sudo cp /tmp/h /root/.bash_history
+-a always,exit -F arch=b64 -S unlinkat,truncate,linkat,symlinkat -F path=/root/.bash_history -F key=cp_impair_history
+## root's bash history opened with O_TRUNC (": > ~/.bash_history", "cat /dev/null > ..."), including from inside bash. [T1070.003] src: [new]. test: sudo cp /root/.bash_history /tmp/h; sudo sh -c ': > /root/.bash_history'; sudo cp /tmp/h /root/.bash_history
+-a always,exit -F arch=b64 -S openat -F a2&01000 -F path=/root/.bash_history -F key=cp_impair_history
+## Carve-out: bash itself appending or renaming its history under /root at the end of every root session (O_TRUNC opens were already caught above). dir= + exe= is used because path= + exe= stopped matching after the file was replaced (seen on 6.18; finding F6). [n/a] src: [new]; verified on 6.18. test: sudo bash -c 'echo y >> /root/.bash_history' (no event)
+-a never,exit -F arch=b64 -S openat,renameat,renameat2 -F dir=/root -F exe=/usr/bin/bash
+## Any other write, rename or attribute change of root's history (truncate -s0 uses ftruncate on an fd; ln -sf and mv rename over it; editors rewrite it). [T1070.003] src: [new]. test: sudo cp /root/.bash_history /tmp/h; sudo truncate -s0 /root/.bash_history; sudo cp /tmp/h /root/.bash_history
+-a always,exit -F arch=b64 -F path=/root/.bash_history -F perm=wa -F key=cp_impair_history
+## FS_IOC_SETFLAGS ioctl (chattr +i/+a/-i): Kinsing clears +i on ld.so.preload, Outlaw and TeamTNT lock authorized_keys; catches renamed chattr copies too. Human-initiated only here. [T1222.002] src: TM-KINSING; GIB-TNT; [new] ioctl filter. test: touch /tmp/cp-i && sudo chattr +i /tmp/cp-i && sudo chattr -i /tmp/cp-i && rm /tmp/cp-i
+-a always,exit -F arch=b64 -S ioctl -F a1=0x40086602 -F auid>=1000 -F auid!=unset -F key=cp_impair_chattr
+## b32 twin: FS_IOC32_SETFLAGS is 0x40046602 for 32-bit callers. [T1222.002] src: [new]. test: needs a 32-bit chattr
+-a always,exit -F arch=b32 -S ioctl -F a1=0x40046602 -F auid>=1000 -F auid!=unset -F key=cp_impair_chattr
+## chattr execution by any user, including services with auid unset (droppers run it as root from a web or Redis exploit). [T1222.002] src: N23old; GIB-TNT. test: lsattr /etc/hostname; chattr -V 2>/dev/null; sudo chattr -i /etc/hostname
+-a always,exit -F arch=b64 -F path=/usr/bin/chattr -F perm=x -F key=cp_impair_chattr
+## setenforce execution (SELinux permissive). The kernel also logs MAC_STATUS for the change itself. [T1685] src: [new]. test: getenforce; sudo setenforce 1 (no-op when already enforcing)
+-a always,exit -F arch=b64 -F path=/usr/sbin/setenforce -F perm=x -F key=cp_impair_mac
+## SELinux config (SELINUX=disabled takes effect at reboot). Exists only on SELinux distros. [T1685] src: AUS/30-stig (MAC-policy). test: touch /etc/selinux/config
+-a always,exit -F arch=b64 -F dir=/etc/selinux -F perm=wa -F key=cp_impair_mac
+## aa-teardown: unloads every AppArmor profile. [T1685] src: [new]. test: run only in a test VM; aa-teardown --help is not supported, so check with: auditctl -l -k cp_impair_mac
+-a always,exit -F arch=b64 -F path=/usr/sbin/aa-teardown -F perm=x -F key=cp_impair_mac
+## AppArmor profile sources (a profile switched to complain or deleted). [T1685] src: N23 (mac_policy). test: touch /etc/apparmor.d/ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/etc/apparmor.d -F perm=wa -F key=cp_impair_mac
+## Kernel command line defaults on GRUB distros: audit=0, selinux=0, apparmor=0 or lockdown changes take effect on the next boot. [T1685, T1685.004] src: [new]. test: touch /etc/default/grub
+-a always,exit -F arch=b64 -F path=/etc/default/grub -F perm=wa -F key=cp_impair_bootcfg
+## Kernel command line for kernel-install / systemd-boot / UKI hosts (Fedora, Arch, some RHEL 10 setups). [T1685.004] src: [new]. test: touch /etc/kernel/cmdline (if present)
+-a always,exit -F arch=b64 -F path=/etc/kernel/cmdline -F perm=wa -F key=cp_impair_bootcfg

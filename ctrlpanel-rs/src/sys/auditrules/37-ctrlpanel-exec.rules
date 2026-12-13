@@ -1,0 +1,56 @@
+## 37-ctrlpanel-exec.rules (specific tier)
+## Detects: programs executed from world-writable or memory-backed locations, shells and
+##   interpreters started by web-server accounts (web shells, RCE), and direct execution of
+##   the dynamic loader (a noexec workaround).
+## ATT&CK: TA0002 Execution: T1059.004 Unix Shell, T1059 Command and Scripting Interpreter,
+##   T1505.003 Web Shell (follow-on activity), T1105 Ingress Tool Transfer (the dropped file
+##   running), T1036.005 Match Legitimate Resource Name or Location, T1496.001 Compute
+##   Hijacking (miners run from /tmp and /dev/shm).
+## Noise: low to medium (installers and build tools running from /tmp; ldd runs the loader).
+## Sources: ESL-BPF (/dev/shm/kdmtmpflush); AQUA-PERFCTL (/tmp/httpd, /tmp/sh); TM-KINSING
+##   (/tmp/kdevtmpfsi); AKAMAI-MIRAI (busybox wget to the working dir, chmod 777, run);
+##   ESL-OUTLAW (/tmp/.X25-unix style hidden dirs); N23 (process_creation keeps all execs).
+## Limits: dir= only tags mounts present at load time (auditctl(8) -q), so /run/user/UID
+##   tmpfs mounts created at login are NOT covered; scripts run as "bash /tmp/x.sh" open
+##   the file instead of executing it and are NOT covered; dir=/dev/shm is useless if an
+##   earlier file has "-a never,exit -F dir=/dev/shm" (N23 and BFZ ship that line).
+## Web-server uids are numeric on purpose: 33 = www-data (Debian/Ubuntu) and http (Arch),
+##   48 = apache (RHEL/Fedora). A name that does not exist aborts the line, a number never
+##   does. nginx on RHEL and php-fpm pools often have site-specific uids: template them.
+##
+## Any execve of a file under /tmp (droppers, miners, exploit binaries). [T1059, T1105, T1496.001] src: AQUA-PERFCTL; TM-KINSING; [new] dir+execve form. test: cp /bin/true /tmp/cp-x && /tmp/cp-x && rm /tmp/cp-x
+-a always,exit -F arch=b64 -S execve -F dir=/tmp -F key=cp_exec_tmp
+## b32 twin of the /tmp exec rule (Mirai-family and other 32-bit static droppers). [T1105] src: AKAMAI-MIRAI. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S execve -F dir=/tmp -F key=cp_exec_tmp
+## Any execve under /var/tmp (survives reboot, often not noexec). [T1059, T1105] src: [new]. test: cp /bin/true /var/tmp/cp-x && /var/tmp/cp-x && rm /var/tmp/cp-x
+-a always,exit -F arch=b64 -S execve -F dir=/var/tmp -F key=cp_exec_tmp
+## b32 twin of the /var/tmp exec rule. [T1105] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S execve -F dir=/var/tmp -F key=cp_exec_tmp
+## Any execve under /dev/shm (BPFDoor copies itself to /dev/shm/kdmtmpflush; miners and loaders use it as RAM-only storage). [T1059, T1027.011] src: ESL-BPF. test: cp /bin/true /dev/shm/cp-x && /dev/shm/cp-x && rm /dev/shm/cp-x (fails with EACCES if /dev/shm is noexec, which is itself logged as a failed execve)
+-a always,exit -F arch=b64 -S execve -F dir=/dev/shm -F key=cp_exec_devshm
+## b32 twin of the /dev/shm exec rule. [T1059] src: ESL-BPF. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S execve -F dir=/dev/shm -F key=cp_exec_devshm
+## Any execve under /run/lock (world-writable tmpfs on Debian/Ubuntu, rarely noexec). [T1059] src: [new]. test: sudo cp /bin/true /run/lock/cp-x && sudo /run/lock/cp-x && sudo rm /run/lock/cp-x
+-a always,exit -F arch=b64 -S execve -F dir=/run/lock -F key=cp_exec_tmp
+## Any execve under /var/www (uploaded binaries and CGI-dropped tools); only where the web root exists. [T1505.003, T1105] src: [new]. test: sudo cp /bin/true /var/www/cp-x && sudo /var/www/cp-x && sudo rm /var/www/cp-x
+-a always,exit -F arch=b64 -S execve -F dir=/var/www -F key=cp_exec_webroot
+## mount() or mount_setattr() whose target is /tmp: remounting it with exec (perfctl does this when /tmp is noexec). systemd mounts /tmp before the rules load, so normal boots stay silent. [T1562, T1059] src: AQUA-PERFCTL (remounts /tmp with exec). test: sudo mount -o remount /tmp (only where /tmp is a separate mount)
+-a always,exit -F arch=b64 -S mount,mount_setattr -F dir=/tmp -F key=cp_exec_noexec_bypass
+## Same for /dev/shm (remount without noexec before running a payload from RAM). [T1059] src: [new]. test: sudo mount -o remount /dev/shm
+-a always,exit -F arch=b64 -S mount,mount_setattr -F dir=/dev/shm -F key=cp_exec_noexec_bypass
+## dash (Debian/Ubuntu /bin/sh) started by www-data/http: system(), popen() and backticks from PHP, CGI or a web shell. EXECVE shows the -c payload. [T1059.004, T1505.003] src: [new]; exe= needs kernel 4.3+. test: sudo -u www-data sh -c true (Debian/Ubuntu)
+-a always,exit -F arch=b64 -S execve -F uid=33 -F exe=/usr/bin/dash -F key=cp_exec_webshell
+## bash started by www-data/http. [T1059.004, T1505.003] src: [new]. test: sudo -u www-data bash -c true
+-a always,exit -F arch=b64 -S execve -F uid=33 -F exe=/usr/bin/bash -F key=cp_exec_webshell
+## bash started by apache (RHEL/Fedora: /bin/sh is bash there). [T1059.004, T1505.003] src: [new]. test: sudo -u apache bash -c true (RHEL)
+-a always,exit -F arch=b64 -S execve -F uid=48 -F exe=/usr/bin/bash -F key=cp_exec_webshell
+## perl started by a web account (Perl reverse shells; Kinsing's bc.pl). [T1059, T1505.003] src: AQUA-KINSING-LT (bc.pl reverse shell). test: sudo -u www-data perl -e 1
+-a always,exit -F arch=b64 -S execve -F uid=33 -F exe=/usr/bin/perl -F key=cp_exec_webshell
+## perl started by apache (RHEL/Fedora). [T1059, T1505.003] src: AQUA-KINSING-LT. test: sudo -u apache perl -e 1
+-a always,exit -F arch=b64 -S execve -F uid=48 -F exe=/usr/bin/perl -F key=cp_exec_webshell
+## busybox run by any non-human account: Mirai-family droppers use "busybox wget ...; chmod 777; ./bin". [T1105, T1059.004] src: AKAMAI-MIRAI. test: sudo -u nobody busybox true (if busybox is installed)
+-a always,exit -F arch=b64 -F path=/usr/bin/busybox -F perm=x -F auid=unset -F key=cp_exec_busybox
+## The x86_64 loader run as a program ("ld-linux-x86-64.so.2 ./binary"), Debian/Ubuntu real path. Uses exe= because a path= watch on ld.so would match EVERY dynamic execve (the loader is recorded as PATH item 1). ldd also does this. [T1218, T1036.005] src: [new]. test: /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /bin/true
+-a always,exit -F arch=b64 -S execve -F exe=/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 -F key=cp_exec_ldso
+## Same loader on RHEL/Fedora/Arch (real file in /usr/lib64). [T1218] src: [new]. test: /usr/lib64/ld-linux-x86-64.so.2 /bin/true
+-a always,exit -F arch=b64 -S execve -F exe=/usr/lib64/ld-linux-x86-64.so.2 -F key=cp_exec_ldso

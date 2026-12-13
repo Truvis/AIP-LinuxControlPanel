@@ -3,9 +3,10 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# Security > Access control in the panel, under a real SELinux or AppArmor (run as root in the
-# e2e-selinux.sh or e2e-apparmor.sh guest, with pyte): the page chips, each page read in the
-# background, and the forms and previews of their keys. Answers every preview and form with Esc.
+# Security > Controls > SELinux or AppArmor in the panel, under a real SELinux or AppArmor (run as
+# root in the e2e-selinux.sh or e2e-apparmor.sh guest, with pyte): the page tabs on the "Show"
+# bar, each page read in the background, and the forms and previews of their keys; the other
+# one's sub-section says this kernel enforces the first. Answers every preview and form with Esc.
 import os, pty, select, sys, time, fcntl, termios, struct, pyte
 
 ROWS, COLS = 50, 220
@@ -69,11 +70,12 @@ def filt(word):
 selinux = os.path.exists("/sys/fs/selinux/enforce")
 pump(4)
 key("0", 2)          # Security
-for _ in range(3):   # Checks, Change history, Certificates, Access control
+# Checks, Change history, Certificates, Controls, auditd, then AppArmor and SELinux under Controls
+for _ in range(5 if not selinux else 6):
     key("v", 1.5)
 
 if selinux:
-    check("Access control opens on the Overview: SELinux in words", wait_for("SELinux at a glance", "Mode", "enforcing:", t=180))
+    check("Controls › SELinux opens on the Overview: SELinux in words", wait_for("SELinux at a glance", "Mode", "enforcing:", t=180))
     check("  with a tab for each page", all(c in text() for c in ["Overview", "Booleans", "Ports", "File contexts", "Permissive domains", "Policy modules", "LSMs"]))
     check("  today's denials, or that there are none", wait_for("Denials") and ("Denials today" in text() or "nothing was refused today" in text()))
     key("B", 1)
@@ -113,7 +115,7 @@ if selinux:
     key("O", 1)
     check("O: the Overview again", wait_for("SELinux at a glance"))
 else:
-    check("Access control opens on the Overview: AppArmor in words", wait_for("AppArmor at a glance", "Profiles", "enforce"))
+    check("Controls › AppArmor opens on the Overview: AppArmor in words", wait_for("AppArmor at a glance", "Profiles", "enforce"))
     key("P", 1)
     # Ubuntu ships over a hundred profiles: tcpdump's row is found by filtering
     wait_for("AppArmor profiles", "RUNNING")
@@ -151,6 +153,11 @@ else:
     key("\x1b", 0.5)
     key("P", 1)
     check("P: back to the profiles", wait_for("AppArmor profiles"))
+# the other one's sub-section, a step away in the sidebar: it says what this kernel enforces
+key("\x1b[D", 0.8)
+key("\x1b[A" if selinux else "\x1b[B", 2)
+other, this = ("AppArmor", "SELinux") if selinux else ("SELinux", "AppArmor")
+check(f"Controls › {other}: says this kernel enforces {this}", wait_for(f"{other} isn't what this kernel enforces", f"This kernel enforces {this}", t=60))
 key("q", 1)
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

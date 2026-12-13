@@ -31,7 +31,7 @@ pub(crate) mod procpop;
 mod security;
 // Security > Certificates.
 mod certs;
-// Security > Access control.
+// Security > Controls > AppArmor and SELinux.
 mod mac;
 // Security > Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each with its rules.
 mod controls;

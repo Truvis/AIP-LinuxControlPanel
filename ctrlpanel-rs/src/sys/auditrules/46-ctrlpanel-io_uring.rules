@@ -1,0 +1,25 @@
+## 46-ctrlpanel-io_uring.rules (optional; needs audit userspace 3.1+ AND kernel 5.16+)
+## Detects: file opens, renames, deletes and network connects performed through io_uring
+##   submission queues, which never pass through the syscall exit filter that every other
+##   file in this set uses.
+## ATT&CK: T1685 Disable or Modify Tools / T1027 evasion of syscall monitoring (no specific
+##   sub-technique exists); the same object-level techniques as 31-42.
+## Noise: low to medium (MariaDB with liburing, QEMU, PostgreSQL 18 io_method=io_uring,
+##   libuv-based Node.js use io_uring for file I/O).
+## Will FAIL to load on: Ubuntu 22.04 (audit 3.0.7), Debian 12 (audit 3.0.9) because
+##   auditctl does not know the io_uring list; RHEL 8 (kernel 4.18) because the kernel
+##   lacks AUDIT_FILTER_URING_EXIT. Do not install it there.
+## Blind spot that remains: IORING_OP_READ/WRITE/SEND/RECV/SOCKET and others are flagged
+##   audit_skip in io_uring/opdef.c and are never audited, rule or no rule.
+## Sources: audit.rules(7) "IO_URING RULES"; auditctl(8) io_uring list; libaudit
+##   lib/uringop_table.h; KSRC io_uring/opdef.c (audit_skip); N23 (io_uring_setup note).
+## io_uring rules take no arch field (audit.rules(7)).
+##
+## io_uring OPENAT/OPENAT2 by a logged-in human: file access through io_uring bypasses every path rule in 31-42, and auditctl refuses path= and dir= on this list ("path can only be used with exit filter list", tested 3.1.2 to 4.2.1), so the filter is by user. [T1685, T1003.008] src: audit.rules(7); [new]. test: fio --name=t --ioengine=io_uring --size=1M --filename=/tmp/cp-fio (if fio is installed)
+-a always,io_uring -S openat,openat2 -F auid>=1000 -F auid!=unset -F key=cp_uring_open
+## io_uring OPENAT/OPENAT2 by root with no login session other than known users of io_uring (tune with never-lines by exe for MariaDB, QEMU, PostgreSQL). [T1685] src: [new]. test: a liburing program run from a root service
+-a always,io_uring -S openat,openat2 -F auid=unset -F uid=0 -F key=cp_uring_open
+## io_uring renames, unlinks and link creation by anyone (log removal, file replacement). [T1685.006] src: [new]. test: a liburing program unlinking a test file
+-a always,io_uring -S renameat,unlinkat,linkat,symlinkat -F key=cp_uring_fs
+## io_uring CONNECT by any process (a reverse shell or C2 channel that never calls connect(2)). [T1095] src: [new]. test: a liburing program connecting to 127.0.0.1:22
+-a always,io_uring -S connect -F key=cp_uring_connect
