@@ -1499,15 +1499,19 @@ mounts over
 and files mounted over programs in every mount namespace, a loader that no longer names
 .IR /etc/ld.so.preload ,
 blank or cut records in wtmp and btmp, processes that disguise what they run (BPFDoor's names,
-an argv[0] naming another file, the loader run directly), immutable persistence files and user
-processes whose parent is kthreadd.
+an argv[0] naming another file, the loader run directly), sockets hidden inside other network
+namespaces, netfilter hooks whose module isn't listed, programs using io_uring, immutable
+persistence files and user processes whose parent is kthreadd.
 .B deep
 also probes every PID with kill(0) and getpriority against the
 .I /proc
 listing, every TCP and UDP port with bind() against
 .IR /proc/net ,
 and checks the system's tools, core libraries and PAM modules against their packages
-(dpkg \-\-verify, rpm \-V or pacman \-Qkk).
+(dpkg \-\-verify, rpm \-V or pacman \-Qkk), and the files only a package should have put
+there: NSS modules, polkit rules granting without a password, D-Bus system services and
+NetworkManager dispatcher scripts, init= and the grub.d, initramfs-tools and dracut hooks, and
+programs in the program directories, set-user-ID or backdated ones an alert.
 Run as root. Exits 2 when anything is an alert.
 .TP
 .BR modules " [" \-\-all "] [" \-\-json ]

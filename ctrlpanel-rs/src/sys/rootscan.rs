@@ -992,6 +992,8 @@ pub fn quick(ctx: &Ctx) -> Report {
     r.add("Process signs", process_signs(ctx));
     r.add("Loader", hiding::loader(ctx));
     r.add("Login records", hiding::login_records(ctx, crate::util::now_epoch() as i64));
+    r.add("Namespace sockets", crate::sys::footholds::netns_sockets(ctx));
+    r.add("io_uring", crate::sys::footholds::io_uring(ctx));
     r.add("Hidden sockets", hidden_sockets(ctx));
     r.add("Packet filters", packet_filters(ctx));
     r.add("Known files", known_files(ctx));
@@ -1007,6 +1009,7 @@ pub fn quick(ctx: &Ctx) -> Report {
         r.add("Kprobes", hiding::kprobes(ctx));
         r.add("ftrace hooks", ftrace(ctx));
         r.add("Hidden modules", hiding::hidden_modules(ctx));
+        r.add("Netfilter hooks", crate::sys::footholds::nft_hooks(ctx));
         r.add("Kernel taint", taint(ctx, &log));
     }
     r.hits.sort_by_key(|h| h.level);
@@ -1020,6 +1023,14 @@ pub fn deep(ctx: &Ctx) -> Report {
     r.add("Hidden processes", hidden_processes(ctx));
     r.add("Hidden ports", hidden_ports(ctx));
     r.add("Package verification", crate::sys::pkgverify::verify(ctx));
+    use crate::sys::footholds;
+    r.add("NSS modules", footholds::nss(ctx));
+    r.add("polkit", footholds::polkit(ctx));
+    r.add("D-Bus services", footholds::dbus(ctx));
+    if !ctx.in_container {
+        r.add("Boot chain", footholds::boot_chain(ctx));
+    }
+    r.add("Unpackaged programs", footholds::unpackaged(ctx));
     r.hits.sort_by_key(|h| h.level);
     r
 }

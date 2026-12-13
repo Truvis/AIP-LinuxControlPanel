@@ -104,7 +104,7 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | SELinux booleans | Security › Controls › SELinux, `ctrlpanel mac bool` | panel, cli |
 | Troubleshooting resource problems (USE method: errors, saturation, utilization) | Troubleshoot (`!`), `ctrlpanel troubleshoot` | panel, cli |
 | Performance history (sar): what the machine did earlier, day by day; turning recording on, how often, how long | Troubleshoot › History, `ctrlpanel troubleshoot history` | panel, cli |
-| Rootkit detection (hidden processes, sockets, modules, eBPF programs and helpers, ftrace hooks, kprobes, patched loader, mounts in every namespace, masquerading processes, cleared logs and login records, taint resets, trojaned binaries) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
+| Rootkit detection (hidden processes, sockets, modules, eBPF programs and helpers, ftrace hooks, kprobes, patched loader, mounts in every namespace, masquerading processes, cleared logs and login records, taint resets, trojaned binaries, hidden sockets in container namespaces, netfilter hooks, io_uring, NSS, polkit, D-Bus and dispatcher persistence, boot chain, unpackaged and backdated programs) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
 | SELinux file-context rules (semanage fcontext) | Security › Controls › SELinux `F`, `ctrlpanel mac fcontext` | panel, cli |
 | SELinux permissive domains | Security › Controls › SELinux `D`, `ctrlpanel mac permissive` | panel, cli |
 | SELinux policy modules | Security › Controls › SELinux `M`, `ctrlpanel mac module` | panel, cli |

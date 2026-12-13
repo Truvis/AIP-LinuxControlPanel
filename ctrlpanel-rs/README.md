@@ -1055,6 +1055,14 @@ difference. Each check follows a family seen in the wild:
 | Under kthreadd | a user process whose parent is PID 2 | PUMAKIT's commands | Elastic |
 | Hidden processes (deep) | kill(0) and getpriority over every PID vs the /proc listing, threads mapped to their process; Diamorphine's PF_INVISIBLE (0x01000000) named on one found | Diamorphine, PUMAKIT, KoviD | unhide(8); diamorphine.h |
 | Hidden ports (deep) | bind() on every TCP and UDP port vs `/proc/net` | sockets hidden from both | unhide-tcp(8) |
+| Namespace sockets | each other network namespace's `/proc/PID/net` vs `ss` run inside it (nsenter), twice; the first 64 namespaces | a socket hidden inside a container's namespace | proc_pid_net(5) |
+| Netfilter hooks | `nft list hooks`: each hook's function and its `[module]` vs `/proc/modules` | a module off the module list still hooking packets (a magic-packet backdoor) | nft(8); nfnetlink_hook.c (kernel 5.14+) |
+| io_uring | `anon_inode:[io_uring]` descriptors and `iou-sqp-` threads, by program; a review when no package installed the program | system calls that skip syscall hooks (ARMO's Curing) | io_uring.c, sqpoll.c |
+| NSS modules (deep) | the services `nsswitch.conf` names, as `libnss_NAME.so.2`, against the package database | a lookup module loaded by sshd, sudo and login (no public in-the-wild report: a threat-model check) | nsswitch.conf(5); glibc nss_module.c |
+| polkit (deep) | `.rules` returning `polkit.Result.YES` and `.pkla` with `Result*=yes`, in files no package installed (`/etc`, `/run`, `/usr/local/share`, `/usr/share`); a package's own rules are its policy | a grant to anyone without a password | polkit(8), pklocalauthority(8); Elastic (Grand Finale) |
+| D-Bus services, dispatcher (deep) | `system-services/*.service` in the specification's five directories (Exec=, the file) and NetworkManager's `dispatcher.d`, against the package database | a root service started on demand from `/dev/shm`; a script run on every network change | D-Bus specification; Elastic (Grand Finale) |
+| Boot chain (deep) | `init=` and `rdinit=` in `/proc/cmdline` and GRUB's defaults; `grub.d`, initramfs-tools hooks and scripts, dracut modules no package installed | another first program; code run while the initramfs is built or at boot | kernel-parameters.txt, init/main.c; Elastic (Grand Finale: GRUB, dracut) |
+| Unpackaged programs (deep) | regular files in `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` no package installed; statx birth time vs modification time | a dropped tool (review); one backdated with `touch -d`, or set-user-ID (alert) | statx(2); ATT&CK T1070.006 |
 | Packages (deep) | ls, ps, ss, sshd, login, sudo, kmod and 40 more, libc, ld.so, libkeyutils, liblzma and other core libraries, every PAM module, against dpkg --verify, rpm -V or pacman -Qkk | trojaned tools (Skidmap), libraries (Ebury), PAM modules | ATT&CK T1554, T1556.003 |
 
 `S` in the tab runs the deep scan. The quick checks are also Security checks (`rk-*`). A clean
@@ -1523,6 +1531,14 @@ Details that matter:
 | `rk-mount-ns` | No mount hides a process or replaces a program, in any namespace | high | guidance |  |  |  |  |  | ATT&CK T1564.013, T1036.005; proc_pid_mountinfo(5) |
 | `rk-loader` | The dynamic loader isn't patched, and core programs use it | high | guidance |  |  |  |  |  | ATT&CK T1574.006; Intezer and Stormshield (OrBit); elf(5) PT_INTERP |
 | `rk-login-records` | Login records aren't blanked or cut | medium | guidance |  |  |  |  |  | ATT&CK T1070.002, T1070.006; utmp(5); glibc bits/utmp.h |
+| `rk-netns-sockets` | Every network namespace's /proc/net agrees with netlink | high | guidance |  |  |  |  |  | ATT&CK T1014; proc(5) /proc/PID/net; nsenter(1) |
+| `rk-nf-hooks` | Every netfilter hook belongs to a listed module | high | guidance |  |  |  |  |  | ATT&CK T1014, T1205; nft(8) list hooks |
+| `rk-io-uring` | Programs using io_uring are packaged ones | low | guidance |  |  |  |  |  | ARMO (Curing, 2025); io_uring(7) |
+| `rk-nss` | Every NSS module is a package's | high | guidance |  |  |  |  |  | ATT&CK T1556; nsswitch.conf(5); glibc nss/nss_module.c; no public in-the-wild report: a threat-model check |
+| `rk-polkit` | No polkit rule lets anyone act as root without a password | high | guidance |  |  |  |  |  | ATT&CK T1548; polkit(8); pklocalauthority(8); Elastic Security Labs, The Grand Finale on Linux Persistence |
+| `rk-dbus` | Every D-Bus system service and NetworkManager dispatcher script is a package's | medium | guidance |  |  |  |  |  | ATT&CK T1543, T1546; D-Bus specification (system services); Elastic Security Labs, The Grand Finale on Linux Persistence |
+| `rk-boot-chain` | The kernel starts the usual first program; boot hooks are packages' | high | guidance |  |  |  |  |  | ATT&CK T1542, T1037; kernel-parameters.txt (init=, rdinit=); init/main.c; Elastic Security Labs, The Grand Finale on Linux Persistence (GRUB, dracut) |
+| `rk-unpackaged` | Every program in the system's directories is a package's | medium | guidance |  |  |  |  |  | ATT&CK T1036.005, T1070.006, T1548.001; statx(2) |
 | `rk-masquerade` | No process disguises what it runs | high | guidance |  |  |  |  |  | ATT&CK T1036.004, T1036.005, T1620, T1564.001; Sandfly Security (BPFDoor); Elastic Security Labs |
 | `rk-immutable` | Persistence files aren't locked with chattr | low | guidance |  |  |  |  |  | ATT&CK T1222.002; chattr(1) |
 | `auth-pam-stack` | PAM loads only packaged modules and never lets anyone in | high | guidance |  |  |  |  |  | ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury) |

@@ -125,6 +125,9 @@ pub mod rootscan;
 // More rootkit cross-views: the kernel log, taint resets, eBPF helpers, kprobes, hidden
 // modules, mount namespaces, the loader, login records.
 pub mod hiding;
+// The third set: sockets in every network namespace, netfilter hooks, io_uring, NSS, polkit,
+// D-Bus, the boot chain, unpackaged programs.
+pub mod footholds;
 // Everything that starts automatically, and how to change it.
 pub mod startup;
 // Block devices, mounts and disk usage.

@@ -27,7 +27,7 @@ echo "kernel $(uname -r), $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 
 section "a clean system: no alert"
 scan
-check "the quick scan ran every check" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 18, d['ran']"
+check "the quick scan ran every check" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 21, d['ran']"
 if [ "$(alerts)" = "" ]; then ok "no alert"; else bad "alerts on a clean system:"; alerts; fi
 check "exit 0" test "$(cat $O/scan.rc)" = 0
 
@@ -83,15 +83,15 @@ check "both gone after removing them" sh -c "! grep -q 'certbot.h\|cprk-test' $O
 
 section "the Security checks"
 $CP audit --json > $O/audit.json 2>/dev/null
-check "the 16 rk-* checks ran, none failing" python3 -c "
+check "the 24 rk-* checks ran, none failing" python3 -c "
 import json
 rk = [r for r in json.load(open('$O/audit.json'))['checks'] if r['id'].startswith('rk-')]
-assert len(rk) == 16, [r['id'] for r in rk]
+assert len(rk) == 24, [r['id'] for r in rk]
 assert not [r for r in rk if r['status'] == 'fail'], rk"
 
 section "deep: every PID and port, the packages"
 start=$(date +%s); scan deep; took=$(( $(date +%s) - start ))
-check "ran the deep checks too ($took s)" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 21"
+check "ran the deep checks too ($took s)" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 26"
 if [ "$(alerts)" = "" ]; then ok "no alert on the clean system, threads and ephemeral ports included"; else bad "alerts:"; alerts; fi
 python3 -c "import json; d=json.load(open('$O/scan.json')); [print('  ', r['check'] + ':', r['summary']) for r in d['ran'] if r['check'] in ('Hidden processes', 'Hidden ports', 'Package verification')]"
 
