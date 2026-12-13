@@ -26,6 +26,14 @@ metric() { J "$1" | python3 -c "import json,sys; d=json.load(sys.stdin); print(n
 rows() { J "$1" 0 | python3 -c "import json,sys; d=json.load(sys.stdin); print('\n'.join(r['key'] + ' ' + ' '.join(r['cells']) for l in d['lists'] if l['id']=='$2' for r in l['rows']))"; }
 act() { $CP apps act "$@" --yes > $O/act.txt 2>&1; }
 EXIM=$(command -v exim4 || command -v exim)
+# the servers' own tools, each with a deadline: a busy daemon (Debian's cupsd stopping a printer
+# whose backend failed) fails a check instead of hanging the run
+for t in lpstat smbstatus varnishadm varnishstat rabbitmqctl; do eval "T_$t=\$(command -v $t)"; done
+lpstat() { timeout 30 "$T_lpstat" "$@"; }
+smbstatus() { timeout 30 "$T_smbstatus" "$@"; }
+varnishadm() { timeout 30 "$T_varnishadm" "$@"; }
+varnishstat() { timeout 30 "$T_varnishstat" "$@"; }
+rabbitmqctl() { timeout 60 "$T_rabbitmqctl" "$@"; }
 
 section "every app reads, without a password"
 for a in exim samba varnish rabbitmq cups php-fpm; do

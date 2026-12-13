@@ -215,11 +215,13 @@ purges lab.jobs with X, previews freezing an Exim message (cancelled), holds a C
 | Lab | Servers | e2e-appstats2.sh | appstats2_ui.py |
 |---|---|---|---|
 | Ubuntu 24.04 | Exim 4.97, Samba 4.19, Varnish 7.1, RabbitMQ 3.12, CUPS 2.4.7, PHP-FPM 8.3 | 69 passed | 17 passed |
-| Debian 12 | DEBIAN_RESULTS | | |
+| Debian 12 | Exim 4.96, Samba 4.17, Varnish 7.1, RabbitMQ 3.10, CUPS 2.4.2, PHP-FPM 8.2 | 69 passed | 17 passed |
 
 The second lab turned up: the lab's traffic sent mail with `mail`, which isn't installed (now
 `sendmail -t`); a kicked smbclient waits out its sleep before reconnecting, so each Samba action
-now waits for a live connection first.
+now waits for a live connection first. On Debian, cupsd stops a printer whose backend fails and
+was slow to answer while doing it, so the test's own `lpstat` hung without a deadline; the script
+now runs the servers' tools under `timeout` (the panel's own calls already have one).
 
 What the labs turned up, now handled: the containers' cgroups have no memory or io controller
 (memory and I/O come from the processes then); Postfix bounces mail to an `.invalid` domain at
