@@ -39,9 +39,25 @@ DISTROS = {
 # in this order: the firewall last, after the suites that read it as shipped
 COMMON = ["e2e.sh", "e2e-hooks.sh", "e2e-preload.sh", "e2e-checks.sh", "e2e-persist.sh",
           "e2e-report.sh", "e2e-apps.sh", "e2e-manage.sh", "e2e-perfhist.sh", "e2e-autofs.sh",
-          "e2e-interrupt.py", "e2e-startup.sh", "e2e-fw.sh"]
-EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch": ["e2e-arch.sh"], "deb": []}
+          "e2e-interrupt.py", "e2e-startup.sh", "e2e-sshkeys.sh", "sshkeys_ui.py", "settings_ui.py",
+          "e2e-backups.sh", "e2e-flatpak.sh", "e2e-autostart.py", "e2e-upgrades.sh",
+          "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh"]
+EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch": ["e2e-arch.sh"],
+         "deb": ["upgrades_ui.py"]}
 SKIP = {("arch", "e2e-autofs.sh"): "autofs is only in the AUR"}
+# a suite whose tool isn't packaged for the distribution (sweep-boot.sh's extras) is skipped,
+# saying so, rather than failed
+NEEDS = {"e2e-backups.sh": "restic", "e2e-flatpak.sh": "flatpak", "upgrades_ui.py": "apt-get"}
+# what a suite takes after the binary, by family
+ARGS = {("deb", "e2e-fwrules.sh"): ["ufw"], ("arch", "e2e-fwrules.sh"): ["ufw"],
+        ("rpm", "e2e-fwrules.sh"): ["firewalld"]}
+# run in the container before the suite: e2e-autostart.py runs the panel from where an
+# administrator installs it; e2e-fw-edit.sh edits the rules of the firewall in charge
+PRE = {"e2e-autostart.py": "install -m 755 /work/ctrlpanel /usr/local/bin/ctrlpanel",
+       "e2e-fw-edit.sh": "if command -v ufw >/dev/null; then ufw allow 22/tcp >/dev/null && ufw --force enable >/dev/null; "
+                         "else systemctl start firewalld; fi"}
+POST = {"e2e-autostart.py": "rm -f /usr/local/bin/ctrlpanel",
+        "e2e-fw-edit.sh": "if command -v ufw >/dev/null; then ufw --force disable >/dev/null; else systemctl stop firewalld; fi"}
 TIMEOUT = 1800
 COUNTS = [re.compile(r"(\d+) passed, (\d+) failed"), re.compile(r"passed (\d+), failed (\d+)")]
 
@@ -154,20 +170,40 @@ def run_distro(name, binary, out, results, lock):
         if (fam, suite) in SKIP:
             res["suites"][suite] = {"skipped": SKIP[(fam, suite)]}
             continue
-        if suite == "e2e-interrupt.py" and not py38:
+        with open(os.path.join(work, suite)) as f:
+            body = f.read()
+        if suite.endswith(".py") and "pyte" in body and not py38:
             res["suites"][suite] = {"skipped": "pyte needs Python 3.8"}
             continue
-        with open(os.path.join(work, suite)) as f:
-            runner = "python3" if suite.endswith(".py") else ("bash" if "bash" in f.readline() else "sh")
+        need = NEEDS.get(suite)
+        if need and sh(["docker", "exec", c, "sh", "-c", f"command -v {need}"], timeout=60).returncode:
+            res["suites"][suite] = {"skipped": f"{need} isn't packaged here"}
+            continue
+        runner = "python3" if suite.endswith(".py") else ("bash" if "bash" in body.split("\n", 1)[0] else "sh")
+        if suite in PRE:
+            sh(["docker", "exec", c, "sh", "-c", PRE[suite]], timeout=300)
         t1 = time.time()
+        # the Python suites find pyte in /work/pylib where the distribution has none
+        env = ["--setenv=PYTHONPATH=/work/pylib"] if suite.endswith(".py") else []
+        cmd = inside(c)
+        cmd = cmd[:-1] + env + ["--"]
         try:
-            r = sh([*inside(c), runner, f"/work/{suite}", "/work/ctrlpanel"], timeout=TIMEOUT)
+            r = sh([*cmd, runner, f"/work/{suite}", "/work/ctrlpanel", *ARGS.get((fam, suite), [])], timeout=TIMEOUT)
             text, rc = r.stdout + r.stderr, r.returncode
         except subprocess.TimeoutExpired as e:
             text, rc = (e.stdout or b"").decode(errors="replace") + "\nTIMEOUT", -1
+        if suite in POST:
+            sh(["docker", "exec", c, "sh", "-c", POST[suite]], timeout=300)
         with open(os.path.join(logs, suite + ".log"), "w") as f:
             f.write(text)
         n = counts(text)
+        # a suite with nothing to test here says why and exits 0 without counts (upgrades_ui.py
+        # with no update pending)
+        if n is None and rc == 0 and text.strip() and len(text.strip().splitlines()) <= 3:
+            with lock:
+                res["suites"][suite] = {"skipped": text.strip().splitlines()[-1][:120]}
+                results[name] = res
+            continue
         fails = [l.strip() for l in text.splitlines() if re.match(r"\s*(FAIL|not ok|BAD)\b", l)]
         with lock:
             res["suites"][suite] = {"passed": n[0] if n else None, "failed": n[1] if n else None,

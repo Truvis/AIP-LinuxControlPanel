@@ -43,7 +43,13 @@ def groups(fam):
         "kernel": ("", "", [(f"sh /work/e2e-modules.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-modules.sh {B} 2", 600),
                             ("python3 /work/modules_ui.py", 900), (f"sh /work/e2e-troubleshoot.sh {B}", 1500),
                             (f"python3 /work/troubleshoot_ui.py {B}", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
-                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 900)]),
+                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 900),
+                            # these two plant inert stand-ins (and take them away): after the checks
+                            # that expect a clean system
+                            (f"sh /work/e2e-rootkit-views.sh {B} /work/rk", 1800),
+                            (f"sh /work/e2e-rootkit-footholds.sh {B} /work/rk", 1800)]),
+        # not the RHEL family's kernels: they have no btrfs
+        "btrfs": ("4x1G", "", [(f"sh /work/e2e-btrfs.sh {B}", 2400), (f"python3 /work/btrfs_ui.py {B}", 900)]),
         # QEMU's SATA and NVMe drives answer SMART; its SCSI disk doesn't
         "smart": ("3x1G:sata,nvme,scsi", "", [(f"sh /work/e2e-smart.sh {B}", 900), (f"python3 /work/diskhealth_ui.py {B}", 900)]),
         "temps": ("", os.environ.get("ACPI_THERMAL", ""), [(f"sh /work/e2e-temps.sh {B}", 900), ("python3 /work/temps_ui.py", 600)]),
@@ -55,7 +61,9 @@ def groups(fam):
         "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200)]),
         # AIDE builds and checks its database: well over an hour under emulation (TCG)
         "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 7200),
-                              (f"python3 /work/controls_ui.py {B}", 900)]),
+                              (f"python3 /work/controls_ui.py {B}", 900),
+                              # installs auditd itself where the controls left it out
+                              (f"bash /work/e2e-auditd-rules.sh {B} /work/audit-triggers.sh", 2400)]),
     }
 
 

@@ -19,6 +19,10 @@ rpm="systemd dbus openssh-server openssh-clients sudo cronie nginx haproxy firew
      which tar less"
 arch="systemd systemd-sysvcompat openssh sudo cronie nginx haproxy ufw python python-pyte procps-ng
       iproute2 kmod libcap sysstat diffutils gnupg pacman-contrib arch-audit util-linux less"
+# what only some suites use, where the distribution packages it (restic and borgmatic aren't in
+# the RHEL family without EPEL): each on its own, a missing one noted as MISSING
+extra="restic borgmatic rsnapshot flatpak ostree zsh fish"
+[ "$fam" = rpm ] && extra="$extra rpm-build createrepo_c"
 # a TLS-intercepting proxy in front of the mirrors: its CA (EXTRA_CA in sweep.py) trusted first
 ca() {
     [ -s /work/extra-ca.crt ] || return 0
@@ -38,14 +42,17 @@ ca() {
         # every package at once, or else one at a time so one missing name costs only itself
         apt-get install -y --no-install-recommends $deb python3-pyte ||
             for p in $deb python3-pyte; do apt-get install -y --no-install-recommends "$p" || echo "MISSING $p"; done
+        for p in $extra; do apt-get install -y --no-install-recommends "$p" || echo "MISSING $p"; done
         ;;
     rpm)
         dnf -y install --setopt=install_weak_deps=False $rpm ||
             for p in $rpm; do dnf -y install --setopt=install_weak_deps=False "$p" || echo "MISSING $p"; done
+        for p in $extra; do dnf -y install --setopt=install_weak_deps=False "$p" || echo "MISSING $p"; done
         ;;
     arch)
         pacman -Syu --noconfirm --needed $arch ||
             for p in $arch; do pacman -S --noconfirm --needed "$p" || echo "MISSING $p"; done
+        for p in $extra; do pacman -S --noconfirm --needed "$p" || echo "MISSING $p"; done
         ;;
     esac
     [ "$fam" = deb ] && ca
