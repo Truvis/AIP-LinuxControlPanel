@@ -264,7 +264,7 @@ good, caution and bad stay apart for protanopia, deuteranopia and tritanopia (a 
 each with Machado, Oliveira and Fernandes's 2009 model). Terminal uses the terminal's own
 sixteen colours, so the panel follows its scheme and works where 24-bit colour doesn't.
 
-**Reports.** `ctrlpanel report` (or Report in the header) writes a Markdown snapshot of the
+**Reports.** `ctrlpanel report` (or Settings › Report in the panel) writes a Markdown snapshot of the
 machine for an audit trail, a ticket or a change review. The header identifies the machine as an
 asset inventory would (addresses and MACs, hardware) and stamps the time with its zone and
 whether the clock is synchronized. The summary leads with what to fix first: the high-severity
@@ -998,7 +998,8 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `Enter` (or double-click a row) | details, with a button for each of the row's actions |
 | `e` where offered | edit the file in the panel's editor (Ctrl-S saves to a preview, F2 opens `$EDITOR`, Esc closes) |
 | `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
-| `,` (or click Settings) | Settings: colour theme, animations, the section to open at (saved in `~/.config/ctrlpanel/config`) |
+| `,` (or click Settings in the sidebar) | the Settings section: Settings (colour theme, animations, the section to open at, opening on SSH logins, system profiles, recommended tools; saved in `~/.config/ctrlpanel/config`), Report (write any report, open the ones written before) and About |
+| a click on a header meter | CPU, memory and swap open Processes, load opens Troubleshoot › Right now, disk opens Processes › Disk I/O, network opens Network › Traffic, temperature opens the Dashboard |
 | `F12` (or click F12 terminal) | the terminal panel: a shell in the lower part of the window; F12 hides it, `Ctrl-]` gives the keys back to the panel, Shift-PgUp/PgDn scroll. It runs outside the change engine (no preview, no roll back), opening it is logged to the journal, and it is off in `--dry-run` |
 | `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
@@ -1043,7 +1044,7 @@ than about version 240, some views have less detail.
 
 ### Tests
 
-- `cargo test`: 544 unit tests (542 run by default; `sys::modules::real_tree` needs
+- `cargo test`: 546 unit tests (544 run by default; `sys::modules::real_tree` needs
   `CTRLPANEL_KROOT` pointing at a real module tree, and `sys::repocat::tests::vendor_urls` lists
   the vendors' URLs for `repo_urls.py`). Whole plans run inside a temporary root directory with
   scripted command output, so apply and rollback are tested without touching the build machine.
@@ -1133,8 +1134,8 @@ The short version; the full list is in
 | **Issues and requests** | <https://github.com/Truvis/AIP-LinuxControlPanel/issues> |
 | **Full reference** | [`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md) |
 
-In the panel, press `A` or click **About** in the header for the About box (version, copyright,
-website, contact and GitHub). `ctrlpanel --help` ends with the same details, and `man ctrlpanel`
+In the panel, press `A` or click the mark at the top left for Settings › About (version,
+copyright, website, contact, GitHub, and where the panel keeps what it writes). `ctrlpanel --help` ends with the same details, and `man ctrlpanel`
 has them under AUTHORS, REPORTING BUGS and COPYRIGHT.
 
 ### Copyright and license

@@ -284,7 +284,7 @@ for _ in range(8):
 shot("30-app")
 
 # Settings (,), the help (?), and the Day theme on the dashboard
-key("1", 2); key(",", 1.5); shot("31-settings")
+key("1", 2); key(",", 1.5); key("\r", 1.5); shot("31-settings")
 key(ESC, 0.6)
 key("?", 1); shot("25-help")
 key(ESC, 0.5)

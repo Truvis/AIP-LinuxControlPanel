@@ -23,6 +23,8 @@ mod app;
 mod cleanup;
 // The ctrlpanel mark, drawn with half-block characters (assets/logo.svg in vectors).
 mod logo;
+// The live meters in the header: CPU, memory, load, disk and network rates, temperature.
+mod meters;
 // Markdown reports: the full snapshot and each section on its own.
 mod report;
 // System profiles: areas of the configuration exported to a file, and loaded as one change.

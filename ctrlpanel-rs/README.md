@@ -430,9 +430,9 @@ lists every action for it) and a double click (or Enter) opens it: its details
 in a popup with a button for each of its actions, Edit among them (a row with nothing of its own
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
 inset from the edges and a row of padded buttons. `R`
-refreshes, `?` shows help, `A` (or a click on About, or on the mark at the header's left) shows
-the About box (with the mark drawn in half-block characters in the theme's colours, when the
-window is tall enough), `q`
+refreshes, `?` shows help, `A` (or a click on the mark at the header's left) shows Settings ›
+About (with the mark drawn in half-block characters in the theme's colours, when the window is
+tall enough, and where the panel keeps its settings, changes, reports and profiles), `q`
 quits. `W` shows every table column at the width of its longest value, nothing cut short (`→` brings in
 the columns past the edge), and again fits them to the screen; remembered. A file the status line names (a report just saved) opens with a click, a Markdown
 file formatted; a click elsewhere on the line copies the message. `T` switches the colour theme, one of thirty (Night, Day, High contrast, Amber, Forest, Ocean, Rose,
@@ -443,12 +443,25 @@ terminal's own colours; remembered; every RGB one is held to WCAG contrast by a 
 colour-safe ones to simulated colour blindness). In Settings the theme is a drop-down list (a click, space or Alt+Down opens it; ↑ ↓,
 a letter, Enter, Esc), as is every choice with more than six options. In Settings the theme can be
 "Auto (time of day)": a day theme and a night theme with the times each starts (`T` turns Auto off).
-`,` (or a click on Settings in the header) opens Settings: the colour theme, animations on or
-off, and the section the panel opens at, saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
+`,` (or a click on Settings at the foot of the sidebar) opens the Settings section, with three
+tabs. Settings lists each setting and its value; Enter on one opens the form at that setting: the
+colour theme, animations on or off, the section the panel opens at, opening the panel on SSH
+logins, exporting or loading a system profile, and installing the recommended tools. Report lists
+every report (the full one and each section, with what it covers) and the reports written before,
+newest first: Enter on a report opens its form, Enter on a written one opens it formatted. About
+is the About page. The settings are saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
 `~/.config/ctrlpanel/config`; as root, always root's own `~/.config/ctrlpanel/config`, never a
 home kept from the user by sudo or su; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
 section has its own colour (its sidebar key, tabs, pane titles and table headers), and the
 latest message sits in a bordered status box in its level's colour (thick while it is new).
+The header's bottom row holds live meters, sampled once a second from the same sources as the
+Dashboard: CPU and memory with a small bar each, swap (when there is any), the one-minute load
+against the CPUs, disk reads and writes per second (the bottom layer of disks only, so LVM, LUKS
+and RAID don't count the same bytes twice), network bytes in and out per second (network cards
+only, so a bridge or a bond doesn't either) and the hottest sensor. Each turns yellow from 75%
+and red from 90% (the load against the CPUs; a sensor by its own limits), and a click opens where
+it is broken down: Processes, Troubleshoot › Right now, Processes › Disk I/O, Network › Traffic,
+the Dashboard. Short of room the bars go first, then the meters at the right end.
 `F12` (or F12 terminal in the key bar) flips up a terminal panel in the lower part of the window:
 a shell (`$SHELL`, else `/bin/sh`) as the user the panel runs as, so you can work without leaving
 the panel. `F12` hides it and the shell keeps running; while it has focus every key goes to the
@@ -2148,5 +2161,5 @@ LICENSE                MIT
 
 AIP Linux Control Panel (ctrlpanel). Copyright (c) 2026 TRUValue Information Security, MIT
 License (see [LICENSE](LICENSE)). Website: https://truv.is ; contact: truvis.thornton@truv.is ;
-GitHub: https://github.com/Truvis/AIP-LinuxControlPanel . The panel's About box (`A`, or a click
-on About in the header), `ctrlpanel --help` and `man ctrlpanel` carry the same.
+GitHub: https://github.com/Truvis/AIP-LinuxControlPanel . The panel's Settings › About (`A`, or a
+click on the mark at the top left), `ctrlpanel --help` and `man ctrlpanel` carry the same.

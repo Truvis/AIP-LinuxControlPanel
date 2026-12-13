@@ -426,14 +426,10 @@ pub enum Hit {
     Header(usize, usize),
     /// Start typing in the filter box.
     Filter,
-    /// Open the About box.
+    /// Open Settings › About (the mark at the top left).
     About,
     /// The header's read-only label (not root): offers a restart with sudo.
     ReadOnly,
-    /// The header's Settings label.
-    Settings,
-    /// The header's Report button: save a Markdown report.
-    Report,
     /// A file named in the status line: open it (Markdown formatted).
     File(String),
     /// The status line elsewhere: copy the message.

@@ -99,9 +99,9 @@ password's age and its last login (from lastlog or lastlog2 and the login histor
 unused for 45 days as dormant, and lists who can act as root through sudo or a root-equivalent
 group. The packages section says how fresh the package lists are, the last change, whether a
 reboot is owed and every pending update (with its advisory where dnf names one). In the panel,
-Report in the header saves one to
+Settings \(fc Report saves one to
 .I /var/lib/ctrlpanel/reports
-(mode 0600). Reports only read.
+(mode 0600) and lists the ones there. Reports only read.
 .TP
 .BI "report process " PID
 Everything about one process, for an incident ticket or a case folder, as Markdown on standard
@@ -1667,7 +1667,7 @@ refreshes,
 .B ?
 shows the keys of the section,
 .B A
-(or a click on About in the header) shows the About box,
+(or a click on the mark at the top left) shows Settings \(fc About,
 .B q
 or Ctrl\-C quits.
 Sections with several tabs step through them with the Left and Right arrows
@@ -1708,9 +1708,15 @@ opening it is logged to the journal with the tag
 .BR ctrlpanel ,
 and it is off with
 .BR \-\-dry\-run .
+The header's bottom row holds live meters, sampled once a second: CPU, memory, swap, the
+one-minute load against the CPUs, disk and network bytes per second, and the hottest sensor;
+a click on one opens Processes, Troubleshoot, Processes \(fc Disk I/O, Network \(fc Traffic or
+the Dashboard.
 .B ,
-(or a click on Settings in the header) opens Settings: the colour theme, animations, and the
-section to open at, kept in
+(or a click on Settings in the sidebar) opens the Settings section: its Settings tab lists each
+setting (Enter opens the form at it: the colour theme, animations, the section to open at,
+opening on SSH logins, system profiles, recommended tools), its Report tab writes any report
+and opens the ones written before, and its About tab shows About. The settings are kept in
 .I $XDG_CONFIG_HOME/ctrlpanel/config
 (else
 .IR ~/.config/ctrlpanel/config ;
