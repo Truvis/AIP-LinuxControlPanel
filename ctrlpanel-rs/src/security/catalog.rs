@@ -880,10 +880,42 @@ pub fn all() -> Vec<Check> {
             Custom { detect: rk_files_detect, fix: None },
             "Looks for the paths public reports tie to Reptile, Symbiote, BPFDoor, Syslogk, Mélofée, PUMAKIT, LinkPro, Skidmap and Diamorphine, and compares each system directory's link count with the subdirectories its listing shows: a filldir hook hides names from listings, not from the count.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1564.001; the vendors' reports cited in sys::rootscan")),
-        Check::new("rk-taint", "No module was forced into the kernel, none left only a taint message", C::Integrity, Medium,
+        Check::new("rk-taint", "No module was forced into the kernel, none left only a taint message, no taint cleared", C::Integrity, Medium,
             Custom { detect: rk_taint_detect, fix: None },
-            "A force-loaded module (taint F) skipped its version and signature checks. A module named in the kernel's taint messages that is no longer loaded was removed, or is hiding from both module lists.")
-            .refs(r("", "", "", "", "", "").also("ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c")),
+            "A force-loaded module (taint F) skipped its version and signature checks. A module named in the kernel's taint messages that is no longer loaded was removed, or is hiding from both module lists. A taint letter the kernel log printed and /proc/sys/kernel/tainted lacks was cleared by kernel code: writing the file can only add bits.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c; proc_taint() (kernel/sysctl.c, kernel/panic.c from 6.17); Singularity reset_tainted.c")),
+        Check::new("rk-kernel-log", "The kernel log hasn't been cleared since boot", C::Integrity, Medium,
+            Custom { detect: rk_kernel_log_detect, fix: None },
+            "dmesg -C moves where dmesg starts reading; the records stay in the ring buffer, and /dev/kmsg read from its start still has them. A log cleared after a module tainted the kernel is an installer covering its tracks.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1070.002; kernel/printk/printk.c (devkmsg_open, SEEK_DATA); util-linux dmesg")),
+        Check::new("rk-ebpf-helpers", "No eBPF program can write into a process's memory", C::Integrity, High,
+            Custom { detect: rk_ebpf_helpers_detect, fix: None },
+            "Reads each loaded eBPF program's instructions and names the helpers it calls: bpf_probe_write_user lets it rewrite what programs read (TripleCross, ebpfkit, boopkit); bpf_override_return and bpf_send_signal block and kill, which enforcing security agents use too. Kernels from 6.14 no longer log a warning for the first.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; kernel/bpf/syscall.c bpf_insn_prepare_dump(); Datadog Security Labs (eBPF rootkit detection primitives); kernel commit b28573ebfabe")),
+        Check::new("rk-kprobes", "No kprobe watches a system call or listing function", C::Integrity, Medium,
+            Custom { detect: rk_kprobes_detect, fix: None },
+            "Lists the kprobes on system calls, directory listing and /proc functions, and on kallsyms_lookup_name, which modules probe to find unexported functions since kernel 5.7. Tracers and security agents put kprobes on these too: each is for review.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; kernel/kprobes.c; Documentation/trace/kprobes.rst")),
+        Check::new("rk-hidden-modules", "Every module with code in the kernel is in the module list", C::Integrity, High,
+            Custom { detect: rk_hidden_modules_detect, fix: None },
+            "ftrace names the module each traceable function belongs to by the kernel's module tree; lsmod and /proc/modules walk the module list. A module that unlinked itself from the list (Diamorphine, Reptile) still shows in ftrace's.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; kernel/trace/ftrace.c; kernel/module/tree_lookup.c")),
+        Check::new("rk-mount-ns", "No mount hides a process or replaces a program, in any namespace", C::Integrity, High,
+            Custom { detect: rk_mount_ns_detect, fix: None },
+            "Reads the mounts of every mount namespace: a mount over /proc/PID hides that process there, and a file mounted over ps, ss or a library replaces it while its package's file stays intact.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1564.013, T1036.005; proc_pid_mountinfo(5)")),
+        Check::new("rk-loader", "The dynamic loader isn't patched, and core programs use it", C::Integrity, High,
+            Custom { detect: rk_loader_detect, fix: None },
+            "OrBit patches glibc's loader so it reads its preload list from the attacker's file instead of /etc/ld.so.preload, where no preload check looks. Also checks that the shell and the tools an investigator runs start with the same loader.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1574.006; Intezer and Stormshield (OrBit); elf(5) PT_INTERP")),
+        Check::new("rk-login-records", "Login records aren't blanked or cut", C::Integrity, Medium,
+            Custom { detect: rk_login_records_detect, fix: None },
+            "wtmp and btmp are written a whole 384-byte record at a time: a blank record between real ones, a file that isn't whole records, or a login dated in the future is a log cleaner's or forger's work (or a wrong clock).")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1070.002, T1070.006; utmp(5); glibc bits/utmp.h")),
+        Check::new("rk-masquerade", "No process disguises what it runs", C::Integrity, High,
+            Custom { detect: rk_masquerade_detect, fix: None },
+            "A process named like a kernel thread, one of BPFDoor's ten disguises, an argv[0] that names another file than the one running, a program run from memory, a temporary or dotted directory or a deleted file, or started through the loader directly.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1036.004, T1036.005, T1620, T1564.001; Sandfly Security (BPFDoor); Elastic Security Labs")),
         Check::new("rk-immutable", "Persistence files aren't locked with chattr", C::Integrity, Low,
             Custom { detect: rk_immutable_detect, fix: None },
             "An immutable or append-only cron job, key file or startup script can't be changed or removed, by root either, until the flag is cleared: miners and TeamTNT lock their persistence this way.")

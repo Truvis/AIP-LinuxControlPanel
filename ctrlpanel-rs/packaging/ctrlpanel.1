@@ -1483,12 +1483,24 @@ Mounts over
 sockets netlink reports and
 .I /proc/net
 doesn't, packet-socket filters (BPFDoor's constants), eBPF programs missing from the kernel's
-list but held by a process, LinkPro's map names, the kernel's bpf_probe_write_user warning,
-ftrace callbacks that can redirect system call, directory or
+list but held by a process or opened by ID, LinkPro's map names, the kernel's
+bpf_probe_write_user warning (kernels up to 6.13) and each program's calls to
+bpf_probe_write_user, bpf_override_return and bpf_send_signal, kprobes on sensitive
+functions, ftrace callbacks that can redirect system call, directory or
 .I /proc
-functions, files named in public reports on Linux rootkits, directories whose link count says
-their listing hides an entry, kernel taint, immutable persistence files and user processes
-whose parent is kthreadd.
+functions, modules with code in ftrace's function list that
+.I /proc/modules
+doesn't list, files named in public reports on Linux rootkits, directories whose link count says
+their listing hides an entry, kernel taint and taint letters the log printed that the kernel no
+longer has, the kernel log cleared since boot (read from
+.IR /dev/kmsg ),
+mounts over
+.IR /proc/ PID
+and files mounted over programs in every mount namespace, a loader that no longer names
+.IR /etc/ld.so.preload ,
+blank or cut records in wtmp and btmp, processes that disguise what they run (BPFDoor's names,
+an argv[0] naming another file, the loader run directly), immutable persistence files and user
+processes whose parent is kthreadd.
 .B deep
 also probes every PID with kill(0) and getpriority against the
 .I /proc

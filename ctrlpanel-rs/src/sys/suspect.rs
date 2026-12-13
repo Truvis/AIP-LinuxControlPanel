@@ -57,6 +57,40 @@ pub fn raw_ok(comm: &str) -> bool {
     RAW_OK.iter().any(|n| comm.starts_with(n))
 }
 
+/// BPFDoor's disguises: the command line it gives itself, one of ten at random (Sandfly
+/// Security's analysis), and Elastic's YARA rule's tty6 variant.
+pub const BPFDOOR_NAMES: [&str; 11] = [
+    "/sbin/udevd -d",
+    "/sbin/mingetty /dev/tty7",
+    "/sbin/mingetty /dev/tty6",
+    "/usr/sbin/console-kit-daemon --no-daemon",
+    "hald-addon-acpi: listening on acpi kernel interface /proc/acpi/event",
+    "dbus-daemon --system",
+    "hald-runner",
+    "pickup -l -t fifo -u",
+    "avahi-daemon: chroot helper",
+    "/sbin/auditd -n",
+    "/usr/lib/systemd/systemd-journald",
+];
+
+/// The program a command line names: its first word's last path part, without a trailing ":".
+fn named_program(cmd: &str) -> &str {
+    let w = cmd.split_whitespace().next().unwrap_or("");
+    w.rsplit('/').next().unwrap_or(w).trim_end_matches(':')
+}
+
+/// Whether a file name is glibc's dynamic loader (ld-linux-x86-64.so.2, ld-linux-aarch64.so.1,
+/// ld-linux.so.2, ld64.so.2, ld.so).
+fn is_loader(name: &str) -> bool {
+    name.starts_with("ld-linux") || name.starts_with("ld64.so") || name == "ld.so"
+}
+
+/// Whether a path has a component made of dots and spaces only, past "." and "..": "...",
+/// ". ", " ": directories named to be overlooked in a listing.
+fn dotty(path: &str) -> bool {
+    path.split('/').any(|c| !c.is_empty() && c != "." && c != ".." && c.chars().all(|ch| ch == '.' || ch == ' '))
+}
+
 /// The directories a program shouldn't run from.
 const TEMP: [&str; 4] = ["/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/"];
 
@@ -136,8 +170,8 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
     }
     // 2. where its program is
     let mut exe_bad = false;
-    if let Ok(t) = std::fs::read_link(root.p(&format!("/proc/{pid}/exe"))) {
-        let exe = t.to_string_lossy().to_string();
+    let exe_link = std::fs::read_link(root.p(&format!("/proc/{pid}/exe"))).ok().map(|t| t.to_string_lossy().to_string());
+    if let Some(exe) = exe_link.clone() {
         let path = exe.trim_end_matches(" (deleted)");
         if exe.starts_with("/memfd:") {
             if !exe.contains("runc_cloned") {
@@ -147,6 +181,9 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
         } else if TEMP.iter().any(|d| path.starts_with(d)) {
             exe_bad = true;
             v.push(Sign { level: Level::Alert, attack: "", what: format!("its program runs from a temporary directory ({path})") });
+        } else if dotty(path) {
+            exe_bad = true;
+            v.push(Sign { level: Level::Alert, attack: "T1564.001", what: format!("its program is in a directory named with dots and spaces only ({path}): a name made to be overlooked") });
         } else if exe.ends_with(" (deleted)") {
             if root.exists(path) {
                 v.push(Sign { level: Level::Info, attack: "", what: format!("{path} was replaced on disk after it started (an upgrade): it runs the old version until restarted") });
@@ -156,7 +193,32 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
             }
         }
     }
-    // 3. packet and raw sockets
+    // 3. what it says it is against what it runs: BPFDoor's disguises, argv[0] naming another
+    // file than the running one, and a program started through the loader directly
+    if let Some(exe) = &exe_link {
+        let path = exe.trim_end_matches(" (deleted)");
+        let base = path.rsplit('/').next().unwrap_or(path);
+        let args: Vec<String> = cmdline.split(|&c| c == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        if BPFDOOR_NAMES.contains(&cmd.as_str()) && named_program(&cmd) != base {
+            v.push(Sign { level: Level::Alert, attack: "T1036.005", what: format!("calls itself \"{cmd}\", one of BPFDoor's disguises, and runs {path}") });
+        } else if is_loader(base) {
+            let prog = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
+            v.push(Sign { level: Level::Review, attack: "T1036.005", what: format!("started through the dynamic loader directly ({path} {prog}): that runs a program from a noexec mount and leaves the loader, not the program, in /proc/PID/exe") });
+        } else if let Some(a0) = args.first().filter(|a| a.starts_with('/') && !a.starts_with("/proc/")) {
+            use std::os::unix::fs::MetadataExt;
+            let named = std::fs::metadata(root.p(&format!("/proc/{pid}/root{a0}"))).ok().map(|m| (m.dev(), m.ino()));
+            let running = std::fs::metadata(root.p(&format!("/proc/{pid}/exe"))).ok().map(|m| (m.dev(), m.ino()));
+            let upgraded = exe.ends_with(" (deleted)") && a0.rsplit('/').next() == Some(base);
+            if running.is_some() && named != running && !upgraded {
+                let what = match named {
+                    Some(_) => format!("its argv[0] names {a0}, a different file from the program it runs ({path})"),
+                    None => format!("its argv[0] names {a0}, which doesn't exist; it runs {path}"),
+                };
+                v.push(Sign { level: if exe_bad { Level::Alert } else { Level::Review }, attack: "T1036.005", what });
+            }
+        }
+    }
+    // 4. packet and raw sockets
     if !raw.is_empty() {
         let dir = format!("/proc/{pid}/fd");
         let mut kinds: Vec<&str> = Vec::new();
@@ -295,7 +357,10 @@ mod tests {
         assert_eq!(one(100), (Level::Alert, "T1036.004"));
         assert!(s(2).is_empty(), "a real kernel thread");
         assert_eq!(one(200), (Level::Alert, "T1620"));
-        assert_eq!(one(300), (Level::Alert, ""));
+        // a temporary directory, and one of BPFDoor's disguises
+        let v = s(300);
+        assert_eq!(v.len(), 2, "{v:#?}");
+        assert!(v.iter().all(|x| x.level == Level::Alert) && v.iter().any(|x| x.attack == "T1036.005"));
         assert_eq!(one(400), (Level::Alert, "T1070.004"));
         assert_eq!(one(500), (Level::Info, ""), "replaced on disk: an upgrade");
         assert!(s(600).is_empty(), "a zombie");
@@ -303,6 +368,61 @@ mod tests {
         assert_eq!(one(800), (Level::Info, "T1205.002"), "dhclient's packet socket is expected");
         assert_eq!(one(900), (Level::Review, "T1205.002"));
         assert_eq!(worst(&s(900)), Some(Level::Review));
+    }
+
+    /// What a process says it is against what it runs: argv[0] naming another file, or one that
+    /// doesn't exist; a symlink to the program and an upgraded binary are fine; BPFDoor's
+    /// disguises; the loader started directly; a directory named "...". The tree is under
+    /// target/, not /tmp, so the programs aren't in a temporary directory.
+    #[test]
+    fn masquerade_signs() {
+        let dir = std::env::current_dir().unwrap().join(format!("target/suspect-masq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Root(dir.clone());
+        for (p, c) in [("/usr/sbin/sshd", "a"), ("/usr/sbin/real", "b"), ("/usr/bin/python3.11", "c")] {
+            root.write_atomic(p, c.as_bytes(), 0o755, None).unwrap();
+        }
+        symlink("python3.11", root.p("/usr/bin/python3")).unwrap();
+        let inside = |p: &str| root.p(p).to_string_lossy().into_owned();
+        let procs: [(i32, &str, String); 9] = [
+            (10, "/usr/sbin/sshd\0-D\0", inside("/usr/sbin/real")),
+            (11, "/usr/sbin/sshd\0-D\0", inside("/usr/sbin/sshd")),
+            (12, "/usr/bin/python3\0x.py\0", inside("/usr/bin/python3.11")),
+            (13, "/sbin/udevd\0-d\0", "/usr/libexec/notreal".into()),
+            (14, "/sbin/xyz\0", inside("/usr/sbin/real")),
+            (15, "/lib64/ld-linux-x86-64.so.2\0/dev/shm/x\0", "/usr/lib64/ld-linux-x86-64.so.2".into()),
+            (16, "dbus-daemon\0--system\0", "/usr/bin/dbus-daemon".into()),
+            (17, "x\0", "/var/lib/.../x".into()),
+            (18, "/proc/self/exe\0--type=zygote\0", inside("/usr/sbin/real")),
+        ];
+        for (pid, cmd, exe) in &procs {
+            root.write_atomic(&format!("/proc/{pid}/stat"), stat(*pid, "p", "S", 0x400000).as_bytes(), 0o644, None).unwrap();
+            root.write_atomic(&format!("/proc/{pid}/cmdline"), cmd.as_bytes(), 0o644, None).unwrap();
+            symlink(exe, root.p(&format!("/proc/{pid}/exe"))).unwrap();
+            symlink(&dir, root.p(&format!("/proc/{pid}/root"))).unwrap();
+        }
+        let raw = BTreeMap::new();
+        let s = |pid: i32| signs(&root, pid, &raw);
+        let one = |pid: i32| {
+            let v = s(pid);
+            assert_eq!(v.len(), 1, "pid {pid}: {v:#?}");
+            (v[0].level, v[0].what.clone())
+        };
+        let (l, w) = one(10);
+        assert!(l == Level::Review && w.contains("a different file"), "{w}");
+        assert!(s(11).is_empty(), "argv[0] is the program");
+        assert!(s(12).is_empty(), "argv[0] is a symlink to the program");
+        let (l, w) = one(13);
+        assert!(l == Level::Alert && w.contains("BPFDoor"), "{w}");
+        let (l, w) = one(14);
+        assert!(l == Level::Review && w.contains("doesn't exist"), "{w}");
+        let (l, w) = one(15);
+        assert!(l == Level::Review && w.contains("/dev/shm/x"), "{w}");
+        assert!(s(16).is_empty(), "the real dbus-daemon");
+        let (l, w) = one(17);
+        assert!(l == Level::Alert && w.contains("dots and spaces"), "{w}");
+        assert!(s(18).is_empty(), "/proc/self/exe is how Chromium's zygote starts");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Startup items: temporary and odd hidden paths, download-and-run, base64, reverse shells;
