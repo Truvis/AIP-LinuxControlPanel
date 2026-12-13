@@ -47,12 +47,27 @@ section "the kernel log: a forged line, then dmesg -C"
 echo "cpfake: loading out-of-tree module taints kernel." > /dev/kmsg
 scan
 check "a program's line in /dev/kmsg isn't the kernel's: no taint alert" sh -c "! python3 -c \"import json,sys; d=json.load(open('$O/scan.json')); sys.exit(0 if any(h['kind']=='taint' and 'cpfake' in h['what'] for h in d['hits']) else 1)\""
-before=$(dmesg | wc -l)
+# records, not dmesg's lines: a record can span several lines (a call trace, a register dump)
+before=$(python3 -c "
+import errno, os
+fd = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+n = 0
+while True:
+    try:
+        os.read(fd, 8192)
+        n += 1
+    except BlockingIOError:
+        break
+    except OSError as e:
+        if e.errno != errno.EPIPE:  # overwritten while read: the next one follows
+            raise
+print(n)")
 dmesg -C
 check "dmesg shows nothing after -C" test "$(dmesg | wc -l)" -le 2
 scan
 check "review: the log was cleared" has review "kernel log" "cleared"
-check "  /dev/kmsg still held the $before records dmesg showed" python3 -c "import json; d=json.load(open('$O/scan.json')); h=[h for h in d['hits'] if h['kind']=='kernel log'][0]; n=int(h['what'].split('holds ')[1].split(' ')[0]); assert n >= $before - 5, (n, $before)"
+held=$(python3 -c "import json; d=json.load(open('$O/scan.json')); h=[h for h in d['hits'] if h['kind']=='kernel log'][0]; print(int(h['what'].split('holds ')[1].split(' ')[0]))" 2>/dev/null)
+check "  /dev/kmsg still held the $before records it had before (the scan read ${held:-none})" test "${held:-0}" -ge $((before - 5))
 
 section "eBPF helpers: three unattached programs"
 python3 $FIX/bpfprogs.py 120 > $O/bpf.out 2>&1 & BP=$!
