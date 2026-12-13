@@ -35,7 +35,7 @@ echo "kernel $(uname -r), $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 
 section "a clean system"
 scan
-check "the quick scan ran its 18 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 18, [r['check'] for r in d['ran']]"
+check "the quick scan ran its 26 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 26, [r['check'] for r in d['ran']]"
 if [ "$(alerts)" = "" ]; then ok "no alert"; else bad "alerts on a clean system:"; alerts; fi
 for c in "Kernel log" "eBPF helpers" "Kprobes" "Hidden modules" "Mount namespaces" "Loader" "Login records" "Process signs"; do
     echo "        $c: $(summary "$c")"
@@ -156,10 +156,10 @@ section "the Security checks"
 $CP audit --json > $O/audit.json 2>/dev/null
 # kernels up to 6.13 logged a warning when cp_write loaded: rk-ebpf rightly fails on it for the
 # rest of the boot; from 6.14 there is no warning (commit b28573ebfabe)
-check "the 16 rk-* checks ran; none failing but rk-ebpf on the warning cp_write caused (kernels to 6.13)" python3 -c "
+check "the 24 rk-* checks ran; none failing but rk-ebpf on the warning cp_write caused (kernels to 6.13)" python3 -c "
 import json
 rk = [r for r in json.load(open('$O/audit.json'))['checks'] if r['id'].startswith('rk-')]
-assert len(rk) == 16, [r['id'] for r in rk]
+assert len(rk) == 24, [r['id'] for r in rk]
 bad = [(r['id'], r.get('detail', '')) for r in rk if r['status'] == 'fail' and not (r['id'] == 'rk-ebpf' and 'bpf_probe_write_user' in r.get('detail', ''))]
 assert not bad, bad"
 

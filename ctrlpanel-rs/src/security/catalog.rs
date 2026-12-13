@@ -912,6 +912,38 @@ pub fn all() -> Vec<Check> {
             Custom { detect: rk_login_records_detect, fix: None },
             "wtmp and btmp are written a whole 384-byte record at a time: a blank record between real ones, a file that isn't whole records, or a login dated in the future is a log cleaner's or forger's work (or a wrong clock).")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1070.002, T1070.006; utmp(5); glibc bits/utmp.h")),
+        Check::new("rk-netns-sockets", "Every network namespace's /proc/net agrees with netlink", C::Integrity, High,
+            Custom { detect: rk_netns_sockets_detect, fix: None },
+            "The hidden-socket comparison, inside each other network namespace (containers): /proc/PID/net read directly against ss run in that namespace with nsenter. A seq_show hook hides a container's socket from both the container's tools and the host's.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; proc(5) /proc/PID/net; nsenter(1)")),
+        Check::new("rk-nf-hooks", "Every netfilter hook belongs to a listed module", C::Integrity, High,
+            Custom { detect: rk_nf_hooks_detect, fix: None },
+            "nft list hooks names the function at each netfilter hook and the module it is in. A module that took itself off the module list but still hooks packets is how kernel backdoors wait for a magic packet.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1205; nft(8) list hooks")),
+        Check::new("rk-io-uring", "Programs using io_uring are packaged ones", C::Integrity, Low,
+            Custom { detect: rk_io_uring_detect, fix: None },
+            "System calls made through io_uring skip the hooks many syscall-watching tools rely on (ARMO's Curing). Lists the programs holding an io_uring instance; one no package installed is for review.")
+            .refs(r("", "", "", "", "", "").also("ARMO (Curing, 2025); io_uring(7)")),
+        Check::new("rk-nss", "Every NSS module is a package's", C::Integrity, High,
+            Custom { detect: rk_nss_detect, fix: None },
+            "Programs load the NSS modules nsswitch.conf names for every user, group and host lookup: sshd, sudo and login among them, as root. A module no package installed is a credential hook and a backdoor.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1556; nsswitch.conf(5); glibc nss/nss_module.c; no public in-the-wild report: a threat-model check")),
+        Check::new("rk-polkit", "No polkit rule lets anyone act as root without a password", C::Integrity, High,
+            Custom { detect: rk_polkit_detect, fix: None },
+            "A rules.d file no package installed that returns polkit.Result.YES with no condition on the user, or a .pkla saying yes for unix-user:*, lets anyone manage services, mount disks or run pkexec without authenticating. Grants to some users in such files are for review; a package's own rules are its vendor's policy.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1548; polkit(8); pklocalauthority(8); Elastic Security Labs, The Grand Finale on Linux Persistence")),
+        Check::new("rk-dbus", "Every D-Bus system service and NetworkManager dispatcher script is a package's", C::Integrity, Medium,
+            Custom { detect: rk_dbus_detect, fix: None },
+            "D-Bus starts a system service as root (or its User=) on the first message to its name; NetworkManager runs its dispatcher scripts as root on every network change. A file no package installed, or a service that starts a program from a temporary or hidden directory, is persistence that fires on its own.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1543, T1546; D-Bus specification (system services); Elastic Security Labs, The Grand Finale on Linux Persistence")),
+        Check::new("rk-boot-chain", "The kernel starts the usual first program; boot hooks are packages'", C::Integrity, High,
+            Custom { detect: rk_boot_chain_detect, fix: None },
+            "init= or rdinit= on the kernel command line or in GRUB's defaults pointing elsewhere than the system's init runs that program first, as root, every boot. grub.d scripts, initramfs-tools hooks and scripts and dracut modules no package installed run as root when the boot files are built, and in the initramfs.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1542, T1037; kernel-parameters.txt (init=, rdinit=); init/main.c; Elastic Security Labs, The Grand Finale on Linux Persistence (GRUB, dracut)")),
+        Check::new("rk-unpackaged", "Every program in the system's directories is a package's", C::Integrity, Medium,
+            Custom { detect: rk_unpackaged_detect, fix: None },
+            "Regular files in /usr/bin, /usr/sbin, /bin and /sbin that no package installed are for review; one that is set-user-ID, or whose modification time was set back before it was created (statx birth time), is an alert.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1036.005, T1070.006, T1548.001; statx(2)")),
         Check::new("rk-masquerade", "No process disguises what it runs", C::Integrity, High,
             Custom { detect: rk_masquerade_detect, fix: None },
             "A process named like a kernel thread, one of BPFDoor's ten disguises, an argv[0] that names another file than the one running, a program run from memory, a temporary or dotted directory or a deleted file, or started through the loader directly.")

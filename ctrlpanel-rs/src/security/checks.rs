@@ -1788,6 +1788,69 @@ pub fn rk_login_records_detect(ctx: &Ctx, _: &Check) -> Finding {
     rk_finding(&hits, &format!("the login records are whole ({summary})"), true)
 }
 
+/// Sockets hidden from /proc/net inside other network namespaces.
+pub fn rk_netns_sockets_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::netns_sockets(ctx);
+    rk_finding(&hits, &summary, true)
+}
+
+/// Netfilter hooks owned by a module /proc/modules doesn't list.
+pub fn rk_nf_hooks_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if let Some(f) = rk_kernel_na(ctx) {
+        return f;
+    }
+    if !ctx.have("nft") {
+        return Finding::na("nft isn't installed");
+    }
+    let (hits, summary) = crate::sys::footholds::nft_hooks(ctx);
+    rk_finding(&hits, &format!("every netfilter hook's module is in /proc/modules ({summary})"), true)
+}
+
+/// Programs using io_uring that no package installed.
+pub fn rk_io_uring_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::io_uring(ctx);
+    rk_finding(&hits, &summary, false)
+}
+
+/// NSS modules no package installed.
+pub fn rk_nss_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::nss(ctx);
+    if summary.contains("no package database") {
+        return Finding::na(summary);
+    }
+    rk_finding(&hits, &format!("every NSS module is a package's ({summary})"), true)
+}
+
+/// polkit rules that grant without a password.
+pub fn rk_polkit_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::polkit(ctx);
+    rk_finding(&hits, &format!("no polkit rule grants everyone, and none that grants some is unpackaged ({summary})"), true)
+}
+
+/// D-Bus system services no package installed, or run from odd places.
+pub fn rk_dbus_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::dbus(ctx);
+    rk_finding(&hits, &format!("every D-Bus system service is a package's ({summary})"), true)
+}
+
+/// init= and rdinit=, and the boot files no package installed.
+pub fn rk_boot_chain_detect(ctx: &Ctx, _: &Check) -> Finding {
+    if ctx.in_container {
+        return Finding::na("the boot chain belongs to the container host");
+    }
+    let (hits, summary) = crate::sys::footholds::boot_chain(ctx);
+    rk_finding(&hits, &format!("the kernel starts the usual first program, and every boot hook is a package's ({summary})"), true)
+}
+
+/// Programs in the system's program directories that no package installed.
+pub fn rk_unpackaged_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::unpackaged(ctx);
+    if summary.starts_with("no package database") {
+        return Finding::na(summary);
+    }
+    rk_finding(&hits, &format!("every program in the system's directories is a package's ({summary})"), true)
+}
+
 /// Processes that disguise what they run.
 pub fn rk_masquerade_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.is_root && !ctx.is_fake() {
