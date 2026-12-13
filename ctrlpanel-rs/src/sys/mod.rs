@@ -24,6 +24,7 @@ pub mod keep;
 // A file's permissions, owner, ACL and SELinux context, and the changes that correct them.
 pub mod fileperm;
 pub mod firewall;
+pub mod fwrules;
 pub mod manage;
 /// Software RAID (md arrays, mdadm).
 pub mod mdraid;
@@ -58,6 +59,7 @@ pub mod sysctl_docs;
 pub mod power;
 // The public keys that may log in to each account: list, add, remove, fix permissions.
 pub mod sshkeys;
+pub mod sshpairs;
 // Password aging, setting a password through passwd, and the failed-login counter.
 pub mod aging;
 // TLS certificates in use here and CAs added to the trust store.
@@ -77,6 +79,7 @@ pub mod repovendor;
 // Flatpak remotes, apps and runtimes.
 pub mod flatpak;
 // autofs: the master map, mount points and their maps.
+pub mod auditrules;
 pub mod autofs;
 // Firewall rule sets: presets by task, and one built from what listens.
 pub mod fwpresets;
@@ -119,6 +122,12 @@ pub mod pkgverify;
 pub mod proc;
 // The rootkit scan: cross-views of processes, sockets, eBPF, ftrace, files and taint.
 pub mod rootscan;
+// More rootkit cross-views: the kernel log, taint resets, eBPF helpers, kprobes, hidden
+// modules, mount namespaces, the loader, login records.
+pub mod hiding;
+// The third set: sockets in every network namespace, netfilter hooks, io_uring, NSS, polkit,
+// D-Bus, the boot chain, unpackaged programs.
+pub mod footholds;
 // Everything that starts automatically, and how to change it.
 pub mod startup;
 // Block devices, mounts and disk usage.

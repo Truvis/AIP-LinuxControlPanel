@@ -97,19 +97,19 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | Firewall with firewalld | Network › Firewall and Rules | panel, cli |
 | Default permissions (umask) | the acct-umask hardening check and its fix | panel, cli |
 | Key-based SSH | Users › SSH keys: add, remove, fix permissions; `ctrlpanel sshkey` | panel, cli |
-| SELinux enforcing or permissive | Security › Access control `m`, `ctrlpanel mac mode` | panel, cli |
+| SELinux enforcing or permissive | Security › Controls › SELinux `m`, `ctrlpanel mac mode` | panel, cli |
 | SELinux file and process contexts | Disk usage `i` (a file's), the process popup (a process's) | panel |
 | Restore default file contexts | Disk usage `r` | panel |
-| SELinux port labels | Security › Access control `P`, `ctrlpanel mac port` | panel, cli |
-| SELinux booleans | Security › Access control, `ctrlpanel mac bool` | panel, cli |
+| SELinux port labels | Security › Controls › SELinux `P`, `ctrlpanel mac port` | panel, cli |
+| SELinux booleans | Security › Controls › SELinux, `ctrlpanel mac bool` | panel, cli |
 | Troubleshooting resource problems (USE method: errors, saturation, utilization) | Troubleshoot (`!`), `ctrlpanel troubleshoot` | panel, cli |
 | Performance history (sar): what the machine did earlier, day by day; turning recording on, how often, how long | Troubleshoot › History, `ctrlpanel troubleshoot history` | panel, cli |
-| Rootkit detection (hidden processes, sockets, eBPF, ftrace hooks, trojaned binaries) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
-| SELinux file-context rules (semanage fcontext) | Security › Access control `F`, `ctrlpanel mac fcontext` | panel, cli |
-| SELinux permissive domains | Security › Access control `D`, `ctrlpanel mac permissive` | panel, cli |
-| SELinux policy modules | Security › Access control `M`, `ctrlpanel mac module` | panel, cli |
-| AppArmor profiles: modes, disable, edit, new, remove | Security › Access control, `ctrlpanel mac profile`, `mac new-profile` | panel, cli |
-| LSM order (lsm=) | Security › Access control `L`, `ctrlpanel mac lsm` | panel, cli |
+| Rootkit detection (hidden processes, sockets, modules, eBPF programs and helpers, ftrace hooks, kprobes, patched loader, mounts in every namespace, masquerading processes, cleared logs and login records, taint resets, trojaned binaries, hidden sockets in container namespaces, netfilter hooks, io_uring, NSS, polkit, D-Bus and dispatcher persistence, boot chain, unpackaged and backdated programs) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
+| SELinux file-context rules (semanage fcontext) | Security › Controls › SELinux `F`, `ctrlpanel mac fcontext` | panel, cli |
+| SELinux permissive domains | Security › Controls › SELinux `D`, `ctrlpanel mac permissive` | panel, cli |
+| SELinux policy modules | Security › Controls › SELinux `M`, `ctrlpanel mac module` | panel, cli |
+| AppArmor profiles: modes, disable, edit, new, remove | Security › Controls › AppArmor, `ctrlpanel mac profile`, `mac new-profile` | panel, cli |
+| LSM order (lsm=) | Security › Controls › AppArmor or SELinux `L`, `ctrlpanel mac lsm` | panel, cli |
 
 ## Still open
 

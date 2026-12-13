@@ -1,0 +1,25 @@
+## 10-ctrlpanel-base.rules
+## Detects: nothing by itself. Sets the kernel audit queue, failure mode and loader behaviour
+##   that every other ctrlpanel attack file (30-46, 70, 99) depends on.
+## ATT&CK: supports detection of TA0112 Defense Impairment (T1685.004, formerly T1562.012)
+##   by making event loss visible instead of silent.
+## Noise: none (control lines only).
+## Sources: audit-userspace rules/10-base-config.rules and 12-cont-fail.rules; auditctl(8);
+##   augenrules(8); kernel/audit.c (AUDIT_BACKLOG_WAIT_TIME = 60 * HZ).
+## Order: augenrules(8) moves the last bare -D to line 1, the last -b to line 2, the last -f to
+##   line 3 and the last -e to the very end. Every other line (including -c) keeps its place.
+##
+## Delete every loaded rule first so a reload never stacks duplicates. [n/a] src: AUS/10-base-config. test: auditctl -l (only this set is listed)
+-D
+## Kernel backlog of 16384 queued records (upstream sample uses 8192; the broad exec and connect rules need headroom). [n/a] src: AUS/10-base-config; auditctl(8) -b. test: auditctl -s | grep backlog_limit
+-b 16384
+## Failure mode 1 = printk a message when records are lost; 2 would panic the host. [n/a] src: auditctl(8) -f. test: auditctl -s | grep failure
+-f 1
+## Wait up to 60000 jiffies when the queue is full before dropping (60 s at HZ=1000, 240 s at HZ=250; the kernel caps it at 600*HZ). [n/a] src: AUS/10-base-config; KSRC kernel/audit.c. test: auditctl -s | grep backlog_wait_time
+--backlog_wait_time 60000
+## No message rate limit: a limit drops records and triggers the failure mode. [n/a] src: auditctl(8) -r. test: auditctl -s | grep rate_limit
+-r 0
+## Keep loading after a bad line (unknown syscall on this arch, missing dir=) but exit non-zero so ctrlpanel sees the failure. [n/a] src: AUS/12-cont-fail; auditctl.c fileopt(). test: augenrules --load; echo $?
+-c
+## OPTIONAL (left commented): drop CRYPTO_KEY_USER records. Saves space on busy SSH servers but hides per-connection sshd records that show brute force and CVE-2024-6387 style connection floods. [n/a] src: AUS/20-dont-audit; N23. test: n/a
+#-a always,exclude -F msgtype=CRYPTO_KEY_USER

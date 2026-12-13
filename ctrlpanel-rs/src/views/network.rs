@@ -53,12 +53,14 @@ struct Data {
     rules: Result<(String, Vec<Rule>), String>,
     /// Port forwards, masquerading and IP forwarding.
     nat: crate::sys::nat::State,
+    /// Every packet filter rule, placed by interface and direction (Rules).
+    snap: crate::sys::fwrules::Snapshot,
 }
 
 impl Default for Data {
     /// Nothing loaded yet; the rules start as an empty Ok (Result has no Default to derive).
     fn default() -> Self {
-        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), fw_detail: Default::default(), rules: Ok(Default::default()), nat: Default::default() }
+        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), fw_detail: Default::default(), rules: Ok(Default::default()), nat: Default::default(), snap: Default::default() }
     }
 }
 
@@ -102,6 +104,104 @@ pub struct Network {
     tool_last: (String, String),
     /// Processes: the processes with sockets, as a tree; made when first shown.
     ptree: Option<crate::views::ptree::ProcTree>,
+    /// Rules: the interface shown (0: all interfaces), whether the tools' own housekeeping rules
+    /// are shown, and whether the list of rules the tool in charge manages is shown instead.
+    fw_tab: usize,
+    fw_auto: bool,
+    fw_managed: bool,
+}
+
+/// The interfaces Rules has tabs for: every one a rule names, and the host's own, apart from
+/// the per-container and per-VM ones (veth, vnet, tap) no rule names.
+fn fw_tabs(s: &crate::sys::fwrules::Snapshot) -> Vec<String> {
+    let named = |t: &str| s.placed.iter().any(|p| [&p.iif, &p.oif].iter().any(|i| !i.is_empty() && !i.starts_with('!') && crate::sys::fwrules::if_matches(i, t)));
+    s.tabs.iter().filter(|t| named(t) || !(t.starts_with("veth") || t.starts_with("vnet") || t.starts_with("tap"))).cloned().collect()
+}
+
+/// Where to change a rule that ctrlpanel didn't add, by who it belongs to.
+fn owner_hint(owner: &str) -> &'static str {
+    match owner {
+        o if o.starts_with("wg-quick") => "the PostUp or PreUp lines of that file in /etc/wireguard, applied when the tunnel comes up",
+        o if o.starts_with("saved rules") => "that file, loaded at boot; ctrlpanel changes only the rules it added",
+        "Docker" => "Docker makes and remakes these; rules of your own for container traffic go in DOCKER-USER",
+        "ufw" => "ufw's own rules; ufw's housekeeping rules aren't edited",
+        "firewalld" => "firewall-cmd, or its zones and policies",
+        "fail2ban" => "fail2ban's bans: Security > Controls > fail2ban",
+        _ => "the tool or script that loads it",
+    }
+}
+
+/// The rows of Rules on one tab: per direction a heading, the rules in the order they are
+/// checked (rules in a chain jumped to indented under the jump), and the policy for what none
+/// of them decided.
+fn rule_rows(s: &crate::sys::fwrules::Snapshot, tab: Option<String>, auto: bool) -> Vec<TRow> {
+    use crate::sys::fwrules::{Dir, on_tab};
+    let mut rows = Vec::new();
+    let shown = on_tab(&s.placed, tab.as_deref());
+    for dir in [Dir::In, Dir::Through, Dir::Out] {
+        let here: Vec<_> = shown.iter().filter(|p| p.dir == dir && (auto || !p.automatic)).collect();
+        let policy = s.policies.get(&dir).cloned().unwrap_or_default();
+        if here.is_empty() && (policy.is_empty() || tab.is_some()) {
+            continue;
+        }
+        let arrow = match dir {
+            Dir::In => "▼",
+            Dir::Through => "⇄",
+            Dir::Out => "▲",
+        };
+        rows.push(TRow::new(format!("h{dir:?}"), vec![format!("{arrow} {}", dir.label())]).color(0, CYAN));
+        for p in here {
+            let r = &p.rule;
+            let i = s.placed.iter().position(|q| std::ptr::eq(q, *p)).unwrap_or(0);
+            let ifs = match (p.iif.as_str(), p.oif.as_str()) {
+                ("", "") => String::new(),
+                (a, "") => format!("in {a}"),
+                ("", b) => format!("out {b}"),
+                (a, b) => format!("in {a} → out {b}"),
+            };
+            let action = format!("{}{}{}", "  ".repeat(p.depth), if p.depth > 0 { "↳ " } else { "" }, r.action);
+            let note = [r.comment.as_str(), r.other.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+            let colour = match r.action.as_str() {
+                "accept" => GREEN,
+                "drop" | "reject" => RED,
+                a if a.starts_with('→') => CYAN,
+                _ => MUTED,
+            };
+            let any = |v: &str| if v.is_empty() { "any".to_string() } else { v.to_string() };
+            let ip = match r.family.as_str() {
+                "ipv4" => "4",
+                "ipv6" => "6",
+                _ => "4+6",
+            };
+            rows.push(
+                TRow::new(format!("r{i}"), vec![action, ip.into(), any(&r.proto), any(&r.src), r.sport.clone(), any(&r.dst), r.dport.clone(), ifs, r.state.clone(), crate::sys::fwrules::hits(r.packets), p.owner.clone(), note])
+                    .color(0, colour)
+                    .color(1, MUTED)
+                    .color(10, if p.owner == "ctrlpanel" { CYAN } else { MUTED })
+                    .color(11, MUTED),
+            );
+        }
+        if tab.is_none() {
+            for pol in policy {
+                let verdict = pol.split_whitespace().next().unwrap_or("").to_string();
+                let c = match (dir, verdict.as_str()) {
+                    (Dir::In, "drop" | "reject") => GREEN,
+                    (Dir::In, _) => YELLOW,
+                    _ => MUTED,
+                };
+                // "accept INPUT (IPv4 and IPv6)": the verdict, then where
+                let at = pol.split_once(' ').map_or(String::new(), |(_, r)| r.to_string());
+                let mut cells = vec![format!("policy: {verdict}")];
+                cells.extend(std::iter::repeat_n(String::new(), 10));
+                cells.push(format!("{at}: for what no rule above decided"));
+                rows.push(TRow::new(format!("p{dir:?}{pol}"), cells).color(0, c).color(11, MUTED));
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push(TRow::new("none", vec![if tab.is_some() { "no rule names this interface: the rules on All interfaces apply to it".into() } else { "no packet filter rules: everything is allowed".into() }]).color(0, MUTED));
+    }
+    rows
 }
 
 /// A context for the real system, for the interface plans.
@@ -162,6 +262,17 @@ impl Network {
         }
     }
 
+    /// The interface Rules shows (None: all interfaces).
+    fn fw_tab_name(&self) -> Option<String> {
+        (self.fw_tab > 0).then(|| fw_tabs(&self.data.snap).get(self.fw_tab - 1).cloned()).flatten()
+    }
+
+    /// The rule selected in Rules' interface view.
+    fn selected_placed(&self) -> Option<crate::sys::fwrules::Placed> {
+        let k = self.table.selected()?.key.strip_prefix('r')?.parse::<usize>().ok()?;
+        self.data.snap.placed.get(k).cloned()
+    }
+
     /// Refill the current sub-view from the loaded data.
     fn rebuild(&mut self) {
         // Tools shows the last tool's output, set when it finishes; Processes has its own table
@@ -220,10 +331,14 @@ impl Network {
                 }
                 self.table.set_rows(rows);
             }
-            5 => self.table.set_rows(match &d.rules {
+            5 if self.fw_managed => self.table.set_rows(match &d.rules {
                 Ok((_, v)) => v.iter().enumerate().map(|(n, r)| TRow::new(n.to_string(), vec![r.text.clone()]).color(0, if r.text.starts_with("deny") || r.text.starts_with("reject") || r.text.contains(" drop") { YELLOW } else { FG })).collect(),
                 Err(e) => vec![TRow::new("err", vec![e.clone()]).color(0, DIM)],
             }),
+            5 => {
+                let rows = rule_rows(&d.snap, self.fw_tab_name(), self.fw_auto);
+                self.table.set_rows(rows);
+            }
             3 => {
                 let mut lines = vec![heading("Routes")];
                 lines.extend(crate::views::plain(&d.routes, FG));
@@ -381,7 +496,7 @@ impl Network {
 const LISTENING_SET: &str = "What listens now (allow only those)";
 
 /// The firewall rule form: action and protocol as options, port and source as text.
-fn rule_form(tool: &str, title: String, tag: &'static str, (action, port, proto, from): (&str, &str, &str, &str)) -> Act {
+fn rule_form(tool: &str, title: String, tag: &'static str, (action, port, proto, from): (&str, &str, &str, &str), iface: &str) -> Act {
     Act::Form {
         title,
         tag,
@@ -390,6 +505,7 @@ fn rule_form(tool: &str, title: String, tag: &'static str, (action, port, proto,
             Field::new("Port", port, "a number, a range like 6000:6007, or a service name (ssh, http)"),
             Field::choice("Protocol", proto, &["tcp", "udp", "any"], "the transport protocol"),
             Field::new("From", from, "any, an address, or a network like 192.0.2.0/24"),
+            Field::new("Interface", if iface.is_empty() { "any" } else { iface }, if tool == "firewalld" { "any, or an interface in the default zone (firewalld groups interfaces in zones)" } else { "any, or the interface the traffic comes in on (eth0, wg0; eth+ for every eth)" }),
         ],
     }
 }
@@ -437,6 +553,7 @@ impl View for Network {
                 fw_detail: if rules { crate::sys::firewall::detail(&c, &fw) } else { Default::default() },
                 rules: if rules { crate::sys::firewall::rules(&c, &fw) } else { Err(String::new()) },
                 nat: if rules { crate::sys::nat::read(&c, &fw) } else { Default::default() },
+                snap: if rules { crate::sys::fwrules::read(&c) } else { Default::default() },
                 fw,
             }
         });
@@ -560,10 +677,24 @@ impl View for Network {
                     ),
                 }
             }
-            5 => {
+            5 if self.fw_managed => {
                 let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
-                let title = if tool.is_empty() { "Rules".to_string() } else { format!("Rules added to {tool}  (n adds, x deletes; every change waits to be kept)") };
+                let title = if tool.is_empty() { "Rules".to_string() } else { format!("Rules {tool} manages  (n adds, e edits, x deletes; every change waits to be kept · m: by interface)") };
                 self.table.render(f, body, &title, &["RULE"], &[Constraint::Min(20)], true)
+            }
+            5 => {
+                let s = &self.data.snap;
+                let on = self.fw_tab_name().map_or("all interfaces (rules that name none)".to_string(), |t| format!("interface {t}"));
+                let from = if s.sources.is_empty() { s.notes.first().cloned().unwrap_or_else(|| "no packet filter rules could be read".into()) } else { s.sources.join(", ") };
+                let title = format!("Rules on {on}, in the order the kernel checks them  ({from}; i/I interface · a {} automatic rules · m managed list)", if self.fw_auto { "hide" } else { "show" });
+                self.table.render(
+                    f,
+                    body,
+                    &title,
+                    &["ACTION", "IP", "PROTO", "SOURCE", "SPORT", "DESTINATION", "DPORT", "INTERFACES", "STATE", "HITS", "FROM", "NOTE"],
+                    &[Constraint::Length(22), Constraint::Length(4), Constraint::Length(5), Constraint::Length(18), Constraint::Length(6), Constraint::Length(16), Constraint::Length(11), Constraint::Length(30), Constraint::Length(13), Constraint::Length(6), Constraint::Length(20), Constraint::Min(16)],
+                    true,
+                )
             }
             FORWARDING => {
                 let n = &self.data.nat;
@@ -744,12 +875,58 @@ impl View for Network {
             return a;
         }
         if self.sub == 5 {
+            let tabs = fw_tabs(&self.data.snap).len();
+            let moved = match k.code {
+                KeyCode::F(n) if (1..=11).contains(&n) && (n as usize - 1) <= tabs => Some(n as usize - 1),
+                KeyCode::Char('i') if !self.fw_managed => Some((self.fw_tab + 1) % (tabs + 1)),
+                KeyCode::Char('I') if !self.fw_managed => Some((self.fw_tab + tabs) % (tabs + 1)),
+                _ => None,
+            };
+            if let Some(t) = moved {
+                self.fw_tab = t;
+                self.rebuild();
+                return Act::None;
+            }
+            match k.code {
+                KeyCode::Char('a') if !self.fw_managed => {
+                    self.fw_auto = !self.fw_auto;
+                    self.rebuild();
+                    return Act::None;
+                }
+                KeyCode::Char('m') => {
+                    self.fw_managed = !self.fw_managed;
+                    self.table = TableView::default();
+                    self.rebuild();
+                    return Act::None;
+                }
+                // e and x act on the rules the tool in charge manages: from the interface view, a
+                // rule ctrlpanel added is found in that list by its comment
+                KeyCode::Char('e' | 'x') if !self.fw_managed => {
+                    let Some(p) = self.selected_placed() else { return Act::info("select a rule") };
+                    let tag = crate::sys::firewall::TAG;
+                    let mine = p.rule.comment.strip_prefix(tag).map(str::to_string);
+                    let found = mine.and_then(|text| self.data.rules.as_ref().ok().and_then(|(_, v)| v.iter().position(|r| r.text == text)));
+                    match found {
+                        Some(i) => {
+                            self.fw_managed = true;
+                            self.rebuild();
+                            self.table.select_key(&i.to_string());
+                        }
+                        None => return Act::info(format!("this rule comes from {}: change it there ({}); m shows the rules the panel manages", p.owner, owner_hint(&p.owner))),
+                    }
+                }
+                _ => {}
+            }
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             if tool.is_empty() && matches!(k.code, KeyCode::Char('n' | 'e' | 'x' | 'p')) {
                 return Act::info(self.data.rules.as_ref().err().cloned().filter(|e| !e.is_empty()).unwrap_or_else(|| "no firewall is in charge here: s in Network > Firewall sets one up".into()));
             }
             match k.code {
-                KeyCode::Char('n') if !tool.is_empty() => return rule_form(&tool, format!(" New {tool} rule "), "rule", ("allow", "", "tcp", "any")),
+                KeyCode::Char('n') if !tool.is_empty() => {
+                    // on an interface's tab, the rule is for that interface
+                    let on = if self.fw_managed { String::new() } else { self.fw_tab_name().unwrap_or_default() };
+                    return rule_form(&tool, format!(" New {tool} rule{} ", if on.is_empty() { String::new() } else { format!(" on {on}") }), "rule", ("allow", "", "tcp", "any"), &on);
+                }
                 // a rule set: a preset by task, or what listens now
                 KeyCode::Char('p') if !tool.is_empty() => {
                     let mut names: Vec<&str> = vec![LISTENING_SET];
@@ -777,7 +954,7 @@ impl View for Network {
                         return Act::Form { title: format!(" Edit as {tool} writes it "), tag: "rule_raw", fields: vec![Field::new("Rule", r.text.clone(), hint)] };
                     };
                     self.editing_rule = Some(r.clone());
-                    return rule_form(&tool, format!(" Edit: {} ", r.text), "rule_edit", (&a, &p, &pr, &fr));
+                    return rule_form(&tool, format!(" Edit: {} ", r.text), "rule_edit", (&a, &p, &pr, &fr), &manage::fw_iface(&r.text).unwrap_or_default());
                 }
                 KeyCode::Char('x') => {
                     let r = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|n| self.data.rules.as_ref().ok().and_then(|(_, v)| v.get(n).cloned()));
@@ -881,7 +1058,7 @@ impl View for Network {
             let old = self.editing_rule.clone().ok_or("the rule being edited is gone")?;
             let _ = tool;
             let c = ctx(sh);
-            let new = crate::sys::firewall::rule(&c, &self.data.fw, get(0), get(1), get(2), get(3))?;
+            let new = crate::sys::firewall::rule_on(&c, &self.data.fw, get(0), get(1), get(2), get(3), get(4))?;
             if new.text == old.text {
                 return Err("nothing changed".into());
             }
@@ -899,7 +1076,7 @@ impl View for Network {
         if tag == "rule" {
             let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             let c = ctx(sh);
-            let r = crate::sys::firewall::rule(&c, &self.data.fw, get(0), get(1), get(2), get(3))?;
+            let r = crate::sys::firewall::rule_on(&c, &self.data.fw, get(0), get(1), get(2), get(3), get(4))?;
             if self.data.rules.as_ref().is_ok_and(|(_, v)| v.iter().any(|x| x.text == r.text)) {
                 return Err(format!("{tool} already has {}", r.text));
             }
@@ -977,7 +1154,22 @@ impl View for Network {
                 Chip::button("⧉ Bridge or bond… (b)", KeyCode::Char('b')),
             ],
             3 => vec![Chip::button(format!("✎ DNS: {} (e)", dns_file()), KeyCode::Char('e')), Chip::button("✎ /etc/hosts (h)", KeyCode::Char('h')), Chip::button("✎ Routes: default route's interface file (r)", KeyCode::Char('r'))],
-            5 => vec![Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x')), Chip::button("☰ Rule set… (p)", KeyCode::Char('p'))],
+            5 => {
+                let mut v = Vec::new();
+                if !self.fw_managed {
+                    // the interfaces: all (no interface named), then each, clicked by F1..F11
+                    let s = &self.data.snap;
+                    let n = |t: Option<&str>| crate::sys::fwrules::on_tab(&s.placed, t).iter().filter(|p| self.fw_auto || !p.automatic).count();
+                    v.push(Chip::tab(1, format!("All interfaces {}", n(None)), KeyCode::F(1), self.fw_tab == 0));
+                    for (i, t) in fw_tabs(s).iter().take(10).enumerate() {
+                        v.push(Chip::tab(1, format!("{t} {}", n(Some(t))), KeyCode::F(i as u8 + 2), self.fw_tab == i + 1));
+                    }
+                    v.push(Chip::new("Automatic rules (a)", KeyCode::Char('a'), self.fw_auto));
+                }
+                v.push(Chip::new("Managed list (m)", KeyCode::Char('m'), self.fw_managed));
+                v.extend([Chip::button("+ Add rule… (n)", KeyCode::Char('n')), Chip::button("✎ Edit rule… (e)", KeyCode::Char('e')), Chip::button("✕ Delete rule (x)", KeyCode::Char('x')), Chip::button("☰ Rule set… (p)", KeyCode::Char('p'))]);
+                v
+            }
             FORWARDING => vec![Chip::button("+ Port forward… (n)", KeyCode::Char('n')), Chip::button("⇄ Masquerade… (m)", KeyCode::Char('m')), Chip::button("✕ Take away (x)", KeyCode::Char('x')), Chip::button("↻ IP forwarding (f)", KeyCode::Char('f'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
             TRAFFIC => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
@@ -1015,7 +1207,8 @@ impl View for Network {
                 }
                 h
             }
-            5 => vec![("n", "new rule"), ("e", "edit"), ("x", "delete"), ("p", "rule set: by task, or what listens")],
+            5 if self.fw_managed => vec![("n", "new rule"), ("e", "edit"), ("x", "delete"), ("p", "rule set: by task, or what listens"), ("m", "by interface")],
+            5 => vec![("i/I", "interface"), ("n", "new rule here"), ("e", "edit"), ("x", "delete"), ("a", "automatic rules"), ("m", "managed list"), ("p", "rule set")],
             FORWARDING => vec![("n", "new port forward"), ("m", "masquerade out of an interface"), ("x", "take away"), ("f", "IP forwarding on/off"), ("i", "what is left alone")],
             TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
             TRAFFIC => {

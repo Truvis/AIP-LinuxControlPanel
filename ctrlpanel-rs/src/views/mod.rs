@@ -31,7 +31,7 @@ pub(crate) mod procpop;
 mod security;
 // Security > Certificates.
 mod certs;
-// Security > Access control.
+// Security > Controls > AppArmor and SELinux.
 mod mac;
 // Security > Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each with its rules.
 mod controls;
@@ -55,6 +55,8 @@ mod tuning;
 mod containers;
 // What is wrong right now, worst first, and where to look next.
 mod troubleshoot;
+// The panel's own settings, the Markdown reports and About.
+pub(crate) mod settings;
 
 use ratatui::text::{Line, Span};
 
@@ -85,6 +87,14 @@ pub const TUNING: usize = 12;
 pub const CONTAINERS: usize = 13;
 /// Troubleshoot's place in `all`.
 pub const TROUBLESHOOT: usize = 14;
+/// Troubleshoot's "Right now (USE)" tab.
+pub const TROUBLE_NOW: usize = 1;
+/// Network's place in `all`.
+pub const NETWORK: usize = 5;
+/// Network's Traffic tab.
+pub const NET_TRAFFIC: usize = 6;
+/// Settings' place in `all`: the last fixed section.
+pub const SETTINGS: usize = 15;
 
 /// The fixed sections, in the order of the section bar; the constants above must stay in step
 /// with it.
@@ -105,6 +115,7 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(tuning::Tuning::default()),
         Box::new(containers::Containers::default()),
         Box::new(troubleshoot::Troubleshoot::default()),
+        Box::new(settings::Settings::default()),
     ]
 }
 

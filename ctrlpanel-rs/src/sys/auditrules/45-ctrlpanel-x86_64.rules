@@ -1,0 +1,33 @@
+## 45-ctrlpanel-x86_64.rules (specific tier, x86_64 hosts ONLY)
+## Detects: the same behaviours as 33, 35, 36 and 39, through the legacy syscalls that exist
+##   on x86_64 (and i386) but NOT in the asm-generic table used by aarch64: chmod, utime,
+##   utimes, futimesat, unlink, rename, link, symlink, rmdir, plus 32-bit socketcall().
+## ATT&CK: T1548.001, T1070.006, T1685.006, T1070.003, T1095 (see the matching files).
+## Noise: as for the matching portable rules.
+## Install only when "uname -m" is x86_64: on aarch64 every b64 line here fails with
+##   "Syscall name unknown" (libaudit lib/aarch64_table.h has none of these names).
+## Sources: AUS/README-rules ("aarch64 does not have the open syscall"); libaudit
+##   lib/x86_64_table.h, aarch64_table.h, i386_table.h; N23 (timestomp, delete).
+##
+## chmod() with S_ISUID or S_ISGID: programs that issue chmod(2) itself rather than fchmodat (static busybox, older or minimal libcs, hand-written droppers). [T1548.001] src: [new]; BFZ (all chmod). test: cp /bin/true /tmp/cp-s3 && busybox chmod u+s /tmp/cp-s3 && rm /tmp/cp-s3 (or any static tool using chmod)
+-a always,exit -F arch=b64 -S chmod -F a1&06000 -F key=cp_privesc_setuid
+## b32 twin: chmod with setuid/setgid from 32-bit programs. [T1548.001] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S chmod -F a1&06000 -F key=cp_privesc_setuid
+## utimes() / utime() with an explicit time (a1 != 0): timestomping through the legacy calls. [T1070.006] src: N23 (utimes); [new] a1 filter. test: python3 -c 'import os; open("/tmp/cp-u","w"); os.utime("/tmp/cp-u",(0,0))' (Python uses utimensat; use a C test or busybox touch -d for utimes)
+-a always,exit -F arch=b64 -S utimes,utime -F a1!=0 -F auid>=1000 -F auid!=unset -F key=cp_stealth_timestomp
+## futimesat() with an explicit time (a2 != 0). [T1070.006] src: N23 (futimesat); [new]. test: needs a C test program
+-a always,exit -F arch=b64 -S futimesat -F a2!=0 -F auid>=1000 -F auid!=unset -F key=cp_stealth_timestomp
+## Legacy unlink/rename/rmdir under /var/log by a logged-in human. [T1685.006] src: BFZ; N23 (delete). test: as in 35 with a tool that calls unlink(2), e.g. busybox rm
+-a always,exit -F arch=b64 -S unlink,rename,rmdir -F dir=/var/log -F auid>=1000 -F auid!=unset -F key=cp_impair_log_delete
+## Legacy unlink/link/symlink on root's history. [T1070.003] src: [new]. test: sudo busybox rm on a copy, as in 35
+-a always,exit -F arch=b64 -S unlink,link,symlink -F path=/root/.bash_history -F key=cp_impair_history
+## Legacy unlink/rename inside /var/backups by a logged-in human. [T1490] src: [new]. test: sudo busybox rm /var/backups/cp-test after creating it
+-a always,exit -F arch=b64 -S unlink,rename -F dir=/var/backups -F auid>=1000 -F auid!=unset -F key=cp_impact_backup_delete
+## 32-bit x86 programs built against old glibc connect through socketcall(SYS_CONNECT=3), not connect(). [T1095] src: BFZ (socketcall a0=3). test: needs an old 32-bit binary
+-a always,exit -F arch=b32 -S socketcall -F a0=3 -F key=cp_c2_shell_connect
+## Legacy open() of a block device for writing (a1 & 03) by a logged-in human. [T1561] src: [new]. test: as in 42 with a tool that calls open(2)
+-a always,exit -F arch=b64 -S open -F a1&03 -F filetype=block -F auid>=1000 -F auid!=unset -F key=cp_impact_blockdev
+## Legacy open() with O_TRUNC under /var/log. [T1685.006] src: [new]. test: as in 35 with a tool that calls open(2)
+-a always,exit -F arch=b64 -S open -F a1&01000 -F dir=/var/log -F key=cp_impair_log_delete
+## Legacy open() of /etc/shadow by a logged-in human (static or old binaries; glibc's open() uses openat). [T1003.008] src: AUS/30-ospp-v42 (open + path). test: needs a static tool calling open(2)
+-a always,exit -F arch=b64 -S open -F path=/etc/shadow -F auid>=1000 -F auid!=unset -F key=cp_cred_shadow

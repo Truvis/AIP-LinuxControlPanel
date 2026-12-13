@@ -1,0 +1,81 @@
+## 33-ctrlpanel-privesc.rules (specific tier)
+## Detects: privilege escalation set-up and use: setuid/setgid bits being set, file
+##   capabilities being set, sudo/doas/polkit policy edits, sudo/su/pkexec/run0 use, setuid
+##   executions, account database edits and user/group management tools.
+## ATT&CK: TA0004 Privilege Escalation / TA0003 Persistence: T1548.001 Setuid and Setgid,
+##   T1548.003 Sudo and Sudo Caching, T1548 (file capabilities, polkit), T1068 Exploitation for
+##   Privilege Escalation (PwnKit, Looney Tunables, Dirty Pipe follow-up), T1136.001 Local
+##   Account, T1098 Account Manipulation.
+## Noise: low to medium (admins using sudo; package upgrades shipping setuid files).
+## Sources: AUS/30-stig (identity, actions, maybe-escalation), AUS/30-pci-dss-v31 (execve
+##   -C uid!=euid -F euid=0), AUS/30-ospp-v42 (special-config-changes); STIG-R9 RHEL-09-654010
+##   (execpriv); CIS (user_emulation); BFZ (T1166 setuid); QUALYS-PWNKIT; QUALYS-LT; DIRTYPIPE.
+##
+## fchmodat() that sets S_ISUID or S_ISGID (mode argument a2 & 06000); chmod u+s / g+s from coreutils. [T1548.001] src: [new] mode filter; BFZ logs all chmod. test: cp /bin/true /tmp/cp-suid && chmod u+s /tmp/cp-suid && rm /tmp/cp-suid
+-a always,exit -F arch=b64 -S fchmodat -F a2&06000 -F key=cp_privesc_setuid
+## b32 twin of the fchmodat setuid/setgid rule. [T1548.001] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S fchmodat -F a2&06000 -F key=cp_privesc_setuid
+## fchmod() on an open fd with S_ISUID/S_ISGID (install -m 4755, cp -p of a setuid file, Go os.Chmod on a file handle). [T1548.001] src: [new]. test: install -m 4755 /bin/true /tmp/cp-suid2 && rm /tmp/cp-suid2
+-a always,exit -F arch=b64 -S fchmod -F a1&06000 -F key=cp_privesc_setuid
+## b32 twin of the fchmod setuid/setgid rule. [T1548.001] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S fchmod -F a1&06000 -F key=cp_privesc_setuid
+## fchmodat2() (Linux 6.6+, syscall 452 on every arch) with S_ISUID/S_ISGID; given by number so auditctl 3.x, which does not know the name, still loads it. [T1548.001] src: [new]; KSRC unified syscall numbers. test: needs a program calling fchmodat2 directly (glibc 2.39+ lchmod)
+-a always,exit -F arch=b64 -S 452 -F a2&06000 -F key=cp_privesc_setuid
+## setcap execution: the usual way file capabilities (security.capability xattr) get set; auditd cannot match the xattr name, so the tool is watched. [T1548] src: AUS/31-privileged mentions filecap; [new] for setcap. test: cp /bin/true /tmp/cp-cap && setcap cap_net_raw+ep /tmp/cp-cap && rm /tmp/cp-cap
+-a always,exit -F arch=b64 -F path=/usr/sbin/setcap -F perm=x -F key=cp_privesc_fcaps
+## b32 twin of the setcap exec watch. [T1548] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/sbin/setcap -F perm=x -F key=cp_privesc_fcaps
+## /etc/sudoers edits. [T1548.003] src: AUS/30-stig (actions); N23. test: touch /etc/sudoers
+-a always,exit -F arch=b64 -F path=/etc/sudoers -F perm=wa -F key=cp_privesc_sudoers
+## b32 twin of the sudoers watch. [T1548.003] src: AUS/30-stig. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/sudoers -F perm=wa -F key=cp_privesc_sudoers
+## /etc/sudoers.d drop-ins (NOPASSWD lines added by droppers). [T1548.003] src: AUS/30-stig. test: touch /etc/sudoers.d/ctrlpanel-test && rm /etc/sudoers.d/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/sudoers.d -F perm=wa -F key=cp_privesc_sudoers
+## b32 twin of the sudoers.d watch. [T1548.003] src: AUS/30-stig. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/sudoers.d -F perm=wa -F key=cp_privesc_sudoers
+## /etc/sudo.conf: its Plugin lines load shared objects into every sudo run as root. [T1548.003] src: [new]. test: touch /etc/sudo.conf
+-a always,exit -F arch=b64 -F path=/etc/sudo.conf -F perm=wa -F key=cp_privesc_sudoers
+## /etc/doas.conf (OpenDoas on Arch and some minimal installs). [T1548.003] src: [new]. test: touch /etc/doas.conf && rm /etc/doas.conf (if it did not exist)
+-a always,exit -F arch=b64 -F path=/etc/doas.conf -F perm=wa -F key=cp_privesc_sudoers
+## Admin polkit rules (JavaScript that can return polkit.Result.YES for any action). [T1548] src: N23 (/etc/polkit-1 under pam). test: touch /etc/polkit-1/rules.d/99-ctrlpanel-test.rules && rm it
+-a always,exit -F arch=b64 -F dir=/etc/polkit-1/rules.d -F perm=wa -F key=cp_privesc_polkit
+## pkexec execution; PwnKit (CVE-2021-4034) runs it with an empty argv. Check the EXECVE record for argc=0. [T1068, T1548] src: AUS/30-stig (maybe-escalation); QUALYS-PWNKIT. test: pkexec --version
+-a always,exit -F arch=b64 -F path=/usr/bin/pkexec -F perm=x -F key=cp_privesc_pkexec
+## b32 twin of the pkexec watch. [T1068] src: AUS/30-stig. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/bin/pkexec -F perm=x -F key=cp_privesc_pkexec
+## sudo execution by a logged-in human (STIG and CIS ask for this). [T1548.003] src: STIG-U22 UBTU-22-654105 (priv_cmd); BFZ. test: sudo true
+-a always,exit -F arch=b64 -F path=/usr/bin/sudo -F perm=x -F auid>=1000 -F auid!=unset -F key=cp_privesc_sudo_exec
+## su execution by a logged-in human; Looney Tunables (CVE-2023-4911) exploits run su in a loop, so expect bursts plus ANOM_ABEND crash records. [T1548, T1068] src: BFZ; QUALYS-LT. test: su -c true root (enter the password or cancel)
+-a always,exit -F arch=b64 -F path=/usr/bin/su -F perm=x -F auid>=1000 -F auid!=unset -F key=cp_privesc_sudo_exec
+## run0 (systemd 256+ sudo replacement); not audit-aware like systemd-run. [T1548] src: [new]. test: run0 true
+-a always,exit -F arch=b64 -F path=/usr/bin/run0 -F perm=x -F key=cp_privesc_sudo_exec
+## Any setuid-root execution by a logged-in human where real uid != effective uid: sudo, su, passwd, but also a planted setuid shell. [T1548.001] src: AUS/30-pci-dss-v31; STIG-R9 RHEL-09-654010 (execpriv). test: passwd --help (setuid root binary)
+-a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -F auid>=1000 -F auid!=unset -F key=cp_privesc_suid_exec
+## b32 twin of the setuid-root execution rule. [T1548.001] src: AUS/30-pci-dss-v31. test: needs a 32-bit setuid binary
+-a always,exit -F arch=b32 -S execve -C uid!=euid -F euid=0 -F auid>=1000 -F auid!=unset -F key=cp_privesc_suid_exec
+## Same for setgid-root (gid != egid, egid 0). [T1548.001] src: STIG-R9 RHEL-09-654015 (execpriv gid). test: run any setgid-root binary
+-a always,exit -F arch=b64 -S execve -C gid!=egid -F egid=0 -F auid>=1000 -F auid!=unset -F key=cp_privesc_suid_exec
+## Account database: /etc/passwd writes (a uid 0 line appended, or Dirty Pipe follow-up via normal tools). Note: Dirty Pipe itself writes through the page cache and never opens the file for write. [T1136.001, T1098] src: AUS/30-stig (identity); DIRTYPIPE. test: touch /etc/passwd
+-a always,exit -F arch=b64 -F path=/etc/passwd -F perm=wa -F key=cp_privesc_identity
+## b32 twin of the passwd watch. [T1136.001] src: AUS/30-stig. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/passwd -F perm=wa -F key=cp_privesc_identity
+## /etc/shadow writes. [T1098] src: AUS/30-stig (identity). test: touch /etc/shadow
+-a always,exit -F arch=b64 -F path=/etc/shadow -F perm=wa -F key=cp_privesc_identity
+## b32 twin of the shadow write watch. [T1098] src: AUS/30-stig. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/shadow -F perm=wa -F key=cp_privesc_identity
+## /etc/group writes (adding a user to sudo, wheel or docker). [T1098] src: AUS/30-stig (identity). test: touch /etc/group
+-a always,exit -F arch=b64 -F path=/etc/group -F perm=wa -F key=cp_privesc_identity
+## /etc/gshadow writes. [T1098] src: AUS/30-stig (identity). test: touch /etc/gshadow
+-a always,exit -F arch=b64 -F path=/etc/gshadow -F perm=wa -F key=cp_privesc_identity
+## /etc/subuid and /etc/subgid: user-namespace id ranges (rootless containers can be used to reach root-owned files). [T1098] src: N23 (etcpasswd). test: touch /etc/subuid
+-a always,exit -F arch=b64 -F path=/etc/subuid -F perm=wa -F key=cp_privesc_identity
+## /etc/nsswitch.conf: a new NSS source can inject users or load a library into every lookup. [T1556, T1574] src: N23 (etcpasswd). test: touch /etc/nsswitch.conf
+-a always,exit -F arch=b64 -F path=/etc/nsswitch.conf -F perm=wa -F key=cp_privesc_identity
+## useradd (also run by adduser): new local account. Shadow-utils also logs ADD_USER itself; this adds the full command line. [T1136.001] src: BFZ (T1078 list). test: useradd --help
+-a always,exit -F arch=b64 -F path=/usr/sbin/useradd -F perm=x -F key=cp_privesc_usermgmt
+## usermod: adding an existing account to a privileged group, changing uid to 0. [T1098] src: BFZ. test: usermod --help
+-a always,exit -F arch=b64 -F path=/usr/sbin/usermod -F perm=x -F key=cp_privesc_usermgmt
+## groupmod / gpasswd style group membership changes via gpasswd. [T1098] src: AUS/30-ospp-v42 (gpasswd). test: gpasswd --help
+-a always,exit -F arch=b64 -F path=/usr/bin/gpasswd -F perm=x -F key=cp_privesc_usermgmt
+## chpasswd: bulk password set (common in cloud-init and in droppers creating backdoor users). [T1098] src: [new]. test: chpasswd --help
+-a always,exit -F arch=b64 -F path=/usr/sbin/chpasswd -F perm=x -F key=cp_privesc_usermgmt

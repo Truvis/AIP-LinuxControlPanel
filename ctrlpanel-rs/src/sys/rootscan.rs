@@ -10,11 +10,11 @@
 //!
 //! | Check | The two views | Families that would show | Reference |
 //! |---|---|---|---|
-//! | Hidden processes (deep) | kill(pid, 0) and getpriority() over every PID vs getdents64 on /proc; threads mapped to their process by Tgid | Diamorphine, PUMAKIT, KoviD, LinkPro | ATT&CK T1014; unhide(8); proc_pid_task(5) |
+//! | Hidden processes (deep) | kill(pid, 0) and getpriority() over every PID vs getdents64 on /proc; threads mapped to their process by Tgid; Diamorphine's PF_INVISIBLE (0x01000000) in the flags of one found | Diamorphine, PUMAKIT, KoviD, LinkPro | ATT&CK T1014; unhide(8); proc_pid_task(5); diamorphine.h |
 //! | Mounts over /proc/PID | /proc/self/mountinfo | process hiding by bind mount | ATT&CK T1564.013 |
 //! | Hidden sockets | /proc/net/{tcp,udp}{,6} (read directly) vs netlink (ss) | Reptile, Syslogk, LinkPro hook tcp4_seq_show | ATT&CK T1014 |
 //! | Hidden ports (deep) | bind() on every TCP and UDP port vs /proc/net | the same, and hooks on netlink too | unhide-tcp(8) |
-//! | eBPF | bpf(BPF_PROG_GET_NEXT_ID) vs the prog_id of every bpf-prog descriptor in /proc/PID/fdinfo; map names; pins in /sys/fs/bpf; the kernel's bpf_probe_write_user warning | LinkPro hides its programs from the ID list, not from fdinfo | include/uapi/linux/bpf.h; kernel/trace/bpf_trace.c; Synacktiv |
+//! | eBPF | bpf(BPF_PROG_GET_NEXT_ID) vs PROG_GET_FD_BY_ID on every ID up to past the highest, and vs the prog_id of every bpf-prog descriptor in /proc/PID/fdinfo; map names; pins in /sys/fs/bpf; the kernel's bpf_probe_write_user warning (up to 6.13) | LinkPro hides its programs from the ID list, not from GET_FD_BY_ID or fdinfo | include/uapi/linux/bpf.h; kernel/trace/bpf_trace.c; Synacktiv; Datadog Security Labs |
 //! | Packet filters | `ss -0pb`: the classic BPF filters on packet sockets, and BPFDoor's magic constants | BPFDoor | ATT&CK T1205.002; Trend Micro |
 //! | ftrace hooks | /sys/kernel/tracing/enabled_functions (and touched_functions): a callback that may change the instruction pointer ("I") on a system call, directory or /proc function | PUMAKIT, KoviD, Caraxes | Documentation/trace/ftrace.rst |
 //! | Package verification (deep) | the files of system tools, core libraries and PAM modules vs dpkg --verify, rpm -V or pacman -Qkk | Skidmap's pam_unix and rm, Ebury's libkeyutils | ATT&CK T1554, T1556.003 |
@@ -24,8 +24,11 @@
 //! | Immutable files | FS_IOC_GETFLAGS on persistence files | locked persistence (TeamTNT) | ATT&CK T1222.002; chattr(1) |
 //! | Parent kthreadd | /proc/PID/stat: a user process whose parent is PID 2 | PUMAKIT runs commands under kthreadd | Elastic Security Labs |
 //!
+//! More views are in sys::hiding (the kernel log, taint resets, eBPF helpers, kprobes, hidden
+//! modules, mount namespaces, the loader, login records).
+//!
 //! Limits: a rootkit that hooks both views agrees with itself; one that resets the taint flags
-//! (KoviD does) leaves none. A clean scan is evidence, not proof. Nothing here runs or loads
+//! and filters the log's taint messages too (Singularity) leaves none. A clean scan is evidence, not proof. Nothing here runs or loads
 //! anything a rootkit could be; the bind probe holds each port for a moment and lets it go.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,7 +160,11 @@ pub fn hidden_processes(ctx: &Ctx) -> (Vec<Hit>, String) {
     for pid in first {
         let (k, g) = answers(pid);
         if (k || g) && !again.contains(&pid) {
-            hits.push(Hit::new(Level::Alert, "hidden process", format!("PID {pid} {}", comm(ctx, pid)), "answers kill(0) and getpriority, but the kernel's /proc listing leaves it out", "A kernel hook on getdents hides it (Diamorphine, PUMAKIT, KoviD do this; ATT&CK T1014). /proc/PID can still be opened: look at its exe, cmdline and maps, and capture memory before rebooting."));
+            // Diamorphine marks what it hides with its PF_INVISIBLE flag (0x01000000, a value
+            // the kernel leaves unused): the flags field of /proc/PID/stat still shows it
+            let marked = read(ctx, &format!("/proc/{pid}/stat")).as_deref().and_then(stat_ppid_flags).is_some_and(|(_, f)| f & PF_INVISIBLE != 0);
+            let what = if marked { "answers kill(0) and getpriority, but the kernel's /proc listing leaves it out; its flags carry Diamorphine's PF_INVISIBLE (0x01000000)" } else { "answers kill(0) and getpriority, but the kernel's /proc listing leaves it out" };
+            hits.push(Hit::new(Level::Alert, "hidden process", format!("PID {pid} {}", comm(ctx, pid)), what, "A kernel hook on getdents hides it (Diamorphine, PUMAKIT, KoviD do this; ATT&CK T1014). /proc/PID can still be opened: look at its exe, cmdline and maps, and capture memory before rebooting."));
         }
     }
     for pid in disagree {
@@ -308,7 +315,7 @@ pub fn hidden_ports(ctx: &Ctx) -> (Vec<Hit>, String) {
 // ------------------------------------------------------------------------------- eBPF
 
 /// The bpf(2) commands (enum bpf_cmd in include/uapi/linux/bpf.h, kernel 6.12).
-mod bpf {
+pub(crate) mod bpf {
     pub const PROG_GET_NEXT_ID: i64 = 11;
     pub const MAP_GET_NEXT_ID: i64 = 12;
     pub const PROG_GET_FD_BY_ID: i64 = 13;
@@ -365,6 +372,42 @@ mod bpf {
         (r >= 0).then_some(info)
     }
 
+    /// A program's translated instructions (what the verifier left, as bpftool dumps them), from
+    /// OBJ_GET_INFO_BY_FD: struct bpf_prog_info's xlated_prog_len (u32 at 20) is asked for first,
+    /// then the instructions with xlated_prog_insns (a pointer at 32). None when the program is
+    /// gone or the kernel gives no instructions (no CAP_BPF/CAP_SYS_ADMIN).
+    pub fn insns(id: u32) -> Option<Vec<[u8; 8]>> {
+        let mut a = [0u8; 128];
+        a[0..4].copy_from_slice(&id.to_ne_bytes());
+        let fd = call(PROG_GET_FD_BY_ID, &mut a);
+        if fd < 0 {
+            return None;
+        }
+        let get = |info: &mut [u8; 128]| -> bool {
+            let mut b = [0u8; 128];
+            b[0..4].copy_from_slice(&(fd as u32).to_ne_bytes());
+            b[4..8].copy_from_slice(&(info.len() as u32).to_ne_bytes());
+            b[8..16].copy_from_slice(&(info.as_mut_ptr() as u64).to_ne_bytes());
+            call(OBJ_GET_INFO_BY_FD, &mut b) >= 0
+        };
+        let mut info = [0u8; 128];
+        let len = if get(&mut info) { u32_at(&info, 20) as usize } else { 0 };
+        let mut out = None;
+        if len > 0 && len % 8 == 0 && len <= 8 << 20 {
+            let mut buf = vec![0u8; len];
+            let mut info = [0u8; 128];
+            info[20..24].copy_from_slice(&(len as u32).to_ne_bytes());
+            info[32..40].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
+            // the kernel sets xlated_prog_insns to 0 when it may not show them
+            if get(&mut info) && u64::from_ne_bytes(info[32..40].try_into().unwrap_or([0; 8])) != 0 {
+                out = Some(buf.chunks_exact(8).map(|c| c.try_into().unwrap_or([0; 8])).collect());
+            }
+        }
+        // SAFETY: closes the descriptor PROG_GET_FD_BY_ID returned.
+        unsafe { libc::close(fd as i32) };
+        out
+    }
+
     /// A NUL-padded name of up to 16 bytes at `off`.
     pub fn name(info: &[u8; 128], off: usize) -> String {
         let n = &info[off..off + 16];
@@ -386,15 +429,28 @@ pub const PROG_TYPES: [&str; 33] = [
 
 /// The kinds that see or change what the kernel and programs do (kprobes, tracepoints, fentry,
 /// LSM hooks), or every packet before the stack does (XDP, tc): what an eBPF rootkit uses.
-const WATCHING: [&str; 10] = ["kprobe", "tracepoint", "raw_tracepoint", "raw_tracepoint_writable", "tracing", "lsm", "ext", "perf_event", "xdp", "sched_cls"];
+const WATCHING: [&str; 12] = ["kprobe", "tracepoint", "raw_tracepoint", "raw_tracepoint_writable", "tracing", "lsm", "ext", "perf_event", "xdp", "sched_cls", "netfilter", "sk_lookup"];
 
-/// Map names from LinkPro (Synacktiv's analysis).
-const BAD_MAPS: [&str; 2] = ["pids_to_hide_map", "knock_map"];
+/// Map names from LinkPro (Synacktiv's IOC table and code), as the kernel keeps them: at most
+/// 15 characters (BPF_OBJ_NAME_LEN is 16 with the NUL, and cilium/ebpf cuts the rest), so
+/// pids_to_hide_map is pids_to_hide_ma. Alert names are LinkPro's own; conf_map and rev_port
+/// are generic enough to be a review alone.
+const BAD_MAPS: [(&str, Level); 6] = [("pids_to_hide_ma", Level::Alert), ("knock_map", Level::Alert), ("main_ebpf_progs", Level::Alert), ("hideEbpfMap", Level::Alert), ("conf_map", Level::Review), ("rev_port", Level::Review)];
 
 /// Programs and maps held through /proc/PID/fd, from their fdinfo ("prog_id:" or "map_id:"
 /// lines): id -> holders "comm[pid]".
 pub fn fdinfo_ids(fdinfo: &str, key: &str) -> Option<u32> {
     fdinfo.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().parse().ok())
+}
+
+/// Every eBPF program held by a process: id -> holders "comm[pid]".
+pub fn held_progs(ctx: &Ctx) -> BTreeMap<u32, Vec<String>> {
+    held(ctx).0
+}
+
+/// A process's name, for another module's finding.
+pub fn comm_of(ctx: &Ctx, pid: u32) -> String {
+    comm(ctx, pid)
 }
 
 /// Every eBPF program and map held by a process: (programs, maps), id -> holders.
@@ -422,7 +478,8 @@ fn held(ctx: &Ctx) -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32, Vec<String>>) {
 
 /// The kernel's warning when a program that may write to user memory loads (bpf_trace.c:
 /// "%s[%d] is installing a program with bpf_probe_write_user helper that may corrupt user
-/// memory!").
+/// memory!"). Kernels up to 6.13 print it; commit b28573ebfabe removed it in 6.14, where
+/// sys::hiding reads each program's helper calls instead.
 pub fn probe_write_lines(dmesg: &str) -> Vec<String> {
     dmesg.lines().filter(|l| l.contains("is installing a program with bpf_probe_write_user helper")).map(|l| crate::util::sanitize(l.trim())).collect()
 }
@@ -446,8 +503,18 @@ pub fn ebpf(ctx: &Ctx, dmesg: &str) -> (Vec<Hit>, String) {
     let maps = bpf::ids(bpf::MAP_GET_NEXT_ID).unwrap_or_default();
     let (held_progs, held_maps) = held(ctx);
     let listed: BTreeSet<u32> = progs.iter().copied().collect();
+    // IDs are handed out in order: one the list skips, below the highest or a little past it,
+    // that still opens with PROG_GET_FD_BY_ID is hidden from the list (LinkPro's hook makes
+    // GET_NEXT_ID say ENOENT; Datadog Security Labs)
+    let top = progs.iter().max().copied().unwrap_or(0).saturating_add(512).min(1 << 20);
+    for id in (1..=top).filter(|i| !listed.contains(i)) {
+        if bpf::info(bpf::PROG_GET_FD_BY_ID, id).is_some() && !bpf::ids(bpf::PROG_GET_NEXT_ID).unwrap_or_default().contains(&id) {
+            let who = held_progs.get(&id).map(|w| w.join(", ")).unwrap_or_else(|| "no process".into());
+            hits.push(Hit::new(Level::Alert, "ebpf", format!("program {id}"), format!("opens by its ID, missing from the kernel's list of programs; held by {who}"), "A hook on the bpf system call drops the program from BPF_PROG_GET_NEXT_ID (bpftool prog list) while it still exists: LinkPro does this (Synacktiv; Datadog Security Labs; ATT&CK T1014)."));
+        }
+    }
     for (id, who) in &held_progs {
-        if !listed.contains(id) {
+        if !listed.contains(id) && !hits.iter().any(|h| h.place == format!("program {id}")) {
             hits.push(Hit::new(Level::Alert, "ebpf", format!("program {id}"), format!("held by {}, missing from the kernel's list of programs", who.join(", ")), "A hook on the bpf system call hides the program from bpftool and BPF_PROG_GET_NEXT_ID (LinkPro does this; ATT&CK T1014). Its holder is the loader."));
         }
     }
@@ -467,9 +534,9 @@ pub fn ebpf(ctx: &Ctx, dmesg: &str) -> (Vec<Hit>, String) {
         let Some(info) = bpf::info(bpf::MAP_GET_FD_BY_ID, *id) else { continue };
         // struct bpf_map_info: name[16] at 24
         let name = bpf::name(&info, 24);
-        if BAD_MAPS.contains(&name.as_str()) {
+        if let Some((_, level)) = BAD_MAPS.iter().find(|(n, _)| *n == name) {
             let who = held_maps.get(id).map(|w| w.join(", ")).unwrap_or_default();
-            hits.push(Hit::new(Level::Alert, "ebpf", format!("map {id} {name}"), format!("a map with LinkPro's name{}", if who.is_empty() { String::new() } else { format!(", held by {who}") }), "LinkPro keeps the PIDs it hides and its knock list in maps of these names (Synacktiv); its programs can hide, its maps stay listed."));
+            hits.push(Hit::new(*level, "ebpf", format!("map {id} {name}"), format!("a map with LinkPro's name{}", if who.is_empty() { String::new() } else { format!(", held by {who}") }), "LinkPro keeps the PIDs it hides and its knock list in maps of these names (Synacktiv); its programs can hide, its maps stay listed."));
         }
     }
     let pins = pinned(ctx);
@@ -624,7 +691,7 @@ pub fn ftrace(ctx: &Ctx) -> (Vec<Hit>, String) {
 // ------------------------------------------------------------------------------- known files
 
 /// Files and directories the public reports name, with who uses them and where it is written.
-pub const ARTIFACTS: [(&str, &str, Level); 18] = [
+pub const ARTIFACTS: [(&str, &str, Level); 25] = [
     ("/reptile", "Reptile's home (AhnLab ASEC)", Level::Alert),
     ("/var/lib/fwupdd", "UNC3886's Reptile (Mandiant)", Level::Alert),
     ("/usr/include/certbot.h", "Symbiote's stolen-credentials file (Intezer)", Level::Alert),
@@ -643,6 +710,13 @@ pub const ARTIFACTS: [(&str, &str, Level); 18] = [
     ("/etc/systemd/system/systemd-resolveld.service", "LinkPro's service (Synacktiv)", Level::Alert),
     ("/usr/bin/kaudited", "Skidmap's miner launcher (Trend Micro)", Level::Alert),
     ("/sys/module/diamorphine", "Diamorphine's module (its source: hidden from /proc/modules, not from sysfs)", Level::Alert),
+    ("/usr/lib/.system/.tmp~data.resolveld", "LinkPro's copy of itself (Synacktiv)", Level::Alert),
+    ("/root/.tmp~data.ok", "LinkPro's marker (Synacktiv)", Level::Alert),
+    ("/lib/libntpVnQE6mk", "OrBit's install folder; the patched loader reads /lib/libntpVnQE6mk/.l (Intezer, Stormshield)", Level::Alert),
+    ("/dev/shm/ldx", "OrBit's volatile install folder (Intezer)", Level::Alert),
+    ("/var/log/vl_boot.log", "VoidLink's boot loader log (Elastic Security Labs)", Level::Alert),
+    ("/sys/fs/bpf/vl_hide_tcp", "VoidLink's pinned eBPF map that hides ports (Elastic Security Labs)", Level::Alert),
+    ("/root/kernel5x_new/vl_stealth.ko", "VoidLink's kernel module (Elastic Security Labs)", Level::Alert),
 ];
 
 /// Files of known families, found with a direct stat; also whether their directory's listing
@@ -791,6 +865,8 @@ pub fn taint(ctx: &Ctx, dmesg: &str) -> (Vec<Hit>, String) {
             hits.push(Hit::new(Level::Review, "taint", &m, "tainted the kernel earlier in this boot and isn't loaded now", "Unloaded since, or hiding from both lists (KoviD leaves /sys/module too). Ask who loaded it: journalctl -k, the audit log (init_module, finit_module)."));
         }
     }
+    // a bit the log shows and the value lacks: cleared by kernel code
+    hits.extend(crate::sys::hiding::taint_reset(&crate::sys::hiding::logged_taint(dmesg), v));
     let letters: String = bits.iter().map(|(l, _)| *l).collect();
     (hits, if v == 0 { "the kernel isn't tainted".into() } else { format!("taint {v} ({letters})") })
 }
@@ -849,6 +925,10 @@ pub fn immutable(ctx: &Ctx) -> (Vec<Hit>, String) {
 /// The PF_KTHREAD flag (include/linux/sched.h).
 const PF_KTHREAD: u64 = 0x0020_0000;
 
+/// Diamorphine's PF_INVISIBLE (diamorphine.h): 0x01000000, PF__HOLE__01000000 in the kernel's
+/// own list (include/linux/sched.h, 6.12), so no kernel code sets it.
+const PF_INVISIBLE: u64 = 0x0100_0000;
+
 /// (ppid, flags) from /proc/PID/stat: fields 4 and 9, counted after the ")" that ends comm.
 pub fn stat_ppid_flags(stat: &str) -> Option<(u32, u64)> {
     let w: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
@@ -881,17 +961,48 @@ pub fn kthreadd_children(ctx: &Ctx) -> (Vec<Hit>, String) {
 
 // ------------------------------------------------------------------------------- the scans
 
-/// The kernel log, when it can be read (root, or kernel.dmesg_restrict=0).
-fn dmesg(ctx: &Ctx) -> String {
-    if ctx.have("dmesg") { ctx.cmd(&["dmesg"]).out } else { String::new() }
+/// Signs on running processes (sys::suspect): dressed as a kernel thread, run from memory, a
+/// temporary or dotted directory or a deleted file, BPFDoor's disguises, argv[0] naming another
+/// file, the loader started directly, packet sockets held by unusual programs.
+pub fn process_signs(ctx: &Ctx) -> (Vec<Hit>, String) {
+    let raw = crate::sys::suspect::raw_sockets(&ctx.root);
+    let pids = raw::list_dir(&ctx.root.p("/proc")).map(numbers).unwrap_or_default();
+    let mut hits = Vec::new();
+    for pid in &pids {
+        for s in crate::sys::suspect::signs(&ctx.root, *pid as i32, &raw) {
+            if s.level == Level::Info {
+                continue;
+            }
+            let attack = if s.attack.is_empty() { String::new() } else { format!(" (ATT&CK {})", s.attack) };
+            hits.push(Hit::new(s.level, "process", format!("PID {pid} {}", comm(ctx, *pid)), &s.what, format!("A process that hides what it is{attack}: look at /proc/{pid}/exe, its parent and its open files before stopping it.")));
+        }
+    }
+    (hits, format!("{} processes", pids.len()))
 }
 
 /// The quick checks: a second or two. Inside a container the kernel-wide ones belong to the
 /// host and are left out.
 pub fn quick(ctx: &Ctx) -> Report {
+    use crate::sys::hiding;
     let mut r = Report::default();
-    let log = dmesg(ctx);
+    let klog = hiding::kernel_log(ctx);
+    let log = klog.text();
     r.add("Mounts over /proc/PID", proc_mount_hits(ctx));
+    r.add("Mount namespaces", hiding::mount_namespaces(ctx));
+    r.add("Process signs", process_signs(ctx));
+    r.add("Loader", hiding::loader(ctx));
+    r.add("Login records", hiding::login_records(ctx, crate::util::now_epoch() as i64));
+    r.add("Namespace sockets", crate::sys::footholds::netns_sockets(ctx));
+    r.add("io_uring", crate::sys::footholds::io_uring(ctx));
+    // the package database: read once (dpkg's lists, one rpm -qa, pacman's files), shared
+    use crate::sys::footholds;
+    r.add("NSS modules", footholds::nss(ctx));
+    r.add("polkit", footholds::polkit(ctx));
+    r.add("D-Bus services", footholds::dbus(ctx));
+    if !ctx.in_container {
+        r.add("Boot chain", footholds::boot_chain(ctx));
+    }
+    r.add("Unpackaged programs", footholds::unpackaged(ctx));
     r.add("Hidden sockets", hidden_sockets(ctx));
     r.add("Packet filters", packet_filters(ctx));
     r.add("Known files", known_files(ctx));
@@ -899,10 +1010,15 @@ pub fn quick(ctx: &Ctx) -> Report {
     r.add("Immutable files", immutable(ctx));
     r.add("Parent kthreadd", kthreadd_children(ctx));
     if ctx.in_container {
-        r.ran.push(Ran { check: "eBPF, ftrace, taint", summary: "the kernel belongs to the container host: scan it there".into() });
+        r.ran.push(Ran { check: "Kernel checks", summary: "the kernel log, eBPF, kprobes, ftrace, modules and taint belong to the container host: scan it there".into() });
     } else {
+        r.add("Kernel log", hiding::log_cleared(&klog));
         r.add("eBPF", ebpf(ctx, &log));
+        r.add("eBPF helpers", hiding::ebpf_helpers(ctx));
+        r.add("Kprobes", hiding::kprobes(ctx));
         r.add("ftrace hooks", ftrace(ctx));
+        r.add("Hidden modules", hiding::hidden_modules(ctx));
+        r.add("Netfilter hooks", crate::sys::footholds::nft_hooks(ctx));
         r.add("Kernel taint", taint(ctx, &log));
     }
     r.hits.sort_by_key(|h| h.level);

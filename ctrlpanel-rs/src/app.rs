@@ -151,6 +151,11 @@ pub enum Act {
         /// Tells the view which form the values come from.
         tag: &'static str,
     },
+    /// Copy text to the clipboard (the panel's, and the terminal's through OSC 52): public
+    /// keys and fingerprints, never a secret.
+    Copy(String),
+    /// Open one of the shell's own forms or a file (the Settings section's rows).
+    Panel(Panel),
     /// Open a file in the user's editor; `initial` is the content for a new file (None: the
     /// file as it is). The result goes to [`View::edited`].
     Edit {
@@ -161,8 +166,24 @@ pub enum Act {
     },
 }
 
+/// What the Settings section asks the shell to open: the forms the shell answers itself, and
+/// files shown formatted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Panel {
+    /// The Settings form, with field `.0` in focus.
+    Settings(usize),
+    /// The Report form, with this report ("full" or a report::SECTIONS id) chosen.
+    Report(String),
+    /// Export a system profile.
+    ProfileExport,
+    /// Load a system profile.
+    ProfileLoad,
+    /// Show a file (Markdown formatted).
+    File(String),
+}
+
 /// One line of a form: a label, the value being edited, and a hint shown for it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Field {
     /// Shown before the value, right-aligned with the other labels.
     pub label: String,
@@ -177,12 +198,21 @@ pub struct Field {
     pub show_if: Option<(usize, String)>,
     /// A password: drawn as dots, never copied with Ctrl-C.
     pub secret: bool,
+    /// Takes several lines (a pasted private key): a paste keeps its line breaks, and the field
+    /// draws as a count of what was pasted.
+    pub multiline: bool,
 }
 
 impl Field {
     /// A text field with its label, starting value and hint.
     pub fn new(label: &str, value: impl Into<String>, hint: &str) -> Field {
-        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None, secret: false }
+        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None, secret: false, multiline: false }
+    }
+
+    /// A secret that is pasted rather than typed, line breaks and all (a private key): drawn as
+    /// how many lines came in, never copied with Ctrl-C.
+    pub fn pasted(label: &str, hint: &str) -> Field {
+        Field { multiline: true, ..Field::secret(label, hint) }
     }
 
     /// A password field: what is typed shows as dots and stays out of the clipboard.
@@ -223,6 +253,17 @@ impl Field {
         self.choices.len() > 6
     }
 }
+
+/// A field for debugging output, its value left out when it is a secret (a password, a key).
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.secret { format!("<secret, {} bytes>", self.value.len()) } else { self.value.clone() };
+        f.debug_struct("Field").field("label", &self.label).field("value", &value).field("choices", &self.choices).field("show_if", &self.show_if).finish()
+    }
+}
+
+/// The most a multi-line field ([`Field::pasted`]) takes: a private key file is a few KiB.
+const MULTILINE_MAX: usize = 64 << 10;
 
 /// Whether a form's field `i` is shown, given the values of the fields it depends on.
 fn shown(fields: &[Field], i: usize) -> bool {
@@ -329,6 +370,11 @@ pub trait View {
     fn tab(&self) -> usize {
         0
     }
+    /// How deep tab `i` sits in the sidebar tree: 0 under the section, 1 under the tab of depth
+    /// 0 before it (Security › Controls › auditd).
+    fn tab_depth(&self, _i: usize) -> u8 {
+        0
+    }
     /// Show tab `i` (in range): reset what belongs to the old one and load what the new one
     /// needs. What it returns is handled like a key's [`Act`] (a message when it can't).
     fn set_tab(&mut self, _i: usize, _sh: &Shared) -> Act {
@@ -416,19 +462,16 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
     Ok(r)
 }
 
-/// The header's About label (A, or a click, opens it).
-const ABOUT_LABEL: &str = " About ";
-/// The header's Settings label, just left of About.
-const SETTINGS_LABEL: &str = " ⚙ Settings ";
 /// The tag of the Settings form, which the App answers itself.
 const SETTINGS_TAG: &str = "settings";
 
 /// Settings' choices for opening the panel on SSH logins.
 const AUTOSTART_MODES: [&str; 3] = ["off", "everyone", "these users and groups"];
-/// The header's Report label, left of Settings.
-const REPORT_LABEL: &str = " ▤ Report ";
 /// The tag of the Report form, which the App answers itself.
 const REPORT_TAG: &str = "report";
+
+/// The header's rows (of its three) for the host line and the meters.
+const HEADER_ROWS: (u16, u16) = (1, 2);
 
 /// The tag of the Export profile form, which the App answers itself.
 const PROFILE_EXPORT_TAG: &str = "profile-export";
@@ -522,14 +565,16 @@ fn draw_need_root(f: &mut Frame, area: Rect, what: &str) {
     popup(f, r, "Root needed", YELLOW, text, 0, &buttons);
 }
 
-/// The About box, centered: the product, its version and one line on what it is; the
-/// copyright and license; the website, contact and GitHub; and an OK button.
-fn draw_about(f: &mut Frame, area: Rect) {
+/// The Settings section's About page: the mark when there is room (`room` lines), the product,
+/// its version and one line on what it is; the copyright and license; the website, contact and
+/// GitHub; then where the panel keeps what it writes. `width` centres the blocks of links.
+pub(crate) fn about_page(width: usize, room: usize) -> Vec<Line<'static>> {
     let links = [("Website", env!("CARGO_PKG_HOMEPAGE")), ("Contact", crate::CONTACT), ("GitHub", env!("CARGO_PKG_REPOSITORY"))];
+    let settings = config_dir().map(|d| d.join("config").display().to_string()).unwrap_or_else(|| "not kept (no HOME)".into());
+    let kept = [("Settings", settings), ("Changes", "/var/lib/ctrlpanel/changes".to_string()), ("Reports", crate::report::default_dir()), ("Profiles", crate::sysprofile::DIR.to_string())];
     // the links are a left-aligned block, centred as a whole
-    let link_w = links.iter().map(|(_, v)| 10 + v.chars().count()).max().unwrap_or(0);
-    let w = (link_w as u16 + 14).max(62).min(area.width.saturating_sub(2));
-    let pad = " ".repeat((w.saturating_sub(8) as usize).saturating_sub(link_w) / 2);
+    let link_w = links.iter().map(|(_, v)| v.chars().count()).chain(kept.iter().map(|(_, v)| v.chars().count())).max().unwrap_or(0) + 10;
+    let pad = " ".repeat(width.saturating_sub(link_w) / 2);
     let mut text = vec![
         Line::from(Span::styled(format!("◆ {}", crate::PRODUCT), bold(ACCENT))).centered(),
         Line::from(Span::styled(concat!("ctrlpanel  version ", env!("CARGO_PKG_VERSION")), fg(FG))).centered(),
@@ -542,17 +587,21 @@ fn draw_about(f: &mut Frame, area: Rect) {
     for (k, v) in links {
         text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(CYAN))]));
     }
+    text.push(Line::from(""));
+    text.push(Line::from(Span::styled("Where the panel keeps what it writes", bold(FG))).centered());
+    for (k, v) in kept {
+        text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(FG))]));
+    }
     text.extend([Line::from(""), Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered()]);
-    // the mark on top, when the window has room for it as well
+    // the mark on top, when there is room for it as well
     let mark = crate::logo::lines();
-    if area.height as usize >= text.len() + mark.len() + 1 + POPUP_CHROME as usize {
+    if room > text.len() + mark.len() {
         let mut with = mark.into_iter().map(Line::centered).collect::<Vec<_>>();
         with.push(Line::from(""));
         with.append(&mut text);
         text = with;
     }
-    let r = area.centered(Constraint::Length(w), Constraint::Length((text.len() as u16 + POPUP_CHROME).min(area.height)));
-    popup(f, r, "About", ACCENT, text, 0, &[("OK", KeyCode::Enter, ACCENT)]);
+    text
 }
 
 // ------------------------------------------------------------------------------- dialogs
@@ -683,9 +732,6 @@ enum Dialog {
         /// The key help, scrollable.
         pane: TextPane,
     },
-    /// The About box: product, version, copyright, website, contact and GitHub; any of
-    /// Enter, Esc, q or A closes it.
-    About,
 }
 
 /// The running TUI: the views, the dialog on top, and the status line.
@@ -769,6 +815,8 @@ pub struct App {
     restart_sudo: bool,
     /// An Act from a box is being handled: a box it opens goes on top of that one (see `back`).
     nesting: bool,
+    /// The header's live meters, sampled once a second.
+    meters: crate::meters::Meters,
 }
 
 /// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
@@ -827,7 +875,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false, nesting: false }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -925,6 +973,7 @@ impl App {
                     set_theme(i);
                 }
                 last_tick = Instant::now();
+                self.meters.sample();
                 self.views[0].tick(&self.sh);
                 if self.cur != 0 {
                     self.views[self.cur].tick(&self.sh);
@@ -1200,7 +1249,17 @@ impl App {
                 if let Some(f) = fields.get_mut(*focus)
                     && f.choices.is_empty()
                 {
-                    f.value.extend(text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()));
+                    if f.multiline {
+                        // a key file: its lines kept (CR dropped), at most 64 KiB
+                        for c in text.chars().filter(|c| *c == '\n' || !c.is_control()) {
+                            if f.value.len() >= MULTILINE_MAX {
+                                break;
+                            }
+                            f.value.push(c);
+                        }
+                    } else {
+                        f.value.extend(text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()));
+                    }
                 }
             }
             None if self.filtering => {
@@ -1223,6 +1282,20 @@ impl App {
         }
         match a {
             Act::None => {}
+            Act::Panel(p) => match p {
+                Panel::Settings(focus) => self.open_settings(focus),
+                Panel::Report(section) => self.open_report(&section),
+                Panel::ProfileExport => self.open_profile_export(),
+                Panel::ProfileLoad => self.open_profile_load(),
+                Panel::File(path) => match file_detail(&path) {
+                    Ok(d) => {
+                        self.origin = self.cur;
+                        self.dialog = Some(d);
+                    }
+                    Err(e) => self.set_status(e, Level::Warn),
+                },
+            },
+            Act::Copy(text) => self.copy(text),
             Act::Prepare { title, job } => {
                 self.origin = self.cur;
                 let (tx, rx) = channel();
@@ -1641,6 +1714,8 @@ impl App {
         }
         if k.code == KeyCode::Left && !(top_tabs && self.views[self.cur].tab() > 0) {
             self.side_focus = true;
+            // the cursor on the sub-section shown, so ↑ ↓ step on from it (Controls ↓ auditd)
+            self.side_on_sub = self.cur < self.fixed && tabs > 1;
             return;
         }
         if k.code == KeyCode::Right && !top_tabs {
@@ -1672,7 +1747,7 @@ impl App {
                 pane.set(self.help_lines());
                 self.dialog = Some(Dialog::Help { pane });
             }
-            KeyCode::Char('A') => self.open_about(),
+            KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
             // every column in full, or fitted to the screen; remembered like the theme
             KeyCode::Char('W') => {
                 set_wide(!wide());
@@ -1683,7 +1758,7 @@ impl App {
                     Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
                 }
             }
-            KeyCode::Char(',') => self.open_settings(),
+            KeyCode::Char(',') => self.open_settings_tab(0),
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
                 let name = THEMES[theme()].0;
@@ -1945,10 +2020,6 @@ impl App {
                     }
                 }
             }
-            Dialog::About => match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'A' | ' ') => {}
-                _ => self.dialog = Some(Dialog::About),
-            },
             Dialog::NeedRoot { what } => match (k.code, root_helper()) {
                 (KeyCode::Char('y') | KeyCode::Enter, Some(_)) => {
                     self.restart_sudo = true;
@@ -2043,6 +2114,11 @@ impl App {
                         let a = self.views[self.origin].form_edit(tag, &self.sh);
                         self.handle(a);
                         return;
+                    }
+                    // A key pasted where the terminal doesn't bracket pastes arrives as keys: until its
+                    // END line, Enter is one of its line breaks, not the end of the form.
+                    KeyCode::Enter if fields.get(focus).is_some_and(|f| f.multiline && f.value.contains("-----BEGIN") && !f.value.contains("-----END") && f.value.len() < MULTILINE_MAX) => {
+                        fields[focus].value.push('\n');
                     }
                     // The trimmed values go to the view that asked, which returns what to do next, or
                     // an error that keeps the form open. A hidden field counts as empty.
@@ -2167,9 +2243,9 @@ impl App {
                             f.value.clear();
                         }
                     }
-                    // At most 300 bytes a field.
+                    // At most 300 bytes a field (a pasted key: 64 KiB).
                     KeyCode::Char(c) if !c.is_control() => {
-                        if let Some(f) = fields.get_mut(focus).filter(|f| f.value.len() < 300) {
+                        if let Some(f) = fields.get_mut(focus).filter(|f| f.value.len() < if f.multiline { MULTILINE_MAX } else { 300 }) {
                             f.value.push(c);
                         }
                     }
@@ -2184,7 +2260,7 @@ impl App {
     fn help_lines(&self) -> Vec<Line<'static>> {
         let mut v = vec![heading("Everywhere")];
         for (k, d) in [
-            ("1-9 0 - = +", "jump to a section (or click it)"),
+            ("1-9 0 - = + * ! ,", "jump to a section (or click it)"),
             ("Tab / Shift-Tab", "next / previous section"),
             ("Left Right", "previous / next tab of the section (or click a tab)"),
             ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
@@ -2194,11 +2270,12 @@ impl App {
             ("< >", "sort by the previous / next column (or click a column header)"),
             ("R", "refresh this section"),
             ("?", "this help"),
-            ("A", "about ctrlpanel (or click About in the header)"),
+            ("A", "about ctrlpanel: Settings › About (or click the mark at the top left)"),
             ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
             ("status bar", "a click on a file it names opens it (a Markdown report formatted); elsewhere copies the message. Shift+drag selects text in most terminals"),
             ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
-            (",", "settings: theme, animations, the section to open at (or click Settings in the header)"),
+            (",", "the Settings section: theme, animations, where to open, reports, About"),
+            ("header meters", "a click on CPU, memory, load, disk, network or temperature opens where it is broken down"),
             ("q / Ctrl-C", "quit"),
         ] {
             v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
@@ -2294,10 +2371,8 @@ impl App {
                 }
             }
             Hit::Filter if self.dialog.is_none() && self.views[cur].table().is_some() => self.filtering = true,
-            Hit::About if self.dialog.is_none() => self.open_about(),
+            Hit::About if self.dialog.is_none() => self.open_settings_tab(crate::views::settings::ABOUT),
             Hit::ReadOnly if self.dialog.is_none() => self.need_root("Changing anything"),
-            Hit::Settings if self.dialog.is_none() => self.open_settings(),
-            Hit::Report if self.dialog.is_none() => self.open_report(),
             // a file the status line names: open it, a report formatted
             Hit::File(path) if self.dialog.is_none() => match file_detail(&path) {
                 Ok(d) => self.dialog = Some(d),
@@ -2454,9 +2529,17 @@ impl App {
         self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions, links: Vec::new(), sel: None, file: None, proc: None });
     }
 
-    /// Open the About box.
-    fn open_about(&mut self) {
-        self.dialog = Some(Dialog::About);
+    /// Show the Settings section at tab `t` (Settings, Report or About).
+    fn open_settings_tab(&mut self, t: usize) {
+        let i = crate::views::SETTINGS;
+        if i >= self.views.len() {
+            return;
+        }
+        self.switch(i);
+        self.side_on_sub = true;
+        self.side_focus = false;
+        let a = self.views[i].set_tab(t, &self.sh);
+        self.handle(a);
     }
 
     /// Not root: say what needs it and offer the restart as root.
@@ -2467,7 +2550,7 @@ impl App {
 
     /// Open Settings: the panel's own defaults, kept for next time. Its form is answered here,
     /// not by a view (the tag "settings").
-    fn open_settings(&mut self) {
+    fn open_settings(&mut self, focus: usize) {
         let c = Config::load();
         let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
         let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
@@ -2503,7 +2586,8 @@ impl App {
         }
         self.origin = self.cur;
         self.dropdown = None;
-        self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus: 0, tag: SETTINGS_TAG, error: String::new(), edit: false });
+        let focus = if focus < fields.len() && shown(&fields, focus) { focus } else { 0 };
+        self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus, tag: SETTINGS_TAG, error: String::new(), edit: false });
     }
 
     /// Whether a point is on the terminal panel's screen.
@@ -2581,13 +2665,15 @@ impl App {
         self.dialog = Some(Dialog::Form { title: "Load a system profile".into(), fields, focus: 0, tag: PROFILE_LOAD_TAG, error: String::new(), edit: false });
     }
 
-    /// The Report form: which section (or the full report) and where to save it.
-    fn open_report(&mut self) {
+    /// The Report form: which section (or the full report, `section` chosen to start with) and
+    /// where to save it.
+    fn open_report(&mut self, section: &str) {
         let mut choices: Vec<String> = vec!["full: every section".into()];
         choices.extend(crate::report::SECTIONS.iter().map(|(id, t)| format!("{id}: {t}")));
         let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+        let first = refs.iter().copied().find(|c| c.split(':').next() == Some(section)).unwrap_or(refs[0]);
         let fields = vec![
-            Field::choice("Report", refs[0], &refs, "a Markdown snapshot: tables, usage bars, and the firewall's traffic path as a Mermaid diagram"),
+            Field::choice("Report", first, &refs, "a Markdown snapshot: tables, usage bars, and the firewall's traffic path as a Mermaid diagram"),
             Field::new("Save in", crate::report::default_dir(), "a folder; the file is named after the section, the host and the time, mode 0600"),
         ];
         self.origin = self.cur;
@@ -2682,7 +2768,10 @@ impl App {
         f.render_widget(Paragraph::new(crate::logo::mini()), mark);
         hit(mark, Hit::About);
         let after = mark.x + mark.width + 1 - header.x;
-        self.draw_header(f, Rect { x: header.x + after, y: header.y + 1, width: header.width.saturating_sub(after + 1), height: 1 });
+        // the host on the middle row, the live meters under it
+        let row = |y: u16| Rect { x: header.x + after, y: header.y + y, width: header.width.saturating_sub(after + 1), height: 1 };
+        self.draw_header(f, row(HEADER_ROWS.0));
+        crate::meters::draw(f, Rect { x: row(0).x + 1, ..row(HEADER_ROWS.1) }, &self.meters);
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
         // (The built-in sections list their sub-sections in the sidebar tree; an app's section
@@ -2693,7 +2782,18 @@ impl App {
             main = rest;
         }
         // The toolbar holds the filter, the on/off toggles and the sort; actions are in the key bar.
-        let chips: Vec<Chip> = self.views[self.cur].chips().into_iter().filter(|c| !c.button).collect();
+        let mut chips: Vec<Chip> = self.views[self.cur].chips().into_iter().filter(|c| !c.button).collect();
+        // A sub-section's pages (auditd's rules, files, samples) get the "Show" bar an app's tabs
+        // have, above the filter, so every set of tabs looks and works the same; a short window
+        // keeps them in the toolbar's row instead.
+        if chips.iter().any(|c| c.tab > 0) && main.height >= 14 {
+            let (pages, rest): (Vec<Chip>, Vec<Chip>) = chips.into_iter().partition(|c| c.tab > 0);
+            chips = rest;
+            let tabs: Vec<(String, bool, Hit, u8)> = pages.iter().map(|c| (c.label.clone(), c.on, Hit::Key(c.key), c.tab)).collect();
+            let [t, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(main);
+            self.draw_show_bar(f, t, &tabs, "the key in brackets, or click a tab", "");
+            main = rest;
+        }
         // the section's note (what needs root, counts...), shown beside its tabs before
         let note = if self.cur < self.fixed { self.views[self.cur].tab_note(&self.sh) } else { String::new() };
         if !note.is_empty() && self.views[self.cur].table().is_none() && chips.is_empty() {
@@ -2735,7 +2835,7 @@ impl App {
             clear_hits();
             let depth = self.back.len().min(4);
             if self.back.is_empty() {
-                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. } | Dialog::About);
+                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. });
                 hit(area, if shows { Hit::Close } else { Hit::Inert });
             } else {
                 // the boxes underneath, each a step down and to the right of the one before and
@@ -2780,31 +2880,42 @@ impl App {
     fn draw_tabs(&self, f: &mut Frame, area: Rect) {
         let v = &self.views[self.cur];
         let cur = v.tab();
-        // framed like the filter bar under it: the tabs on the middle row, the shown one filled
-        // in the section's colour, and its underline on the frame's lower edge
+        let tabs: Vec<(String, bool, Hit, u8)> = v.tabs().iter().enumerate().map(|(i, n)| (n.to_string(), i == cur, Hit::Tab(i), 1)).collect();
+        self.draw_show_bar(f, area, &tabs, "← → or click a tab", &v.tab_note(&self.sh));
+    }
+
+    /// A row of tabs in a "Show" frame: an app's tabs, and the pages of a section's sub-section
+    /// (auditd's rules, files and samples), drawn alike. The shown tab is filled in the section's
+    /// colour with its underline on the frame's lower edge; each is (name, shown, what a click
+    /// does, its set: sets are parted by a bar).
+    fn draw_show_bar(&self, f: &mut Frame, area: Rect, tabs: &[(String, bool, Hit, u8)], hint: &str, note: &str) {
         let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(" Show ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))).style(Style::new().bg(PANEL));
         let inner = block.inner(area);
         f.render_widget(block, area);
         let strip = Rect { height: 1, ..inner };
         let mut parts = vec![(Span::raw(" "), None)];
         // where the current tab sits, for the underline (from the frame's left edge)
-        let (mut x, mut under) = (2usize, (0usize, 0usize));
-        for (i, n) in v.tabs().iter().enumerate() {
-            let (text, style) = if i == cur {
+        let (mut x, mut under, mut set) = (2usize, (0usize, 0usize), 0u8);
+        for (n, on, h, s) in tabs {
+            if set != 0 && *s != set {
+                parts.push((Span::styled("│ ", Style::new().fg(DIM).bg(PANEL)), None));
+                x += 2;
+            }
+            set = *s;
+            let (text, style) = if *on {
                 (format!(" ▸ {n}  "), Style::new().fg(BG).bg(section()).add_modifier(Modifier::BOLD))
             } else {
                 (format!("   {n}  "), Style::new().fg(FG).bg(SEL))
             };
             let w = text.chars().count();
-            if i == cur {
+            if *on {
                 under = (x, w);
             }
-            parts.push((Span::styled(text, style), Some(Hit::Tab(i))));
+            parts.push((Span::styled(text, style), Some(h.clone())));
             parts.push((Span::raw(" "), None));
             x += w + 1;
         }
-        parts.push((Span::styled(" ← → or click a tab ", Style::new().fg(MUTED).bg(PANEL)), None));
-        let note = v.tab_note(&self.sh);
+        parts.push((Span::styled(format!(" {hint} "), Style::new().fg(MUTED).bg(PANEL)), None));
         if !note.is_empty() {
             parts.push((Span::styled(format!("  {note}"), Style::new().fg(YELLOW).bg(PANEL)), None));
         }
@@ -2972,18 +3083,12 @@ impl App {
         let note = fam.test_note().map(|note| Span::styled(format!(" ({}: {note})", fam.label()), fg(YELLOW)));
         let tail = Span::styled(format!("  {kernel}  up {up}"), fg(MUTED));
         let right = vec![
-            Span::styled(REPORT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
-            Span::raw(" "),
-            Span::styled(SETTINGS_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
-            Span::raw(" "),
-            Span::styled(ABOUT_LABEL, Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED)),
-            Span::raw(" "),
             if self.sh.dry_run { Span::styled(" DRY RUN ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)) } else { Span::raw("") },
             if self.sh.is_root { Span::styled(" root ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)) } else { Span::styled(" read-only ", Style::new().fg(BG).bg(MUTED)) },
             Span::styled(format!(" {} ", local_time()), fg(MUTED)),
         ];
         let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
-        // two columns between the two sides, so the kernel version never runs into Report
+        // two columns between the two sides, so the uptime never runs into the markers
         let [l, _, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(2), Constraint::Length(rw)]).areas(area);
         // short of room, the family note goes first (the kernel and uptime say more)
         let width = |v: &[Span]| v.iter().map(|s| s.width()).sum::<usize>();
@@ -2993,15 +3098,9 @@ impl App {
             spans.push(n);
         }
         spans.push(tail);
-        // The Report, Settings and About labels are the first things on the right.
-        let rw0 = REPORT_LABEL.chars().count() as u16;
-        let sw = SETTINGS_LABEL.chars().count() as u16;
-        hit(Rect { x: r.x, y: r.y, width: rw0.min(r.width), height: 1 }, Hit::Report);
-        hit(Rect { x: r.x + rw0 + 1, y: r.y, width: sw.min(r.width.saturating_sub(rw0 + 1)), height: 1 }, Hit::Settings);
-        hit(Rect { x: r.x + rw0 + 1 + sw + 1, y: r.y, width: (ABOUT_LABEL.chars().count() as u16).min(r.width.saturating_sub(rw0 + sw + 2)), height: 1 }, Hit::About);
         if !self.sh.is_root {
-            // after Report, Settings, About and the DRY RUN label when there is one
-            let x = rw0 + 1 + sw + 1 + ABOUT_LABEL.chars().count() as u16 + 1 + if self.sh.dry_run { 9 } else { 0 };
+            // after the DRY RUN label when there is one
+            let x = if self.sh.dry_run { 9 } else { 0 };
             hit(Rect { x: r.x + x, y: r.y, width: 11u16.min(r.width.saturating_sub(x)), height: 1 }, Hit::ReadOnly);
         }
         f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
@@ -3036,7 +3135,7 @@ impl App {
     /// The section list with each one's key and badge, scrolled to keep the current section in
     /// view; the discovered apps follow an "Apps" separator.
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        const KEYS: [&str; 15] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!"];
+        const KEYS: [&str; 16] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!", ","];
         let w = area.width.saturating_sub(2) as usize;
         let rows = self.side_rows();
         let height = area.height.saturating_sub(2) as usize;
@@ -3060,20 +3159,18 @@ impl App {
         let shown: Vec<&Side> = rows.iter().skip(self.side_offset).take(height).collect();
         let lines: Vec<Line> = shown
             .iter()
-            .enumerate()
-            .map(|(j, r)| match **r {
+            .map(|r| match **r {
                 Side::Apps => {
                     let label = " Apps ";
                     Line::from(Span::styled(format!("{label}{}", "─".repeat(w.saturating_sub(label.len()))), fg(DIM)))
                 }
                 // a sub-section: a tree branch, the current one marked and in the section's colour
                 Side::Sub(i, t) => {
-                    let last = !matches!(shown.get(j + 1), Some(Side::Sub(..)));
                     let name = self.views[i].tabs().get(t).copied().unwrap_or("");
                     let on = t == cur_tab;
                     let sc = section_color(i);
-                    let branch = if last { "  └ " } else { "  ├ " };
-                    let label: String = name.chars().take(w.saturating_sub(6)).collect();
+                    let branch = tree_branch(self.views[i].as_ref(), t);
+                    let label: String = name.chars().take(w.saturating_sub(branch.chars().count() + 2)).collect();
                     let text = format!("{}{label}", if on { "▸ " } else { "" });
                     let pad = w.saturating_sub(branch.chars().count() + text.chars().count());
                     // the sidebar's cursor on it: filled, as a selected section is
@@ -3215,7 +3312,6 @@ impl App {
                 h.push(("Esc", if self.back.is_empty() { "cancel" } else { "back" }));
                 h
             }
-            Some(Dialog::About) => vec![("Enter/Esc", "ok")],
             Some(Dialog::NeedRoot { .. }) => if root_helper().is_some() { vec![("y", "restart as root"), ("n/Esc", "stay read-only")] } else { vec![("Enter/Esc", "ok")] },
             Some(Dialog::Detail { links, file, .. }) => {
                 let mut h = vec![("↑↓", "scroll")];
@@ -3398,7 +3494,6 @@ impl App {
                 let body = popup(f, big, "Help", ACCENT, Vec::new(), 0, &[("Esc  Close", KeyCode::Esc, MUTED)]);
                 pane.render_bare(f, body);
             }
-            Some(Dialog::About) => draw_about(f, area),
             Some(Dialog::NeedRoot { what }) => draw_need_root(f, area, what),
             Some(Dialog::Editor { path, text, warned, .. }) => {
                 let changed = text.changed();
@@ -3512,7 +3607,15 @@ impl App {
                     } else {
                         // the value, the cursor, and the rest of the box filled
                         let shown_v: String = {
-                            let v = if f.secret { "•".repeat(f.value.chars().count()) } else { f.value.clone() };
+                            let v = if f.multiline {
+                                // what came in, counted: a key's text isn't shown, not even as dots
+                                let lines = f.value.trim_end().lines().count();
+                                if f.value.is_empty() { String::new() } else { format!("•••• {lines} line{} pasted, {} characters (Ctrl-U clears)", if lines == 1 { "" } else { "s" }, f.value.trim_end().chars().count()) }
+                            } else if f.secret {
+                                "•".repeat(f.value.chars().count())
+                            } else {
+                                f.value.clone()
+                            };
                             let n = v.chars().count();
                             if n + 2 > box_w { v.chars().skip(n + 2 - box_w).collect() } else { v }
                         };
@@ -3957,7 +4060,7 @@ type FieldLayout = (usize, u16, Vec<(u16, u16, u16)>);
 /// As root, root's own (its home from /etc/passwd): under sudo or su, HOME and XDG_CONFIG_HOME
 /// can still be the user's, and root writing there would follow a link the user planted (to
 /// /etc/shadow, say) when it saves the settings.
-fn config_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     if crate::util::is_root() {
         let home = crate::util::read("/etc/passwd").lines().find_map(|l| {
             let f: Vec<&str> = l.split(':').collect();
@@ -3976,26 +4079,26 @@ const START_AT: [(&str, usize); 5] = [("Dashboard", 0), ("Processes", 1), ("Serv
 /// The panel's defaults, kept in `config` (key=value lines) in the config folder. Earlier
 /// versions kept only the theme, in `theme`: that is still read when there is no `config`.
 #[derive(Clone, Debug, PartialEq)]
-struct Config {
+pub(crate) struct Config {
     /// The colour theme's name (one of THEMES).
-    theme: String,
+    pub(crate) theme: String,
     /// Whether animations play.
-    motion: bool,
+    pub(crate) motion: bool,
     /// The section opened at start (a name in START_AT).
-    start: String,
+    pub(crate) start: String,
     /// The theme follows the time of day: `day_theme` from `day_start`, `night_theme` from
     /// `night_start` (local time, minutes after midnight).
-    auto: bool,
+    pub(crate) auto: bool,
     /// The daytime theme's name, for `auto`.
-    day_theme: String,
+    pub(crate) day_theme: String,
     /// The night theme's name, for `auto`.
-    night_theme: String,
+    pub(crate) night_theme: String,
     /// When day starts, in minutes after midnight (07:00 is 420).
-    day_start: u32,
+    pub(crate) day_start: u32,
     /// When night starts, in minutes after midnight (19:00 is 1140).
-    night_start: u32,
+    pub(crate) night_start: u32,
     /// Tables show every column in full (W).
-    wide: bool,
+    pub(crate) wide: bool,
 }
 
 /// The theme choice that follows the time of day.
@@ -4097,7 +4200,7 @@ impl Config {
     }
 
     /// The saved settings: `config`, else the old `theme` file, else the defaults.
-    fn load() -> Config {
+    pub(crate) fn load() -> Config {
         let Some(d) = config_dir() else { return Config::default() };
         if let Ok(t) = std::fs::read_to_string(d.join("config")) {
             return Config::parse(&t);
@@ -4163,6 +4266,24 @@ fn chip_span(c: &Chip) -> (Span<'static>, Option<Hit>) {
 thread_local! {
     /// The box being drawn is on top of others: its frame offers Back and Close all.
     static STACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The tree branch drawn before a section's tab `t` in the sidebar: "  ├ " or "  └ " (the last
+/// of its level), and a level deeper "  │ ├ " under a tab with more after it, "    ├ " under the
+/// last one.
+fn tree_branch(v: &dyn View, t: usize) -> String {
+    let n = v.tabs().len();
+    let d = v.tab_depth(t);
+    // the last of its siblings: no tab of its depth follows before one of a lower depth
+    let last_at = |t: usize, d: u8| (t + 1..n).map(|u| v.tab_depth(u)).take_while(|&x| x >= d).all(|x| x != d);
+    let mut s = String::from("  ");
+    if d > 0 {
+        // the parent: the nearest tab of depth 0 before it
+        let parent = (0..t).rev().find(|&u| v.tab_depth(u) == 0).unwrap_or(0);
+        s.push_str(if last_at(parent, 0) { "  " } else { "│ " });
+    }
+    s.push_str(if last_at(t, d) { "└ " } else { "├ " });
+    s
 }
 
 /// Where the box `depth` boxes up the stack is drawn: a step down and to the right for each box
@@ -4252,6 +4373,46 @@ fn local_time() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A section with nested tabs, like Security (Controls, then auditd, fail2ban, AIDE under it).
+    struct Nested(&'static [&'static str], &'static [u8]);
+
+    impl View for Nested {
+        fn name(&self) -> &'static str {
+            "nested"
+        }
+        fn activate(&mut self, _sh: &Shared) {}
+        fn poll(&mut self, _sh: &Shared) {}
+        fn draw(&mut self, _f: &mut Frame, _area: Rect, _sh: &Shared) {}
+        fn key(&mut self, _k: KeyEvent, _sh: &Shared) -> Act {
+            Act::None
+        }
+        fn hints(&self) -> Vec<(&'static str, &'static str)> {
+            Vec::new()
+        }
+        fn tabs(&self) -> &'static [&'static str] {
+            self.0
+        }
+        fn tab_depth(&self, i: usize) -> u8 {
+            self.1.get(i).copied().unwrap_or(0)
+        }
+    }
+
+    /// The sidebar tree: the last tab of a level ends with └; a nested tab carries its parent's
+    /// line down while tabs of the parent's level follow, and doesn't after the last one.
+    #[test]
+    fn tree_branches() {
+        let sec = Nested(&["Checks", "Change history", "Certificates", "Controls", "auditd", "AppArmor", "SELinux", "fail2ban", "AIDE"], &[0, 0, 0, 0, 1, 1, 1, 1, 1]);
+        let b: Vec<String> = (0..9).map(|t| tree_branch(&sec, t)).collect();
+        assert_eq!(b, ["  ├ ", "  ├ ", "  ├ ", "  └ ", "    ├ ", "    ├ ", "    ├ ", "    ├ ", "    └ "]);
+        // a nested group in the middle keeps its parent's line
+        let mid = Nested(&["A", "a1", "a2", "B"], &[0, 1, 1, 0]);
+        let b: Vec<String> = (0..4).map(|t| tree_branch(&mid, t)).collect();
+        assert_eq!(b, ["  ├ ", "  │ ├ ", "  │ └ ", "  └ "]);
+        // no depths: the plain tree
+        let flat = Nested(&["x", "y"], &[]);
+        assert_eq!((tree_branch(&flat, 0), tree_branch(&flat, 1)), ("  ├ ".to_string(), "  └ ".to_string()));
+    }
 
     /// Auto theme: the day theme between day and night start, also across midnight; the
     /// settings round-trip through the config file.

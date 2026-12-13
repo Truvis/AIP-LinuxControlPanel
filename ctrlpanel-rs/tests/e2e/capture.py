@@ -161,15 +161,16 @@ if ONLY == "storage-vm":
     key("q", 1)
     sys.exit(0)
 if ONLY == "security-vm":
-    # Security's Access control and Controls, in a VM with SELinux enforcing, a denial (sshd on an
-    # unlabelled port) and the STIG audit rules loaded (README: Screenshots)
+    # Security's Controls, its auditd and its SELinux, in a VM with SELinux enforcing, a denial
+    # (sshd on an unlabelled port) and the STIG audit rules loaded (README: Screenshots)
     key("0", 12)  # the checks run when Security opens
-    for _ in range(3):
+    for _ in range(3):  # Checks, Change history, Certificates, Controls
         key("v", 2)
+    pump(4); shot("32-security-controls")
+    key("D", 4); shot("32b-security-controls-auditd")
+    key("X", 4)
     pump(20)  # the overview reads the denials (ausearch, audit2why)
     shot("32c-security-access-control")
-    key("v", 4); shot("32-security-controls")
-    key("D", 4); shot("32b-security-controls-auditd")
     key("q", 1)
     sys.exit(0)
 if ONLY == "history":
@@ -283,7 +284,7 @@ for _ in range(8):
 shot("30-app")
 
 # Settings (,), the help (?), and the Day theme on the dashboard
-key("1", 2); key(",", 1.5); shot("31-settings")
+key("1", 2); key(",", 1.5); key("\r", 1.5); shot("31-settings")
 key(ESC, 0.6)
 key("?", 1); shot("25-help")
 key(ESC, 0.5)

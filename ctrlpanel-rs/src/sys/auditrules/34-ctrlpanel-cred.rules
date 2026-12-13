@@ -1,0 +1,72 @@
+## 34-ctrlpanel-cred.rules (specific tier)
+## Detects: reads of password hashes, SSH private keys, Kerberos keytabs and cloud/container
+##   credentials; cross-process memory reads; kernel keyring reads.
+## ATT&CK: TA0006 Credential Access: T1003.008 /etc/passwd and /etc/shadow, T1552.004 Private
+##   Keys, T1552.001 Credentials In Files, T1003.007 Proc Filesystem (process memory),
+##   T1555 Credentials from Password Stores (keyrings).
+## Noise: low with the carve-outs below (sudo, su, passwd and unix_chkpwd read shadow normally).
+## Sources: AUS/30-ospp-v42 (watch form); N23 (process_vm); GIB-TNT and DD-TNT (AWS and docker
+##   credential theft); AQUA-KINSING-LT (cloud metadata); ESET-EBURY (SSH credential theft).
+## Order: the "never" lines must stay directly above the "always" lines they carve out of
+##   (first match wins: KSRC kernel/auditsc.c __audit_filter_op).
+## Why -S open-family instead of perm=r: perm=r also matches stat(), getxattr() and
+##   readlink() (kernel include/asm-generic/audit_read.h), so "ls -l /etc" would fire.
+## Why the carve-outs use dir=/etc + exe= and never path= + exe=: on kernel 6.18 the exe=
+##   part of a path= rule stopped matching once the watched file was replaced by rename
+##   (passwd, vipw and package upgrades all do that); the related 2026 audit_dupe_exe work
+##   (CVE-2026-68096, Linux 7.2) may or may not change this. See finding F6 in the report.
+## Paths under /root/.aws, /root/.kube, /root/.docker need their parent dir to exist at load
+##   time; ctrlpanel drops the line when it does not, and should generate /home/USER variants.
+##
+## Carve-out: sudo reads /etc/shadow through pam_unix on every use; ignore sudo's read-opens under /etc for the read rules below (perm=r keeps sudoedit write-opens visible to later files). [n/a] src: [new]. test: sudo true (no cp_cred_shadow event)
+-a never,exit -F arch=b64 -S openat,openat2 -F dir=/etc -F perm=r -F exe=/usr/bin/sudo
+## Carve-out: su reads /etc/shadow through pam_unix. [n/a] src: [new]. test: su -c true root from a non-root shell (no cp_cred_shadow event)
+-a never,exit -F arch=b64 -S openat,openat2 -F dir=/etc -F perm=r -F exe=/usr/bin/su
+## Carve-out: unix_chkpwd is pam_unix's helper for non-root password checks (screen lockers, polkit agents). [n/a] src: [new]. test: lock and unlock a desktop session
+-a never,exit -F arch=b64 -S openat,openat2 -F dir=/etc -F perm=r -F exe=/usr/sbin/unix_chkpwd
+## Carve-out: passwd reads shadow before rewriting it (the rewrite is still caught by cp_privesc_identity in 33, which comes first). [n/a] src: [new]. test: passwd -S root
+-a never,exit -F arch=b64 -S openat,openat2 -F dir=/etc -F perm=r -F exe=/usr/bin/passwd
+## Any other read of /etc/shadow by a logged-in human (cat, cp, tar, unshadow, python...). sshd's pre-login reads run with auid unset and do not match. [T1003.008] src: AUS/30-ospp-v42 form; ATT&CK T1003.008. test: sudo cat /etc/shadow >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/shadow -F auid>=1000 -F auid!=unset -F key=cp_cred_shadow
+## b32 twin of the shadow read rule. [T1003.008] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S openat,openat2,open_by_handle_at -F path=/etc/shadow -F auid>=1000 -F auid!=unset -F key=cp_cred_shadow
+## Failed shadow reads by any non-root process (permission denied = someone tried). [T1003.008] src: AUS/30-stig (access, exit=-EACCES). test: cat /etc/shadow as an unprivileged user
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/shadow -F success=0 -F key=cp_cred_shadow
+## shadow- backup copy: same hashes, often forgotten by watch lists. [T1003.008] src: [new]. test: sudo cat /etc/shadow- >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/shadow- -F auid>=1000 -F auid!=unset -F key=cp_cred_shadow
+## /etc/gshadow reads by a human (group passwords and admin lists). [T1003.008] src: AUS form. test: sudo cat /etc/gshadow >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/gshadow -F auid>=1000 -F auid!=unset -F key=cp_cred_shadow
+## /etc/security/opasswd: previous password hashes kept by pam_pwhistory/pam_unix remember=. [T1003.008] src: AUS/30-stig lists it for writes; [new] for reads. test: sudo cat /etc/security/opasswd >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/security/opasswd -F auid>=1000 -F auid!=unset -F key=cp_cred_shadow
+## Debian daily copy of shadow in /var/backups (absent on RHEL; ctrlpanel drops the line there). [T1003.008] src: [new]. test: sudo cat /var/backups/shadow.bak >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/var/backups/shadow.bak -F auid>=1000 -F auid!=unset -F key=cp_cred_shadow
+## SSH host private keys read by a human (stealing them allows server impersonation and MITM). sshd's own reads run with auid unset. [T1552.004] src: N23 watches /etc/ssh for writes only; [new] for reads. test: sudo cat /etc/ssh/ssh_host_ed25519_key >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/ssh/ssh_host_ed25519_key -F auid>=1000 -F auid!=unset -F key=cp_cred_ssh_hostkey
+## RSA host key, same reason. [T1552.004] src: [new]. test: sudo cat /etc/ssh/ssh_host_rsa_key >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/ssh/ssh_host_rsa_key -F auid>=1000 -F auid!=unset -F key=cp_cred_ssh_hostkey
+## ECDSA host key, same reason. [T1552.004] src: [new]. test: sudo cat /etc/ssh/ssh_host_ecdsa_key >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/ssh/ssh_host_ecdsa_key -F auid>=1000 -F auid!=unset -F key=cp_cred_ssh_hostkey
+## root's SSH private key (lateral movement material; Outlaw and TeamTNT reuse keys found on hosts). [T1552.004] src: GIB-TNT. test: sudo cat /root/.ssh/id_ed25519 >/dev/null (if present)
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/root/.ssh/id_ed25519 -F key=cp_cred_ssh_userkey
+## root's RSA private key. [T1552.004] src: GIB-TNT. test: sudo cat /root/.ssh/id_rsa >/dev/null (if present)
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/root/.ssh/id_rsa -F key=cp_cred_ssh_userkey
+## Kerberos host keytab (domain-joined hosts): reading it gives the machine account key. [T1552.004] src: [new]. test: sudo cat /etc/krb5.keytab >/dev/null (if present)
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/krb5.keytab -F auid>=1000 -F auid!=unset -F key=cp_cred_keytab
+## AWS CLI credentials of root (TeamTNT and Kinsing-era scripts collect ~/.aws). Parent dir must exist. [T1552.001] src: GIB-TNT; DD-TNT. test: cat /root/.aws/credentials (if present)
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/root/.aws/credentials -F key=cp_cred_cloud
+## Docker registry auth of root (base64 user:password). Parent dir must exist. [T1552.001] src: GIB-TNT; DD-TNT. test: cat /root/.docker/config.json (if present)
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/root/.docker/config.json -F key=cp_cred_cloud
+## kubeconfig of root (cluster-admin tokens or client certs). Parent dir must exist. [T1552.001] src: [new]. test: kubectl config view, or cat /root/.kube/config
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/root/.kube/config -F key=cp_cred_k8s
+## kubeadm cluster-admin kubeconfig on control-plane nodes. Parent dir must exist. [T1552.001] src: [new]. test: sudo cat /etc/kubernetes/admin.conf >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/kubernetes/admin.conf -F key=cp_cred_k8s
+## k3s / RKE2 admin kubeconfig. Parent dir must exist. [T1552.001] src: [new]. test: sudo cat /etc/rancher/k3s/k3s.yaml >/dev/null
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/rancher/k3s/k3s.yaml -F key=cp_cred_k8s
+## process_vm_readv: copy memory out of another process without ptrace (memory scraping of sshd, browsers, password managers). [T1003.007] src: N23 (process_vm). test: needs a debugger or a small program; gdb uses ptrace instead
+-a always,exit -F arch=b64 -S process_vm_readv -F key=cp_cred_procmem
+## b32 twin of the process_vm_readv rule. [T1003.007] src: N23. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S process_vm_readv -F key=cp_cred_procmem
+## keyctl(KEYCTL_READ=11) by a human: reading key payloads (Kerberos KEYRING caches, ecryptfs, stored passwords). [T1555] src: [new]. test: keyctl add user cp-test secret @u; keyctl print %user:cp-test; keyctl purge user cp-test
+-a always,exit -F arch=b64 -S keyctl -F a0=11 -F auid>=1000 -F auid!=unset -F key=cp_cred_keyctl
+## b32 twin of the keyctl read rule. [T1555] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S keyctl -F a0=11 -F auid>=1000 -F auid!=unset -F key=cp_cred_keyctl

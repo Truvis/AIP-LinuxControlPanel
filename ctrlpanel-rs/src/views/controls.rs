@@ -4,11 +4,13 @@
 // SPDX-License-Identifier: MIT
 
 //! Security › Controls: one row per security control (auditd, AppArmor, SELinux, fail2ban,
-//! AIDE) saying whether it is here and doing its job, and a page each for the ones the panel
-//! manages here: auditd's loaded rules, rule files and the distribution's sample rule sets;
-//! fail2ban's jails and banned addresses; AIDE's database, what it watches and a check run now.
-//! A control that isn't installed offers its installation. AppArmor and SELinux open Access
-//! control, which manages their profiles and policy.
+//! AIDE) saying whether it is here and doing its job, and a sub-section each for the ones the
+//! panel manages here (Security › auditd, fail2ban, AIDE, under Controls in the sidebar):
+//! auditd's loaded rules, rule files and the distribution's sample rule sets; fail2ban's jails
+//! and banned addresses; AIDE's database, what it watches and a check run now.
+//! A control that isn't installed offers its installation. AppArmor and SELinux have
+//! sub-sections of their own too (Security › Controls › AppArmor, SELinux): Security shows the
+//! profile and policy pages there (views::mac) for the one the kernel enforces.
 
 use std::collections::HashMap;
 
@@ -21,21 +23,36 @@ use ratatui::widgets::Paragraph;
 use crate::app::{Act, Field, Loader};
 use crate::distro::Family;
 use crate::security::{Ctx, Status};
+use crate::sys::auditrules::{self, SampleRule};
 use crate::sys::controls::{self, AidePage, AideReport, AuditGroup, AuditPage, F2b, Health, Overview, Tone, Tool};
 use crate::ui::*;
 
 /// The pages: the overview and one per managed control.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Page {
+pub enum Page {
     #[default]
     Overview,
     Audit,
+    /// AppArmor's and SELinux's pages are Security's (views::mac): they are here for their place.
+    AppArmor,
+    Selinux,
     Fail2ban,
     Aide,
 }
 
-/// The pages with their chip labels and keys (A, R, T and W are the panel's own).
-const PAGES: [(Page, &str, char); 4] = [(Page::Overview, "Overview", 'O'), (Page::Audit, "auditd", 'D'), (Page::Fail2ban, "fail2ban", 'F'), (Page::Aide, "AIDE", 'I')];
+/// The pages in their sidebar order (Security's Controls tab and the ones after it), with their
+/// names and the keys that jump to them (A, R, T and W are the panel's own).
+pub const PAGES: [(Page, &str, char); 6] = [(Page::Overview, "Overview", 'O'), (Page::Audit, "auditd", 'D'), (Page::AppArmor, "AppArmor", 'P'), (Page::Selinux, "SELinux", 'X'), (Page::Fail2ban, "fail2ban", 'F'), (Page::Aide, "AIDE", 'I')];
+
+/// AppArmor's place in [`PAGES`] (SELinux's is the next).
+pub const APPARMOR: usize = 2;
+
+/// Open a control's sub-section as a sidebar click does (Security › Controls › auditd): an
+/// action of its own, so the shell doesn't take Enter for "show this row" once it is open.
+fn open(page: Page) -> Act {
+    let i = PAGES.iter().position(|(p, _, _)| *p == page).unwrap_or(0);
+    Act::Open(crate::views::SECURITY, super::security::CONTROLS + i)
+}
 
 /// What auditd's page lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,8 +64,22 @@ enum AuditList {
     Raw,
     /// The files in /etc/audit/rules.d.
     Files,
-    /// The distribution's sample rule sets.
+    /// ctrlpanel's sample sets and the distribution's.
     Samples,
+    /// The rules of the default file (sys::auditrules::CUSTOM), each with its comment.
+    Mine,
+    /// The rules of one sample, to pick some for the default file.
+    Pick,
+}
+
+/// What AIDE's page lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AideList {
+    /// The selection lines: what it watches and how.
+    #[default]
+    Watches,
+    /// The last check run here: what was added, removed or changed.
+    Check,
 }
 
 /// A page read in the background.
@@ -74,11 +105,17 @@ pub struct ControlsView {
     /// The table of the page shown, when it isn't the overview.
     page_table: TableView,
     audit_list: AuditList,
+    aide_list: AideList,
     /// The last `aide --check` run here, and the run in progress.
     aide_report: Option<Result<AideReport, String>>,
     aide_loader: Loader<Result<AideReport, String>>,
     /// The hardening checks' verdicts, by id, from the Checks tab.
     checks: HashMap<String, Status>,
+    /// The sample whose rules are being picked, and its rules.
+    pick_from: String,
+    pick: Vec<SampleRule>,
+    /// The rules picked (their places in `pick`).
+    picked: std::collections::BTreeSet<usize>,
 }
 
 /// The overview's colour for a control's health.
@@ -162,6 +199,55 @@ fn group_detail(a: &AuditPage, g: &AuditGroup) -> Vec<Line<'static>> {
     l
 }
 
+/// The form that builds one audit rule for the default file.
+fn rule_form() -> Act {
+    let watches = ["a file or folder", "a program being run", "system calls"];
+    let who: Vec<&str> = auditrules::Who::CHOICES.iter().map(|(n, _)| *n).collect();
+    Act::Form {
+        title: " New audit rule ".into(),
+        tag: "audit-rule",
+        fields: vec![
+            Field::choice("Watch", watches[0], &watches, "what the rule records: access to a path, a program starting, or system calls"),
+            Field::new("Path", "", "a file, or a folder and everything under it: /etc/ssh/sshd_config, /etc/cron.d").when(0, watches[0]),
+            Field::new("Program", "", "the program's full path: /usr/bin/nc, /usr/bin/curl").when(0, watches[1]),
+            Field::new("System calls", "", "names, comma-separated: ptrace, init_module,finit_module, mount (one rule per ABI)").when(0, watches[2]),
+            Field::check("Reads", false, "record reading it (busy files fill the log fast)").when(0, watches[0]),
+            Field::check("Writes", true, "record writing to it (and creating, renaming, deleting under a folder)").when(0, watches[0]),
+            Field::check("Runs", false, "record running it").when(0, watches[0]),
+            Field::check("Attribute changes", true, "record chmod, chown, extended attributes and timestamps set by hand").when(0, watches[0]),
+            Field::choice("Who", who[0], &who, "whose actions: anyone, people who logged in (auid 1000+), people acting as root (sudo, su), or services"),
+            Field::new("Key", "", "the name ausearch -k finds its records by; empty: made from the path or the call"),
+            Field::new("Why", "", "a comment written above the rule: what it catches (an ATT&CK ID such as T1053.003 is recognised)"),
+        ],
+    }
+}
+
+/// A rule with its comment and what to do with it.
+fn rule_detail(r: &SampleRule) -> Vec<Line<'static>> {
+    let mut l = vec![kv("Catches", r.what(), FG)];
+    for c in r.comment.iter().skip(1) {
+        l.push(Line::from(Span::styled(format!("              {}", crate::util::sanitize(c)), fg(FG))));
+    }
+    if !r.attack.is_empty() {
+        l.push(kv("ATT&CK", r.attack.join(", "), FG));
+    }
+    l.push(kv("Tier", if r.broad { "broad: a wider net, more records" } else { "specific" }.to_string(), if r.broad { YELLOW } else { FG }));
+    if !r.key.is_empty() {
+        l.push(kv("Key", format!("{}   (ausearch -k {} -i shows what it recorded)", r.key, r.key), FG));
+    }
+    if !r.sources().is_empty() {
+        l.push(kv("Sources", crate::util::sanitize(&r.sources()), MUTED));
+    }
+    if !r.test().is_empty() {
+        l.push(kv("Try it", crate::util::sanitize(&r.test()), MUTED));
+    }
+    l.push(Line::from(""));
+    l.push(heading("The rule"));
+    l.push(Line::from(Span::styled(format!("  {}", crate::util::sanitize(&r.rule)), fg(ACCENT))));
+    l.push(Line::from(Span::styled(format!("  = {}", crate::sys::logging::describe_audit_rule(&r.rule)), fg(MUTED))));
+    l
+}
+
 impl ControlsView {
     /// auditd's summary, then the hardening checks' verdict on it.
     fn audit_summary(&self) -> Vec<(Tone, String, String)> {
@@ -203,6 +289,26 @@ impl ControlsView {
         self.family.unwrap_or(Family::Other)
     }
 
+    /// The page shown, as its place in [`PAGES`] (0 the overview).
+    pub fn page_index(&self) -> usize {
+        PAGES.iter().position(|(p, _, _)| *p == self.page).unwrap_or(0)
+    }
+
+    /// A control's state on the overview and whether it is installed, once read.
+    pub fn state_of(&self, t: Tool) -> Option<(String, bool)> {
+        self.rows.iter().find(|o| o.tool == t).map(|o| (o.state.clone(), o.installed))
+    }
+
+    /// AppArmor's installation, offered where it isn't in force (Security › Controls › AppArmor).
+    pub fn install_apparmor(&self) -> Act {
+        self.install(Tool::AppArmor)
+    }
+
+    /// Open page `i` of [`PAGES`] (from Security's sub-sections), reading it afresh.
+    pub fn open(&mut self, i: usize) {
+        self.show(PAGES.get(i).map_or(Page::Overview, |(p, _, _)| *p));
+    }
+
     /// The Checks tab's verdicts, for the overview's CHECKS column.
     pub fn set_checks(&mut self, v: HashMap<String, Status>) {
         self.checks = v;
@@ -227,7 +333,7 @@ impl ControlsView {
             Page::Audit => self.page_loader.start(move || Got::Audit(controls::audit_page(&Ctx::system(fam)))),
             Page::Fail2ban => self.page_loader.start(move || Got::F2b(controls::fail2ban(&Ctx::system(fam)))),
             Page::Aide => self.page_loader.start(move || Got::Aide(controls::aide_page(&Ctx::system(fam)))),
-            Page::Overview => {}
+            Page::Overview | Page::AppArmor | Page::Selinux => {}
         }
     }
 
@@ -299,7 +405,7 @@ impl ControlsView {
     /// Refill the page's table.
     fn rebuild_page(&mut self) {
         let rows: Vec<TRow> = match self.page {
-            Page::Overview => return,
+            Page::Overview | Page::AppArmor | Page::Selinux => return,
             Page::Audit => match (&self.audit, self.audit_list) {
                 (None, _) => Vec::new(),
                 (Some(a), AuditList::Rules) => a.groups.iter().enumerate().map(|(i, g)| group_row(i, g)).collect(),
@@ -317,12 +423,37 @@ impl ControlsView {
                     })
                     .collect(),
                 (Some(a), AuditList::Files) => a.files.iter().map(|f| TRow::new(f.name.clone(), vec![f.name.clone(), f.rules.to_string(), f.about.clone()])).collect(),
-                (Some(a), AuditList::Samples) => a
-                    .samples
-                    .iter()
-                    .map(|s| {
+                (Some(a), AuditList::Samples) => {
+                    // ctrlpanel's sets first, one per kind of attack, then the distribution's
+                    let mut v: Vec<TRow> = auditrules::SETS
+                        .iter()
+                        .map(|s| {
+                            let added = a.files.iter().any(|f| f.name == s.file);
+                            TRow::new(format!("cp:{}", s.file), vec![s.file.to_string(), auditrules::parse_rules(s.text).len().to_string(), if added { "added".into() } else { String::new() }, "ctrlpanel".into(), format!("{}: {}", s.title, s.noise)])
+                                .color(2, GREEN)
+                                .color(3, ACCENT)
+                        })
+                        .collect();
+                    v.extend(a.samples.iter().map(|s| {
                         let stig = controls::STIG_SET.contains(&s.name.as_str());
-                        TRow::new(s.name.clone(), vec![s.name.clone(), s.rules.to_string(), if s.added { "added".into() } else { String::new() }, if stig { "STIG set".into() } else { String::new() }, s.about.clone()]).color(2, GREEN)
+                        TRow::new(s.name.clone(), vec![s.name.clone(), s.rules.to_string(), if s.added { "added".into() } else { String::new() }, if stig { "STIG set".into() } else { "distribution".into() }, s.about.clone()]).color(2, GREEN).color(3, MUTED)
+                    }));
+                    v
+                }
+                (Some(a), AuditList::Mine) => auditrules::parse_rules(a.custom.as_deref().unwrap_or(""))
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| TRow::new(i.to_string(), vec![r.what(), r.key.clone(), r.attack.join(" "), r.rule.clone()]).color(1, ACCENT))
+                    .collect(),
+                (Some(_), AuditList::Pick) => self
+                    .pick
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let on = self.picked.contains(&i);
+                        TRow::new(i.to_string(), vec![if on { "✓".into() } else { String::new() }, r.what(), r.key.clone(), r.attack.join(" "), if r.broad { "broad".into() } else { "specific".into() }, r.rule.clone()])
+                            .color(0, GREEN)
+                            .color(4, if r.broad { YELLOW } else { FG })
                     })
                     .collect(),
             },
@@ -348,8 +479,8 @@ impl ControlsView {
                     v
                 }
             },
-            Page::Aide => match (&self.aide_report, &self.aide) {
-                (Some(Ok(r)), _) => r
+            Page::Aide => match (self.aide_list, &self.aide_report, &self.aide) {
+                (AideList::Check, Some(Ok(r)), _) => r
                     .added
                     .iter()
                     .map(|p| (p, "added", GREEN))
@@ -357,7 +488,7 @@ impl ControlsView {
                     .chain(r.changed.iter().map(|p| (p, "changed", YELLOW)))
                     .map(|(p, w, c)| TRow::new(format!("{w}:{p}"), vec![p.clone(), w.into()]).color(1, c))
                     .collect(),
-                (_, Some(a)) => a.rules.iter().enumerate().map(|(i, r)| TRow::new(i.to_string(), vec![r.path.clone(), r.group.clone(), r.file.clone()]).color(0, if r.path.starts_with('!') { DIM } else { FG })).collect(),
+                (AideList::Watches, _, Some(a)) => a.rules.iter().enumerate().map(|(i, r)| TRow::new(i.to_string(), vec![r.path.clone(), r.group.clone(), r.file.clone()]).color(0, if r.path.starts_with('!') { DIM } else { FG })).collect(),
                 _ => Vec::new(),
             },
         };
@@ -369,6 +500,7 @@ impl ControlsView {
         let busy = if self.page_loader.busy() || self.aide_loader.busy() { format!(" {}", spinner()) } else { String::new() };
         match self.page {
             Page::Overview => format!("Security controls{} (Enter: open, or install what's missing · i: install)", if self.loader.busy() { format!(" {}", spinner()) } else { String::new() }),
+            Page::AppArmor | Page::Selinux => String::new(),
             Page::Audit => {
                 let Some(a) = &self.audit else { return format!("auditd{busy}") };
                 let st = |k: &str| a.status.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
@@ -383,7 +515,10 @@ impl ControlsView {
                     AuditList::Raw => format!("{} rules {}", a.rules.len(), if a.rules_from.is_empty() { String::new() } else { format!("({})", a.rules_from) }),
                     AuditList::Files => format!("{} files in /etc/audit/rules.d (Enter: read · x: remove)", a.files.len()),
                     AuditList::Samples if a.samples.is_empty() => if a.samples_note.is_empty() { "no sample rule sets on this system".into() } else { a.samples_note.clone() },
-                    AuditList::Samples => format!("sample rule sets in {} (Enter: read · a: add · S: add the STIG set)", a.sample_dir),
+                    AuditList::Samples => format!("{} sets of ctrlpanel's, one per kind of attack, then the distribution's{} (Enter: read · a: add the file · r: pick rules)", auditrules::SETS.len(), if a.sample_dir.is_empty() { String::new() } else { format!(" in {}", a.sample_dir) }),
+                    AuditList::Mine if a.custom.is_none() => format!("no rules of your own yet: n builds one, Samples › r picks them ({})", auditrules::CUSTOM),
+                    AuditList::Mine => format!("your rules, in {} (n: new · x: remove · E: edit the file)", auditrules::CUSTOM),
+                    AuditList::Pick => format!("{} rules of {}, {} picked (space: pick · a: add the picked to your rules · s: back)", self.pick.len(), self.pick_from, self.picked.len()),
                 };
                 if matches!(self.audit_list, AuditList::Rules | AuditList::Raw) {
                     // the state is in the summary above the table
@@ -413,10 +548,11 @@ impl ControlsView {
                     None => "no database yet (i: initialise)".into(),
                 };
                 let sched = a.scheduled.clone().map(|s| format!("checked by {s}")).unwrap_or_else(|| "no scheduled check".into());
-                match &self.aide_report {
-                    Some(Ok(r)) => format!("AIDE check: {} added, {} removed, {} changed · {db} (w: what it watches · u: accept as the new baseline){busy}", r.added.len(), r.removed.len(), r.changed.len()),
-                    Some(Err(e)) => format!("AIDE check failed: {e}"),
-                    None => format!("AIDE: {db} · {sched} · {} selection lines (c: check now · u: update the database){busy}", a.rules.len()),
+                match (self.aide_list, &self.aide_report) {
+                    (AideList::Check, Some(Ok(r))) => format!("AIDE check: {} added, {} removed, {} changed · {db} (u: accept as the new baseline){busy}", r.added.len(), r.removed.len(), r.changed.len()),
+                    (AideList::Check, Some(Err(e))) => format!("AIDE check failed: {e}"),
+                    (AideList::Check, None) => format!("AIDE: no check run here yet · {db} (c: check now){busy}"),
+                    (AideList::Watches, _) => format!("AIDE: {db} · {sched} · {} selection lines (c: check now · u: update the database){busy}", a.rules.len()),
                 }
             }
         }
@@ -427,6 +563,7 @@ impl ControlsView {
         let title = self.title();
         match self.page {
             Page::Overview if self.rows.is_empty() => placeholder(f, area, "Security controls", &format!("{} looking for auditd, AppArmor, SELinux, fail2ban and AIDE…", spinner()), MUTED),
+            Page::AppArmor | Page::Selinux => {}
             Page::Overview => self.table.render(f, area, &title, &["CONTROL", "STATE", "RULES", "AT BOOT", "CHECKS", "WHAT IT DOES"], &[Constraint::Length(10), Constraint::Length(36), Constraint::Length(30), Constraint::Length(18), Constraint::Length(14), Constraint::Min(30)], true),
             Page::Audit => match self.audit_list {
                 AuditList::Rules | AuditList::Raw if self.audit.is_some() => {
@@ -439,12 +576,14 @@ impl ControlsView {
                 }
                 AuditList::Rules | AuditList::Raw => self.page_table.render(f, area, &title, &["WHAT IT RECORDS"], &[Constraint::Min(40)], true),
                 AuditList::Files => self.page_table.render(f, area, &title, &["FILE", "RULES", "ABOUT"], &[Constraint::Length(36), Constraint::Length(6), Constraint::Min(30)], true),
-                AuditList::Samples => self.page_table.render(f, area, &title, &["SAMPLE", "RULES", "", "SET", "ABOUT"], &[Constraint::Length(40), Constraint::Length(6), Constraint::Length(6), Constraint::Length(9), Constraint::Min(30)], true),
+                AuditList::Samples => self.page_table.render(f, area, &title, &["SAMPLE", "RULES", "", "FROM", "ABOUT"], &[Constraint::Length(40), Constraint::Length(6), Constraint::Length(6), Constraint::Length(12), Constraint::Min(30)], true),
+                AuditList::Mine => self.page_table.render(f, area, &title, &["WHAT IT CATCHES", "KEY", "ATT&CK", "RULE"], &[Constraint::Length(48), Constraint::Length(24), Constraint::Length(12), Constraint::Min(40)], true),
+                AuditList::Pick => self.page_table.render(f, area, &title, &["", "WHAT IT CATCHES", "KEY", "ATT&CK", "TIER", "RULE"], &[Constraint::Length(1), Constraint::Length(48), Constraint::Length(24), Constraint::Length(12), Constraint::Length(8), Constraint::Min(40)], true),
             },
             Page::Fail2ban => self.page_table.render(f, area, &title, &["JAIL", "STATE", "BANNED", "EVER BANNED", "FAILING", "FAILED", "WATCHES"], &[Constraint::Length(24), Constraint::Length(24), Constraint::Length(7), Constraint::Length(12), Constraint::Length(8), Constraint::Length(7), Constraint::Min(30)], true),
-            Page::Aide => match &self.aide_report {
-                Some(Ok(_)) => self.page_table.render(f, area, &title, &["ENTRY", "WHAT"], &[Constraint::Min(50), Constraint::Length(10)], true),
-                _ => self.page_table.render(f, area, &title, &["WATCHES (! skips)", "ATTRIBUTES", "FILE"], &[Constraint::Min(40), Constraint::Length(30), Constraint::Length(36)], true),
+            Page::Aide => match self.aide_list {
+                AideList::Check => self.page_table.render(f, area, &title, &["ENTRY", "WHAT"], &[Constraint::Min(50), Constraint::Length(10)], true),
+                AideList::Watches => self.page_table.render(f, area, &title, &["WATCHES (! skips)", "ATTRIBUTES", "FILE"], &[Constraint::Min(40), Constraint::Length(30), Constraint::Length(36)], true),
             },
         }
     }
@@ -472,13 +611,19 @@ impl ControlsView {
         if let KeyCode::Char(c) = k.code
             && let Some((page, _, _)) = PAGES.iter().find(|(_, _, key)| *key == c)
         {
+            // AppArmor's and SELinux's pages are Security's to show
+            if matches!(page, Page::AppArmor | Page::Selinux) {
+                return open(*page);
+            }
             self.show(*page);
             return Act::None;
         }
         if self.table_mut().nav(k.code) {
             return Act::None;
         }
-        if k.code == KeyCode::Char('r') {
+        // r looks again on the overview; on auditd's page it picks rules from a sample (R, the
+        // panel's own refresh, reads any page again)
+        if k.code == KeyCode::Char('r') && self.page == Page::Overview {
             self.activate();
             return Act::None;
         }
@@ -487,6 +632,7 @@ impl ControlsView {
             Page::Audit => self.audit_key(k.code),
             Page::Fail2ban => self.f2b_key(k.code),
             Page::Aide => self.aide_key(k.code),
+            Page::AppArmor | Page::Selinux => Act::None,
         }
     }
 
@@ -495,25 +641,15 @@ impl ControlsView {
         let row = self.rows.iter().find(|o| o.tool == t).cloned();
         match k {
             KeyCode::Enter => match (t, row) {
-                // their profiles and policy are Access control's
-                (Tool::AppArmor, Some(o)) if o.installed && o.health != Health::NotHere => Act::Open(crate::views::SECURITY, 3),
-                (Tool::Selinux, Some(o)) if o.health != Health::NotHere => Act::Open(crate::views::SECURITY, 3),
+                // their sub-sections: the profiles and policy when in force, else why not
+                (Tool::AppArmor, Some(o)) if o.installed => open(Page::AppArmor),
+                (Tool::Selinux, _) => open(Page::Selinux),
                 (_, Some(o)) if o.health == Health::NotHere => Act::info(format!("{}: {}", t.name(), o.state)),
                 (Tool::AppArmor, _) => self.install(t),
                 (_, Some(o)) if !o.installed => self.install(t),
-                (Tool::Auditd, _) => {
-                    self.show(Page::Audit);
-                    Act::None
-                }
-                (Tool::Fail2ban, _) => {
-                    self.show(Page::Fail2ban);
-                    Act::None
-                }
-                (Tool::Aide, _) => {
-                    self.show(Page::Aide);
-                    Act::None
-                }
-                _ => Act::None,
+                (Tool::Auditd, _) => open(Page::Audit),
+                (Tool::Fail2ban, _) => open(Page::Fail2ban),
+                (Tool::Aide, _) => open(Page::Aide),
             },
             KeyCode::Char('i') => match row {
                 Some(o) if o.installed && !(t == Tool::Aide && o.health == Health::Partial && o.state.contains("no database")) && !(t == Tool::Auditd && o.state.contains("not running")) => Act::info(format!("{} is already installed", t.name())),
@@ -531,11 +667,12 @@ impl ControlsView {
     fn audit_key(&mut self, k: KeyCode) -> Act {
         let fam = self.family();
         match k {
-            KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Char('f') | KeyCode::Char('s') => {
+            KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Char('f') | KeyCode::Char('s') | KeyCode::Char('m') => {
                 self.audit_list = match k {
                     KeyCode::Char('f') => AuditList::Files,
                     KeyCode::Char('s') => AuditList::Samples,
                     KeyCode::Char('L') => AuditList::Raw,
+                    KeyCode::Char('m') => AuditList::Mine,
                     _ => AuditList::Rules,
                 };
                 self.page_table = TableView::default();
@@ -543,6 +680,73 @@ impl ControlsView {
                 Act::None
             }
             KeyCode::Char('i') => self.install(Tool::Auditd),
+            KeyCode::Char('n') => rule_form(),
+            KeyCode::Char('r') if self.audit_list == AuditList::Samples => {
+                let (Some(a), Some(sel)) = (&self.audit, self.page_key_sel()) else { return Act::None };
+                let (name, text) = match sel.strip_prefix("cp:").and_then(auditrules::set) {
+                    Some(set) => (set.file.to_string(), set.text.to_string()),
+                    None => match a.samples.iter().find(|f| f.name == sel) {
+                        Some(f) => (f.name.clone(), std::fs::read_to_string(&f.path).unwrap_or_default()),
+                        None => return Act::None,
+                    },
+                };
+                self.pick = auditrules::parse_rules(&text).into_iter().filter(|r| !r.rule.starts_with('-') || r.rule.starts_with("-a") || r.rule.starts_with("-w")).collect();
+                if self.pick.is_empty() {
+                    return Act::info(format!("{name} has no rules to pick (only settings)"));
+                }
+                self.pick_from = name;
+                self.picked.clear();
+                self.audit_list = AuditList::Pick;
+                self.page_table = TableView::default();
+                self.rebuild_page();
+                Act::None
+            }
+            KeyCode::Char(' ') if self.audit_list == AuditList::Pick => {
+                if let Some(i) = self.page_key_sel().and_then(|k| k.parse::<usize>().ok()) {
+                    if !self.picked.remove(&i) {
+                        self.picked.insert(i);
+                    }
+                    self.rebuild_page();
+                    self.page_table.move_by(1);
+                }
+                Act::None
+            }
+            KeyCode::Char('a') if self.audit_list == AuditList::Pick => {
+                let Some(a) = &self.audit else { return Act::None };
+                // the picked rules, or the one under the cursor when none is picked
+                let idx: Vec<usize> = if self.picked.is_empty() { self.page_key_sel().and_then(|k| k.parse().ok()).into_iter().collect() } else { self.picked.iter().copied().collect() };
+                let rules: Vec<SampleRule> = idx.iter().filter_map(|i| self.pick.get(*i).cloned()).collect();
+                if rules.is_empty() {
+                    return Act::None;
+                }
+                let (custom, from) = (a.custom.clone(), self.pick_from.clone());
+                Act::Prepare {
+                    title: "Fitting the rules to this machine".into(),
+                    job: Box::new(move || {
+                        let (ok, out) = auditrules::fit_picked(&rules, &auditrules::Machine::here());
+                        if ok.is_empty() {
+                            return Err(format!("none of them can load here: {}", out.first().map(|(_, w)| w.as_str()).unwrap_or("")));
+                        }
+                        let mut p = auditrules::add_rules_plan(&Ctx::system(fam), custom.as_deref(), &ok, &format!("picked from {from}"))?;
+                        for (r, why) in &out {
+                            p.notes.push(format!("left out: {r} ({why})"));
+                        }
+                        Ok(p)
+                    }),
+                }
+            }
+            KeyCode::Char('x') if self.audit_list == AuditList::Mine => {
+                let (Some(a), Some(i)) = (&self.audit, self.page_key_sel().and_then(|k| k.parse::<usize>().ok())) else { return Act::None };
+                let text = a.custom.clone().unwrap_or_default();
+                match auditrules::parse_rules(&text).get(i) {
+                    Some(r) => Act::plan(auditrules::remove_rule_plan(&Ctx::system(fam), &text, &r.rule)),
+                    None => Act::None,
+                }
+            }
+            KeyCode::Char('E') if self.audit_list == AuditList::Mine => {
+                let exists = self.audit.as_ref().is_some_and(|a| a.custom.is_some());
+                Act::Edit { path: auditrules::CUSTOM.into(), initial: if exists { None } else { Some(auditrules::CUSTOM_HEADER.into()) } }
+            }
             KeyCode::Char('g') => Act::plan(controls::get_samples_plan(&Ctx::system(fam))),
             KeyCode::Char('e') => match &self.audit {
                 Some(a) => Act::plan(controls::syscalls_on_plan(&Ctx::system(fam), a)),
@@ -551,6 +755,20 @@ impl ControlsView {
             KeyCode::Char('p') => Act::Prepare { title: "Looking for setuid, setgid and file-capability programs".into(), job: Box::new(move || controls::privileged_rules_plan(&Ctx::system(fam))) },
             KeyCode::Enter => {
                 let (Some(a), Some(sel)) = (&self.audit, self.page_key_sel()) else { return Act::None };
+                // a rule with its comment: picked from a sample, or one of yours
+                let rule = match self.audit_list {
+                    AuditList::Pick => sel.parse::<usize>().ok().and_then(|i| self.pick.get(i)).cloned(),
+                    AuditList::Mine => sel.parse::<usize>().ok().and_then(|i| auditrules::parse_rules(a.custom.as_deref().unwrap_or("")).get(i).cloned()),
+                    _ => None,
+                };
+                if let Some(r) = rule {
+                    return Act::Detail(if r.key.is_empty() { "Audit rule".into() } else { r.key.clone() }, rule_detail(&r));
+                }
+                if let Some(set) = sel.strip_prefix("cp:").and_then(auditrules::set) {
+                    let mut l = vec![heading(set.title), Line::from(Span::styled(format!("  {}", set.noise), fg(YELLOW))), Line::from("")];
+                    l.extend(set.text.lines().map(|x| Line::from(Span::styled(x.to_string(), fg(if x.trim_start().starts_with('#') { MUTED } else { FG })))));
+                    return Act::Detail(set.file.into(), l);
+                }
                 let file = match self.audit_list {
                     AuditList::Files => a.files.iter().find(|f| f.name == sel),
                     AuditList::Samples => a.samples.iter().find(|f| f.name == sel),
@@ -562,6 +780,7 @@ impl ControlsView {
                         let Some(g) = sel.parse::<usize>().ok().and_then(|i| a.groups.get(i)) else { return Act::None };
                         return Act::Detail(g.name.clone(), group_detail(a, g));
                     }
+                    AuditList::Mine | AuditList::Pick => return Act::None,
                 };
                 let Some(f) = file else { return Act::None };
                 let text = std::fs::read_to_string(&f.path).unwrap_or_else(|e| format!("can't read {}: {e}", f.path));
@@ -575,6 +794,11 @@ impl ControlsView {
             }
             KeyCode::Char('a') if self.audit_list == AuditList::Samples => {
                 let (Some(a), Some(sel)) = (&self.audit, self.page_key_sel()) else { return Act::None };
+                if let Some(set) = sel.strip_prefix("cp:").and_then(auditrules::set) {
+                    let files: Vec<String> = a.files.iter().map(|f| f.name.clone()).collect();
+                    // fitting reads the machine's call tables and paths: in the background
+                    return Act::Prepare { title: format!("Fitting {} to this machine", set.file), job: Box::new(move || auditrules::add_set_plan(&Ctx::system(fam), set, &files, &auditrules::Machine::here(), &auditrules::homes())) };
+                }
                 Act::plan(controls::add_samples_plan(&Ctx::system(fam), a, &[sel.as_str()]))
             }
             KeyCode::Char('S') => {
@@ -646,12 +870,13 @@ impl ControlsView {
                 }
                 self.aide_loader.start(move || controls::aide_check(&Ctx::system(fam)));
                 self.aide_report = None;
+                self.aide_list = AideList::Check;
                 self.page_table = TableView::default();
                 self.rebuild_page();
                 Act::info("AIDE is checking every watched file; the result shows here when it finishes")
             }
-            KeyCode::Char('w') => {
-                self.aide_report = None;
+            KeyCode::Char(c @ ('w' | 'l')) => {
+                self.aide_list = if c == 'w' { AideList::Watches } else { AideList::Check };
                 self.page_table = TableView::default();
                 self.rebuild_page();
                 Act::None
@@ -661,50 +886,81 @@ impl ControlsView {
         }
     }
 
-    /// The unban form.
+    /// The unban form, and the audit rule form.
     pub fn form(&mut self, tag: &str, values: &[String]) -> Result<Act, String> {
         match (tag, values) {
             ("f2b-unban", [jail, ip]) => Ok(Act::plan(controls::unban_plan(jail.trim(), ip.trim()))),
+            ("audit-rule", [watch, path, program, calls, r, w, x, att, who, key, why]) => {
+                let watch = match watch.as_str() {
+                    "a program being run" => auditrules::Watch::Program,
+                    "system calls" => auditrules::Watch::Calls,
+                    _ => auditrules::Watch::Path,
+                };
+                let target = if watch == auditrules::Watch::Program { program } else { path };
+                let perms: String = [(r, 'r'), (w, 'w'), (x, 'x'), (att, 'a')].iter().filter(|(v, _)| *v == "yes").map(|(_, c)| *c).collect();
+                let who = auditrules::Who::CHOICES.iter().find(|(n, _)| n == who).map_or(auditrules::Who::Anyone, |(_, w)| *w);
+                let key = if key.trim().is_empty() { if watch == auditrules::Watch::Calls { format!("calls_{}", calls.split([',', ' ']).find(|c| !c.is_empty()).unwrap_or("rule")) } else { auditrules::key_for(target) } } else { key.trim().to_string() };
+                let lines = auditrules::build(watch, target, &perms, calls, who, &key, &if watch == auditrules::Watch::Calls { auditrules::abis() } else { vec!["b64"] })?;
+                let why = if why.trim().is_empty() { format!("added with the rule form: {}", if watch == auditrules::Watch::Calls { calls.trim() } else { target.trim() }) } else { why.trim().to_string() };
+                let rules: Vec<SampleRule> = lines.iter().map(|l| SampleRule { comment: vec![crate::util::sanitize(&why)], key: key.clone(), rule: l.clone(), attack: auditrules::attack_ids(&why), broad: false }).collect();
+                let fam = self.family();
+                Ok(Act::plan(auditrules::add_rules_plan(&Ctx::system(fam), self.audit.as_ref().and_then(|a| a.custom.as_deref()), &rules, "added with the rule form")))
+            }
             _ => Ok(Act::None),
         }
     }
 
-    /// The page chips and the page's buttons.
+    /// The page's own views (its "Show" row) and its buttons; which page is shown is the
+    /// sidebar's (Security › Controls, auditd, fail2ban, AIDE).
     pub fn chips(&self) -> Vec<Chip> {
-        let mut v: Vec<Chip> = PAGES.iter().map(|(p, label, key)| Chip::tab(1, format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
-        v.extend(match self.page {
+        match self.page {
             Page::Overview => vec![Chip::button("+ Install (i)", KeyCode::Char('i'))],
-            Page::Audit => vec![
-                Chip::tab(2, "By purpose (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
-                Chip::tab(2, "Every rule (L)", KeyCode::Char('L'), self.audit_list == AuditList::Raw),
-                Chip::tab(2, "Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
-                Chip::tab(2, "Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
-                Chip::button("+ STIG set (S)", KeyCode::Char('S')),
-            ],
+            Page::AppArmor | Page::Selinux => Vec::new(),
+            Page::Audit => {
+                let mut v = vec![
+                    Chip::tab(1, "By purpose (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
+                    Chip::tab(1, "Every rule (L)", KeyCode::Char('L'), self.audit_list == AuditList::Raw),
+                    Chip::tab(1, "My rules (m)", KeyCode::Char('m'), self.audit_list == AuditList::Mine),
+                    Chip::tab(1, "Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
+                    Chip::tab(1, "Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
+                ];
+                if self.audit_list == AuditList::Pick {
+                    v.push(Chip::tab(1, format!("Picking from {} (r)", self.pick_from), KeyCode::Char('r'), true));
+                }
+                v.extend([Chip::button("+ New rule (n)", KeyCode::Char('n')), Chip::button("+ STIG set (S)", KeyCode::Char('S'))]);
+                v
+            }
             Page::Fail2ban => vec![Chip::button("⇄ On/off (Enter)", KeyCode::Enter), Chip::button("Unban (u)", KeyCode::Char('u'))],
-            Page::Aide => vec![Chip::button("▶ Check now (c)", KeyCode::Char('c')), Chip::button("Update database (u)", KeyCode::Char('u'))],
-        });
-        v
+            Page::Aide => vec![
+                Chip::tab(1, "What it watches (w)", KeyCode::Char('w'), self.aide_list == AideList::Watches),
+                Chip::tab(1, "Last check (l)", KeyCode::Char('l'), self.aide_list == AideList::Check),
+                Chip::button("▶ Check now (c)", KeyCode::Char('c')),
+                Chip::button("Update database (u)", KeyCode::Char('u')),
+            ],
+        }
     }
 
     /// The keys.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.page {
-            Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D F I", "pages"), ("r", "look again")],
+            Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D P X F I", "auditd, AppArmor, SELinux, fail2ban, AIDE"), ("r", "look again")],
+            Page::AppArmor | Page::Selinux => Vec::new(),
             Page::Audit => match self.audit_list {
                 AuditList::Rules | AuditList::Raw => {
-                    let mut v = vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "the rules")];
+                    let mut v = vec![("l L m f s", "by purpose, every rule, mine, files, samples"), ("Enter", "the rules"), ("n", "new rule")];
                     if self.audit.as_ref().is_some_and(|a| !a.never_in.is_empty()) {
                         v.push(("e", "turn recording back on"));
                     }
                     v.extend([("p", "privileged programs"), ("S", "STIG set")]);
                     v
                 }
-                AuditList::Files => vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "read"), ("x", "remove file"), ("p", "privileged programs")],
-                AuditList::Samples => vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "read"), ("a", "add sample"), ("S", "STIG set"), ("g", "get samples back")],
+                AuditList::Files => vec![("l L m f s", "the lists"), ("Enter", "read"), ("x", "remove file"), ("n", "new rule"), ("p", "privileged programs")],
+                AuditList::Samples => vec![("l L m f s", "the lists"), ("Enter", "read"), ("a", "add the file"), ("r", "pick rules"), ("n", "new rule"), ("S", "STIG set"), ("g", "get samples back")],
+                AuditList::Mine => vec![("l L m f s", "the lists"), ("n", "new rule"), ("Enter", "the rule"), ("x", "remove"), ("E", "edit the file")],
+                AuditList::Pick => vec![("space", "pick"), ("a", "add to my rules"), ("Enter", "the rule"), ("s", "back to samples")],
             },
             Page::Fail2ban => vec![("Enter", "jail on/off"), ("u", "unban"), ("b", "banned list"), ("i", "install")],
-            Page::Aide => vec![("c", "check now"), ("u", "update database"), ("w", "what it watches"), ("i", "install")],
+            Page::Aide => vec![("c", "check now"), ("u", "update database"), ("w l", "what it watches, last check"), ("i", "install")],
         }
     }
 }

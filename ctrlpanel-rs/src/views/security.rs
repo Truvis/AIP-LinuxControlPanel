@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -20,6 +20,12 @@ use crate::distro::Family;
 use crate::engine::Record;
 use crate::security::{self, catalog, checks, fixable, Check, Ctx, Finding, Status};
 use crate::ui::*;
+
+/// The Controls tab; the controls' own pages (auditd, AppArmor, SELinux, fail2ban, AIDE) follow
+/// it, in the order of views::controls::PAGES.
+pub const CONTROLS: usize = 3;
+/// Controls › AppArmor (SELinux is the next): the profile and policy pages (views::mac).
+const APPARMOR: usize = CONTROLS + crate::views::controls::APPARMOR;
 
 /// The Security section: the hardening audit with its fixes, and the change history.
 pub struct Security {
@@ -51,10 +57,12 @@ pub struct Security {
     certs: crate::views::certs::Certs,
     /// The Certificates tab is shown.
     cert_mode: bool,
-    /// The Access control tab (SELinux, AppArmor).
+    /// AppArmor's and SELinux's pages under Controls (views::mac): profiles, policy, denials.
     mac: crate::views::mac::MacView,
-    /// The Access control tab is shown.
+    /// Controls › AppArmor or SELinux is shown.
     mac_mode: bool,
+    /// Which of the two: "apparmor" or "selinux".
+    mac_want: &'static str,
     /// The Controls tab (auditd, AppArmor, SELinux, fail2ban, AIDE).
     controls: crate::views::controls::ControlsView,
     /// The Controls tab is shown.
@@ -62,6 +70,27 @@ pub struct Security {
 }
 
 impl Security {
+    /// Controls › AppArmor or SELinux when the kernel doesn't enforce that one: what it enforces
+    /// instead and what can be done, in words. None while it is read, and when it is in force.
+    fn lsm_elsewhere(&self) -> Option<Vec<Line<'static>>> {
+        use crate::sys::controls::Tool;
+        let have = self.mac.lsm()?;
+        // the one in force: its pages; neither: the LSM order page, where one is turned on
+        if have == self.mac_want || have.is_empty() {
+            return None;
+        }
+        let (name, other) = if self.mac_want == "apparmor" { ("AppArmor", "SELinux") } else { ("SELinux", "AppArmor") };
+        let tool = if self.mac_want == "apparmor" { Tool::AppArmor } else { Tool::Selinux };
+        let state = self.controls.state_of(tool).map(|(s, _)| s).unwrap_or_default();
+        let mut l = vec![Line::from(Span::styled(format!("{name} isn't what this kernel enforces."), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))), Line::from("")];
+        if !state.is_empty() {
+            l.push(kv("State", state, FG));
+        }
+        l.push(Line::from(""));
+        l.push(Line::from(format!("This kernel enforces {other}: its profiles and policy are under Security › Controls › {other}. One of the two runs at a time, so {name} has nothing to manage here.")));
+        Some(l)
+    }
+
     /// The section with the full catalog and no results yet.
     pub fn new(sh: &Shared) -> Security {
         Security {
@@ -81,6 +110,7 @@ impl Security {
             cert_mode: false,
             mac: crate::views::mac::MacView::new(sh.distro.family),
             mac_mode: false,
+            mac_want: "apparmor",
             controls: crate::views::controls::ControlsView::new(sh.distro.family),
             controls_mode: false,
         }
@@ -281,7 +311,10 @@ impl View for Security {
             return;
         }
         if self.mac_mode {
-            self.mac.draw(f, area);
+            match self.lsm_elsewhere() {
+                Some(lines) => f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }).block(block(if self.mac_want == "apparmor" { "AppArmor" } else { "SELinux" }, false)), area),
+                None => self.mac.draw(f, area),
+            }
             return;
         }
         if self.controls_mode {
@@ -321,6 +354,13 @@ impl View for Security {
             return self.certs.key(k, sh);
         }
         if self.mac_mode {
+            if self.lsm_elsewhere().is_some() {
+                return Act::None;
+            }
+            // neither in force: AppArmor's tools can be installed from its page
+            if k.code == KeyCode::Char('i') && self.mac_want == "apparmor" && self.mac.lsm() == Some("") {
+                return self.controls.install_apparmor();
+            }
             return self.mac.key(k);
         }
         if self.controls_mode {
@@ -452,7 +492,14 @@ impl View for Security {
             return self.certs.hints();
         }
         if self.mac_mode {
-            return self.mac.hints();
+            if self.lsm_elsewhere().is_some() {
+                return Vec::new();
+            }
+            let mut v = self.mac.hints();
+            if self.mac_want == "apparmor" && self.mac.lsm() == Some("") {
+                v.insert(0, ("i", "install AppArmor"));
+            }
+            return v;
         }
         if self.controls_mode {
             return self.controls.hints();
@@ -464,16 +511,16 @@ impl View for Security {
         }
     }
 
-    /// Access control: its forms (the SELinux mode, a port label, a file context, a new AppArmor
+    /// AppArmor and SELinux: their forms (the SELinux mode, a port label, a file context, a new AppArmor
     /// profile, the LSM order...).
     fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
-        if tag.starts_with("f2b-") {
+        if tag.starts_with("f2b-") || tag.starts_with("audit-") {
             return self.controls.form(tag, &values);
         }
         self.mac.form(tag, &values)
     }
 
-    /// Access control: an AppArmor profile or its local overrides, edited (checked with
+    /// AppArmor: a profile or its local overrides, edited (checked with
     /// apparmor_parser, then loaded: see confedit).
     fn edited(&mut self, path: &str, content: String, existed: bool, _sh: &Shared) -> Act {
         Act::Confirm(crate::sys::confedit::plan(path, &content, existed))
@@ -484,17 +531,23 @@ impl View for Security {
         self.certs.input(tag, value, sh)
     }
 
-    /// The checks, and the change history (z also switches).
+    /// The checks, the change history (z also switches), certificates, access control, and the
+    /// security controls: their overview, then a page each for the ones the panel manages.
     fn tabs(&self) -> &'static [&'static str] {
-        &["Checks", "Change history", "Certificates", "Access control", "Controls"]
+        &["Checks", "Change history", "Certificates", "Controls", "auditd", "AppArmor", "SELinux", "fail2ban", "AIDE"]
+    }
+
+    /// auditd, AppArmor, SELinux, fail2ban and AIDE sit under Controls in the sidebar tree.
+    fn tab_depth(&self, i: usize) -> u8 {
+        u8::from(i > CONTROLS)
     }
 
     /// The tab shown.
     fn tab(&self) -> usize {
         if self.controls_mode {
-            4
+            CONTROLS + self.controls.page_index()
         } else if self.mac_mode {
-            3
+            if self.mac_want == "apparmor" { APPARMOR } else { APPARMOR + 1 }
         } else if self.cert_mode {
             2
         } else {
@@ -506,16 +559,19 @@ impl View for Security {
     /// on the newest change.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.cert_mode = i == 2;
-        self.mac_mode = i == 3;
-        self.controls_mode = i == 4;
-        if i == 4 {
+        self.mac_mode = i == APPARMOR || i == APPARMOR + 1;
+        self.controls_mode = i >= CONTROLS && !self.mac_mode;
+        if self.mac_mode {
             self.history_mode = false;
+            self.mac_want = if i == APPARMOR { "apparmor" } else { "selinux" };
+            self.mac.activate();
+            // the overview says why the other one isn't here
             self.controls.activate();
             return Act::None;
         }
-        if i == 3 {
+        if i >= CONTROLS {
             self.history_mode = false;
-            self.mac.activate();
+            self.controls.open(i - CONTROLS);
             return Act::None;
         }
         if i == 2 {
@@ -542,7 +598,7 @@ impl View for Security {
     /// Problems only (o), on the checks.
     fn chips(&self) -> Vec<Chip> {
         if self.mac_mode {
-            return self.mac.chips();
+            return if self.lsm_elsewhere().is_some() { Vec::new() } else { self.mac.chips() };
         }
         if self.controls_mode {
             return self.controls.chips();

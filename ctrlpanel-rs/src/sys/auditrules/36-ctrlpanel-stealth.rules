@@ -1,0 +1,54 @@
+## 36-ctrlpanel-stealth.rules (specific tier)
+## Detects: hiding techniques: timestamp forgery, code injection through ptrace or
+##   process_vm_writev, fileless execution (execveat on a descriptor, memfd_secret), and
+##   process hiding by bind-mounting over /proc/PID.
+## ATT&CK v19+ (Stealth, TA0005): T1070.006 Timestomp, T1055.008 Ptrace System Calls,
+##   T1055 Process Injection, T1620 Reflective Code Loading, T1027.011 Fileless Storage,
+##   T1564.013 Bind Mounts.
+## Noise: low on servers; medium on developer hosts (debuggers attach with ptrace).
+## Sources: AUS/42-injection (ptrace a0 0x4/0x5/0x6); N23 (T1070_006_timestomp, tracing,
+##   process_vm, anon_file_create); ESL-PUMA (/memfd:tgt and /memfd:wpn run via execveat);
+##   ESL-BPF (BPFDoor timestomps and runs from /dev/shm); ATT&CK T1564.013 page;
+##   SYSTEMD-NEWS (systemd 255+ spawns systemd-executor through /proc/self/fd, so "exec of
+##   /proc/self/fd/N" is NOT a usable signal on current distros).
+##
+## utimensat() with an explicit times array (a2 != 0) by a human: touch -d/-r, timestomping. Plain touch (set to now) passes NULL and is ignored. [T1070.006] src: N23 (logs all utimensat); [new] a2!=0 filter. test: touch -d '2001-01-01' /tmp/cp-ts && rm /tmp/cp-ts
+-a always,exit -F arch=b64 -S utimensat -F a2!=0 -F auid>=1000 -F auid!=unset -F key=cp_stealth_timestomp
+## b32 twin of the timestomp rule. [T1070.006] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S utimensat -F a2!=0 -F auid>=1000 -F auid!=unset -F key=cp_stealth_timestomp
+## PTRACE_POKETEXT (a0=4): write into another process's code. [T1055.008] src: AUS/42-injection (code-injection). test: gdb -p PID then "set {int}ADDR=0" in a test process
+-a always,exit -F arch=b64 -S ptrace -F a0=0x4 -F key=cp_stealth_ptrace
+## b32 twin of POKETEXT. [T1055.008] src: AUS/42-injection. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S ptrace -F a0=0x4 -F key=cp_stealth_ptrace
+## PTRACE_POKEDATA (a0=5): write into another process's data. [T1055.008] src: AUS/42-injection (data-injection). test: as above
+-a always,exit -F arch=b64 -S ptrace -F a0=0x5 -F key=cp_stealth_ptrace
+## b32 twin of POKEDATA. [T1055.008] src: AUS/42-injection. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S ptrace -F a0=0x5 -F key=cp_stealth_ptrace
+## PTRACE_POKEUSER (a0=6): register injection (x86; arm64 has no POKEUSER and returns an error, still logged). [T1055.008] src: AUS/42-injection (register-injection). test: as above
+-a always,exit -F arch=b64 -S ptrace -F a0=0x6 -F key=cp_stealth_ptrace
+## PTRACE_SETREGS (a0=13, x86) : set registers of a traced process (shellcode jump). [T1055.008] src: [new]. test: gdb "set $pc=..." on a test process
+-a always,exit -F arch=b64 -S ptrace -F a0=0xd -F key=cp_stealth_ptrace
+## PTRACE_SETREGSET (a0=0x4205): the arm64 and modern x86 way to set registers. [T1055.008] src: [new]. test: gdb register write on arm64
+-a always,exit -F arch=b64 -S ptrace -F a0=0x4205 -F key=cp_stealth_ptrace
+## PTRACE_ATTACH (a0=16) and PTRACE_SEIZE (a0=0x4206) by a human: debugger or injector attaching to a running process (also credential dumpers attaching to sshd). [T1055.008, T1003.007] src: AUS/42-injection logs all ptrace as tracing. test: sleep 300 & gdb -p $! -batch
+-a always,exit -F arch=b64 -S ptrace -F a0=0x10 -F auid>=1000 -F auid!=unset -F key=cp_stealth_ptrace
+## PTRACE_SEIZE by a human (strace -p and modern gdb use SEIZE). [T1055.008] src: [new]. test: sleep 300 & strace -p $! (Ctrl-C)
+-a always,exit -F arch=b64 -S ptrace -F a0=0x4206 -F auid>=1000 -F auid!=unset -F key=cp_stealth_ptrace
+## process_vm_writev: write into another process's memory without ptrace (injection). [T1055] src: N23 (process_vm). test: needs a small test program
+-a always,exit -F arch=b64 -S process_vm_writev -F key=cp_stealth_injection
+## b32 twin of process_vm_writev. [T1055] src: N23. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S process_vm_writev -F key=cp_stealth_injection
+## execveat(): glibc fexecve() and fileless loaders run a memfd or deleted file by descriptor (PUMAKIT runs /memfd:wpn this way). The flags argument is a4, which audit cannot filter, so every execveat is logged; it is rare on current distros. [T1620, T1027.011] src: ESL-PUMA; N23 (logs execveat with execve). test: python3 -c 'import os; fd=os.open("/bin/true",os.O_RDONLY); os.execve(fd,["true"],{})'
+-a always,exit -F arch=b64 -S execveat -F key=cp_stealth_execveat
+## b32 twin of execveat. [T1620] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S execveat -F key=cp_stealth_execveat
+## memfd_secret() (447, x86_64 and arm64 only): memory hidden even from the kernel's direct map; rare outside crypto test suites. [T1027.011] src: [new]. test: needs a test program (kernel must boot with secretmem enabled)
+-a always,exit -F arch=b64 -S memfd_secret -F key=cp_stealth_memfd
+## mount() or move_mount() whose target is under /proc: bind-mounting an empty dir over /proc/PID hides a process from ps/top. Classic and new mount API both covered. [T1564.013] src: ATT&CK T1564.013; [new]. test: sleep 600 & P=$!; mkdir /tmp/cp-empty; sudo mount --bind /tmp/cp-empty /proc/$P; sudo umount /proc/$P; kill $P; rmdir /tmp/cp-empty
+-a always,exit -F arch=b64 -S mount,move_mount -F dir=/proc -F key=cp_stealth_bindmount
+## b32 twin of the /proc bind-mount rule. [T1564.013] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S mount,move_mount -F dir=/proc -F key=cp_stealth_bindmount
+## Any bind mount (MS_BIND, a3 & 0x1000) or open_tree() clone by a logged-in human; util-linux 2.39+ uses open_tree + move_mount instead of mount(MS_BIND). [T1564.013] src: [new]. test: mkdir -p /tmp/cp-a /tmp/cp-b; sudo mount --bind /tmp/cp-a /tmp/cp-b; sudo umount /tmp/cp-b
+-a always,exit -F arch=b64 -S mount -F a3&0x1000 -F auid>=1000 -F auid!=unset -F key=cp_stealth_bindmount
+## open_tree() by a logged-in human (the first half of a new-API bind mount). [T1564.013] src: [new]. test: as above on util-linux 2.39+
+-a always,exit -F arch=b64 -S open_tree -F auid>=1000 -F auid!=unset -F key=cp_stealth_bindmount

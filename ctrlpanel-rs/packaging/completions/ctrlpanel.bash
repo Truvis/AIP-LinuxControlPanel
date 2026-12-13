@@ -69,7 +69,7 @@ _ctrlpanel() {
             history | cleanup) cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
             mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
-            sshkey) [[ $sub != add && $sub != remove && $sub != fix ]] && cand+=(--json) ;;
+            sshkey) [[ $sub != add && $sub != remove && $sub != fix && $sub != new && $sub != import && $sub != export && $sub != passphrase && $sub != delete ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             temps) cand+=(--json) ;;
             smart) [[ -z $sub || ! $sub =~ ^(test|abort|on)$ ]] && cand+=(--json --wake) ;;
@@ -81,7 +81,7 @@ _ctrlpanel() {
             apps) [[ -z $sub || $sub == show || $sub == stats ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
-            fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat ]] && cand+=(--json) ;;
+            fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat || $sub == rules ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
             autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
@@ -149,10 +149,13 @@ _ctrlpanel() {
                 ;;
             sshkey)
                 if ((n == 1)); then
-                    cand=(add remove fix)
+                    cand=(add remove fix pairs new import export passphrase delete hostkeys)
                     mapfile -t -O "${#cand[@]}" cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
-                elif ((n == 2)) && [[ $sub == add || $sub == remove || $sub == fix ]]; then
-                    mapfile -t cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
+                elif ((n == 2)) && [[ $sub == add || $sub == remove || $sub == fix || $sub == pairs || $sub == new || $sub == import || $sub == export || $sub == passphrase || $sub == delete ]]; then
+                    cand=(root)
+                    mapfile -t -O "${#cand[@]}" cand < <(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd)
+                elif ((n == 3)) && [[ $sub == new ]]; then
+                    cand=(ed25519 rsa ecdsa ecdsa384)
                 fi
                 ;;
             ca)
@@ -353,7 +356,7 @@ _ctrlpanel() {
                 elif ((n == 2)); then
                     case $sub in
                         install) cand=(auditd apparmor fail2ban aide) ;;
-                        auditd) cand=(summary rules files samples get-samples add stig privileged syscalls-on remove) ;;
+                        auditd) cand=(summary rules mine files samples get-samples add pick watch rule stig privileged syscalls-on remove) ;;
                         fail2ban) cand=(jails on off unban) ;;
                         aide) cand=(rules check update) ;;
                     esac
@@ -492,9 +495,9 @@ _ctrlpanel() {
                 ;;
             pkg)
                 if ((n == 1)); then
-                    cand=(search install remove hold unhold repos repo recommended refresh upgrade)
+                    cand=(search install remove hold unhold repos repo recommended refresh upgrade repair)
                 elif ((n == 2)) && [[ $sub == upgrade ]]; then
-                    cand=(security)
+                    cand=(security full)
                 elif ((n == 2)) && [[ $sub == repo ]]; then
                     cand=(on off refresh)
                 elif ((n == 3)) && [[ $sub == repo ]]; then
@@ -506,7 +509,7 @@ _ctrlpanel() {
                 ;;
             fw)
                 if ((n == 1)); then
-                    cand=(status setup list add edit delete preset nat forward masquerade ipforward bans unban)
+                    cand=(status setup list rules add edit delete preset nat forward masquerade ipforward bans unban)
                 elif ((n == 2)) && [[ $sub == forward || $sub == masquerade ]]; then
                     cand=(add remove)
                 elif ((n == 2)) && [[ $sub == ipforward ]]; then

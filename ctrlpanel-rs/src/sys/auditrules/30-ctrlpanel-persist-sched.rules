@@ -1,0 +1,88 @@
+## 30-ctrlpanel-persist-sched.rules (specific tier)
+## Detects: new or changed scheduled execution: cron, at, anacron, systemd units, timers and
+##   generators, SysV init scripts and rc.local.
+## ATT&CK: TA0003 Persistence / TA0004 Privilege Escalation: T1053.003 Cron, T1053.002 At,
+##   T1053.006 Systemd Timers, T1543.002 Systemd Service, T1037.004 RC Scripts.
+## Noise: low on servers (package upgrades that ship cron or unit files, systemctl enable).
+## Sources: AUS/30-stig (perm=wa watch form); N23 (cron, systemd, init keys); BFZ; MS-XOR
+##   (/etc/cron.hourly/gcc.sh, /etc/init.d + rc symlinks); ESL-OUTLAW (cron); TM-KINSING (cron);
+##   AQUA-PERFCTL; ESL-PUMA (cron-named dropper).
+## Loader notes: every -F dir= below must exist when the rules load or that line fails
+##   (kernel/audit_tree.c kern_path); ctrlpanel should drop lines whose dir is missing.
+##
+## Writes, renames, deletes and attribute changes under /etc/cron.d (Kinsing, Outlaw, TeamTNT drop jobs here). [T1053.003] src: AUS/30-stig form; N23; TM-KINSING. test: touch /etc/cron.d/ctrlpanel-test && rm /etc/cron.d/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/cron.d -F perm=wa -F key=cp_persist_cron
+## b32 twin: same watch for 32-bit programs (32-bit static droppers exist for Mirai-family bots). [T1053.003] src: AUS/30-stig. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/cron.d -F perm=wa -F key=cp_persist_cron
+## The system crontab; XorDDoS rewrites it to run /etc/cron.hourly/gcc.sh every 3 minutes. [T1053.003] src: MS-XOR; N23. test: touch /etc/crontab
+-a always,exit -F arch=b64 -F path=/etc/crontab -F perm=wa -F key=cp_persist_cron
+## b32 twin of the /etc/crontab watch. [T1053.003] src: AUS/30-stig form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/crontab -F perm=wa -F key=cp_persist_cron
+## Periodic script dirs run by run-parts as root; XorDDoS drops gcc.sh in cron.hourly. [T1053.003] src: MS-XOR; N23. test: touch /etc/cron.hourly/ctrlpanel-test && rm /etc/cron.hourly/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/cron.hourly -F perm=wa -F key=cp_persist_cron
+## b32 twin of the cron.hourly watch. [T1053.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/cron.hourly -F perm=wa -F key=cp_persist_cron
+## Daily run-parts dir (root, once a day; common for coinminer re-download jobs). [T1053.003] src: N23; BFZ. test: touch /etc/cron.daily/ctrlpanel-test && rm /etc/cron.daily/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/cron.daily -F perm=wa -F key=cp_persist_cron
+## b32 twin of the cron.daily watch. [T1053.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/cron.daily -F perm=wa -F key=cp_persist_cron
+## Weekly run-parts dir. [T1053.003] src: N23; BFZ. test: touch /etc/cron.weekly/ctrlpanel-test && rm /etc/cron.weekly/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/cron.weekly -F perm=wa -F key=cp_persist_cron
+## b32 twin of the cron.weekly watch. [T1053.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/cron.weekly -F perm=wa -F key=cp_persist_cron
+## Monthly run-parts dir. [T1053.003] src: N23; BFZ. test: touch /etc/cron.monthly/ctrlpanel-test && rm /etc/cron.monthly/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/cron.monthly -F perm=wa -F key=cp_persist_cron
+## b32 twin of the cron.monthly watch. [T1053.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/cron.monthly -F perm=wa -F key=cp_persist_cron
+## anacron's table (Debian/RHEL laptops and some servers run daily jobs through it). [T1053.003] src: N23; BFZ. test: touch /etc/anacrontab
+-a always,exit -F arch=b64 -F path=/etc/anacrontab -F perm=wa -F key=cp_persist_cron
+## b32 twin of the anacrontab watch. [T1053.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/anacrontab -F perm=wa -F key=cp_persist_cron
+## Per-user crontabs and Debian at jobs (/var/spool/cron/crontabs, /var/spool/cron/atjobs; RHEL /var/spool/cron/USER); Outlaw and perfctl install user crontabs. [T1053.003] src: N23; ESL-OUTLAW. test: (crontab -l; echo '#ctrlpanel-test') | crontab - ; then remove the line
+-a always,exit -F arch=b64 -F dir=/var/spool/cron -F perm=wa -F key=cp_persist_cron
+## b32 twin of the user crontab spool watch. [T1053.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/var/spool/cron -F perm=wa -F key=cp_persist_cron
+## RHEL/Fedora at spool (/var/spool/at); absent on Debian, where atjobs live under /var/spool/cron. [T1053.002] src: BFZ. test: echo true | at now + 1 hour; atrm the job
+-a always,exit -F arch=b64 -F dir=/var/spool/at -F perm=wa -F key=cp_persist_at
+## b32 twin of the at spool watch. [T1053.002] src: BFZ. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/var/spool/at -F perm=wa -F key=cp_persist_at
+## Who runs crontab (EXECVE shows -l, -e, -r or a file argument); same path on all targets. [T1053.003] src: AUS/30-ospp-v42 (special-config-changes). test: crontab -l
+-a always,exit -F arch=b64 -F path=/usr/bin/crontab -F perm=x -F key=cp_persist_cron
+## b32 twin: a 32-bit process executing crontab. [T1053.003] src: AUS/30-ospp-v42. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/bin/crontab -F perm=x -F key=cp_persist_cron
+## Who runs at (one-shot jobs). [T1053.002] src: AUS/30-ospp-v42. test: echo true | at now + 1 hour
+-a always,exit -F arch=b64 -F path=/usr/bin/at -F perm=x -F key=cp_persist_at
+## b32 twin of the at exec watch. [T1053.002] src: AUS/30-ospp-v42. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/bin/at -F perm=x -F key=cp_persist_at
+## Admin unit and timer dir; also catches systemctl enable (creates .wants symlinks). [T1543.002, T1053.006] src: N23 (systemd key). test: touch /etc/systemd/system/ctrlpanel-test.timer && rm /etc/systemd/system/ctrlpanel-test.timer
+-a always,exit -F arch=b64 -F dir=/etc/systemd/system -F perm=wa -F key=cp_persist_systemd
+## b32 twin of the /etc/systemd/system watch. [T1543.002] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/systemd/system -F perm=wa -F key=cp_persist_systemd
+## Global user units started for every login session (systemd --user). [T1543.002] src: N23 (/etc/systemd). test: touch /etc/systemd/user/ctrlpanel-test.service && rm /etc/systemd/user/ctrlpanel-test.service
+-a always,exit -F arch=b64 -F dir=/etc/systemd/user -F perm=wa -F key=cp_persist_systemd
+## b32 twin of the /etc/systemd/user watch. [T1543.002] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/systemd/user -F perm=wa -F key=cp_persist_systemd
+## Package-owned generators: run as root at every boot and daemon-reload, before units start; writes outside a systemd upgrade are suspect. [T1543.002] src: N23old (systemd_generator). test: touch /usr/lib/systemd/system-generators/ctrlpanel-test && rm /usr/lib/systemd/system-generators/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/usr/lib/systemd/system-generators -F perm=wa -F key=cp_persist_sd_generator
+## b32 twin of the generator watch. [T1543.002] src: N23old. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/usr/lib/systemd/system-generators -F perm=wa -F key=cp_persist_sd_generator
+## Admin generator dir (/etc/systemd/system-generators); often absent, so ctrlpanel drops it when missing. [T1543.002] src: N23old. test: mkdir -p /etc/systemd/system-generators first, then touch a file there
+-a always,exit -F arch=b64 -F dir=/etc/systemd/system-generators -F perm=wa -F key=cp_persist_sd_generator
+## b32 twin of the admin generator watch. [T1543.002] src: N23old. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/systemd/system-generators -F perm=wa -F key=cp_persist_sd_generator
+## systemd-run starts transient services and timers (--on-calendar) and is not audit-aware. [T1053.006] src: AUS/30-stig (maybe-escalation). test: systemd-run --on-active=1h /bin/true
+-a always,exit -F arch=b64 -F path=/usr/bin/systemd-run -F perm=x -F key=cp_persist_sd_run
+## b32 twin of the systemd-run exec watch. [T1053.006] src: AUS/30-stig. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/bin/systemd-run -F perm=x -F key=cp_persist_sd_run
+## SysV init scripts on Debian/Ubuntu (real dir; on RHEL /etc/init.d is a symlink, see the next rule). XorDDoS drops a script here. [T1037.004] src: MS-XOR; N23. test: touch /etc/init.d/ctrlpanel-test && rm /etc/init.d/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/init.d -F perm=wa -F key=cp_persist_initd
+## b32 twin of the /etc/init.d watch. [T1037.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/init.d -F perm=wa -F key=cp_persist_initd
+## RHEL/Fedora real init tree (/etc/rc.d holds init.d, rc0-6.d and rc.local); a dir= on a symlink tags the link, not the tree. [T1037.004] src: MS-XOR (rc1-5 symlinks). test: touch /etc/rc.d/ctrlpanel-test && rm /etc/rc.d/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/rc.d -F perm=wa -F key=cp_persist_initd
+## b32 twin of the /etc/rc.d watch. [T1037.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/rc.d -F perm=wa -F key=cp_persist_initd
+## Debian/Ubuntu rc.local (run by systemd-rc-local-generator when executable); the file may not exist, which is fine for path=. [T1037.004] src: N23. test: touch /etc/rc.local && rm /etc/rc.local
+-a always,exit -F arch=b64 -F path=/etc/rc.local -F perm=wa -F key=cp_persist_rclocal
+## b32 twin of the rc.local watch. [T1037.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/rc.local -F perm=wa -F key=cp_persist_rclocal

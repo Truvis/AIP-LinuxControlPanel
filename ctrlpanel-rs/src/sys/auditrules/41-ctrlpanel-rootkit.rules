@@ -1,0 +1,53 @@
+## 41-ctrlpanel-rootkit.rules (specific tier)
+## Detects: kernel-level implants and the primitives they use: module load/unload, kexec,
+##   eBPF program loads by people, tracefs kprobe/uprobe definitions, raw kernel memory
+##   devices, unprivileged perf and userfaultfd (exploit primitives), Diamorphine's signal
+##   channel, and module files appearing on disk.
+## ATT&CK: T1014 Rootkit (Stealth, TA0005), T1547.006 Kernel Modules and Extensions,
+##   T1068 Exploitation for Privilege Escalation, T1205 Traffic Signaling (signal channels).
+## Noise: low (modules autoload at boot and on hotplug; kdump loads a crash kernel at boot).
+## Sources: AUS/43-module-load; N23 (modules, KEXEC, bpf, userfaultfd); BFZ (T1215 module
+##   tools); DIAM (signals 31/63/64); ESL-PUMA (LKM + ftrace hooks, kernel image parsing);
+##   ASEC-REPTILE (KHOOK LKM, kmatryoshka loader); MS-XOR (rootkit LKM per kernel build);
+##   AUS/23-ignore-filesystems (WARNING: "-a never,filesystem -F fstype=tracefs/debugfs"
+##   disables the tracefs and debugfs watches below if that file is also installed).
+## Extra records: KERN_MODULE (the module name) is attached when a module syscall is
+##   logged by a rule; BPF (op=LOAD/UNLOAD, kernel/bpf/syscall.c bpf_audit_prog) is written
+##   whenever auditing is enabled, with or without rules.
+##
+## init_module (module from a memory buffer; kmatryoshka-style loaders and in-memory droppers prefer it). [T1547.006, T1014] src: AUS/43-module-load; ASEC-REPTILE. test: sudo modprobe -r dummy; sudo modprobe dummy (modprobe uses finit_module; init_module needs insmod of a compressed module on some kmod builds)
+-a always,exit -F arch=b64 -S init_module,finit_module -F key=cp_rootkit_module
+## b32 twin of the module load rule. [T1547.006] src: AUS/43-module-load. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S init_module,finit_module -F key=cp_rootkit_module
+## delete_module: unloading (rootkits unhide then unload; also unloading security modules). [T1014] src: AUS/43-module-load. test: sudo modprobe -r dummy
+-a always,exit -F arch=b64 -S delete_module -F key=cp_rootkit_module
+## b32 twin of delete_module. [T1014] src: AUS/43-module-load. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S delete_module -F key=cp_rootkit_module
+## kmod execution (insmod, modprobe, rmmod, lsmod are links to it): gives the command line that the syscall record lacks. [T1547.006] src: BFZ (insmod/modprobe/rmmod); CIS (kmod). test: sudo modprobe -n dummy
+-a always,exit -F arch=b64 -F path=/usr/bin/kmod -F perm=x -F auid>=1000 -F auid!=unset -F key=cp_rootkit_module_tool
+## kexec_load / kexec_file_load: replace the running kernel without firmware (boot an implanted kernel, skip Secure Boot measurements on some setups). kdump at boot uses kexec_file_load. [T1014, T1601] src: N23 (KEXEC). test: kexec -v (version only, no load)
+-a always,exit -F arch=b64 -S kexec_load,kexec_file_load -F key=cp_rootkit_kexec
+## bpf(BPF_PROG_LOAD=5) by a logged-in human: eBPF rootkits (TripleCross, ebpfkit-style) and bpftrace/bcc tools. systemd's own cgroup programs load with auid unset. [T1014] src: N23 (logs all bpf); [new] a0 filter. test: sudo bpftrace -e 'BEGIN { exit(); }' (if installed)
+-a always,exit -F arch=b64 -S bpf -F a0=5 -F auid>=1000 -F auid!=unset -F key=cp_rootkit_bpf
+## Writes to tracefs kprobe_events: dynamic kprobes can hook kernel functions without a module. [T1014] src: [new]. test: sudo sh -c 'echo "p:cp_test do_sys_openat2" >> /sys/kernel/tracing/kprobe_events; echo "-:cp_test" >> /sys/kernel/tracing/kprobe_events'
+-a always,exit -F arch=b64 -F path=/sys/kernel/tracing/kprobe_events -F perm=w -F key=cp_rootkit_tracefs
+## Writes to tracefs uprobe_events: hooks in user binaries (sshd, sudo, libpam) without touching them on disk. [T1014, T1056] src: [new]. test: sudo sh -c 'echo "p:cp_u /bin/bash:0x0" >> /sys/kernel/tracing/uprobe_events'; then echo "-:cp_u" the same way (the probe itself may be rejected; the open for write is what is logged)
+-a always,exit -F arch=b64 -F path=/sys/kernel/tracing/uprobe_events -F perm=w -F key=cp_rootkit_tracefs
+## Writes to tracefs dynamic_events (newer interface for the same probes, plus eprobes and fprobes). [T1014] src: [new]. test: as above via dynamic_events
+-a always,exit -F arch=b64 -F path=/sys/kernel/tracing/dynamic_events -F perm=w -F key=cp_rootkit_tracefs
+## /dev/mem read or write (physical memory; patching the kernel on systems without STRICT_DEVMEM). [T1014] src: [new]. test: sudo dd if=/dev/mem bs=1 count=1 2>/dev/null (may be refused by STRICT_DEVMEM; the attempt is still logged)
+-a always,exit -F arch=b64 -S openat,openat2 -F path=/dev/mem -F key=cp_rootkit_devmem
+## /dev/port I/O port access (rarely used by anything legitimate on servers). [T1014] src: [new]. test: sudo dd if=/dev/port bs=1 count=1 2>/dev/null
+-a always,exit -F arch=b64 -S openat,openat2 -F path=/dev/port -F key=cp_rootkit_devmem
+## /dev/kmem (removed in Linux 5.13; any access attempt on an old kernel is suspect). [T1014] src: [new]. test: n/a on 5.13+
+-a always,exit -F arch=b64 -S openat,openat2 -F path=/dev/kmem -F key=cp_rootkit_devmem
+## perf_event_open by a non-root uid: a common kernel-exploit entry point (perf_event_paranoid usually blocks it, and the attempt is still logged). [T1068] src: [new]. test: perf stat true (as a normal user)
+-a always,exit -F arch=b64 -S perf_event_open -F uid!=0 -F key=cp_rootkit_perf_unpriv
+## userfaultfd by a non-root uid: used to win kernel race conditions (unprivileged use is off by default since 5.11). [T1068] src: N23 (userfaultfd). test: a small program calling userfaultfd(0) as a normal user (returns EPERM, still logged)
+-a always,exit -F arch=b64 -S userfaultfd -F uid!=0 -F key=cp_rootkit_uffd
+## kill(pid, 64): Diamorphine's "give me root" signal (any pid). SIGRTMAX is almost never sent with kill(). [T1014, T1068] src: DIAM README. test: bash -c 'trap "" 64; kill -64 $$'
+-a always,exit -F arch=b64 -S kill -F a1=64 -F key=cp_rootkit_signal
+## kill(pid, 63): Diamorphine module hide/unhide toggle. [T1014] src: DIAM README. test: bash -c 'trap "" 63; kill -63 $$'
+-a always,exit -F arch=b64 -S kill -F a1=63 -F key=cp_rootkit_signal
+## kill(pid, 31): Diamorphine process hide/unhide (31 is SIGSYS, which programs almost never send with kill()). [T1014] src: DIAM README. test: bash -c 'trap "" 31; kill -31 $$'
+-a always,exit -F arch=b64 -S kill -F a1=31 -F key=cp_rootkit_signal

@@ -157,7 +157,7 @@ _ctrlpanel() {
         'service:start, stop or restart a unit; resource limits of a service'
         'system:host name, time zone, NTP, locale, keymap, restarts'
         'proc:a process: its settings, a signal, new settings'
-        'sshkey:authorized SSH keys: list, add, remove, fix'
+        'sshkey:SSH keys: authorized keys (list, add, remove, fix) and key pairs (pairs, new, import, export, passphrase, delete, hostkeys)'
         'ca:trust or untrust a CA certificate'
         'mac:SELinux, AppArmor and LSMs: mode, booleans, ports, file contexts, modules, profiles'
         'swap:add a swap file'
@@ -213,7 +213,7 @@ _ctrlpanel() {
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
         profile) _arguments $common '1:subcommand:(list show export load)' '2:file or name:_files -g "*.json"' '*:area:(tuning checks modules holds limits firewall)' && ret=0 ;;
         report) _arguments '1:section:(full summary security firewall network users services packages storage hardware certificates modules tuning process)' '2:process ID:_pids' && ret=0 ;;
-        sshkey) _arguments $common '--json[JSON output]' '1:user or subcommand:(add remove fix)' '*::argument:' && ret=0 ;;
+        sshkey) _arguments $common '--json[JSON output]' '1:user or subcommand:(add remove fix pairs new import export passphrase delete hostkeys)' '*::argument:' && ret=0 ;;
         ca) _arguments $common '1:subcommand:(trust untrust)' '2:certificate:_files' && ret=0 ;;
         mac) _arguments $common '--json[JSON output]' '1:subcommand:(summary bool mode profile new-profile port fcontext permissive module lsm)' '*::argument:(on off enforcing permissive complain enforce disable enable remove edit local add set install reset)' && ret=0 ;;
         swap) _arguments $common '1:subcommand:(add)' '2:path:_files' '3:size: ' && ret=0 ;;
@@ -355,7 +355,7 @@ _ctrlpanel() {
         backups) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"backup jobs, last success, schedule, destination" run\:"run a job now" enable\:"turn its timer on" disable\:"turn its timer off"))' '2:job:' && ret=0 ;;
         btrfs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"btrfs file systems, space, errors, scrub, snapshots" scrub\:"start a scrub" scrub-cancel\:"cancel the scrub running" balance\:"relocate partly used data chunks" snapshot\:"a read-only snapshot" delete\:"delete a snapshot" reset\:"reset the device error counters"))' '2:mount point:_files -/' '3:name or usage:' && ret=0 ;;
         flatpak) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"remotes, apps and runtimes" available\:"the apps a remote offers" remote-add\:"add a remote" remote-delete\:"delete a remote" install\:"install an app" remove\:"remove an app or runtime" update\:"update every app and runtime" unused\:"remove runtimes no app uses"))' && ret=0 ;;
-        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" repos\:"the distribution'"'"'s repositories and common third-party ones" repo\:"turn a repository on or off" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, or the security updates"))' '2:security:(security)' && ret=0 ;;
+        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" repos\:"the distribution'"'"'s repositories and common third-party ones" repo\:"turn a repository on or off" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, the security updates, or in full" repair\:"finish an interrupted install"))' '2:kind:(security full)' && ret=0 ;;
         fw)
           # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one
           # word late: at the action itself only the options are offered. From 5 on, a protocol or the
@@ -369,9 +369,11 @@ _ctrlpanel() {
           elif (( CURRENT == 4 )) && [[ $words[2] == add ]]; then
             _values 'action' allow deny reject limit && ret=0
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
-            _values 'option' tcp udp any from && ret=0
+            _values 'option' tcp udp any from on && ret=0
+          elif (( CURRENT == 4 )) && [[ $words[2] == rules ]]; then
+            _values 'interface' all ${(f)"$(ls /sys/class/net 2>/dev/null)"} && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" add\:"add a rule" edit\:"change a rule in place" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" rules\:"every rule by interface" add\:"add a rule" edit\:"change a rule in place" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
           fi
           ;;
         net)
@@ -396,7 +398,7 @@ _ctrlpanel() {
           if (( CURRENT == 4 )); then
             case $words[3] in
               install) _values 'control' auditd apparmor fail2ban aide && ret=0 ;;
-              auditd) _values 'auditd' 'summary[auditd in words, rules by purpose]' 'rules[every loaded rule]' 'privileged[rules for the privileged programs]' 'syscalls-on[turn system-call recording back on]' 'files[the files in rules.d]' 'samples[the sample rule sets]' 'get-samples[bring the samples back where dpkg leaves them out]' 'add[add sample rule files]' 'stig[add the STIG set]' 'remove[remove a rules.d file]' && ret=0 ;;
+              auditd) _values 'auditd' 'summary[auditd in words, rules by purpose]' 'rules[every loaded rule]' 'privileged[rules for the privileged programs]' 'syscalls-on[turn system-call recording back on]' 'files[the files in rules.d]' 'samples[the sample rule sets]' 'get-samples[bring the samples back where dpkg leaves them out]' 'add[add sample rule files]' 'mine[your own rules, in the default file]' 'pick[copy rules from a sample set into the default file]' 'watch[record access to a file or folder]' 'rule[add or remove one rule]' 'stig[add the STIG set]' 'remove[remove a rules.d file]' && ret=0 ;;
               fail2ban) _values 'fail2ban' 'jails[the jails]' 'on[turn a jail on]' 'off[turn a jail off]' 'unban[let an address in again]' && ret=0 ;;
               aide) _values 'aide' 'rules[what it watches]' 'check[check now]' 'update[accept as the new baseline]' && ret=0 ;;
             esac

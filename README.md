@@ -245,11 +245,11 @@ toggles, the hint bar's keys and every dialog button.
 | 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it; set resource limits (memory, CPU, tasks, nice, open files) |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters; create a scheduled job as a systemd timer or a cron.d entry |
 | 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text; Forwarding: every way logs leave the machine | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one; Crashes: core dumps with `coredumpctl info`; Forwarding: send a copy to a collector with rsyslog (UDP, TCP or TLS) or upload the journal, a test message |
-| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections; Tools (ping, route, DNS, TCP port); the process tree limited to processes with sockets | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept); edit /etc/hosts |
+| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, every firewall rule by interface as OPNsense lays them out (the rules that name no interface, then each interface's, per direction in the order checked, with who made each: ctrlpanel, wg-quick's PostUp, the saved rules file, Docker, ufw, firewalld), and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections; Tools (ping, route, DNS, TCP port); the process tree limited to processes with sockets | edit IPv4 settings in a form (DHCP or static as options) or the file behind them, add, edit or delete firewall rules in a form (each change waits to be kept); edit /etc/hosts |
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space; Disk health: each drive's SMART data (its own verdict, temperature, bad sectors, wear, self-tests, every attribute and log); Shares: what is served over NFS and SMB and what is mounted from other machines | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it); start or abort a drive's self-test, turn SMART on, load drivetemp for live SATA temperatures; the same from the shell with `ctrlpanel disk`, `smart`, `pv`, `vg`, `lv` |
-| 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; unban an address; edit or add a limits or profile.d file |
-| 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key, a catalog of each distribution's own and common third-party repositories (CentOS Stream and CentOS 7 too, with EPEL) | refresh, upgrade, security-only upgrade, install, remove, hold a package at its version, turn a repository on or off, add or remove a catalog entry with its pinned key, point an end-of-life CentOS at the vault |
-| 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; Access control: an overview of SELinux or AppArmor in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE, each installed or not, with its state | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
+| 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, key pairs (each account's private keys: fingerprint, passphrase or not, permissions, where they log in here; the host keys), recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; make a key pair (ssh-keygen asks for the passphrase, so the panel never sees it), import one by paste, copy the public key, export a copy of the private key, set its passphrase, delete it; unban an address; edit or add a limits or profile.d file |
+| 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key, a catalog of each distribution's own and common third-party repositories (CentOS Stream and CentOS 7 too, with EPEL) | refresh, upgrade (the metadata refreshed and what it will do shown first: held, phased and kept-back packages named), security-only upgrade, full upgrade (dist-upgrade, distro-sync: removals listed first), fix an interrupted install, install, remove, hold a package at its version, turn a repository on or off, add or remove a catalog entry with its pinned key, point an end-of-life CentOS at the vault |
+| 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; AppArmor and SELinux under Controls: an overview of the one in force in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, with its state, and under it a sub-section each for auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices); for each module, what uses it (a reference, a module that needs it, a device it drives, a mounted file system) and an Idle group of modules nothing uses | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
 | + | Tuning | 84 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
@@ -264,7 +264,7 @@ good, caution and bad stay apart for protanopia, deuteranopia and tritanopia (a 
 each with Machado, Oliveira and Fernandes's 2009 model). Terminal uses the terminal's own
 sixteen colours, so the panel follows its scheme and works where 24-bit colour doesn't.
 
-**Reports.** `ctrlpanel report` (or Report in the header) writes a Markdown snapshot of the
+**Reports.** `ctrlpanel report` (or Settings › Report in the panel) writes a Markdown snapshot of the
 machine for an audit trail, a ticket or a change review. The header identifies the machine as an
 asset inventory would (addresses and MACs, hardware) and stamps the time with its zone and
 whether the clock is synchronized. The summary leads with what to fix first: the high-severity
@@ -298,8 +298,9 @@ loads; a program that wrote its title over that area, as sshd does, is said to h
 **Security controls, installed or not.** Security › Controls has a row for each of auditd,
 AppArmor, SELinux, fail2ban and AIDE: whether it is installed and doing its job, its rules in a
 few words, whether it starts at boot, and how the hardening checks about it stand. A control
-that isn't installed offers its installation as the usual preview. One that is opens its page
-(AppArmor and SELinux open Access control):
+that isn't installed offers its installation as the usual preview. Each has a sub-section,
+nested under Controls in the sidebar tree (Security › Controls › auditd, AppArmor, SELinux,
+fail2ban, AIDE), whose pages sit on a "Show" tab bar like an app's tabs; Enter on one opens it:
 - **auditd**: first a summary in words: whether auditing is on, off or locked until reboot,
   whether anything is really recorded, lost records, the queue, what happens on a failure,
   whether login ids can be changed, whether early boot is covered (audit=1), rules.d files that
@@ -320,6 +321,32 @@ that isn't installed offers its installation as the usual preview. One that is o
   setgid and file-capability programs found (both system-call ABIs, login uid from UID_MIN).
   Where a minimized image keeps /usr/share/doc out, the samples are brought back with a dpkg
   path-include.
+  **Your own rules** go to one default file, /etc/audit/rules.d/50-ctrlpanel-custom.rules, each
+  with a comment above it: `n` builds one (a file or folder watched for reads, writes, runs or
+  attribute changes; a program being run; system calls, one rule per ABI; by anyone, by people
+  who logged in, by people acting as root, or by services; a key for `ausearch -k`), My rules
+  lists them (`x` removes one with its comment, `E` edits the file), and a rule the kernel
+  refuses is rolled back with the old rules loaded again.
+  **ctrlpanel's sample sets**, one per kind of attack, every rule commented with what it
+  catches, its ATT&CK technique, its sources and a harmless way to try it: persistence (cron,
+  at, systemd, init scripts; SSH, PAM, the dynamic linker; shell start-up, MOTD, udev, module
+  and package hooks), privilege escalation, credential access, defence impairment (audit, logs,
+  history, chattr, SELinux and AppArmor), stealth (timestomping, ptrace injection, fileless
+  runs, bind mounts over /proc), execution from /tmp, /dev/shm and web roots, discovery and
+  lateral tools, command and control, container escape, kernel rootkits, impact, x86_64's
+  legacy calls, io_uring, a broad tier that loads after them all (the kernel stops at the first
+  matching rule, so the specific keys win), base settings and an optional lockdown (-e 2). Built
+  from vendor and government reporting on Kinsing, TeamTNT, XorDDoS, BPFDoor, Symbiote, OrBit,
+  Ebury, Diamorphine, Reptile, PUMAKIT, perfctl, Outlaw and Mirai-family droppers and on
+  PwnKit, Dirty Pipe, Looney Tunables, CVE-2024-1086, the xz backdoor, regreSSHion and
+  CVE-2022-0492, and checked against audit-userspace's samples, Neo23x0's and the STIG. A set
+  goes in as a file of its own (`a`) or rule by rule into the default file (`r` picks); either
+  way it is fitted to the machine first: rules naming paths or system calls it lacks (another
+  distribution's places, aarch64's missing calls) are commented out with why, symbolic links
+  are resolved (a watch on a link never matches), and the /root rules are copied for each home.
+- **AppArmor and SELinux**: the profiles or the policy of the one the kernel enforces, as
+  before (the overview in words, the denials, booleans, ports, file contexts, modules, the LSM
+  order); the other's sub-section says this kernel enforces the first.
 - **fail2ban**: the jails with the addresses each bans; a jail turned on or off with a file of
   the panel's in jail.d, tested by `fail2ban-client -t` before fail2ban reloads; an address
   unbanned. Installing it turns the sshd jail on, reading the journal where there is no auth log
@@ -767,7 +794,7 @@ account.
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/15d-users-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
 <td><img src="ctrlpanel-rs/screenshots/v07/17-password-aging.png" alt="Password aging"><br><b>Users, password aging</b> (<code>e</code>), prefilled from <code>/etc/shadow</code>.</td>
-<td><img src="ctrlpanel-rs/screenshots/32c-security-access-control.png" alt="Access control"><br><b>Access control.</b> SELinux in words, today's denials, and the narrowest fix first: a port label before a boolean.</td>
+<td><img src="ctrlpanel-rs/screenshots/32c-security-access-control.png" alt="Controls, SELinux"><br><b>Controls › SELinux.</b> SELinux in words, today's denials, and the narrowest fix first: a port label before a boolean.</td>
 </tr>
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/32b-security-controls-auditd.png" alt="auditd"><br><b>auditd, by purpose.</b> What the loaded rules record, and the rule that quietly stops them all.</td>
@@ -965,13 +992,14 @@ checks, or `preload`/`modules` found an alert. Every option is in
 |---|---|
 | `1`..`9`, `0`, `-`, `=`, `+`, `*` | jump to a section (or click it; `+` is Tuning, `*` Containers) |
 | `Tab` | next section |
-| `↑` `↓` in the sidebar (where the keyboard starts; `←` returns to it) | change the section (`→` or Enter go into it; its sub-sections show under it: click one, or `v` inside it) |
+| `↑` `↓` in the sidebar (where the keyboard starts; `←` returns to it) | change the section (`→` or Enter go into it; its sub-sections show under it, nested ones a step further in: click one, or `v` inside it) |
 | `/` (or click the filter box) | filter the current list; Esc clears |
 | `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
 | `Enter` (or double-click a row) | details, with a button for each of the row's actions |
 | `e` where offered | edit the file in the panel's editor (Ctrl-S saves to a preview, F2 opens `$EDITOR`, Esc closes) |
 | `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
-| `,` (or click Settings) | Settings: colour theme, animations, the section to open at (saved in `~/.config/ctrlpanel/config`) |
+| `,` (or click Settings in the sidebar) | the Settings section: Settings (colour theme, animations, the section to open at, opening on SSH logins, system profiles, recommended tools; saved in `~/.config/ctrlpanel/config`), Report (write any report, open the ones written before) and About |
+| a click on a header meter | CPU, memory and swap open Processes, load opens Troubleshoot › Right now, disk opens Processes › Disk I/O, network opens Network › Traffic, temperature opens the Dashboard |
 | `F12` (or click F12 terminal) | the terminal panel: a shell in the lower part of the window; F12 hides it, `Ctrl-]` gives the keys back to the panel, Shift-PgUp/PgDn scroll. It runs outside the change engine (no preview, no roll back), opening it is logged to the journal, and it is off in `--dry-run` |
 | `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |
 | Security: `f`, `space`, `a`, `F` | fix one, select, select all low-risk, fix selection |
@@ -987,11 +1015,12 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Processes: `p`, `z`/`c`, `s` | priority, CPUs and limits; freeze and resume; send any signal |
 | Services: `u`, `o` | edit the unit file, or its override drop-in |
 | Users: `p`, `e`, `F`; SSH keys: `n`, `x`, `f` | password, aging and expiry, reset failed logins; add, remove a key, fix permissions |
+| Users, Key pairs: `n`, `i`, `c`, `a`, `E`, `p`, `x`, `f` | new key pair, import by paste, copy the public key, let it log in here, export a private copy, passphrase, delete, fix permissions |
 | Logs > Journal: `f`, `e`, `p`, `K`, `a` | filters; errors this boot, errors in the previous boot, kernel, everything |
 | Logs > Forwarding: `a`, `u`, `x`, `t` | send to a collector (rsyslog), upload the journal, remove the panel's forward, log a test message |
 | Startup > Scheduled: `n` | a new job (systemd timer or cron) |
 | Packages: `h` (Installed), `t`, `e` (Sources) | hold or release; a repository on or off, edit its file |
-| Security > Certificates: `n`, `x`; Access control: Enter, `m`, `c`, `e`; its Overview: Enter, `l`, `f`, `o`, `E`, `c` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce; a denial's why and fix, label the port or files, the boolean audit2why names, a profile's overrides |
+| Security > Certificates: `n`, `x`; Controls › AppArmor or SELinux: Enter, `m`, `c`, `e`; its Overview: Enter, `l`, `f`, `o`, `E`, `c` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce; a denial's why and fix, label the port or files, the boolean audit2why names, a profile's overrides |
 | Storage > Volumes and swap: `e`, `n` | extend a logical volume, add a swap file |
 | Storage > Shares: `n`, `s`, `m`, `p`, `x` | export over NFS, share with Samba, mount another machine's share, set a Samba password, remove the panel's |
 | `*` (Containers): `s`/`x`/`r`, `l`, `p`, `D` | start, stop, restart; logs; restart policy; delete a stopped one |
@@ -1015,7 +1044,7 @@ than about version 240, some views have less detail.
 
 ### Tests
 
-- `cargo test`: 525 unit tests (523 run by default; `sys::modules::real_tree` needs
+- `cargo test`: 567 unit tests (565 run by default; `sys::modules::real_tree` needs
   `CTRLPANEL_KROOT` pointing at a real module tree, and `sys::repocat::tests::vendor_urls` lists
   the vendors' URLs for `repo_urls.py`). Whole plans run inside a temporary root directory with
   scripted command output, so apply and rollback are tested without touching the build machine.
@@ -1105,8 +1134,8 @@ The short version; the full list is in
 | **Issues and requests** | <https://github.com/Truvis/AIP-LinuxControlPanel/issues> |
 | **Full reference** | [`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md) |
 
-In the panel, press `A` or click **About** in the header for the About box (version, copyright,
-website, contact and GitHub). `ctrlpanel --help` ends with the same details, and `man ctrlpanel`
+In the panel, press `A` or click the mark at the top left for Settings › About (version,
+copyright, website, contact, GitHub, and where the panel keeps what it writes). `ctrlpanel --help` ends with the same details, and `man ctrlpanel`
 has them under AUTHORS, REPORTING BUGS and COPYRIGHT.
 
 ### Copyright and license

@@ -23,6 +23,8 @@ mod app;
 mod cleanup;
 // The ctrlpanel mark, drawn with half-block characters (assets/logo.svg in vectors).
 mod logo;
+// The live meters in the header: CPU, memory, load, disk and network rates, temperature.
+mod meters;
 // Markdown reports: the full snapshot and each section on its own.
 mod report;
 // System profiles: areas of the configuration exported to a file, and loaded as one change.
@@ -139,10 +141,22 @@ USAGE
   ctrlpanel controls [--json]                 security controls: auditd, AppArmor, SELinux, fail2ban and
                                               AIDE, each installed or not, its state and its rules
   ctrlpanel controls install TOOL             install one: auditd, apparmor, fail2ban, aide
-  ctrlpanel controls auditd [rules|files|samples]
-                                              the loaded audit rules, the files in /etc/audit/rules.d, or
-                                              the distribution's sample rule sets
+  ctrlpanel controls auditd [rules|mine|files|samples]
+                                              the loaded audit rules, your own (the default file
+                                              50-ctrlpanel-custom.rules), the files in /etc/audit/rules.d,
+                                              or the sample sets: ctrlpanel's, one per kind of attack, and
+                                              the distribution's
   ctrlpanel controls auditd add SAMPLE...     add sample rule files to rules.d and load them (augenrules)
+  ctrlpanel controls auditd pick SAMPLE [KEY...]
+                                              copy a sample's rules (or those with these keys), with their
+                                              comments, into the default file and load them
+  ctrlpanel controls auditd watch PATH [PERMS] [KEY]
+                                              record access to a file or folder (PERMS of r w x a, default
+                                              wa; x alone: a program being run) in the default file
+  ctrlpanel controls auditd rule add -- RULE...
+                                              add one rule as written (auditctl(8) syntax) to the default
+                                              file (the -- keeps its -a, -F and -S words out of the options)
+  ctrlpanel controls auditd rule remove KEY   take a rule (by key or text) and its comment out of it
   ctrlpanel controls auditd get-samples       bring the sample rule sets back where dpkg leaves
                                               /usr/share/doc out (minimized images)
   ctrlpanel controls auditd stig              add the STIG set: 10-base-config, 30-stig, 31-privileged,
@@ -280,7 +294,8 @@ USAGE
   ctrlpanel pkg repo refresh ID               fetch a third-party repository's key again (a vendor
                                               extends an expiring key), checked against the same pin
   ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
-  ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
+  ctrlpanel pkg upgrade [security|full]       refresh the metadata, then upgrade (full: may remove packages)
+  ctrlpanel pkg repair                        finish an install that was cut short ('dpkg was interrupted')
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
   ctrlpanel pkg recommended install           install the missing ones (one change; rollback removes them)
   ctrlpanel flatpak [--json]                  Flatpak remotes, installed apps and runtimes
@@ -378,10 +393,14 @@ USAGE
                                               firewalld first
   ctrlpanel fw [--json]                       the rules added to the firewall in charge (ufw, firewalld;
                                               for nftables and iptables, the ones ctrlpanel added)
-  ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
-                                              add a rule (ACTION: allow, deny, reject, limit);
+  ctrlpanel fw rules [IFACE] [--json]         every packet filter rule, by interface (none: the rules
+                                              that name no interface), in the order checked, with who
+                                              made it (ctrlpanel, wg-quick, a rules file, Docker...)
+  ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS] [on IFACE]
+                                              add a rule (ACTION: allow, deny, reject, limit), for
+                                              traffic coming in on IFACE if given;
                                               keep it within 180 seconds or it is undone
-  ctrlpanel fw edit N ACTION PORT [tcp|udp|any] [from ADDRESS]
+  ctrlpanel fw edit N ACTION PORT [tcp|udp|any] [from ADDRESS] [on IFACE]
                                               change rule N in place (deleted and added in one change,
                                               with the same keep-or-revert guard)
   ctrlpanel fw edit N as RULE...              change rule N to RULE as the tool writes it (ufw: the
@@ -413,7 +432,22 @@ USAGE
   ctrlpanel sshkey USER [--json]              a user's authorized SSH keys with their fingerprints
   ctrlpanel sshkey add USER KEY...            add a public key line (checked, with the right permissions)
   ctrlpanel sshkey remove USER FINGERPRINT    remove a key (not the one this session logged in with)
-  ctrlpanel sshkey fix USER                   fix the owner and permissions of ~/.ssh and the keys file
+  ctrlpanel sshkey fix USER                   fix the owner and permissions of ~/.ssh, the keys file and
+                                              each key pair (0600, the .pub 0644)
+  ctrlpanel sshkey pairs [USER] [--json]      key pairs in each ~/.ssh (or USER's): type, fingerprint,
+                                              passphrase or not, permissions; with this server's host keys
+  ctrlpanel sshkey new USER [TYPE] [NAME]     make a key pair for USER (TYPE ed25519, the default, rsa,
+                                              ecdsa or ecdsa384); ssh-keygen asks for its passphrase in
+                                              the terminal, as USER, so ctrlpanel never sees it
+  ctrlpanel sshkey import USER [NAME] [PUBFILE]
+                                              import a private key read from stdin (OpenSSH, PEM or
+                                              PKCS#8; pasted at a terminal it isn't echoed), with its .pub
+  ctrlpanel sshkey export USER NAME [PATH]    print a key's public half; with PATH, copy the private key
+                                              there as a new 0600 file
+  ctrlpanel sshkey passphrase USER NAME       set or change a key's passphrase (ssh-keygen -p, as USER)
+  ctrlpanel sshkey delete USER NAME           delete a key pair for good (no copy is kept)
+  ctrlpanel sshkey hostkeys [--json]          this server's host keys: fingerprints, known_hosts and
+                                              SSHFP lines for clients to check it by
   ctrlpanel ca trust|untrust FILE             add a CA certificate to the system trust store, or remove one
   ctrlpanel mac [--json]                      SELinux or AppArmor: mode, booleans or profiles
   ctrlpanel mac summary [--json]              SELinux or AppArmor in words: mode, changes, today's denials and their fixes
@@ -863,7 +897,11 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
     }
     match engine.apply(plan) {
         Ok(rec) => {
-            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            if rec.undoable() {
+                println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            } else {
+                println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
+            }
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
@@ -2588,12 +2626,74 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     }
                     return ExitCode::SUCCESS;
                 }
+                ["mine"] => {
+                    let rules = sys::auditrules::parse_rules(page.custom.as_deref().unwrap_or(""));
+                    if o.json {
+                        json(serde_json::Value::Array(rules.iter().map(|r| serde_json::json!({"rule": r.rule, "key": r.key, "attack": r.attack, "comment": r.comment})).collect()));
+                    } else if rules.is_empty() {
+                        println!("no rules of your own in {} yet: ctrlpanel controls auditd watch PATH, rule add RULE or pick SET", sys::auditrules::CUSTOM);
+                    } else {
+                        for r in &rules {
+                            println!("{}  {}\n{:4}{}", paint(&format!("{:<28}", r.key), "1"), r.rule, "", paint(&r.what(), "2"));
+                        }
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                ["rule", "add", words @ ..] if !words.is_empty() => {
+                    let rule = words.join(" ");
+                    if !rule.starts_with("-a ") && !rule.starts_with("-w ") {
+                        return fail("a rule starts with -a (a system-call or path rule) or -w (a watch): see auditctl(8)".into());
+                    }
+                    let r = sys::auditrules::SampleRule { comment: vec!["added with ctrlpanel controls auditd rule add".into()], key: sys::auditrules::rule_key(&rule), attack: Vec::new(), broad: false, rule };
+                    sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &[r], "added from the command line")
+                }
+                ["rule", "remove", what] => {
+                    let text = page.custom.clone().unwrap_or_default();
+                    let rules = sys::auditrules::parse_rules(&text);
+                    match rules.iter().find(|r| r.key == *what || r.rule.split_whitespace().collect::<Vec<_>>() == what.split_whitespace().collect::<Vec<_>>()) {
+                        Some(r) => sys::auditrules::remove_rule_plan(&ctx, &text, &r.rule),
+                        None => Err(format!("{} has no rule with key or text {}", sys::auditrules::CUSTOM, util::sanitize(what))),
+                    }
+                }
+                ["watch", path, more @ ..] => {
+                    let perms = more.first().copied().unwrap_or("wa");
+                    let key = more.get(1).map(|k| k.to_string()).unwrap_or_else(|| sys::auditrules::key_for(path));
+                    let watch = if perms == "x" { sys::auditrules::Watch::Program } else { sys::auditrules::Watch::Path };
+                    sys::auditrules::build(watch, path, perms, "", sys::auditrules::Who::Anyone, &key, &["b64"]).and_then(|lines| {
+                        let rules: Vec<sys::auditrules::SampleRule> = lines.into_iter().map(|l| sys::auditrules::SampleRule { comment: vec![format!("{path}: {perms} (added with ctrlpanel controls auditd watch)")], key: key.clone(), attack: Vec::new(), broad: false, rule: l }).collect();
+                        sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &rules, "added from the command line")
+                    })
+                }
+                ["pick", name, keys @ ..] => {
+                    let text = match sys::auditrules::set(name) {
+                        Some(set) => set.text.to_string(),
+                        None => match page.samples.iter().find(|f| f.name == *name) {
+                            Some(f) => std::fs::read_to_string(&f.path).unwrap_or_default(),
+                            None => return fail(format!("no sample set {} (ctrlpanel controls auditd samples lists them)", util::sanitize(name))),
+                        },
+                    };
+                    let all = sys::auditrules::parse_rules(&text);
+                    let rules: Vec<sys::auditrules::SampleRule> = all.into_iter().filter(|r| (r.rule.starts_with("-a") || r.rule.starts_with("-w")) && (keys.is_empty() || keys.contains(&r.key.as_str()))).collect();
+                    if rules.is_empty() {
+                        return fail(format!("{} has no rules with key {}", util::sanitize(name), util::sanitize(&keys.join(" "))));
+                    }
+                    let set_file = sys::auditrules::set(name).map_or(name.to_string(), |s| s.file.to_string());
+                    let (ok, out) = sys::auditrules::fit_picked(&rules, &sys::auditrules::Machine::here());
+                    for (r, why) in &out {
+                        eprintln!("left out: {r} ({why})");
+                    }
+                    if ok.is_empty() { Err("none of those rules can load on this machine".into()) } else { sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &ok, &format!("picked from {set_file}")) }
+                }
                 ["files"] | ["samples"] => {
                     let files = if rest == ["files"] { &page.files } else { &page.samples };
                     if o.json {
                         json(serde_json::to_value(files).unwrap_or_default());
                     } else {
                         if rest == ["samples"] {
+                            for set in sys::auditrules::SETS {
+                                let added = page.files.iter().any(|f| f.name == set.file);
+                                println!("{:<44} {:>4} rules{}  {}", set.file, sys::auditrules::parse_rules(set.text).len(), if added { paint(" added", "32") } else { String::new() }, paint(&format!("ctrlpanel: {}: {}", set.title, set.noise), "2"));
+                            }
                             println!("{}", if !page.samples_note.is_empty() { paint(&page.samples_note.replace("(g gets them back)", "(ctrlpanel controls auditd get-samples gets them back)"), "33") } else if page.sample_dir.is_empty() { "no sample rule sets on this system".to_string() } else { paint(&page.sample_dir, "2") });
                         }
                         for f in files {
@@ -2602,6 +2702,10 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                         }
                     }
                     return ExitCode::SUCCESS;
+                }
+                ["add", name] if sys::auditrules::set(name).is_some() => {
+                    let files: Vec<String> = page.files.iter().map(|f| f.name.clone()).collect();
+                    sys::auditrules::add_set_plan(&ctx, sys::auditrules::set(name).expect("checked"), &files, &sys::auditrules::Machine::here(), &sys::auditrules::homes())
                 }
                 ["add", names @ ..] if !names.is_empty() => controls::add_samples_plan(&ctx, &page, names),
                 ["get-samples"] => controls::get_samples_plan(&ctx),
@@ -2615,7 +2719,7 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     Some(f) => controls::remove_rules_plan(&ctx, f),
                     None => Err(format!("no {} in /etc/audit/rules.d", util::sanitize(name))),
                 },
-                _ => return fail("usage: ctrlpanel controls auditd [summary | rules | files | samples | get-samples | add SAMPLE... | stig | privileged | syscalls-on | remove FILE]".into()),
+                _ => return fail("usage: ctrlpanel controls auditd [summary | rules | mine | files | samples | get-samples | add SAMPLE... | pick SAMPLE [KEY...] | watch PATH [PERMS] [KEY] | rule add RULE | rule remove KEY | stig | privileged | syscalls-on | remove FILE]".into()),
             }
         }
         ["fail2ban", rest @ ..] => match rest {
@@ -2856,7 +2960,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat") | Some("rules")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -3030,11 +3134,26 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         }
         ("pkg", Some("remove")) => m::remove(&ctx, &arg(1)),
         ("pkg", Some("refresh")) => sys::packages::refresh_plan(d.family).ok_or_else(|| "pacman: checkupdates syncs its own copy of the databases; nothing to refresh".to_string()),
-        ("pkg", Some("upgrade")) => match rest.get(1).map(String::as_str) {
-            None => sys::packages::upgrade_plan(d.family, false, None),
-            Some("security") => sys::packages::upgrade_plan(d.family, true, None),
-            Some(x) => Err(format!("unexpected argument {}: ctrlpanel pkg upgrade [security]", util::sanitize(x))),
-        },
+        ("pkg", Some("upgrade")) => {
+            use sys::packages::{Kind, nothing_to_do, upgrade_preview};
+            let kind = match rest.get(1).map(String::as_str) {
+                None => Kind::All,
+                Some("security") => Kind::Security,
+                Some("full") => Kind::Full,
+                Some(x) => return fail(format!("unexpected argument {}: ctrlpanel pkg upgrade [security|full]", util::sanitize(x))),
+            };
+            // a dry run reads the cached lists; a real one refreshes them first
+            match upgrade_preview(d.family, kind, !o.dry) {
+                Err(e) if nothing_to_do(&e) => {
+                    println!("{e}");
+                    return ExitCode::SUCCESS;
+                }
+                r => r,
+            }
+        }
+        ("pkg", Some("repair")) if d.family == distro::Family::Debian => {
+            if sys::packages::dpkg_interrupted() || o.dry { Ok(sys::packages::repair_plan()) } else { Err("no interrupted install to repair (dpkg's journal is clean)".into()) }
+        }
         ("fw", Some(v @ ("nat" | "forward" | "masquerade" | "ipforward"))) => {
             use sys::nat;
             let fw = sys::firewall::state(&ctx);
@@ -3146,15 +3265,16 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let st = sys::firewall::state(&ctx);
             let mut words = rest.get(2..).unwrap_or(&[]).iter();
             let port = words.next().cloned().unwrap_or_default();
-            let (mut proto, mut from) = (String::new(), String::new());
+            let (mut proto, mut from, mut on) = (String::new(), String::new(), String::new());
             while let Some(w) = words.next() {
                 match w.as_str() {
                     "from" => from = words.next().cloned().unwrap_or_default(),
+                    "on" => on = words.next().cloned().unwrap_or_default(),
                     p @ ("tcp" | "udp" | "any") => proto = p.to_string(),
-                    other => return Err(format!("unknown argument {}: give tcp, udp, any or from ADDRESS", util::sanitize(other))),
+                    other => return Err(format!("unknown argument {}: give tcp, udp, any, from ADDRESS or on IFACE", util::sanitize(other))),
                 }
             }
-            let r = sys::firewall::rule(&ctx, &st, &arg(1), &port, &proto, &from)?;
+            let r = sys::firewall::rule_on(&ctx, &st, &arg(1), &port, &proto, &from, &on)?;
             // A rule the firewall already has is refused: adding it again would change nothing, and
             // undoing that add would delete the existing rule.
             if have.iter().any(|x| x.text == r.text) {
@@ -3163,6 +3283,55 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             // With systemd-run, the plan carries the timer that undoes it if the session drops.
             sys::firewall::rule_plan(&ctx, &st, &r, true, util::systemd_timer())
         }),
+        ("fw", Some("rules")) => {
+            use sys::fwrules::{Dir, on_tab};
+            let s = sys::fwrules::read(&ctx);
+            let tab = rest.get(1).filter(|t| *t != "all").cloned();
+            let shown = on_tab(&s.placed, tab.as_deref());
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"interface": tab, "interfaces": s.tabs, "sources": s.sources, "notes": s.notes, "rules": shown, "policies": s.policies})).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("rules on {}, in the order checked ({})", tab.as_deref().map_or("all interfaces (rules that name none)".to_string(), |t| format!("interface {t}")), if s.sources.is_empty() { s.notes.join("; ") } else { s.sources.join(", ") });
+            let count = |t: Option<&str>| on_tab(&s.placed, t).iter().filter(|p| !p.automatic).count();
+            println!("interfaces: {}", std::iter::once(format!("all {}", count(None))).chain(s.tabs.iter().map(|t| format!("{t} {}", count(Some(t))))).collect::<Vec<_>>().join(" · "));
+            let auto = shown.iter().filter(|p| p.automatic).count();
+            if auto > 0 {
+                println!("{auto} automatic rules of ufw or firewalld left out (--json lists every rule)");
+            }
+            for dir in [Dir::In, Dir::Through, Dir::Out] {
+                let here: Vec<_> = shown.iter().filter(|p| p.dir == dir && !p.automatic).collect();
+                let pol = s.policies.get(&dir).cloned().unwrap_or_default();
+                if here.is_empty() && (pol.is_empty() || tab.is_some()) {
+                    continue;
+                }
+                println!("\n{}", paint(dir.label(), "1"));
+                for p in here {
+                    let r = &p.rule;
+                    let w = |v: &str| if v.is_empty() { "any".to_string() } else { v.to_string() };
+                    let ifs = match (p.iif.as_str(), p.oif.as_str()) {
+                        ("", "") => String::new(),
+                        (a, "") => format!(" in {a}"),
+                        ("", b) => format!(" out {b}"),
+                        (a, b) => format!(" in {a} out {b}"),
+                    };
+                    let ports = if r.dport.is_empty() { String::new() } else { format!(" port {}", r.dport) };
+                    let state = if r.state.is_empty() { String::new() } else { format!(" {}", r.state) };
+                    let ip = match r.family.as_str() {
+                        "ipv4" => "4",
+                        "ipv6" => "6",
+                        _ => "4+6",
+                    };
+                    println!("  {}{:<16} {ip:<3} {} {} -> {}{ports}{ifs}{state}  [{}]  {} hits{}", "  ".repeat(p.depth), r.action, w(&r.proto), w(&r.src), w(&r.dst), p.owner, r.packets, if r.comment.is_empty() { String::new() } else { format!("  # {}", r.comment) });
+                }
+                if tab.is_none() {
+                    for x in pol {
+                        println!("  policy {x}");
+                    }
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
         ("fw", Some("bans")) => {
             let b = sys::diag::bans();
             if o.json {
@@ -3220,9 +3389,18 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let new = if arg(2) == "as" {
                 m::fw_raw_rule(&tool, &rest[3.min(rest.len())..].join(" "))?
             } else {
-                let from = if arg(5) == "from" { arg(6) } else { arg(5) };
-                let proto = if arg(4).is_empty() { "any".to_string() } else { arg(4) };
-                sys::firewall::rule(&ctx, &st, &arg(2), &arg(3), &proto, &from)?
+                // [tcp|udp|any] [from ADDRESS] [on IFACE], after ACTION and PORT
+                let mut words = rest.get(4..).unwrap_or(&[]).iter();
+                let (mut proto, mut from, mut on) = ("any".to_string(), String::new(), String::new());
+                while let Some(w) = words.next() {
+                    match w.as_str() {
+                        "from" => from = words.next().cloned().unwrap_or_default(),
+                        "on" => on = words.next().cloned().unwrap_or_default(),
+                        p @ ("tcp" | "udp" | "any") => proto = p.to_string(),
+                        other => return Err(format!("unknown argument {}: give tcp, udp, any, from ADDRESS or on IFACE", util::sanitize(other))),
+                    }
+                }
+                sys::firewall::rule_on(&ctx, &st, &arg(2), &arg(3), &proto, &from, &on)?
             };
             if new.text == old.text {
                 return Err("nothing changed".into());
@@ -3763,7 +3941,11 @@ fn apply_typed(engine: &Engine, plan: &Plan, o: &Opts, name: &str) -> ExitCode {
     }
     match engine.apply(&p) {
         Ok(rec) => {
-            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            if rec.undoable() {
+                println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            } else {
+                println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -3894,6 +4076,112 @@ fn disk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
 }
 
+/// `user`'s key pair called `name` (its file name in ~/.ssh, or its path).
+fn find_pair(user: &str, name: &str) -> Result<sys::sshpairs::Pair, String> {
+    let (_, _, home) = sys::sshkeys::owner(user).ok_or_else(|| format!("no account named {}", util::sanitize(user)))?;
+    if name.is_empty() {
+        return Err("name the key: its file name in ~/.ssh (ctrlpanel sshkey pairs USER lists them)".into());
+    }
+    let pairs = sys::sshpairs::scan(user, &home, &sys::sshpairs::derive_file)?;
+    pairs.into_iter().find(|p| p.name() == name || p.path == name || p.pub_path == name).ok_or_else(|| format!("{} has no key pair called {} (ctrlpanel sshkey pairs {} lists them)", util::sanitize(user), util::sanitize(name), util::sanitize(user)))
+}
+
+/// Read a secret from stdin: all of it, at most 64 KiB. At a terminal, `prompt` goes to stderr
+/// and what is pasted isn't echoed (it would stay in the scrollback).
+fn read_secret_stdin(prompt: &str) -> Result<String, String> {
+    use std::io::Read;
+    // SAFETY: isatty on a standard descriptor.
+    let tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+    // SAFETY: a zeroed termios is a valid value for tcgetattr to fill in.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: tcgetattr and tcsetattr on stdin, which is a terminal here, with a valid termios.
+    let echo_off = tty && unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } == 0 && {
+        let mut t = saved;
+        t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) == 0 }
+    };
+    if tty {
+        eprintln!("{prompt}");
+    }
+    let mut buf = String::new();
+    let r = io::stdin().lock().take(64 << 10).read_to_string(&mut buf);
+    if echo_off {
+        // SAFETY: as above, putting back what tcgetattr read.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &saved) };
+    }
+    if tty {
+        eprintln!("(read {} lines)", buf.trim_end().lines().count());
+    }
+    r.map_err(|e| format!("stdin: {e}"))?;
+    Ok(buf)
+}
+
+/// `ctrlpanel sshkey pairs [USER]` and `sshkey hostkeys`: the key pairs and host keys, as text or JSON.
+fn sshkey_pairs(hosts_only: bool, user: Option<&str>, o: &Opts) -> ExitCode {
+    let mut pairs = Vec::new();
+    let mut errs = Vec::new();
+    if !hosts_only {
+        let accounts = sys::users::accounts();
+        for a in accounts.iter().filter(|a| user.map_or(a.human || a.uid == 0, |u| a.name == u)) {
+            match sys::sshpairs::scan(&a.name, &a.home, &sys::sshpairs::derive_file) {
+                Ok(v) => pairs.extend(v),
+                Err(e) => errs.push(e),
+            }
+        }
+        if let Some(u) = user
+            && !accounts.iter().any(|a| a.name == u)
+        {
+            eprintln!("no account named {}", util::sanitize(u));
+            return ExitCode::from(1);
+        }
+    }
+    if hosts_only || user.is_none() {
+        pairs.extend(sys::sshpairs::host_keys("/etc/ssh"));
+    }
+    let host = util::read("/proc/sys/kernel/hostname").trim().to_string();
+    if o.json {
+        let v: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "user": p.user, "host_key": p.is_host(), "name": p.name(), "path": p.path, "public_path": p.pub_path,
+                    "kind": p.kind, "bits": p.bits, "fingerprint": p.fingerprint, "comment": p.comment, "format": p.format,
+                    "passphrase": p.encrypted, "mode": format!("{:04o}", p.mode), "public_key": p.public_line,
+                    "sshfp": if p.is_host() { sys::sshpairs::sshfp(&host, &p.public_line) } else { None },
+                    "problems": p.problems.iter().map(|(s, m)| serde_json::json!({"severity": if *s == sys::sshpairs::Sev::Bad { "bad" } else { "warn" }, "text": m})).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    } else {
+        if pairs.is_empty() {
+            println!("no key pairs found");
+        }
+        for p in &pairs {
+            let pass = match p.encrypted {
+                Some(true) => "passphrase",
+                Some(false) => "NO passphrase",
+                None => "",
+            };
+            let who = if p.is_host() { "host key".to_string() } else { p.user.clone() };
+            println!("{:<12} {:<22} {:<12} {}  {}  {}", who, p.name(), p.kind_label(), if p.fingerprint.is_empty() { "?" } else { &p.fingerprint }, util::sanitize(&p.comment), pass);
+            for (_, m) in &p.problems {
+                println!("{:<12} {:<22} {m}", "", "");
+            }
+            if hosts_only {
+                println!("{:<12} {:<22} {host} {}", "", "", p.public_line.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+                if let Some(r) = sys::sshpairs::sshfp(&host, &p.public_line) {
+                    println!("{:<12} {:<22} {r}", "", "");
+                }
+            }
+        }
+    }
+    for e in &errs {
+        eprintln!("{e}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let fail = |e: String| {
         eprintln!("{e}");
@@ -3902,7 +4190,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // the listings only read; every other form changes something
-    let reads = matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix")))
+    let reads = matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix" | "new" | "import" | "passphrase" | "delete")) && !(sub == Some("export") && rest.len() > 3))
         || (cmd == "mac" && matches!(sub, Some("port" | "fcontext" | "permissive" | "module" | "lsm")) && arg(1).is_empty());
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
@@ -3921,7 +4209,52 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
             sys::sshkeys::remove_plan(&arg(1), &path, &text, &arg(2), sys::sshkeys::session_key().as_deref())
         }),
-        ("sshkey", Some("fix")) => sys::sshkeys::owner(&arg(1)).map(|(uid, gid, home)| sys::sshkeys::fix_plan(&arg(1), uid, gid, &home)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))),
+        ("sshkey", Some("fix")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).map(|(uid, gid, home)| {
+            // ~/.ssh and authorized_keys, then every key pair in it
+            let mut p = sys::sshkeys::fix_plan(&arg(1), uid, gid, &home);
+            if !std::path::Path::new(&sys::sshkeys::path_for(&home)).exists() {
+                p.steps.retain(|s| !matches!(s, engine::Step::Chown { path, .. } | engine::Step::Chmod { path, .. } if path.ends_with("/authorized_keys")));
+            }
+            for k in sys::sshpairs::scan(&arg(1), &home, &|_| None).unwrap_or_default() {
+                if let Ok(f) = sys::sshpairs::fix_plan(&k, uid, gid) {
+                    p.steps.extend(f.steps);
+                }
+            }
+            p
+        }),
+        ("sshkey", Some("pairs" | "hostkeys")) => return sshkey_pairs(sub == Some("hostkeys"), rest.get(1).map(String::as_str), o),
+        ("sshkey", Some("new")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).and_then(|(uid, gid, home)| {
+            let kind = rest.get(2).cloned().unwrap_or_else(|| "ed25519".into());
+            let name = rest.get(3).cloned().unwrap_or_else(|| sys::sshpairs::default_name(&home, &kind));
+            let host = util::read("/proc/sys/kernel/hostname").trim().to_string();
+            sys::sshpairs::new_plan(&arg(1), uid, gid, &home, &kind, &name, &format!("{}@{host}", arg(1)), util::which("runuser"))
+        }),
+        ("sshkey", Some("import")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).and_then(|(uid, gid, home)| {
+            let public = match rest.get(3) {
+                Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
+                None => String::new(),
+            };
+            let private = read_secret_stdin("Paste the private key (it isn't shown), then press Ctrl-D on a new line:")?;
+            sys::sshpairs::import_plan(&arg(1), uid, gid, &home, &arg(2), &private, public.lines().next().unwrap_or(""), &sys::sshpairs::derive_public)
+        }),
+        ("sshkey", Some("export")) if rest.len() > 3 => find_pair(&arg(1), &arg(2)).and_then(|p| {
+            // the copy belongs to whoever ran sudo, else root
+            let me = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "root".into());
+            let (uid, gid, _) = sys::sshkeys::owner(&me).unwrap_or((0, 0, String::new()));
+            sys::sshpairs::export_plan(&p, &arg(3), uid, gid)
+        }),
+        ("sshkey", Some("export")) => {
+            return match find_pair(&arg(1), &arg(2)) {
+                Ok(p) if !p.public_line.is_empty() => {
+                    println!("{}", p.public_line);
+                    ExitCode::SUCCESS
+                }
+                Ok(_) => fail("its public key isn't known: an encrypted key without its .pub".into()),
+                Err(e) => fail(e),
+            };
+        }
+        ("sshkey", Some("passphrase")) => find_pair(&arg(1), &arg(2)).and_then(|p| sys::sshpairs::passphrase_plan(&p, util::which("runuser"))),
+        ("sshkey", Some("delete")) => find_pair(&arg(1), &arg(2)).and_then(|p| sys::sshpairs::delete_plan(&p)),
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);

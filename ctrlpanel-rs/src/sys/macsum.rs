@@ -3,7 +3,7 @@
 // https://truv.is
 // SPDX-License-Identifier: MIT
 
-//! Access control in words: what SELinux or AppArmor is doing on this machine, what an
+//! AppArmor and SELinux in words: what SELinux or AppArmor is doing on this machine, what an
 //! administrator changed from the policy, and what was denied lately with the likely fix.
 //!
 //! | What | Read from | Reference |

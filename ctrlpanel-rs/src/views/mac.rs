@@ -3,7 +3,7 @@
 // https://truv.is
 // SPDX-License-Identifier: MIT
 
-//! Security > Access control: SELinux (mode, booleans, port labels, file contexts, permissive
+//! Security > Controls > AppArmor and SELinux: SELinux (mode, booleans, port labels, file contexts, permissive
 //! domains, policy modules), AppArmor (profiles: modes, disable, edit, new, remove) and the
 //! kernel's LSM order, with the changes an administrator makes (see sys::mac). Each page is read
 //! in the background: semanage and semodule take seconds to start.
@@ -48,7 +48,7 @@ enum Got {
     Lsm(Lsm),
 }
 
-/// The Access control tab.
+/// The AppArmor and SELinux pages under Security › Controls.
 #[derive(Default)]
 pub struct MacView {
     /// The distribution family (the boot loader's plan for lsm=).
@@ -127,6 +127,11 @@ impl MacView {
     /// The tab, for a distribution family.
     pub fn new(family: Family) -> MacView {
         MacView { family: Some(family), ..Default::default() }
+    }
+
+    /// The kind read, once it has been: selinux, apparmor, or empty for neither.
+    pub fn lsm(&self) -> Option<&str> {
+        self.mac.as_ref().map(|m| m.kind.as_str())
     }
 
     /// The kind read: selinux, apparmor, or empty.
@@ -371,7 +376,7 @@ impl MacView {
     /// The page shown.
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
         let Some(m) = &self.mac else {
-            placeholder(f, area, "Access control", &format!("{} reading SELinux or AppArmor…", spinner()), MUTED);
+            placeholder(f, area, "AppArmor and SELinux", &format!("{} reading SELinux or AppArmor…", spinner()), MUTED);
             return;
         };
         let title = self.title();
@@ -411,7 +416,7 @@ impl MacView {
                 &[Constraint::Length(48), Constraint::Length(12), Constraint::Length(8), Constraint::Min(20)],
                 true,
             ),
-            _ => placeholder(f, area, "Access control", "neither SELinux nor AppArmor is active in this kernel", MUTED),
+            _ => placeholder(f, area, "AppArmor and SELinux", "neither SELinux nor AppArmor is active in this kernel", MUTED),
         }
     }
 
@@ -543,7 +548,7 @@ impl MacView {
     fn draw_overview(&mut self, f: &mut Frame, area: Rect) {
         let Some(s) = &self.summary else {
             let what = if self.kind() == "selinux" { "SELinux: reading the booleans, the local changes and today's denials (semanage takes a few seconds)…" } else { "AppArmor: reading the profiles, the processes they confine and today's denials…" };
-            placeholder(f, area, "Access control", &format!("{} {what}", spinner()), MUTED);
+            placeholder(f, area, "AppArmor and SELinux", &format!("{} {what}", spinner()), MUTED);
             return;
         };
         let label = 14usize;

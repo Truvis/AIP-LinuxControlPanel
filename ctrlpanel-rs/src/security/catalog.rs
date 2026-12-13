@@ -880,10 +880,74 @@ pub fn all() -> Vec<Check> {
             Custom { detect: rk_files_detect, fix: None },
             "Looks for the paths public reports tie to Reptile, Symbiote, BPFDoor, Syslogk, Mélofée, PUMAKIT, LinkPro, Skidmap and Diamorphine, and compares each system directory's link count with the subdirectories its listing shows: a filldir hook hides names from listings, not from the count.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1564.001; the vendors' reports cited in sys::rootscan")),
-        Check::new("rk-taint", "No module was forced into the kernel, none left only a taint message", C::Integrity, Medium,
+        Check::new("rk-taint", "No module was forced into the kernel, none left only a taint message, no taint cleared", C::Integrity, Medium,
             Custom { detect: rk_taint_detect, fix: None },
-            "A force-loaded module (taint F) skipped its version and signature checks. A module named in the kernel's taint messages that is no longer loaded was removed, or is hiding from both module lists.")
-            .refs(r("", "", "", "", "", "").also("ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c")),
+            "A force-loaded module (taint F) skipped its version and signature checks. A module named in the kernel's taint messages that is no longer loaded was removed, or is hiding from both module lists. A taint letter the kernel log printed and /proc/sys/kernel/tainted lacks was cleared by kernel code: writing the file can only add bits.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1547.006, T1014; admin-guide/tainted-kernels.rst; kernel/module/main.c; proc_taint() (kernel/sysctl.c, kernel/panic.c from 6.17); Singularity reset_tainted.c")),
+        Check::new("rk-kernel-log", "The kernel log hasn't been cleared since boot", C::Integrity, Medium,
+            Custom { detect: rk_kernel_log_detect, fix: None },
+            "dmesg -C moves where dmesg starts reading; the records stay in the ring buffer, and /dev/kmsg read from its start still has them. A log cleared after a module tainted the kernel is an installer covering its tracks.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1070.002; kernel/printk/printk.c (devkmsg_open, SEEK_DATA); util-linux dmesg")),
+        Check::new("rk-ebpf-helpers", "No eBPF program can write into a process's memory", C::Integrity, High,
+            Custom { detect: rk_ebpf_helpers_detect, fix: None },
+            "Reads each loaded eBPF program's instructions and names the helpers it calls: bpf_probe_write_user lets it rewrite what programs read (TripleCross, ebpfkit, boopkit); bpf_override_return and bpf_send_signal block and kill, which enforcing security agents use too. Kernels from 6.14 no longer log a warning for the first.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; kernel/bpf/syscall.c bpf_insn_prepare_dump(); Datadog Security Labs (eBPF rootkit detection primitives); kernel commit b28573ebfabe")),
+        Check::new("rk-kprobes", "No kprobe watches a system call or listing function", C::Integrity, Medium,
+            Custom { detect: rk_kprobes_detect, fix: None },
+            "Lists the kprobes on system calls, directory listing and /proc functions, and on kallsyms_lookup_name, which modules probe to find unexported functions since kernel 5.7. Tracers and security agents put kprobes on these too: each is for review.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; kernel/kprobes.c; Documentation/trace/kprobes.rst")),
+        Check::new("rk-hidden-modules", "Every module with code in the kernel is in the module list", C::Integrity, High,
+            Custom { detect: rk_hidden_modules_detect, fix: None },
+            "ftrace names the module each traceable function belongs to by the kernel's module tree; lsmod and /proc/modules walk the module list. A module that unlinked itself from the list (Diamorphine, Reptile) still shows in ftrace's.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; kernel/trace/ftrace.c; kernel/module/tree_lookup.c")),
+        Check::new("rk-mount-ns", "No mount hides a process or replaces a program, in any namespace", C::Integrity, High,
+            Custom { detect: rk_mount_ns_detect, fix: None },
+            "Reads the mounts of every mount namespace: a mount over /proc/PID hides that process there, and a file mounted over ps, ss or a library replaces it while its package's file stays intact.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1564.013, T1036.005; proc_pid_mountinfo(5)")),
+        Check::new("rk-loader", "The dynamic loader isn't patched, and core programs use it", C::Integrity, High,
+            Custom { detect: rk_loader_detect, fix: None },
+            "OrBit patches glibc's loader so it reads its preload list from the attacker's file instead of /etc/ld.so.preload, where no preload check looks. Also checks that the shell and the tools an investigator runs start with the same loader.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1574.006; Intezer and Stormshield (OrBit); elf(5) PT_INTERP")),
+        Check::new("rk-login-records", "Login records aren't blanked or cut", C::Integrity, Medium,
+            Custom { detect: rk_login_records_detect, fix: None },
+            "wtmp and btmp are written a whole 384-byte record at a time: a blank record between real ones, a file that isn't whole records, or a login dated in the future is a log cleaner's or forger's work (or a wrong clock).")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1070.002, T1070.006; utmp(5); glibc bits/utmp.h")),
+        Check::new("rk-netns-sockets", "Every network namespace's /proc/net agrees with netlink", C::Integrity, High,
+            Custom { detect: rk_netns_sockets_detect, fix: None },
+            "The hidden-socket comparison, inside each other network namespace (containers): /proc/PID/net read directly against ss run in that namespace with nsenter. A seq_show hook hides a container's socket from both the container's tools and the host's.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014; proc(5) /proc/PID/net; nsenter(1)")),
+        Check::new("rk-nf-hooks", "Every netfilter hook belongs to a listed module", C::Integrity, High,
+            Custom { detect: rk_nf_hooks_detect, fix: None },
+            "nft list hooks names the function at each netfilter hook and the module it is in. A module that took itself off the module list but still hooks packets is how kernel backdoors wait for a magic packet.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1014, T1205; nft(8) list hooks")),
+        Check::new("rk-io-uring", "Programs using io_uring are packaged ones", C::Integrity, Low,
+            Custom { detect: rk_io_uring_detect, fix: None },
+            "System calls made through io_uring skip the hooks many syscall-watching tools rely on (ARMO's Curing). Lists the programs holding an io_uring instance; one no package installed is for review.")
+            .refs(r("", "", "", "", "", "").also("ARMO (Curing, 2025); io_uring(7)")),
+        Check::new("rk-nss", "Every NSS module is a package's", C::Integrity, High,
+            Custom { detect: rk_nss_detect, fix: None },
+            "Programs load the NSS modules nsswitch.conf names for every user, group and host lookup: sshd, sudo and login among them, as root. A module no package installed is a credential hook and a backdoor.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1556; nsswitch.conf(5); glibc nss/nss_module.c; no public in-the-wild report: a threat-model check")),
+        Check::new("rk-polkit", "No polkit rule lets anyone act as root without a password", C::Integrity, High,
+            Custom { detect: rk_polkit_detect, fix: None },
+            "A rules.d file no package installed that returns polkit.Result.YES with no condition on the user, or a .pkla saying yes for unix-user:*, lets anyone manage services, mount disks or run pkexec without authenticating. Grants to some users in such files are for review; a package's own rules are its vendor's policy.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1548; polkit(8); pklocalauthority(8); Elastic Security Labs, The Grand Finale on Linux Persistence")),
+        Check::new("rk-dbus", "Every D-Bus system service and NetworkManager dispatcher script is a package's", C::Integrity, Medium,
+            Custom { detect: rk_dbus_detect, fix: None },
+            "D-Bus starts a system service as root (or its User=) on the first message to its name; NetworkManager runs its dispatcher scripts as root on every network change. A file no package installed, or a service that starts a program from a temporary or hidden directory, is persistence that fires on its own.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1543, T1546; D-Bus specification (system services); Elastic Security Labs, The Grand Finale on Linux Persistence")),
+        Check::new("rk-boot-chain", "The kernel starts the usual first program; boot hooks are packages'", C::Integrity, High,
+            Custom { detect: rk_boot_chain_detect, fix: None },
+            "init= or rdinit= on the kernel command line or in GRUB's defaults pointing elsewhere than the system's init runs that program first, as root, every boot. grub.d scripts, initramfs-tools hooks and scripts and dracut modules no package installed run as root when the boot files are built, and in the initramfs.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1542, T1037; kernel-parameters.txt (init=, rdinit=); init/main.c; Elastic Security Labs, The Grand Finale on Linux Persistence (GRUB, dracut)")),
+        Check::new("rk-unpackaged", "Every program in the system's directories is a package's", C::Integrity, Medium,
+            Custom { detect: rk_unpackaged_detect, fix: None },
+            "Regular files in /usr/bin, /usr/sbin, /bin and /sbin that no package installed are for review; one that is set-user-ID, or whose modification time was set back before it was created (statx birth time), is an alert.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1036.005, T1070.006, T1548.001; statx(2)")),
+        Check::new("rk-masquerade", "No process disguises what it runs", C::Integrity, High,
+            Custom { detect: rk_masquerade_detect, fix: None },
+            "A process named like a kernel thread, one of BPFDoor's ten disguises, an argv[0] that names another file than the one running, a program run from memory, a temporary or dotted directory or a deleted file, or started through the loader directly.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1036.004, T1036.005, T1620, T1564.001; Sandfly Security (BPFDoor); Elastic Security Labs")),
         Check::new("rk-immutable", "Persistence files aren't locked with chattr", C::Integrity, Low,
             Custom { detect: rk_immutable_detect, fix: None },
             "An immutable or append-only cron job, key file or startup script can't be changed or removed, by root either, until the flag is cleared: miners and TeamTNT lock their persistence this way.")

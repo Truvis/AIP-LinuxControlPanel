@@ -1,0 +1,51 @@
+## 40-ctrlpanel-container.rules (specific tier)
+## Detects: the steps container escapes and namespace-based kernel exploits need: an
+##   unprivileged user namespace, mounts made inside one, setns into another process's
+##   namespaces, use of container runtime sockets, nsenter, kernel-spawned helper processes
+##   (cgroup v1 release_agent, core_pattern pipes) and writes to the sysctls those abuse.
+## ATT&CK: TA0004 Privilege Escalation: T1611 Escape to Host, T1068 Exploitation for
+##   Privilege Escalation (CVE-2022-0492, CVE-2024-1086 need user namespaces);
+##   TA0002 Execution: T1609 Container Administration Command, T1610 Deploy Container.
+## Noise: low on servers without rootless containers; medium on desktops (browsers,
+##   flatpak/bubblewrap and rootless podman create user namespaces).
+## Sources: AUS/41-containers (clone a0&0x7C020000, unshare, setns); N23 (namespaces);
+##   U42-CG (CVE-2022-0492: mount cgroupfs inside a new user+mount namespace, write
+##   release_agent); NOTSELWYN (CVE-2024-1086 PoC needs unprivileged user namespaces);
+##   KSRC kernel/umh.c (async usermode helpers are reparented to kthreadd, pid 2);
+##   KSRC kernel/cgroup/cgroup-v1.c and fs/coredump.c (UMH_WAIT_EXEC).
+## Limits: auditd runs on the host only (a container shares the host kernel's audit state);
+##   a "release_agent" file inside a freshly mounted cgroupfs has no fixed path, so the
+##   write itself is caught indirectly (mount by non-root + helper exec with ppid 2).
+##
+## unshare(CLONE_NEWUSER) by a non-root uid: the first step of CVE-2022-0492, CVE-2024-1086 (nf_tables) and most unprivileged kernel exploits. [T1068, T1611] src: AUS/41-containers (all unshare); [new] a0 & 0x10000000 + uid filter. test: unshare -Ur true (as a normal user)
+-a always,exit -F arch=b64 -S unshare -F a0&0x10000000 -F uid!=0 -F key=cp_escape_userns
+## b32 twin of the unprivileged user-namespace rule. [T1068] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S unshare -F a0&0x10000000 -F uid!=0 -F key=cp_escape_userns
+## clone(CLONE_NEWUSER) by a non-root uid (same step taken through clone instead of unshare). clone3 hides its flags in a struct and cannot be filtered. [T1068] src: AUS/41-containers (clone a0 mask); [new]. test: a program calling clone(CLONE_NEWUSER)
+-a always,exit -F arch=b64 -S clone -F a0&0x10000000 -F uid!=0 -F key=cp_escape_userns
+## A successful mount() by a process whose effective uid is not 0: only possible inside a user namespace (CVE-2022-0492 mounts cgroupfs this way). fusermount3 runs with euid 0 and is excluded. [T1611] src: U42-CG; [new]. test: unshare -Urm sh -c 'mount -t tmpfs none /mnt' (as a normal user)
+-a always,exit -F arch=b64 -S mount -F euid!=0 -F success=1 -F key=cp_escape_mount_unpriv
+## Same for the new mount API (fsmount builds a mount from an fsopen/fsconfig context). [T1611] src: [new]. test: as above with util-linux 2.39+
+-a always,exit -F arch=b64 -S fsmount -F euid!=0 -F success=1 -F key=cp_escape_mount_unpriv
+## setns() by a logged-in human: nsenter, docker exec, kubectl debug, crictl exec into another process's namespaces. [T1611, T1609] src: AUS/41-containers (setns). test: sudo nsenter -t 1 -m true
+-a always,exit -F arch=b64 -S setns -F auid>=1000 -F auid!=unset -F key=cp_escape_setns
+## nsenter execution by anyone (escapes from a privileged container commonly run nsenter -t 1). [T1611] src: [new]. test: sudo nsenter -t 1 -m true
+-a always,exit -F arch=b64 -F path=/usr/bin/nsenter -F perm=x -F key=cp_escape_nsenter
+## Carve-out: the docker CLI talking to its own socket. exe= alone (no path=) because path= + exe= stopped matching once the watched file was recreated (seen on 6.18; finding F6). [n/a] src: [new]. test: docker ps (no event)
+-a never,exit -F arch=b64 -S connect -F exe=/usr/bin/docker
+## Anything else connecting to the Docker API socket (curl --unix-socket, a mounted socket inside a container, a Python script): full root on the host. [T1610, T1609, T1611] src: GIB-TNT; AQUA-KINSING (Docker API abuse); [new] connect+path form. test: sudo curl -s --unix-socket /run/docker.sock http://x/_ping
+-a always,exit -F arch=b64 -S connect -F path=/run/docker.sock -F key=cp_escape_runtime_sock
+## containerd socket (k8s nodes, nerdctl); the parent dir exists only where containerd runs. [T1609] src: [new]. test: sudo ctr version
+-a always,exit -F arch=b64 -S connect -F path=/run/containerd/containerd.sock -F key=cp_escape_runtime_sock
+## Rootful podman API socket. [T1609] src: [new]. test: sudo curl -s --unix-socket /run/podman/podman.sock http://d/_ping (if the socket is enabled)
+-a always,exit -F arch=b64 -S connect -F path=/run/podman/podman.sock -F key=cp_escape_runtime_sock
+## Carve-out: systemd-coredump is the normal core_pattern pipe helper on systemd distros. [n/a] src: KSRC fs/coredump.c. test: n/a
+-a never,exit -F arch=b64 -S exit_group -F ppid=2 -F exe=/usr/lib/systemd/systemd-coredump
+## Any other program the kernel started as an async usermode helper (parent = kthreadd, pid 2): cgroup v1 release_agent (CVE-2022-0492), a hijacked core_pattern pipe, modprobe run without waiting. The helper's execve happens inside the kernel (kernel_execve, no syscall), so "-S execve -F ppid=2" NEVER fires; its exit_group() does, once per helper. Cost: one cheap compare per process exit. [T1611, T1068] src: KSRC kernel/umh.c, cgroup-v1.c, coredump.c; U42-CG; verified on 6.18. test: point core_pattern at a test script for a moment (see report), crash a sleep with SIGSEGV, restore core_pattern
+-a always,exit -F arch=b64 -S exit_group -F ppid=2 -F key=cp_escape_umh
+## kernel.core_pattern writes ("|/path" runs a host program as root on the next crash; container escape). Procfs sysctl inodes are allocated on lookup, so this path watch can stop matching after memory pressure: verify with the test after load. [T1611] src: [new]; KSRC fs/proc/proc_sysctl.c (get_next_ino). test: sudo sysctl -w kernel.core_pattern="$(cat /proc/sys/kernel/core_pattern)"
+-a always,exit -F arch=b64 -F path=/proc/sys/kernel/core_pattern -F perm=w -F key=cp_escape_sysctl
+## kernel.modprobe writes (modprobe_path hijack: the kernel runs this file as root when it auto-loads a module). [T1611, T1547.006] src: [new]. test: sudo sysctl -w kernel.modprobe="$(cat /proc/sys/kernel/modprobe)"
+-a always,exit -F arch=b64 -F path=/proc/sys/kernel/modprobe -F perm=w -F key=cp_escape_sysctl
+## Host cgroup v1 release_agent of the memory controller (only on cgroup v1 hosts such as RHEL 8 defaults; absent on cgroup v2-only systems). [T1611] src: U42-CG. test: n/a on cgroup v2 hosts
+-a always,exit -F arch=b64 -F path=/sys/fs/cgroup/memory/release_agent -F perm=w -F key=cp_escape_cgroup_agent

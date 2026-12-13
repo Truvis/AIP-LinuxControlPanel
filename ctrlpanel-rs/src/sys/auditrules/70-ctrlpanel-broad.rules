@@ -1,0 +1,112 @@
+## 70-ctrlpanel-broad.rules (BROAD tier, all categories; NOISIER)
+## Detects: wider nets behind each specific file. Every line here is evaluated only after
+##   every specific rule in 30-46 failed to match, because the kernel stops at the first
+##   matching exit rule (KSRC kernel/auditsc.c __audit_filter_op); that is why the broad
+##   tier lives in its own late file instead of at the end of each category file.
+## ATT&CK: as listed per rule.
+## Noise: medium to high. Lines marked EXPENSIVE add per-call work to a hot syscall.
+## Sources: AUS/32-power-abuse, 41-containers, 42-injection, 21-no32bit, 30-ospp-v42;
+##   N23 (bpf, memfd, io_uring, raw sockets, usr_writes); CIS (user_emulation);
+##   STIG-R9 (perm_mod, export).
+## Sections are independent: ctrlpanel may write only the sections of installed categories.
+##
+## ---- section: persistence ----
+## Package-owned system units (/usr/lib/systemd/system): every unit a package or attacker drops. Noisy during upgrades. [T1543.002] src: N23 (systemd). test: sudo touch /usr/lib/systemd/system/cp-test.service && sudo rm it
+-a always,exit -F arch=b64 -F dir=/usr/lib/systemd/system -F perm=wa -F key=cpb_persist_systemd
+## Package-owned user units. [T1543.002] src: N23. test: sudo touch /usr/lib/systemd/user/cp-test.service && sudo rm it
+-a always,exit -F arch=b64 -F dir=/usr/lib/systemd/user -F perm=wa -F key=cpb_persist_systemd
+## Runtime units in /run/systemd/system (take precedence over /etc; vanish at reboot). [T1543.002] src: [new]. test: sudo touch /run/systemd/system/cp-test.service && sudo rm it
+-a always,exit -F arch=b64 -F dir=/run/systemd/system -F perm=wa -F key=cpb_persist_systemd
+## Package udev rules (/usr/lib/udev/rules.d). [T1546.017] src: [new]. test: sudo touch /usr/lib/udev/rules.d/99-cp-test.rules && sudo rm it
+-a always,exit -F arch=b64 -F dir=/usr/lib/udev/rules.d -F perm=wa -F key=cpb_persist_udev
+## dpkg maintainer scripts (an edited postinst runs as root on the next upgrade). Every package install writes here. [T1546.016] src: [new]. test: sudo apt-get install --reinstall -y hostname (Debian/Ubuntu)
+-a always,exit -F arch=b64 -F dir=/var/lib/dpkg/info -F perm=wa -F key=cpb_persist_pkghook
+## New or replaced programs in /usr/bin (perfctl drops /usr/bin/perfcc and wizlmsh; XorDDoS copies itself under random names; TeamTNT renames curl and wget). Every package upgrade writes here. [T1036.005, T1543] src: N23 (usr_writes covers all of /usr); AQUA-PERFCTL; MS-XOR; GIB-TNT. test: sudo touch /usr/bin/cp-test && sudo rm /usr/bin/cp-test
+-a always,exit -F arch=b64 -F dir=/usr/bin -F perm=wa -F key=cpb_persist_binwrite
+## Same for /usr/local/bin (no package manager writes here, so this is quieter). [T1036.005] src: [new]. test: sudo touch /usr/local/bin/cp-test && sudo rm /usr/local/bin/cp-test
+-a always,exit -F arch=b64 -F dir=/usr/local/bin -F perm=wa -F key=cpb_persist_binwrite
+## ---- section: privilege escalation ----
+## Every program a logged-in human runs as root (sudo'd commands, root shells): "who did what as root". Kernel exploits that end in a root shell also land here (uid 0 with a human auid and no preceding sudo USER_CMD). [T1548.003, T1068] src: AUS/32-power-abuse idea; BFZ (euid=0 execve). test: sudo id
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -F key=cpb_privesc_root_exec
+## b32 twin of the root-exec rule. [T1548.003] src: BFZ. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -F key=cpb_privesc_root_exec
+## Any execution as another user (CIS "user_emulation"): sudo -u, su -, setuid non-root binaries. [T1548] src: CIS 6.3.3.2 / 4.1.3.2 (user_emulation). test: sudo -u nobody true
+-a always,exit -F arch=b64 -S execve -C euid!=uid -F auid!=unset -F key=cpb_privesc_user_emul
+## root (via sudo or su) touching files in other users' homes. [T1548, T1005] src: AUS/32-power-abuse. test: sudo ls /home/OTHERUSER
+-a always,exit -F arch=b64 -F dir=/home -F uid=0 -F auid>=1000 -F auid!=unset -C auid!=obj_uid -F key=cpb_privesc_power_abuse
+## Extended-attribute changes by humans: security.capability (setcap or raw setxattr), ACLs, SELinux labels. auditd cannot see the attribute name. [T1548, T1222.002] src: AUS/30-stig (perm_mod); BFZ. test: setfattr -n user.cp -v 1 /tmp/x (or setfacl -m u:nobody:r /tmp/x)
+-a always,exit -F arch=b64 -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F auid>=1000 -F auid!=unset -F key=cpb_privesc_xattr
+## splice() by a logged-in human: the Dirty Pipe (CVE-2022-0847) primitive writes a read-only file through the page cache without ever opening it for write, so no perm=w watch fires. pv, nginx sendfile paths and some copy tools also splice. [T1068] src: DIRTYPIPE; N23 (commented splice_user overlay). test: python3 -c 'import os; r,w=os.pipe(); os.write(w,b"x"); os.splice(r,os.open("/dev/null",os.O_WRONLY),1)'
+-a always,exit -F arch=b64 -S splice -F auid>=1000 -F auid!=unset -F key=cpb_privesc_splice
+## ---- section: credential access ----
+## Every /etc/shadow read not already carved out in 34 (includes sshd and services with auid unset). [T1003.008] src: AUS/30-ospp-v42 form. test: sudo systemd-run --wait cat /etc/shadow
+-a always,exit -F arch=b64 -S openat,openat2,open_by_handle_at -F path=/etc/shadow -F key=cpb_cred_shadow
+## All keyctl calls by humans (key creation, search, read). [T1555] src: [new]. test: keyctl show @u
+-a always,exit -F arch=b64 -S keyctl -F auid>=1000 -F auid!=unset -F key=cpb_cred_keyctl
+## ---- section: defense impairment ----
+## Reads of the audit trail by humans (ausearch, aureport, less): who looks at the logs. [T1685.004] src: AUS/30-ospp-v42 (access-audit-trail). test: sudo ausearch -k cp_ --start today
+-a always,exit -F arch=b64 -S openat,openat2 -F dir=/var/log/audit -F auid>=1000 -F auid!=unset -F key=cpb_impair_audit_read
+## Every FS_IOC_SETFLAGS ioctl, including services and journald (journald sets NOCOW on btrfs). EXPENSIVE: ioctl is hot; the a1 compare is cheap but runs on every ioctl. [T1222.002] src: [new]. test: sudo systemd-run --wait chattr +i /tmp/x; then chattr -i /tmp/x
+-a always,exit -F arch=b64 -S ioctl -F a1=0x40086602 -F key=cpb_impair_chattr
+## Kernel, initramfs and bootloader files in /boot (persistent kernel or cmdline changes; kernel updates write here). [T1685.004, T1542] src: N23 (boot_writes). test: sudo touch /boot/cp-test && sudo rm /boot/cp-test
+-a always,exit -F arch=b64 -F dir=/boot -F perm=wa -F key=cpb_impair_boot
+## Deleting, renaming or truncating anything under /var/log by processes with no login session (TeamTNT deletes /var/log/syslog from a dropper; logrotate also lands here every day). [T1685.006] src: GIB-TNT. test: sudo systemd-run --wait rm -f /var/log/cp-test (after creating it)
+-a always,exit -F arch=b64 -S unlinkat,renameat,renameat2,truncate -F dir=/var/log -F auid=unset -F key=cpb_impair_log_delete
+## ---- section: stealth ----
+## All ptrace calls (debuggers, strace, crash handlers, injectors). [T1055.008] src: AUS/42-injection (tracing); N23. test: strace -o /dev/null true
+-a always,exit -F arch=b64 -S ptrace -F key=cpb_stealth_ptrace
+## All memfd_create calls: fileless loaders create one before execveat/fexecve; systemd, browsers, Wayland and JITs also use it. [T1620, T1027.011] src: N23 (anon_file_create). test: python3 -c 'import os; os.memfd_create("cp")'
+-a always,exit -F arch=b64 -S memfd_create -F key=cpb_stealth_memfd
+## b32 twin of memfd_create. [T1620] src: N23. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S memfd_create -F key=cpb_stealth_memfd
+## Explicit-time utimensat by anyone (adds services and root with no session; package managers and tar -x land here). [T1070.006] src: N23 (T1070_006_timestomp). test: sudo systemd-run --wait touch -d 2001-01-01 /tmp/cp-ts
+-a always,exit -F arch=b64 -S utimensat -F a2!=0 -F key=cpb_stealth_timestomp
+## ---- section: execution ----
+## Every program started by a system account with no login session (uid 1-999, auid unset): web shells, RCE in daemons, worm payloads. Daemons that fork helpers will show up; tune with never-rules by exe. [T1059, T1505.003] src: [new]. test: sudo systemd-run --wait -p User=daemon /bin/true
+-a always,exit -F arch=b64 -S execve -F auid=unset -F uid>=1 -F uid<=999 -F key=cpb_exec_svc
+## Every program started by the web-server uids (33 www-data/http, 48 apache). [T1505.003] src: [new]. test: sudo -u www-data true
+-a always,exit -F arch=b64 -S execve -F uid=33 -F key=cpb_exec_web
+## Same for uid 48 (apache on RHEL/Fedora). [T1505.003] src: [new]. test: sudo -u apache true
+-a always,exit -F arch=b64 -S execve -F uid=48 -F key=cpb_exec_web
+## mmap() with PROT_EXEC refused with EPERM: mapping code from a noexec mount (loader tricks, in-memory loaders). EXPENSIVE: mmap is very hot; only failures are logged. [T1620] src: [new]. test: cp /bin/true /dev/shm/x && python3 -c 'import mmap,os; f=os.open("/dev/shm/x",os.O_RDONLY); mmap.mmap(f,0,prot=mmap.PROT_READ|mmap.PROT_EXEC)' (needs /dev/shm mounted noexec)
+-a always,exit -F arch=b64 -S mmap -F a2&4 -F exit=-EPERM -F key=cpb_exec_noexec
+## OPTIONAL, HIGH VOLUME (left commented): every execve, as N23 "process_creation". Useful only with a SIEM that keeps EXECVE records. [T1059] src: N23. test: any command
+#-a always,exit -F arch=b64 -S execve,execveat -F key=cpb_exec_all
+## ---- section: discovery, lateral movement, ingress ----
+## curl started by root with no login session (Redis, Docker API or cron-less exploits running as root). Timers that fetch URLs land here too. [T1105] src: TM-KINSING; GIB-TNT. test: sudo systemd-run --wait /usr/bin/curl --version
+-a always,exit -F arch=b64 -F path=/usr/bin/curl -F perm=x -F auid=unset -F uid=0 -F key=cpb_c2_ingress_root
+## wget started by root with no login session. [T1105] src: TM-KINSING. test: sudo systemd-run --wait /usr/bin/wget --version
+-a always,exit -F arch=b64 -F path=/usr/bin/wget -F perm=x -F auid=unset -F uid=0 -F key=cpb_c2_ingress_root
+## ---- section: command and control ----
+## IPv4 connects from www-data/http (reverse shells from PHP; also every upstream call by php-fpm or nginx proxy_pass: noisy on proxies). EXPENSIVE on busy web hosts. [T1095, T1505.003] src: [new]. test: sudo -u www-data curl -s http://127.0.0.1/ >/dev/null
+-a always,exit -F arch=b64 -S connect -F a2=16 -F uid=33 -F key=cpb_c2_web_connect
+## IPv4 connects from apache (uid 48). EXPENSIVE on busy web hosts. [T1095] src: [new]. test: sudo -u apache curl -s http://127.0.0.1/
+-a always,exit -F arch=b64 -S connect -F a2=16 -F uid=48 -F key=cpb_c2_web_connect
+## IPv4 connects by perl (Perl reverse shells; also CPAN and monitoring scripts). [T1059] src: AQUA-KINSING-LT (bc.pl). test: perl -MIO::Socket::INET -e 'IO::Socket::INET->new("127.0.0.1:22")'
+-a always,exit -F arch=b64 -S connect -F a2=16 -F exe=/usr/bin/perl -F key=cpb_c2_interp_connect
+## Any AF_INET SOCK_RAW socket (ping on some distros, traceroute -I, scanners, ICMP tunnels). [T1095] src: N23 (raw_network_socket_created). test: sudo ping -c1 127.0.0.1
+-a always,exit -F arch=b64 -S socket -F a0=2 -F a1&=3 -F key=cpb_c2_raw_socket
+## OPTIONAL, HIGH VOLUME (left commented): every successful IPv4/IPv6 connect, as N23. EXPENSIVE. [T1071] src: N23 (network_connect_4/6). test: curl -s http://127.0.0.1/
+#-a always,exit -F arch=b64 -S connect -F a2=16 -F success=1 -F key=cpb_c2_connect_all
+## ---- section: containers and namespaces ----
+## All unshare and setns calls (container starts, systemd sandboxing of services, nsenter). [T1611] src: AUS/41-containers (container-config). test: sudo unshare -m true
+-a always,exit -F arch=b64 -S unshare,setns -F key=cpb_escape_ns
+## clone() with any namespace flag (AUS mask 0x7C020000 = NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET). [T1610, T1611] src: AUS/41-containers (container-create). test: sudo unshare -p -f true
+-a always,exit -F arch=b64 -S clone -F a0&0x7C020000 -F key=cpb_escape_ns
+## Every mount, umount and new-API mount by a human (STIG "export"). [T1611, T1564.013] src: AUS/30-stig (export); N23 (mount). test: sudo mount -t tmpfs none /mnt && sudo umount /mnt
+-a always,exit -F arch=b64 -S mount,umount2,move_mount,fsmount,open_tree -F auid>=1000 -F auid!=unset -F key=cpb_escape_mount
+## ---- section: kernel and rootkits ----
+## Every BPF_PROG_LOAD (systemd cgroup programs, Cilium, Falco, bpftrace). The kernel also writes a BPF record for each load. [T1014] src: N23 (bpf). test: sudo systemctl restart systemd-journald (loads cgroup BPF on many systems)
+-a always,exit -F arch=b64 -S bpf -F a0=5 -F key=cpb_rootkit_bpf
+## Every io_uring_setup: marks processes whose later I/O may bypass the syscall rules (see 46). [T1685] src: N23 (io_uring). test: fio --name=t --ioengine=io_uring --size=1M --filename=/tmp/cp-fio (if fio is installed)
+-a always,exit -F arch=b64 -S io_uring_setup -F key=cpb_rootkit_iouring
+## /proc/kallsyms read by a non-root uid (symbol hunting before a kernel exploit; addresses are zeroed for non-root but kits still read it). [T1068] src: [new]. test: head -1 /proc/kallsyms (as a normal user)
+-a always,exit -F arch=b64 -S openat,openat2 -F path=/proc/kallsyms -F uid!=0 -F key=cpb_rootkit_kallsyms
+## New or replaced files under /usr/lib/modules (rootkit .ko built for the running kernel, XorDDoS style). Every kernel or DKMS install writes here. [T1547.006] src: MS-XOR. test: sudo touch /usr/lib/modules/$(uname -r)/cp-test && sudo rm it
+-a always,exit -F arch=b64 -F dir=/usr/lib/modules -F perm=wa -F key=cpb_rootkit_modfile
+## ---- section: impact ----
+## Raw writes to block devices by root with no session, without the success filter of 42 (failed wipes too). [T1561] src: [new]. test: as in 42 on a loop device
+-a always,exit -F arch=b64 -S openat -F a2&03 -F filetype=block -F auid=unset -F key=cpb_impact_blockdev
+## ---- section: 32-bit ABI ----
+## Every 32-bit syscall from any process: on a 64-bit server without 32-bit software this is near zero and catches 32-bit evasion of all b64-only rules. Disable on hosts that run 32-bit programs (Steam, Wine, old vendor tools). [T1685, T1027] src: AUS/21-no32bit; N23 (32bit_abi). test: needs a 32-bit binary
+-a always,exit -F arch=b32 -S all -F key=cpb_32bit_abi
