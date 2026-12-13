@@ -21,6 +21,9 @@ use crate::engine::Record;
 use crate::security::{self, catalog, checks, fixable, Check, Ctx, Finding, Status};
 use crate::ui::*;
 
+/// The Controls tab; the controls' own pages (auditd, fail2ban, AIDE) follow it.
+pub const CONTROLS: usize = 4;
+
 /// The Security section: the hardening audit with its fixes, and the change history.
 pub struct Security {
     /// The distribution family, for the audit context.
@@ -484,15 +487,21 @@ impl View for Security {
         self.certs.input(tag, value, sh)
     }
 
-    /// The checks, and the change history (z also switches).
+    /// The checks, the change history (z also switches), certificates, access control, and the
+    /// security controls: their overview, then a page each for the ones the panel manages.
     fn tabs(&self) -> &'static [&'static str] {
-        &["Checks", "Change history", "Certificates", "Access control", "Controls"]
+        &["Checks", "Change history", "Certificates", "Access control", "Controls", "auditd", "fail2ban", "AIDE"]
+    }
+
+    /// auditd, fail2ban and AIDE sit under Controls in the sidebar tree.
+    fn tab_depth(&self, i: usize) -> u8 {
+        u8::from(i > CONTROLS)
     }
 
     /// The tab shown.
     fn tab(&self) -> usize {
         if self.controls_mode {
-            4
+            CONTROLS + self.controls.page_index()
         } else if self.mac_mode {
             3
         } else if self.cert_mode {
@@ -507,10 +516,10 @@ impl View for Security {
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.cert_mode = i == 2;
         self.mac_mode = i == 3;
-        self.controls_mode = i == 4;
-        if i == 4 {
+        self.controls_mode = i >= CONTROLS;
+        if i >= CONTROLS {
             self.history_mode = false;
-            self.controls.activate();
+            self.controls.open(i - CONTROLS);
             return Act::None;
         }
         if i == 3 {

@@ -910,18 +910,40 @@ pub fn fw_fields(text: &str) -> Option<(String, String, String, String)> {
             let proto = if text.contains("protocol=\"tcp\"") && text.contains("protocol=\"udp\"") { "any".into() } else { attr("protocol").unwrap_or_else(|| "tcp".into()) };
             Some((action.into(), attr("port port")?.replace('-', ":"), proto, from))
         }
-        // ufw
-        [action, rest @ ..] if matches!(*action, "allow" | "deny" | "reject" | "limit") => match rest {
+        // ufw; "in on IF" first scopes it to an interface (fw_iface reads that)
+        [action, rest @ ..] if matches!(*action, "allow" | "deny" | "reject" | "limit") => match rest.strip_prefix(&["in", "on"]).and_then(|r| r.get(1..)).unwrap_or(rest) {
             [pp] if pp.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
                 let (port, proto) = pp.split_once('/').unwrap_or((pp, "any"));
                 Some((action.to_string(), port.into(), proto.into(), "any".into()))
             }
             ["from", from, "to", "any", "port", port] => Some((action.to_string(), port.to_string(), "any".into(), from.to_string())),
+            ["to", "any", "port", port] => Some((action.to_string(), port.to_string(), "any".into(), "any".into())),
+            ["to", "any", "port", port, "proto", proto] => Some((action.to_string(), port.to_string(), proto.to_string(), "any".into())),
             ["from", from, "to", "any", "port", port, "proto", proto] => Some((action.to_string(), port.to_string(), proto.to_string(), from.to_string())),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// The interface a rule's text scopes it to (`allow in on eth0 to any port 22`), if any.
+pub fn fw_iface(text: &str) -> Option<String> {
+    let w: Vec<&str> = text.split_whitespace().collect();
+    (w.get(1..3) == Some(&["in", "on"][..])).then(|| w.get(3).map(|s| s.to_string())).flatten()
+}
+
+/// An interface name a rule may name: what the kernel allows (15 characters, no slash or
+/// space), with iptables' `+` or nftables' `*` at the end for a prefix.
+pub fn fw_iface_check(iface: &str) -> Result<String, String> {
+    let i = iface.trim();
+    if i.is_empty() || i == "any" {
+        return Ok(String::new());
+    }
+    let base = i.trim_end_matches(['+', '*']);
+    if base.is_empty() || i.len() > 15 || i.starts_with('-') || !base.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@')) {
+        return Err(format!("{i:?} isn't an interface name (eth0, wg0, or eth+ for every eth)"));
+    }
+    Ok(i.to_string())
 }
 
 /// Change a rule: delete the old one and add the new one, as one change with one keep timer
@@ -1140,7 +1162,9 @@ mod tests {
         assert_eq!(f("service https").as_deref(), Some("allow https any any"));
         assert_eq!(f("rule family=\"ipv4\" source address=\"10.0.0.0/8\" port port=\"22\" protocol=\"tcp\" drop").as_deref(), Some("deny 22 tcp 10.0.0.0/8"));
         assert_eq!(f("allow OpenSSH"), None, "an app profile");
-        assert_eq!(f("allow in on eth0 to any port 80"), None);
+        // an interface rule: the fields, and the interface from fw_iface (the form has a field for it)
+        assert_eq!(f("allow in on eth0 to any port 80").as_deref(), Some("allow 80 any any"));
+        assert_eq!(fw_iface("allow in on eth0 to any port 80").as_deref(), Some("eth0"));
         // each rule fw_rule writes reads back to the same fields
         for tool in ["ufw", "firewalld"] {
             let r = fw_rule(tool, "deny", "8080", "tcp", "198.51.100.7").unwrap();

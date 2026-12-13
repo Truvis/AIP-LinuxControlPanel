@@ -978,6 +978,14 @@ Connections leaving through \fIIFACE\fP take its address (firewalld: the zone's,
 Turn IPv4 forwarding on or off, live and at boot (/etc/sysctl.d, or /etc/ufw/sysctl.conf
 under ufw).
 .TP
+.BR "fw rules" " [\fIIFACE\fP|" all "] [" \-\-json ]
+Every packet filter rule on the host, whatever made it, organized by interface the way OPNsense
+organizes its rules: without an interface, the rules that name none (and the chains' policies);
+with one, the rules that name it, coming in or going out. Each direction (to this server, passing
+through, from this server) in the order the kernel checks it, a jump's chain right after the
+jump; the same rule for IPv4 and IPv6 once; who made each: ctrlpanel, wg\-quick's PostUp lines,
+the saved rules file, Docker, ufw, firewalld, fail2ban.
+.TP
 .BR "fw bans" " [" \-\-json ]
 The addresses fail2ban has banned, by jail.
 .TP
@@ -1231,7 +1239,8 @@ Programs already running keep what they loaded.
 Security controls, one line each: auditd, AppArmor, SELinux, fail2ban and AIDE, whether each is
 installed and doing its job, its rules in a few words, and whether it starts at boot. In the
 panel: Security \(fc Controls, where Enter on a control that isn't installed offers its
-installation, and on one that is opens its page (AppArmor and SELinux open Access control).
+installation, and on one that is opens its sub-section, nested under Controls in the sidebar
+(auditd, fail2ban, AIDE; AppArmor and SELinux open Access control).
 .TP
 .BI "controls install " TOOL
 Install a control: \fBauditd\fP (and start it), \fBapparmor\fP (the tools that load the

@@ -4,9 +4,10 @@
 // SPDX-License-Identifier: MIT
 
 //! Security › Controls: one row per security control (auditd, AppArmor, SELinux, fail2ban,
-//! AIDE) saying whether it is here and doing its job, and a page each for the ones the panel
-//! manages here: auditd's loaded rules, rule files and the distribution's sample rule sets;
-//! fail2ban's jails and banned addresses; AIDE's database, what it watches and a check run now.
+//! AIDE) saying whether it is here and doing its job, and a sub-section each for the ones the
+//! panel manages here (Security › auditd, fail2ban, AIDE, under Controls in the sidebar):
+//! auditd's loaded rules, rule files and the distribution's sample rule sets; fail2ban's jails
+//! and banned addresses; AIDE's database, what it watches and a check run now.
 //! A control that isn't installed offers its installation. AppArmor and SELinux open Access
 //! control, which manages their profiles and policy.
 
@@ -34,8 +35,16 @@ enum Page {
     Aide,
 }
 
-/// The pages with their chip labels and keys (A, R, T and W are the panel's own).
+/// The pages in their sidebar order (Security's Controls tab and the ones after it), with their
+/// names and the keys that jump to them (A, R, T and W are the panel's own).
 const PAGES: [(Page, &str, char); 4] = [(Page::Overview, "Overview", 'O'), (Page::Audit, "auditd", 'D'), (Page::Fail2ban, "fail2ban", 'F'), (Page::Aide, "AIDE", 'I')];
+
+/// Open a control's sub-section as a sidebar click does (Security › Controls › auditd): an
+/// action of its own, so the shell doesn't take Enter for "show this row" once it is open.
+fn open(page: Page) -> Act {
+    let i = PAGES.iter().position(|(p, _, _)| *p == page).unwrap_or(0);
+    Act::Open(crate::views::SECURITY, super::security::CONTROLS + i)
+}
 
 /// What auditd's page lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +58,16 @@ enum AuditList {
     Files,
     /// The distribution's sample rule sets.
     Samples,
+}
+
+/// What AIDE's page lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AideList {
+    /// The selection lines: what it watches and how.
+    #[default]
+    Watches,
+    /// The last check run here: what was added, removed or changed.
+    Check,
 }
 
 /// A page read in the background.
@@ -74,6 +93,7 @@ pub struct ControlsView {
     /// The table of the page shown, when it isn't the overview.
     page_table: TableView,
     audit_list: AuditList,
+    aide_list: AideList,
     /// The last `aide --check` run here, and the run in progress.
     aide_report: Option<Result<AideReport, String>>,
     aide_loader: Loader<Result<AideReport, String>>,
@@ -201,6 +221,16 @@ impl ControlsView {
 
     fn family(&self) -> Family {
         self.family.unwrap_or(Family::Other)
+    }
+
+    /// The page shown, as its place in [`PAGES`] (0 the overview).
+    pub fn page_index(&self) -> usize {
+        PAGES.iter().position(|(p, _, _)| *p == self.page).unwrap_or(0)
+    }
+
+    /// Open page `i` of [`PAGES`] (from Security's sub-sections), reading it afresh.
+    pub fn open(&mut self, i: usize) {
+        self.show(PAGES.get(i).map_or(Page::Overview, |(p, _, _)| *p));
     }
 
     /// The Checks tab's verdicts, for the overview's CHECKS column.
@@ -348,8 +378,8 @@ impl ControlsView {
                     v
                 }
             },
-            Page::Aide => match (&self.aide_report, &self.aide) {
-                (Some(Ok(r)), _) => r
+            Page::Aide => match (self.aide_list, &self.aide_report, &self.aide) {
+                (AideList::Check, Some(Ok(r)), _) => r
                     .added
                     .iter()
                     .map(|p| (p, "added", GREEN))
@@ -357,7 +387,7 @@ impl ControlsView {
                     .chain(r.changed.iter().map(|p| (p, "changed", YELLOW)))
                     .map(|(p, w, c)| TRow::new(format!("{w}:{p}"), vec![p.clone(), w.into()]).color(1, c))
                     .collect(),
-                (_, Some(a)) => a.rules.iter().enumerate().map(|(i, r)| TRow::new(i.to_string(), vec![r.path.clone(), r.group.clone(), r.file.clone()]).color(0, if r.path.starts_with('!') { DIM } else { FG })).collect(),
+                (AideList::Watches, _, Some(a)) => a.rules.iter().enumerate().map(|(i, r)| TRow::new(i.to_string(), vec![r.path.clone(), r.group.clone(), r.file.clone()]).color(0, if r.path.starts_with('!') { DIM } else { FG })).collect(),
                 _ => Vec::new(),
             },
         };
@@ -413,10 +443,11 @@ impl ControlsView {
                     None => "no database yet (i: initialise)".into(),
                 };
                 let sched = a.scheduled.clone().map(|s| format!("checked by {s}")).unwrap_or_else(|| "no scheduled check".into());
-                match &self.aide_report {
-                    Some(Ok(r)) => format!("AIDE check: {} added, {} removed, {} changed · {db} (w: what it watches · u: accept as the new baseline){busy}", r.added.len(), r.removed.len(), r.changed.len()),
-                    Some(Err(e)) => format!("AIDE check failed: {e}"),
-                    None => format!("AIDE: {db} · {sched} · {} selection lines (c: check now · u: update the database){busy}", a.rules.len()),
+                match (self.aide_list, &self.aide_report) {
+                    (AideList::Check, Some(Ok(r))) => format!("AIDE check: {} added, {} removed, {} changed · {db} (u: accept as the new baseline){busy}", r.added.len(), r.removed.len(), r.changed.len()),
+                    (AideList::Check, Some(Err(e))) => format!("AIDE check failed: {e}"),
+                    (AideList::Check, None) => format!("AIDE: no check run here yet · {db} (c: check now){busy}"),
+                    (AideList::Watches, _) => format!("AIDE: {db} · {sched} · {} selection lines (c: check now · u: update the database){busy}", a.rules.len()),
                 }
             }
         }
@@ -442,9 +473,9 @@ impl ControlsView {
                 AuditList::Samples => self.page_table.render(f, area, &title, &["SAMPLE", "RULES", "", "SET", "ABOUT"], &[Constraint::Length(40), Constraint::Length(6), Constraint::Length(6), Constraint::Length(9), Constraint::Min(30)], true),
             },
             Page::Fail2ban => self.page_table.render(f, area, &title, &["JAIL", "STATE", "BANNED", "EVER BANNED", "FAILING", "FAILED", "WATCHES"], &[Constraint::Length(24), Constraint::Length(24), Constraint::Length(7), Constraint::Length(12), Constraint::Length(8), Constraint::Length(7), Constraint::Min(30)], true),
-            Page::Aide => match &self.aide_report {
-                Some(Ok(_)) => self.page_table.render(f, area, &title, &["ENTRY", "WHAT"], &[Constraint::Min(50), Constraint::Length(10)], true),
-                _ => self.page_table.render(f, area, &title, &["WATCHES (! skips)", "ATTRIBUTES", "FILE"], &[Constraint::Min(40), Constraint::Length(30), Constraint::Length(36)], true),
+            Page::Aide => match self.aide_list {
+                AideList::Check => self.page_table.render(f, area, &title, &["ENTRY", "WHAT"], &[Constraint::Min(50), Constraint::Length(10)], true),
+                AideList::Watches => self.page_table.render(f, area, &title, &["WATCHES (! skips)", "ATTRIBUTES", "FILE"], &[Constraint::Min(40), Constraint::Length(30), Constraint::Length(36)], true),
             },
         }
     }
@@ -501,18 +532,9 @@ impl ControlsView {
                 (_, Some(o)) if o.health == Health::NotHere => Act::info(format!("{}: {}", t.name(), o.state)),
                 (Tool::AppArmor, _) => self.install(t),
                 (_, Some(o)) if !o.installed => self.install(t),
-                (Tool::Auditd, _) => {
-                    self.show(Page::Audit);
-                    Act::None
-                }
-                (Tool::Fail2ban, _) => {
-                    self.show(Page::Fail2ban);
-                    Act::None
-                }
-                (Tool::Aide, _) => {
-                    self.show(Page::Aide);
-                    Act::None
-                }
+                (Tool::Auditd, _) => open(Page::Audit),
+                (Tool::Fail2ban, _) => open(Page::Fail2ban),
+                (Tool::Aide, _) => open(Page::Aide),
                 _ => Act::None,
             },
             KeyCode::Char('i') => match row {
@@ -646,12 +668,13 @@ impl ControlsView {
                 }
                 self.aide_loader.start(move || controls::aide_check(&Ctx::system(fam)));
                 self.aide_report = None;
+                self.aide_list = AideList::Check;
                 self.page_table = TableView::default();
                 self.rebuild_page();
                 Act::info("AIDE is checking every watched file; the result shows here when it finishes")
             }
-            KeyCode::Char('w') => {
-                self.aide_report = None;
+            KeyCode::Char(c @ ('w' | 'l')) => {
+                self.aide_list = if c == 'w' { AideList::Watches } else { AideList::Check };
                 self.page_table = TableView::default();
                 self.rebuild_page();
                 Act::None
@@ -669,28 +692,32 @@ impl ControlsView {
         }
     }
 
-    /// The page chips and the page's buttons.
+    /// The page's own views (its "Show" row) and its buttons; which page is shown is the
+    /// sidebar's (Security › Controls, auditd, fail2ban, AIDE).
     pub fn chips(&self) -> Vec<Chip> {
-        let mut v: Vec<Chip> = PAGES.iter().map(|(p, label, key)| Chip::tab(1, format!("{label} ({key})"), KeyCode::Char(*key), self.page == *p)).collect();
-        v.extend(match self.page {
+        match self.page {
             Page::Overview => vec![Chip::button("+ Install (i)", KeyCode::Char('i'))],
             Page::Audit => vec![
-                Chip::tab(2, "By purpose (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
-                Chip::tab(2, "Every rule (L)", KeyCode::Char('L'), self.audit_list == AuditList::Raw),
-                Chip::tab(2, "Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
-                Chip::tab(2, "Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
+                Chip::tab(1, "By purpose (l)", KeyCode::Char('l'), self.audit_list == AuditList::Rules),
+                Chip::tab(1, "Every rule (L)", KeyCode::Char('L'), self.audit_list == AuditList::Raw),
+                Chip::tab(1, "Files (f)", KeyCode::Char('f'), self.audit_list == AuditList::Files),
+                Chip::tab(1, "Samples (s)", KeyCode::Char('s'), self.audit_list == AuditList::Samples),
                 Chip::button("+ STIG set (S)", KeyCode::Char('S')),
             ],
             Page::Fail2ban => vec![Chip::button("⇄ On/off (Enter)", KeyCode::Enter), Chip::button("Unban (u)", KeyCode::Char('u'))],
-            Page::Aide => vec![Chip::button("▶ Check now (c)", KeyCode::Char('c')), Chip::button("Update database (u)", KeyCode::Char('u'))],
-        });
-        v
+            Page::Aide => vec![
+                Chip::tab(1, "What it watches (w)", KeyCode::Char('w'), self.aide_list == AideList::Watches),
+                Chip::tab(1, "Last check (l)", KeyCode::Char('l'), self.aide_list == AideList::Check),
+                Chip::button("▶ Check now (c)", KeyCode::Char('c')),
+                Chip::button("Update database (u)", KeyCode::Char('u')),
+            ],
+        }
     }
 
     /// The keys.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.page {
-            Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D F I", "pages"), ("r", "look again")],
+            Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D F I", "auditd, fail2ban, AIDE"), ("r", "look again")],
             Page::Audit => match self.audit_list {
                 AuditList::Rules | AuditList::Raw => {
                     let mut v = vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "the rules")];
@@ -704,7 +731,7 @@ impl ControlsView {
                 AuditList::Samples => vec![("l L f s", "by purpose, every rule, files, samples"), ("Enter", "read"), ("a", "add sample"), ("S", "STIG set"), ("g", "get samples back")],
             },
             Page::Fail2ban => vec![("Enter", "jail on/off"), ("u", "unban"), ("b", "banned list"), ("i", "install")],
-            Page::Aide => vec![("c", "check now"), ("u", "update database"), ("w", "what it watches"), ("i", "install")],
+            Page::Aide => vec![("c", "check now"), ("u", "update database"), ("w l", "what it watches, last check"), ("i", "install")],
         }
     }
 }
