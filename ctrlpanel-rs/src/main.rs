@@ -280,7 +280,8 @@ USAGE
   ctrlpanel pkg repo refresh ID               fetch a third-party repository's key again (a vendor
                                               extends an expiring key), checked against the same pin
   ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
-  ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
+  ctrlpanel pkg upgrade [security|full]       refresh the metadata, then upgrade (full: may remove packages)
+  ctrlpanel pkg repair                        finish an install that was cut short ('dpkg was interrupted')
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
   ctrlpanel pkg recommended install           install the missing ones (one change; rollback removes them)
   ctrlpanel flatpak [--json]                  Flatpak remotes, installed apps and runtimes
@@ -378,10 +379,14 @@ USAGE
                                               firewalld first
   ctrlpanel fw [--json]                       the rules added to the firewall in charge (ufw, firewalld;
                                               for nftables and iptables, the ones ctrlpanel added)
-  ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]
-                                              add a rule (ACTION: allow, deny, reject, limit);
+  ctrlpanel fw rules [IFACE] [--json]         every packet filter rule, by interface (none: the rules
+                                              that name no interface), in the order checked, with who
+                                              made it (ctrlpanel, wg-quick, a rules file, Docker...)
+  ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS] [on IFACE]
+                                              add a rule (ACTION: allow, deny, reject, limit), for
+                                              traffic coming in on IFACE if given;
                                               keep it within 180 seconds or it is undone
-  ctrlpanel fw edit N ACTION PORT [tcp|udp|any] [from ADDRESS]
+  ctrlpanel fw edit N ACTION PORT [tcp|udp|any] [from ADDRESS] [on IFACE]
                                               change rule N in place (deleted and added in one change,
                                               with the same keep-or-revert guard)
   ctrlpanel fw edit N as RULE...              change rule N to RULE as the tool writes it (ufw: the
@@ -878,7 +883,11 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
     }
     match engine.apply(plan) {
         Ok(rec) => {
-            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            if rec.undoable() {
+                println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            } else {
+                println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
+            }
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
@@ -2871,7 +2880,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
+    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat") | Some("rules")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
@@ -3045,11 +3054,26 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         }
         ("pkg", Some("remove")) => m::remove(&ctx, &arg(1)),
         ("pkg", Some("refresh")) => sys::packages::refresh_plan(d.family).ok_or_else(|| "pacman: checkupdates syncs its own copy of the databases; nothing to refresh".to_string()),
-        ("pkg", Some("upgrade")) => match rest.get(1).map(String::as_str) {
-            None => sys::packages::upgrade_plan(d.family, false, None),
-            Some("security") => sys::packages::upgrade_plan(d.family, true, None),
-            Some(x) => Err(format!("unexpected argument {}: ctrlpanel pkg upgrade [security]", util::sanitize(x))),
-        },
+        ("pkg", Some("upgrade")) => {
+            use sys::packages::{Kind, nothing_to_do, upgrade_preview};
+            let kind = match rest.get(1).map(String::as_str) {
+                None => Kind::All,
+                Some("security") => Kind::Security,
+                Some("full") => Kind::Full,
+                Some(x) => return fail(format!("unexpected argument {}: ctrlpanel pkg upgrade [security|full]", util::sanitize(x))),
+            };
+            // a dry run reads the cached lists; a real one refreshes them first
+            match upgrade_preview(d.family, kind, !o.dry) {
+                Err(e) if nothing_to_do(&e) => {
+                    println!("{e}");
+                    return ExitCode::SUCCESS;
+                }
+                r => r,
+            }
+        }
+        ("pkg", Some("repair")) if d.family == distro::Family::Debian => {
+            if sys::packages::dpkg_interrupted() || o.dry { Ok(sys::packages::repair_plan()) } else { Err("no interrupted install to repair (dpkg's journal is clean)".into()) }
+        }
         ("fw", Some(v @ ("nat" | "forward" | "masquerade" | "ipforward"))) => {
             use sys::nat;
             let fw = sys::firewall::state(&ctx);
@@ -3161,15 +3185,16 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let st = sys::firewall::state(&ctx);
             let mut words = rest.get(2..).unwrap_or(&[]).iter();
             let port = words.next().cloned().unwrap_or_default();
-            let (mut proto, mut from) = (String::new(), String::new());
+            let (mut proto, mut from, mut on) = (String::new(), String::new(), String::new());
             while let Some(w) = words.next() {
                 match w.as_str() {
                     "from" => from = words.next().cloned().unwrap_or_default(),
+                    "on" => on = words.next().cloned().unwrap_or_default(),
                     p @ ("tcp" | "udp" | "any") => proto = p.to_string(),
-                    other => return Err(format!("unknown argument {}: give tcp, udp, any or from ADDRESS", util::sanitize(other))),
+                    other => return Err(format!("unknown argument {}: give tcp, udp, any, from ADDRESS or on IFACE", util::sanitize(other))),
                 }
             }
-            let r = sys::firewall::rule(&ctx, &st, &arg(1), &port, &proto, &from)?;
+            let r = sys::firewall::rule_on(&ctx, &st, &arg(1), &port, &proto, &from, &on)?;
             // A rule the firewall already has is refused: adding it again would change nothing, and
             // undoing that add would delete the existing rule.
             if have.iter().any(|x| x.text == r.text) {
@@ -3178,6 +3203,55 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             // With systemd-run, the plan carries the timer that undoes it if the session drops.
             sys::firewall::rule_plan(&ctx, &st, &r, true, util::systemd_timer())
         }),
+        ("fw", Some("rules")) => {
+            use sys::fwrules::{Dir, on_tab};
+            let s = sys::fwrules::read(&ctx);
+            let tab = rest.get(1).filter(|t| *t != "all").cloned();
+            let shown = on_tab(&s.placed, tab.as_deref());
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"interface": tab, "interfaces": s.tabs, "sources": s.sources, "notes": s.notes, "rules": shown, "policies": s.policies})).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            println!("rules on {}, in the order checked ({})", tab.as_deref().map_or("all interfaces (rules that name none)".to_string(), |t| format!("interface {t}")), if s.sources.is_empty() { s.notes.join("; ") } else { s.sources.join(", ") });
+            let count = |t: Option<&str>| on_tab(&s.placed, t).iter().filter(|p| !p.automatic).count();
+            println!("interfaces: {}", std::iter::once(format!("all {}", count(None))).chain(s.tabs.iter().map(|t| format!("{t} {}", count(Some(t))))).collect::<Vec<_>>().join(" · "));
+            let auto = shown.iter().filter(|p| p.automatic).count();
+            if auto > 0 {
+                println!("{auto} automatic rules of ufw or firewalld left out (--json lists every rule)");
+            }
+            for dir in [Dir::In, Dir::Through, Dir::Out] {
+                let here: Vec<_> = shown.iter().filter(|p| p.dir == dir && !p.automatic).collect();
+                let pol = s.policies.get(&dir).cloned().unwrap_or_default();
+                if here.is_empty() && (pol.is_empty() || tab.is_some()) {
+                    continue;
+                }
+                println!("\n{}", paint(dir.label(), "1"));
+                for p in here {
+                    let r = &p.rule;
+                    let w = |v: &str| if v.is_empty() { "any".to_string() } else { v.to_string() };
+                    let ifs = match (p.iif.as_str(), p.oif.as_str()) {
+                        ("", "") => String::new(),
+                        (a, "") => format!(" in {a}"),
+                        ("", b) => format!(" out {b}"),
+                        (a, b) => format!(" in {a} out {b}"),
+                    };
+                    let ports = if r.dport.is_empty() { String::new() } else { format!(" port {}", r.dport) };
+                    let state = if r.state.is_empty() { String::new() } else { format!(" {}", r.state) };
+                    let ip = match r.family.as_str() {
+                        "ipv4" => "4",
+                        "ipv6" => "6",
+                        _ => "4+6",
+                    };
+                    println!("  {}{:<16} {ip:<3} {} {} -> {}{ports}{ifs}{state}  [{}]  {} hits{}", "  ".repeat(p.depth), r.action, w(&r.proto), w(&r.src), w(&r.dst), p.owner, r.packets, if r.comment.is_empty() { String::new() } else { format!("  # {}", r.comment) });
+                }
+                if tab.is_none() {
+                    for x in pol {
+                        println!("  policy {x}");
+                    }
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
         ("fw", Some("bans")) => {
             let b = sys::diag::bans();
             if o.json {
@@ -3235,9 +3309,18 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let new = if arg(2) == "as" {
                 m::fw_raw_rule(&tool, &rest[3.min(rest.len())..].join(" "))?
             } else {
-                let from = if arg(5) == "from" { arg(6) } else { arg(5) };
-                let proto = if arg(4).is_empty() { "any".to_string() } else { arg(4) };
-                sys::firewall::rule(&ctx, &st, &arg(2), &arg(3), &proto, &from)?
+                // [tcp|udp|any] [from ADDRESS] [on IFACE], after ACTION and PORT
+                let mut words = rest.get(4..).unwrap_or(&[]).iter();
+                let (mut proto, mut from, mut on) = ("any".to_string(), String::new(), String::new());
+                while let Some(w) = words.next() {
+                    match w.as_str() {
+                        "from" => from = words.next().cloned().unwrap_or_default(),
+                        "on" => on = words.next().cloned().unwrap_or_default(),
+                        p @ ("tcp" | "udp" | "any") => proto = p.to_string(),
+                        other => return Err(format!("unknown argument {}: give tcp, udp, any, from ADDRESS or on IFACE", util::sanitize(other))),
+                    }
+                }
+                sys::firewall::rule_on(&ctx, &st, &arg(2), &arg(3), &proto, &from, &on)?
             };
             if new.text == old.text {
                 return Err("nothing changed".into());
@@ -3778,7 +3861,11 @@ fn apply_typed(engine: &Engine, plan: &Plan, o: &Opts, name: &str) -> ExitCode {
     }
     match engine.apply(&p) {
         Ok(rec) => {
-            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            if rec.undoable() {
+                println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            } else {
+                println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -352,6 +352,11 @@ pub trait View {
     fn tab(&self) -> usize {
         0
     }
+    /// How deep tab `i` sits in the sidebar tree: 0 under the section, 1 under the tab of depth
+    /// 0 before it (Security › Controls › auditd).
+    fn tab_depth(&self, _i: usize) -> u8 {
+        0
+    }
     /// Show tab `i` (in range): reset what belongs to the old one and load what the new one
     /// needs. What it returns is handled like a key's [`Act`] (a message when it can't).
     fn set_tab(&mut self, _i: usize, _sh: &Shared) -> Act {
@@ -1675,6 +1680,8 @@ impl App {
         }
         if k.code == KeyCode::Left && !(top_tabs && self.views[self.cur].tab() > 0) {
             self.side_focus = true;
+            // the cursor on the sub-section shown, so ↑ ↓ step on from it (Controls ↓ auditd)
+            self.side_on_sub = self.cur < self.fixed && tabs > 1;
             return;
         }
         if k.code == KeyCode::Right && !top_tabs {
@@ -3099,20 +3106,18 @@ impl App {
         let shown: Vec<&Side> = rows.iter().skip(self.side_offset).take(height).collect();
         let lines: Vec<Line> = shown
             .iter()
-            .enumerate()
-            .map(|(j, r)| match **r {
+            .map(|r| match **r {
                 Side::Apps => {
                     let label = " Apps ";
                     Line::from(Span::styled(format!("{label}{}", "─".repeat(w.saturating_sub(label.len()))), fg(DIM)))
                 }
                 // a sub-section: a tree branch, the current one marked and in the section's colour
                 Side::Sub(i, t) => {
-                    let last = !matches!(shown.get(j + 1), Some(Side::Sub(..)));
                     let name = self.views[i].tabs().get(t).copied().unwrap_or("");
                     let on = t == cur_tab;
                     let sc = section_color(i);
-                    let branch = if last { "  └ " } else { "  ├ " };
-                    let label: String = name.chars().take(w.saturating_sub(6)).collect();
+                    let branch = tree_branch(self.views[i].as_ref(), t);
+                    let label: String = name.chars().take(w.saturating_sub(branch.chars().count() + 2)).collect();
                     let text = format!("{}{label}", if on { "▸ " } else { "" });
                     let pad = w.saturating_sub(branch.chars().count() + text.chars().count());
                     // the sidebar's cursor on it: filled, as a selected section is
@@ -4212,6 +4217,24 @@ thread_local! {
     static STACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The tree branch drawn before a section's tab `t` in the sidebar: "  ├ " or "  └ " (the last
+/// of its level), and a level deeper "  │ ├ " under a tab with more after it, "    ├ " under the
+/// last one.
+fn tree_branch(v: &dyn View, t: usize) -> String {
+    let n = v.tabs().len();
+    let d = v.tab_depth(t);
+    // the last of its siblings: no tab of its depth follows before one of a lower depth
+    let last_at = |t: usize, d: u8| (t + 1..n).map(|u| v.tab_depth(u)).take_while(|&x| x >= d).all(|x| x != d);
+    let mut s = String::from("  ");
+    if d > 0 {
+        // the parent: the nearest tab of depth 0 before it
+        let parent = (0..t).rev().find(|&u| v.tab_depth(u) == 0).unwrap_or(0);
+        s.push_str(if last_at(parent, 0) { "  " } else { "│ " });
+    }
+    s.push_str(if last_at(t, d) { "└ " } else { "├ " });
+    s
+}
+
 /// Where the box `depth` boxes up the stack is drawn: a step down and to the right for each box
 /// under it, so their titles and left edges show.
 fn stack_area(area: Rect, depth: usize) -> Rect {
@@ -4299,6 +4322,46 @@ fn local_time() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A section with nested tabs, like Security (Controls, then auditd, fail2ban, AIDE under it).
+    struct Nested(&'static [&'static str], &'static [u8]);
+
+    impl View for Nested {
+        fn name(&self) -> &'static str {
+            "nested"
+        }
+        fn activate(&mut self, _sh: &Shared) {}
+        fn poll(&mut self, _sh: &Shared) {}
+        fn draw(&mut self, _f: &mut Frame, _area: Rect, _sh: &Shared) {}
+        fn key(&mut self, _k: KeyEvent, _sh: &Shared) -> Act {
+            Act::None
+        }
+        fn hints(&self) -> Vec<(&'static str, &'static str)> {
+            Vec::new()
+        }
+        fn tabs(&self) -> &'static [&'static str] {
+            self.0
+        }
+        fn tab_depth(&self, i: usize) -> u8 {
+            self.1.get(i).copied().unwrap_or(0)
+        }
+    }
+
+    /// The sidebar tree: the last tab of a level ends with └; a nested tab carries its parent's
+    /// line down while tabs of the parent's level follow, and doesn't after the last one.
+    #[test]
+    fn tree_branches() {
+        let sec = Nested(&["Checks", "Change history", "Certificates", "Access control", "Controls", "auditd", "fail2ban", "AIDE"], &[0, 0, 0, 0, 0, 1, 1, 1]);
+        let b: Vec<String> = (0..8).map(|t| tree_branch(&sec, t)).collect();
+        assert_eq!(b, ["  ├ ", "  ├ ", "  ├ ", "  ├ ", "  └ ", "    ├ ", "    ├ ", "    └ "]);
+        // a nested group in the middle keeps its parent's line
+        let mid = Nested(&["A", "a1", "a2", "B"], &[0, 1, 1, 0]);
+        let b: Vec<String> = (0..4).map(|t| tree_branch(&mid, t)).collect();
+        assert_eq!(b, ["  ├ ", "  │ ├ ", "  │ └ ", "  └ "]);
+        // no depths: the plain tree
+        let flat = Nested(&["x", "y"], &[]);
+        assert_eq!((tree_branch(&flat, 0), tree_branch(&flat, 1)), ("  ├ ".to_string(), "  └ ".to_string()));
+    }
 
     /// Auto theme: the day theme between day and night start, also across midnight; the
     /// settings round-trip through the config file.

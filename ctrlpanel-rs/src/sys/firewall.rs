@@ -524,6 +524,23 @@ fn comment_of(text: &str) -> String {
     format!("{TAG}{text}").chars().filter(|c| c.is_ascii_alphanumeric() || " .:/-_,".contains(*c)).take(120).collect()
 }
 
+/// The text of a rule on an interface, in ufw's words: `ACTION in on IF [from ADDR] to any port
+/// PORT [proto P]` (ufw takes no shorter form with an interface); without one, [`rule_text`].
+fn rule_text_on(action: &str, port: &str, proto: &str, from: &str, iface: &str) -> String {
+    if iface.is_empty() {
+        return rule_text(action, port, proto, from);
+    }
+    let mut t = format!("{action} in on {iface}");
+    if !from.is_empty() {
+        t.push_str(&format!(" from {from}"));
+    }
+    t.push_str(&format!(" to any port {port}"));
+    if proto != "any" {
+        t.push_str(&format!(" proto {proto}"));
+    }
+    t
+}
+
 /// The text of a rule in ufw's words: `ACTION PORT[/PROTO]` or `ACTION from ADDR to any port
 /// PORT [proto P]` (manage::fw_fields reads it back).
 fn rule_text(action: &str, port: &str, proto: &str, from: &str) -> String {
@@ -539,6 +556,12 @@ fn rule_text(action: &str, port: &str, proto: &str, from: &str) -> String {
 /// The nftables rule for an already checked action, port, protocol and source, inserted at the
 /// top of `chain`: its add command, and the delete (by its comment, as nft deletes by handle).
 pub fn nft_rule(chain: &(String, String, String), action: &str, port: &str, proto: &str, from: &str) -> Result<Rule, String> {
+    nft_rule_on(chain, action, port, proto, from, "")
+}
+
+/// [`nft_rule`] for packets coming in on `iface` (`iifname`; a trailing * or + matches by
+/// prefix), or on any interface when it is empty.
+pub fn nft_rule_on(chain: &(String, String, String), action: &str, port: &str, proto: &str, from: &str, iface: &str) -> Result<Rule, String> {
     let (fam, table, ch) = chain;
     if !(nft_name(fam) && nft_name(table) && nft_name(ch)) {
         return Err("the input chain's name isn't one ctrlpanel handles".into());
@@ -555,6 +578,13 @@ pub fn nft_rule(chain: &(String, String, String), action: &str, port: &str, prot
     }
     let nport = port.replace(':', "-");
     let mut m: Vec<String> = Vec::new();
+    if !iface.is_empty() {
+        let pat = match iface.strip_suffix('+') {
+            Some(p) => format!("{p}*"),
+            None => iface.to_string(),
+        };
+        m.extend(["iifname".into(), format!("\"{pat}\"")]);
+    }
     if !from.is_empty() {
         m.extend([if v6 { "ip6" } else { "ip" }.to_string(), "saddr".into(), from.to_string()]);
     }
@@ -562,7 +592,7 @@ pub fn nft_rule(chain: &(String, String, String), action: &str, port: &str, prot
         "tcp" | "udp" => m.extend([proto.to_string(), "dport".into(), nport]),
         _ => m.extend(["meta".into(), "l4proto".into(), "{".into(), "tcp,".into(), "udp".into(), "}".into(), "th".into(), "dport".into(), nport]),
     }
-    let text = rule_text(if verdict == "accept" { "allow" } else if verdict == "drop" { "deny" } else { "reject" }, port, proto, from);
+    let text = rule_text_on(if verdict == "accept" { "allow" } else if verdict == "drop" { "deny" } else { "reject" }, port, proto, from, iface);
     let comment = comment_of(&text);
     let mut add: Vec<String> = ["nft", "insert", "rule", fam, table, ch].iter().map(|s| s.to_string()).collect();
     add.extend(m);
@@ -591,7 +621,8 @@ pub fn nft_rules(st: &State) -> Vec<Rule> {
         .filter_map(|r| r.comment.as_deref()?.strip_prefix(TAG).map(str::to_string))
         .filter_map(|text| {
             let (action, port, proto, from) = crate::sys::manage::fw_fields(&text)?;
-            nft_rule(chain, &action, &port, &proto, if from == "any" { "" } else { &from }).ok()
+            let iface = crate::sys::manage::fw_iface(&text).unwrap_or_default();
+            nft_rule_on(chain, &action, &port, &proto, if from == "any" { "" } else { &from }, &iface).ok()
         })
         .collect()
 }
@@ -599,13 +630,18 @@ pub fn nft_rules(st: &State) -> Vec<Rule> {
 /// The iptables rules for an already checked rule: one per protocol (any is tcp and udp) and per
 /// address family the source allows (none: IPv4 and, when ip6tables is there, IPv6).
 pub fn ipt_rule(ctx: &Ctx, action: &str, port: &str, proto: &str, from: &str) -> Result<Rule, String> {
+    ipt_rule_on(ctx, action, port, proto, from, "")
+}
+
+/// [`ipt_rule`] for packets coming in on `iface` (`-i`; a trailing + matches by prefix).
+pub fn ipt_rule_on(ctx: &Ctx, action: &str, port: &str, proto: &str, from: &str, iface: &str) -> Result<Rule, String> {
     let target = match action {
         "allow" | "accept" => "ACCEPT",
         "deny" | "drop" => "DROP",
         "reject" => "REJECT",
         a => return Err(format!("{a}: iptables rules are allow, deny or reject")),
     };
-    let text = rule_text(if target == "ACCEPT" { "allow" } else if target == "DROP" { "deny" } else { "reject" }, port, proto, from);
+    let text = rule_text_on(if target == "ACCEPT" { "allow" } else if target == "DROP" { "deny" } else { "reject" }, port, proto, from, iface);
     let comment = comment_of(&text);
     let mut bins: Vec<&str> = Vec::new();
     if from.is_empty() || !from.contains(':') {
@@ -619,6 +655,9 @@ pub fn ipt_rule(ctx: &Ctx, action: &str, port: &str, proto: &str, from: &str) ->
     for b in &bins {
         for p in &protos {
             let mut spec: Vec<String> = vec!["INPUT".into()];
+            if !iface.is_empty() {
+                spec.extend(["-i".into(), iface.replace('*', "+")]);
+            }
             if !from.is_empty() {
                 spec.extend(["-s".into(), from.to_string()]);
             }
@@ -834,6 +873,45 @@ pub fn rules(ctx: &Ctx, st: &State) -> Result<(String, Vec<Rule>), String> {
 
 /// The rule for `action` on `port`, `proto` and `from`, for the firewall in charge.
 pub fn rule(ctx: &Ctx, st: &State, action: &str, port: &str, proto: &str, from: &str) -> Result<Rule, String> {
+    rule_on(ctx, st, action, port, proto, from, "")
+}
+
+/// [`rule`] for traffic coming in on one interface (empty or "any": every interface): iptables'
+/// -i, nftables' iifname, ufw's `in on`; firewalld scopes by zone, so there the rule goes to
+/// the default zone, and only for an interface in it.
+pub fn rule_on(ctx: &Ctx, st: &State, action: &str, port: &str, proto: &str, from: &str, iface: &str) -> Result<Rule, String> {
+    let iface = crate::sys::manage::fw_iface_check(iface)?;
+    if iface.is_empty() {
+        return rule_any(ctx, st, action, port, proto, from);
+    }
+    let tool = rule_tool(ctx, st)?;
+    let (action, port, proto, from, _) = crate::sys::manage::fw_check(action, port, proto, from)?;
+    match tool {
+        "nftables" => {
+            let chain = st.input.clone().ok_or("no input chain of your own to add the rule to")?;
+            nft_rule_on(&chain, &action, &port, &proto, &from, &iface)
+        }
+        "iptables" => ipt_rule_on(ctx, &action, &port, &proto, &from, &iface),
+        "ufw" => {
+            if !matches!(action.as_str(), "allow" | "deny" | "reject" | "limit") {
+                return Err("the action is allow, deny, reject or limit".into());
+            }
+            Ok(crate::sys::manage::ufw_rules(&format!("ufw {}", rule_text_on(&action, &port, &proto, &from, &iface))).remove(0))
+        }
+        _ => {
+            // firewalld: a zone per interface; the panel's rules live in the default zone
+            let zone = ctx.cmd(&["firewall-cmd", &format!("--get-zone-of-interface={iface}")]).out.trim().to_string();
+            let default = ctx.cmd(&["firewall-cmd", "--get-default-zone"]).out.trim().to_string();
+            if !zone.is_empty() && zone != "no zone" && zone != default {
+                return Err(format!("{iface} is in firewalld's zone {zone}, and the panel adds rules to the default zone ({default}): firewall-cmd --zone={zone} --add-port=... adds one there"));
+            }
+            crate::sys::manage::fw_rule("firewalld", &action, &port, &proto, if from.is_empty() { "any" } else { &from })
+        }
+    }
+}
+
+/// [`rule`] on every interface.
+fn rule_any(ctx: &Ctx, st: &State, action: &str, port: &str, proto: &str, from: &str) -> Result<Rule, String> {
     let tool = rule_tool(ctx, st)?;
     match tool {
         "nftables" | "iptables" => {
@@ -1075,6 +1153,38 @@ mod tests {
         assert!(s.v4 && s.v6 && s.manager == Manager::Ufw, "{s:?}");
         let s = state(&ctx(&[("ufw status verbose", 0, "Status: active"), ("iptables -V", 0, "iptables v1.8.7 (nf_tables)"), ("iptables -S INPUT", 0, v4), ("ip6tables -S INPUT", 0, "-P INPUT ACCEPT\n")]));
         assert!(s.v4 && !s.v6, "IPv6 really open");
+    }
+
+    /// Rules on one interface: ufw's full form (it takes no shorter one with an interface),
+    /// iptables' -i, nftables' iifname; the text reads back with its interface; firewalld only
+    /// for an interface in the default zone.
+    #[test]
+    fn interface_rules() {
+        use crate::sys::manage::{fw_fields, fw_iface, fw_iface_check};
+        assert_eq!(rule_text_on("allow", "22", "tcp", "", "eth0"), "allow in on eth0 to any port 22 proto tcp");
+        assert_eq!(rule_text_on("deny", "53", "any", "10.0.0.0/8", "wg0"), "deny in on wg0 from 10.0.0.0/8 to any port 53");
+        assert_eq!(rule_text_on("allow", "22", "tcp", "", ""), "allow 22/tcp");
+        assert_eq!(fw_fields("allow in on eth0 to any port 22 proto tcp"), Some(("allow".into(), "22".into(), "tcp".into(), "any".into())));
+        assert_eq!(fw_fields("deny in on wg0 from 10.0.0.0/8 to any port 53"), Some(("deny".into(), "53".into(), "any".into(), "10.0.0.0/8".into())));
+        assert_eq!((fw_iface("allow in on eth0 to any port 22"), fw_iface("allow 22/tcp")), (Some("eth0".into()), None));
+        assert!(fw_iface_check("eth0").is_ok() && fw_iface_check("eth+").is_ok() && fw_iface_check("any").unwrap().is_empty());
+        assert!(fw_iface_check("eth0;reboot").is_err() && fw_iface_check("-i").is_err() && fw_iface_check("averyveryverylongname").is_err());
+        let c = ctx(&[("ip6tables --version", 0, "")]);
+        let r = ipt_rule_on(&c, "allow", "8080", "tcp", "", "wg0").unwrap();
+        assert!(r.add[0].join(" ").starts_with("iptables -I INPUT -i wg0 -p tcp --dport 8080"), "{:?}", r.add[0]);
+        assert_eq!(r.text, "allow in on wg0 to any port 8080 proto tcp");
+        let n = nft_rule_on(&("inet".into(), "filter".into(), "input".into()), "allow", "443", "tcp", "", "eth+").unwrap();
+        assert!(n.add[0].join(" ").contains("iifname \"eth*\" tcp dport 443 accept"), "{:?}", n.add[0]);
+        // ufw in charge: the full form
+        let st = State { manager: Manager::Ufw, ..Default::default() };
+        let u = rule_on(&ctx(&[]), &st, "allow", "22", "tcp", "any", "eth0").unwrap();
+        assert_eq!(u.add[0].join(" "), "ufw allow in on eth0 to any port 22 proto tcp");
+        // firewalld: an interface in another zone is refused, one in the default zone is fine
+        let st = State { manager: Manager::Firewalld, ..Default::default() };
+        let other = ctx(&[("firewall-cmd --get-zone-of-interface=eth1", 0, "internal\n"), ("firewall-cmd --get-default-zone", 0, "public\n")]);
+        assert!(rule_on(&other, &st, "allow", "22", "tcp", "any", "eth1").unwrap_err().contains("zone internal"));
+        let same = ctx(&[("firewall-cmd --get-zone-of-interface=eth0", 0, "public\n"), ("firewall-cmd --get-default-zone", 0, "public\n")]);
+        assert!(rule_on(&same, &st, "allow", "22", "tcp", "any", "eth0").is_ok());
     }
 
     /// Legacy iptables: a drop policy, a final reject (RHEL's sample), and an open INPUT.

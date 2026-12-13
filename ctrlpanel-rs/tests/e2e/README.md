@@ -69,7 +69,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 24.04, Debian 12 and AlmaLinux 9 (booted containers with the OpenSSH server); Fedora 44 and Arch (plain containers, sshd started by hand) | `e2e-autostart.py` (over real SSH: bash, zsh and fish users get the panel at login and their shell after quitting it; a 40x10 terminal and one with no size get the shell; `ssh host command`, `ssh -t host command` and sftp untouched; a user's own opt-out and back in, without root; a user and a group named, someone else not; off removes every hook and leaves /etc/zsh/zprofile as it was; a rollback of on), `autostart_ui.py` (Settings: the choice, the users field shown only for "these users and groups", the preview for everyone, a bad name refused, nothing previewed when nothing changed) | 31 on Ubuntu, Debian 12 and Arch, 29 on Fedora 44, 27 on AlmaLinux 9 (no fish in its repositories); `autostart_ui.py` 8 on Ubuntu |
 | Ubuntu 24.04 booted (nginx, OpenSSH, PostgreSQL, ufw), as bob (no sudo) and alice (group sudo) | `cli_matrix.py u2404-bob BIN 1002` (every command form as a normal user), `nonroot_ui.py` (every section and tab opened as a normal user: no screen may show an OS error number, a raw permission error or a panic, and the panel may not exit; a fix opens Root needed with the restart offer; n leaves it read-only), `sudo_restart.py` (alice: y, her password at sudo's prompt, the panel back as root, quitting ends the session; a wrong password and bob, whom sudo refuses, come back to the read-only panel with the reason; under `su -c`, with no terminal of its own, the box and the notice say sudo can't ask for a password) | 299; 7; 9 |
 | Ubuntu 24.04 (nginx with TLS, OpenSSH, PostgreSQL, ufw) and AlmaLinux 9 (httpd with mod_ssl, OpenSSH, PostgreSQL, firewalld) in booted Docker containers; a Fedora 44 VM; Debian 12 and Arch in plain containers | `e2e-report.sh` (the access review: a person with a password and a key, a system account with a key and NOPASSWD sudo listed, a password unused since 2025 marked dormant, a nologin account with nothing left out, root left out of the root table; storage: each mount point once, no bind-mounted files; the summary's fix-first list and a time with its offset; an installed version for every pending update; the process report: bash with a byte appended, bind-mounted over the packaged one, found not to match its package by rpm -V, dpkg --verify (Debian 12 lists /bin/bash for /usr/bin/bash) and pacman -Qkk, unchanged bash matching, sshd's environment overwritten by its title) | 17 on Ubuntu, AlmaLinux and Fedora; 16 on Debian 12 and Arch (no sshd) |
-| Ubuntu 24.04 and AlmaLinux 9 (booted containers, from e2e-report.sh), Debian 12 booted with OpenSSH and no rsyslog; a Fedora 44 VM | `e2e-controls.sh` (the five controls; fail2ban installed with the sshd jail reading the journal where there is no auth log, a ban lifted and put back by the rollback, a jail turned on, off and back, a jail the configuration lacks refused, one with no filter failing fail2ban's own test and rolled back; AIDE installed with its database, a new file found, accepted as the baseline, the old baseline back after a rollback; auditd refused in a container, the samples brought back where dpkg leaves /usr/share/doc out; on the VM a sample rule set added, loaded, removed and rolled back, Fedora's task,never rule pointed out, and the STIG set with `--stig`: the summary's groups, the empty 31-privileged.rules pointed out and its rules generated and loaded, task,never turned off so a chmod of /etc/passwd is recorded, every step rolled back), `controls_ui.py` (the overview, each page, the previews of the page keys) | 26 on Ubuntu, 23 on Debian 12, 11 on AlmaLinux (fail2ban is in EPEL there), 46 on the Fedora 44 VM with `--stig` (1 loaded rule to 53, 46 privileged-program rules; fail2ban and AIDE ran there too, one jail skipped for want of an nginx log); `controls_ui.py` 14 on Ubuntu and on the Fedora 44 VM |
+| Ubuntu 24.04 and AlmaLinux 9 (booted containers, from e2e-report.sh), Debian 12 booted with OpenSSH and no rsyslog; a Fedora 44 VM | `e2e-controls.sh` (the five controls; fail2ban installed with the sshd jail reading the journal where there is no auth log, a ban lifted and put back by the rollback, a jail turned on, off and back, a jail the configuration lacks refused, one with no filter failing fail2ban's own test and rolled back; AIDE installed with its database, a new file found, accepted as the baseline, the old baseline back after a rollback; auditd refused in a container, the samples brought back where dpkg leaves /usr/share/doc out; on the VM a sample rule set added, loaded, removed and rolled back, Fedora's task,never rule pointed out, and the STIG set with `--stig`: the summary's groups, the empty 31-privileged.rules pointed out and its rules generated and loaded, task,never turned off so a chmod of /etc/passwd is recorded, every step rolled back), `controls_ui.py` (the overview; auditd, fail2ban and AIDE nested under Controls in the sidebar, reached with its arrows and by Enter on their rows, each with its own views on its Show row; the previews of the page keys) | 26 on Ubuntu, 23 on Debian 12, 11 on AlmaLinux (fail2ban is in EPEL there), 46 on the Fedora 44 VM with `--stig` (1 loaded rule to 53, 46 privileged-program rules; fail2ban and AIDE ran there too, one jail skipped for want of an nginx log); `controls_ui.py` 14 on Ubuntu and on the Fedora 44 VM; with the controls as sub-sections, 31 on Ubuntu 24.04 (booted container, auditd, fail2ban and AIDE installed) |
 | Ubuntu 22.04, 24.04, 26.04; Debian 12, 13; AlmaLinux 8, 9, 10; Fedora 44; Arch (bare Docker images, nothing installed) | `packaging/bootstrap.sh` (the Quick start line): install what's missing, rustup, clone, `cargo build --release --locked`, `install.sh`; then `ctrlpanel --version` and `ctrlpanel audit --json`. As root, except Ubuntu 24.04 as a user with sudo (rustup and the build in the user's home, nothing in /root) and AlmaLinux 9 with `--user`; Debian 12 run a second time (an upgrade); the line itself through curl on the host and through wget on a Debian 12 without curl | 11 of 11 |
 | AlmaLinux 9.9, systemd 252 | `e2e-alma.sh`, `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` (the RPM database) | 55, 28, 22, 6 |
 | AlmaLinux 10.3, systemd 257 | `e2e-alma.sh` (no su in the image: the PAM checks are skipped), `e2e-interrupt.py`, `e2e-preload.sh`, `e2e-apps-rpm.sh` | 50, 28, 22, 6 |
@@ -82,6 +82,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12, Ubuntu 24.04 and AlmaLinux 9 booted, sending to a Debian 13 collector container (rsyslog 8.2504 with UDP and TCP 514 and TLS 6514, systemd-journal-remote on 19532 and 19533) | `e2e-logfwd.sh SENDER COLLECTOR BIN`: TCP, UDP and TLS deliver; TLS with the wrong CA or the wrong name delivers nothing; with the collector down, messages logged meanwhile arrive once it is back, and those queued across a restart of rsyslog (the one being retried at the restart is lost: reported as known); remove and rollback stop delivery; the journal uploaded over http and https arrives | 39 each |
 | AlmaLinux 8 (rsyslog 8.2102) booted | `e2e-logfwd-old-rsyslog.sh`: the CA in global() and delivery over TLS; a second TLS forward shares it, one with another CA is refused, and the one holding it can't be removed first | 9 |
 | AlmaLinux 10, plain container | `logfwd_ui.py`: Logs › Forwarding, the add form (CA field only for TLS), preview, the row marked as the panel's, x, t | 13 |
+| Ubuntu 22.04 (iptables-nft, ufw off), Ubuntu 24.04 (ufw), AlmaLinux 9 (firewalld), Debian 13 (nftables), booted Docker containers | `e2e-fwrules.sh CTRLPANEL MODE`: a field server's rules rebuilt by `fw-interfaces-lab.sh` (WireGuard's port and forwarding from wg-quick's PostUp lines, a bond, Docker's chains) shown by interface with each rule's source, the policies once for both families, a rule added on one interface and kept; ufw's full form and its housekeeping rules left out; firewalld refusing an interface outside the default zone; nftables iifname rules on their tabs. `fwrules_ui.py` (Ubuntu 22.04): Network › Rules tabs, n on wg0, x | 10, 5, 4, 7; 20 |
 | Ubuntu 22.04 and 24.04, Debian 12 and 13, AlmaLinux 9 and 10, Fedora 44, Arch (OpenSSH 8.9 to 10.6), plain containers | `e2e-sshkeys.sh CTRLPANEL`: keys of every format ssh-keygen writes (OpenSSH, PEM, PKCS#8; ed25519, RSA, ECDSA P-256 and P-384; with and without a passphrase; RSA 1024; on Arch the ML-DSA-44 + Ed25519 hybrid) imported from stdin, their .pub, fingerprints, sizes, comments and passphrase state checked against `ssh-keygen -l` and `-y`; no line of a key in a preview, the change history or the journal; an encrypted PEM key refused without its .pub and taken with it; public, PuTTY and cut-short keys refused; a key others can read flagged and fixed; export to stdout and to a 0600 file, rolled back; `new` and `passphrase` with ssh-keygen reading the passphrase itself, as the account; delete; host key fingerprints and SSHFP records against `ssh-keygen -l` and `-r`. `sshkeys_ui.py` (Ubuntu 22.04, Arch): Users › Key pairs, a key imported by bracketed paste (counted, never drawn), c through OSC 52, n with ssh-keygen in the panel's terminal, E refused until ticked, x after the name is typed | 55 each, 59 on Arch; 25 |
 
 ## Every distribution at once
@@ -361,6 +362,17 @@ The screens in `screenshots/manage/` come from `capture_manage.py` in the same c
 adds two ufw rules and two demo fstab lines for the screens and removes them again):
 `echo 'python3 /work/capture_manage.py' > work/queue/cap.sh`, then
 `python3 tests/e2e/render.py work/shots-manage screenshots/manage`.
+
+### Firewall rules by interface
+
+`fw-interfaces-lab.sh` rebuilds the rules of a server in the field (iptables-nft with ufw installed
+and off): WireGuard's port and forwarding from wg-quick's PostUp lines in a stand-in
+`/etc/wireguard/wg0.conf`, a bond forwarding into the tunnel, and Docker's chains for docker0 and
+a compose bridge. Dummy links stand in for the interfaces (bridges where the container can't load
+the dummy module); nothing is routed. `sh fw-interfaces-lab.sh undo` takes it all away.
+`e2e-fwrules.sh CTRLPANEL MODE` uses it for `iptables` and sets up the others itself (`ufw`,
+`firewalld`, `nftables`); each adds a rule on an interface and answers the keep prompt with
+`echo keep |`. `fwrules_ui.py` drives the TUI over the same rules and answers it with k.
 
 ### SSH key pairs
 
@@ -732,3 +744,36 @@ too). Two things the runs found about the tools themselves: restic 0.19 stops wh
 neither `$HOME` nor `$XDG_CACHE_HOME` (0.18 only warned), so the test unit sets
 `CacheDirectory=` and `RESTIC_CACHE_DIR`; and a `Persistent=true` timer's stamp file is written
 when the timer first starts, so its LastTriggerUSec is not proof of a run.
+
+## Package upgrades in booted containers
+
+`e2e-upgrades.sh` runs in a sweep container (sweep-boot.sh as PID 1). A local HTTP repository
+plays the mirror, so every case happens for certain:
+
+- **Stale lists:** the client reads the mirror's index; the mirror then replaces lab-conf 2.0
+  with 2.1 and deletes 2.0. A plain `apt-get upgrade` (or dnf with cached metadata) asks for
+  2.0 and gets a 404, as a server did in the field. `ctrlpanel pkg upgrade` refreshes first and
+  works.
+- **Configuration file:** an edited conffile is kept, with the package's copy next to it.
+- **Lock:** a dpkg lock held for 25 seconds is waited for.
+- **Full upgrade:** a package that needs another removed is kept back by an upgrade and
+  installed by a full upgrade, whose preview names the removal.
+- **Held, phased, interrupted:** held and phased packages (apt 2.7.11+), an interrupted dpkg and
+  its repair.
+- **Security only, nothing left:** security-only upgrades, and the "nothing to do" exit.
+
+`upgrades_ui.py` checks Packages › Updates (how old the lists are, held packages, the U and D
+previews, F).
+
+Results, 2026-12-13 (the binary built with `cargo zigbuild` for glibc 2.17):
+
+| System | e2e-upgrades.sh |
+|---|---|
+| Ubuntu 22.04 | 27/27; a real security update (tar, from jammy-security) installed by `pkg upgrade security`; upgrades_ui.py 8/8 |
+| Ubuntu 24.04 | 28/28 (phasing included) |
+| Debian 12 | 27/27 |
+| Debian 13 | 28/28 (phasing included) |
+| AlmaLinux 8, 9 (a 2021 image, 107 updates), 10 | 10/10 each |
+| Fedora 41 (dnf5, end of life: nothing to do), 44 (dnf5) | 10/10 each |
+| Arch | 2/2 (up to date after an earlier run that upgraded with the keyring first) |
+| CentOS 7 (no systemd) | the preview names the end of life and `pkg repo on vault` |

@@ -25,6 +25,119 @@ pub struct Update {
     /// The advisories it fixes (dnf: ALSA-2026:1234, FEDORA-2025-...), where the package
     /// manager names them; empty elsewhere.
     pub advisory: String,
+    /// Why an upgrade won't install it (apt): held, deferred by phasing, or kept back because
+    /// it needs a package removed or a held one changed (a full upgrade can). Empty when it
+    /// will be installed, or where this isn't known.
+    pub status: String,
+}
+
+/// What `apt-get -s` (simulate) says an upgrade would do.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AptSim {
+    /// Upgraded: (name, from, to).
+    pub upgrade: Vec<(String, String, String)>,
+    /// Installed new (a new dependency): (name, version).
+    pub new: Vec<(String, String)>,
+    /// Removed.
+    pub remove: Vec<String>,
+    /// "The following packages have been kept back:"
+    pub kept_back: Vec<String>,
+    /// "The following upgrades have been deferred due to phasing:" (Ubuntu)
+    pub phased: Vec<String>,
+}
+
+/// `apt-get -s ... upgrade|dist-upgrade`: the Inst and Remv lines and the kept-back and phasing
+/// lists. Inst lines: "Inst NAME [OLD] (NEW ORIGIN/SUITE [ARCH])", without [OLD] for a new
+/// package; Remv: "Remv NAME [OLD]".
+pub fn parse_apt_sim(out: &str) -> AptSim {
+    let mut s = AptSim::default();
+    // the list a run of indented names belongs to
+    let mut section: Option<&str> = None;
+    for l in out.lines() {
+        if let Some(rest) = l.strip_prefix("  ").filter(|_| section.is_some()) {
+            let names = rest.split_whitespace().map(sanitize);
+            match section {
+                Some("kept") => s.kept_back.extend(names),
+                Some("phased") => s.phased.extend(names),
+                _ => {}
+            }
+            continue;
+        }
+        section = match l {
+            _ if l.starts_with("The following packages have been kept back") => Some("kept"),
+            _ if l.starts_with("The following upgrades have been deferred due to phasing") => Some("phased"),
+            _ if l.starts_with("The following ") => Some("other"),
+            _ => None,
+        };
+        let w: Vec<&str> = l.split_whitespace().collect();
+        match w.first() {
+            Some(&"Inst") if w.len() >= 3 => {
+                if w[2].starts_with('[') {
+                    s.upgrade.push((sanitize(w[1]), sanitize(w[2].trim_matches(['[', ']'])), sanitize(w.get(3).map_or("", |v| v.trim_start_matches('(')))));
+                } else {
+                    s.new.push((sanitize(w[1]), sanitize(w[2].trim_start_matches('('))));
+                }
+            }
+            Some(&"Remv") if w.len() >= 2 => s.remove.push(sanitize(w[1])),
+            _ => {}
+        }
+    }
+    s
+}
+
+/// The names among `names` whose candidate version carries a Phased-Update-Percentage below 100
+/// (`apt-cache show --no-all-versions`): Ubuntu rolls those out gradually. apt before 2.7.11
+/// (Ubuntu 22.04) lists them as kept back, with no phasing list of their own.
+pub fn phased_of(names: &[String]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut argv = vec!["apt-cache", "show", "--no-all-versions"];
+    argv.extend(names.iter().map(String::as_str));
+    parse_phased(&run(&argv).out)
+}
+
+/// The packages of `apt-cache show` stanzas with a Phased-Update-Percentage under 100.
+pub fn parse_phased(out: &str) -> Vec<String> {
+    out.split("\n\n")
+        .filter_map(|st| {
+            let name = st.lines().find_map(|l| l.strip_prefix("Package: "))?;
+            let pct: u32 = st.lines().find_map(|l| l.strip_prefix("Phased-Update-Percentage: "))?.trim().parse().ok()?;
+            (pct < 100).then(|| sanitize(name.trim()))
+        })
+        .collect()
+}
+
+/// Move kept-back packages that are really phased into the phased list (older apt).
+pub fn split_phased(sim: &mut AptSim) {
+    let p = phased_of(&sim.kept_back);
+    sim.kept_back.retain(|k| !p.contains(k));
+    for n in p {
+        if !sim.phased.contains(&n) {
+            sim.phased.push(n);
+        }
+    }
+}
+
+/// Mark the updates an upgrade won't install, from its simulation and the held packages:
+/// held, held back by a held package, deferred by phasing, or needing a full upgrade.
+pub fn mark_apt_status(ups: &mut [Update], sim: &AptSim, holds: &[String]) {
+    let base = |n: &str| n.split(':').next().unwrap_or(n).to_string();
+    for u in ups.iter_mut() {
+        let n = base(&u.name);
+        if sim.upgrade.iter().any(|(m, _, _)| base(m) == n) {
+            continue;
+        }
+        u.status = if holds.iter().any(|h| base(h) == n) {
+            "held".into()
+        } else if sim.phased.iter().any(|m| base(m) == n) {
+            "phasing".into()
+        } else if sim.kept_back.iter().any(|m| base(m) == n) {
+            if holds.is_empty() { "kept back".into() } else { "kept back (a hold)".into() }
+        } else {
+            "kept back".into()
+        };
+    }
 }
 
 /// The package manager's name, for messages.
@@ -105,7 +218,19 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
             if !o.ok() {
                 return Err(o.reason());
             }
-            Ok(parse_apt_upgradable(&o.out))
+            let mut ups = parse_apt_upgradable(&o.out);
+            // what an upgrade would really install: apt list also shows held packages, ones
+            // deferred by Ubuntu's phasing, and ones that need a removal (apt-get -s needs no root)
+            if !ups.is_empty() {
+                let sim = run_timeout(&["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"], std::time::Duration::from_secs(120));
+                if sim.ok() {
+                    let holds: Vec<String> = run(&["apt-mark", "showhold"]).out.lines().map(sanitize).collect();
+                    let mut s = parse_apt_sim(&sim.out);
+                    split_phased(&mut s);
+                    mark_apt_status(&mut ups, &s, &holds);
+                }
+            }
+            Ok(ups)
         }
         Family::Rhel => {
             let o = run_timeout(&["dnf", "-q", "check-update"], std::time::Duration::from_secs(180));
@@ -133,7 +258,7 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
                     (f.len() >= 3).then(|| {
                         let name = f[0].rsplit_once('.').map(|(n, _)| n).unwrap_or(f[0]);
                         let adv = sec.get(name);
-                        Update { security: adv.is_some(), advisory: adv.map(|v| sanitize(&v.join(", "))).unwrap_or_default(), name: sanitize(name), to: sanitize(f[1]), from: String::new() }
+                        Update { security: adv.is_some(), advisory: adv.map(|v| sanitize(&v.join(", "))).unwrap_or_default(), name: sanitize(name), to: sanitize(f[1]), from: String::new(), status: String::new() }
                     })
                 })
                 .collect();
@@ -203,9 +328,37 @@ pub fn parse_apt_upgradable(out: &str) -> Vec<Update> {
             let (name, suite) = name_suite.split_once('/')?;
             let to = rest.split_whitespace().next()?;
             let from = l.rsplit("upgradable from: ").next()?.trim_end_matches(']');
-            Some(Update { name: sanitize(name), to: sanitize(to), from: sanitize(from), security: suite.split(',').any(|s| s.ends_with("-security")), advisory: String::new() })
+            Some(Update { name: sanitize(name), to: sanitize(to), from: sanitize(from), security: suite.split(',').any(|s| s.ends_with("-security")), advisory: String::new(), status: String::new() })
         })
         .collect()
+}
+
+/// What a package manager's failure means, from its output, where it is one of the common ones:
+/// out-of-date package lists, another package manager running, an install cut short, a mirror
+/// that can't be reached, an end-of-life release.
+pub fn failure_hint(out: &str) -> Option<&'static str> {
+    let has = |s: &str| out.contains(s);
+    Some(if has("Failed to fetch") && (has(" 404 ") || has("404  Not Found") || has("404 Not Found")) {
+        "the package lists named a file the mirror no longer has: they were out of date, or the mirror is in the middle of a sync. Refresh them (r) and try again; if it happens right after a refresh, try again later"
+    } else if has("Could not get lock") || has("Unable to acquire the dpkg frontend lock") || has("Unable to lock directory") {
+        "another package manager is running (often unattended-upgrades or apt-daily at boot): wait for it to finish and try again"
+    } else if has("dpkg was interrupted") {
+        "an earlier install was cut short: repair it first (Packages: F, or ctrlpanel pkg repair), which runs dpkg --configure -a"
+    } else if has("mirrorlist.centos.org") || (has("vault.centos.org") && has("Cannot find a valid baseurl")) {
+        "this CentOS release is past its end of life: its mirrors are gone and its packages are only on vault.centos.org (Packages > Sources: turn on vault, or ctrlpanel pkg repo on vault)"
+    } else if has("Temporary failure resolving") || has("Could not resolve host") || has("Curl error (6)") {
+        "the mirror's name doesn't resolve: check DNS (Network > DNS)"
+    } else if has("Failed to download metadata for repo") || has("Cannot download repomd.xml") || has("Curl error") {
+        "a repository's metadata can't be downloaded: check the network, or turn that repository off in Packages > Sources"
+    } else if has("unable to lock database") {
+        "another pacman is running, or one was stopped and left /var/lib/pacman/db.lck behind"
+    } else if has("failed retrieving file") {
+        "the mirror doesn't have that file: pacman -Syu refreshes the databases first; if it keeps happening, the mirror is behind (/etc/pacman.d/mirrorlist)"
+    } else if has("No space left on device") || has("You don't have enough free space") || (has("needs") && has("on the / filesystem")) {
+        "the disk is full: free space (Clean-up) and try again"
+    } else {
+        return None;
+    })
 }
 
 /// The command that refreshes the package metadata (None on Arch, see below).
@@ -217,30 +370,342 @@ pub fn refresh_argv(f: Family) -> Option<Vec<&'static str>> {
     }
 }
 
-/// The full or security-only upgrade. apt keeps changed configuration files (--force-confold)
-/// and may install new dependencies (--with-new-pkgs); security-only uses unattended-upgrade
-/// there. Arch has only full upgrades, as partial upgrades aren't supported on Arch.
-pub fn upgrade_argv(f: Family, security_only: bool) -> Option<Vec<&'static str>> {
-    match (f, security_only) {
-        (Family::Debian, false) => Some(vec!["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "--with-new-pkgs", "upgrade"]),
-        (Family::Debian, true) if which("unattended-upgrade") => Some(vec!["unattended-upgrade", "-v"]),
-        (Family::Rhel, false) => Some(vec!["dnf", "-y", "upgrade"]),
-        (Family::Rhel, true) => Some(vec!["dnf", "-y", "upgrade", "--security"]),
-        (Family::Arch, false) => Some(vec!["pacman", "-Syu", "--noconfirm"]),
+/// Which upgrade: everything an upgrade can install without removing anything, only security
+/// fixes, or a full upgrade (apt's dist-upgrade, dnf's distro-sync), which may also remove or
+/// downgrade packages to get everything to the release's current versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    All,
+    Security,
+    Full,
+}
+
+/// How long apt waits for another package manager (unattended-upgrades, apt-daily) to let go of
+/// the dpkg lock before it gives up: DPkg::Lock::Timeout, apt 1.9.11 and later.
+const LOCK_WAIT: &str = "DPkg::Lock::Timeout=300";
+
+/// apt-get's options for an unattended run: wait for the lock; keep a changed configuration
+/// file, and take the package's where it wasn't changed (dpkg --force-confdef --force-confold,
+/// so dpkg never stops at a conffile prompt it can't ask).
+const APT_OPTS: [&str; 7] = ["-y", "-o", LOCK_WAIT, "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"];
+
+/// The commands of an upgrade, in order. Each starts from fresh metadata: apt-get update first
+/// (an upgrade from stale lists asks the mirror for versions it has replaced: 404), dnf's
+/// --refresh, yum's expire-cache, pacman's -Sy (the keyring first, as the Arch wiki advises
+/// after a long gap). None where the distribution has no such upgrade.
+pub fn upgrade_steps(f: Family, kind: Kind) -> Option<Vec<Vec<String>>> {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    let apt = |cmd: &[&str]| {
+        let mut v = vec!["apt-get"];
+        v.extend(APT_OPTS);
+        v.extend(cmd);
+        s(&v)
+    };
+    let rpm = rpm_manager();
+    Some(match (f, kind) {
+        (Family::Debian, Kind::All) => vec![s(&["apt-get", "update"]), apt(&["--with-new-pkgs", "upgrade"])],
+        (Family::Debian, Kind::Full) => vec![s(&["apt-get", "update"]), apt(&["dist-upgrade"])],
+        (Family::Debian, Kind::Security) if which("unattended-upgrade") => vec![s(&["apt-get", "update"]), s(&["unattended-upgrade", "-v"])],
+        (Family::Rhel, _) if rpm == "yum" => {
+            let cmd: &[&str] = match kind {
+                Kind::All => &["update"],
+                Kind::Security => &["--security", "update"],
+                Kind::Full => &["distro-sync"],
+            };
+            vec![s(&["yum", "clean", "expire-cache"]), s(&[&["yum", "-y"][..], cmd].concat())]
+        }
+        (Family::Rhel, Kind::All) => vec![s(&["dnf", "-y", "--refresh", "upgrade"])],
+        (Family::Rhel, Kind::Security) => vec![s(&["dnf", "-y", "--refresh", "upgrade", "--security"])],
+        (Family::Rhel, Kind::Full) => vec![s(&["dnf", "-y", "--refresh", "distro-sync"])],
+        (Family::Arch, Kind::All | Kind::Full) => vec![s(&["pacman", "-Sy", "--needed", "--noconfirm", "archlinux-keyring"]), s(&["pacman", "-Su", "--noconfirm"])],
+        _ => return None,
+    })
+}
+
+/// dpkg's journal holds an install that was cut short: apt refuses to run until `dpkg
+/// --configure -a` finishes it (apt-pkg/deb/debsystem.cc looks for numbered files in
+/// /var/lib/dpkg/updates).
+pub fn dpkg_interrupted() -> bool {
+    std::fs::read_dir("/var/lib/dpkg/updates").map(|d| d.flatten().any(|e| e.file_name().to_str().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))).unwrap_or(false)
+}
+
+/// The plan that finishes an interrupted install: dpkg configures what was unpacked (keeping
+/// changed configuration files), then apt fixes what is still broken.
+pub fn repair_plan() -> crate::engine::Plan {
+    use crate::engine::{Plan, Step};
+    let mut fix = vec!["apt-get"];
+    fix.extend(APT_OPTS);
+    fix.extend(["-f", "install"]);
+    Plan::new("Repair an interrupted package install", "packages")
+        .step(Step::run(&["dpkg", "--force-confdef", "--force-confold", "--configure", "-a"]))
+        .step(Step::run(&fix))
+        .note("dpkg --configure -a finishes configuring the packages that were unpacked; apt-get -f install then fixes broken dependencies. Neither can be rolled back")
+}
+
+/// The plan for an upgrade, without a preview: its steps and the standing notes. `n` is how many
+/// updates are pending, if known.
+pub fn upgrade_plan(f: Family, kind: Kind, n: Option<usize>) -> Result<crate::engine::Plan, String> {
+    use crate::engine::{Plan, Step};
+    let Some(steps) = upgrade_steps(f, kind) else {
+        return Err(match kind {
+            Kind::Security if f == Family::Debian => "security-only upgrades need unattended-upgrades (Packages > Recommended, or apt-get install unattended-upgrades)".into(),
+            Kind::Security => "Arch has full upgrades only: partial upgrades aren't supported there".into(),
+            _ => "no supported package manager".into(),
+        });
+    };
+    let count = n.map(|n| format!(" ({n})")).unwrap_or_default();
+    let title = match kind {
+        Kind::All => format!("Upgrade all packages{count}"),
+        Kind::Security => format!("Install security updates{count}"),
+        Kind::Full => format!("Full upgrade{count}: may remove or replace packages"),
+    };
+    let mut p = Plan::new(title, "packages");
+    if f == Family::Debian && dpkg_interrupted() {
+        p.steps.push(Step::run(&["dpkg", "--force-confdef", "--force-confold", "--configure", "-a"]));
+        p.notes.push("an earlier install was cut short: dpkg --configure -a finishes it first".into());
+    }
+    for a in steps {
+        p.steps.push(Step::Run { argv: a, undo: None });
+    }
+    p.notes.push(match f {
+        Family::Debian => "the package lists are refreshed first, so apt asks the mirror for the versions it has now; changed configuration files are kept".into(),
+        Family::Rhel => "the metadata is refreshed first (--refresh)".into(),
+        _ => "the package databases are refreshed first (-Sy), with the keyring before the rest".into(),
+    });
+    p.notes.push("package upgrades aren't rolled back; services may restart, and a new kernel needs a reboot".into());
+    Ok(p)
+}
+
+/// When the package metadata was last refreshed (seconds since 1970): the newest apt Release
+/// file, or dnf's newest repomd.xml (dnf 4 and dnf5 caches). None where it isn't known (Arch:
+/// checkupdates keeps its own copy).
+pub fn lists_refreshed(f: Family) -> Option<u64> {
+    let newest = |dir: &str, pick: &dyn Fn(&str) -> bool, depth: usize| -> Option<u64> {
+        fn walk(d: &std::path::Path, pick: &dyn Fn(&str) -> bool, depth: usize, best: &mut Option<u64>) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                let Ok(m) = e.metadata() else { continue };
+                if m.is_dir() && depth > 0 {
+                    walk(&p, pick, depth - 1, best);
+                } else if m.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(pick) {
+                    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+                    *best = (*best).max(t);
+                }
+            }
+        }
+        let mut best = None;
+        walk(std::path::Path::new(dir), pick, depth, &mut best);
+        best
+    };
+    match f {
+        Family::Debian => newest("/var/lib/apt/lists", &|n| n.ends_with("InRelease") || n.ends_with("_Release"), 0),
+        Family::Rhel => newest("/var/cache/dnf", &|n| n == "repomd.xml", 3).max(newest("/var/cache/libdnf5", &|n| n == "repomd.xml", 3)).max(newest("/var/cache/yum", &|n| n == "repomd.xml", 4)),
         _ => None,
     }
 }
 
-/// The plan for a full or security-only upgrade; `n` is how many updates are pending, if known.
-pub fn upgrade_plan(f: Family, security: bool, n: Option<usize>) -> Result<crate::engine::Plan, String> {
-    use crate::engine::{owned, Plan, Step};
-    let Some(argv) = upgrade_argv(f, security) else {
-        return Err(if security { "security-only upgrades need unattended-upgrades (Debian/Ubuntu) or dnf (RHEL); Arch supports full upgrades only".into() } else { "no supported package manager".into() });
+/// An upgrade preview's answer when there is nothing to do: not a failure.
+pub fn nothing_to_do(e: &str) -> bool {
+    e.starts_with("everything is up to date") || e.starts_with("no security updates are pending") || e.starts_with("nothing to install now")
+}
+
+/// The plan for an upgrade with what it will do, worked out first (on a background thread):
+/// what is upgraded, installed and removed, and what stays behind and why. `refresh` refreshes
+/// apt's lists first, as root (a dry run reads the cached ones); dnf asks with --refresh.
+/// Err when there is nothing to do ([`nothing_to_do`]) or it can't be worked out.
+pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::engine::Plan, String> {
+    let mut p = upgrade_plan(f, kind, None)?;
+    let root = crate::util::is_root();
+    match f {
+        Family::Debian => {
+            if root && refresh {
+                wait_for_apt(std::time::Duration::from_secs(300))?;
+                let r = run_timeout(&["apt-get", "update"], std::time::Duration::from_secs(600));
+                if !r.ok() {
+                    let all = format!("{}\n{}", r.err, r.out);
+                    let why = all.lines().find(|l| l.starts_with("E: ")).map(sanitize).unwrap_or_else(|| r.reason());
+                    return Err(match failure_hint(&all) {
+                        Some(h) => format!("refreshing the package lists failed: {why} ({h})"),
+                        None => format!("refreshing the package lists failed: {why}"),
+                    });
+                }
+            }
+            // security only: unattended-upgrade picks them; count what the security pocket offers
+            if kind == Kind::Security {
+                let n = parse_apt_upgradable(&run(&["apt", "list", "--upgradable"]).out).iter().filter(|u| u.security).count();
+                if n == 0 {
+                    return Err("no security updates are pending".into());
+                }
+                p.title = format!("{} ({n} packages)", p.title);
+                return Ok(p);
+            }
+            // --with-new-pkgs belongs to upgrade: apt-get refuses it with dist-upgrade, which
+            // installs new packages anyway
+            let argv: &[&str] = if kind == Kind::Full { &["apt-get", "-s", "-o", "Debug::NoLocking=1", "dist-upgrade"] } else { &["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"] };
+            let cmd = argv[argv.len() - 1];
+            let o = run_timeout(argv, std::time::Duration::from_secs(120));
+            if !o.ok() {
+                return Err(format!("apt-get -s {cmd}: {}", o.reason()));
+            }
+            let mut sim = parse_apt_sim(&o.out);
+            split_phased(&mut sim);
+            let holds: Vec<String> = run(&["apt-mark", "showhold"]).out.lines().map(sanitize).collect();
+            let notes = apt_notes(&sim, &holds, kind);
+            if sim.upgrade.len() + sim.new.len() + sim.remove.len() == 0 {
+                let why = notes.iter().skip(1).cloned().collect::<Vec<_>>().join("; ");
+                return Err(if why.is_empty() { "everything is up to date".into() } else { format!("nothing to install now: {why}") });
+            }
+            let at = p.notes.len().saturating_sub(2);
+            for (i, n) in notes.into_iter().enumerate() {
+                p.notes.insert(at + i, n);
+            }
+            p.title = format!("{} ({} packages)", p.title, sim.upgrade.len() + sim.new.len());
+        }
+        Family::Rhel => {
+            let rpm = rpm_manager();
+            let cmd: &[&str] = match kind {
+                Kind::All => &["upgrade"],
+                Kind::Security => &["upgrade", "--security"],
+                Kind::Full => &["distro-sync"],
+            };
+            let mut argv = vec![rpm, "--assumeno"];
+            if rpm == "dnf" && refresh {
+                argv.push("--refresh");
+            }
+            argv.extend(cmd);
+            let o = run_timeout(&argv, std::time::Duration::from_secs(600));
+            let t = parse_dnf_summary(&format!("{}\n{}", o.out, o.err));
+            if t.is_empty() {
+                let all = format!("{}\n{}", o.err, o.out);
+                if all.contains("Nothing to do") || all.contains("No packages marked for update") {
+                    return Err("everything is up to date".into());
+                }
+                let why = all.lines().find(|l| l.starts_with("Error: ") || l.starts_with("error: ") || l.contains("Cannot find a valid baseurl") || l.starts_with("Could not retrieve mirrorlist")).map(sanitize).unwrap_or_else(|| o.reason());
+                return Err(match failure_hint(&all) {
+                    Some(h) => format!("{rpm} couldn't work out the upgrade: {why} ({h})"),
+                    None => format!("{rpm} couldn't work out the upgrade: {why}"),
+                });
+            }
+            let n: usize = t.iter().filter(|(k, _)| matches!(k.as_str(), "upgrade" | "install" | "downgrade" | "reinstall")).map(|(_, n)| n).sum();
+            p.title = format!("{} ({n} packages)", p.title);
+            let at = p.notes.len().saturating_sub(2);
+            p.notes.insert(at, format!("{} will {}", rpm, t.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")));
+            if let Some(r) = t.iter().find(|(k, _)| k == "remove" || k == "downgrade") {
+                p.notes.insert(at, format!("this {}s {} packages: read the list with `{rpm} --assumeno {}` first", r.0, r.1, cmd.join(" ")));
+            }
+        }
+        _ => {
+            let o = run_timeout(&["checkupdates"], std::time::Duration::from_secs(180));
+            if o.code == 2 {
+                return Err("everything is up to date".into());
+            }
+            if o.ok() {
+                let n = o.out.lines().filter(|l| !l.trim().is_empty()).count();
+                p.title = format!("{} ({n} packages)", p.title);
+            } else {
+                // checkupdates needs fakeroot, which pacman-contrib only suggests
+                let why = if o.reason().contains("fakeroot") { "it needs fakeroot (pacman -S fakeroot)".to_string() } else { o.reason() };
+                let at = p.notes.len().saturating_sub(2);
+                p.notes.insert(at, format!("checkupdates couldn't count the updates: {why}"));
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// What an apt simulation means for the person confirming: what is installed and removed, and
+/// why anything stays behind.
+pub fn apt_notes(sim: &AptSim, holds: &[String], kind: Kind) -> Vec<String> {
+    let list = |v: &[String]| {
+        let mut s = v.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+        if v.len() > 12 {
+            s.push_str(&format!(" and {} more", v.len() - 12));
+        }
+        s
     };
-    let count = n.map(|n| format!(" ({n})")).unwrap_or_default();
-    Ok(Plan::new(if security { format!("Install security updates{count}") } else { format!("Upgrade all packages{count}") }, "packages")
-        .step(Step::Run { argv: owned(&argv), undo: None })
-        .note("package upgrades aren't rolled back automatically; services may restart, and a new kernel needs a reboot"))
+    let mut n = Vec::new();
+    if kind != Kind::Security {
+        n.push(format!("upgrades {} packages{}", sim.upgrade.len(), if sim.new.is_empty() { String::new() } else { format!(", installs {} new: {}", sim.new.len(), list(&sim.new.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>())) }));
+    }
+    if !sim.remove.is_empty() {
+        n.push(format!("REMOVES {} packages: {}", sim.remove.len(), list(&sim.remove)));
+    }
+    if !sim.phased.is_empty() {
+        n.push(format!("deferred by Ubuntu's phased rollout, so they install in a few days: {}", list(&sim.phased)));
+    }
+    let held: Vec<String> = sim.kept_back.iter().filter(|k| holds.iter().any(|h| h.split(':').next() == k.split(':').next())).cloned().collect();
+    if !holds.is_empty() {
+        n.push(format!("held (Packages > Installed: h releases): {}", list(holds)));
+    }
+    let other: Vec<String> = sim.kept_back.iter().filter(|k| !held.contains(k)).cloned().collect();
+    if !other.is_empty() {
+        n.push(if kind == Kind::Full {
+            format!("kept back even by a full upgrade (a hold or a conflict): {}", list(&other))
+        } else {
+            if holds.is_empty() {
+                format!("kept back: they need a package removed or replaced; a full upgrade (D) can install them: {}", list(&other))
+            } else {
+                format!("kept back by a hold, or because they need a package removed (a full upgrade (D) installs those): {}", list(&other))
+            }
+        });
+    }
+    n
+}
+
+/// Wait while another package manager runs (apt-daily, unattended-upgrades, an apt in another
+/// shell): `apt-get update` takes the lists lock without waiting, and fails if it is taken.
+pub fn wait_for_apt(limit: std::time::Duration) -> Result<(), String> {
+    let busy = || -> Option<String> {
+        std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+            let pid = e.file_name().to_str()?.parse::<u32>().ok()?;
+            if pid == std::process::id() {
+                return None;
+            }
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+            let comm = comm.trim();
+            matches!(comm, "apt" | "apt-get" | "aptitude" | "dpkg" | "unattended-upgr" | "apt.systemd.dai").then(|| format!("{comm} (pid {pid})"))
+        })
+    };
+    let until = std::time::Instant::now() + limit;
+    while let Some(who) = busy() {
+        if std::time::Instant::now() >= until {
+            return Err(format!("{who} is still running after {} minutes: try again when it has finished", limit.as_secs() / 60));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+/// dnf's and yum's transaction summary: (what, how many). dnf 4 and yum: "Install   4 Packages",
+/// "Upgrade  18 Packages", "Remove", "Downgrade", "Reinstall"; dnf5: " Upgrading:  2 packages",
+/// "Installing:", "Removing:", "Downgrading:", "Replacing:" (old versions of upgraded ones).
+pub fn parse_dnf_summary(out: &str) -> Vec<(String, usize)> {
+    let mut v: Vec<(String, usize)> = Vec::new();
+    let mut on = false;
+    for l in out.lines() {
+        if l.starts_with("Transaction Summary") {
+            on = true;
+            continue;
+        }
+        if !on {
+            continue;
+        }
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.len() < 2 || !(w[w.len() - 1].starts_with("Package") || w[w.len() - 1].starts_with("package")) {
+            continue;
+        }
+        let Ok(n) = w[w.len() - 2].parse::<usize>() else { continue };
+        let k = match w[0].trim_end_matches(':').to_ascii_lowercase().as_str() {
+            "install" | "installing" => "install",
+            "upgrade" | "upgrading" => "upgrade",
+            "remove" | "removing" => "remove",
+            "downgrade" | "downgrading" => "downgrade",
+            "reinstall" | "reinstalling" => "reinstall",
+            _ => continue,
+        };
+        v.push((k.into(), n));
+    }
+    v
 }
 
 /// The plan that refreshes the package metadata, or None where listing updates refreshes it
@@ -365,6 +830,75 @@ pub fn recent_changes(f: Family, n: usize) -> Vec<Change> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fx(n: &str) -> String {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packages").join(n)).unwrap()
+    }
+
+    /// apt-get -s output from the labs: Ubuntu 24.04 with a phased systemd update, Ubuntu 22.04
+    /// with gcc-12-base held, Debian 13.
+    #[test]
+    fn apt_simulations() {
+        let s = parse_apt_sim(&fx("apt-sim-phased.txt"));
+        assert_eq!(s.upgrade.len(), 7);
+        assert_eq!(s.phased, ["libsystemd-shared", "libsystemd0", "libudev1", "systemd", "systemd-dev", "systemd-sysv"]);
+        assert!(s.kept_back.is_empty() && s.remove.is_empty() && s.new.is_empty());
+        assert_eq!(s.upgrade.iter().find(|u| u.0 == "tar").map(|u| (u.1.as_str(), u.2.as_str())), Some(("1.35+dfsg-3ubuntu0.4", "1.35+dfsg-3ubuntu0.5")));
+        let h = parse_apt_sim(&fx("apt-sim-held.txt"));
+        assert_eq!((h.upgrade.len(), h.kept_back.clone()), (14, vec!["gcc-12-base".to_string(), "libgcc-s1".into(), "libstdc++6".into()]));
+        assert_eq!(parse_apt_sim(&fx("apt-sim-trixie.txt")).upgrade.len(), 3);
+        // new packages and removals, as dist-upgrade prints them
+        let d = parse_apt_sim("The following packages will be REMOVED:\n  lab-old\nThe following NEW packages will be installed:\n  lab-new\nRemv lab-old [1.0]\nInst lab-new (1.0 127.0.0.1 [all])\nInst lab-pkg [1.0] (2.0 127.0.0.1 [all])\nConf lab-new (1.0 127.0.0.1 [all])\n");
+        assert_eq!((d.remove, d.new, d.upgrade.len()), (vec!["lab-old".to_string()], vec![("lab-new".to_string(), "1.0".to_string())], 1));
+        // the statuses shown in Updates
+        let mut ups: Vec<Update> = ["gcc-12-base", "libgcc-s1", "tar"].iter().map(|n| Update { name: n.to_string(), ..Update::default() }).collect();
+        mark_apt_status(&mut ups, &h, &["gcc-12-base".to_string()]);
+        assert_eq!(ups.iter().map(|u| u.status.as_str()).collect::<Vec<_>>(), ["held", "kept back (a hold)", ""]);
+        let notes = apt_notes(&h, &["gcc-12-base".to_string()], Kind::All);
+        assert!(notes[0].starts_with("upgrades 14 packages") && notes.iter().any(|n| n.starts_with("held")) && notes.iter().any(|n| n.contains("libgcc-s1") && n.contains("full upgrade (D)")));
+        assert!(apt_notes(&s, &[], Kind::All).iter().any(|n| n.contains("phased rollout") && n.contains("systemd")));
+        // older apt: phasing shows in the candidate's record
+        assert_eq!(parse_phased("Package: lab-phase\nVersion: 2.0\nPhased-Update-Percentage: 0\n\nPackage: tar\nVersion: 1\n\nPackage: x\nPhased-Update-Percentage: 100\n"), ["lab-phase"]);
+    }
+
+    /// dnf 4 (AlmaLinux 8) and dnf5 (Fedora 44) transaction summaries from --assumeno.
+    #[test]
+    fn dnf_summaries() {
+        assert_eq!(parse_dnf_summary(&fx("dnf4-assumeno-upgrade.txt")), [("install".to_string(), 4), ("upgrade".into(), 18)]);
+        assert_eq!(parse_dnf_summary(&fx("dnf5-assumeno-upgrade.txt")), [("upgrade".to_string(), 2)]);
+        assert_eq!(parse_dnf_summary("Transaction Summary\n====\nRemove  1 Package\nDowngrade  2 Packages\n"), [("remove".to_string(), 1), ("downgrade".into(), 2)]);
+        assert!(parse_dnf_summary("Nothing to do.\n").is_empty());
+    }
+
+    /// The failure a server hit (an upgrade from stale lists), and the other common ones.
+    #[test]
+    fn failure_hints() {
+        let field = "E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/j/jq/libjq1_1.6-2.1ubuntu3.2_amd64.deb  404  Not Found [IP: 185.125.190.83 80]";
+        assert!(failure_hint(field).is_some_and(|h| h.contains("out of date")));
+        assert!(failure_hint("E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr)").is_some_and(|h| h.contains("unattended-upgrades")));
+        assert!(failure_hint("E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.").is_some_and(|h| h.contains("pkg repair")));
+        assert!(failure_hint("Could not retrieve mirrorlist http://mirrorlist.centos.org/?release=7&arch=x86_64&repo=os error was\n14: curl#6 - \"Could not resolve host: mirrorlist.centos.org; Unknown error\"").is_some_and(|h| h.contains("vault")), "end of life before DNS");
+        assert!(failure_hint("error: failed retrieving file 'glibc-2.40-1-x86_64.pkg.tar.zst' from mirror : The requested URL returned error: 404").is_some_and(|h| h.contains("mirror")));
+        assert!(failure_hint("E: Unable to locate package nope").is_none());
+    }
+
+    /// Every upgrade starts from fresh metadata; a full upgrade is dist-upgrade or distro-sync.
+    #[test]
+    fn upgrade_commands() {
+        let deb = upgrade_steps(Family::Debian, Kind::All).unwrap();
+        assert_eq!(deb[0], ["apt-get", "update"]);
+        assert!(deb[1].ends_with(&["--with-new-pkgs".to_string(), "upgrade".into()]) && deb[1].contains(&"Dpkg::Options::=--force-confdef".to_string()) && deb[1].contains(&"DPkg::Lock::Timeout=300".to_string()));
+        assert_eq!(upgrade_steps(Family::Debian, Kind::Full).unwrap()[1].last().map(String::as_str), Some("dist-upgrade"));
+        if rpm_manager() == "dnf" {
+            assert_eq!(upgrade_steps(Family::Rhel, Kind::All).unwrap(), [["dnf", "-y", "--refresh", "upgrade"]]);
+            assert_eq!(upgrade_steps(Family::Rhel, Kind::Full).unwrap()[0].last().map(String::as_str), Some("distro-sync"));
+        }
+        let arch = upgrade_steps(Family::Arch, Kind::All).unwrap();
+        assert!(arch[0].contains(&"archlinux-keyring".to_string()) && arch[1] == ["pacman", "-Su", "--noconfirm"]);
+        assert!(upgrade_steps(Family::Arch, Kind::Security).is_none());
+        assert!(upgrade_plan(Family::Arch, Kind::Security, None).unwrap_err().contains("full upgrades only"));
+        assert!(nothing_to_do("everything is up to date") && !nothing_to_do("apt-get -s upgrade: E: x"));
+    }
 
     /// Security advisories as dnf 4 (AlmaLinux 9) and dnf5 (Fedora 41) print them.
     #[test]

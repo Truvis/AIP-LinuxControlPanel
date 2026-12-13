@@ -24,6 +24,7 @@ pub mod keep;
 // A file's permissions, owner, ACL and SELinux context, and the changes that correct them.
 pub mod fileperm;
 pub mod firewall;
+pub mod fwrules;
 pub mod manage;
 /// Software RAID (md arrays, mdadm).
 pub mod mdraid;

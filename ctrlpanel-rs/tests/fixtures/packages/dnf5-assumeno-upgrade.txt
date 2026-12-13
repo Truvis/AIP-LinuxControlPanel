@@ -1,0 +1,17 @@
+Updating and loading repositories:
+Last metadata expiration check: 0:00:01 ago on 2026-12-13 03:17:50.
+Repositories loaded.
+Package              Arch   Version          Repository                            Size
+Upgrading:
+ curl                x86_64 0:8.18.0-17.fc44 updates                          480.1 KiB
+   replacing curl    x86_64 0:8.18.0-16.fc44 85a7bc108b1e4f94a0b9c125fa3f2713 480.0 KiB
+ libcurl             x86_64 0:8.18.0-17.fc44 updates                            1.0 MiB
+   replacing libcurl x86_64 0:8.18.0-16.fc44 85a7bc108b1e4f94a0b9c125fa3f2713   1.0 MiB
+
+Transaction Summary:
+ Upgrading:          2 packages
+ Replacing:          2 packages
+
+Total size of inbound packages is 700 KiB. Need to download 700 KiB.
+After this operation, 40 B extra will be used (install 1 MiB, remove 1 MiB).
+Operation aborted by the user.

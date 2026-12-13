@@ -569,10 +569,21 @@ Refresh the package metadata
 .RB ( "apt\-get update" ,
 .BR "dnf makecache" ).
 .TP
-.BR "pkg upgrade" " [" security ]
-Upgrade every package, or install the security updates only (unattended\-upgrade on
-Debian and Ubuntu, dnf on the RHEL family; Arch upgrades only in full). Upgrades are not rolled
-back.
+.BR "pkg upgrade" " [" security | full ]
+Refresh the package metadata, work out what the upgrade will do and say so, then upgrade every
+package an upgrade can install without removing any (apt\-get \-\-with\-new\-pkgs upgrade, dnf
+upgrade, pacman \-Su after the keyring), or install the security updates only (unattended\-upgrade on
+Debian and Ubuntu, dnf \-\-security on the RHEL family; Arch upgrades only in full), or a
+.B full
+upgrade (apt\-get dist\-upgrade, dnf distro\-sync), which may remove or replace packages and lists
+them first. Changed configuration files are kept; apt waits up to 5 minutes for another package
+manager to finish. Held packages, packages Ubuntu is still phasing in and packages that need a
+removal are named. With \-\-dry\-run the preview reads the cached metadata. Upgrades are not
+rolled back.
+.TP
+.B pkg repair
+Finish an install that was cut short (dpkg's journal is not empty: apt says "dpkg was
+interrupted"): dpkg \-\-configure \-a, then apt\-get \-f install. Debian and Ubuntu.
 .TP
 .BR flatpak " [" list "] [" \-\-json ]
 Flatpak's remotes (with their installation, and whether they are unsigned or disabled), and the
@@ -967,6 +978,14 @@ Connections leaving through \fIIFACE\fP take its address (firewalld: the zone's,
 Turn IPv4 forwarding on or off, live and at boot (/etc/sysctl.d, or /etc/ufw/sysctl.conf
 under ufw).
 .TP
+.BR "fw rules" " [\fIIFACE\fP|" all "] [" \-\-json ]
+Every packet filter rule on the host, whatever made it, organized by interface the way OPNsense
+organizes its rules: without an interface, the rules that name none (and the chains' policies);
+with one, the rules that name it, coming in or going out. Each direction (to this server, passing
+through, from this server) in the order the kernel checks it, a jump's chain right after the
+jump; the same rule for IPv4 and IPv6 once; who made each: ctrlpanel, wg\-quick's PostUp lines,
+the saved rules file, Docker, ufw, firewalld, fail2ban.
+.TP
 .BR "fw bans" " [" \-\-json ]
 The addresses fail2ban has banned, by jail.
 .TP
@@ -1254,7 +1273,8 @@ Programs already running keep what they loaded.
 Security controls, one line each: auditd, AppArmor, SELinux, fail2ban and AIDE, whether each is
 installed and doing its job, its rules in a few words, and whether it starts at boot. In the
 panel: Security \(fc Controls, where Enter on a control that isn't installed offers its
-installation, and on one that is opens its page (AppArmor and SELinux open Access control).
+installation, and on one that is opens its sub-section, nested under Controls in the sidebar
+(auditd, fail2ban, AIDE; AppArmor and SELinux open Access control).
 .TP
 .BI "controls install " TOOL
 Install a control: \fBauditd\fP (and start it), \fBapparmor\fP (the tools that load the
