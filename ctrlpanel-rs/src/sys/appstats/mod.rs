@@ -26,6 +26,12 @@
 //! | BIND | `rndc status` | yes (rndc.key) |
 //! | fail2ban | `fail2ban-client status` | yes |
 //! | Squid | the cache manager's counters and info pages | yes (localhost manager access is Squid's default) |
+//! | PHP-FPM | each pool's status page over FastCGI on the pool's own socket (offered where off) | yes |
+//! | Exim | `exim -bp` | yes |
+//! | Varnish | `varnishstat -j`, `varnishadm backend.list` | yes (/etc/varnish/secret, root only) |
+//! | Samba | `smbstatus -j` (or its tables before 4.16) | yes |
+//! | CUPS | `lpstat -o`, `-p`, `-a` | yes |
+//! | RabbitMQ | `rabbitmqctl list_queues`, `list_connections`, `rabbitmq-diagnostics alarms` | yes (the Erlang cookie, root only) |
 //!
 //! Counters are turned into rates between two reads; a counter that goes down was reset
 //! (a restart, FLUSH STATUS, CONFIG RESETSTAT, `unbound-control stats`) and gives no rate for
@@ -37,8 +43,10 @@
 pub mod db;
 pub mod mail;
 pub mod net;
+pub mod php;
 pub mod prom;
 pub mod proxy;
+pub mod svc;
 pub mod web;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -291,6 +299,12 @@ pub fn read(app: &App, s: &mut Session) -> Sample {
         "unbound" => mail::unbound(s, &mut x),
         "named" => mail::bind(&mut x),
         "fail2ban" => mail::fail2ban(&mut x),
+        "php-fpm" => php::php_fpm(s, &mut x),
+        "exim" => mail::exim(&mut x),
+        "varnish" => proxy::varnish(app, s, &mut x),
+        "samba" => svc::samba(&mut x),
+        "cups" => svc::cups(&mut x),
+        "rabbitmq" => svc::rabbitmq(s, &mut x),
         _ => prom::probe(app, s, &mut x),
     }
     judge(s, &mut x);
@@ -544,6 +558,11 @@ pub fn action_plan(app: &App, act: &str, key: &str, s: &Session) -> Result<crate
         "named" => mail::bind_action(act),
         "fail2ban" => mail::fail2ban_action(act, key),
         "dovecot" => mail::dovecot_action(act, key),
+        "exim" => mail::exim_action(act, key),
+        "varnish" => proxy::varnish_action(app, act, key),
+        "samba" => svc::samba_action(act, key),
+        "cups" => svc::cups_action(act, key),
+        "rabbitmq" => svc::rabbitmq_action(act, key),
         _ => Err(format!("{} has no action {act}", app.title)),
     }
 }
@@ -554,6 +573,7 @@ pub fn offer_plan(app: &App, id: &str, s: &Session) -> Result<crate::engine::Pla
         ("nginx", "status-page") => web::nginx_status_plan(app, s),
         ("apache2" | "httpd", "status-page") => web::apache_status_plan(app),
         ("unbound", "control") => mail::unbound_control_plan(app),
+        ("php-fpm", "status-page") => php::status_plan(app),
         _ => Err(format!("nothing to set up for {} ({id})", app.title)),
     }
 }
@@ -570,6 +590,11 @@ pub fn actions(app_id: &str) -> &'static [(&'static str, &'static str, &'static 
         "named" => &[("flush-cache", "", "empty the cache"), ("reload", "", "reload the configuration and zones")],
         "fail2ban" => &[("unban", "bans", "lift the ban")],
         "dovecot" => &[("kick", "sessions", "disconnect the user's sessions")],
+        "exim" => &[("flush", "", "try to deliver everything queued now"), ("deliver", "queue", "try this message now"), ("freeze", "queue", "freeze the message"), ("thaw", "queue", "thaw a frozen message"), ("delete", "queue", "remove the message (can't be undone)")],
+        "varnish" => &[("sick", "backends", "send the backend nothing (sick)"), ("auto", "backends", "let the backend follow its probe"), ("flush-cache", "", "invalidate everything cached (ban)")],
+        "samba" => &[("kick", "sessions", "disconnect every session from the client's address"), ("close-share", "shares", "close every connection to the share")],
+        "cups" => &[("cancel", "jobs", "cancel the job (can't be undone)"), ("hold", "jobs", "hold the job"), ("release", "jobs", "release a held job"), ("stop", "printers", "stop the printer"), ("start", "printers", "start the printer")],
+        "rabbitmq" => &[("purge", "queues", "delete the queue's ready messages (can't be undone)")],
         _ => &[],
     }
 }

@@ -135,7 +135,7 @@ impl AppView {
                 let added = a.confs.iter().filter(|c| c.origin == Origin::Added).count();
                 l.push(kvw("Configuration", format!("{} files: {changed} changed from what the package shipped, {added} local (not shipped by a package)", a.confs.len()), 16, FG));
                 let p = a.profile();
-                l.push(kvw("Check", p.filter(|p| !p.validate.is_empty()).map(|p| p.validate.join(" ")).unwrap_or_else(|| "none: a change is undone if the service doesn't stay up".into()), 16, FG));
+                l.push(kvw("Check", a.check_argv().map(|v| v.join(" ")).unwrap_or_else(|| "none: a change is undone if the service doesn't stay up".into()), 16, FG));
                 let after = a.after_change();
                 l.push(kvw("After a change", if after.is_empty() { "nothing (not running)".to_string() } else { after.iter().map(|x| x.join(" ")).collect::<Vec<_>>().join(", then ") }, 16, FG));
                 if p.is_some_and(|p| p.keep) {
@@ -225,10 +225,10 @@ impl AppView {
 
     /// Run the profile's configuration check now and show its output.
     fn check_now(&self) -> Act {
-        match self.app.profile().filter(|p| !p.validate.is_empty()) {
+        match self.app.check_argv() {
             None => Act::info(format!("{} has no configuration check command", self.app.title)),
-            Some(p) => {
-                let argv: Vec<&str> = p.validate.to_vec();
+            Some(argv) => {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
                 if !which(argv[0]) {
                     return Act::warn(format!("{} isn't installed or isn't on the PATH", argv[0]));
                 }

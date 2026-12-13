@@ -3,13 +3,15 @@
 // https://truv.is
 // SPDX-License-Identifier: MIT
 
-//! Proxies: HAProxy and Squid.
+//! Proxies and caches: HAProxy, Varnish and Squid.
 //!
 //! | Source | Format | Reference |
 //! |---|---|---|
 //! | HAProxy `show info` | "Key: value": CurrConns, CumConns, CumReq, ConnRate, SessRate, Maxconn | HAProxy management guide 3.2 |
 //! | HAProxy `show stat` | CSV, the header line starting "# pxname,svname,...": read by name. scur/slim, stot, rate, req_rate (frontends), req_tot, hrsp_1xx-5xx, qcur, status, check_status, type (0 frontend, 1 backend, 2 server) | same |
 //! | HAProxy `set server B/S state ready\|drain\|maint` | needs the socket at `level admin` (Debian's default; Fedora's socket has none, which means operator) | same |
+//! | `varnishstat -j` | {"version": 1, "counters": {name: {value, flag, format}}} in 6.5+, counters at the top level before: MAIN.client_req, cache_hit/miss, backend_fail, sess_dropped, threads_limited, thread_queue_len, n_lru_nuked; MGT.child_panic; VBE.<vcl>.<backend>.req/conn/fail | varnishstat(1), varnish-counters(7) |
+//! | `varnishadm backend.list -j` / `backend.set_health NAME sick\|healthy\|auto` / `ban req.url ~ .` | admin_health and probe_message per backend; the name is a glob | varnish-cli(7) |
 //! | Squid cache manager | /squid-internal-mgr/counters ("key = value"), /info (tab-indented lines); localhost may read it (`http_access allow localhost manager`, Squid's default) | wiki.squid-cache.org Features/CacheManager |
 //!
 //! Insights follow Zabbix's HAProxy template: a server DOWN, a queue over 10, a frontend over
@@ -188,6 +190,194 @@ pub fn haproxy_action(act: &str, key: &str, s: &Session) -> Result<Plan, String>
     Ok(p)
 }
 
+// ------------------------------------------------------------------------------- Varnish
+
+/// `varnishstat -j`: name -> value. Varnish 6.5 and later nest the counters under "counters"
+/// next to "version"; older ones put them at the top level next to "timestamp".
+pub fn parse_varnishstat(t: &str) -> BTreeMap<String, f64> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else { return BTreeMap::new() };
+    let c = v.get("counters").unwrap_or(&v);
+    c.as_object().map(|m| m.iter().filter_map(|(k, x)| Some((k.clone(), x.get("value")?.as_f64()?))).collect()).unwrap_or_default()
+}
+
+/// One backend from `varnishadm backend.list -j`: name, admin state, probe result.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VBackend {
+    pub name: String,
+    /// "probe" (follows its probe), "healthy" or "sick" (set by hand; without a probe "auto"
+    /// shows as healthy too).
+    pub admin: String,
+    /// The probe's good/total and verdict: "0/0 healthy" without a probe.
+    pub probe: String,
+    pub healthy: bool,
+}
+
+/// `backend.list -j`: [version, [argv], time, {name: {admin_health, probe_message: [good,
+/// total, "healthy"|"sick"]}}]. Varnish without JSON for it: the text table (name, admin,
+/// then the rest).
+pub fn parse_backends(t: &str) -> Vec<VBackend> {
+    if let Ok(serde_json::Value::Array(a)) = serde_json::from_str::<serde_json::Value>(t)
+        && let Some(m) = a.get(3).and_then(|m| m.as_object())
+    {
+        return m
+            .iter()
+            .map(|(name, b)| {
+                let pm = b.get("probe_message").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+                let verdict = pm.get(2).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let probe = match (pm.first().and_then(|x| x.as_u64()), pm.get(1).and_then(|x| x.as_u64())) {
+                    (Some(g), Some(n)) => format!("{g}/{n} {verdict}"),
+                    _ => verdict.clone(),
+                };
+                let admin = b.get("admin_health").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let healthy = admin == "healthy" || (admin != "sick" && verdict != "sick");
+                VBackend { name: name.clone(), admin, probe, healthy }
+            })
+            .collect();
+    }
+    t.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 3).then(|| {
+                let rest = f[2..].join(" ");
+                let healthy = f[1] != "sick" && !rest.to_lowercase().contains("sick");
+                VBackend { name: f[0].to_string(), admin: f[1].to_lowercase(), probe: rest, healthy }
+            })
+        })
+        .collect()
+}
+
+/// The instance name varnishd was started with (`-n NAME`), if any: varnishstat and varnishadm
+/// need it to find a named instance.
+pub fn instance(app: &crate::sys::apps::App) -> Option<String> {
+    app.units.iter().find_map(|u| {
+        let w: Vec<&str> = u.argv.split_whitespace().collect();
+        w.iter().position(|a| *a == "-n").and_then(|i| w.get(i + 1)).map(|n| n.to_string())
+    })
+}
+
+/// varnishstat or varnishadm with the instance's -n first.
+fn vcmd<'a>(bin: &'a str, n: &'a Option<String>, rest: &[&'a str]) -> Vec<&'a str> {
+    let mut v = vec![bin];
+    if let Some(n) = n {
+        v.extend(["-n", n.as_str()]);
+    }
+    v.extend(rest);
+    v
+}
+
+pub fn varnish(app: &crate::sys::apps::App, s: &mut Session, x: &mut Sample) {
+    let n = instance(app);
+    let o = crate::util::run(&vcmd("varnishstat", &n, &["-j"]));
+    let c = parse_varnishstat(&o.out);
+    if c.is_empty() {
+        return x.errors.push(format!("varnishstat -j: {}", o.err.lines().next().unwrap_or("no counters (is varnishd running? a named instance needs -n)")));
+    }
+    let g = |k: &str| c.get(k).copied().unwrap_or(0.0);
+    for k in ["MAIN.client_req", "MAIN.cache_hit", "MAIN.cache_miss", "MAIN.cache_hitpass", "MAIN.backend_conn", "MAIN.backend_fail", "MAIN.sess_dropped", "MAIN.sess_fail", "MAIN.threads_limited", "MAIN.n_lru_nuked", "MGT.child_panic", "MGT.child_died"] {
+        x.counter(k, g(k));
+    }
+    let r = s.rate("MAIN.client_req", g("MAIN.client_req"), x.at);
+    x.signal("requests", "Requests", r.unwrap_or(0.0), super::per_s(r));
+    // the hit ratio over the last interval, or since start on the first read
+    let (h, m) = match (s.delta("MAIN.cache_hit", g("MAIN.cache_hit")), s.delta("MAIN.cache_miss", g("MAIN.cache_miss"))) {
+        (Some(h), Some(m)) => (h, m),
+        _ => (g("MAIN.cache_hit"), g("MAIN.cache_miss")),
+    };
+    if h + m > 0.0 {
+        let ratio = h * 100.0 / (h + m);
+        x.signal("hits", "Cache hits", ratio, format!("{ratio:.1}% of lookups"));
+        if h + m >= 100.0 {
+            x.checks.push(Check::new("hit_ratio", ratio, format!("{ratio:.1}% of cache lookups hit"), "warn under 70% (clears at 75%), critical under 60% (clears at 65%), over at least 100 lookups: Checkmk's varnish_ratios", "Most requests go to the backend: cookies, Vary or Cache-Control: private/no-cache on responses usually stop caching (varnishlog shows why per request). Some sites can't cache much, and then a low ratio is normal.").warn(70.0, 75.0).crit(60.0, 65.0).lower());
+        }
+    }
+    let objects = g("MAIN.n_object");
+    x.gauge("objects", objects);
+    let used = g("SMA.s0.g_bytes");
+    let free = g("SMA.s0.g_space");
+    x.signal("objects", "Objects", objects, if used + free > 0.0 { format!("{objects:.0} cached, {} of {} memory", crate::util::fmt_bytes(used as u64), crate::util::fmt_bytes((used + free) as u64)) } else { format!("{objects:.0} cached") });
+    x.signal("threads", "Threads", g("MAIN.threads"), format!("{:.0} worker threads, {:.0} requests waiting", g("MAIN.threads"), g("MAIN.thread_queue_len")));
+    // backend connections that worked, of all tried, since the last read
+    if let (Some(ok), Some(bad)) = (s.delta("MAIN.backend_conn", g("MAIN.backend_conn")), s.delta("MAIN.backend_fail", g("MAIN.backend_fail")))
+        && ok + bad >= 10.0
+    {
+        let pct = ok * 100.0 / (ok + bad);
+        x.checks.push(Check::new("backend_ok", pct, format!("{pct:.0}% of backend connections worked ({bad:.0} failed) since the last read"), "warn under 70% (clears at 80%), critical under 60% (clears at 70%), over at least 10 attempts: Checkmk's varnish_ratios backend success ratio", "Varnish couldn't connect to a backend: it is down, refusing or at max_connections. The backends list shows which.").warn(70.0, 80.0).crit(60.0, 70.0).lower());
+    }
+    if let Some(d) = s.delta("MAIN.sess_dropped", g("MAIN.sess_dropped")) {
+        x.checks.push(Check::new("dropped", d, format!("{d:.0} client connections dropped since the last read"), "any: no threads were free and the queue was full (thread_queue_limit)", "Raise thread_pool_max, or find what keeps workers busy (slow backends).").warn(1.0, 1.0).crit(10.0, 1.0));
+    }
+    if let Some(d) = s.delta("MAIN.threads_limited", g("MAIN.threads_limited")) {
+        x.checks.push(Check::new("threads_limited", d, format!("Varnish wanted more threads {d:.0} times since the last read"), "any: thread_pool_max was reached", "Requests wait for a free worker thread (thread_queue_len shows how many).").warn(1.0, 1.0));
+    }
+    if let Some(d) = s.delta("MAIN.n_lru_nuked", g("MAIN.n_lru_nuked")) {
+        x.signal("nuked", "Evicted", d, format!("{d:.0} objects pushed out for space since the last read"));
+    }
+    if let Some(d) = s.delta("MGT.child_panic", g("MGT.child_panic")).filter(|d| *d > 0.0) {
+        x.checks.push(Check::new("panic", d, format!("the cache process panicked {d:.0} times since the last read"), "any: a panic restarts the cache process and empties the cache", "varnishadm panic.show prints the last panic.").crit(1.0, 1.0));
+    }
+    // the backends and their counters (VBE.<vcl>.<backend>.req, .fail)
+    let b = crate::util::run(&vcmd("varnishadm", &n, &["backend.list", "-j"]));
+    let mut bs = parse_backends(&b.out);
+    if bs.is_empty() {
+        bs = parse_backends(&crate::util::run(&vcmd("varnishadm", &n, &["backend.list"])).out);
+    }
+    let sick = bs.iter().filter(|b| !b.healthy).count() as f64;
+    let rows = bs
+        .iter()
+        .map(|vb| {
+            let k = |n: &str| c.get(&format!("VBE.{}.{n}", vb.name)).copied();
+            let mut r = row(vb.name.clone(), vec![vb.name.clone(), vb.admin.clone(), vb.probe.clone(), k("conn").map_or("-".into(), |v| format!("{v:.0}")), k("req").map_or("-".into(), super::short), k("fail").map_or("-".into(), |v| format!("{v:.0}"))]);
+            r.level = if vb.healthy { Level::Ok } else { Level::Warn };
+            r
+        })
+        .collect();
+    if !bs.is_empty() {
+        x.checks.push(Check::new("sick", sick, format!("{sick:.0} of {} backends sick", bs.len()), "any: Datadog's varnish.backend_healthy check is critical for a sick backend", "Varnish sends nothing to a sick backend; with all of them sick it serves only what it has cached (or errors). u lets a backend follow its probe again.").warn(1.0, 1.0).crit(bs.len() as f64, bs.len() as f64));
+        x.list("backends", "Backends", &["BACKEND", "ADMIN", "PROBE", "CONNS", "REQUESTS", "FAILED"], rows);
+    } else if b.code != 0 {
+        x.errors.push(format!("varnishadm backend.list: {}", b.err.lines().next().unwrap_or("failed (it reads /etc/varnish/secret)")));
+    }
+    x.sources.push("varnishstat -j; varnishadm backend.list".into());
+}
+
+/// A backend name as backend.list shows it (vcl.backend). set_health takes a glob, so `*`, `?`,
+/// `[` would reach more than one backend: names with them are refused.
+fn backend_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 128 && !n.starts_with('-') && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+pub fn varnish_action(app: &crate::sys::apps::App, act: &str, key: &str) -> Result<Plan, String> {
+    let n = instance(app);
+    if act == "flush-cache" {
+        let mut p = Plan::new("Invalidate everything Varnish has cached", "app:varnish").step(Step::run(&vcmd("varnishadm", &n, &["ban", "req.url", "~", "."])));
+        p.notes.push("one-way: every object is banned (varnishadm ban req.url ~ .), so each is fetched from the backends again on its next request; expect a burst of backend traffic".into());
+        return Ok(p);
+    }
+    if !matches!(act, "sick" | "auto") {
+        return Err(format!("Varnish backends can be set sick or back to auto, or the cache emptied, not {}", crate::util::sanitize(act)));
+    }
+    if !backend_name(key) {
+        return Err(format!("{} isn't a backend name", crate::util::sanitize(key)));
+    }
+    // its state now, for the rollback: probe -> auto, healthy and sick as they are
+    let bs = parse_backends(&crate::util::run(&vcmd("varnishadm", &n, &["backend.list", "-j"])).out);
+    let now = bs.iter().find(|b| b.name == key).ok_or_else(|| format!("Varnish has no backend {key}"))?;
+    let back = match now.admin.as_str() {
+        "sick" => "sick",
+        "healthy" => "healthy",
+        _ => "auto",
+    };
+    if (act == "sick" && back == "sick") || (act == "auto" && back == "auto") {
+        return Err(format!("{key} is {} already", now.admin));
+    }
+    let what = if act == "sick" { "Take Varnish backend {key} out (sick)" } else { "Let Varnish backend {key} follow its probe (auto)" }.replace("{key}", key);
+    let mut p = Plan::new(what, "app:varnish").step(Step::run_undo(&vcmd("varnishadm", &n, &["backend.set_health", key, act]), &vcmd("varnishadm", &n, &["backend.set_health", key, back])));
+    p.notes.push(if act == "sick" { "Varnish sends it no new requests; what is cached is still served".into() } else { "with a probe, its health follows the probe; without one it counts as healthy".to_string() });
+    p.notes.push(format!("until the VCL is reloaded or Varnish restarts; a rollback sets it {back} again"));
+    Ok(p)
+}
+
 // ------------------------------------------------------------------------------- Squid
 
 /// "key = value" lines of the counters page.
@@ -246,6 +436,24 @@ mod tests {
 
     fn fx(n: &str) -> String {
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/appstats").join(n)).unwrap()
+    }
+
+    /// Varnish 7.1's counters (nested under "counters") and the older shape (top level, next to
+    /// "timestamp"); backend.list -j and its text table.
+    #[test]
+    fn varnish_counters_and_backends() {
+        let c = parse_varnishstat(&fx("varnishstat.json"));
+        assert!(c.len() > 300);
+        assert!(c["MAIN.client_req"] >= c["MAIN.cache_hit"] && c.contains_key("VBE.boot.default.req") && c.contains_key("MGT.child_panic"));
+        let old = parse_varnishstat(r#"{"timestamp": "2020-01-01T00:00:00", "MAIN.client_req": {"description": "Good client requests received", "flag": "c", "format": "i", "value": 42}}"#);
+        assert_eq!(old.get("MAIN.client_req"), Some(&42.0));
+        assert!(!old.contains_key("timestamp"));
+        let b = parse_backends(&fx("varnish-backends.json"));
+        assert_eq!(b, vec![VBackend { name: "boot.default".into(), admin: "healthy".into(), probe: "0/0 healthy".into(), healthy: true }]);
+        let t = parse_backends("Backend name   Admin      Probe    Health     Last change\nboot.web1   sick     0/0      healthy    Sun, 13 Dec 2026 02:43:02 GMT\nboot.web2   probe    2/5      sick    Sun, 13 Dec 2026 02:43:02 GMT\n");
+        assert_eq!((t[0].admin.as_str(), t[0].healthy, t[1].healthy), ("sick", false, false));
+        assert!(!backend_name("boot.*") && !backend_name("boot.web1 sick") && backend_name("boot.web-1_a"));
+        assert_eq!(vcmd("varnishadm", &Some("web".into()), &["backend.list"]), ["varnishadm", "-n", "web", "backend.list"]);
     }
 
     /// HAProxy 2.8's real output (the lab: two servers behind one frontend).

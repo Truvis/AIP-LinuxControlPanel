@@ -22,16 +22,22 @@ use crate::sys::apps::App;
 use crate::ui::*;
 
 /// The keys for each app's actions: (key, action).
-fn keys(app_id: &str) -> &'static [(char, &'static str)] {
+fn keys(app_id: &str) -> &'static [(&'static str, &'static str)] {
     match app_id {
-        // j, k, g and G move in the table; the harsher action of a pair is the capital
-        "mariadb" => &[('x', "kill-query"), ('X', "kill")],
-        "postgresql" => &[('x', "cancel"), ('X', "terminate")],
-        "haproxy" => &[('d', "drain"), ('m', "maint"), ('u', "ready")],
-        "postfix" => &[('f', "flush"), ('n', "deliver"), ('h', "hold"), ('H', "release"), ('X', "delete")],
-        "unbound" | "named" => &[('F', "flush-cache")],
-        "fail2ban" => &[('u', "unban")],
-        "dovecot" => &[('X', "kick")],
+        // j, k, g and G move in the table, l and L change lists, s sets up, p logs in; the
+        // harsher action of a pair is the capital, and one-way ones are X
+        "mariadb" => &[("x", "kill-query"), ("X", "kill")],
+        "postgresql" => &[("x", "cancel"), ("X", "terminate")],
+        "haproxy" => &[("d", "drain"), ("m", "maint"), ("u", "ready")],
+        "postfix" => &[("f", "flush"), ("n", "deliver"), ("h", "hold"), ("H", "release"), ("X", "delete")],
+        "exim" => &[("f", "flush"), ("n", "deliver"), ("h", "freeze"), ("H", "thaw"), ("X", "delete")],
+        "unbound" | "named" => &[("F", "flush-cache")],
+        "fail2ban" => &[("u", "unban")],
+        "dovecot" => &[("X", "kick")],
+        "varnish" => &[("m", "sick"), ("u", "auto"), ("F", "flush-cache")],
+        "samba" => &[("X", "kick"), ("C", "close-share")],
+        "cups" => &[("h", "hold"), ("H", "release"), ("X", "cancel"), ("d", "stop"), ("u", "start")],
+        "rabbitmq" => &[("X", "purge")],
         _ => &[],
     }
 }
@@ -246,11 +252,19 @@ impl Activity {
             _ => {}
         }
         let KeyCode::Char(c) = k.code else { return Act::None };
-        let Some((_, act)) = keys(&app.id).iter().find(|(kc, _)| *kc == c) else { return Act::None };
-        // actions on a row need one selected (flush and flush-cache don't)
-        let needs_row = appstats::actions(&app.id).iter().any(|(a, l, _)| a == act && !l.is_empty());
+        let Some((_, act)) = keys(&app.id).iter().find(|(kc, _)| kc.chars().eq([c])) else { return Act::None };
+        // actions on a row need one selected, in the list they act on (flush and flush-cache
+        // need none)
+        let list = appstats::actions(&app.id).iter().find(|(a, _, _)| a == act).map_or("", |(_, l, _)| *l);
+        if !list.is_empty() {
+            let shown = self.lists().get(self.list).map(|l| (l.id.clone(), l.title.clone()));
+            if shown.as_ref().is_none_or(|(id, _)| id != list) {
+                let title = self.sample.as_ref().and_then(|x| x.lists.iter().find(|l| l.id == list)).map_or(list.to_string(), |l| l.title.clone());
+                return Act::info(format!("{act} works on {title}: l switches lists"));
+            }
+        }
         let key = self.table.selected().map(|r| r.key.clone()).unwrap_or_default();
-        if needs_row && key.is_empty() {
+        if !list.is_empty() && key.is_empty() {
             return Act::info("select a row first");
         }
         let empty = Session::default();
@@ -281,20 +295,7 @@ impl Activity {
         let mut v: Vec<(&'static str, &'static str)> = vec![("l", "next list"), ("Enter", "row")];
         for (k, a) in keys(app_id) {
             let what = appstats::actions(app_id).iter().find(|(n, _, _)| n == a).map_or(*a, |(_, _, w)| *w);
-            let key: &'static str = match k {
-                'x' => "x",
-                'X' => "X",
-                'd' => "d",
-                'm' => "m",
-                'u' => "u",
-                'f' => "f",
-                'n' => "n",
-                'h' => "h",
-                'H' => "H",
-                'F' => "F",
-                _ => "?",
-            };
-            v.push((key, what));
+            v.push((k, what));
         }
         if self.sample.as_ref().is_some_and(|x| x.offers.iter().any(|o| o.id != "login")) {
             v.push(("s", "set up what is offered"));

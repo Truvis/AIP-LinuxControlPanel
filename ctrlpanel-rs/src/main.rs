@@ -1446,7 +1446,7 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     s => paint(&format!("{s:<9}"), "2"),
                 };
                 let changed = a.confs.iter().filter(|c| c.changed == Some(true)).count();
-                let check = a.profile().filter(|p| !p.validate.is_empty()).map(|p| p.validate.join(" ")).unwrap_or_else(|| "-".into());
+                let check = a.check_argv().map(|v| v.join(" ")).unwrap_or_else(|| "-".into());
                 println!("{:<20} {:<26} {}  {} {}  {} files ({changed} changed)  check: {check}", paint(&a.id, "36"), a.title, state, a.package, a.version, a.confs.len());
             }
             ExitCode::SUCCESS
@@ -1526,13 +1526,13 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 Ok(a) => a,
                 Err(e) => return fail(e),
             };
-            let Some(p) = a.profile().filter(|p| !p.validate.is_empty()) else { return fail(format!("{} has no configuration check command", a.title)) };
+            let Some(argv) = a.check_argv() else { return fail(format!("{} has no configuration check command", a.title)) };
             // Some checks need runtime state to exist first (sshd -t needs /run/sshd).
             sys::apps::prepare(&a);
-            let r = util::run(p.validate);
+            let r = util::run(&argv.iter().map(String::as_str).collect::<Vec<_>>());
             print!("{}", r.out);
             eprint!("{}", r.err);
-            println!("{}: {}", p.validate.join(" "), if r.ok() { "OK" } else { "FAILED" });
+            println!("{}: {}", argv.join(" "), if r.ok() { "OK" } else { "FAILED" });
             if r.ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         Some("reload") => {

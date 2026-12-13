@@ -232,9 +232,120 @@ impl Redis {
     }
 }
 
+/// A FastCGI request's name-value pairs, each length in one byte under 128, else four with the
+/// high bit set (the FastCGI 1.0 specification, 3.4).
+fn fcgi_pairs(params: &[(&str, &str)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    let len = |b: &mut Vec<u8>, n: usize| {
+        if n < 128 {
+            b.push(n as u8);
+        } else {
+            b.extend_from_slice(&((n as u32) | 0x8000_0000).to_be_bytes());
+        }
+    };
+    for (k, v) in params {
+        len(&mut b, k.len());
+        len(&mut b, v.len());
+        b.extend_from_slice(k.as_bytes());
+        b.extend_from_slice(v.as_bytes());
+    }
+    b
+}
+
+/// One FastCGI record: version 1, type, request id 1, the content, no padding.
+fn fcgi_record(kind: u8, content: &[u8]) -> Vec<u8> {
+    let mut r = vec![1, kind, 0, 1, (content.len() >> 8) as u8, content.len() as u8, 0, 0];
+    r.extend_from_slice(content);
+    r
+}
+
+/// A FastCGI request to a responder (PHP-FPM's pool socket: a unix path or "host:port"): the
+/// response's body, after the CGI headers. What `cgi-fcgi -bind -connect` does, without it.
+pub fn fastcgi(target: &str, params: &[(&str, &str)]) -> Result<String, String> {
+    let mut req = fcgi_record(1, &[0, 1, 0, 0, 0, 0, 0, 0]); // BEGIN_REQUEST, role RESPONDER, keep-conn off
+    let pairs = fcgi_pairs(params);
+    if pairs.len() > 65535 {
+        return Err("parameters too long".into());
+    }
+    req.extend(fcgi_record(4, &pairs));
+    req.extend(fcgi_record(4, &[])); // the end of PARAMS
+    req.extend(fcgi_record(5, &[])); // an empty STDIN
+    let mut c = if target.starts_with('/') {
+        let s = UnixStream::connect(target).map_err(|e| format!("{target}: {e}"))?;
+        s.set_read_timeout(Some(TIMEOUT)).ok();
+        s.set_write_timeout(Some(TIMEOUT)).ok();
+        Conn::Unix(s)
+    } else {
+        Conn::Tcp(tcp(target)?)
+    };
+    c.write_all(&req).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    loop {
+        let mut h = [0u8; 8];
+        if c.read_exact(&mut h).is_err() {
+            break;
+        }
+        let len = u16::from_be_bytes([h[4], h[5]]) as usize + h[6] as usize;
+        let mut body = vec![0u8; len];
+        c.read_exact(&mut body).map_err(|e| format!("{target}: {e}"))?;
+        body.truncate(u16::from_be_bytes([h[4], h[5]]) as usize);
+        match h[1] {
+            6 => out.extend_from_slice(&body), // STDOUT
+            7 => err.extend_from_slice(&body), // STDERR
+            3 => break,                        // END_REQUEST
+            _ => {}
+        }
+        if out.len() as u64 > CAP {
+            return Err("reply too large".into());
+        }
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if text.is_empty() && !err.is_empty() {
+        return Err(String::from_utf8_lossy(&err).trim().to_string());
+    }
+    // CGI headers, a blank line, the body
+    let (head, body) = text.split_once("\r\n\r\n").or_else(|| text.split_once("\n\n")).unwrap_or(("", text.as_str()));
+    if let Some(st) = head.lines().find_map(|l| l.strip_prefix("Status: "))
+        && !st.starts_with('2')
+    {
+        return Err(format!("{target}: {st}"));
+    }
+    Ok(body.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FastCGI: a long value's length takes four bytes; a real exchange with a responder thread
+    /// that answers with headers and a body.
+    #[test]
+    fn fastcgi_exchange() {
+        let long = "x".repeat(200);
+        let p = fcgi_pairs(&[("A", "b"), ("Q", &long)]);
+        assert_eq!(&p[..4], &[1, 1, b'A', b'b']);
+        assert_eq!(&p[4..9], &[1, 0x80, 0, 0, 200]);
+        let d = std::env::temp_dir().join(format!("cp-fcgi-{}", std::process::id()));
+        let _ = std::fs::remove_file(&d);
+        let l = std::os::unix::net::UnixListener::bind(&d).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // read until the empty STDIN record
+            let mut got = Vec::new();
+            let mut b = [0u8; 4096];
+            while !got.windows(8).any(|w| w == [1, 5, 0, 1, 0, 0, 0, 0]) {
+                let n = s.read(&mut b).unwrap();
+                got.extend_from_slice(&b[..n]);
+            }
+            let body = b"Content-type: application/json\r\n\r\n{\"pool\":\"www\"}";
+            s.write_all(&fcgi_record(6, body)).unwrap();
+            s.write_all(&fcgi_record(3, &[0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
+        });
+        let r = fastcgi(&d.to_string_lossy(), &[("SCRIPT_NAME", "/status"), ("QUERY_STRING", "json")]).unwrap();
+        assert_eq!(r, "{\"pool\":\"www\"}");
+        let _ = std::fs::remove_file(&d);
+    }
 
     #[test]
     fn resp_and_chunks() {

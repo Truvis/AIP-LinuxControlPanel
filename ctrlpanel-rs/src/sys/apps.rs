@@ -97,7 +97,7 @@ impl Profile {
 /// app's names, so the order would matter if names overlapped; none do (no name is listed
 /// twice). Checks that name a file (haproxy, caddy, lighttpd, promtool) test the packaged
 /// default path: a unit started with another file gets the default checked, not its own.
-pub static PROFILES: [Profile; 28] = [
+pub static PROFILES: [Profile; 33] = [
     p("nginx", "nginx", &["nginx", "nginx-core", "nginx-full", "nginx-light", "nginx-extras", "nginx-mainline"], &["/etc/nginx"])
         .check(&["nginx", "-t"])
         .dump(&[("nginx -T", &["nginx", "-T"])])
@@ -162,6 +162,25 @@ pub static PROFILES: [Profile; 28] = [
     p("postgresql", "PostgreSQL", &["postgresql", "postgresql-common", "postgresql-server"], &["/etc/postgresql"]).doc("pg_ctl(1): reload rereads postgresql.conf and pg_hba.conf"),
     p("redis", "Redis", &["redis-server", "redis", "valkey"], &["/etc/redis", "/etc/redis.conf", "/etc/valkey"]).restart(),
     p("memcached", "Memcached", &["memcached"], &["/etc/memcached.conf", "/etc/sysconfig/memcached"]).restart(),
+    // Debian: package and unit php8.2-fpm, program php-fpm8.2; RHEL: php-fpm throughout
+    p(
+        "php-fpm",
+        "PHP-FPM",
+        &[
+            "php-fpm", "php7.4-fpm", "php8.0-fpm", "php8.1-fpm", "php8.2-fpm", "php8.3-fpm", "php8.4-fpm", "php8.5-fpm", "php-fpm7.4", "php-fpm8.0", "php-fpm8.1", "php-fpm8.2", "php-fpm8.3", "php-fpm8.4", "php-fpm8.5",
+        ],
+        &["/etc/php-fpm.conf", "/etc/php-fpm.d", "/etc/php/7.4/fpm", "/etc/php/8.0/fpm", "/etc/php/8.1/fpm", "/etc/php/8.2/fpm", "/etc/php/8.3/fpm", "/etc/php/8.4/fpm", "/etc/php/8.5/fpm"],
+    )
+    .check(&["{exec}", "-t"])
+    .doc("php-fpm(8): -t tests the configuration; {exec} is the service's own program (php-fpm8.2)"),
+    p("exim", "Exim", &["exim4", "exim4-daemon-light", "exim4-daemon-heavy", "exim4-base", "exim"], &["/etc/exim4", "/etc/exim", "/etc/exim.conf"])
+        .check(&["{exec}", "-bV"])
+        .doc("exim(8): -bV reads the configuration, reports errors and prints the version; Debian builds it from update-exim4.conf.conf (update-exim4.conf)"),
+    p("varnish", "Varnish Cache", &["varnish", "varnishd"], &["/etc/varnish", "/etc/default/varnish"])
+        .check(&["varnishd", "-C", "-f", "/etc/varnish/default.vcl"])
+        .doc("varnishd(1): -C compiles the VCL and prints the C code, failing on errors"),
+    p("rabbitmq", "RabbitMQ", &["rabbitmq-server"], &["/etc/rabbitmq"]).restart().doc("rabbitmq.conf: read at start; rabbitmqctl(8)"),
+    p("cups", "CUPS print server", &["cups", "cups-daemon", "cupsd"], &["/etc/cups"]).check(&["cupsd", "-t"]).doc("cupsd(8): -t tests the configuration files"),
     p("cron", "cron", &["cron", "cronie"], &["/etc/crontab", "/etc/cron.d"]).doc("cron rereads its files every minute"),
     p("nfs", "NFS server", &["nfs-kernel-server", "nfs-utils", "nfs-server"], &["/etc/exports", "/etc/exports.d", "/etc/nfs.conf"]),
     p("unattended-upgrades", "Unattended upgrades", &["unattended-upgrades"], &["/etc/apt/apt.conf.d/50unattended-upgrades", "/etc/apt/apt.conf.d/20auto-upgrades"])
@@ -318,6 +337,23 @@ impl App {
     /// The matching profile, if any.
     pub fn profile(&self) -> Option<&'static Profile> {
         self.profile.and_then(profile)
+    }
+
+    /// The command that checks its configuration. `{exec}` (a program whose name carries the
+    /// version, like php-fpm8.2, or differs by distribution, like exim4 and exim) is the
+    /// service's program: its ExecStart, else what its main process runs, else the first of the
+    /// profile's names on the PATH. None when there is no check, or no program was found.
+    pub fn check_argv(&self) -> Option<Vec<String>> {
+        let p = self.profile().filter(|p| !p.validate.is_empty())?;
+        let exec = || -> Option<String> {
+            // never an init script: a SysV wrapper (/etc/init.d/exim4 start) given -bV would run
+            // its own command
+            let prog = |e: &str| !e.is_empty() && !e.starts_with("/etc/");
+            self.units.iter().map(|u| u.exec.clone()).find(|e| prog(e))
+                .or_else(|| self.units.iter().filter(|u| u.main_pid > 0).filter_map(|u| std::fs::read_link(format!("/proc/{}/exe", u.main_pid)).ok()).map(|e| e.to_string_lossy().trim_end_matches(" (deleted)").to_string()).find(|e| prog(e)))
+                .or_else(|| p.names.iter().find(|n| crate::util::which(n)).map(|n| n.to_string()))
+        };
+        p.validate.iter().map(|a| if *a == "{exec}" { exec() } else { Some(a.to_string()) }).collect()
     }
 
     /// At least one of its services is up.
@@ -1039,10 +1075,10 @@ fn finish(app: &App, plan: &mut Plan) {
         plan.steps.push(Step::Mkdir { path: "/run/sshd".into(), mode: 0o755 });
     }
     // the check is the last step: if it fails, the write is undone and nothing reloads
-    match app.profile() {
-        Some(p) if !p.validate.is_empty() => {
-            plan.steps.push(Step::Check { argv: p.validate.iter().map(|s| s.to_string()).collect() });
-            plan.notes.push(format!("{} checks the configuration first; if it fails, nothing is reloaded and the change is undone", p.validate.join(" ")));
+    match app.check_argv() {
+        Some(argv) => {
+            plan.notes.push(format!("{} checks the configuration first; if it fails, nothing is reloaded and the change is undone", argv.join(" ")));
+            plan.steps.push(Step::Check { argv });
         }
         _ => plan.notes.push(format!("{} has no configuration check, so a mistake shows only when it reloads: if it doesn't stay up, the change is undone", app.title)),
     }
@@ -1253,9 +1289,9 @@ pub fn service_plan(app: &App, verb: &str) -> Plan {
     // check the configuration first: reloading or restarting on a broken file can take the
     // service down
     if (verb == "reload" || verb == "restart")
-        && let Some(p) = app.profile().filter(|p| !p.validate.is_empty())
+        && let Some(argv) = app.check_argv()
     {
-        plan.steps.insert(0, Step::Check { argv: p.validate.iter().map(|s| s.to_string()).collect() });
+        plan.steps.insert(0, Step::Check { argv });
     }
     plan
 }
