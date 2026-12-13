@@ -235,6 +235,12 @@ fn rule_detail(r: &SampleRule) -> Vec<Line<'static>> {
     if !r.key.is_empty() {
         l.push(kv("Key", format!("{}   (ausearch -k {} -i shows what it recorded)", r.key, r.key), FG));
     }
+    if !r.sources().is_empty() {
+        l.push(kv("Sources", crate::util::sanitize(&r.sources()), MUTED));
+    }
+    if !r.test().is_empty() {
+        l.push(kv("Try it", crate::util::sanitize(&r.test()), MUTED));
+    }
     l.push(Line::from(""));
     l.push(heading("The rule"));
     l.push(Line::from(Span::styled(format!("  {}", crate::util::sanitize(&r.rule)), fg(ACCENT))));
@@ -711,7 +717,21 @@ impl ControlsView {
                 if rules.is_empty() {
                     return Act::None;
                 }
-                Act::plan(auditrules::add_rules_plan(&Ctx::system(fam), a.custom.as_deref(), &rules, &format!("picked from {}", self.pick_from)))
+                let (custom, from) = (a.custom.clone(), self.pick_from.clone());
+                Act::Prepare {
+                    title: "Fitting the rules to this machine".into(),
+                    job: Box::new(move || {
+                        let (ok, out) = auditrules::fit_picked(&rules, &auditrules::Machine::here());
+                        if ok.is_empty() {
+                            return Err(format!("none of them can load here: {}", out.first().map(|(_, w)| w.as_str()).unwrap_or("")));
+                        }
+                        let mut p = auditrules::add_rules_plan(&Ctx::system(fam), custom.as_deref(), &ok, &format!("picked from {from}"))?;
+                        for (r, why) in &out {
+                            p.notes.push(format!("left out: {r} ({why})"));
+                        }
+                        Ok(p)
+                    }),
+                }
             }
             KeyCode::Char('x') if self.audit_list == AuditList::Mine => {
                 let (Some(a), Some(i)) = (&self.audit, self.page_key_sel().and_then(|k| k.parse::<usize>().ok())) else { return Act::None };
@@ -774,7 +794,8 @@ impl ControlsView {
                 let (Some(a), Some(sel)) = (&self.audit, self.page_key_sel()) else { return Act::None };
                 if let Some(set) = sel.strip_prefix("cp:").and_then(auditrules::set) {
                     let files: Vec<String> = a.files.iter().map(|f| f.name.clone()).collect();
-                    return Act::plan(auditrules::add_set_plan(&Ctx::system(fam), set, &files, &auditrules::has_call));
+                    // fitting reads the machine's call tables and paths: in the background
+                    return Act::Prepare { title: format!("Fitting {} to this machine", set.file), job: Box::new(move || auditrules::add_set_plan(&Ctx::system(fam), set, &files, &auditrules::Machine::here(), &auditrules::homes())) };
                 }
                 Act::plan(controls::add_samples_plan(&Ctx::system(fam), a, &[sel.as_str()]))
             }

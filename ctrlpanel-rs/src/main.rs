@@ -2661,8 +2661,11 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                         return fail(format!("{} has no rules with key {}", util::sanitize(name), util::sanitize(&keys.join(" "))));
                     }
                     let set_file = sys::auditrules::set(name).map_or(name.to_string(), |s| s.file.to_string());
-                    let rules: Vec<sys::auditrules::SampleRule> = rules.into_iter().filter(|r| sys::auditrules::rule_calls(&r.rule).iter().all(|c| sys::auditrules::has_call(if r.rule.contains("arch=b32") { "b32" } else { "b64" }, c))).collect();
-                    sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &rules, &format!("picked from {set_file}"))
+                    let (ok, out) = sys::auditrules::fit_picked(&rules, &sys::auditrules::Machine::here());
+                    for (r, why) in &out {
+                        eprintln!("left out: {r} ({why})");
+                    }
+                    if ok.is_empty() { Err("none of those rules can load on this machine".into()) } else { sys::auditrules::add_rules_plan(&ctx, page.custom.as_deref(), &ok, &format!("picked from {set_file}")) }
                 }
                 ["files"] | ["samples"] => {
                     let files = if rest == ["files"] { &page.files } else { &page.samples };
@@ -2685,7 +2688,7 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 }
                 ["add", name] if sys::auditrules::set(name).is_some() => {
                     let files: Vec<String> = page.files.iter().map(|f| f.name.clone()).collect();
-                    sys::auditrules::add_set_plan(&ctx, sys::auditrules::set(name).expect("checked"), &files, &sys::auditrules::has_call)
+                    sys::auditrules::add_set_plan(&ctx, sys::auditrules::set(name).expect("checked"), &files, &sys::auditrules::Machine::here(), &sys::auditrules::homes())
                 }
                 ["add", names @ ..] if !names.is_empty() => controls::add_samples_plan(&ctx, &page, names),
                 ["get-samples"] => controls::get_samples_plan(&ctx),

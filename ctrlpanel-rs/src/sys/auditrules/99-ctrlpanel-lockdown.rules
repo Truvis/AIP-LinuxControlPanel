@@ -1,0 +1,27 @@
+## 99-ctrlpanel-lockdown.rules (OPTIONAL; read the warnings before installing)
+## Detects: nothing by itself. Makes tampering with the loaded rules and with login uids
+##   impossible until reboot, so an attacker with root cannot quietly run "auditctl -D" or
+##   "auditctl -e 0": the attempt is refused and logged as CONFIG_CHANGE res=0.
+## ATT&CK: protects against T1685.004 Disable or Modify Linux Audit System Log.
+## Noise: none.
+## WARNINGS:
+##  1. After -e 2, no rule can be added, removed or changed until reboot: ctrlpanel's own
+##     add and remove plans refuse (it reads "enabled 2" from auditctl -s), augenrules exits
+##     0 with "Audit system is in immutable mode", and a bad rule set stays loaded.
+##  2. augenrules always moves the last -e line to the very end of the merged file. Without
+##     -c (see 10-ctrlpanel-base) a failing line earlier stops the load and -e 2 is never
+##     applied (fails open). With -c, -e 2 is applied even if some lines failed, locking in a
+##     partial rule set until reboot. Check "auditctl -l" against the files before rebooting.
+##  3. --loginuid-immutable "can cause some problems in certain kinds of containers"
+##     (auditctl(8)); system containers that run their own login stack (LXC/LXD, nspawn)
+##     cannot set loginuid for their sessions afterwards.
+##  4. Root can still stop auditd (the kernel then queues to its backlog and applies the
+##     failure mode) or reboot with audit=0; forward logs off the host (audisp-remote,
+##     a SIEM agent) so that what was recorded before is kept.
+## Sources: AUS/99-finalize.rules (-e 2), AUS/11-loginuid.rules; auditctl(8) -e and
+##   --loginuid-immutable; augenrules(8); audit-userspace init.d/augenrules.in.
+##
+## Make loginuid (auid) unchangeable once set, so every auid filter in this set stays trustworthy. [T1685.004] src: AUS/11-loginuid; auditctl(8). test: auditctl -s | grep loginuid_immutable (shows "1 locked")
+--loginuid-immutable
+## Lock the audit configuration until reboot (augenrules moves this line to the end). [T1685.004] src: AUS/99-finalize; auditctl(8) -e. test: auditctl -s shows "enabled 2"; auditctl -D then fails and logs CONFIG_CHANGE res=0
+-e 2

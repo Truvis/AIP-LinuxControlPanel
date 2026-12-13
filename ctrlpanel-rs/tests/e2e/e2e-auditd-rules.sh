@@ -33,14 +33,18 @@ rm -f $D/*ctrlpanel*.rules
 "$CP" controls auditd syscalls-on --yes >/dev/null 2>&1
 augenrules --load >/dev/null 2>&1
 base=$(auditctl -l | wc -l)
-recent() { ausearch -k "$1" --start "$2" -i 2>/dev/null | grep -c "^type=SYSCALL\|^type=PATH\|^type=EXECVE\|^type=CONFIG_CHANGE"; }
-since() { date '+%m/%d/%Y %H:%M:%S'; }
+# ausearch takes --start's date and time as two words: $2 is split on purpose
+recent() { ausearch -k "$1" --start $2 -i 2>/dev/null | grep -c "^type=SYSCALL\|^type=PATH\|^type=EXECVE\|^type=CONFIG_CHANGE"; }
+# ausearch reads --start in the locale's own date format (%x) and time (%T)
+since() { date '+%x %T'; }
+# loaded: auditctl -l writes a watch without an ABI as "-w PATH -p wa -k KEY"
+loaded() { auditctl -l | grep -qE "(key=|-k )$1( |$)"; }
 
 echo "the default file"
 mkdir -p /srv/ctrlpanel-lab && echo x >/srv/ctrlpanel-lab/watched.conf
 "$CP" controls auditd watch /srv/ctrlpanel-lab/watched.conf wa lab_watch --yes >/tmp/a.txt 2>&1
 check "[ -f $C ] && grep -q 'ctrlpanel controls auditd watch' $C && grep -q 'key=lab_watch' $C" "watch: written to $C with its comment"
-check "auditctl -l | grep -q 'key=lab_watch'" "  and loaded"
+check "loaded lab_watch" "  and loaded"
 t=$(since); sleep 1; echo y >>/srv/ctrlpanel-lab/watched.conf; sleep 1
 check "[ \$(recent lab_watch \"$t\") -gt 0 ]" "  a write is recorded under its key"
 "$CP" controls auditd watch /srv/ctrlpanel-lab wa lab_dir --yes >/dev/null 2>&1
@@ -48,7 +52,7 @@ check "grep -q 'dir=/srv/ctrlpanel-lab .*key=lab_dir' $C" "a folder: watched wit
 t=$(since); sleep 1; touch /srv/ctrlpanel-lab/new-file; sleep 1
 check "[ \$(recent lab_dir \"$t\") -gt 0 ]" "  a file made in it is recorded"
 "$CP" controls auditd rule add --yes -- -a always,exit -F arch=b64 -S sethostname -F key=lab_raw >/dev/null 2>&1
-check "auditctl -l | grep -q 'key=lab_raw'" "rule add: a rule as written, loaded"
+check "loaded lab_raw" "rule add: a rule as written, loaded"
 "$CP" controls auditd watch /srv/ctrlpanel-lab/watched.conf wa lab_watch --yes >/tmp/a.txt 2>&1
 check "grep -q 'has that rule already' /tmp/a.txt" "the same rule again: refused"
 check "$CP controls auditd mine | grep -q lab_raw" "mine lists them"
@@ -57,7 +61,7 @@ echo "a rule the kernel refuses"
 cp $C /tmp/custom.before
 "$CP" controls auditd rule add --yes -- -a always,exit -F arch=b64 -S no_such_call -F key=lab_bad >/tmp/a.txt 2>&1
 check "cmp -s $C /tmp/custom.before" "  the file is put back"
-check "auditctl -l | grep -q 'key=lab_watch' && ! auditctl -l | grep -q lab_bad" "  and the rules before it loaded again"
+check "loaded lab_watch && ! auditctl -l | grep -q lab_bad" "  and the rules before it loaded again"
 
 echo "remove"
 "$CP" controls auditd rule remove lab_raw --yes >/dev/null 2>&1
@@ -69,30 +73,42 @@ mapfile -t sets < <("$CP" controls auditd samples 2>/dev/null | awk '/ctrlpanel:
 check "[ \${#sets[@]} -ge 8 ]" "${#sets[@]} sets listed"
 . "$TRIG"
 for s in "${sets[@]}"; do
+    case $s in 99-*) continue ;; esac
     "$CP" controls auditd add "$s" --yes >/tmp/a.txt 2>&1
+    if grep -q "isn't for this machine" /tmp/a.txt; then
+        ok "$s: refused here, with why ($(grep -o "isn't for this machine.*" /tmp/a.txt | head -1))"; continue
+    fi
     if [ ! -f "$D/$s" ]; then
         bad "$s: not added"; sed 's/^/        /' /tmp/a.txt | tail -5; continue
     fi
     # every key the file names is loaded, unless its rule was left out for this machine
     want=$(grep -v '^#' "$D/$s" | grep -oE '(-k |key=)[A-Za-z0-9_-]+' | sed 's/^-k //; s/^key=//' | sort -u)
     missing=""
-    for k in $want; do auditctl -l | grep -qE "(key=|-k )$k( |$)" || missing="$missing $k"; done
+    for k in $want; do loaded "$k" || missing="$missing $k"; done
     check "[ -z \"$missing\" ]" "$s: loads, every key in the kernel${missing:+ (missing:$missing)}"
     left=$(grep -c '^## left out by ctrlpanel' "$D/$s")
     [ "$left" -gt 0 ] && echo "        $left rules left out for this machine"
     # each trigger the set has, and its key
+    skipped=""
     for k in $(triggers_for "$s"); do
         t=$(since); sleep 1
         trigger "$k" >/dev/null 2>&1
+        if [ $? -eq 2 ]; then skipped="$skipped $k"; continue; fi
         sleep 1
         check "[ \$(recent $k \"$t\") -gt 0 ]" "  $k: its trigger is recorded"
     done
+    [ -n "$skipped" ] && echo "        no harmless trigger here for:$skipped"
     "$CP" controls auditd remove "$s" --yes >/dev/null 2>&1
-    check "[ ! -f $D/$s ] && ! auditctl -l | grep -qE \"key=$(echo $want | awk '{print $1}')( |$)\"" "  removed, its rules unloaded"
+    first=$(echo $want | awk '{print $1}')
+    check "[ ! -f $D/$s ] && { [ -z \"$first\" ] || ! loaded $first; }" "  removed, its rules unloaded"
 done
 
+echo "the lockdown set"
+"$CP" controls auditd add 99-ctrlpanel-lockdown.rules --dry-run >/tmp/a.txt 2>&1
+check "grep -q 'LOCKS the rules until reboot' /tmp/a.txt && [ ! -f $D/99-ctrlpanel-lockdown.rules ]" "previewed with its warning (not applied: it would lock the test VM's rules)"
+
 echo "all of them together"
-for s in "${sets[@]}"; do "$CP" controls auditd add "$s" --yes >/dev/null 2>&1; done
+for s in "${sets[@]}"; do case $s in 99-*) ;; *) "$CP" controls auditd add "$s" --yes >/dev/null 2>&1 ;; esac; done
 check "augenrules --load >/tmp/a.txt 2>&1 && ! grep -qi error /tmp/a.txt" "every set at once loads without an error"
 n=$(auditctl -l | wc -l)
 echo "        $n rules loaded ($base before)"
@@ -101,8 +117,9 @@ for s in "${sets[@]}"; do for k in $(triggers_for "$s"); do trigger "$k" >/dev/n
 sleep 2
 lost1=$(auditctl -s | awk '/^lost/ {print $2}')
 check "[ \"$lost0\" = \"$lost1\" ]" "  every trigger run with all of them loaded: no record lost ($lost0 lost before, $lost1 after)"
-"$CP" controls auditd pick "${sets[0]}" --yes >/tmp/a.txt 2>&1
-check "grep -q 'already\\|Add audit' /tmp/a.txt" "pick a whole set into the default file (or told it is there)"
+"$CP" controls auditd pick 30-ctrlpanel-persist-sched.rules cp_persist_cron --yes >/tmp/a.txt 2>&1
+check "grep -q 'key=cp_persist_cron' $C" "pick: a set's cron rules copied into the default file, with their comments"
+check "grep -B1 'key=cp_persist_cron' $C | grep -q '^# .*T1053.003'" "  each with its comment and ATT&CK ID"
 for s in "${sets[@]}"; do "$CP" controls auditd remove "$s" --yes >/dev/null 2>&1; done
 rm -f $C
 augenrules --load >/dev/null 2>&1

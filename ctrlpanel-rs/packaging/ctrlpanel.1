@@ -1752,8 +1752,10 @@ Security has
 .B Certificates
 (TLS certificates in server configurations, Let's Encrypt and on listening ports, with their
 expiry; a CA can be trusted or no longer trusted) and
-.B Access control
-(SELinux mode and booleans, or AppArmor profiles in complain or enforce mode).
+Controls (auditd, AppArmor, SELinux, fail2ban and AIDE, each a sub-section with its own pages:
+SELinux mode and booleans, or AppArmor profiles in complain or enforce mode, on the page of the
+one the kernel enforces; auditd's rules, a default file for single rules, and ctrlpanel's
+attack-specific sample sets).
 Storage > Volumes and swap grows an LVM logical volume with its file system
 .RB ( e ,
 one\-way) and adds a swap file

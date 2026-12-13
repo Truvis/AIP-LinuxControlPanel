@@ -1,0 +1,50 @@
+## 38-ctrlpanel-discovery.rules (specific tier)
+## Detects: network scanners, netcat-family relays, and remote-access or download tools
+##   started by accounts that should never start them (web, database, other daemons).
+## ATT&CK: TA0007 Discovery: T1046 Network Service Discovery; TA0008 Lateral Movement:
+##   T1021.004 SSH, T1570 Lateral Tool Transfer; TA0011 Command and Control: T1105 Ingress
+##   Tool Transfer.
+## Noise: low (scanners and netcat are rare on servers; daemons do not run curl).
+## Sources: N23old (susp_activity list: nmap, nc, ncat, socat, ssh, scp, wget, curl);
+##   BFZ (T1219 list); ESL-OUTLAW (subnet SSH brute force from victims); GIB-TNT (masscan,
+##   zgrab); AKAMAI-MIRAI (busybox wget).
+## Paths must be the real file, not a symlink or an /etc/alternatives link: a path= watch
+##   compares the inode of the last component without following it (KSRC audit_watch.c), and
+##   execve records the resolved inode. Debian: nc.openbsd and nc.traditional are real files,
+##   /usr/bin/nc is an alternatives link. RHEL: /usr/bin/ncat is real, nc links to it.
+## "Service account" below means auid unset and uid 1-999 (no login session, system uid).
+##
+## nmap run by anyone. [T1046] src: N23old (susp_activity); BFZ. test: nmap --version
+-a always,exit -F arch=b64 -F path=/usr/bin/nmap -F perm=x -F key=cp_disc_scanner
+## masscan run by anyone (TeamTNT and Kinsing-era worms scan for Docker, Redis, SSH). [T1046] src: GIB-TNT. test: masscan --version (if installed)
+-a always,exit -F arch=b64 -F path=/usr/bin/masscan -F perm=x -F key=cp_disc_scanner
+## zmap run by anyone (Debian/Ubuntu path). [T1046] src: [new]. test: zmap --version (if installed)
+-a always,exit -F arch=b64 -F path=/usr/sbin/zmap -F perm=x -F key=cp_disc_scanner
+## OpenBSD netcat (Debian/Ubuntu real file). [T1059.004, T1095] src: N23old (nc.openbsd). test: nc.openbsd -h
+-a always,exit -F arch=b64 -F path=/usr/bin/nc.openbsd -F perm=x -F key=cp_lateral_netcat
+## Traditional netcat with -e support (Debian/Ubuntu). [T1059.004, T1095] src: N23old (nc.traditional). test: nc.traditional -h
+-a always,exit -F arch=b64 -F path=/usr/bin/nc.traditional -F perm=x -F key=cp_lateral_netcat
+## Nmap ncat (RHEL/Fedora real file; nc links to it). [T1059.004, T1095] src: N23old (ncat). test: ncat --version
+-a always,exit -F arch=b64 -F path=/usr/bin/ncat -F perm=x -F key=cp_lateral_netcat
+## OpenBSD netcat on Arch (openbsd-netcat installs a real /usr/bin/nc). [T1059.004] src: N23old (nc). test: nc -h
+-a always,exit -F arch=b64 -F path=/usr/bin/nc -F perm=x -F key=cp_lateral_netcat
+## socat (relays, TTY reverse shells, port forwards). [T1059.004, T1090] src: N23old; BFZ. test: socat -V
+-a always,exit -F arch=b64 -F path=/usr/bin/socat -F perm=x -F key=cp_lateral_netcat
+## ssh client started by a service account (web shell or worm moving laterally; Outlaw brute-forces the local subnet). [T1021.004] src: ESL-OUTLAW; [new] service-account filter. test: sudo systemd-run --wait -p User=daemon /usr/bin/ssh -V (systemd services run with auid unset; sudo -u keeps your auid)
+-a always,exit -F arch=b64 -F path=/usr/bin/ssh -F perm=x -F auid=unset -F uid>=1 -F uid<=999 -F key=cp_lateral_ssh_svc
+## scp started by a service account (tool transfer). [T1570] src: [new]. test: sudo systemd-run --wait -p User=daemon /usr/bin/scp -V
+-a always,exit -F arch=b64 -F path=/usr/bin/scp -F perm=x -F auid=unset -F uid>=1 -F uid<=999 -F key=cp_lateral_ssh_svc
+## rsync started by a service account. [T1570] src: [new]. test: sudo systemd-run --wait -p User=daemon /usr/bin/rsync --version
+-a always,exit -F arch=b64 -F path=/usr/bin/rsync -F perm=x -F auid=unset -F uid>=1 -F uid<=999 -F key=cp_lateral_ssh_svc
+## curl started by a service account (Kinsing, TeamTNT and perfctl download stage 2 this way). [T1105] src: N23old (susp_activity); TM-KINSING; AQUA-PERFCTL. test: sudo systemd-run --wait -p User=daemon /usr/bin/curl --version
+-a always,exit -F arch=b64 -F path=/usr/bin/curl -F perm=x -F auid=unset -F uid>=1 -F uid<=999 -F key=cp_c2_ingress_svc
+## wget started by a service account. [T1105] src: N23old; BFZ. test: sudo systemd-run --wait -p User=daemon /usr/bin/wget --version
+-a always,exit -F arch=b64 -F path=/usr/bin/wget -F perm=x -F auid=unset -F uid>=1 -F uid<=999 -F key=cp_c2_ingress_svc
+## curl started by nobody (65534), the uid many small daemons drop to. [T1105] src: [new]. test: sudo -u nobody curl --version (nobody is 65534 on all targets)
+-a always,exit -F arch=b64 -F path=/usr/bin/curl -F perm=x -F uid=65534 -F key=cp_c2_ingress_svc
+## wget started by nobody (65534). [T1105] src: [new]. test: sudo -u nobody wget --version
+-a always,exit -F arch=b64 -F path=/usr/bin/wget -F perm=x -F uid=65534 -F key=cp_c2_ingress_svc
+## b32 twin for curl by service accounts (32-bit droppers calling the system curl). [T1105] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/bin/curl -F perm=x -F auid=unset -F uid>=1 -F uid<=999 -F key=cp_c2_ingress_svc
+## b32 twin for wget by service accounts. [T1105] src: [new]. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/usr/bin/wget -F perm=x -F auid=unset -F uid>=1 -F uid<=999 -F key=cp_c2_ingress_svc

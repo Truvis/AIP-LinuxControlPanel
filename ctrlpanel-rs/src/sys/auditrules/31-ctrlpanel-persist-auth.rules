@@ -1,0 +1,60 @@
+## 31-ctrlpanel-persist-auth.rules (specific tier)
+## Detects: backdoors in the authentication and loading path: SSH server config and keys,
+##   authorized_keys, PAM stacks and PAM modules, the dynamic linker preload/config files
+##   and the loader itself.
+## ATT&CK: T1098.004 SSH Authorized Keys, T1556.003 Pluggable Authentication Modules,
+##   T1574.006 Dynamic Linker Hijacking, T1014 Rootkit (userland).
+## Noise: low (package upgrades of openssh, pam, glibc; ssh-keygen -A on first boot).
+## Sources: N23 (sshd, rootkey, pam, libpath, systemwide_preloads); AUS/30-stig form;
+##   TM-KINSING (/etc/ld.so.preload, libsystem.so); AQUA-PERFCTL (libgcwrap.so via LD_PRELOAD);
+##   INTZ-ORBIT (ld.so.preload symlink, patched loader, PAM hooks); INTZ-SYMB; ESET-EBURY;
+##   ESL-OUTLAW and GIB-TNT (authorized_keys).
+## Per-user files under /home are not listed: ctrlpanel should generate path= or dir= lines
+##   for each existing /home/USER/.ssh (see the report, "Generated rules").
+##
+## Everything under /etc/ssh: sshd_config, sshd_config.d (absent on RHEL 8), sshrc, host keys, a global AuthorizedKeysFile. [T1098.004] src: N23 (sshd). test: touch /etc/ssh/ctrlpanel-test && rm /etc/ssh/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/ssh -F perm=wa -F key=cp_persist_ssh_cfg
+## b32 twin of the /etc/ssh watch. [T1098.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/ssh -F perm=wa -F key=cp_persist_ssh_cfg
+## root's authorized_keys, rc and keys when /root/.ssh exists (Outlaw and TeamTNT add keys here, often with chattr +i). [T1098.004] src: N23 (rootkey); ESL-OUTLAW; GIB-TNT. test: touch /root/.ssh/ctrlpanel-test && rm /root/.ssh/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/root/.ssh -F perm=wa -F key=cp_persist_ssh_keys
+## b32 twin of the /root/.ssh watch. [T1098.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/root/.ssh -F perm=wa -F key=cp_persist_ssh_keys
+## Fallback when /root/.ssh does not exist yet: a path watch on the dir inode catches its creation and entries created in it. [T1098.004] src: KSRC kernel/audit_watch.c (parent must exist). test: mv /root/.ssh /root/.ssh.bak; mkdir /root/.ssh; rmdir /root/.ssh; mv /root/.ssh.bak /root/.ssh
+-a always,exit -F arch=b64 -F path=/root/.ssh -F perm=wa -F key=cp_persist_ssh_keys
+## b32 twin of the /root/.ssh fallback. [T1098.004] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/root/.ssh -F perm=wa -F key=cp_persist_ssh_keys
+## PAM stacks: a pam_exec line or a new module reference in /etc/pam.d is a login backdoor. [T1556.003] src: N23 (pam); BFZ. test: touch /etc/pam.d/ctrlpanel-test && rm /etc/pam.d/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/pam.d -F perm=wa -F key=cp_persist_pam
+## b32 twin of the /etc/pam.d watch. [T1556.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/pam.d -F perm=wa -F key=cp_persist_pam
+## /etc/security: pam_env.conf (can set LD_PRELOAD), namespace.init (executed at login), access.conf, limits. [T1556.003] src: N23 (pam); BFZ. test: touch /etc/security/ctrlpanel-test && rm /etc/security/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/etc/security -F perm=wa -F key=cp_persist_pam
+## b32 twin of the /etc/security watch. [T1556.003] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/security -F perm=wa -F key=cp_persist_pam
+## PAM module dir on RHEL/Fedora/Rocky/Alma (both x86_64 and aarch64). A new pam_*.so outside a pam/sssd upgrade is a credential-stealing backdoor. [T1556.003] src: INTZ-ORBIT (PAM hooks). test: touch /usr/lib64/security/ctrlpanel-test && rm /usr/lib64/security/ctrlpanel-test
+-a always,exit -F arch=b64 -F dir=/usr/lib64/security -F perm=wa -F key=cp_persist_pam_mod
+## PAM module dir on Debian/Ubuntu amd64. [T1556.003] src: INTZ-ORBIT. test: touch /usr/lib/x86_64-linux-gnu/security/ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/usr/lib/x86_64-linux-gnu/security -F perm=wa -F key=cp_persist_pam_mod
+## PAM module dir on Debian/Ubuntu arm64. [T1556.003] src: INTZ-ORBIT. test: touch /usr/lib/aarch64-linux-gnu/security/ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/usr/lib/aarch64-linux-gnu/security -F perm=wa -F key=cp_persist_pam_mod
+## PAM module dir on Arch. [T1556.003] src: INTZ-ORBIT. test: touch /usr/lib/security/ctrlpanel-test && rm it
+-a always,exit -F arch=b64 -F dir=/usr/lib/security -F perm=wa -F key=cp_persist_pam_mod
+## /etc/ld.so.preload: one line here loads a library into every dynamically linked process (Kinsing libsystem.so, OrBit, perfctl-style rootkits). The file normally does not exist. [T1574.006] src: N23 (systemwide_preloads); TM-KINSING; INTZ-ORBIT. test: touch /etc/ld.so.preload && rm /etc/ld.so.preload
+-a always,exit -F arch=b64 -F path=/etc/ld.so.preload -F perm=wa -F key=cp_persist_ldpreload
+## b32 twin of the ld.so.preload watch. [T1574.006] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/ld.so.preload -F perm=wa -F key=cp_persist_ldpreload
+## /etc/ld.so.conf: adds library search dirs (library-order hijack). [T1574.006] src: N23 (libpath). test: touch /etc/ld.so.conf
+-a always,exit -F arch=b64 -F path=/etc/ld.so.conf -F perm=wa -F key=cp_persist_ldconf
+## b32 twin of the ld.so.conf watch. [T1574.006] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F path=/etc/ld.so.conf -F perm=wa -F key=cp_persist_ldconf
+## /etc/ld.so.conf.d drop-ins (same effect as ld.so.conf). [T1574.006] src: N23 (libpath). test: touch /etc/ld.so.conf.d/ctrlpanel-test.conf && rm it
+-a always,exit -F arch=b64 -F dir=/etc/ld.so.conf.d -F perm=wa -F key=cp_persist_ldconf
+## b32 twin of the ld.so.conf.d watch. [T1574.006] src: AUS form. test: needs a 32-bit binary
+-a always,exit -F arch=b32 -F dir=/etc/ld.so.conf.d -F perm=wa -F key=cp_persist_ldconf
+## The x86_64 dynamic loader on RHEL/Fedora/Arch (real file); OrBit patches the loader binary itself. [T1574.006] src: INTZ-ORBIT. test: chmod 0755 /usr/lib64/ld-linux-x86-64.so.2 (same mode, still an attribute-change syscall; touch -c would NOT fire because utimensat is not in perm=a)
+-a always,exit -F arch=b64 -F path=/usr/lib64/ld-linux-x86-64.so.2 -F perm=wa -F key=cp_persist_ldpreload
+## The x86_64 dynamic loader on Debian/Ubuntu (/lib64/ld-linux-x86-64.so.2 is only a symlink there; watch the real file). [T1574.006] src: INTZ-ORBIT. test: chmod 0755 /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+-a always,exit -F arch=b64 -F path=/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 -F perm=wa -F key=cp_persist_ldpreload
+## The aarch64 dynamic loader (real file on Debian/Ubuntu arm64; on RHEL arm64 use /usr/lib64/ld-linux-aarch64.so.1). [T1574.006] src: INTZ-ORBIT. test: chmod 0755 on the loader
+-a always,exit -F arch=b64 -F path=/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 -F perm=wa -F key=cp_persist_ldpreload
