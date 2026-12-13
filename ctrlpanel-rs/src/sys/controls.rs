@@ -11,8 +11,8 @@
 //! | Tool | What is read | What can be changed | Reference |
 //! |---|---|---|---|
 //! | auditd | `auditctl -s`, `auditctl -l`, /etc/audit/rules.d, the distribution's sample rule sets | install and start; add a sample rule set (or the STIG set) to rules.d and load it with augenrules; remove a rules.d file | auditctl(8), augenrules(8), audit-userspace rules/README-rules |
-//! | AppArmor | /sys/module/apparmor, /sys/kernel/security/apparmor/profiles | install the userspace tools (the profiles are managed in Access control) | apparmor(7) |
-//! | SELinux | /sys/fs/selinux/enforce, /etc/selinux/config | (Access control) | selinux(8) |
+//! | AppArmor | /sys/module/apparmor, /sys/kernel/security/apparmor/profiles | install the userspace tools; its profiles: Controls › AppArmor | apparmor(7) |
+//! | SELinux | /sys/fs/selinux/enforce, /etc/selinux/config | its policy: Controls › SELinux | selinux(8) |
 //! | fail2ban | `fail2ban-client status`, each jail's status, the jail sections of jail.conf and jail.d | install with the sshd jail on; turn a jail on or off (jail.d/60-ctrlpanel-JAIL.local); unban an address | jail.conf(5), fail2ban-client(1) |
 //! | AIDE | the database, aide.conf's selection lines, the scheduled check and its last result | install and initialise; update the database; check now | aide(1), aide.conf(5), aideinit(8) |
 //!
@@ -291,6 +291,8 @@ pub struct AuditPage {
     /// The rules.d files that hold no rules but rules commented out or a recipe for them (the
     /// STIG set's 31-privileged.rules).
     pub idle_files: Vec<String>,
+    /// The default file of single rules (sys::auditrules::CUSTOM), when it exists.
+    pub custom: Option<String>,
 }
 
 /// Debian's sample directory, under /usr/share/doc.
@@ -348,7 +350,8 @@ pub fn audit_page(ctx: &Ctx) -> AuditPage {
     let never_in = files.iter().zip(&texts).filter(|(_, (_, t))| t.lines().any(never_task)).map(|(f, _)| f.path.clone()).collect();
     let boot_audit = ctx.file("/proc/cmdline").map(|c| c.split_whitespace().any(|w| w == "audit=1"));
     let idle_files = texts.iter().filter(|(_, t)| idle_rules(t)).map(|(n, _)| n.clone()).collect();
-    AuditPage { status, rules: a.rules, rules_from: a.rules_from, files, sample_dir, samples, samples_note, groups, never_in, boot_audit, idle_files }
+    let custom = ctx.file(crate::sys::auditrules::CUSTOM);
+    AuditPage { status, rules: a.rules, rules_from: a.rules_from, files, sample_dir, samples, samples_note, groups, never_in, boot_audit, idle_files, custom }
 }
 
 /// A rules file with no rule, only rules commented out or a recipe for them ("-a always" or
@@ -941,7 +944,7 @@ fn apparmor_row(ctx: &Ctx) -> Overview {
         None => String::new(),
     };
     (o.health, o.state) = match (kernel, tools) {
-        (false, _) => (Health::Missing, "off in the kernel: Access control › LSMs adds it to lsm= for the next boot".into()),
+        (false, _) => (Health::Missing, "off in the kernel: Controls › AppArmor › LSMs adds it to lsm= for the next boot".into()),
         (true, false) => (Health::Missing, "on in the kernel, but the tools that load profiles aren't installed".into()),
         (true, true) if enforce > 0 => (Health::Good, "on".into()),
         (true, true) => (Health::Partial, "on, but no profile is enforced".into()),
@@ -980,12 +983,12 @@ pub fn apparmor_install_plan(ctx: &Ctx) -> Result<Plan, String> {
     let pkgs: &[&str] = match ctx.family {
         Family::Debian => &["apparmor", "apparmor-utils"],
         Family::Arch => &["apparmor"],
-        _ => return Err("the RHEL family uses SELinux (Access control)".into()),
+        _ => return Err("the RHEL family uses SELinux (Controls › SELinux)".into()),
     };
     let mut plan = install_steps(ctx, pkgs, "Install AppArmor")?;
     plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "apparmor.service"], &["systemctl", "disable", "apparmor.service"]));
     if ctx.file("/sys/module/apparmor/parameters/enabled").is_none_or(|v| v.trim() != "Y") {
-        plan.notes.push("AppArmor is off in this kernel: add it to lsm= in Access control › LSMs and reboot before profiles can load".into());
+        plan.notes.push("AppArmor is off in this kernel: add it to lsm= in Controls › AppArmor › LSMs and reboot before profiles can load".into());
     }
     Ok(plan)
 }
@@ -1468,7 +1471,7 @@ pub fn install_plan(ctx: &Ctx, t: Tool) -> Result<Plan, String> {
     match t {
         Tool::Auditd => auditd_install_plan(ctx),
         Tool::AppArmor => apparmor_install_plan(ctx),
-        Tool::Selinux => Err(if ctx.family == Family::Rhel { "SELinux is part of the RHEL family: set its mode in Access control".into() } else { "the panel manages SELinux on the RHEL family only; this family uses AppArmor".into() }),
+        Tool::Selinux => Err(if ctx.family == Family::Rhel { "SELinux is part of the RHEL family: set its mode in Controls › SELinux".into() } else { "the panel manages SELinux on the RHEL family only; this family uses AppArmor".into() }),
         Tool::Fail2ban => fail2ban_install_plan(ctx),
         Tool::Aide => aide_install_plan(ctx),
     }

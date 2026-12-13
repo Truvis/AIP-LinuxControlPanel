@@ -1221,7 +1221,8 @@ Security controls, one line each: auditd, AppArmor, SELinux, fail2ban and AIDE, 
 installed and doing its job, its rules in a few words, and whether it starts at boot. In the
 panel: Security \(fc Controls, where Enter on a control that isn't installed offers its
 installation, and on one that is opens its sub-section, nested under Controls in the sidebar
-(auditd, fail2ban, AIDE; AppArmor and SELinux open Access control).
+(auditd, AppArmor, SELinux, fail2ban, AIDE: Security > Controls in the panel, where AppArmor's
+profiles and SELinux's policy are managed on the page of the one the kernel enforces).
 .TP
 .BI "controls install " TOOL
 Install a control: \fBauditd\fP (and start it), \fBapparmor\fP (the tools that load the
@@ -1244,6 +1245,30 @@ or the sample rule sets audit-userspace ships (in
 .I /usr/share/audit/sample-rules
 or
 .IR /usr/share/doc/auditd/examples/rules ).
+.TP
+.B controls auditd mine
+Your own rules: the default file
+.I /etc/audit/rules.d/50\-ctrlpanel\-custom.rules
+that every single rule goes to, each rule with the comment above it and its key.
+.TP
+.BI "controls auditd pick " "SAMPLE [KEY...]"
+Copy a sample set's rules (or those with these keys), comments and all, into the default file
+and load them. ctrlpanel's own sets (persistence, privilege escalation, credential access,
+defence evasion, kernel and rootkits, containers, execution from temporary places, network
+tools, base settings) are listed by
+.B controls auditd samples
+with the distribution's; rules naming system calls this machine lacks are left out.
+.TP
+.BI "controls auditd watch " "PATH [PERMS] [KEY]"
+Record access to a file or a folder and what is under it, in the default file: PERMS of r, w, x
+and a (default wa); x alone records a program being run.
+.TP
+.BI "controls auditd rule add \-\- " RULE...
+Add one rule as written (auditctl(8) syntax: -a ... or -w ...) to the default file and load it; a
+rule the kernel refuses is rolled back.
+.TP
+.BI "controls auditd rule remove " KEY
+Take a rule (by key or by its text) and its comment out of the default file and load the rest.
 .TP
 .BI "controls auditd add " SAMPLE...
 Copy sample rule files into rules.d and load the rules with augenrules; refused while the rules

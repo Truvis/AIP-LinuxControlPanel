@@ -4,10 +4,12 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 # Security › Controls in the panel (run as root in a booted test container or VM with pyte, after
-# e2e-controls.sh): the overview's five rows; auditd, fail2ban and AIDE as sub-sections of their
-# own under Controls in the sidebar tree, reached with the sidebar's arrows, each with its own
-# views on its "Show" row; Enter on a control opens its sub-section; the install offer of a
-# control that isn't installed, and the previews of the page keys. Every preview is answered n.
+# e2e-controls.sh): the overview's five rows; auditd, AppArmor, SELinux, fail2ban and AIDE as
+# sub-sections of their own under Controls in the sidebar tree, reached with the sidebar's arrows,
+# each with its own views on a "Show" bar like an app's tabs; auditd's own rules, the rule form,
+# ctrlpanel's sample sets and picking rules from one; Enter on a control opens its sub-section;
+# the install offer of a control that isn't installed, and the previews of the page keys. Every
+# preview is answered n.
 #   python3 controls_ui.py [CTRLPANEL]
 import os, pty, select, sys, time, fcntl, termios, struct, shutil, pyte
 
@@ -105,7 +107,7 @@ key(UP, 1.0)
 key(DOWN, 1.5)
 check("  ↑ to the section's row, ↓: its first sub-section", side_has("├ ▸ Checks") and side_has("0 Security"))
 key(RIGHT, 0.8)
-for _ in range(4):   # Checks, Change history, Certificates, Access control, Controls
+for _ in range(3):   # Checks, Change history, Certificates, Controls
     key("v", 1.5)
 check("Controls lists the five controls", wait_for("CONTROL", "auditd", "AppArmor", "SELinux", "fail2ban", "AIDE"))
 check("  and what each does", "bans addresses that keep failing to log in" in text())
@@ -113,7 +115,8 @@ if container:
     check("  auditd is the container host's", "the container host's" in text())
 # the sidebar tree: Controls the last of Security's sub-sections, its three controls under it
 check("the sidebar: Controls shown, last of its level", side_has("└ ▸ Controls"))
-check("  auditd, fail2ban and AIDE nested under it", side_has("    ├ auditd") and side_has("    ├ fail2ban") and side_has("    └ AIDE"))
+check("  auditd, AppArmor, SELinux, fail2ban and AIDE nested under it", all(side_has(f"    ├ {n}") for n in ["auditd", "AppArmor", "SELinux", "fail2ban"]) and side_has("    └ AIDE"))
+check("  no Access control of its own any more", not side_has("Access control"))
 check("  no page chips for the controls on the Show row", "auditd (D)" not in text() and "Overview (O)" not in text())
 
 # the sidebar's arrows step into the nested sub-sections
@@ -121,12 +124,17 @@ key(LEFT, 0.8)
 key(DOWN, 2)
 check("↓ in the sidebar opens auditd", side_has("├ ▸ auditd") and wait_for("auditd", t=30))
 key(RIGHT, 0.8)
-for k, words, what in [("L", ["RECORDS", "RULE"], "every rule"), ("f", ["FILE", "ABOUT"], "the files"), ("s", ["SAMPLE"], "the samples"), ("l", ["WHAT IT RECORDS"], "by purpose")]:
+for k, words, what in [("L", ["RECORDS", "RULE"], "every rule"), ("m", ["WHAT IT CATCHES"], "own rules"), ("f", ["FILE", "ABOUT"], "the files"), ("s", ["SAMPLE", "ctrlpanel"], "the samples, ctrlpanel's first"), ("l", ["WHAT IT RECORDS"], "by purpose")]:
     key(k, 1.5)
     if os.path.isdir("/etc/audit") or k == "l":
         check(f"  {k}: auditd's {what}", wait_for(*words, t=30) or "auditd" in text())
-check("  auditd's own views on its Show row", all(c in text() for c in ["By purpose", "Every rule", "Files", "Samples"]))
+check("  auditd's views on a Show bar like an app's tabs", "╭ Show" in text() and all(c in text() for c in ["By purpose (l)", "Every rule (L)", "My rules (m)", "Files (f)", "Samples (s)"]))
+check("  the filter in its own bar under it", "Find and arrange" in text())
 key(LEFT, 0.8)
+key(DOWN, 2)
+check("↓ again: AppArmor", side_has("├ ▸ AppArmor") and wait_for("AppArmor", t=60))
+key(DOWN, 2)
+check("↓ again: SELinux", side_has("├ ▸ SELinux") and wait_for("SELinux", t=60))
 key(DOWN, 2)
 check("↓ again: fail2ban", side_has("├ ▸ fail2ban") and wait_for("fail2ban", t=30))
 key(DOWN, 2)
@@ -137,9 +145,9 @@ key("l", 1.5)
 check("  l: the last check (none run yet)", wait_for("no check run here yet", t=30) or "not installed" in text())
 key("w", 1.5)
 key(LEFT, 0.8)
-for _ in range(3):
+for _ in range(5):
     key(UP, 1.5)
-check("↑ three times: back to the overview", side_has("└ ▸ Controls") and wait_for("CONTROL", "WHAT IT DOES"))
+check("↑ five times: back to the overview", side_has("└ ▸ Controls") and wait_for("CONTROL", "WHAT IT DOES"))
 key(RIGHT, 0.8)
 # Enter on a control that is installed opens its sub-section
 filt("fail2ban")
@@ -195,6 +203,33 @@ if not container and os.path.isdir("/etc/audit"):
     key("\x1b", 0.5)
     key("S", 2)
     check("S previews the STIG set", wait_for("30-stig.rules", "31-privileged.rules", t=30) or "already in" in text())
+    key("n", 1)
+    # ctrlpanel's own sets: one added whole, rules picked from another
+    filt("ctrlpanel-persistence")
+    key("a", 2)
+    check("a on ctrlpanel's persistence set previews it as a file of its own", wait_for("Add the", "ctrlpanel-persistence.rules", t=30))
+    key("n", 1)
+    key("\x1b", 0.5)
+    filt("ctrlpanel-persistence")
+    key("r", 2)
+    check("r: its rules to pick, each with what it catches", wait_for("WHAT IT CATCHES", "TIER", "picked", t=30))
+    key(" ", 1)
+    key(" ", 1)
+    check("  space picks two", "2 picked" in text())
+    key("a", 2)
+    check("  a previews adding them to the default file", wait_for("Add audit 2 rules", "50-ctrlpanel-custom.rules", t=30))
+    key("n", 1)
+    key("s", 1.5)
+    # the rule form
+    key("n", 2)
+    check("n: the rule form", wait_for("New audit rule", "Watch", "Who", "Key", t=10))
+    key("\t", 0.3)
+    typed = "/etc/hosts"
+    for ch in typed:
+        key(ch, 0.05)
+    key("\r", 3)
+    check("  a watch on /etc/hosts previewed into the default file", wait_for("Add audit rule watch_etc_hosts", "50-ctrlpanel-custom.rules", t=30))
+    check("  loaded with augenrules", "augenrules --load" in text())
     key("n", 1)
 
 # back to the overview; i on a control that is the host's is refused, Enter on AppArmor/SELinux

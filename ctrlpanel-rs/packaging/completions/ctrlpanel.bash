@@ -353,7 +353,7 @@ _ctrlpanel() {
                 elif ((n == 2)); then
                     case $sub in
                         install) cand=(auditd apparmor fail2ban aide) ;;
-                        auditd) cand=(summary rules files samples get-samples add stig privileged syscalls-on remove) ;;
+                        auditd) cand=(summary rules mine files samples get-samples add pick watch rule stig privileged syscalls-on remove) ;;
                         fail2ban) cand=(jails on off unban) ;;
                         aide) cand=(rules check update) ;;
                     esac
