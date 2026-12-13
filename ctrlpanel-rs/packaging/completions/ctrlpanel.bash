@@ -81,7 +81,7 @@ _ctrlpanel() {
             apps) [[ -z $sub || $sub == show || $sub == stats ]] && cand+=(--json) ;;
             net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
-            fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat ]] && cand+=(--json) ;;
+            fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat || $sub == rules ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
             flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
             autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
@@ -506,7 +506,7 @@ _ctrlpanel() {
                 ;;
             fw)
                 if ((n == 1)); then
-                    cand=(status setup list add edit delete preset nat forward masquerade ipforward bans unban)
+                    cand=(status setup list rules add edit delete preset nat forward masquerade ipforward bans unban)
                 elif ((n == 2)) && [[ $sub == forward || $sub == masquerade ]]; then
                     cand=(add remove)
                 elif ((n == 2)) && [[ $sub == ipforward ]]; then
