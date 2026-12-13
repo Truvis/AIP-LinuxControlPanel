@@ -101,7 +101,7 @@ trigger() {
     cpb_persist_systemd) poke /run/systemd/system .service ;;
     cpb_persist_udev) poke /usr/lib/udev/rules.d .rules ;;
     cpb_privesc_root_exec) has sudo || return 2; as_admin sudo -n id >/dev/null ;;
-    cpb_privesc_user_emul) as_user passwd --help >/dev/null 2>&1; true ;;
+    cpb_privesc_user_emul) as_admin setpriv --euid=65534 --egid=65534 --clear-groups /bin/true ;;
     cpb_stealth_memfd) has python3 || return 2; python3 -c 'import os; os.memfd_create("cp")' ;;
     cpb_stealth_ptrace) runs strace -V || return 2; strace -o /dev/null true ;;
     cpb_exec_svc) as_service -p User=daemon /bin/true ;;

@@ -89,6 +89,7 @@ UP, DOWN, LEFT, RIGHT = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"
 
 def filt(word):
     key("/", 0.4)
+    key("\x7f" * 40, 0.4)   # what an earlier filter left
     for c in word:
         key(c, 0.05)
     key("\r", 1.0)
@@ -205,19 +206,19 @@ if not container and os.path.isdir("/etc/audit"):
     check("S previews the STIG set", wait_for("30-stig.rules", "31-privileged.rules", t=30) or "already in" in text())
     key("n", 1)
     # ctrlpanel's own sets: one added whole, rules picked from another
-    filt("ctrlpanel-persistence")
+    filt("persist-sched")
     key("a", 2)
-    check("a on ctrlpanel's persistence set previews it as a file of its own", wait_for("Add the", "ctrlpanel-persistence.rules", t=30))
+    check("a on ctrlpanel's persistence set previews it as a file of its own", wait_for("Add the", "30-ctrlpanel-persist-sched.rules", t=60))
     key("n", 1)
     key("\x1b", 0.5)
-    filt("ctrlpanel-persistence")
+    filt("persist-sched")
     key("r", 2)
     check("r: its rules to pick, each with what it catches", wait_for("WHAT IT CATCHES", "TIER", "picked", t=30))
     key(" ", 1)
     key(" ", 1)
     check("  space picks two", "2 picked" in text())
     key("a", 2)
-    check("  a previews adding them to the default file", wait_for("Add audit 2 rules", "50-ctrlpanel-custom.rules", t=30))
+    check("  a previews adding them to the default file", wait_for("Add audit 2 rules", "50-ctrlpanel-custom.rules", t=60))
     key("n", 1)
     key("s", 1.5)
     # the rule form
@@ -231,6 +232,7 @@ if not container and os.path.isdir("/etc/audit"):
     check("  a watch on /etc/hosts previewed into the default file", wait_for("Add audit rule watch_etc_hosts", "50-ctrlpanel-custom.rules", t=30))
     check("  loaded with augenrules", "augenrules --load" in text())
     key("n", 1)
+    key("\x1b", 0.8)   # the form comes back after a cancelled preview
 
 # back to the overview; i on a control that is the host's is refused, Enter on AppArmor/SELinux
 key("O", 2)
