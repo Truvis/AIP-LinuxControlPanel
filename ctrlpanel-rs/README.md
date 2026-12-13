@@ -668,6 +668,12 @@ seconds from its own interface the way its own tools read it, and what that mean
 | Unbound, BIND | `unbound-control stats_noreset`, `rndc status` | queries, cache hits, queries waiting; zones, recursive and TCP clients | `F` empty the cache |
 | fail2ban | `fail2ban-client status` | each jail's failures and bans, the banned addresses | `u` lift a ban |
 | Squid | its cache manager (localhost only, as shipped) | requests, hit ratio, clients | |
+| PHP-FPM | each pool's status page over its own socket (FastCGI, no web server in between) | requests a second, workers busy and idle of pm.max_children, requests waiting, the limit hit, slow requests, each worker's request | `s` adds a status page (pm.status_path) to the pools without one |
+| Exim | `exim -bp` | queued and frozen messages, the oldest, each with its age | `f` flush, `n` deliver one, `h` freeze, `H` thaw, `X` remove |
+| Varnish | `varnishstat -j`, `varnishadm backend.list` | requests a second, cache hits, objects and storage, threads and requests waiting, evictions, dropped connections, each backend's health and failures | `m` mark a backend sick, `u` back to its probe, `F` invalidate the cache (ban) |
+| Samba | `smbstatus -j` | sessions with their dialect, encryption and signing; share connections; open files; SMB1 in use | `X` disconnect a client's address, `C` close a share's connections |
+| CUPS | `lpstat -o -p -a` | jobs waiting and how long, printers stopped or refusing jobs | `h` hold, `H` release, `X` cancel a job; `d` stop, `u` start a printer |
+| RabbitMQ | `rabbitmqctl list_queues`, `list_connections`, alarms | ready and unacknowledged messages, queues with messages and no consumer, consumers, blocked connections, memory and disk alarms | `X` purge a queue |
 | anything else | a Prometheus or OpenMetrics `/metrics` page on its own ports, if it has one | requests and 5xx where it reports them, its metric families | |
 
 Every app also gets its CPU, memory, disk I/O and tasks (its units' cgroups, or its processes

@@ -1,0 +1,5 @@
+
+Samba version 4.17.12-Debian
+PID     Username     Group        Machine                                   Protocol Version  Encryption           Signing              
+----------------------------------------------------------------------------------------------------------------------------------------
+17635   labuser      labuser      127.0.0.1 (ipv4:127.0.0.1:54422)          SMB3_11           -                    partial(AES-128-GMAC)

@@ -3,12 +3,14 @@
 // https://truv.is
 // SPDX-License-Identifier: MIT
 
-//! Mail, DNS and fail2ban: Postfix, Dovecot, Unbound, BIND, fail2ban.
+//! Mail, DNS and fail2ban: Postfix, Exim, Dovecot, Unbound, BIND, fail2ban.
 //!
 //! | Source | Format | Reference |
 //! |---|---|---|
 //! | `postqueue -j` | one JSON object per message: queue_name, queue_id, arrival_time, message_size, sender, recipients[{address, delay_reason}] (Postfix 3.1+) | postqueue(1) |
 //! | `postqueue -f` / `-i ID`, `postsuper -h`/`-H`/`-d ID` | flush, deliver one, hold, release, delete (root only) | postqueue(1), postsuper(1) |
+//! | `exim -bp` (exim4 on Debian) | per message "age size id <sender>" and "*** frozen ***", then a line per recipient, D before delivered ones | exim(8): -bp; spec ch. 5 "Mail queue" |
+//! | `exim -qf`, `-M ID`, `-Mf`/`-Mt ID`, `-Mrm ID` | retry all, deliver one, freeze/thaw, remove (root or an admin user) | exim(8) |
 //! | `doveadm who -1` | one line per connection: username, service, pid, ip | doveadm-who(1) |
 //! | `unbound-control stats_noreset` | name=value: total.num.queries, total.num.cachehits, total.num.cachemiss, total.requestlist.avg, time.up; num.answer.rcode.* with extended-statistics | unbound-control(8); daemon/remote.c |
 //! | `rndc status` | "number of zones: N", "recursive clients: a/b/c", "tcp clients: a/b", "server is up and running" | rndc(8) |
@@ -114,6 +116,121 @@ pub fn postfix_action(act: &str, key: &str) -> Result<Plan, String> {
         _ => return Err(format!("Postfix's queue can be flushed, or a message delivered, held, released or deleted, not {}", crate::util::sanitize(act))),
     };
     let mut p = Plan::new(title, "app:postfix").step(step);
+    p.notes.push(note.into());
+    Ok(p)
+}
+
+// ------------------------------------------------------------------------------- Exim
+
+/// Debian's binary is exim4 (exim is a link to it, where present); RHEL's is exim.
+fn exim_bin() -> &'static str {
+    if crate::util::which("exim4") { "exim4" } else { "exim" }
+}
+
+/// One message in Exim's queue (`exim -bp`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EximMsg {
+    pub id: String,
+    /// Seconds in the queue (Exim rounds to minutes, hours or days).
+    pub age: f64,
+    pub size: String,
+    pub sender: String,
+    pub frozen: bool,
+    /// Recipients still to deliver (those marked D are done).
+    pub to: Vec<String>,
+}
+
+/// `exim -bp`: a line per message, "age size id <sender>" and " *** frozen ***", then one
+/// indented line per recipient ("D" before those already delivered), then a blank line.
+pub fn parse_exim_bp(t: &str) -> Vec<EximMsg> {
+    let mut v: Vec<EximMsg> = Vec::new();
+    for l in t.lines() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let age = f.first().and_then(|a| {
+            let (n, u) = a.split_at(a.len().saturating_sub(1));
+            let n: f64 = n.parse().ok()?;
+            Some(n * match u {
+                "m" => 60.0,
+                "h" => 3600.0,
+                "d" => 86_400.0,
+                _ => return None,
+            })
+        });
+        // a message line: age, size, id, <sender>
+        if let (Some(age), Some(sender)) = (age, f.get(3).filter(|s| s.starts_with('<'))) {
+            v.push(EximMsg { id: f[2].to_string(), age, size: f[1].to_string(), sender: sender.trim_matches(['<', '>']).to_string(), frozen: l.contains("*** frozen ***"), to: Vec::new() });
+        } else if let Some(m) = v.last_mut()
+            && l.starts_with(char::is_whitespace)
+            && f.first() != Some(&"D")
+        {
+            m.to.push(f.last().unwrap_or(&"").to_string());
+        }
+    }
+    v
+}
+
+pub fn exim(x: &mut Sample) {
+    let bin = exim_bin();
+    let o = crate::util::run(&[bin, "-bp"]);
+    if o.code != 0 {
+        return x.errors.push(format!("{bin} -bp: {}", o.err.lines().next().unwrap_or("failed")));
+    }
+    let q = parse_exim_bp(&o.out);
+    let frozen = q.iter().filter(|m| m.frozen).count() as f64;
+    let n = q.len() as f64;
+    let oldest = q.iter().map(|m| m.age).fold(0.0, f64::max);
+    x.gauge("queue", n);
+    x.gauge("frozen", frozen);
+    x.signal("queue", "Queue", n, format!("{n:.0} messages, {frozen:.0} frozen"));
+    x.signal("oldest", "Oldest", oldest, if q.is_empty() { "empty".into() } else { super::age(oldest) });
+    x.checks.push(Check::new("queue", n, format!("{n:.0} messages queued"), "warn at 10 (clears at 5), critical at 20 (clears at 10): no monitoring tool ships an Exim default (Checkmk, Netdata and Zabbix have none), so these are Checkmk's postfix_mailq deferred-queue levels", "Mail Exim couldn't deliver yet and keeps retrying (a relay refusing, DNS, a full mailbox). f retries everything now; exim -Mvh ID shows a message's headers.").warn(10.0, 5.0).crit(20.0, 10.0));
+    x.checks.push(Check::new("frozen", frozen, format!("{frozen:.0} frozen messages"), "any: Exim stops retrying a frozen message until it is thawed or removed", "Exim freezes mail it can't deliver and can't bounce (a bounce that bounced), or that would loop back to itself. H thaws one to retry it; X removes it.").warn(1.0, 1.0));
+    let rows = q
+        .iter()
+        .map(|m| {
+            let mut r = row(m.id.clone(), vec![m.id.clone(), if m.frozen { "frozen".into() } else { "waiting".into() }, super::age(m.age), m.size.clone(), if m.sender.is_empty() { "<> (a bounce)".into() } else { m.sender.clone() }, m.to.join(", ")]);
+            r.level = if m.frozen { Level::Warn } else { Level::Ok };
+            r
+        })
+        .collect();
+    x.list("queue", "The mail queue", &["ID", "STATE", "AGE", "SIZE", "FROM", "TO"], rows);
+    x.sources.push(format!("{bin} -bp"));
+}
+
+/// An Exim message id: 1xcZW2-0003eW-0C, or the longer form of Exim 4.97 and later. Letters,
+/// digits and dashes only, so it can't be read as an option.
+fn exim_id(id: &str) -> bool {
+    (16..=32).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !id.starts_with('-')
+}
+
+pub fn exim_action(act: &str, key: &str) -> Result<Plan, String> {
+    let bin = exim_bin();
+    let id = key;
+    let need = || if exim_id(id) { Ok(()) } else { Err(format!("{} isn't an Exim message id", crate::util::sanitize(id))) };
+    let (title, step, note) = match act {
+        "flush" => ("Try to deliver all queued mail now".to_string(), Step::run(&[bin, "-qf"]), "every waiting message is retried now (exim -qf); frozen ones stay frozen"),
+        "deliver" => {
+            need()?;
+            (format!("Try to deliver message {id} now"), Step::run(&[bin, "-M", id]), "one message retried now; a frozen one is thawed first (exim -M)")
+        }
+        "freeze" => {
+            need()?;
+            (format!("Freeze message {id}"), Step::run_undo(&[bin, "-Mf", id], &[bin, "-Mt", id]), "Exim won't try a frozen message until it is thawed; a rollback thaws it")
+        }
+        "thaw" => {
+            need()?;
+            (format!("Thaw message {id}"), Step::run_undo(&[bin, "-Mt", id], &[bin, "-Mf", id]), "retried with the rest on the next queue run; a rollback freezes it again")
+        }
+        "delete" => {
+            need()?;
+            (format!("Remove message {id} from the queue"), Step::run(&[bin, "-Mrm", id]), "one-way: the message is gone, and its sender isn't told (exim -Mrm)")
+        }
+        _ => return Err(format!("Exim's queue can be flushed, or a message delivered, frozen, thawed or removed, not {}", crate::util::sanitize(act))),
+    };
+    let mut p = Plan::new(title, "app:exim").step(step);
     p.notes.push(note.into());
     Ok(p)
 }
@@ -313,6 +430,25 @@ mod tests {
 
     fn fx(n: &str) -> String {
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/appstats").join(n)).unwrap()
+    }
+
+    /// Exim 4.96 on Debian 12 (the lab: mail to a smarthost on the local host is frozen as a
+    /// loop), and the other forms -bp shows: a bounce, a delivered recipient, hours and days,
+    /// 4.97's longer ids.
+    #[test]
+    fn exim_queue() {
+        let q = parse_exim_bp(&fx("exim-bp.txt"));
+        assert_eq!(q.len(), 38);
+        assert!(q.iter().all(|m| m.frozen && m.sender.starts_with("root@") && m.to == ["someone@example.net"]));
+        assert_eq!((q[0].id.as_str(), q[0].age, q[0].size.as_str()), ("1xcZW2-0003eW-0C", 720.0, "428"));
+        let q = parse_exim_bp("25h  2.1K 1xcZW2-0003eW-0C <> *** frozen ***\n          a@b.example\n\n 3d   512 1xcZWM-000000003g9-2727 <x@y.example>\n        D c@d.example\n          e@f.example\n\n");
+        assert_eq!((q[0].age, q[0].sender.as_str(), q[0].frozen, q[0].size.as_str()), (90_000.0, "", true, "2.1K"));
+        assert_eq!((q[1].age, q[1].frozen, q[1].to.clone()), (259_200.0, false, vec!["e@f.example".to_string()]));
+        assert!(exim_id(&q[1].id) && !exim_id("-Mrm") && !exim_id("1xcZW2 -0003eW-0C"));
+        assert!(exim_action("delete", "-qff").is_err() && exim_action("freeze", "1xcZW2-0003eW-0C").is_ok());
+        // freeze and thaw undo each other
+        let p = exim_action("thaw", "1xcZW2-0003eW-0C").unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv[1] == "-Mt" && u[1] == "-Mf"));
     }
 
     #[test]

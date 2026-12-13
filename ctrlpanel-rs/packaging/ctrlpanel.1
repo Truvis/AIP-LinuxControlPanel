@@ -286,7 +286,9 @@ apart (default 2) so counters become rates: its own figures (nginx's stub_status
 log, Apache's mod_status, HAProxy's stats socket, MariaDB's and MySQL's GLOBAL STATUS and
 process list, PostgreSQL's pg_stat views, Redis's INFO and slow log, Memcached's stats,
 Postfix's queue, Dovecot's logged\-in users, Unbound's and BIND's counters, fail2ban's jails,
-Squid's cache manager; a Prometheus /metrics page on its own ports for other apps), its CPU,
+Squid's cache manager, PHP\-FPM's status page over FastCGI on the pool's socket, Exim's queue,
+Varnish's varnishstat and backends, Samba's smbstatus, CUPS's lpstat, RabbitMQ's queues and
+connections; a Prometheus /metrics page on its own ports for other apps), its CPU,
 memory, disk I/O and connections, what they mean against its limits (each with the rule and
 whose default it is: Netdata, Datadog, Zabbix, Elastic, Percona PMM, Checkmk), and its
 sessions, servers, queue or top paths. Databases are reached as root without a password where
@@ -322,13 +324,40 @@ and
 .B unban
 (fail2ban, "JAIL ADDRESS"),
 .B kick
-(Dovecot, a user).
+(Dovecot, a user),
+.BR flush ,
+.BR deliver ,
+.BR freeze ,
+.B thaw
+and
+.B delete
+(Exim, a message id),
+.BR sick ,
+.B auto
+and
+.B flush\-cache
+(Varnish, a backend),
+.B kick
+and
+.B close\-share
+(Samba, a client address or share),
+.BR cancel ,
+.BR hold ,
+.B release
+(CUPS, a job id),
+.B stop
+and
+.B start
+(CUPS, a printer),
+.B purge
+(RabbitMQ, a queue).
 .TP
 .BI "apps setup" " APP" " status\-page\fR|\fPcontrol"
 Turn on what
 .B apps stats
 offers: a status page for nginx (stub_status on its own loopback server) or Apache (mod_status,
-local requests only), or Unbound's local control socket. Checked with the app's own test and
+local requests only), Unbound's local control socket, or PHP\-FPM's status page
+(pm.status_path, answered only on the pool's own socket). Checked with the app's own test and
 reloaded; either failing undoes it.
 .SS Network interfaces
 Each interface is traced to the tool that configures it: NetworkManager (its device state and
