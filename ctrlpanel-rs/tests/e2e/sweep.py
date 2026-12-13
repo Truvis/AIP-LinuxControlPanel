@@ -40,10 +40,13 @@ DISTROS = {
 COMMON = ["e2e.sh", "e2e-hooks.sh", "e2e-preload.sh", "e2e-checks.sh", "e2e-persist.sh",
           "e2e-report.sh", "e2e-apps.sh", "e2e-manage.sh", "e2e-perfhist.sh", "e2e-autofs.sh",
           "e2e-interrupt.py", "e2e-startup.sh", "e2e-sshkeys.sh", "sshkeys_ui.py", "settings_ui.py",
-          "e2e-backups.sh", "e2e-flatpak.sh", "e2e-autostart.py", "e2e-upgrades.sh",
+          "e2e-backups.sh", "e2e-flatpak.sh", "e2e-autostart.py",
           "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh"]
 EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch": ["e2e-arch.sh"],
          "deb": ["upgrades_ui.py"]}
+# after everything else: it installs every pending update, which the suites before it read
+# (upgrades_ui.py's pending updates, e2e-rpm.sh's pending security update)
+LAST = ["e2e-upgrades.sh"]
 SKIP = {("arch", "e2e-autofs.sh"): "autofs is only in the AUR"}
 # a suite whose tool isn't packaged for the distribution (sweep-boot.sh's extras) is skipped,
 # saying so, rather than failed
@@ -164,7 +167,7 @@ def run_distro(name, binary, out, results, lock):
     note("os", sh(["docker", "exec", c, "sh", "-c", ". /etc/os-release; echo $PRETTY_NAME"]).stdout.strip())
     # pyte needs Python 3.8 (AlmaLinux and Rocky 8 have 3.6)
     py38 = sh([*inside(c), "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], timeout=120).returncode == 0
-    for suite in COMMON + EXTRA[fam]:
+    for suite in COMMON + EXTRA[fam] + LAST:
         if only and suite not in only:
             continue
         if (fam, suite) in SKIP:

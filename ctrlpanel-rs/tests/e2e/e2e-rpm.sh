@@ -35,7 +35,18 @@ check "expat has an update waiting" sh -c "dnf -q check-update expat >/dev/null 
 # expat's update isn't always a security one (Fedora 44's is an enhancement, FEDORA-2026-bc2c2b5273):
 # then the first package a pending security advisory names. The package is the word ending in an
 # architecture, on dnf 4's three columns and dnf5's five alike.
-SEC=$(dnf -q updateinfo list --updates --security 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i ~ /\.(x86_64|noarch|aarch64|i686)$/) print $i}' | sed -E 's/-[^-]+-[^-]+\.[^.]+$//' | sort -u)
+sec_pkgs() { dnf -q updateinfo list "$1" --security 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i ~ /\.(x86_64|noarch|aarch64|i686)$/) print $i}' | sed -E 's/-[^-]+-[^-]+\.[^.]+$//' | sort -u; }
+SEC=$(sec_pkgs --updates)
+# none pending (seen on AlmaLinux 10.3: expat's update isn't a security one, and the
+# image had every security fix): put back the version before an installed security fix, where the
+# repositories still hold it
+if [ -z "$SEC" ]; then
+    for p in $(sec_pkgs --installed | grep -vxE 'glibc.*|systemd.*|dnf.*|rpm.*|python3.*|openssl.*|kernel.*' | head -8); do
+        dnf -y -q downgrade "$p" >/dev/null 2>&1 || continue
+        SEC=$(sec_pkgs --updates)
+        [ -n "$SEC" ] && break
+    done
+fi
 echo "$SEC" | grep -qx expat && SEC=expat || SEC=$(echo "$SEC" | head -1)
 # CentOS Stream's repositories publish no advisories (no updateinfo): nothing is flagged security
 ADVISORIES=$(dnf -q updateinfo list --updates 2>/dev/null | grep -c .)

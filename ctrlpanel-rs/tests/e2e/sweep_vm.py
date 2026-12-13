@@ -45,8 +45,10 @@ def groups(fam):
                             (f"python3 /work/troubleshoot_ui.py {B}", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
                             (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 900),
                             # these two plant inert stand-ins (and take them away): after the checks
-                            # that expect a clean system
-                            (f"sh /work/e2e-rootkit-views.sh {B} /work/rk", 1800),
+                            # that expect a clean system, with a reboot between them, since the
+                            # kernel keeps logging the eBPF stand-in's bpf_probe_write_user warning
+                            # (which the footholds' clean-system scan rightly flags)
+                            (f"sh /work/e2e-rootkit-views.sh {B} /work/rk", 1800), "reboot",
                             (f"sh /work/e2e-rootkit-footholds.sh {B} /work/rk", 1800)]),
         # not the RHEL family's kernels: they have no btrfs
         "btrfs": ("4x1G", "", [(f"sh /work/e2e-btrfs.sh {B}", 2400), (f"python3 /work/btrfs_ui.py {B}", 900)]),
