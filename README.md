@@ -1043,7 +1043,7 @@ than about version 240, some views have less detail.
 
 ### Tests
 
-- `cargo test`: 539 unit tests (537 run by default; `sys::modules::real_tree` needs
+- `cargo test`: 544 unit tests (542 run by default; `sys::modules::real_tree` needs
   `CTRLPANEL_KROOT` pointing at a real module tree, and `sys::repocat::tests::vendor_urls` lists
   the vendors' URLs for `repo_urls.py`). Whole plans run inside a temporary root directory with
   scripted command output, so apply and rollback are tested without touching the build machine.
