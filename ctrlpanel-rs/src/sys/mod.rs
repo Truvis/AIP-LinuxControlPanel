@@ -58,6 +58,7 @@ pub mod sysctl_docs;
 pub mod power;
 // The public keys that may log in to each account: list, add, remove, fix permissions.
 pub mod sshkeys;
+pub mod sshpairs;
 // Password aging, setting a password through passwd, and the failed-login counter.
 pub mod aging;
 // TLS certificates in use here and CAs added to the trust store.

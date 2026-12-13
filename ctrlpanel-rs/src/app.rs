@@ -151,6 +151,9 @@ pub enum Act {
         /// Tells the view which form the values come from.
         tag: &'static str,
     },
+    /// Copy text to the clipboard (the panel's, and the terminal's through OSC 52): public
+    /// keys and fingerprints, never a secret.
+    Copy(String),
     /// Open a file in the user's editor; `initial` is the content for a new file (None: the
     /// file as it is). The result goes to [`View::edited`].
     Edit {
@@ -162,7 +165,7 @@ pub enum Act {
 }
 
 /// One line of a form: a label, the value being edited, and a hint shown for it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Field {
     /// Shown before the value, right-aligned with the other labels.
     pub label: String,
@@ -177,12 +180,21 @@ pub struct Field {
     pub show_if: Option<(usize, String)>,
     /// A password: drawn as dots, never copied with Ctrl-C.
     pub secret: bool,
+    /// Takes several lines (a pasted private key): a paste keeps its line breaks, and the field
+    /// draws as a count of what was pasted.
+    pub multiline: bool,
 }
 
 impl Field {
     /// A text field with its label, starting value and hint.
     pub fn new(label: &str, value: impl Into<String>, hint: &str) -> Field {
-        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None, secret: false }
+        Field { label: label.into(), value: value.into(), hint: hint.into(), choices: Vec::new(), show_if: None, secret: false, multiline: false }
+    }
+
+    /// A secret that is pasted rather than typed, line breaks and all (a private key): drawn as
+    /// how many lines came in, never copied with Ctrl-C.
+    pub fn pasted(label: &str, hint: &str) -> Field {
+        Field { multiline: true, ..Field::secret(label, hint) }
     }
 
     /// A password field: what is typed shows as dots and stays out of the clipboard.
@@ -223,6 +235,17 @@ impl Field {
         self.choices.len() > 6
     }
 }
+
+/// A field for debugging output, its value left out when it is a secret (a password, a key).
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.secret { format!("<secret, {} bytes>", self.value.len()) } else { self.value.clone() };
+        f.debug_struct("Field").field("label", &self.label).field("value", &value).field("choices", &self.choices).field("show_if", &self.show_if).finish()
+    }
+}
+
+/// The most a multi-line field ([`Field::pasted`]) takes: a private key file is a few KiB.
+const MULTILINE_MAX: usize = 64 << 10;
 
 /// Whether a form's field `i` is shown, given the values of the fields it depends on.
 fn shown(fields: &[Field], i: usize) -> bool {
@@ -1200,7 +1223,17 @@ impl App {
                 if let Some(f) = fields.get_mut(*focus)
                     && f.choices.is_empty()
                 {
-                    f.value.extend(text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()));
+                    if f.multiline {
+                        // a key file: its lines kept (CR dropped), at most 64 KiB
+                        for c in text.chars().filter(|c| *c == '\n' || !c.is_control()) {
+                            if f.value.len() >= MULTILINE_MAX {
+                                break;
+                            }
+                            f.value.push(c);
+                        }
+                    } else {
+                        f.value.extend(text.chars().take_while(|c| *c != '\n' && *c != '\r').filter(|c| !c.is_control()));
+                    }
                 }
             }
             None if self.filtering => {
@@ -1223,6 +1256,7 @@ impl App {
         }
         match a {
             Act::None => {}
+            Act::Copy(text) => self.copy(text),
             Act::Prepare { title, job } => {
                 self.origin = self.cur;
                 let (tx, rx) = channel();
@@ -2044,6 +2078,11 @@ impl App {
                         self.handle(a);
                         return;
                     }
+                    // A key pasted where the terminal doesn't bracket pastes arrives as keys: until its
+                    // END line, Enter is one of its line breaks, not the end of the form.
+                    KeyCode::Enter if fields.get(focus).is_some_and(|f| f.multiline && f.value.contains("-----BEGIN") && !f.value.contains("-----END") && f.value.len() < MULTILINE_MAX) => {
+                        fields[focus].value.push('\n');
+                    }
                     // The trimmed values go to the view that asked, which returns what to do next, or
                     // an error that keeps the form open. A hidden field counts as empty.
                     KeyCode::Enter => {
@@ -2167,9 +2206,9 @@ impl App {
                             f.value.clear();
                         }
                     }
-                    // At most 300 bytes a field.
+                    // At most 300 bytes a field (a pasted key: 64 KiB).
                     KeyCode::Char(c) if !c.is_control() => {
-                        if let Some(f) = fields.get_mut(focus).filter(|f| f.value.len() < 300) {
+                        if let Some(f) = fields.get_mut(focus).filter(|f| f.value.len() < if f.multiline { MULTILINE_MAX } else { 300 }) {
                             f.value.push(c);
                         }
                     }
@@ -3512,7 +3551,15 @@ impl App {
                     } else {
                         // the value, the cursor, and the rest of the box filled
                         let shown_v: String = {
-                            let v = if f.secret { "•".repeat(f.value.chars().count()) } else { f.value.clone() };
+                            let v = if f.multiline {
+                                // what came in, counted: a key's text isn't shown, not even as dots
+                                let lines = f.value.trim_end().lines().count();
+                                if f.value.is_empty() { String::new() } else { format!("•••• {lines} line{} pasted, {} characters (Ctrl-U clears)", if lines == 1 { "" } else { "s" }, f.value.trim_end().chars().count()) }
+                            } else if f.secret {
+                                "•".repeat(f.value.chars().count())
+                            } else {
+                                f.value.clone()
+                            };
                             let n = v.chars().count();
                             if n + 2 > box_w { v.chars().skip(n + 2 - box_w).collect() } else { v }
                         };

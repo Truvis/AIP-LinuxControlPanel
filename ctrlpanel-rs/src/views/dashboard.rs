@@ -319,7 +319,7 @@ impl Dashboard {
     /// foreground on that terminal. A click opens Users at Recent logins.
     fn draw_sessions(&self, f: &mut Frame, area: Rect) {
         let inner = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 1 });
-        hit(inner, Hit::Open(USERS, 4));
+        hit(inner, Hit::Open(USERS, crate::views::users::RECENT));
         let lines: Vec<Line> = match &self.info {
             Some(i) if i.sessions.is_empty() => vec![Line::from(Span::styled("nobody is logged in on a terminal", fg(MUTED)))],
             Some(i) => i
@@ -353,7 +353,7 @@ impl Dashboard {
     /// The newest logins from the login records, newest first. A click opens Users.
     fn draw_logins(&self, f: &mut Frame, area: Rect) {
         let inner = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 1 });
-        hit(inner, Hit::Open(USERS, 4));
+        hit(inner, Hit::Open(USERS, crate::views::users::RECENT));
         let lines: Vec<Line> = match &self.info {
             Some(i) if i.recent_logins.is_empty() => vec![Line::from(Span::styled("no login history", fg(MUTED)))],
             Some(i) => i
@@ -566,7 +566,7 @@ impl View for Dashboard {
             Some(None) => ("the journal can't be read".to_string(), DIM),
             None => (String::new(), DIM),
         };
-        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(USERS, 5));
+        hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Open(USERS, crate::views::users::FAILED));
         lines.push(kv("SSH failures", fl, fc));
         // recommended tools that would let the panel show more; a click opens the list to install them
         if let Some(sl) = self.slow.as_ref().filter(|sl| !sl.missing.is_empty()) {
