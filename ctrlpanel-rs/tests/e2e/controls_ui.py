@@ -214,6 +214,10 @@ if not container and os.path.isdir("/etc/audit"):
     filt("persist-sched")
     key("r", 2)
     check("r: its rules to pick, each with what it catches", wait_for("WHAT IT CATCHES", "TIER", "picked", t=30))
+    # the /etc/crontab pair (third and fourth): /etc/cron.d isn't on every machine (Fedora Cloud
+    # has no cronie), and a rule for a folder that isn't there is left out when it is added
+    key("\x1b[B", 0.5)
+    key("\x1b[B", 0.5)
     key(" ", 1)
     key(" ", 1)
     check("  space picks two", "2 picked" in text())
