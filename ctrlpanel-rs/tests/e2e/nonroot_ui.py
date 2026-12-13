@@ -66,8 +66,15 @@ def check(desc, cond, show=False):
 pump(6)
 check("the panel starts for a normal user", alive and "Sections" in text())
 check("  and says it is read-only", "read-only" in text())
+# the read-only label in the header offers the restart as root; n keeps it read-only
+x = next((l.find("read-only") for l in screen.display[:3] if "read-only" in l), -1)
+y = next((i for i, l in enumerate(screen.display[:3]) if "read-only" in l), 0)
+os.write(fd, f"\x1b[<0;{x + 2};{y + 1}M\x1b[<0;{x + 2};{y + 1}m".encode())
+pump(1.5)
+check("  a click on it offers the restart as root", "Root needed" in text(), True)
+key("n", 1)
 bad = []
-for sec in "1234567890-=+*!":
+for sec in "1234567890-=+*!,":
     key(sec, 3)
     seen = set()
     for tab in range(8):
@@ -89,8 +96,13 @@ check("no raw OS error, permission error or panic on any screen", not bad)
 for b in bad[:20]:
     print("        " + b)
 
-# a change: Security, the checks (slower to audit without root), f fixes the selected one
+# a change: Security, the checks (slower to audit without root), f fixes the selected one. The
+# sweep above left Security on its last tab: a click on Checks in the sidebar brings it back.
 key("0", 2)
+at = next(((l.find("Checks"), i) for i, l in enumerate(screen.display) if "├ Checks" in l or "├ ▸ Checks" in l), None)
+if at:
+    os.write(fd, f"\x1b[<0;{at[0] + 2};{at[1] + 1}M\x1b[<0;{at[0] + 2};{at[1] + 1}m".encode())
+    pump(2)
 end = time.time() + 120
 while time.time() < end and "audited" not in text():
     pump(0.5)

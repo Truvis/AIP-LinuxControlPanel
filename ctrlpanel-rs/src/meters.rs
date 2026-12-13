@@ -150,7 +150,8 @@ fn parts(m: &Meters) -> Vec<Part> {
     let label = |t: &str| Span::styled(format!("{t} "), fg(MUTED));
     let track = |pct: f64, w: usize| Span::styled(bar(pct, w), Style::new().fg(pct_color(pct)).bg(BG));
     let value = |t: String, c| Span::styled(t, bold(c));
-    let pctv = |p: f64| value(format!("{p:>3.0}%"), if p >= 75.0 { pct_color(p) } else { FG });
+    // a space before the number keeps a full bar from running into 100%
+    let pctv = |p: f64| value(format!(" {p:>3.0}%"), if p >= 75.0 { pct_color(p) } else { FG });
     let procs = (crate::views::PROCESSES, 0);
     let mut v = Vec::new();
     match m.cpu {
@@ -242,5 +243,7 @@ mod tests {
         assert!(all.iter().any(|t| t == "DISK r 2K w 3.4M"), "{all:?}");
         assert!(all.iter().any(|t| t == "NET ↓0 ↑500B"), "{all:?}");
         assert!(all.iter().any(|t| t.starts_with("CPU ") && t.ends_with(" 42%")), "{all:?}");
+        m.cpu = Some(100.0);
+        assert!(text(&parts(&m)[0]).ends_with("█████  100%") || text(&parts(&m)[0]).ends_with("█ 100%"), "{:?}", text(&parts(&m)[0]));
     }
 }
