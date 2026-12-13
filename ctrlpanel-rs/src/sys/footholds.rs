@@ -473,16 +473,26 @@ fn btime_mtime(p: &std::path::Path) -> Option<(i64, i64)> {
 /// The directories programs run from.
 const BIN_DIRS: [&str; 4] = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 
+/// Whether a file was backdated: created more than a day after the system was laid down
+/// (`laid`, the earliest birth time in the program directories), with a modification time from
+/// before then. Files that came with the system, from an installer, a cloud image or a container
+/// layer, were all born when it was laid down, with their package's older times, so they don't
+/// count; a tool dropped later and given an old time (touch -r, touch -d) does.
+pub fn backdated(btime: i64, mtime: i64, laid: i64) -> bool {
+    btime > laid + 86_400 && mtime < laid
+}
+
 /// Regular files in the program directories that no package installed: a review; an alert when
-/// set-user-ID, or when their birth time is more than a day after their modification time (made
-/// to look older: touch -r, touch -d; utimensat can't set a birth time).
+/// set-user-ID, or when backdated (see [`backdated`]: a birth time can't be set from userspace,
+/// utimensat sets only the access and modification times).
 pub fn unpackaged(ctx: &Ctx) -> (Vec<Hit>, String) {
     use std::os::unix::fs::MetadataExt;
     if ctx.owner("/usr/bin/ls").is_none() {
         return (Vec::new(), "no package database to check against".into());
     }
     let mut seen = BTreeSet::new();
-    let (mut hits, mut files, mut odd) = (Vec::new(), 0, 0);
+    // every regular file: (path, set-user-ID, birth and modification times), and the unowned ones
+    let mut all: Vec<(String, bool, Option<(i64, i64)>)> = Vec::new();
     for d in BIN_DIRS {
         // /bin and /sbin are links to /usr on merged systems: read each real directory once
         let real = std::fs::canonicalize(ctx.root.p(d)).unwrap_or_else(|_| ctx.root.p(d));
@@ -492,27 +502,34 @@ pub fn unpackaged(ctx: &Ctx) -> (Vec<Hit>, String) {
         for n in ctx.list(d) {
             let p = format!("{d}/{n}");
             let Ok(m) = std::fs::symlink_metadata(ctx.root.p(&p)) else { continue };
-            if !m.is_file() {
-                continue;
+            if m.is_file() {
+                all.push((p.clone(), m.mode() & 0o4000 != 0, btime_mtime(&ctx.root.p(&p))));
             }
-            files += 1;
-            if unowned(ctx, &p) != Some(true) {
-                continue;
-            }
-            odd += 1;
-            let suid = m.mode() & 0o4000 != 0;
-            let stomped = btime_mtime(&ctx.root.p(&p)).filter(|(b, mt)| *b > *mt + 86_400);
-            let (level, what, why) = if let Some((b, mt)) = stomped {
-                (Level::Alert, format!("no package installed it; modified {} but created {}{}", crate::util::fmt_local(mt), crate::util::fmt_local(b), if suid { "; set-user-ID" } else { "" }), "Its modification time was set back before the file existed (touch -r or -d): made to look as old as its neighbours. The birth time can't be set from userspace (statx(2); ATT&CK T1070.006, T1036.005).")
-            } else if suid {
-                (Level::Alert, "no package installed it, and it is set-user-ID".to_string(), "Anyone who runs it runs it as its owner: a set-user-ID program nobody installed is a planted way back to root (ATT&CK T1548.001).")
-            } else {
-                (Level::Review, "no package installed it".to_string(), "A program dropped among the system's own: software installed by hand does this too, so does an attacker's tool named to blend in (ATT&CK T1036.005).")
-            };
-            hits.push(Hit::new(level, "unpackaged", &p, what, why));
         }
     }
-    (hits, format!("{files} files in the program directories, {odd} that no package installed"))
+    // when the system was laid down: the earliest birth among them
+    let laid = all.iter().filter_map(|(_, _, t)| t.map(|(b, _)| b)).min();
+    let (mut hits, mut odd) = (Vec::new(), 0);
+    for (p, suid, times) in &all {
+        if unowned(ctx, p) != Some(true) {
+            continue;
+        }
+        odd += 1;
+        let stomped = match (times, laid) {
+            (Some((b, mt)), Some(l)) if backdated(*b, *mt, l) => Some((*b, *mt)),
+            _ => None,
+        };
+        let (level, what, why) = if let Some((b, mt)) = stomped {
+            (Level::Alert, format!("no package installed it; created {} but dated {}, before the system was laid down ({}){}", crate::util::fmt_local(b), crate::util::fmt_local(mt), crate::util::fmt_local(laid.unwrap_or(0)), if *suid { "; set-user-ID" } else { "" }), "Dropped after the system was installed and dated to look as if it came with it (touch -r or -d; a copy that kept its times, cp -p or rsync -a, looks the same). The birth time can't be set from userspace (statx(2); ATT&CK T1070.006, T1036.005).")
+        } else if *suid {
+            (Level::Alert, "no package installed it, and it is set-user-ID".to_string(), "Anyone who runs it runs it as its owner: a set-user-ID program nobody installed is a planted way back to root (ATT&CK T1548.001).")
+        } else {
+            (Level::Review, "no package installed it".to_string(), "A program dropped among the system's own: software installed by hand and some image builders do this too, so does an attacker's tool named to blend in (ATT&CK T1036.005).")
+        };
+        hits.push(Hit::new(level, "unpackaged", p, what, why));
+    }
+    let when = laid.map(|l| format!("; laid down {}", crate::util::fmt_local(l))).unwrap_or_default();
+    (hits, format!("{} files in the program directories, {odd} that no package installed{when}", all.len()))
 }
 
 #[cfg(test)]
@@ -676,6 +693,16 @@ mod tests {
         // no database: says so
         let ctx = Ctx::fake(tree("unpk-nodb", &[("/usr/bin/x", "x")]), Family::Debian, &[]);
         assert_eq!(unpackaged(&ctx).1, "no package database to check against");
+    }
+
+    /// Backdated: born more than a day after the system was laid down, dated before it. A file
+    /// from the image (born when it was laid down, an older package time) isn't.
+    #[test]
+    fn backdating() {
+        let laid = 1_765_000_000;
+        assert!(backdated(laid + 4 * 86_400, laid - 400 * 86_400, laid), "dropped later, dated years back");
+        assert!(!backdated(laid + 60, laid - 400 * 86_400, laid), "came with the image");
+        assert!(!backdated(laid + 4 * 86_400, laid + 3 * 86_400, laid), "dropped later with its own time");
     }
 
     /// statx gives a birth time where the file system keeps one; a file backdated with

@@ -91,7 +91,7 @@ assert not [r for r in rk if r['status'] == 'fail'], rk"
 
 section "deep: every PID and port, the packages"
 start=$(date +%s); scan deep; took=$(( $(date +%s) - start ))
-check "ran the deep checks too ($took s)" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 26"
+check "ran the deep checks too ($took s)" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 29"
 if [ "$(alerts)" = "" ]; then ok "no alert on the clean system, threads and ephemeral ports included"; else bad "alerts:"; alerts; fi
 python3 -c "import json; d=json.load(open('$O/scan.json')); [print('  ', r['check'] + ':', r['summary']) for r in d['ran'] if r['check'] in ('Hidden processes', 'Hidden ports', 'Package verification')]"
 
