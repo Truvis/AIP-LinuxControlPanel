@@ -1,0 +1,13 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages will be upgraded:
+  libc-bin libc6 libzstd1
+3 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst libc6 [2.41-12+deb13u5] (2.41-12+deb13u6 Debian-Security:13/stable-security [amd64])
+Conf libc6 (2.41-12+deb13u6 Debian-Security:13/stable-security [amd64])
+Inst libc-bin [2.41-12+deb13u5] (2.41-12+deb13u6 Debian-Security:13/stable-security [amd64])
+Conf libc-bin (2.41-12+deb13u6 Debian-Security:13/stable-security [amd64])
+Inst libzstd1 [1.5.7+dfsg-1] (1.5.7+dfsg-1+deb13u1 Debian-Security:13/stable-security [amd64])
+Conf libzstd1 (1.5.7+dfsg-1+deb13u1 Debian-Security:13/stable-security [amd64])

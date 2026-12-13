@@ -40,6 +40,8 @@ pub struct Packages {
     table: TableView,
     /// Lists pending updates in the background (from cached metadata).
     updates: Loader<Result<Vec<Update>, String>>,
+    /// When the package metadata the list was read from was refreshed.
+    lists_at: Option<u64>,
     /// Lists installed packages in the background, only when needed (it can be long).
     installed: Loader<Result<Vec<(String, String)>, String>>,
     /// Pending updates, or why they can't be listed.
@@ -113,7 +115,7 @@ impl Packages {
                     let mut v = v.clone();
                     v.sort_by(|a, b| b.security.cmp(&a.security).then(a.name.cmp(&b.name)));
                     v.iter()
-                        .map(|u| TRow::new(u.name.clone(), vec![u.name.clone(), u.from.clone(), u.to.clone(), if u.security { "security".into() } else { String::new() }]).color(3, RED).color(0, if u.security { YELLOW } else { FG }))
+                        .map(|u| TRow::new(u.name.clone(), vec![u.name.clone(), u.from.clone(), u.to.clone(), if u.security { "security".into() } else { String::new() }, u.status.clone()]).color(3, RED).color(0, if u.security { YELLOW } else { FG }).color(4, MUTED))
                         .collect()
                 }
                 Err(e) => err(e),
@@ -343,15 +345,24 @@ impl Packages {
         })
     }
 
-    /// Offer an upgrade of everything, or of security updates only where the distribution can
-    /// tell them apart. Upgrades can't be rolled back by ctrlpanel.
-    fn upgrade(&self, sh: &Shared, security: bool) -> Act {
-        let n = match (&self.data_updates, security) {
-            (Ok(v), true) => Some(v.iter().filter(|u| u.security).count()),
-            (Ok(v), false) => Some(v.len()),
-            _ => None,
+    /// Offer an upgrade: of everything an upgrade can install, of security updates only where
+    /// the distribution can tell them apart, or a full one (which may remove packages). The
+    /// metadata is refreshed and the upgrade simulated first, on a background thread, so the
+    /// confirmation says what it will do. Upgrades can't be rolled back by ctrlpanel.
+    fn upgrade(&self, sh: &Shared, kind: packages::Kind) -> Act {
+        let family = sh.distro.family;
+        let what = match kind {
+            packages::Kind::All => "the upgrade",
+            packages::Kind::Security => "the security updates",
+            packages::Kind::Full => "the full upgrade",
         };
-        Act::plan(packages::upgrade_plan(sh.distro.family, security, n))
+        Act::Prepare {
+            title: format!("Working out {what} (refreshing the package lists first)"),
+            job: Box::new(move || match packages::upgrade_preview(family, kind, true) {
+                Err(e) if packages::nothing_to_do(&e) => Err(format!("nothing to do: {e}")),
+                r => r,
+            }),
+        }
     }
 }
 
@@ -373,6 +384,7 @@ impl View for Packages {
     /// Take in finished lists and searches; the update counts also go to the summary.
     fn poll(&mut self, sh: &Shared) {
         if let Some(r) = self.updates.poll() {
+            self.lists_at = packages::lists_refreshed(sh.distro.family);
             if let Ok(v) = &r {
                 let c = (v.len(), v.iter().filter(|u| u.security).count());
                 self.counts = Some(c);
@@ -418,8 +430,13 @@ impl View for Packages {
             let title = if self.found.busy() { format!("Search {} {}", self.term, spinner()) } else if self.term.is_empty() { "Search (f finds packages)".into() } else { format!("Search: {}  (i installs, x removes)", self.term) };
             self.table.render(f, body, &title, &["PACKAGE", "", "SUMMARY"], &[Constraint::Length(32), Constraint::Length(10), Constraint::Min(20)], true);
         } else if self.sub == 0 {
-            let title = if self.updates.busy() { format!("Pending updates {} (from cached metadata; r refreshes)", spinner()) } else { "Pending updates (from cached metadata; r refreshes)".into() };
-            self.table.render(f, body, &title, &["PACKAGE", "INSTALLED", "AVAILABLE", ""], &[Constraint::Min(24), Constraint::Length(28), Constraint::Length(28), Constraint::Length(9)], true);
+            // how old the lists are: an upgrade refreshes them first, but this list is read from them
+            let age = match self.lists_at {
+                Some(t) => format!("package lists from {} ago", crate::util::fmt_duration(crate::util::now_epoch().saturating_sub(t))),
+                None => "from cached metadata".into(),
+            };
+            let title = if self.updates.busy() { format!("Pending updates {} ({age}; r refreshes)", spinner()) } else { format!("Pending updates ({age}; r refreshes; U, S and D refresh them first)") };
+            self.table.render(f, body, &title, &["PACKAGE", "INSTALLED", "AVAILABLE", "", "NOT IN AN UPGRADE"], &[Constraint::Min(24), Constraint::Length(28), Constraint::Length(28), Constraint::Length(9), Constraint::Length(20)], true);
         } else if self.sub == RECOMMENDED {
             let missing = self.rec.iter().filter(|r| !r.2).count();
             let title = if missing == 0 { "Recommended tools: all installed".to_string() } else { format!("Recommended tools: {missing} missing; each lets the panel show more (Enter: install · a: install all missing)") };
@@ -563,8 +580,13 @@ impl View for Packages {
                 None => Act::None,
             },
             KeyCode::Char('a') if self.sub == RECOMMENDED => Act::plan(crate::sys::recommend::install_plan(sh.distro.family, &crate::sys::recommend::missing(sh.distro.family))),
-            KeyCode::Char('U') => self.upgrade(sh, false),
-            KeyCode::Char('S') => self.upgrade(sh, true),
+            KeyCode::Char('U') => self.upgrade(sh, packages::Kind::All),
+            KeyCode::Char('S') => self.upgrade(sh, packages::Kind::Security),
+            KeyCode::Char('D') => self.upgrade(sh, packages::Kind::Full),
+            // F: fix an interrupted install (R refreshes the view everywhere)
+            KeyCode::Char('F') if sh.distro.family == crate::distro::Family::Debian => {
+                if packages::dpkg_interrupted() { Act::Confirm(packages::repair_plan()) } else { Act::info("no interrupted install to repair (dpkg's journal is clean)") }
+            }
             _ => Act::None,
         }
     }
@@ -686,7 +708,7 @@ impl View for Packages {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("r", "refresh"), ("U", "upgrade all"), ("S", "security only"), ("f", "find"), ("l", "install a file")],
+            0 => vec![("r", "refresh"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")],
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
             CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
@@ -715,7 +737,7 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_series: Vec::new(), series_for: None, holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), lists_at: None, installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_series: Vec::new(), series_for: None, holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
 }
 

@@ -280,7 +280,8 @@ USAGE
   ctrlpanel pkg repo refresh ID               fetch a third-party repository's key again (a vendor
                                               extends an expiring key), checked against the same pin
   ctrlpanel pkg refresh                       refresh the package metadata (apt-get update, dnf makecache)
-  ctrlpanel pkg upgrade [security]            upgrade every package, or install the security updates only
+  ctrlpanel pkg upgrade [security|full]       refresh the metadata, then upgrade (full: may remove packages)
+  ctrlpanel pkg repair                        finish an install that was cut short ('dpkg was interrupted')
   ctrlpanel pkg recommended [--json]          tools that let the panel show more, and which are missing
   ctrlpanel pkg recommended install           install the missing ones (one change; rollback removes them)
   ctrlpanel flatpak [--json]                  Flatpak remotes, installed apps and runtimes
@@ -863,7 +864,11 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
     }
     match engine.apply(plan) {
         Ok(rec) => {
-            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            if rec.undoable() {
+                println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            } else {
+                println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
+            }
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
@@ -3030,11 +3035,26 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         }
         ("pkg", Some("remove")) => m::remove(&ctx, &arg(1)),
         ("pkg", Some("refresh")) => sys::packages::refresh_plan(d.family).ok_or_else(|| "pacman: checkupdates syncs its own copy of the databases; nothing to refresh".to_string()),
-        ("pkg", Some("upgrade")) => match rest.get(1).map(String::as_str) {
-            None => sys::packages::upgrade_plan(d.family, false, None),
-            Some("security") => sys::packages::upgrade_plan(d.family, true, None),
-            Some(x) => Err(format!("unexpected argument {}: ctrlpanel pkg upgrade [security]", util::sanitize(x))),
-        },
+        ("pkg", Some("upgrade")) => {
+            use sys::packages::{Kind, nothing_to_do, upgrade_preview};
+            let kind = match rest.get(1).map(String::as_str) {
+                None => Kind::All,
+                Some("security") => Kind::Security,
+                Some("full") => Kind::Full,
+                Some(x) => return fail(format!("unexpected argument {}: ctrlpanel pkg upgrade [security|full]", util::sanitize(x))),
+            };
+            // a dry run reads the cached lists; a real one refreshes them first
+            match upgrade_preview(d.family, kind, !o.dry) {
+                Err(e) if nothing_to_do(&e) => {
+                    println!("{e}");
+                    return ExitCode::SUCCESS;
+                }
+                r => r,
+            }
+        }
+        ("pkg", Some("repair")) if d.family == distro::Family::Debian => {
+            if sys::packages::dpkg_interrupted() || o.dry { Ok(sys::packages::repair_plan()) } else { Err("no interrupted install to repair (dpkg's journal is clean)".into()) }
+        }
         ("fw", Some(v @ ("nat" | "forward" | "masquerade" | "ipforward"))) => {
             use sys::nat;
             let fw = sys::firewall::state(&ctx);
@@ -3763,7 +3783,11 @@ fn apply_typed(engine: &Engine, plan: &Plan, o: &Opts, name: &str) -> ExitCode {
     }
     match engine.apply(&p) {
         Ok(rec) => {
-            println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            if rec.undoable() {
+                println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
+            } else {
+                println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

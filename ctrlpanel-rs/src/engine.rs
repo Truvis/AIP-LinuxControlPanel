@@ -1023,8 +1023,9 @@ impl Engine {
                 undo.push(Undo::Sysctl { key: key.clone(), value: old.trim().replace('\t', " ") });
             }
             Step::Run { argv, undo: inverse } => {
-                // Up to 30 minutes: a step can be a package installation from a slow mirror.
-                let o = run_with_start_limit_retry(argv, STEP_TIMEOUT);
+                // Up to 30 minutes, or 4 hours for a package manager; once more after a metadata
+                // refresh when the package manager's metadata was out of date.
+                let o = run_step(argv, step_timeout(argv));
                 if !o.ok() {
                     // Cut short (a signal, Ctrl-C, the time limit), it may have done part of its
                     // work, as a stop job systemd carries on with; `systemctl enable --now` that
@@ -1033,7 +1034,13 @@ impl Engine {
                     if let (true, Some(u)) = (o.code == 124 || o.code > 128 || two_part_systemctl(argv), inverse) {
                         undo.push(Undo::Run { argv: u.clone() });
                     }
-                    return Err(o.reason());
+                    // a package manager's error line (apt prints warnings first), and what it means
+                    let all = format!("{}\n{}", o.err, o.out);
+                    let why = all.lines().find(|l| l.starts_with("E: ") || l.starts_with("Error: ") || l.starts_with("error: ")).map(crate::util::sanitize).unwrap_or_else(|| o.reason());
+                    return Err(match crate::sys::packages::failure_hint(&all) {
+                        Some(h) => format!("{why} ({h})"),
+                        None => why,
+                    });
                 }
                 undo.push(match inverse {
                     Some(u) => Undo::Run { argv: u.clone() },
@@ -1144,7 +1151,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Undo in reverse order; returns "" on success or a note listing failures.
+    /// Undo in reverse order; returns what was and wasn't rolled back, for the error message.
     fn undo_all(&self, undo: &[Undo], dir: &Path) -> String {
         let mut problems = Vec::new();
         for u in undo.iter().rev() {
@@ -1152,11 +1159,7 @@ impl Engine {
                 problems.push(e);
             }
         }
-        if problems.is_empty() {
-            "; everything done so far was rolled back".into()
-        } else {
-            format!("; rollback problems: {}", problems.join("; "))
-        }
+        rollback_note(undo, &problems)
     }
 
     /// Reverse one step. Where something changed in a way it can't safely undo over (a link that
@@ -1191,7 +1194,7 @@ impl Engine {
                 }
                 // As long as the step it undoes may take: reinstalling a package, or semodule
                 // rebuilding the SELinux policy (a minute on a slow machine), is as slow going back.
-                let o = run_with_start_limit_retry(argv, STEP_TIMEOUT);
+                let o = run_step(argv, step_timeout(argv));
                 if o.ok() { Ok(()) } else { Err(format!("{}: {}", argv.join(" "), o.reason())) }
             }
             // Remove the link only while it still points where this change left it; gone is fine.
@@ -1566,6 +1569,38 @@ pub fn diff(old: &str, new: &str) -> Vec<PreviewLine> {
 /// mirror, or an SELinux policy rebuild, and its undo is as slow.
 const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
 
+/// How long a package manager may take: a full upgrade from a slow mirror can run for hours, and
+/// stopping apt or dnf halfway through installing leaves half-configured packages behind (dpkg
+/// "was interrupted"), which is worse than waiting.
+const PACKAGE_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
+
+/// The time limit for a command: longer for package managers.
+fn step_timeout(argv: &[String]) -> Duration {
+    let prog = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("");
+    if matches!(prog, "apt-get" | "apt" | "aptitude" | "dpkg" | "unattended-upgrade" | "dnf" | "dnf5" | "yum" | "microdnf" | "pacman" | "zypper" | "flatpak" | "snap") { PACKAGE_TIMEOUT } else { STEP_TIMEOUT }
+}
+
+/// What a rollback did, for the end of a failed change's message: everything was rolled back;
+/// or nothing had run yet; or some steps can't be undone (a package upgrade, a deleted file) and
+/// stay done; or undoing some failed.
+fn rollback_note(undo: &[Undo], problems: &[String]) -> String {
+    let kept: Vec<&str> = undo.iter().filter_map(|u| if let Undo::Irreversible { what } = u { Some(what.as_str()) } else { None }).collect();
+    let undone = undo.len() - kept.len();
+    let mut note = if undo.is_empty() {
+        "; nothing had run before it, so there was nothing to roll back".to_string()
+    } else if kept.is_empty() {
+        "; everything done before it was rolled back".to_string()
+    } else if undone == 0 {
+        format!("; nothing was rolled back: what ran before it can't be undone ({})", kept.join("; "))
+    } else {
+        format!("; the rest was rolled back, apart from what can't be undone ({})", kept.join("; "))
+    };
+    if !problems.is_empty() {
+        note.push_str(&format!("; rollback problems: {}", problems.join("; ")));
+    }
+    note
+}
+
 /// How long an `after` command (a reload, daemon-reload, the boot menu's regeneration, every
 /// AppArmor profile reloaded) may take: more than a plain command's 30 seconds, which a big GRUB
 /// menu or many profiles on a slow machine can need.
@@ -1591,6 +1626,40 @@ fn run_with_start_limit_retry(argv: &[String], timeout: Duration) -> crate::util
             crate::util::run_timeout(&refs, timeout)
         }
         None => o,
+    }
+}
+
+/// A package manager asked the mirror for a file it no longer has: its metadata was out of date
+/// (a mirror replaces a package's file when a newer version comes out). The command that
+/// refreshes the metadata, to run before trying once more: apt-get update, dnf with --refresh,
+/// yum's expire-cache. None otherwise, and for pacman, where refreshing without upgrading would be
+/// a partial upgrade.
+fn stale_metadata_refresh(argv: &[String], o: &crate::util::Output) -> Option<Vec<String>> {
+    let prog = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("");
+    let all = format!("{}\n{}", o.err, o.out);
+    let s = |v: &[&str]| Some(v.iter().map(|x| x.to_string()).collect());
+    match prog {
+        "apt-get" | "apt" if all.contains("Failed to fetch") && all.contains("404") && !argv.iter().any(|a| a == "update") => s(&["apt-get", "update"]),
+        "dnf" | "dnf5" if all.contains("All mirrors were tried") || (all.contains("Cannot download") && all.contains("404")) => s(&["dnf", "-q", "makecache", "--refresh"]),
+        "yum" if all.contains("All mirrors were tried") || all.contains("[Errno 14] HTTP Error 404") => s(&["yum", "clean", "expire-cache"]),
+        _ => None,
+    }
+}
+
+/// Run a step's command, and once more after refreshing the metadata when it failed only
+/// because that was out of date ([`stale_metadata_refresh`]); the output then says so.
+fn run_step(argv: &[String], timeout: Duration) -> crate::util::Output {
+    let o = run_with_start_limit_retry(argv, timeout);
+    if o.ok() {
+        return o;
+    }
+    match stale_metadata_refresh(argv, &o) {
+        Some(refresh) if crate::util::run_timeout(&refresh.iter().map(String::as_str).collect::<Vec<_>>(), Duration::from_secs(600)).ok() => {
+            let mut again = run_with_start_limit_retry(argv, timeout);
+            again.err = format!("(the package metadata was out of date: {} refreshed it, then this ran again)\n{}", refresh.join(" "), again.err);
+            again
+        }
+        _ => o,
     }
 }
 
@@ -1653,6 +1722,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// What a failed change's message says about its rollback.
+    #[test]
+    fn rollback_notes() {
+        let up = Undo::Irreversible { what: "apt-get update".into() };
+        let file = Undo::Run { argv: vec!["true".into()] };
+        assert_eq!(rollback_note(&[], &[]), "; nothing had run before it, so there was nothing to roll back");
+        assert_eq!(rollback_note(std::slice::from_ref(&file), &[]), "; everything done before it was rolled back");
+        assert_eq!(rollback_note(std::slice::from_ref(&up), &[]), "; nothing was rolled back: what ran before it can't be undone (apt-get update)");
+        assert!(rollback_note(&[file, up], &["x: failed".into()]).ends_with("can't be undone (apt-get update); rollback problems: x: failed"));
+        assert_eq!(step_timeout(&["/usr/bin/apt-get".into(), "upgrade".into()]), PACKAGE_TIMEOUT);
+        assert_eq!(step_timeout(&["systemctl".into()]), STEP_TIMEOUT);
+        // a 404 from out-of-date lists: refresh and run again (not for apt-get update itself)
+        let out = |e: &str| crate::util::Output { code: 100, out: String::new(), err: e.into() };
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let e404 = out("E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/j/jq/libjq1_1.6-2.1ubuntu3.2_amd64.deb  404  Not Found [IP: 185.125.190.83 80]");
+        assert_eq!(stale_metadata_refresh(&argv(&["apt-get", "-y", "install", "jq"]), &e404), Some(argv(&["apt-get", "update"])));
+        assert_eq!(stale_metadata_refresh(&argv(&["apt-get", "update"]), &e404), None);
+        assert_eq!(stale_metadata_refresh(&argv(&["apt-get", "install", "x"]), &out("E: Unable to locate package x")), None);
+        assert_eq!(stale_metadata_refresh(&argv(&["dnf", "-y", "install", "x"]), &out("Error: Error downloading packages:\n  x-1.0: Cannot download, all mirrors were tried")), None, "dnf says it in lower case: no 404, no match");
+        assert_eq!(stale_metadata_refresh(&argv(&["dnf", "-y", "install", "x"]), &out("[MIRROR] x.rpm: Status code: 404\nError: Error downloading packages:\n  Cannot download Packages/x.rpm: All mirrors were tried")), Some(argv(&["dnf", "-q", "makecache", "--refresh"])));
+        assert_eq!(stale_metadata_refresh(&argv(&["pacman", "-S", "x"]), &out("error: failed retrieving file 'x' from mirror : 404")), None);
+    }
 
     /// A fresh, empty directory to use as the managed system, unique to this test and process.
     fn temp_root(tag: &str) -> Root {

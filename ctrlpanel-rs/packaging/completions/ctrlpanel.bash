@@ -492,9 +492,9 @@ _ctrlpanel() {
                 ;;
             pkg)
                 if ((n == 1)); then
-                    cand=(search install remove hold unhold repos repo recommended refresh upgrade)
+                    cand=(search install remove hold unhold repos repo recommended refresh upgrade repair)
                 elif ((n == 2)) && [[ $sub == upgrade ]]; then
-                    cand=(security)
+                    cand=(security full)
                 elif ((n == 2)) && [[ $sub == repo ]]; then
                     cand=(on off refresh)
                 elif ((n == 3)) && [[ $sub == repo ]]; then
