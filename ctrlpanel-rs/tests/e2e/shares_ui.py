@@ -63,7 +63,7 @@ def wait_for(*words, t=60):
 TAB, RIGHT = "\t", "\x1b[C"
 pump(5)
 key("7", 2)          # Storage
-for _ in range(11):  # ... Network disks, Shares
+for _ in range(12):  # ... Network disks, Shares
     key("v", 1.0)
 check("Storage > Shares shows the NFS server's and Samba's state", wait_for("Shares: NFS server", "Samba"))
 check("  with its keys in the key bar", all(k in text() for k in ["export over NFS", "share with Samba", "mount a share", "Samba password"]))

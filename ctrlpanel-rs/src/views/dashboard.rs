@@ -20,7 +20,8 @@ use ratatui::widgets::{Gauge, Paragraph, Sparkline};
 
 use crate::app::{Act, Field, Level, Loader, Shared, View};
 use crate::engine::{Plan, Record, Step};
-use crate::sys::hw::{self, Heat, Smart, Temp};
+use crate::sys::hw::{self, Heat, Temp};
+use crate::sys::smart::{self, Drive};
 use crate::sys::packages::{self, Change};
 use crate::views::{PACKAGES, SECURITY, SERVICES, USERS};
 use crate::sys::proc::{self, CpuTimes, Mem};
@@ -63,7 +64,9 @@ struct Info {
 /// every drive). Pending updates come from the Packages section, which counts them at start.
 struct Slow {
     /// SMART health per drive.
-    smart: Vec<Smart>,
+    smart: Vec<Drive>,
+    /// What would read more sensors here (hw::hints).
+    hints: Vec<String>,
     /// The packages of the recommended tools that are missing.
     missing: Vec<&'static str>,
 }
@@ -108,8 +111,13 @@ pub struct Dashboard {
     slow: Option<Slow>,
     /// Loads `Slow` on a background thread.
     slow_loader: Loader<Slow>,
-    /// Temperatures, read every 5 seconds.
+    /// Every temperature: the sysfs sensors, the command ones and SMART's, merged.
     temps: Vec<Temp>,
+    /// The sysfs sensors (hwmon, thermal zones, batteries), read every 5 seconds.
+    sysfs: Vec<Temp>,
+    /// GPUs (nvidia-smi) and the BMC (ipmitool), read every minute in the background.
+    cmd_temps: Vec<Temp>,
+    cmd_loader: Loader<Vec<Temp>>,
     /// ctrlpanel's newest recorded changes.
     changes: Vec<Record>,
     /// Disk counters at the last sample, to turn into rates.
@@ -210,22 +218,39 @@ impl Dashboard {
             self.disks = storage::mounts(false).into_iter().filter(|m| m.size > 0).collect();
         }
         if self.ticks.is_multiple_of(5) {
-            self.temps = hw::temps(&crate::fsys::Root::default());
+            self.sysfs = hw::temps(&crate::fsys::Root::default());
+            self.merge_temps();
+        }
+        if self.ticks.is_multiple_of(60) && !self.cmd_loader.busy() {
+            self.cmd_loader.start(|| hw::command_temps(&crate::fsys::Root::default()));
         }
         self.ticks += 1;
     }
 }
 
 impl Dashboard {
+    /// The sysfs sensors with the command ones and the drives SMART read that have no sensor.
+    fn merge_temps(&mut self) {
+        let mut t = self.sysfs.clone();
+        t.extend(self.cmd_temps.iter().cloned());
+        if let Some(s) = &self.slow {
+            t.extend(hw::smart_temps(&s.smart, &self.sysfs));
+        }
+        hw::sort(&mut t);
+        self.temps = t;
+    }
+
     /// Temperatures, hottest relative to their limits first, and SMART verdicts.
     fn draw_temps(&self, f: &mut Frame, area: Rect) {
         let mut lines: Vec<Line> = Vec::new();
-        let smart_bad = self.slow.as_ref().map_or(0, |s| s.smart.iter().filter(|d| d.passed == Some(false)).count());
+        let smart_bad = self.slow.as_ref().map_or(0, |s| s.smart.iter().filter(|d| d.level() == smart::Level::Failing).count());
         for d in self.slow.iter().flat_map(|s| &s.smart) {
-            let (v, c) = match d.passed {
-                Some(true) => ("SMART ok", GREEN),
-                Some(false) => ("SMART FAILING", RED),
-                None => ("SMART n/a", DIM),
+            let (v, c) = match d.level() {
+                _ if d.asleep => ("asleep", DIM),
+                smart::Level::Failing => ("SMART FAILING", RED),
+                smart::Level::Warn => ("SMART warn", YELLOW),
+                _ if d.passed == Some(true) => ("SMART ok", GREEN),
+                _ => ("SMART n/a", DIM),
             };
             let t = d.celsius.map(|t| format!("  {t:.0}°C")).unwrap_or_default();
             lines.push(Line::from(vec![Span::styled(format!("{:<14}", d.dev.trim_start_matches("/dev/")), fg(FG)), Span::styled(v, fg(c)), Span::styled(format!("{t}  {}", d.model), fg(MUTED))]));
@@ -283,6 +308,11 @@ impl Dashboard {
         set_section(RED);
         f.render_widget(Paragraph::new(lines).block(block(&title, false)), area);
         hit(area, Hit::Key(KeyCode::Char('c')));
+        // a drive's line opens Storage › Disk health
+        let drives = self.slow.as_ref().map_or(0, |s| s.smart.len()) as u16;
+        if drives > 0 {
+            hit(Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: drives.min(area.height.saturating_sub(2)) }, Hit::Open(crate::views::STORAGE, crate::views::DISK_HEALTH));
+        }
     }
 
     /// Who is logged in now: user, terminal, where from, idle time, and what runs in the
@@ -408,7 +438,10 @@ impl View for Dashboard {
         self.sample();
         let fam = sh.distro.family;
         if self.slow.is_none() && !self.slow_loader.busy() {
-            self.slow_loader.start(move || Slow { smart: hw::smart(), missing: crate::sys::recommend::missing(fam) });
+            self.slow_loader.start(move || {
+                let root = crate::fsys::Root::default();
+                Slow { smart: smart::scan(), hints: if crate::util::container_kind().is_none() { hw::hints(&root, &hw::temps(&root)) } else { Vec::new() }, missing: crate::sys::recommend::missing(fam) }
+            });
         }
         self.loader.start(move || Info {
             hostname: read_trim("/proc/sys/kernel/hostname"),
@@ -443,6 +476,11 @@ impl View for Dashboard {
         }
         if let Some(s) = self.slow_loader.poll() {
             self.slow = Some(s);
+            self.merge_temps();
+        }
+        if let Some(t) = self.cmd_loader.poll() {
+            self.cmd_temps = t;
+            self.merge_temps();
         }
         if let Some(n) = self.needs_loader.poll() {
             self.needs = Some(n);
@@ -716,7 +754,7 @@ impl View for Dashboard {
                 }
             }
             KeyCode::Char('s') => Act::Detail("Time synchronization".into(), crate::views::plain(&crate::sys::locale::timesync(), FG)),
-            KeyCode::Char('c') => Act::Detail("Temperatures and their limits".into(), temps_detail(&self.temps)),
+            KeyCode::Char('c') => Act::Detail("Temperatures and their limits".into(), temps_detail(&self.temps, self.slow.as_ref().map_or(&[][..], |s| &s.hints))),
             KeyCode::Char('r') => {
                 let Some(n) = &self.needs else { return Act::Status("still checking what needs a restart".into(), Level::Info) };
                 if !n.services.is_empty() {
@@ -804,7 +842,7 @@ fn short(h: Heat) -> &'static str {
 }
 
 /// Every sensor with its level, each limit and where the number comes from.
-fn temps_detail(temps: &[Temp]) -> Vec<Line<'static>> {
+fn temps_detail(temps: &[Temp], hints: &[String]) -> Vec<Line<'static>> {
     let mut out = vec![
         Line::from(Span::styled("Each sensor is judged against the limits its own hardware gives. Warm: close to hot. Hot: the hardware throttles here, or its maker says it is too hot. Critical: it shuts down here, or the kernel shuts the machine down.", fg(MUTED))),
         Line::from(Span::styled("A ~ marks ctrlpanel's rule of thumb, used where the hardware gives no number.", fg(MUTED))),
@@ -812,7 +850,12 @@ fn temps_detail(temps: &[Temp]) -> Vec<Line<'static>> {
     ];
     if temps.is_empty() {
         out.push(Line::from(Span::styled("No temperature sensors here (normal in a VM or container). On hardware, load the sensor driver: coretemp or k10temp for the CPU, drivetemp for SATA drives (modprobe drivetemp); NVMe drives report on their own.", fg(MUTED))));
-        return out;
+    }
+    for h in hints {
+        out.push(Line::from(Span::styled(format!("▸ {h}"), fg(YELLOW))));
+    }
+    if !hints.is_empty() {
+        out.push(Line::from(""));
     }
     for t in temps {
         let h = t.level();

@@ -114,7 +114,15 @@ USAGE
   ctrlpanel preload off                       turn /etc/ld.so.preload off (rename it; rollback restores it)
   ctrlpanel temps [--json]                    every temperature sensor: its level (good, warm, hot, critical)
                                               and each limit with where it comes from (the hardware's own,
-                                              or ~ for ctrlpanel's rule of thumb)
+                                              or ~ for ctrlpanel's rule of thumb): hwmon, thermal zones,
+                                              batteries, NVIDIA GPUs, the BMC (IPMI) and SMART drives
+  ctrlpanel smart [DRIVE] [--wake] [--json]   SMART health of every drive, or everything about one: its own
+                                              verdict, temperature, bad sectors, wear, self-tests, every
+                                              attribute and log; a spun-down drive isn't woken without
+                                              --wake (Storage › Disk health; exit 2 when one is failing)
+  ctrlpanel smart test DRIVE short|long       start a self-test: the drive runs it on its own
+  ctrlpanel smart abort DRIVE                 stop the self-test running on a drive
+  ctrlpanel smart on DRIVE                    turn SMART on (ATA and SCSI drives)
   ctrlpanel troubleshoot [SECONDS] [--json]   what is wrong right now, worst first, with where to look next:
                                               errors, then saturation, then utilization, from a SECONDS-long
                                               sample (default 3; exit 2 on a critical finding)
@@ -536,6 +544,8 @@ struct Opts {
     all: bool,
     /// --boot: modules add makes the module load at every boot.
     boot: bool,
+    /// --wake: smart reads a spun-down drive too (it spins up).
+    wake: bool,
 }
 
 /// Parse the options, refuse control characters in arguments, detect the distribution, and
@@ -551,7 +561,7 @@ fn main() -> ExitCode {
     if util::is_root() {
         let _ = unsafe { util::harden_root_env() };
     }
-    let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false, boot: false };
+    let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false, boot: false, wake: false };
     let mut pos: Vec<String> = Vec::new();
     // env::args() panics on an argument that isn't valid Unicode: such an argument ends the
     // program with a panic message rather than a usage error.
@@ -572,6 +582,7 @@ fn main() -> ExitCode {
             "--now" => o.now = true,
             "--all" => o.all = true,
             "--boot" => o.boot = true,
+            "--wake" => o.wake = true,
             "-h" | "--help" => {
                 print!("{HELP}\nABOUT\n");
                 for (k, v) in ABOUT {
@@ -644,6 +655,7 @@ fn main() -> ExitCode {
         Some("preload") => preload_cmd(rest, &o),
         Some("troubleshoot") => troubleshoot_cmd(&d, rest, &o),
         Some("temps") => temps_cmd(&o),
+        Some("smart") => smart_cmd(rest, &o),
         Some("controls") => controls_cmd(&d, rest, &o),
         Some("autostart") => autostart_cmd(&d, rest, &o),
         Some("scan") => scan_cmd(&d, rest, &o),
@@ -3154,7 +3166,10 @@ fn alert_code(hits: &[&sys::preload::Hit]) -> ExitCode {
 /// Dashboard's c shows them.
 fn temps_cmd(o: &Opts) -> ExitCode {
     use sys::hw::Heat;
-    let t = sys::hw::temps(&fsys::Root::default());
+    let root = fsys::Root::default();
+    let in_container = util::container_kind().is_some();
+    let t = if in_container { sys::hw::temps(&root) } else { sys::hw::everything(&root).0 };
+    let hints = if in_container { Vec::new() } else { sys::hw::hints(&root, &t) };
     if o.json {
         // each sensor with its level, for monitoring scripts
         let v: Vec<serde_json::Value> = t
@@ -3170,6 +3185,11 @@ fn temps_cmd(o: &Opts) -> ExitCode {
     }
     if t.is_empty() {
         println!("no temperature sensors (normal in a VM or container; on hardware, load coretemp, k10temp or drivetemp)");
+    }
+    for h in &hints {
+        println!("{}", paint(&format!("▸ {h}"), "33"));
+    }
+    if t.is_empty() {
         return ExitCode::SUCCESS;
     }
     let at = |x: &sys::hw::Temp, h: Heat| x.limits.iter().find(|l| l.level == h).map(|l| format!("{}{:.0}", if l.assumed { "~" } else { "" }, l.celsius)).unwrap_or_else(|| "-".into());
@@ -3189,6 +3209,122 @@ fn temps_cmd(o: &Opts) -> ExitCode {
     }
     println!("{}", paint("~: ctrlpanel's rule of thumb, where the hardware gives no number", "2"));
     ExitCode::SUCCESS
+}
+
+/// SMART (sys::smart): every drive's health in a table, or everything about one; self-tests,
+/// aborting one, and turning SMART on.
+fn smart_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    use sys::smart::{self, Level, Tone};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let need_root = || -> Result<(), String> {
+        if !util::is_root() {
+            return Err("smartctl opens the drives: run this as root".into());
+        }
+        if !util::which("smartctl") {
+            return Err("smartctl isn't installed: install smartmontools".into());
+        }
+        Ok(())
+    };
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [verb @ ("test" | "abort" | "on"), drive, more @ ..] => {
+            if let Err(e) = need_root().or_else(|e| if o.dry { Ok(()) } else { Err(e) }) {
+                return fail(e);
+            }
+            let d = match smart::read_one(drive, true) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
+            };
+            let plan = match (*verb, more) {
+                ("test", [kind]) => smart::test_plan(&d, kind),
+                ("test", _) => Err("usage: ctrlpanel smart test DRIVE short|long".into()),
+                ("abort", []) => smart::abort_plan(&d),
+                ("on", []) => smart::enable_plan(&d),
+                _ => Err(format!("usage: ctrlpanel smart {verb} DRIVE")),
+            };
+            plan_or_fail(plan, o)
+        }
+        [drive] => {
+            if let Err(e) = need_root() {
+                return fail(e);
+            }
+            let d = match smart::read_one(drive, o.wake) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
+            };
+            if o.json {
+                let mut j = serde_json::to_value(&d).unwrap_or_default();
+                j["level"] = serde_json::json!(d.level());
+                j["issues"] = serde_json::json!(d.issues());
+                println!("{}", serde_json::to_string_pretty(&j).unwrap_or_default());
+            } else {
+                for (tone, line) in smart::detail(&d) {
+                    let code = match tone {
+                        Tone::Head => "1",
+                        Tone::Text => "0",
+                        Tone::Dim => "2",
+                        Tone::Issue(Level::Failing) => "1;31",
+                        Tone::Issue(Level::Warn) => "33",
+                        Tone::Issue(_) => "36",
+                    };
+                    println!("{}", if code == "0" { line } else { paint(&line, code) });
+                }
+            }
+            if d.level() == Level::Failing { ExitCode::from(2) } else { ExitCode::SUCCESS }
+        }
+        [] => {
+            if let Err(e) = need_root() {
+                return fail(e);
+            }
+            let mut drives = smart::scan();
+            if o.wake {
+                drives = drives.into_iter().map(|d| if d.asleep { smart::read_one(&d.name, true).unwrap_or(d) } else { d }).collect();
+            }
+            let failing = drives.iter().any(|d| d.level() == Level::Failing);
+            if o.json {
+                let v: Vec<serde_json::Value> = drives
+                    .iter()
+                    .map(|d| {
+                        let mut j = serde_json::to_value(d).unwrap_or_default();
+                        j["level"] = serde_json::json!(d.level());
+                        j["issues"] = serde_json::json!(d.issues());
+                        j
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else if drives.is_empty() {
+                println!("no drive SMART can read here (virtual disks have none)");
+            } else {
+                println!("{:<9} {:<34} {:>5}  {:<15} {:>11} {:>5}  LAST SELF-TEST / MODEL", "DRIVE", "HEALTH", "TEMP", "POWERED ON", "BAD SECTORS", "WEAR");
+                for d in &drives {
+                    let color = match d.level() {
+                        Level::Failing => "1;31",
+                        Level::Warn => "33",
+                        _ if d.passed == Some(true) => "32",
+                        _ => "2",
+                    };
+                    let na = || "-".to_string();
+                    println!(
+                        "{:<9} {} {:>5}  {:<15} {:>11} {:>5}  {}  {}",
+                        d.name,
+                        paint(&format!("{:<34}", util::ellipsize(&d.health(), 34)), color),
+                        d.celsius.map(|c| format!("{c:.0}°C")).unwrap_or_else(na),
+                        d.hours.map(smart::hours_text).unwrap_or_else(na),
+                        d.bad_sectors().map(|b| b.to_string()).unwrap_or_else(na),
+                        d.wear.map(|w| format!("{w}%")).unwrap_or_else(na),
+                        d.last_test(),
+                        paint(&d.model, "2")
+                    );
+                }
+                println!("{}", paint("`ctrlpanel smart DRIVE` shows every attribute and log, and what each finding means", "2"));
+            }
+            if failing { ExitCode::from(2) } else { ExitCode::SUCCESS }
+        }
+        _ => fail("usage: ctrlpanel smart [DRIVE] [--wake] [--json] | smart test DRIVE short|long | smart abort DRIVE | smart on DRIVE".into()),
+    }
 }
 
 fn troubleshoot_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
