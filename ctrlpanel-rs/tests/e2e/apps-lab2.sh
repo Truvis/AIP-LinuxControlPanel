@@ -69,7 +69,7 @@ while :; do
     curl -s -o /dev/null http://127.0.0.1:6081/
     curl -s -o /dev/null http://127.0.0.1:6081/info.php
     curl -s -o /dev/null "http://127.0.0.1:6081/?n=$((n % 5))"
-    [ $((n % 20)) = 1 ] && echo "lab $n" | mail -s "lab $n" someone@example.net 2>/dev/null
+    [ $((n % 20)) = 1 ] && printf 'To: someone@example.net\nSubject: lab %s\n\nlab %s\n' "$n" "$n" | /usr/sbin/sendmail -t
     [ $((n % 15)) = 1 ] && smbclient //127.0.0.1/lab -U labuser%labpass -c 'ls' >/dev/null 2>&1
     [ $((n % 10)) = 1 ] && curl -s -u guest:guest -H 'content-type: application/json' -X POST http://127.0.0.1:15672/api/exchanges/%2F/amq.default/publish -d "{\"properties\":{},\"routing_key\":\"lab.jobs\",\"payload\":\"job $n\",\"payload_encoding\":\"string\"}" >/dev/null 2>&1
     [ $((n % 60)) = 1 ] && echo "page $n" | lp -d lab >/dev/null 2>&1

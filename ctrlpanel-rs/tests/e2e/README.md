@@ -192,6 +192,35 @@ checks the login form shows the password as dots, and adds nginx's status page w
 | Ubuntu 24.04 (systemd 255) | nginx 1.24, Apache 2.4.58, HAProxy 2.8, Squid 6.14, MariaDB 10.11, PostgreSQL 16, Redis 7.0, Memcached 1.6.24, Postfix 3.8, Dovecot 2.3, Unbound 1.19, BIND 9.18, fail2ban 1.0 | 93 passed | 12 passed |
 | AlmaLinux 9 (systemd 252) | the same from AlmaLinux 9 and EPEL; Apache's status page set up by the panel | 96 passed | |
 
+The second lab, `apps-lab2.sh` (Debian or Ubuntu), runs the servers the second round reads, with
+`lab-traffic2.service`: Exim (smarthost on this host, so Exim freezes the mail and it stays
+queued), Samba (share `lab`, user `labuser`, an smbclient kept connected), Varnish on 6081 in front
+of nginx, RabbitMQ (queue `lab.jobs` with messages and no consumer), CUPS (printer `lab` at an
+address that answers nothing, so jobs wait) and PHP-FPM behind nginx with no status page.
+
+    docker exec lab2 sh /work/apps-lab2.sh
+    docker exec lab2 sh /work/e2e-appstats2.sh /work/ctrlpanel
+    docker exec lab2 sh -c 'PYTHONPATH=/work/pylib python3 /work/appstats2_ui.py /work/ctrlpanel'
+
+`e2e-appstats2.sh` reads the six without a password and compares the panel's figures with the
+servers' own (exim -bpc and -bp, smbstatus -b and -S, varnishstat, varnishadm backend.list,
+rabbitmqctl list_queues, lpstat -o); runs each action and checks it on the server (a message
+thawed, frozen and removed; a client kicked and a share closed, each against a live connection; a
+backend marked sick and back; the cache banned; lab.jobs purged; a job held, released and
+cancelled; the printer stopped and started), refuses ids that aren't ids, and sets up, reads and
+rolls back PHP-FPM's status page (active + idle against the pool's processes). `appstats2_ui.py`
+purges lab.jobs with X, previews freezing an Exim message (cancelled), holds a CUPS job with h
+(checked with lpstat) and adds PHP-FPM's status page with s.
+
+| Lab | Servers | e2e-appstats2.sh | appstats2_ui.py |
+|---|---|---|---|
+| Ubuntu 24.04 | Exim 4.97, Samba 4.19, Varnish 7.1, RabbitMQ 3.12, CUPS 2.4.7, PHP-FPM 8.3 | 69 passed | 17 passed |
+| Debian 12 | DEBIAN_RESULTS | | |
+
+The second lab turned up: the lab's traffic sent mail with `mail`, which isn't installed (now
+`sendmail -t`); a kicked smbclient waits out its sleep before reconnecting, so each Samba action
+now waits for a live connection first.
+
 What the labs turned up, now handled: the containers' cgroups have no memory or io controller
 (memory and I/O come from the processes then); Postfix bounces mail to an `.invalid` domain at
 once (the lab relays to a closed port instead); RHEL's unbound.conf already includes conf.d; RHEL's
