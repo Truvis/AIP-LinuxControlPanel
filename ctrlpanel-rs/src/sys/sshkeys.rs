@@ -15,9 +15,16 @@
 
 use crate::engine::{Plan, Step};
 
-/// The key types sshd accepts in authorized_keys (sshd(8), AUTHORIZED_KEYS FILE FORMAT).
-const TYPES: [&str; 12] = [
+/// The key types sshd accepts in authorized_keys (sshd(8), AUTHORIZED_KEYS FILE FORMAT; `ssh -Q
+/// key` of OpenSSH 10.6 adds the hybrid ML-DSA-44 + Ed25519 type). A type not listed is still
+/// found when the key data names it ([`self_describing`]).
+const TYPES: [&str; 17] = [
     "ssh-ed25519",
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa44-ed25519-cert",
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
     "ssh-rsa",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp384",
@@ -102,7 +109,11 @@ pub fn parse_line(line: &str) -> Result<Key, String> {
     }
     // options may hold quoted spaces: find the type among the space-separated words
     let words: Vec<&str> = line.split(' ').collect();
-    let at = words.iter().position(|w| TYPES.contains(w)).ok_or("not a public key line: it starts with a type such as ssh-ed25519 or ssh-rsa, then the key")?;
+    let at = words
+        .iter()
+        .position(|w| TYPES.contains(w))
+        .or_else(|| (0..words.len().saturating_sub(1)).find(|&i| self_describing(words[i], words[i + 1])))
+        .ok_or("not a public key line: it starts with a type such as ssh-ed25519 or ssh-rsa, then the key")?;
     let kind = words[at];
     let data = words.get(at + 1).copied().unwrap_or("");
     let blob = b64_decode(data).filter(|b| b.len() > 4).ok_or("the key data after the type isn't valid base64")?;
@@ -112,6 +123,16 @@ pub fn parse_line(line: &str) -> Result<Key, String> {
     }
     let digest = sha2_digest(&blob);
     Ok(Key { options: words[..at].join(" "), kind: kind.into(), fingerprint: format!("SHA256:{}", b64_encode(&digest)), comment: words.get(at + 2..).map(|w| w.join(" ")).unwrap_or_default(), line: line.to_string() })
+}
+
+/// Whether `word` is a key type that `data` (base64) names as its own: how a type newer than
+/// [`TYPES`] is still recognised, since a key blob starts with its type.
+fn self_describing(word: &str, data: &str) -> bool {
+    let plausible = word.len() >= 7 && word.len() <= 64 && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-@.".contains(c)) && word.contains('-');
+    plausible
+        && b64_decode(data).is_some_and(|b| {
+            b.len() > 4 + word.len() && u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize == word.len() && &b[4..4 + word.len()] == word.as_bytes()
+        })
 }
 
 /// SHA-256 of `data`, as bytes.
@@ -255,6 +276,19 @@ mod tests {
         assert!(parse_line("hello world").is_err());
         assert_eq!(b64_encode(b"hello"), "aGVsbG8");
         assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
+        // OpenSSH 10.6's hybrid type, and a type newer than the list: found because the data
+        // names it; a word whose data names another type isn't
+        let blob = |t: &str| {
+            let mut b = (t.len() as u32).to_be_bytes().to_vec();
+            b.extend(t.as_bytes());
+            b.extend([0, 0, 0, 4, 1, 2, 3, 4]);
+            b64_encode(&b)
+        };
+        let ml = parse_line(&format!("ssh-mldsa44-ed25519 {} pq@lab", blob("ssh-mldsa44-ed25519"))).unwrap();
+        assert_eq!((ml.kind.as_str(), ml.comment.as_str()), ("ssh-mldsa44-ed25519", "pq@lab"));
+        let future = parse_line(&format!("restrict ssh-newtype-2030@openssh.com {} f@lab", blob("ssh-newtype-2030@openssh.com"))).unwrap();
+        assert_eq!((future.kind.as_str(), future.options.as_str()), ("ssh-newtype-2030@openssh.com", "restrict"));
+        assert!(parse_line(&format!("ssh-other-type {}", blob("ssh-newtype-2030@openssh.com"))).is_err());
     }
 
     /// The session's key from the sshd log.

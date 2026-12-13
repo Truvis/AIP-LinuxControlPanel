@@ -418,7 +418,22 @@ USAGE
   ctrlpanel sshkey USER [--json]              a user's authorized SSH keys with their fingerprints
   ctrlpanel sshkey add USER KEY...            add a public key line (checked, with the right permissions)
   ctrlpanel sshkey remove USER FINGERPRINT    remove a key (not the one this session logged in with)
-  ctrlpanel sshkey fix USER                   fix the owner and permissions of ~/.ssh and the keys file
+  ctrlpanel sshkey fix USER                   fix the owner and permissions of ~/.ssh, the keys file and
+                                              each key pair (0600, the .pub 0644)
+  ctrlpanel sshkey pairs [USER] [--json]      key pairs in each ~/.ssh (or USER's): type, fingerprint,
+                                              passphrase or not, permissions; with this server's host keys
+  ctrlpanel sshkey new USER [TYPE] [NAME]     make a key pair for USER (TYPE ed25519, the default, rsa,
+                                              ecdsa or ecdsa384); ssh-keygen asks for its passphrase in
+                                              the terminal, as USER, so ctrlpanel never sees it
+  ctrlpanel sshkey import USER [NAME] [PUBFILE]
+                                              import a private key read from stdin (OpenSSH, PEM or
+                                              PKCS#8; pasted at a terminal it isn't echoed), with its .pub
+  ctrlpanel sshkey export USER NAME [PATH]    print a key's public half; with PATH, copy the private key
+                                              there as a new 0600 file
+  ctrlpanel sshkey passphrase USER NAME       set or change a key's passphrase (ssh-keygen -p, as USER)
+  ctrlpanel sshkey delete USER NAME           delete a key pair for good (no copy is kept)
+  ctrlpanel sshkey hostkeys [--json]          this server's host keys: fingerprints, known_hosts and
+                                              SSHFP lines for clients to check it by
   ctrlpanel ca trust|untrust FILE             add a CA certificate to the system trust store, or remove one
   ctrlpanel mac [--json]                      SELinux or AppArmor: mode, booleans or profiles
   ctrlpanel mac summary [--json]              SELinux or AppArmor in words: mode, changes, today's denials and their fixes
@@ -3981,6 +3996,112 @@ fn disk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
 }
 
+/// `user`'s key pair called `name` (its file name in ~/.ssh, or its path).
+fn find_pair(user: &str, name: &str) -> Result<sys::sshpairs::Pair, String> {
+    let (_, _, home) = sys::sshkeys::owner(user).ok_or_else(|| format!("no account named {}", util::sanitize(user)))?;
+    if name.is_empty() {
+        return Err("name the key: its file name in ~/.ssh (ctrlpanel sshkey pairs USER lists them)".into());
+    }
+    let pairs = sys::sshpairs::scan(user, &home, &sys::sshpairs::derive_file)?;
+    pairs.into_iter().find(|p| p.name() == name || p.path == name || p.pub_path == name).ok_or_else(|| format!("{} has no key pair called {} (ctrlpanel sshkey pairs {} lists them)", util::sanitize(user), util::sanitize(name), util::sanitize(user)))
+}
+
+/// Read a secret from stdin: all of it, at most 64 KiB. At a terminal, `prompt` goes to stderr
+/// and what is pasted isn't echoed (it would stay in the scrollback).
+fn read_secret_stdin(prompt: &str) -> Result<String, String> {
+    use std::io::Read;
+    // SAFETY: isatty on a standard descriptor.
+    let tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+    // SAFETY: a zeroed termios is a valid value for tcgetattr to fill in.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: tcgetattr and tcsetattr on stdin, which is a terminal here, with a valid termios.
+    let echo_off = tty && unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } == 0 && {
+        let mut t = saved;
+        t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) == 0 }
+    };
+    if tty {
+        eprintln!("{prompt}");
+    }
+    let mut buf = String::new();
+    let r = io::stdin().lock().take(64 << 10).read_to_string(&mut buf);
+    if echo_off {
+        // SAFETY: as above, putting back what tcgetattr read.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &saved) };
+    }
+    if tty {
+        eprintln!("(read {} lines)", buf.trim_end().lines().count());
+    }
+    r.map_err(|e| format!("stdin: {e}"))?;
+    Ok(buf)
+}
+
+/// `ctrlpanel sshkey pairs [USER]` and `sshkey hostkeys`: the key pairs and host keys, as text or JSON.
+fn sshkey_pairs(hosts_only: bool, user: Option<&str>, o: &Opts) -> ExitCode {
+    let mut pairs = Vec::new();
+    let mut errs = Vec::new();
+    if !hosts_only {
+        let accounts = sys::users::accounts();
+        for a in accounts.iter().filter(|a| user.map_or(a.human || a.uid == 0, |u| a.name == u)) {
+            match sys::sshpairs::scan(&a.name, &a.home, &sys::sshpairs::derive_file) {
+                Ok(v) => pairs.extend(v),
+                Err(e) => errs.push(e),
+            }
+        }
+        if let Some(u) = user
+            && !accounts.iter().any(|a| a.name == u)
+        {
+            eprintln!("no account named {}", util::sanitize(u));
+            return ExitCode::from(1);
+        }
+    }
+    if hosts_only || user.is_none() {
+        pairs.extend(sys::sshpairs::host_keys("/etc/ssh"));
+    }
+    let host = util::read("/proc/sys/kernel/hostname").trim().to_string();
+    if o.json {
+        let v: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "user": p.user, "host_key": p.is_host(), "name": p.name(), "path": p.path, "public_path": p.pub_path,
+                    "kind": p.kind, "bits": p.bits, "fingerprint": p.fingerprint, "comment": p.comment, "format": p.format,
+                    "passphrase": p.encrypted, "mode": format!("{:04o}", p.mode), "public_key": p.public_line,
+                    "sshfp": if p.is_host() { sys::sshpairs::sshfp(&host, &p.public_line) } else { None },
+                    "problems": p.problems.iter().map(|(s, m)| serde_json::json!({"severity": if *s == sys::sshpairs::Sev::Bad { "bad" } else { "warn" }, "text": m})).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    } else {
+        if pairs.is_empty() {
+            println!("no key pairs found");
+        }
+        for p in &pairs {
+            let pass = match p.encrypted {
+                Some(true) => "passphrase",
+                Some(false) => "NO passphrase",
+                None => "",
+            };
+            let who = if p.is_host() { "host key".to_string() } else { p.user.clone() };
+            println!("{:<12} {:<22} {:<12} {}  {}  {}", who, p.name(), p.kind_label(), if p.fingerprint.is_empty() { "?" } else { &p.fingerprint }, util::sanitize(&p.comment), pass);
+            for (_, m) in &p.problems {
+                println!("{:<12} {:<22} {m}", "", "");
+            }
+            if hosts_only {
+                println!("{:<12} {:<22} {host} {}", "", "", p.public_line.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+                if let Some(r) = sys::sshpairs::sshfp(&host, &p.public_line) {
+                    println!("{:<12} {:<22} {r}", "", "");
+                }
+            }
+        }
+    }
+    for e in &errs {
+        eprintln!("{e}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let fail = |e: String| {
         eprintln!("{e}");
@@ -3989,7 +4110,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
     // the listings only read; every other form changes something
-    let reads = matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix")))
+    let reads = matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix" | "new" | "import" | "passphrase" | "delete")) && !(sub == Some("export") && rest.len() > 3))
         || (cmd == "mac" && matches!(sub, Some("port" | "fcontext" | "permissive" | "module" | "lsm")) && arg(1).is_empty());
     if !reads && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
@@ -4008,7 +4129,52 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
             sys::sshkeys::remove_plan(&arg(1), &path, &text, &arg(2), sys::sshkeys::session_key().as_deref())
         }),
-        ("sshkey", Some("fix")) => sys::sshkeys::owner(&arg(1)).map(|(uid, gid, home)| sys::sshkeys::fix_plan(&arg(1), uid, gid, &home)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))),
+        ("sshkey", Some("fix")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).map(|(uid, gid, home)| {
+            // ~/.ssh and authorized_keys, then every key pair in it
+            let mut p = sys::sshkeys::fix_plan(&arg(1), uid, gid, &home);
+            if !std::path::Path::new(&sys::sshkeys::path_for(&home)).exists() {
+                p.steps.retain(|s| !matches!(s, engine::Step::Chown { path, .. } | engine::Step::Chmod { path, .. } if path.ends_with("/authorized_keys")));
+            }
+            for k in sys::sshpairs::scan(&arg(1), &home, &|_| None).unwrap_or_default() {
+                if let Ok(f) = sys::sshpairs::fix_plan(&k, uid, gid) {
+                    p.steps.extend(f.steps);
+                }
+            }
+            p
+        }),
+        ("sshkey", Some("pairs" | "hostkeys")) => return sshkey_pairs(sub == Some("hostkeys"), rest.get(1).map(String::as_str), o),
+        ("sshkey", Some("new")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).and_then(|(uid, gid, home)| {
+            let kind = rest.get(2).cloned().unwrap_or_else(|| "ed25519".into());
+            let name = rest.get(3).cloned().unwrap_or_else(|| sys::sshpairs::default_name(&home, &kind));
+            let host = util::read("/proc/sys/kernel/hostname").trim().to_string();
+            sys::sshpairs::new_plan(&arg(1), uid, gid, &home, &kind, &name, &format!("{}@{host}", arg(1)), util::which("runuser"))
+        }),
+        ("sshkey", Some("import")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).and_then(|(uid, gid, home)| {
+            let public = match rest.get(3) {
+                Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
+                None => String::new(),
+            };
+            let private = read_secret_stdin("Paste the private key (it isn't shown), then press Ctrl-D on a new line:")?;
+            sys::sshpairs::import_plan(&arg(1), uid, gid, &home, &arg(2), &private, public.lines().next().unwrap_or(""), &sys::sshpairs::derive_public)
+        }),
+        ("sshkey", Some("export")) if rest.len() > 3 => find_pair(&arg(1), &arg(2)).and_then(|p| {
+            // the copy belongs to whoever ran sudo, else root
+            let me = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "root".into());
+            let (uid, gid, _) = sys::sshkeys::owner(&me).unwrap_or((0, 0, String::new()));
+            sys::sshpairs::export_plan(&p, &arg(3), uid, gid)
+        }),
+        ("sshkey", Some("export")) => {
+            return match find_pair(&arg(1), &arg(2)) {
+                Ok(p) if !p.public_line.is_empty() => {
+                    println!("{}", p.public_line);
+                    ExitCode::SUCCESS
+                }
+                Ok(_) => fail("its public key isn't known: an encrypted key without its .pub".into()),
+                Err(e) => fail(e),
+            };
+        }
+        ("sshkey", Some("passphrase")) => find_pair(&arg(1), &arg(2)).and_then(|p| sys::sshpairs::passphrase_plan(&p, util::which("runuser"))),
+        ("sshkey", Some("delete")) => find_pair(&arg(1), &arg(2)).and_then(|p| sys::sshpairs::delete_plan(&p)),
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);

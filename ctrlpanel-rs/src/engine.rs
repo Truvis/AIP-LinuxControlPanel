@@ -717,7 +717,13 @@ impl Engine {
         let mut pending: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         for step in &plan.steps {
             match step {
+                // a private key (imported or exported) is never put on the screen: what it is, not what it says
+                Step::Write { path, content, mode } if is_private_key(content) || pending.get(path.as_str()).is_some_and(|c| is_private_key(c)) => {
+                    let verb = if pending.insert(path, content).is_some() || self.root.exists(path) { "replace" } else { "create" };
+                    out.push(pl(Pk::Info, format!("{verb} {path} (mode {mode:04o}): a private key, {} lines, not shown", content.trim_end().lines().count())));
+                }
                 Step::Write { path, content, mode } => match pending.insert(path, content).map(str::to_string).or_else(|| self.root.read_string(path)) {
+                    Some(old) if is_private_key(&old) => out.push(pl(Pk::Info, format!("replace {path}: it holds a private key now (not shown)"))),
                     Some(old) if old == *content => out.push(pl(Pk::Info, format!("{path}: already up to date"))),
                     Some(old) => {
                         out.push(pl(Pk::Info, format!("edit {path}")));
@@ -1452,6 +1458,12 @@ impl Engine {
             let _ = run_owned(&owned(&["logger", "-t", "ctrlpanel", "-p", "authpriv.notice", "--", &format!("{msg} {line}")]));
         }
     }
+}
+
+/// Whether `text` is a private key (PEM or OpenSSH armour, or a PuTTY key file): the preview
+/// says one is written, never what it is.
+pub fn is_private_key(text: &str) -> bool {
+    text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY ----") || text.trim_start().starts_with("PuTTY-User-Key-File-")
 }
 
 /// Write a root-only file atomically: a temporary file (0600 from the start), flushed to disk,

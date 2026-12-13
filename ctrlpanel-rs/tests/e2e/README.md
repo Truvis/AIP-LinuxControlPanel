@@ -83,6 +83,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | AlmaLinux 8 (rsyslog 8.2102) booted | `e2e-logfwd-old-rsyslog.sh`: the CA in global() and delivery over TLS; a second TLS forward shares it, one with another CA is refused, and the one holding it can't be removed first | 9 |
 | AlmaLinux 10, plain container | `logfwd_ui.py`: Logs › Forwarding, the add form (CA field only for TLS), preview, the row marked as the panel's, x, t | 13 |
 | Ubuntu 22.04 (iptables-nft, ufw off), Ubuntu 24.04 (ufw), AlmaLinux 9 (firewalld), Debian 13 (nftables), booted Docker containers | `e2e-fwrules.sh CTRLPANEL MODE`: a field server's rules rebuilt by `fw-interfaces-lab.sh` (WireGuard's port and forwarding from wg-quick's PostUp lines, a bond, Docker's chains) shown by interface with each rule's source, the policies once for both families, a rule added on one interface and kept; ufw's full form and its housekeeping rules left out; firewalld refusing an interface outside the default zone; nftables iifname rules on their tabs. `fwrules_ui.py` (Ubuntu 22.04): Network › Rules tabs, n on wg0, x | 10, 5, 4, 7; 20 |
+| Ubuntu 22.04 and 24.04, Debian 12 and 13, AlmaLinux 9 and 10, Fedora 44, Arch (OpenSSH 8.9 to 10.6), plain containers | `e2e-sshkeys.sh CTRLPANEL`: keys of every format ssh-keygen writes (OpenSSH, PEM, PKCS#8; ed25519, RSA, ECDSA P-256 and P-384; with and without a passphrase; RSA 1024; on Arch the ML-DSA-44 + Ed25519 hybrid) imported from stdin, their .pub, fingerprints, sizes, comments and passphrase state checked against `ssh-keygen -l` and `-y`; no line of a key in a preview, the change history or the journal; an encrypted PEM key refused without its .pub and taken with it; public, PuTTY and cut-short keys refused; a key others can read flagged and fixed; export to stdout and to a 0600 file, rolled back; `new` and `passphrase` with ssh-keygen reading the passphrase itself, as the account; delete; host key fingerprints and SSHFP records against `ssh-keygen -l` and `-r`. `sshkeys_ui.py` (Ubuntu 22.04, Arch): Users › Key pairs, a key imported by bracketed paste (counted, never drawn), c through OSC 52, n with ssh-keygen in the panel's terminal, E refused until ticked, x after the name is typed | 55 each, 59 on Arch; 25 |
 
 ## Every distribution at once
 
@@ -372,6 +373,15 @@ the dummy module); nothing is routed. `sh fw-interfaces-lab.sh undo` takes it al
 `e2e-fwrules.sh CTRLPANEL MODE` uses it for `iptables` and sets up the others itself (`ufw`,
 `firewalld`, `nftables`); each adds a rule on an interface and answers the keep prompt with
 `echo keep |`. `fwrules_ui.py` drives the TUI over the same rules and answers it with k.
+
+### SSH key pairs
+
+`e2e-sshkeys.sh` makes its own test keys with ssh-keygen, imports them for a throwaway account
+(keylab, removed at the end) and compares what ctrlpanel reports with what ssh-keygen says about
+the same files. The passphrases in it are test values typed into ssh-keygen's own prompts on
+stdin (there is no terminal under `docker exec`), the way a person types them at the terminal;
+ctrlpanel never reads them. `sshkeys_ui.py` needs pyte and runs the panel in a pseudo-terminal, so
+ssh-keygen prompts on that terminal and the test answers there.
 
 ### Network interfaces
 
