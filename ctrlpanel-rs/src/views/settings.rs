@@ -98,6 +98,13 @@ impl Settings {
             ("theme", "Look", "Colour theme", (theme, ACCENT), "the colours of every screen; T cycles them, Auto follows the time of day".into()),
             ("motion", "", "Animations", onoff(c.motion), "sliding tab underline, easing gauges, the fade behind windows".into()),
             ("wide", "", "Wide columns", onoff(c.wide), "tables show every column in full; W in any table switches it".into()),
+            (
+                "symbols",
+                "",
+                "Symbols",
+                (format!("{} ({})", c.symbols, crate::glyphs::tier().name()), ACCENT),
+                "what the terminal can draw: Unicode, the Linux text console's fonts, or plain ASCII (auto: from TERM and the locale)".into(),
+            ),
             ("start", "Start-up", "Open at", (c.start.clone(), ACCENT), "the section shown when the panel starts".into()),
             ("ssh", "", "Open on SSH login", (ssh.clone(), if ssh == "off" { MUTED } else { GREEN }), "open the panel when someone logs in over SSH (previewed as a change; needs root)".into()),
             (
@@ -212,7 +219,7 @@ impl View for Settings {
                         _ => Act::info("no settings saved yet: the defaults are in use"),
                     },
                     // the form, with the setting's field in focus
-                    (KeyCode::Enter, k) => match ["theme", "motion", "wide", "start", "ssh", "tools"].iter().find(|s| **s == k) {
+                    (KeyCode::Enter, k) => match ["theme", "motion", "wide", "symbols", "start", "ssh", "tools"].iter().find(|s| **s == k) {
                         Some(s) => Act::Panel(Panel::Setting(s)),
                         None => Act::None,
                     },

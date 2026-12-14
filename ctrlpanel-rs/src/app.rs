@@ -468,6 +468,9 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
 const THEME_TAG: &str = "setting-theme";
 const START_TAG: &str = "setting-start";
 const SSH_TAG: &str = "setting-ssh";
+const SYMBOLS_TAG: &str = "setting-symbols";
+/// The Symbols setting's choices, as the form shows them (see `crate::glyphs`).
+const SYMBOL_CHOICES: [&str; 4] = ["auto", "unicode", "console", "ascii"];
 /// Whether a form is one of the settings' (its button saves rather than previews).
 fn is_setting(tag: &str) -> bool {
     tag.starts_with("setting-")
@@ -914,6 +917,7 @@ impl App {
             set_motion(cfg.motion);
         }
         set_wide(cfg.wide);
+        crate::glyphs::set_tier(crate::glyphs::from_env(&cfg.symbols).0);
         // Start on the chosen section (the Dashboard unless Settings says otherwise) with one
         // start-up message: read-only, a change that was cut off, or the dry run (set last, so it
         // wins).
@@ -995,7 +999,10 @@ impl App {
                 dirty = self.term_open || dirty;
             }
             if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
-                t.draw(|f| self.draw(f))?;
+                t.draw(|f| {
+                    self.draw(f);
+                    crate::glyphs::apply(f.buffer_mut());
+                })?;
                 last_draw = Instant::now();
                 dirty = false;
             }
@@ -2579,6 +2586,11 @@ impl App {
                     THEME_TAG,
                 )
             }
+            "symbols" => {
+                let (now, from) = crate::glyphs::from_env(&c.symbols);
+                let hint = format!("auto: from TERM and the locale (now {}, from {from}); console: what the Linux text console's fonts hold (square corners, whole-cell bars); ascii: plain ASCII", now.name());
+                form("Symbols", vec![Field::choice("Symbols", &c.symbols, &SYMBOL_CHOICES, &hint)], SYMBOLS_TAG)
+            }
             "start" => {
                 let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
                 form("Open at", vec![Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts")], START_TAG)
@@ -2634,6 +2646,12 @@ impl App {
                 format!("opens at {}", c.start)
             }
             SSH_TAG => return self.autostart_change(&get(0), &get(1)),
+            SYMBOLS_TAG => {
+                c.symbols = crate::glyphs::Tier::parse(&get(0)).map_or("auto", |t| t.name()).to_string();
+                let (t, from) = crate::glyphs::from_env(&c.symbols);
+                crate::glyphs::set_tier(t);
+                format!("symbols {} ({}, from {from})", c.symbols, t.name())
+            }
             _ => return None,
         };
         match c.save() {
@@ -4168,6 +4186,9 @@ pub(crate) struct Config {
     pub(crate) night_start: u32,
     /// Tables show every column in full (W).
     pub(crate) wide: bool,
+    /// The symbols drawn: "auto" (from TERM and the locale), "unicode", "console" or "ascii"
+    /// (see `crate::glyphs`).
+    pub(crate) symbols: String,
 }
 
 /// The theme choice that follows the time of day.
@@ -4175,7 +4196,7 @@ const AUTO_THEME: &str = "Auto (time of day)";
 
 impl Default for Config {
     fn default() -> Config {
-        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60, wide: false }
+        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60, wide: false, symbols: "auto".into() }
     }
 }
 
@@ -4235,6 +4256,7 @@ impl Config {
                     "off" | "no" | "false" | "0" => c.wide = false,
                     _ => {}
                 },
+                "symbols" => c.symbols = crate::glyphs::Tier::parse(v).map_or("auto", |t| t.name()).to_string(),
                 "motion" | "animations" => match v.to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => c.motion = true,
                     "off" | "no" | "false" | "0" => c.motion = false,
@@ -4254,7 +4276,7 @@ impl Config {
     /// The settings as the text of the `config` file.
     fn render(&self) -> String {
         format!(
-            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\nwide_columns={}\n",
+            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\nwide_columns={}\nsymbols={}\n",
             if self.auto { "auto" } else { &self.theme },
             if self.motion { "on" } else { "off" },
             self.start,
@@ -4264,7 +4286,8 @@ impl Config {
             self.day_start % 60,
             self.night_start / 60,
             self.night_start % 60,
-            if self.wide { "on" } else { "off" }
+            if self.wide { "on" } else { "off" },
+            self.symbols
         )
     }
 

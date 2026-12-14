@@ -38,6 +38,8 @@ mod textedit;
 // Which distribution family this is, and what differs between the families.
 mod distro;
 // Plans: preview, apply, roll back, and the change history.
+// Symbols every terminal can show: the frame drawn, its glyphs swapped where it can't.
+mod glyphs;
 mod engine;
 // File access through a root directory, so the tests can use a temporary tree.
 mod fsys;
