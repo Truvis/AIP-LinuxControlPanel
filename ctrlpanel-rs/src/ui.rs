@@ -854,6 +854,47 @@ impl TableView {
             self.select_key(&k);
         }
     }
+    /// The rows the filter leaves, in the order shown, as text to copy: tab-separated with the
+    /// header first, or a Markdown table.
+    pub fn text(&self, markdown: bool) -> String {
+        let rows: Vec<&TRow> = self.visible.iter().filter_map(|&i| self.rows.get(i)).collect();
+        let n = self.headers.len().max(rows.iter().map(|r| r.cells.len()).max().unwrap_or(0));
+        let head: Vec<String> = (0..n).map(|i| self.headers.get(i).cloned().unwrap_or_default()).collect();
+        let cell = |r: &TRow, i: usize| r.cells.get(i).cloned().unwrap_or_default();
+        if markdown {
+            let esc = |s: &str| s.replace('|', "\\|");
+            let line = |v: Vec<String>| format!("| {} |\n", v.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | "));
+            let mut out = line(head) + &format!("|{}\n", "---|".repeat(n.max(1)));
+            for r in rows {
+                out.push_str(&line((0..n).map(|i| cell(r, i)).collect()));
+            }
+            out
+        } else {
+            let mut out = head.join("\t") + "\n";
+            for r in rows {
+                out.push_str(&(0..n).map(|i| cell(r, i)).collect::<Vec<_>>().join("\t"));
+                out.push('\n');
+            }
+            out
+        }
+    }
+
+    /// The selected row as "HEADER: value" lines (a cell with no header: its value alone).
+    pub fn row_text(&self) -> Option<String> {
+        let r = self.selected()?;
+        let lines: Vec<String> = r
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_empty())
+            .map(|(i, c)| match self.headers.get(i).filter(|h| !h.is_empty()) {
+                Some(h) => format!("{h}: {c}"),
+                None => c.clone(),
+            })
+            .collect();
+        Some(lines.join("\n") + "\n")
+    }
+
 
     /// The selected row, if any row is visible.
     pub fn selected(&self) -> Option<&TRow> {
@@ -1179,6 +1220,17 @@ pub struct TextPane {
 }
 
 impl TextPane {
+    /// The whole content as plain text, every line (scrolled out of view too).
+    pub fn plain(&self) -> String {
+        let mut out = String::new();
+        for l in &self.lines {
+            let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            out.push_str(t.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
     /// Replace the content, keeping the scroll position when it is still in range.
     pub fn set(&mut self, lines: Vec<Line<'static>>) {
         self.lines = lines;

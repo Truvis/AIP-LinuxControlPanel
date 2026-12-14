@@ -363,6 +363,11 @@ pub trait View {
     fn table(&mut self) -> Option<&mut TableView> {
         None
     }
+    /// The page's text where it isn't a table (a text pane, every line, scrolled out of view
+    /// too): what Copy's "the whole page" takes.
+    fn page_text(&mut self) -> Option<String> {
+        None
+    }
     /// The section's tabs, drawn above it by the shell: clicked, or ← and → (v too).
     fn tabs(&self) -> &'static [&'static str] {
         &[]
@@ -469,6 +474,15 @@ const THEME_TAG: &str = "setting-theme";
 const START_TAG: &str = "setting-start";
 const SSH_TAG: &str = "setting-ssh";
 const SYMBOLS_TAG: &str = "setting-symbols";
+/// The Copy form (y): what to copy, and where.
+const COPY_TAG: &str = "copy";
+const COPY_ROW: &str = "the selected row";
+const COPY_TSV: &str = "the whole table (tab-separated)";
+const COPY_MD: &str = "the whole table (Markdown)";
+const COPY_PAGE: &str = "the whole page";
+const COPY_SCREEN: &str = "what is on the screen";
+const COPY_MOUSE: &str = "select it with the mouse instead";
+const COPY_TO: [&str; 3] = ["the clipboard", "a file", "both"];
 /// The Symbols setting's choices, as the form shows them (see `crate::glyphs`).
 const SYMBOL_CHOICES: [&str; 4] = ["auto", "unicode", "console", "ascii"];
 /// Whether a form is one of the settings' (its button saves rather than previews).
@@ -817,6 +831,13 @@ pub struct App {
     /// What was last copied or cut in the panel (Ctrl-V pastes it; the terminal's clipboard
     /// gets it too, through OSC 52).
     clipboard: String,
+    /// "What is on the screen" was chosen in Copy: the next frame's view area is copied (to the
+    /// clipboard, to a file).
+    copy_screen: Option<(bool, bool)>,
+    /// The mouse is the terminal's (Copy, "select it with the mouse"): the next key takes it back.
+    mouse_off: bool,
+    /// Where the section was last drawn.
+    view_area: Rect,
     /// The settings while the theme follows the time of day (Settings: Auto).
     auto_theme: Option<Config>,
     /// The person asked to restart the panel as root: run_tui says so once it has left.
@@ -883,7 +904,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1559,6 +1580,12 @@ impl App {
     /// A key press. Ctrl-C quits; otherwise the open dialog, the filter, the section keys or the
     /// global keys take it, and anything else goes to the view.
     fn on_key(&mut self, k: KeyEvent) {
+        // the mouse was handed to the terminal (Copy): any key takes it back, and does nothing else
+        if self.mouse_off {
+            let _ = execute!(stdout(), MouseClicks);
+            self.mouse_off = false;
+            return self.set_status("the mouse is the panel's again", Level::Info);
+        }
         // The terminal panel, while it has the keyboard, gets every key (Ctrl-C included) but F12,
         // which hides it, and Ctrl-], which gives the keyboard back to the panel.
         if self.term_open && self.term_focus && self.dialog.is_none() {
@@ -1762,6 +1789,7 @@ impl App {
             KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
             // every column in full, or fitted to the screen; remembered like the theme
             KeyCode::Char('W') => self.toggle_wide(),
+            KeyCode::Char('y') => self.open_copy(),
             KeyCode::Char(',') => self.open_settings_tab(0),
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
@@ -2191,6 +2219,10 @@ impl App {
                             }
                             return;
                         }
+                        if tag == COPY_TAG {
+                            self.do_copy(values.first().map_or("", String::as_str), values.get(1).map_or(COPY_TO[0], String::as_str));
+                            return;
+                        }
                         // the process form's own error stays; any other form goes to its view
                         if tag != crate::views::procpop::CONTROL_TAG {
                             match self.views[self.origin].form(tag, values, &self.sh) {
@@ -2544,6 +2576,77 @@ impl App {
         }
     }
 
+    /// Copy (y): what this section has to copy (its selected row, its table, its page, the
+    /// screen), and where to (the clipboard through OSC 52, a file, both); or hand the mouse to
+    /// the terminal to select with it.
+    fn open_copy(&mut self) {
+        let mut what: Vec<&str> = Vec::new();
+        if let Some(t) = self.views[self.cur].table()
+            && !t.rows.is_empty()
+        {
+            if t.selected().is_some() {
+                what.push(COPY_ROW);
+            }
+            what.extend([COPY_TSV, COPY_MD]);
+        }
+        if self.views[self.cur].page_text().is_some() {
+            what.push(COPY_PAGE);
+        }
+        what.extend([COPY_SCREEN, COPY_MOUSE]);
+        let fields = vec![
+            Field::choice("Copy", what[0], &what, "a table's rows as you see them (filtered, sorted); a page's every line; or the screen as drawn"),
+            Field::choice("To", COPY_TO[0], &COPY_TO, "the clipboard through the terminal (OSC 52: most terminals, SSH too; tmux needs set-clipboard on), or a file (0600) when it can't"),
+        ];
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(Dialog::Form { title: format!("Copy from {}", self.views[self.cur].label()), fields, focus: 0, tag: COPY_TAG, error: String::new(), edit: false });
+    }
+
+    /// Copy what was chosen: now, or for the screen at the next frame.
+    fn do_copy(&mut self, what: &str, to: &str) {
+        let (clip, file) = (to != COPY_TO[1], to != COPY_TO[0]);
+        let text = match what {
+            COPY_MOUSE => {
+                // the panel stops reading the mouse until a key: the terminal's own selection works
+                let _ = execute!(stdout(), DisableMouseCapture);
+                self.mouse_off = true;
+                return self.set_status("the mouse is the terminal's now: drag to select, copy as the terminal does (often Ctrl+Shift+C); any key gives it back", Level::Info);
+            }
+            COPY_SCREEN => {
+                self.copy_screen = Some((clip, file));
+                return;
+            }
+            COPY_ROW => self.views[self.cur].table().and_then(|t| t.row_text()),
+            COPY_TSV => self.views[self.cur].table().map(|t| t.text(false)),
+            COPY_MD => self.views[self.cur].table().map(|t| t.text(true)),
+            COPY_PAGE => self.views[self.cur].page_text(),
+            _ => None,
+        };
+        match text {
+            Some(t) if !t.trim().is_empty() => self.deliver(t, clip, file),
+            _ => self.set_status("nothing to copy here", Level::Info),
+        }
+    }
+
+    /// Hand copied text over: to the clipboard, to a new file in the reports folder, or both
+    /// (the status names the file; a click on it opens it).
+    fn deliver(&mut self, text: String, clip: bool, file: bool) {
+        let mut said = Vec::new();
+        if file {
+            let section: String = self.views[self.cur].label().chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+            match crate::report::save_as(&crate::report::default_dir(), &format!("copy-{section}"), "txt", &text) {
+                Ok(p) => said.push(format!("saved to {p}")),
+                Err(e) => said.push(format!("not saved: {e}")),
+            }
+        }
+        if clip {
+            let lines = text.lines().count();
+            self.copy(text);
+            said.insert(0, format!("copied {lines} line{} to the clipboard (where the terminal allows it; Ctrl-V pastes it here)", if lines == 1 { "" } else { "s" }));
+        }
+        self.set_status(said.join("; "), Level::Info);
+    }
+
     /// Change one setting (Settings, Enter on its row): a toggle flips at once and is saved; a
     /// choice opens a form with that setting alone (the theme's with its Auto times); the tools
     /// go straight to their install preview.
@@ -2864,6 +2967,17 @@ impl App {
             }
         }
         self.views[self.cur].draw(f, main, &self.sh);
+        self.view_area = main;
+        if let Some((clip, file)) = self.copy_screen.take() {
+            let b = f.buffer_mut();
+            let mut text = String::new();
+            for y in main.y..main.y + main.height {
+                let line: String = (main.x..main.x + main.width).map(|x| b[(x, y)].symbol().to_string()).collect();
+                text.push_str(line.trim_end());
+                text.push('\n');
+            }
+            self.deliver(text, clip, file);
+        }
         self.draw_status(f, status);
         // A dialog takes every click: one that only shows something closes on a click beside it,
         // one that waits for an answer ignores it.
@@ -3392,7 +3506,7 @@ impl App {
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", if self.back.is_empty() { "cancel" } else { "back" })],
             Some(Dialog::Form { edit, tag, .. }) => {
-                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if is_setting(tag) { "save" } else { "preview" })];
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if is_setting(tag) { "save" } else if *tag == COPY_TAG { "copy" } else { "preview" })];
                 if *edit {
                     h.push(("F2", "edit the file"));
                 }
@@ -3459,6 +3573,7 @@ impl App {
                 let text = c.label.rsplit_once(" (").map_or(c.label.as_str(), |(l, _)| l).trim_start_matches(|ch: char| !ch.is_alphanumeric()).trim().to_lowercase();
                 items.push(BarItem::Key { cap: key_name(c.key), text, code: Some(c.key), quiet: false });
             }
+            items.push(BarItem::Key { cap: "y".into(), text: "copy".into(), code: Some(KeyCode::Char('y')), quiet: true });
             items.push(BarItem::Key { cap: "F12".into(), text: "terminal".into(), code: Some(KeyCode::F(12)), quiet: true });
             items.push(BarItem::Key { cap: "?".into(), text: "help".into(), code: Some(KeyCode::Char('?')), quiet: true });
             items.push(BarItem::Key { cap: "q".into(), text: "quit".into(), code: Some(KeyCode::Char('q')), quiet: true });
@@ -3725,7 +3840,7 @@ impl App {
                 }
                 let r = small(w, text.len() as u16);
                 // Settings saves at once; everything else is previewed before it changes anything.
-                let mut buttons = vec![(if is_setting(tag) { "Enter  Save" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
+                let mut buttons = vec![(if is_setting(tag) { "Enter  Save" } else if *tag == COPY_TAG { "Enter  Copy" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }
