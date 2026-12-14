@@ -74,6 +74,16 @@ def filt(word):
     key("\r", 1.0)
 
 
+def pick(name, tries=6):
+    """Step down to module NAME's row: the filter also matches the modules it uses (their Used
+    by column names it), and those can sort first (ip6_udp_tunnel and udp_tunnel for vxlan)."""
+    for _ in range(tries):
+        if re.search(r"▌(✓ )?" + re.escape(name) + " ", text()):
+            return True
+        key("\x1b[B", 0.6)
+    return bool(re.search(r"▌(✓ )?" + re.escape(name) + " ", text()))
+
+
 pump(4)
 key("-", 2)          # Kernel
 key("v", 2)          # Modules (loaded)
@@ -83,10 +93,7 @@ wait_for("wireguard", 180)
 filt("udp_tunnel")
 # the filter matches at word starts, so ip6_udp_tunnel (loaded on newer kernels, where
 # wireguard needs it too) can be the first row: step down to udp_tunnel itself
-for _ in range(3):
-    if "▌udp_tunnel " in text():
-        break
-    key("\x1b[B", 0.6)
+pick("udp_tunnel")
 key("\r", 1)         # its popup; the trees are read after it opens
 wait_for("└─ wireguard", 60)
 check("the popup has a Used by tree with vxlan and wireguard", re.search(r"module\s+udp_tunnel\b", text(), re.I) and "Used by" in text() and "├─ vxlan" in text() and "└─ wireguard" in text())
@@ -95,9 +102,11 @@ key("\x1b", 0.6)
 key("\x1b", 0.6)
 # mark vxlan and wireguard, then unload both at once
 filt("vxlan")
+pick("vxlan")
 key(" ", 0.8)
 key("\x1b", 0.6)
 filt("wireguard")
+pick("wireguard")
 key(" ", 0.8)
 check("two rows marked (the title counts them)", "2 marked" in text())
 key("\x1b", 0.6)
