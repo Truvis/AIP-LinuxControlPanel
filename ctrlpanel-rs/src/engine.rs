@@ -514,6 +514,10 @@ pub struct Record {
     /// Set by [`Engine::history`]: that process is still applying it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub running: bool,
+    /// What the change went ahead despite, for the person to know (a package source that
+    /// didn't refresh, say).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// The plan's lockout guard, when it had one: the change had to be confirmed within `secs`,
     /// or the timer `unit` undid it (records before 0.4.3 don't say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -821,6 +825,7 @@ impl Engine {
             running: false,
             keep: plan.keep.clone(),
             kept: None,
+            warnings: Vec::new(),
         };
         // A dry run stops here: it takes no lock and touches nothing.
         if self.dry_run {
@@ -843,6 +848,7 @@ impl Engine {
         let pid = u64::from(std::process::id());
         // The applying process, so `history` can tell a change in progress from one cut off part-way.
         let mut rec = Record { id, pid, pid_start: process_start(pid).unwrap_or(0), ..base };
+        WARNINGS.with(|v| v.borrow_mut().clear());
         // Write-ahead: the manifest is saved before each step, naming it, with the undo entries of
         // every step before it. If the process dies, the record says how far it got.
         let save = |rec: &Record| -> Result<(), String> {
@@ -901,6 +907,7 @@ impl Engine {
             }
         }
         // Complete: the final manifest names no step in progress and no process.
+        rec.warnings = WARNINGS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         rec.interrupted = None;
         rec.pid = 0;
         rec.pid_start = 0;
@@ -1699,11 +1706,44 @@ fn forced_umount_done(argv: &[String], o: &crate::util::Output, mounts: &str) ->
     o.code == 124 && forced_umount(argv) && target.starts_with('/') && !mounts.lines().any(|l| l.split(' ').nth(1).is_some_and(|m| crate::sys::storage::unescape(m) == target))
 }
 
+thread_local! {
+    /// Warnings of the change being applied on this thread (a change runs on one thread):
+    /// collected into its record when it is done.
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn warn(w: String) {
+    WARNINGS.with(|v| v.borrow_mut().push(w));
+}
+
+/// `apt-get update` that failed only because some sources did (a repository that moved, lost
+/// its Release file or its key) while others refreshed: apt exits 100 then, though the lists
+/// that did refresh are good to use. What to tell the person, or None where it isn't that.
+fn apt_update_partial(argv: &[String], o: &crate::util::Output) -> Option<String> {
+    let prog = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("");
+    if o.ok() || !matches!(prog, "apt-get" | "apt") || argv.last().map(String::as_str) != Some("update") {
+        return None;
+    }
+    let u = crate::sys::packages::parse_apt_update(&format!("{}\n{}", o.out, o.err));
+    if u.refreshed == 0 || u.failed.is_empty() {
+        return None;
+    }
+    let list = u.failed.iter().map(|(src, why)| format!("{src} ({why})")).collect::<Vec<_>>().join("; ");
+    let hint = u.failed.iter().find_map(|(src, _)| crate::sys::packages::moved_repo(src)).unwrap_or("Packages > Sources turns a source off, or fixes its address");
+    Some(format!("{} package source{} didn't refresh and {} left out: {list}. {hint}", u.failed.len(), if u.failed.len() == 1 { "" } else { "s" }, if u.failed.len() == 1 { "is" } else { "are" }))
+}
+
 /// Run a step's command; once more, waiting for dpkg's lock, when another package run held it
 /// ([`lock_wait_retry`]); and once more after refreshing the metadata when it failed only
 /// because that was out of date ([`stale_metadata_refresh`]). The output says which.
 fn run_step(argv: &[String], timeout: Duration) -> crate::util::Output {
     let mut o = run_with_start_limit_retry(argv, timeout);
+    // one broken package source doesn't stop the change: the others refreshed
+    if let Some(w) = apt_update_partial(argv, &o) {
+        warn(w);
+        o.code = 0;
+        return o;
+    }
     let mut tries = 1;
     while !o.ok() && tries < 4 && forced_umount_busy(argv, &o) {
         std::thread::sleep(Duration::from_secs(2));
@@ -1829,6 +1869,14 @@ mod tests {
         assert_eq!(lock_wait_retry(&argv(&["apt-get", "-y", "-o", "DPkg::Lock::Timeout=300", "upgrade"]), &held), None);
         assert_eq!(lock_wait_retry(&argv(&["apt-get", "-y", "install", "x"]), &out("E: Unable to locate package x")), None);
         assert_eq!(lock_wait_retry(&argv(&["dnf", "-y", "install", "x"]), &held), None);
+        // one source gone, the others refreshed: apt-get update's exit 100 doesn't stop the change
+        let plex = crate::util::Output { code: 100, out: "Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease\nErr:2 https://downloads.plex.tv/repo/deb public Release\n  404  Not Found\n".into(), err: "E: The repository 'https://downloads.plex.tv/repo/deb public Release' no longer has a Release file.\n".into() };
+        let w = apt_update_partial(&argv(&["apt-get", "update"]), &plex).expect("a partial refresh");
+        assert!(w.starts_with("1 package source didn't refresh and is left out: https://downloads.plex.tv/repo/deb public") && w.contains("repo.plex.tv"), "{w}");
+        // nothing refreshed, or not an update: still a failure
+        let none = crate::util::Output { code: 100, out: "Err:1 https://downloads.plex.tv/repo/deb public Release\n  404  Not Found\n".into(), err: String::new() };
+        assert_eq!(apt_update_partial(&argv(&["apt-get", "update"]), &none), None);
+        assert_eq!(apt_update_partial(&argv(&["apt-get", "-y", "install", "x"]), &plex), None);
         let busy = out("umount: /mnt/share: target is busy.");
         assert!(forced_umount_busy(&argv(&["timeout", "60", "umount", "-f", "/mnt/share"]), &busy));
         assert!(forced_umount_busy(&argv(&["/usr/bin/umount", "-fv", "/mnt/share"]), &busy));

@@ -571,7 +571,7 @@ and pockets and source packages, the repository ids of Fedora, AlmaLinux, Rocky 
 pacman sections of Arch and CachyOS), whether each is on by default, what it holds and what to
 know first, and common third\-party ones (EPEL, RPM Fusion, ELRepo, Docker CE, Microsoft,
 HashiCorp, Google Chrome, PostgreSQL, Node.js, nginx, MariaDB, MySQL, Redis, MongoDB, PHP,
-Grafana, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner,
+Grafana, Plex Media Server, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner,
 Jenkins), each with its state here, its source, and when the key ctrlpanel stored expires.
 .TP
 .BR "pkg repo" " on|off \fIID\fP"
@@ -598,6 +598,9 @@ and dnf only see once the stored copy is replaced.
 Refresh the package metadata
 .RB ( "apt\-get update" ,
 .BR "dnf makecache" ).
+A source that fails while others refresh (a repository that moved or lost its Release file, a
+missing key) doesn't stop this, or any change that refreshes first: it is left out and named in
+a warning, with where its vendor moved it when that is known (Plex: repo.plex.tv).
 .TP
 .BR "pkg upgrade" " [" security | full ]
 Refresh the package metadata, work out what the upgrade will do and say so, then upgrade every

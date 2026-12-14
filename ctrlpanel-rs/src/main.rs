@@ -904,6 +904,9 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
             } else {
                 println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
             }
+            for w in &rec.warnings {
+                println!("{} {w}", paint("warning:", "33;1"));
+            }
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
@@ -3964,6 +3967,9 @@ fn apply_typed(engine: &Engine, plan: &Plan, o: &Opts, name: &str) -> ExitCode {
                 println!("{} {}  (change {}; undo with `ctrlpanel rollback {}`)", paint("applied:", "32;1"), rec.title, rec.id, rec.id);
             } else {
                 println!("{} {}  (change {}; it can't be undone)", paint("applied:", "32;1"), rec.title, rec.id);
+            }
+            for w in &rec.warnings {
+                println!("{} {w}", paint("warning:", "33;1"));
             }
             ExitCode::SUCCESS
         }
