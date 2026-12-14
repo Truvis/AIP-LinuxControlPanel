@@ -38,7 +38,7 @@ def groups(fam):
             (f"sh /work/e2e-apparmor.sh {B} 3", 600), ("python3 /work/mac_ui.py", 900)])
     return {
         "disks": ("4x1G", "", [(f"sh /work/e2e-disks.sh {B}", 3600), (f"python3 /work/disks_ui.py {B}", 1200)]),
-        "raid": ("4x256M", "", [(f"sh /work/e2e-raid.sh {B}", 3600), (f"python3 /work/raid_ui.py {B}", 900)]),
+        "raid": ("4x256M", "", [(f"sh /work/e2e-raid.sh {B}", 5400), (f"python3 /work/raid_ui.py {B}", 900)]),
         "mac": ("", "", mac + [(f"sh /work/e2e-mac-overview.sh {B}", 1500)]),
         "kernel": ("", "", [(f"sh /work/e2e-modules.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-modules.sh {B} 2", 600),
                             ("python3 /work/modules_ui.py", 900), (f"sh /work/e2e-troubleshoot.sh {B}", 1500),

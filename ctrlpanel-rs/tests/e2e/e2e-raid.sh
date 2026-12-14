@@ -29,6 +29,12 @@ isnt() { [ "$(status "$1")" != "$2" ]; }
 settle() { mdadm --wait /dev/md0 >/dev/null 2>&1; sleep 1; }
 
 section "setup"
+# Debian's family rebuilds the initramfs after each change to mdadm.conf (and each rollback):
+# with MODULES=most, the default, every rebuild takes minutes in a TCG guest. This machine's
+# modules only (MODULES=dep) for the test; taken out at the end.
+TESTCONF=/etc/initramfs-tools/conf.d/zz-ctrlpanel-test
+[ -d /etc/initramfs-tools/conf.d ] && echo MODULES=dep > $TESTCONF
+trap 'rm -f $TESTCONF' EXIT
 D=""
 for s in /sys/block/*/serial; do
     case "$(cat "$s" 2>/dev/null)" in ctrlpanel-*) D="$D $(basename "$(dirname "$s")")" ;; esac
@@ -186,6 +192,7 @@ section "clean up"
 mdadm --stop /dev/md0 >/dev/null 2>&1
 for d in $D; do mdadm --zero-superblock /dev/$d >/dev/null 2>&1; wipefs -qa /dev/$d; done
 if [ -e /tmp/mdadm.conf.orig ]; then cp /tmp/mdadm.conf.orig "$CONF"; else rm -f "$CONF"; fi
+rm -f $TESTCONF
 check "no md array left on the test disks" sh -c "! grep -q '^md0 ' /proc/mdstat"
 
 echo
