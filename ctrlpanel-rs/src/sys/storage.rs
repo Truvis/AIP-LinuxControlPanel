@@ -186,7 +186,7 @@ const PSEUDO: &[&str] = &[
 ];
 
 /// Unescape the octal escapes mountinfo uses for spaces and the like.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

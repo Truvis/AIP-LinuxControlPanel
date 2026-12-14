@@ -187,6 +187,7 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
     // Poll every 10 ms instead of blocking in wait(): a blocking wait couldn't be interrupted
     // when the deadline passes. 10 ms adds no noticeable delay to commands that finish quickly.
     let deadline = Instant::now() + timeout;
+    let mut killed = false;
     let code = loop {
         match child.try_wait() {
             // Ended by a signal: 128 + its number, as shells report it.
@@ -196,6 +197,7 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                killed = true;
                 break 124;
             }
             // Still running and still within the deadline.
@@ -210,12 +212,26 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
     let mut err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
     // Replace whatever the killed program had written with a clear reason; for a signal, add
     // one only when the program said nothing itself.
-    if code == 124 {
+    if killed {
         err = format!("{}: timed out after {}s", argv[0], timeout.as_secs());
+    } else if code == 124 && argv[0].rsplit('/').next() == Some("timeout") && err.trim().is_empty() {
+        // timeout(1)'s own limit (`timeout 60 umount -f DIR`), not this one: say that one
+        err = timeout_says(argv);
     } else if code > 128 && err.trim().is_empty() {
         err = format!("{}: stopped by signal {}", argv[0], code - 128);
     }
     Output { code, out, err }
+}
+
+/// What `timeout [-k T] [-s SIG] DURATION CMD...` ran out of: "umount: timed out after 60s".
+fn timeout_says(argv: &[&str]) -> String {
+    let mut i = 1;
+    while argv.get(i).is_some_and(|a| a.starts_with('-')) {
+        // -k and -s take a value in the next word (unless written -k5 or --kill-after=5)
+        i += if matches!(argv[i], "-k" | "-s" | "--kill-after" | "--signal") { 2 } else { 1 };
+    }
+    let limit = argv.get(i).map_or(String::new(), |d| if d.bytes().all(|c| c.is_ascii_digit()) { format!(" after {d}s") } else { format!(" after {d}") });
+    format!("{}: timed out{limit}", argv.get(i + 1).copied().unwrap_or("timeout"))
 }
 
 /// Is `cmd` an executable on PATH (or in the sbin directories a non-root PATH may lack)?
@@ -586,6 +602,13 @@ pub fn du(path: &Path, budget: &mut usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeout_names_its_own_limit() {
+        assert_eq!(super::timeout_says(&["timeout", "60", "umount", "-f", "/mnt/x"]), "umount: timed out after 60s");
+        assert_eq!(super::timeout_says(&["/usr/bin/timeout", "-k", "5", "2m", "mount", "/mnt/x"]), "mount: timed out after 2m");
+        assert_eq!(super::timeout_says(&["timeout", "--preserve-status", "15", "stat", "-f", "--", "/x"]), "stat: timed out after 15s");
+    }
+
     /// Every way container_from can learn the container kind, and the precedence between them.
     #[test]
     fn containers_are_found_without_systemd_detect_virt() {
