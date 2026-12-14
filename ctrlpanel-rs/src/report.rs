@@ -1352,7 +1352,7 @@ mod tests {
     #[test]
     fn disk_rows_fold() {
         use sys::storage::Mount;
-        let m = |target: &str, dev: &str, size: u64, used: u64, avail: u64| Mount { target: target.into(), source: "/dev/vda".into(), fstype: "ext4".into(), options: "rw".into(), size, used, avail, inodes: 100, inodes_free: 5, dev: dev.into() };
+        let m = |target: &str, dev: &str, size: u64, used: u64, avail: u64| Mount { target: target.into(), source: "/dev/vda".into(), fstype: "ext4".into(), options: "rw".into(), size, used, avail, inodes: 100, inodes_free: 5, dev: dev.into(), answer: None };
         let overlay = Mount { fstype: "overlay".into(), ..m("/var/lib/docker/rootfs/overlayfs/e14776", "0:42", 100, 50, 40) };
         let rows = disk_rows(&[m("/", "254:0", 100, 50, 40), m("/dev/shm", "0:24", 10, 0, 10), m("/dev/shm", "0:28", 10, 0, 10), m("/var/lib/docker", "254:0", 100, 50, 40), m("/proc", "0:21", 0, 0, 0), overlay]);
         assert_eq!(rows.len(), 2);

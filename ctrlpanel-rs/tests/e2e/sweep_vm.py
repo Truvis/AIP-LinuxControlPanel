@@ -60,7 +60,8 @@ def groups(fam):
                              # clients that reconnected at boot
                              "reboot", (f"sh /work/e2e-netdisk.sh after {B}", 1200),
                              (f"python3 /work/netdisk_ui.py {B}", 1200)]),
-        "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200)]),
+        "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200),
+                            (f"bash /work/e2e-share-health.sh {B}", 1500), (f"python3 /work/share_health_ui.py {B}", 900)]),
         # AIDE builds and checks its database: well over an hour under emulation (TCG)
         "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 10800),
                               (f"python3 /work/controls_ui.py {B}", 900),

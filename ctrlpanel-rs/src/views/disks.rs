@@ -254,6 +254,17 @@ impl Disks {
                     fields: vec![Field::new("Mount point", format!("/mnt/{}", if p.label.is_empty() { &p.name } else { &p.label }), "an absolute path (made if missing)"), Field::new("Options", "defaults,nofail", "comma-separated"), Field::check("At boot too", true, "add it to /etc/fstab (by UUID)")],
                 }
             }
+            (KeyCode::Char('M'), Item::Part(di, ci, _)) => {
+                let p = &s.devs[*di].children[*ci];
+                match p.mounts.first() {
+                    // its options as mounted now (a local file system: no network wait)
+                    Some(t) => {
+                        let opts = crate::sys::storage::mounts_within(false, std::time::Duration::from_millis(300)).into_iter().find(|m| m.target == *t).map(|m| m.options).unwrap_or_default();
+                        Act::plan(crate::sys::manage::remount_plan(t, &p.fstype, &opts, &crate::sys::manage::fstab_now()))
+                    }
+                    None => Act::info("it isn't mounted: m mounts it"),
+                }
+            }
             (KeyCode::Char('u'), Item::Part(di, ci, _)) => match disks::umount_plan(&s.devs[*di].children[*ci]) {
                 Ok(p) => Act::Confirm(p),
                 Err(e) if e.ends_with("isn't mounted") => Act::info("it isn't mounted"),
@@ -299,7 +310,7 @@ impl Disks {
         match self.selected() {
             Some(Item::Disk(_)) => vec![("t", "new partition table"), ("r", "read again")],
             Some(Item::Free(..)) => vec![("n", "new partition")],
-            Some(Item::Part(..)) => vec![("f", "format"), ("m", "mount"), ("u", "unmount"), ("d", "delete")],
+            Some(Item::Part(..)) => vec![("f", "format"), ("m", "mount"), ("M", "remount"), ("u", "unmount"), ("d", "delete"), ("r", "read again")],
             None => vec![("r", "read again")],
         }
     }

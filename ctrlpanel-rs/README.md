@@ -299,7 +299,7 @@ ctrlpanel ca trust|untrust FILE             the system CA trust store
 ctrlpanel mac [bool|mode|profile|new-profile|port|fcontext|permissive|module|lsm ...]
                                              SELinux, AppArmor and the LSM order
 ctrlpanel swap add PATH SIZE; lv grow VG/LV SIZE   a swap file; grow a logical volume
-ctrlpanel disk [--json]; disk table|part|format|delete|mount|umount ...
+ctrlpanel disk [--json]; disk table|part|format|delete|mount|umount|remount ...
                                             Storage › Disks from the shell: tables, partitions, file
                                             systems, mounts (destructive ones ask for the name)
 ctrlpanel pv|vg|lv [--json]; pv add|remove; vg add|extend|remove; lv add|remove|grow

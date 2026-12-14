@@ -400,7 +400,14 @@ and mounts, and what is risky about it:
   the options.
 - Samba shares as `testparm` loads them, who may connect and who has a Samba password. Flagged:
   guests who can write, SMB1 allowed, users without a password.
-- Other machines' NFS and SMB shares mounted here. Flagged: a password in /etc/fstab.
+- Other machines' NFS and SMB shares mounted here, each with whether it answers. Flagged: a
+  password in /etc/fstab, and a share that doesn't answer or is stale, with whether its server's
+  port (2049 or 445) answers, so a server that is down reads differently from a stuck mount.
+  The check gives each mount 2 seconds on a thread of its own and runs again every 30 seconds
+  while the tab is open: an NFS mount is `hard` by default, so a statvfs of one whose server is
+  gone waits for ever (nfs(5)), and the panel's own mount list and Dashboard no longer do.
+  `M` reconnects one mounted from fstab (`umount -f`, then mount it again, then check it
+  answers); `ctrlpanel shares` exits 2 when one doesn't answer, for a monitoring script.
 
 `n` exports a directory (a line in /etc/exports.d/ctrlpanel.exports; `exportfs -ra` must accept
 it), `s` shares one with Samba (a marked block in smb.conf, checked by `testparm`; on SELinux the
@@ -1025,6 +1032,7 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | Security > Certificates: `n`, `x`; Controls › AppArmor or SELinux: Enter, `m`, `c`, `e`; its Overview: Enter, `l`, `f`, `o`, `E`, `c` | trust or stop trusting a CA; flip a boolean, SELinux mode, AppArmor complain or enforce; a denial's why and fix, label the port or files, the boolean audit2why names, a profile's overrides |
 | Storage > Volumes and swap: `e`, `n` | extend a logical volume, add a swap file |
 | Storage > Shares: `n`, `s`, `m`, `p`, `x` | export over NFS, share with Samba, mount another machine's share, set a Samba password, remove the panel's |
+| Storage > Shares, Mounts, Disks: `M`; `R` | reconnect a share (`umount -f`, mount again, check it answers) or remount a local file system with its fstab options; read the open tab again (Shares checks the mounts again, and does so every 30 s on its own) |
 | `*` (Containers): `s`/`x`/`r`, `l`, `p`, `D` | start, stop, restart; logs; restart policy; delete a stopped one |
 
 ## Platform support
