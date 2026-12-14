@@ -31,7 +31,8 @@ def ok(desc, cond, extra=""):
 
 
 def sh(*argv, **kw):
-    return subprocess.run(list(argv), capture_output=True, text=True, **kw)
+    # stdout and stderr as pipes, not capture_output and text: the RHEL 8 family has Python 3.6
+    return subprocess.run(list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, **kw)
 
 
 def cp(*args):
