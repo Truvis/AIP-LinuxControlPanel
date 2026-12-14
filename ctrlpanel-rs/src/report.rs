@@ -1162,17 +1162,25 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     let mut s = header(d, title);
     let listeners = if want("summary") || want("firewall") || want("certificates") { sys::net::sockets(true) } else { Vec::new() };
     let fw = if want("summary") || want("firewall") { firewall_now(d.family) } else { Fw::default() };
-    // the whole audit for the summary and the audit section; Packages alone needs two verdicts
-    let audit = if want("summary") || want("security") {
-        Some(Audit::run(&ctx))
-    } else if want("packages") {
-        Some(Audit::only(&ctx, &["upd-reboot-pending", "upd-auto"]))
-    } else {
-        None
-    };
-    // read before the update check, which may refresh expired lists itself (dnf does)
-    let refreshed = metadata_time(d.family);
-    let upd = if want("summary") || want("packages") { sys::packages::updates(d.family) } else { Ok(Vec::new()) };
+    let (fam, want_upd) = (d.family, want("summary") || want("packages"));
+    let (audit, refreshed, upd) = std::thread::scope(|sc| {
+        // the update check (seconds of apt or dnf) runs beside the audit; the package lists'
+        // age is read before it, which may refresh expired lists itself (dnf does)
+        let upd = sc.spawn(move || {
+            let refreshed = metadata_time(fam);
+            (refreshed, if want_upd { sys::packages::updates(fam) } else { Ok(Vec::new()) })
+        });
+        // the whole audit for the summary and the audit section; Packages alone needs two verdicts
+        let audit = if want("summary") || want("security") {
+            Some(Audit::run(&ctx))
+        } else if want("packages") {
+            Some(Audit::only(&ctx, &["upd-reboot-pending", "upd-auto"]))
+        } else {
+            None
+        };
+        let (refreshed, upd) = upd.join().unwrap_or_else(|_| (None, Err("the update check stopped unexpectedly".to_string())));
+        (audit, refreshed, upd)
+    });
     let disks = if want("summary") || want("storage") { disk_rows(&sys::storage::mounts(false)) } else { Vec::new() };
     let certs = (want("summary") || want("certificates")).then(|| report_certs(d, &listeners));
     // the container host's sensors aren't this system's

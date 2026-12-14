@@ -941,3 +941,42 @@ fn pending_security_without_advisories() {
     assert_eq!(f.status, Status::Pass, "{f:?}");
     let _ = std::fs::remove_dir_all(&root.0);
 }
+
+/// The file system walk: world-writable files and directories, setuid programs and writable
+/// system commands found; links not followed; skipped trees left out; and a name that only
+/// starts like a system or skipped tree (/usr/libx, /var/lib/dockerx) not taken for one.
+#[test]
+fn file_system_walk() {
+    use std::os::unix::fs::PermissionsExt;
+    let mi = "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
+    let files = [
+        ("/proc/self/mountinfo", mi, 0o644),
+        ("/usr/bin/ok", "", 0o755),
+        ("/usr/bin/ww", "", 0o777),
+        ("/usr/lib/x/g", "", 0o775),
+        ("/usr/libx/f", "", 0o777),
+        ("/opt/s", "", 0o4755),
+        ("/run/w", "", 0o777),
+        ("/var/lib/docker/w", "", 0o777),
+        ("/var/lib/dockerx/w", "", 0o777),
+        ("/srv/open/a", "", 0o644),
+        ("/tmp/a", "", 0o644),
+    ];
+    let root = tree("walk", &files.iter().map(|(p, c, _)| (*p, *c)).collect::<Vec<_>>());
+    for (p, _, m) in files {
+        std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+    }
+    std::fs::set_permissions(root.p("/srv/open"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::set_permissions(root.p("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+    std::fs::create_dir_all(root.p("/home/u")).unwrap();
+    std::os::unix::fs::symlink(root.p("/usr/bin/ww"), root.p("/home/u/link")).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let s = checks::fs_scan(&ctx);
+    assert_eq!(s.ww_files, ["/usr/bin/ww", "/usr/libx/f", "/var/lib/dockerx/w"]);
+    assert_eq!(s.ww_dirs, ["/srv/open"]);
+    assert_eq!(s.suid, ["/opt/s"]);
+    let sys: Vec<&str> = s.sysbin.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(sys, ["/usr/bin/ww", "/usr/lib/x/g"], "{:?}", s.sysbin);
+    assert!(s.sysbin[0].1.starts_with("world-writable") && s.sysbin[1].1.starts_with("group-writable"), "{:?}", s.sysbin);
+    assert!(!s.truncated);
+}

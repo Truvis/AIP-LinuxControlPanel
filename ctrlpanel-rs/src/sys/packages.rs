@@ -220,11 +220,16 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
             }
             let mut ups = parse_apt_upgradable(&o.out);
             // what an upgrade would really install: apt list also shows held packages, ones
-            // deferred by Ubuntu's phasing, and ones that need a removal (apt-get -s needs no root)
+            // deferred by Ubuntu's phasing, and ones that need a removal (apt-get -s needs no root).
+            // Both only read apt's cache, so they run side by side: seconds, and a second.
             if !ups.is_empty() {
-                let sim = run_timeout(&["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"], std::time::Duration::from_secs(120));
+                let (sim, holds) = std::thread::scope(|sc| {
+                    let holds = sc.spawn(|| run(&["apt-mark", "showhold"]));
+                    let sim = run_timeout(&["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"], std::time::Duration::from_secs(120));
+                    (sim, holds.join())
+                });
                 if sim.ok() {
-                    let holds: Vec<String> = run(&["apt-mark", "showhold"]).out.lines().map(sanitize).collect();
+                    let holds: Vec<String> = holds.map(|h| h.out.lines().map(sanitize).collect()).unwrap_or_default();
                     let mut s = parse_apt_sim(&sim.out);
                     split_phased(&mut s);
                     mark_apt_status(&mut ups, &s, &holds);
