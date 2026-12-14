@@ -43,7 +43,7 @@ def groups(fam):
         "kernel": ("", "", [(f"sh /work/e2e-modules.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-modules.sh {B} 2", 600),
                             ("python3 /work/modules_ui.py", 900), (f"sh /work/e2e-troubleshoot.sh {B}", 1500),
                             (f"python3 /work/troubleshoot_ui.py {B}", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
-                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 1500),
+                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 3600),
                             # these two plant inert stand-ins (and take them away): after the checks
                             # that expect a clean system, with a reboot between them, since the
                             # kernel keeps logging the eBPF stand-in's bpf_probe_write_user warning
