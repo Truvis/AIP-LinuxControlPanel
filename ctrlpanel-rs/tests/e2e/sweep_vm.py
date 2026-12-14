@@ -87,6 +87,13 @@ def counts(text):
     return None
 
 
+# dnf's mirrors over https: a proxy that inspects TLS refuses plain http (405), and AlmaLinux's
+# mirror list hands out http mirrors unless asked for https (?protocol=https); EPEL's metalink
+# and Rocky's mirror list take &protocol=https
+HTTPS_MIRRORS = (r"sed -i -E -e 's#^(mirrorlist=https://mirrors\.almalinux\.org/mirrorlist/[^?[:space:]]*)$#\1?protocol=https#' "
+                 r"-e '/^(mirrorlist|metalink)=https:[^[:space:]]*\?/{/protocol=/!s#$#\&protocol=https#}' /etc/yum.repos.d/*.repo 2>/dev/null; ")
+
+
 def proxy_script(fam, proxy):
     """The package manager pointed at this run's proxy: a guest prepared by an earlier run has
     that run's (its port changes between sessions)."""
@@ -95,7 +102,7 @@ def proxy_script(fam, proxy):
         return "true"
     if fam == "deb":
         return f"printf 'Acquire::http::Proxy \"{p}\";\\nAcquire::https::Proxy \"{p}\";\\n' > /etc/apt/apt.conf.d/90proxy"
-    return f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf"
+    return HTTPS_MIRRORS + f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf"
 
 
 def setup_script(fam, proxy):
@@ -113,10 +120,10 @@ def setup_script(fam, proxy):
         inst = (f"export DEBIAN_FRONTEND=noninteractive; apt-get update -q >>/work/prep.log 2>&1; apt-get install -y -q {PKGS['deb']} >>/work/prep.log 2>&1 || "
                 f"for x in {PKGS['deb']}; do apt-get install -y -q $x >>/work/prep.log 2>&1 || echo MISSING $x; done")
     else:
-        net = (f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf; " if p else "")
+        net = HTTPS_MIRRORS + (f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf; " if p else "")
         ca = "[ -s /work/extra-ca.crt ] && cp /work/extra-ca.crt /etc/pki/ca-trust/source/anchors/extra-ca.crt && update-ca-trust; "
         # EPEL for nbd and the iSCSI target on the RHEL family (Fedora has them)
-        epel = "grep -q '^ID=\"\\?fedora' /etc/os-release || dnf -y -q install epel-release >/dev/null 2>&1; "
+        epel = "grep -q '^ID=\"\\?fedora' /etc/os-release || { dnf -y -q install epel-release >/dev/null 2>&1; " + HTTPS_MIRRORS + "}; "
         inst = (epel + f"dnf -y -q install {PKGS['rpm']} >>/work/prep.log 2>&1 || "
                 f"for x in {PKGS['rpm']}; do dnf -y -q install $x >>/work/prep.log 2>&1 || echo MISSING $x; done")
     return ca + net + inst + "; echo setup-done"
