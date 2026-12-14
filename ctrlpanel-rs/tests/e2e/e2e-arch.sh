@@ -204,7 +204,8 @@ t "upd-pending-security fails and names curl ($s)" sh -c "[ '$s' = fail ] && $CP
 $CP fix upd-pending-security --yes > $O/psec.txt 2>&1
 t "its fix declines: Arch supports only full upgrades" grep -q 'only full upgrades' $O/psec.txt
 $CP pkg upgrade --dry-run > $O/up.txt 2>&1
-t "the upgrade preview is pacman -Syu" grep -q 'pacman -Syu' $O/up.txt
+# the keyring first, then the rest (a stale keyring refuses newer packages' signatures)
+t "the upgrade preview is the keyring (pacman -Sy archlinux-keyring), then pacman -Su" sh -c "grep -q 'pacman -Sy --needed --noconfirm archlinux-keyring' $O/up.txt && grep -q 'pacman -Su --noconfirm' $O/up.txt"
 apply up pkg upgrade
 t "after the full upgrade curl is newer" sh -c "! pacman -Q curl | grep -q ' 8.14.0-2$'"
 s=$(status upd-pending-security)
