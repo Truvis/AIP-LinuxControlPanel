@@ -33,6 +33,13 @@ echo "     SATA $SATA, NVMe $NV ($NVB), SCSI $SCSI; $(smartctl --version | head 
 smartctl -s on /dev/$SATA >/dev/null 2>&1
 
 section "ctrlpanel smart: every drive"
+# a fresh QEMU drive has logged no self-test: said so, then one is run outside the panel
+# (QEMU finishes it at once) for the checks below that read it
+if ! smartctl -l selftest /dev/$SATA | grep -q '^# *1 '; then
+    has "$($CP smart 2>&1 | plain | grep "^$SATA ")" "none logged" "SATA: no self-test logged yet, said so"
+    smartctl -t short /dev/$SATA >/dev/null 2>&1
+    n=0; until smartctl -l selftest /dev/$SATA | grep -q '^# *1 ' || [ $n -ge 30 ]; do sleep 1; n=$((n + 1)); done
+fi
 L=$($CP smart 2>&1 | plain); rc=$?; echo "$L" > $O/smart.txt
 row() { printf '%s\n' "$L" | grep "^$1 "; }
 code $rc 0 "exit 0: no drive is failing"

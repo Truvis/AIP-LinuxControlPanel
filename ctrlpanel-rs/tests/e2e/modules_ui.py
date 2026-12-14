@@ -6,7 +6,7 @@
 # Kernel > Modules in the panel, on a real kernel with modules (run as root in the e2e-modules.sh
 # guest, with pyte): the popup tree, Space marks, an
 # action on several marked modules, and the add form. Answers every preview with Esc.
-import os, pty, select, sys, time, fcntl, termios, struct, subprocess, pyte
+import os, pty, re, select, sys, time, fcntl, termios, struct, subprocess, pyte
 
 ROWS, COLS = 50, 200
 subprocess.run("modprobe wireguard; modprobe vxlan", shell=True)
@@ -74,8 +74,15 @@ check("the Modules tab opens (its groups as chips)", wait_for("Third-party", 90)
 # the chips come before the rows: reading every module's details takes a while in a slow VM
 wait_for("wireguard", 180)
 filt("udp_tunnel")
-key("\r", 4)         # its popup
-check("the popup has a Used by tree with vxlan and wireguard", "Used by" in text() and "├─ vxlan" in text() and "└─ wireguard" in text())
+# the filter matches at word starts, so ip6_udp_tunnel (loaded on newer kernels, where
+# wireguard needs it too) can be the first row: step down to udp_tunnel itself
+for _ in range(3):
+    if "▌udp_tunnel " in text():
+        break
+    key("\x1b[B", 0.6)
+key("\r", 1)         # its popup; the trees are read after it opens
+wait_for("└─ wireguard", 60)
+check("the popup has a Used by tree with vxlan and wireguard", re.search(r"module\s+udp_tunnel\b", text()) and "Used by" in text() and "├─ vxlan" in text() and "└─ wireguard" in text())
 check("  and a Requires section", "Requires" in text())
 key("\x1b", 0.6)
 key("\x1b", 0.6)
