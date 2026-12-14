@@ -628,6 +628,26 @@ pub fn argv(dev: &str) -> Vec<String> {
     crate::engine::owned(&["smartctl", "-j", "-x", "-n", "standby", dev])
 }
 
+/// Whether a drive has SMART, and whether it is on, from `smartctl -i`'s "SMART support is:"
+/// lines (ataprint.cpp, scsiprint.cpp): "Available - device has SMART capability.", "Enabled",
+/// "Disabled", "Unavailable - device lacks SMART capability."; "Ambiguous" says neither.
+pub fn support_from_info(text: &str) -> (Option<bool>, Option<bool>) {
+    let (mut available, mut enabled) = (None, None);
+    for l in text.lines() {
+        let Some(v) = l.trim().strip_prefix("SMART support is:").map(str::trim) else { continue };
+        if v.starts_with("Unavailable") {
+            available = Some(false);
+        } else if v.starts_with("Available") {
+            available = Some(true);
+        } else if v.starts_with("Enabled") {
+            (available, enabled) = (Some(true), Some(true));
+        } else if v.starts_with("Disabled") {
+            (available, enabled) = (Some(true), Some(false));
+        }
+    }
+    (available, enabled)
+}
+
 /// Read one drive with `run` (the real runner, or the tests').
 pub fn read_with(root: &Root, name: &str, dev: &str, block: &str, wake: bool, run: &(dyn Fn(&[&str]) -> Output + Sync)) -> Drive {
     let mut a = argv(dev);
@@ -636,6 +656,15 @@ pub fn read_with(root: &Root, name: &str, dev: &str, block: &str, wake: bool, ru
     }
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     let mut d = parse(name, dev, block, &run(&a));
+    // smartctl before 7.3 (7.2: RHEL 9 and its rebuilds) has no smart_support in its JSON: its
+    // -i text says whether the drive has SMART and whether it is on
+    if d.available.is_none() && !d.asleep && matches!(d.protocol.as_str(), "ATA" | "SCSI") {
+        let mut i = vec!["smartctl", "-i", dev];
+        if !wake {
+            i.splice(2..2, ["-n", "standby"]);
+        }
+        (d.available, d.enabled) = support_from_info(&run(&i).out);
+    }
     if d.size == 0 {
         d.size = root.read_string(&format!("/sys/block/{block}/size")).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) * 512;
     }
@@ -731,6 +760,28 @@ pub fn enable_plan(d: &Drive) -> Result<Plan, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smartctl_72_has_no_smart_support_in_its_json() {
+        // AlmaLinux 9's smartctl 7.2 on QEMU's drives: no smart_support object
+        let scsi72 = r#"{"smartctl":{"version":[7,2],"exit_status":4},"device":{"name":"/dev/sda","type":"scsi","protocol":"SCSI"},"vendor":"QEMU","product":"QEMU HARDDISK","model_name":"QEMU QEMU HARDDISK","temperature":{"current":0,"drive_trip":0}}"#;
+        let off72 = r#"{"smartctl":{"version":[7,2],"exit_status":4},"device":{"name":"/dev/sdb","type":"sat","protocol":"ATA"},"model_name":"CTRLPANEL-SATA-1"}"#;
+        let on72 = r#"{"smartctl":{"version":[7,2],"exit_status":4},"device":{"name":"/dev/sdb","type":"sat","protocol":"ATA"},"model_name":"CTRLPANEL-SATA-1","smart_status":{"passed":true},"ata_smart_attributes":{"table":[{"id":9,"name":"Power_On_Hours","value":100,"worst":100,"thresh":0,"raw":{"value":0,"string":"0"}}]}}"#;
+        let info_scsi = "=== START OF INFORMATION SECTION ===\nVendor:               QEMU\nSMART support is:     Unavailable - device lacks SMART capability.\n";
+        let info_ata = "=== START OF INFORMATION SECTION ===\nDevice Model:     CTRLPANEL-SATA-1\nSMART support is: Available - device has SMART capability.\nSMART support is: Enabled\n";
+        let fake = |json: &'static str, info: &'static str| move |a: &[&str]| if a.contains(&"-i") { Output { code: 0, out: info.into(), err: String::new() } } else { Output { code: 4, out: json.into(), err: String::new() } };
+        let root = Root::default();
+        let scsi = read_with(&root, "sda", "/dev/sda", "sda", false, &fake(scsi72, info_scsi));
+        assert_eq!((scsi.available, scsi.health().as_str()), (Some(false), "no SMART"));
+        let off = read_with(&root, "sdb", "/dev/sdb", "sdb", false, &fake(off72, info_ata));
+        assert!(off.reads_failed());
+        assert_eq!(off.health(), "SMART reads failed (e: on again)");
+        let on = read_with(&root, "sdb", "/dev/sdb", "sdb", false, &fake(on72, info_ata));
+        assert_eq!((on.enabled, on.health().as_str()), (Some(true), "passed"));
+        assert!(enable_plan(&on).unwrap_err().contains("SMART is on already"));
+        assert_eq!(support_from_info("SMART support is: Disabled\n"), (Some(true), Some(false)));
+        assert_eq!(support_from_info("SMART support is: Ambiguous - ATA IDENTIFY DEVICE words 82-83 don't show if SMART supported.\n"), (None, None));
+    }
+
     use super::*;
     use crate::sys::startup::testutil::tree;
 
