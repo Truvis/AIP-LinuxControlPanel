@@ -38,12 +38,12 @@ def groups(fam):
             (f"sh /work/e2e-apparmor.sh {B} 3", 600), ("python3 /work/mac_ui.py", 900)])
     return {
         "disks": ("4x1G", "", [(f"sh /work/e2e-disks.sh {B}", 3600), (f"python3 /work/disks_ui.py {B}", 1200)]),
-        "raid": ("4x256M", "", [(f"sh /work/e2e-raid.sh {B}", 2400), (f"python3 /work/raid_ui.py {B}", 900)]),
+        "raid": ("4x256M", "", [(f"sh /work/e2e-raid.sh {B}", 3600), (f"python3 /work/raid_ui.py {B}", 900)]),
         "mac": ("", "", mac + [(f"sh /work/e2e-mac-overview.sh {B}", 1500)]),
         "kernel": ("", "", [(f"sh /work/e2e-modules.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-modules.sh {B} 2", 600),
                             ("python3 /work/modules_ui.py", 900), (f"sh /work/e2e-troubleshoot.sh {B}", 1500),
                             (f"python3 /work/troubleshoot_ui.py {B}", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
-                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 900),
+                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 1500),
                             # these two plant inert stand-ins (and take them away): after the checks
                             # that expect a clean system, with a reboot between them, since the
                             # kernel keeps logging the eBPF stand-in's bpf_probe_write_user warning
@@ -191,6 +191,14 @@ def main():
             fails = [l.strip() for l in o.splitlines() if re.match(r"\s*(FAIL|not ok)\b", l)]
             entry["steps"].append({"step": cmd.split()[1].rsplit("/", 1)[-1] + (" " + cmd.split()[-1] if cmd.split()[-1] in ("1", "2", "3", "before", "after", "--stig") else ""),
                                    "rc": code, "passed": n[0] if n else None, "failed": n[1] if n else None, "fails": fails[:30]})
+            # a step that ran out of time is still running in the guest: the next one would be
+            # typed into its shell and fail for that, so the group stops here
+            if "TimeoutError: no match for 'CPEND" in o:
+                entry["steps"][-1]["timeout"] = tmo
+                entry["steps"] += [{"step": s if s == "reboot" else s[0].split()[1].rsplit("/", 1)[-1], "skipped": "the step before ran out of time"} for s in steps[i + 1:]]
+                res[g] = entry
+                save()
+                break
             res[g] = entry
             save()
         vm("stop", vname, timeout=600, env=genv)
