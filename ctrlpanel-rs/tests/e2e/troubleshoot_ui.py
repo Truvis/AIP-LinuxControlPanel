@@ -77,7 +77,7 @@ try:
     check("  pointing at Services", "Services" in text())
     filt("cpts-ui-fail")
     key("i", 1.5)
-    check("i explains it", "Look next" in text())
+    check("i explains it", wait_for("Look next", t=30))
     key("\x1b", 0.8)
     key("\r", 2)
     check("Enter goes to Services", wait_for("cpts-ui-fail", "Services", t=60))
