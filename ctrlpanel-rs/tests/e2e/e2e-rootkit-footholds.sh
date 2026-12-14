@@ -68,7 +68,13 @@ if grep -q ready $O/iou.out; then
     kill $IU 2>/dev/null; wait $IU 2>/dev/null
     rm -rf /usr/local/lib/cppy
 else
-    bad "io_uring_setup failed here: $(cat $O/iou.out)"
+    # RHEL 9 turns io_uring off (kernel.io_uring_disabled): nothing can hold one there
+    off=$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null)
+    if [ -n "$off" ] && [ "$off" != 0 ]; then
+        echo "  skip  io_uring is off in this kernel (kernel.io_uring_disabled=$off): nothing can hold one"
+    else
+        bad "io_uring_setup failed here: $(cat $O/iou.out) (kernel.io_uring_disabled=${off:-missing})"
+    fi
 fi
 
 section "NSS: an unpackaged module, then named in nsswitch.conf"
