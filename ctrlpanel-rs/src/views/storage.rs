@@ -1165,7 +1165,8 @@ impl View for Storage {
                     body,
                     &title,
                     &["KIND", "WHAT", "WHO", "ACCESS", "STATE", "SET IN"],
-                    &[Constraint::Length(11), Constraint::Min(30), Constraint::Length(24), Constraint::Length(34), Constraint::Length(13), Constraint::Length(34)],
+                    // STATE fits "NOT ANSWERING, server down"
+                    &[Constraint::Length(11), Constraint::Min(30), Constraint::Length(24), Constraint::Length(34), Constraint::Length(26), Constraint::Length(34)],
                     true,
                 )
             }
