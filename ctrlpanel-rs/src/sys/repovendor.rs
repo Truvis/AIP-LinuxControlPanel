@@ -468,6 +468,24 @@ pub fn grafana(e: &Env) -> Option<Setup> {
     Some(Setup { keys: vec![("https://rpm.grafana.com/gpg.key".into(), key)], files: vec![("/etc/yum.repos.d/grafana.repo", repo)], ..Default::default() })
 }
 
+/// Plex Media Server from Plex's repository at repo.plex.tv (since Plex Media Server 1.43.0; the
+/// old downloads.plex.tv/repo address no longer serves a Release file), signed by Plex's v2
+/// key (support.plex.tv article 235974187). One suite, "public", for every release; the RPM
+/// repository is signed too (repomd.xml.asc).
+pub fn plex(e: &Env) -> Option<Setup> {
+    let url = "https://downloads.plex.tv/plex-keys/PlexSign.v2.key";
+    if e.family == Family::Debian {
+        apt_dist(e, &[], &[], &["amd64", "arm64", "armhf", "i386"])?;
+        return Some(apt("Plex Media Server", "/etc/apt/sources.list.d/plexmediaserver.sources", "/etc/apt/keyrings/plexmediaserver.v2.asc", url.into(), "https://repo.plex.tv/deb", "public", "main", &e.arch));
+    }
+    if !(fedora(e, &[]) || el(e, &["8", "9", "10"])) {
+        return None;
+    }
+    let key = "/etc/pki/rpm-gpg/PlexSign.v2.key";
+    let repo = format!("[plexmediaserver]\nname=Plex Media Server (set up by ctrlpanel)\nbaseurl=https://repo.plex.tv/rpm/\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://{key}\n");
+    Some(Setup { keys: vec![(url.into(), key)], files: vec![("/etc/yum.repos.d/plexmediaserver.repo", repo)], ..Default::default() })
+}
+
 /// Elasticsearch, Kibana, Logstash and the Beats from Elastic's repository (9.x unless another
 /// series is chosen).
 pub fn elastic(e: &Env) -> Option<Setup> {

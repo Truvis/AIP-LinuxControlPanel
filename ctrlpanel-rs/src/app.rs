@@ -1503,7 +1503,12 @@ impl App {
                         } else {
                             format!("done: {title}  (change {}; undo it from Security > history)", rec.id)
                         };
-                        self.status = Some((msg, Level::Ok, Instant::now()));
+                        // done, with what it went ahead despite (a package source that didn't refresh)
+                        if rec.warnings.is_empty() {
+                            self.status = Some((msg, Level::Ok, Instant::now()));
+                        } else {
+                            self.status = Some((sanitize(&format!("{msg}. ⚠ {}", rec.warnings.join(" ⚠ "))), Level::Warn, Instant::now()));
+                        }
                         if *verb == "Applying" {
                             offer = std::mem::take(restart);
                             // a command that needs the terminal runs next, between frames
