@@ -86,7 +86,14 @@ before=$(rpm -q "$SEC")
 "$CP" fix upd-pending-security --yes >/tmp/r10 2>&1
 check "its fix installs the security update" sh -c "[ \"\$(rpm -q $SEC)\" != '$before' ] && dnf -q check-update $SEC >/dev/null 2>&1"
 s=$(status upd-pending-security)
-check "then it passes ($s)" [ "$s" = pass ]
+if [ "$s" = pass ]; then
+    ok "then it passes"
+else
+    # another security update dnf can't install (Amazon Linux 2023 with ostree: gnupg2-minimal):
+    # the fix must say which, and the one it could install is no longer pending
+    left=$(dnf -q check-update --security 2>/dev/null | awk 'NF == 3 && $1 ~ /\./ {print $1}' | tr '\n' ' ')
+    check "then $SEC isn't pending, and the fix named what dnf skipped ($left)" sh -c "grep -q \"dnf skipped security updates it couldn't install\" /tmp/r10 && dnf -q check-update --security $SEC >/dev/null 2>&1 && ! echo '$left' | grep -qw '$SEC'"
+fi
 fi
 
 section "automatic updates ($TIMER)"
