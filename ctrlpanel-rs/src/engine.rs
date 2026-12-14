@@ -1658,16 +1658,43 @@ fn stale_metadata_refresh(argv: &[String], o: &crate::util::Output) -> Option<Ve
     }
 }
 
-/// Run a step's command, and once more after refreshing the metadata when it failed only
-/// because that was out of date ([`stale_metadata_refresh`]); the output then says so.
+/// dpkg's lock was held by another package run, such as unattended-upgrades' daily one (a
+/// machine that was off runs it soon after boot: its timers are Persistent=true). apt-get gives
+/// up at once then; only the apt front end waits by default (Binary::apt::DPkg::Lock::Timeout
+/// "-1"). The same command told to wait up to ten minutes for the lock (DPkg::Lock::Timeout,
+/// apt's configure-index), to run once more; None otherwise, or when it waited already.
+fn lock_wait_retry(argv: &[String], o: &crate::util::Output) -> Option<Vec<String>> {
+    let prog = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("");
+    let all = format!("{}\n{}", o.err, o.out);
+    let held = all.contains("Could not get lock") || all.contains("Unable to acquire the dpkg frontend lock") || all.contains("Unable to lock the administration directory");
+    if !matches!(prog, "apt-get" | "apt") || !held || argv.iter().any(|a| a.to_ascii_lowercase().starts_with("dpkg::lock::timeout")) {
+        return None;
+    }
+    let mut v = vec![argv[0].clone(), "-o".to_string(), "DPkg::Lock::Timeout=600".to_string()];
+    v.extend(argv[1..].iter().cloned());
+    Some(v)
+}
+
+/// Run a step's command; once more, waiting for dpkg's lock, when another package run held it
+/// ([`lock_wait_retry`]); and once more after refreshing the metadata when it failed only
+/// because that was out of date ([`stale_metadata_refresh`]). The output says which.
 fn run_step(argv: &[String], timeout: Duration) -> crate::util::Output {
-    let o = run_with_start_limit_retry(argv, timeout);
+    let mut o = run_with_start_limit_retry(argv, timeout);
     if o.ok() {
         return o;
     }
-    match stale_metadata_refresh(argv, &o) {
+    let mut argv = argv.to_vec();
+    if let Some(waiting) = lock_wait_retry(&argv, &o) {
+        o = run_with_start_limit_retry(&waiting, timeout);
+        o.err = format!("(another package run held dpkg's lock: this waited for it, up to 10 minutes, then ran again)\n{}", o.err);
+        if o.ok() {
+            return o;
+        }
+        argv = waiting;
+    }
+    match stale_metadata_refresh(&argv, &o) {
         Some(refresh) if crate::util::run_timeout(&refresh.iter().map(String::as_str).collect::<Vec<_>>(), Duration::from_secs(600)).ok() => {
-            let mut again = run_with_start_limit_retry(argv, timeout);
+            let mut again = run_with_start_limit_retry(&argv, timeout);
             again.err = format!("(the package metadata was out of date: {} refreshed it, then this ran again)\n{}", refresh.join(" "), again.err);
             again
         }
@@ -1756,6 +1783,14 @@ mod tests {
         assert_eq!(stale_metadata_refresh(&argv(&["dnf", "-y", "install", "x"]), &out("Error: Error downloading packages:\n  x-1.0: Cannot download, all mirrors were tried")), None, "dnf says it in lower case: no 404, no match");
         assert_eq!(stale_metadata_refresh(&argv(&["dnf", "-y", "install", "x"]), &out("[MIRROR] x.rpm: Status code: 404\nError: Error downloading packages:\n  Cannot download Packages/x.rpm: All mirrors were tried")), Some(argv(&["dnf", "-q", "makecache", "--refresh"])));
         assert_eq!(stale_metadata_refresh(&argv(&["pacman", "-S", "x"]), &out("error: failed retrieving file 'x' from mirror : 404")), None);
+        // dpkg's lock held by another package run (apt 2.6.2's words, Debian 12): wait for it
+        let held = out("E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 2089 (unattended-upgr)\nE: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?");
+        assert_eq!(lock_wait_retry(&argv(&["apt-get", "-y", "install", "samba"]), &held), Some(argv(&["apt-get", "-o", "DPkg::Lock::Timeout=600", "-y", "install", "samba"])));
+        assert_eq!(lock_wait_retry(&argv(&["/usr/bin/apt-get", "-y", "remove", "x"]), &held).unwrap()[..3], argv(&["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=600"])[..]);
+        // it waited already (an upgrade's own options), another failure, another program: no
+        assert_eq!(lock_wait_retry(&argv(&["apt-get", "-y", "-o", "DPkg::Lock::Timeout=300", "upgrade"]), &held), None);
+        assert_eq!(lock_wait_retry(&argv(&["apt-get", "-y", "install", "x"]), &out("E: Unable to locate package x")), None);
+        assert_eq!(lock_wait_retry(&argv(&["dnf", "-y", "install", "x"]), &held), None);
     }
 
     /// A fresh, empty directory to use as the managed system, unique to this test and process.
