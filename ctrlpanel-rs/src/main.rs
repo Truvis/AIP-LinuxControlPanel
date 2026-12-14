@@ -1898,9 +1898,15 @@ fn shares_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
     let ctx = Ctx::system(d.family);
     let mut st = shares::read(&ctx);
-    // whether each mounted share answers (2 s each at most: a dead server doesn't hang this)
-    let health = shares::check_mounts(&st.mounts);
-    shares::apply_health(&mut st, &health);
+    if let ["remount", ..] = words.as_slice() {
+        // only whether the server answers: a check of the mount itself would leave this process
+        // waiting in a statfs on it, and the reconnect's umount -f would find it busy
+        shares::check_servers(&mut st);
+    } else {
+        // whether each mounted share answers (2 s each at most: a dead server doesn't hang this)
+        let health = shares::check_mounts(&st.mounts);
+        shares::apply_health(&mut st, &health);
+    }
     let access = |w: Option<&&str>| match w.copied() {
         None | Some("ro") => Ok(false),
         Some("rw") => Ok(true),
@@ -4077,8 +4083,7 @@ fn disk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             match sys::storage::mounts_within(true, std::time::Duration::from_millis(300)).into_iter().find(|m| m.target == target) {
                 Some(m) if sys::storage::is_network(&m.fstype) => {
                     let mut st = sys::shares::read(&Ctx::system(d.family));
-                    let h = sys::shares::check_mounts(&st.mounts);
-                    sys::shares::apply_health(&mut st, &h);
+                    sys::shares::check_servers(&mut st);
                     sys::shares::remount_plan(&st, target).map(|p| (p, None))
                 }
                 Some(m) => sys::manage::remount_plan(target, &m.fstype, &m.options, &sys::manage::fstab_now()).map(|p| (p, None)),
