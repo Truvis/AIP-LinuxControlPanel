@@ -88,7 +88,9 @@ impl Processes {
         if !self.io_loader.busy() {
             self.io_loader.start(|| {
                 let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
-                crate::sys::proctree::sample(&pids)
+                // without the open-file counts: this table doesn't show them, and counting reads
+                // every descriptor of every process each second
+                crate::sys::proctree::sample_opts(&pids, false)
             });
         }
     }

@@ -544,10 +544,12 @@ impl View for Network {
             // one context, so the firewall's commands run once for the state, the rules and the view
             let c = Ctx::system(fam);
             let fw = if rules { crate::sys::firewall::state(&c) } else { Default::default() };
+            // listening and connected from one walk of every process's descriptors
+            let both = net::sockets_both();
             Data {
                 ifaces: net::interfaces(),
-                listening: net::sockets(true),
-                conns: net::sockets(false),
+                listening: both.0,
+                conns: both.1,
                 routes: net::routes(),
                 dns: net::dns(),
                 fw_detail: if rules { crate::sys::firewall::detail(&c, &fw) } else { Default::default() },

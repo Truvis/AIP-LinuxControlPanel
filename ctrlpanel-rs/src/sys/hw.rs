@@ -333,6 +333,21 @@ fn zone_read(z: &Zone) -> Vec<(&'static str, f64, String)> {
 }
 
 /// Every temperature hwmon and the thermal zones offer, CPU first, then drives, then the rest.
+/// [`temps`] of this machine, read at most once every 2 seconds: the top bar's meter and the
+/// Dashboard both want it every 5, and each read walks every hwmon device and thermal zone.
+pub fn temps_now() -> Vec<Temp> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Vec<Temp>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, t)) = last.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return t.clone();
+    }
+    let t = temps(&Root::default());
+    *last = Some((std::time::Instant::now(), t.clone()));
+    t
+}
+
 pub fn temps(root: &Root) -> Vec<Temp> {
     let zs = zones(root);
     let mut used = vec![false; zs.len()];
