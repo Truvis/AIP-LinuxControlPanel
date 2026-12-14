@@ -37,8 +37,10 @@ def udp(rate):
 def unit(s):
     m = re.fullmatch(r"([\d.]+)([BKMG]?)", s)
     return float(m.group(1)) * {"": 1, "B": 1, "K": 1024, "M": 1 << 20, "G": 1 << 30}[m.group(2)] if m else -1
+# the meters' row of the header (the second, or the middle one where the header is one line)
+meters = lambda: next((l for l in screen.display[:3] if "CPU " in l and "MEM " in l), "")
 pump(4)
-idle = screen.display[2]
+idle = meters()
 print("idle:  ", idle.strip())
 procs = [multiprocessing.Process(target=spin, daemon=True) for _ in range(os.cpu_count())]
 procs.append(multiprocessing.Process(target=udp, args=(2 << 20,), daemon=True))
@@ -48,7 +50,7 @@ pump(4)
 samples = []
 for _ in range(4):
     pump(1.1)
-    samples.append(screen.display[2])
+    samples.append(meters())
 dd.kill(); subprocess.run("rm -f /root/meters.bin", shell=True)
 for p in procs: p.kill()
 ok = fail = 0
@@ -59,8 +61,9 @@ def check(d, c):
     else: fail += 1
 for s in samples: print("loaded:", s.strip())
 cpu = [int(m.group(1)) for s in samples if (m := re.search(r"CPU \S*\s+(\d+)%", s))]
-wr = [unit(m.group(1)) for s in samples if (m := re.search(r"DISK r\s?\S+ w\s?(\S+)", s))]
-tx = [unit(m.group(1)) for s in samples if (m := re.search(r"NET ↓\S+ ↑(\S+)", s))]
+# the rates are right-aligned in five columns
+wr = [unit(m.group(1)) for s in samples if (m := re.search(r"DISK r\s*\S+ w\s*(\S+)", s))]
+tx = [unit(m.group(1)) for s in samples if (m := re.search(r"NET ↓\s*\S+ ↑\s*(\S+)", s))]
 check(f"CPU near 100% with every CPU busy: {cpu}", cpu and max(cpu) >= 90)
 check(f"disk writes in megabytes a second under dd: {[int(w) >> 20 for w in wr]} MiB/s", wr and max(wr) >= 1 << 20)
 check(f"network out near the 2 MiB/s sent: {[round(t / (1 << 20), 2) for t in tx]} MiB/s", tx and 1.2 * (1 << 20) <= sorted(tx)[len(tx) // 2] <= 3.2 * (1 << 20))

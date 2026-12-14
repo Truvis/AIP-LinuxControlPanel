@@ -488,6 +488,7 @@ Startup:
 | `TERM` | `dumb` stops the panel from starting (the commands still work) |
 | `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora or Terminal (any case); otherwise the one saved in Settings (or with `T`) |
 | `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
+| `CTRLPANEL_SYMBOLS` | the symbols the panel draws: `unicode`, `console` (what the Linux text console's fonts hold: square corners, whole-cell bars, `>` `v` for the triangles) or `ascii`; otherwise the Symbols setting, else `auto`: `console` for `TERM=linux`, `ascii` for a locale that isn't UTF-8 (`LC_ALL`, else `LC_CTYPE`, else `LANG`) or a VT100-class `TERM`, Unicode otherwise |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
 | `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the external editor (F2 in the panel's editor, and the command line's `edit` commands), the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |

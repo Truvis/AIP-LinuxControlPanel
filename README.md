@@ -996,9 +996,11 @@ checks, or `preload`/`modules` found an alert. Every option is in
 | `/` (or click the filter box) | filter the current list; Esc clears |
 | `<` `>` (or click a column header) | sort by the previous, next column; a second click turns the order round |
 | `Enter` (or double-click a row) | details, with a button for each of the row's actions |
-| `e` where offered | edit the file in the panel's editor (Ctrl-S saves to a preview, F2 opens `$EDITOR`, Esc closes) |
+| `e` where offered | edit the file in the panel's editor (Ctrl-S saves to a preview, F2 opens `$EDITOR`, Esc closes). In an app: the file a `sites-enabled` link points to, and from any tab but Config the app's main configuration file |
 | `R`, `?`, `A`, `T`, `q` | refresh, help, About, next colour theme, quit |
-| `,` (or click Settings in the sidebar) | the Settings section: Settings (colour theme, animations, the section to open at, opening on SSH logins, system profiles, recommended tools; saved in `~/.config/ctrlpanel/config`), Report (write any report, open the ones written before) and About |
+| `,` (or click Settings in the sidebar) | the Settings section: Settings, grouped (Look: colour theme, animations, wide columns, symbols; Start-up: the section to open at, opening on SSH logins; This machine: recommended tools, system profiles; the settings file, `~/.config/ctrlpanel/config`), where Enter changes the one selected (a toggle flips, a choice opens a box with that setting alone); Report (write any report, open the ones written before) and About |
+| `y` (or click y copy) | Copy: the selected row, the whole table as filtered and sorted (tab-separated or Markdown), a text page's every line (Kernel › Hardware, say) or the screen as drawn; to the clipboard (OSC 52), to a 0600 file in the reports folder, or both. Or hand the mouse to the terminal to select as usual, until the next key |
+| The header | the host line (the kernel, then the uptime, give way on a narrow terminal) and the live meters spread evenly across their row; one line where both fit (about 190 columns) |
 | a click on a header meter | CPU, memory and swap open Processes, load opens Troubleshoot › Right now, disk opens Processes › Disk I/O, network opens Network › Traffic, temperature opens the Dashboard |
 | `F12` (or click F12 terminal) | the terminal panel: a shell in the lower part of the window; F12 hides it, `Ctrl-]` gives the keys back to the panel, Shift-PgUp/PgDn scroll. It runs outside the change engine (no preview, no roll back), opening it is logged to the journal, and it is off in `--dry-run` |
 | `e` (or the ✎ button) | edit the configuration file behind what is shown (checked, reloaded, reversible) |

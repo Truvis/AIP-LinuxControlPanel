@@ -444,14 +444,22 @@ colour-safe ones to simulated colour blindness). In Settings the theme is a drop
 a letter, Enter, Esc), as is every choice with more than six options. In Settings the theme can be
 "Auto (time of day)": a day theme and a night theme with the times each starts (`T` turns Auto off).
 `,` (or a click on Settings at the foot of the sidebar) opens the Settings section, with three
-tabs. Settings lists each setting and its value; Enter on one opens the form at that setting: the
-colour theme, animations on or off, the section the panel opens at, opening the panel on SSH
-logins, exporting or loading a system profile, and installing the recommended tools. Report lists
+tabs. Settings lists each setting and its value, grouped (Look, Start-up, This machine, Files),
+and Enter changes the one selected: animations and wide columns flip at once; the colour theme
+(with Auto's times), the symbols, the section the panel opens at and opening the panel on SSH
+logins each open a box with that setting alone; the recommended tools go straight to their
+install preview; a system profile opens its export or load form. Symbols is what the terminal can
+draw: Unicode, what the Linux text console's fonts hold (read from the Debian, Ubuntu, RHEL and
+Fedora console fonts' own tables: square corners, whole-cell bars, `>` and `v` for the triangles),
+or plain ASCII; auto picks the console set for `TERM=linux` and ASCII for a locale that isn't
+UTF-8. `y` anywhere opens Copy: the selected row, the table as filtered and sorted (tab-separated
+or Markdown), a text page's every line or the screen as drawn, to the clipboard (OSC 52) or a
+0600 file; or it hands the mouse to the terminal, to select as usual, until the next key. Report lists
 every report (the full one and each section, with what it covers) and the reports written before,
 newest first: Enter on a report opens its form, Enter on a written one opens it formatted. About
 is the About page. The settings are saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else
 `~/.config/ctrlpanel/config`; as root, always root's own `~/.config/ctrlpanel/config`, never a
-home kept from the user by sudo or su; `CTRLPANEL_THEME` and `CTRLPANEL_MOTION` win over it). Each
+home kept from the user by sudo or su; `CTRLPANEL_THEME`, `CTRLPANEL_MOTION` and `CTRLPANEL_SYMBOLS` win over it). Each
 section has its own colour (its sidebar key, tabs, pane titles and table headers), and the
 latest message sits in a bordered status box in its level's colour (thick while it is new).
 The header's bottom row holds live meters, sampled once a second from the same sources as the

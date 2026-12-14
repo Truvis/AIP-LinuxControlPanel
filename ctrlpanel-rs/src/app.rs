@@ -2291,7 +2291,8 @@ impl App {
             ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
             ("status bar", "a click on a file it names opens it (a Markdown report formatted); elsewhere copies the message. Shift+drag selects text in most terminals"),
             ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
-            (",", "the Settings section: theme, animations, where to open, reports, About"),
+            ("y", "copy: the selected row, the table, the page or the screen, to the clipboard or a file; or hand the mouse to the terminal"),
+            (",", "the Settings section: Enter changes the setting selected (theme, animations, symbols, where to open...); reports, About"),
             ("header meters", "a click on CPU, memory, load, disk, network or temperature opens where it is broken down"),
             ("q / Ctrl-C", "quit"),
         ] {

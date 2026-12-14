@@ -1766,7 +1766,7 @@ and opens the ones written before, and its About tab shows About. The settings a
 (else
 .IR ~/.config/ctrlpanel/config ;
 as root, always root's own, never a home kept from the user by sudo or su);
-.BR CTRLPANEL_THEME " and " CTRLPANEL_MOTION
+.BR CTRLPANEL_THEME ", " CTRLPANEL_MOTION " and " CTRLPANEL_SYMBOLS
 override it.
 A configuration file the panel shows (logging rules, resolver settings, sudoers, startup
 items) can be edited with
@@ -2012,6 +2012,18 @@ service, unless it is confirmed within 180 seconds.
 .B off
 stops the small animations (the tab underline's slide, easing gauges, the flash of a new
 status message).
+.TP
+.B CTRLPANEL_SYMBOLS
+The symbols the panel draws:
+.BR unicode ,
+.B console
+(what the Linux text console's fonts hold: square corners, whole-cell bars) or
+.BR ascii ;
+otherwise the Symbols setting, else from the terminal:
+.B console
+for TERM=linux,
+.B ascii
+for a locale that isn't UTF-8 (LC_ALL, else LC_CTYPE, else LANG) or a VT100-class TERM.
 .TP
 .B CTRLPANEL_THEME
 The panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora or Terminal; otherwise the one
