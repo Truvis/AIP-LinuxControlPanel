@@ -97,6 +97,84 @@ pub struct Mount {
     pub inodes_free: u64,
     /// The file system's device number, major:minor: bind mounts of one file system share it.
     pub dev: String,
+    /// For a network file system: whether it answered (see [`probe`]); None for local ones.
+    pub answer: Option<Answer>,
+}
+
+/// Network file systems: a statvfs of one waits for its server, and an NFS mount is hard by
+/// default, its requests "retried indefinitely" (nfs(5)): a dead server blocks the caller.
+pub fn is_network(fstype: &str) -> bool {
+    matches!(fstype, "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "glusterfs" | "fuse.glusterfs" | "fuse.sshfs" | "fuse.s3fs" | "fuse.rclone" | "afs" | "lustre" | "9p" | "virtiofs")
+}
+
+/// Whether a mounted file system answered a statvfs of its mount point in the time given.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    /// It answered.
+    Yes,
+    /// No answer in time: its server is down, unreachable or stuck (a hard NFS mount waits for
+    /// it for ever).
+    No,
+    /// ESTALE: the server no longer knows the files (the export changed, or the file system
+    /// behind it was replaced): only a new mount fixes it.
+    Stale,
+    /// Another error, as the kernel words it (a soft mount gives EIO once it gives up).
+    Error(String),
+}
+
+impl Answer {
+    /// A few words for a table.
+    pub fn label(&self) -> String {
+        match self {
+            Answer::Yes => "answering".into(),
+            Answer::No => "NOT ANSWERING".into(),
+            Answer::Stale => "stale (ESTALE)".into(),
+            Answer::Error(e) => format!("error: {e}"),
+        }
+    }
+}
+
+/// How long a network file system has to answer before it counts as not answering.
+pub const NET_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Mount points whose statvfs is still waiting in the kernel. Looked at again, they answer No at
+/// once: a thread blocked there can't be stopped, so another one would only wait behind it.
+static WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// statvfs(3) of `path` within `limit`, on a thread of its own: whether the file system
+/// answered, and its numbers when it did.
+pub fn probe(path: &str, limit: std::time::Duration) -> (Answer, Option<(u64, u64, u64, u64, u64)>) {
+    probe_with(path, limit, statvfs_errno)
+}
+
+/// [`probe`] with the call to make, for tests.
+fn probe_with(path: &str, limit: std::time::Duration, call: fn(&str) -> Result<(u64, u64, u64, u64, u64), i32>) -> (Answer, Option<(u64, u64, u64, u64, u64)>) {
+    let lock = || WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut w = lock();
+        if w.iter().any(|p| p == path) {
+            return (Answer::No, None);
+        }
+        w.push(path.to_string());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.to_string();
+    let started = std::thread::Builder::new().name("statvfs".into()).spawn(move || {
+        let r = call(&p);
+        WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != p);
+        let _ = tx.send(r);
+    });
+    if let Err(e) = started {
+        lock().retain(|x| x != path);
+        return (Answer::Error(format!("no thread to ask it from: {e}")), None);
+    }
+    match rx.recv_timeout(limit) {
+        Ok(Ok(v)) => (Answer::Yes, Some(v)),
+        Ok(Err(e)) if e == libc::ESTALE => (Answer::Stale, None),
+        Ok(Err(e)) => (Answer::Error(std::io::Error::from_raw_os_error(e).to_string()), None),
+        Err(_) => (Answer::No, None),
+    }
 }
 
 /// Pseudo and virtual file systems, left out of the mount list unless all are asked for;
@@ -164,11 +242,25 @@ pub fn parse_mountinfo(text: &str, all: bool) -> Vec<Mount> {
 }
 
 /// The mounted file systems with their usage. A path mounted twice in a row keeps its first
-/// (lower) entry, while statvfs measures the file system on top.
+/// (lower) entry, while statvfs measures the file system on top. A network file system gets
+/// [`NET_LIMIT`] to answer ([`probe`]).
 pub fn mounts(all: bool) -> Vec<Mount> {
+    mounts_within(all, NET_LIMIT)
+}
+
+/// [`mounts`], giving network file systems `limit` to answer: short where the caller is the
+/// screen's own thread (one that doesn't answer then has no size, and its answer says so).
+pub fn mounts_within(all: bool, limit: std::time::Duration) -> Vec<Mount> {
     let mut list = parse_mountinfo(&read("/proc/self/mountinfo"), all);
     for m in &mut list {
-        if let Some((size, used, avail, inodes, ifree)) = statvfs(&m.target) {
+        let numbers = if is_network(&m.fstype) {
+            let (a, v) = probe(&m.target, limit);
+            m.answer = Some(a);
+            v
+        } else {
+            statvfs(&m.target)
+        };
+        if let Some((size, used, avail, inodes, ifree)) = numbers {
             (m.size, m.used, m.avail, m.inodes, m.inodes_free) = (size, used, avail, inodes, ifree);
         }
     }
@@ -179,17 +271,22 @@ pub fn mounts(all: bool) -> Vec<Mount> {
 /// (size, used, available to unprivileged users, inodes, free inodes) for the file system
 /// holding `path`. Block counts are in units of f_frsize when it is set (statvfs(3)).
 pub fn statvfs(path: &str) -> Option<(u64, u64, u64, u64, u64)> {
-    let c = std::ffi::CString::new(path).ok()?;
+    statvfs_errno(path).ok()
+}
+
+/// [`statvfs`], or the errno it failed with.
+fn statvfs_errno(path: &str) -> Result<(u64, u64, u64, u64, u64), i32> {
+    let c = std::ffi::CString::new(path).map_err(|_| libc::EINVAL)?;
     // SAFETY: zeroed statvfs is a valid out-parameter; c is a NUL-terminated path.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: c is a NUL-terminated path and st a valid statvfs to fill in.
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
     }
     let bs = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
     let size = st.f_blocks as u64 * bs;
     let used = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * bs;
-    Some((size, used, st.f_bavail as u64 * bs, st.f_files as u64, st.f_ffree as u64))
+    Ok((size, used, st.f_bavail as u64 * bs, st.f_files as u64, st.f_ffree as u64))
 }
 
 /// Sizes of the entries directly under `dir`, largest first; stays on one filesystem.
@@ -223,6 +320,40 @@ pub fn parent(dir: &str) -> String {
 /// mountinfo parsing.
 #[cfg(test)]
 mod tests {
+    fn answers(_: &str) -> Result<(u64, u64, u64, u64, u64), i32> {
+        Ok((10, 4, 6, 100, 90))
+    }
+    fn stale(_: &str) -> Result<(u64, u64, u64, u64, u64), i32> {
+        Err(libc::ESTALE)
+    }
+    fn soft_gave_up(_: &str) -> Result<(u64, u64, u64, u64, u64), i32> {
+        Err(libc::EIO)
+    }
+    fn slow(_: &str) -> Result<(u64, u64, u64, u64, u64), i32> {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        Ok((1, 1, 0, 0, 0))
+    }
+
+    #[test]
+    fn a_network_mount_that_doesnt_answer_doesnt_block() {
+        use std::time::{Duration, Instant};
+        assert_eq!(probe_with("/t/answers", Duration::from_secs(2), answers), (Answer::Yes, Some((10, 4, 6, 100, 90))));
+        assert_eq!(probe_with("/t/stale", Duration::from_secs(2), stale).0, Answer::Stale);
+        assert!(matches!(probe_with("/t/eio", Duration::from_secs(2), soft_gave_up).0, Answer::Error(e) if e.contains("Input/output error")));
+        // no answer in time: No, after the limit and not after the call
+        let t = Instant::now();
+        assert_eq!(probe_with("/t/slow", Duration::from_millis(100), slow), (Answer::No, None));
+        assert!(t.elapsed() < Duration::from_millis(600), "{:?}", t.elapsed());
+        // still waiting: No at once, no second thread behind the first
+        let t = Instant::now();
+        assert_eq!(probe_with("/t/slow", Duration::from_secs(5), slow).0, Answer::No);
+        assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+        // once the first call is back, it is asked again
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(probe_with("/t/slow", Duration::from_secs(5), slow).0, Answer::Yes);
+        assert!(is_network("nfs4") && is_network("cifs") && !is_network("ext4") && !is_network("tmpfs"));
+    }
+
     use super::*;
 
     /// Pseudo file systems are left out, superblock options are added, and \040 becomes a space.

@@ -77,6 +77,9 @@ pub struct Warning {
     /// The share or mount it is about.
     pub about: String,
     pub text: String,
+    /// It came from [`apply_health`]: the next check replaces it.
+    #[serde(skip)]
+    pub health: bool,
 }
 
 /// One client of one NFS export.
@@ -177,6 +180,119 @@ pub struct Mount {
     pub credentials: String,
     /// The panel added it (its credentials file is the panel's).
     pub ours: bool,
+    /// Mounted: whether it answered when last checked ([`check_mounts`]); None until then.
+    pub answer: Option<crate::sys::storage::Answer>,
+    /// When it didn't answer: whether its server's port did (2049 for NFS, 445 for SMB).
+    pub server_up: Option<bool>,
+}
+
+/// What [`check_mounts`] found for one mounted share: its mount point, whether it answered, and
+/// whether its server's port did when it didn't.
+pub type Health = (String, crate::sys::storage::Answer, Option<bool>);
+
+/// The host and port a share's server answers on: host:/path or [v6]:/path for NFS (2049),
+/// //host/share for SMB (445).
+pub fn server_port(kind: &str, source: &str) -> Option<(String, u16)> {
+    if kind == "smb" {
+        let host = source.trim_start_matches('/').split('/').next()?;
+        return (!host.is_empty()).then(|| (host.to_string(), 445));
+    }
+    let host = if let Some(rest) = source.strip_prefix('[') { rest.split(']').next()? } else { source.split(':').next()? };
+    (!host.is_empty() && source.contains(':')).then(|| (host.to_string(), 2049))
+}
+
+/// Host:port pairs whose check is still waiting (on a name lookup or a connect): looked at again,
+/// they count as not answering at once rather than leave another thread behind the first.
+static PORT_WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether something accepts a TCP connection on host:port within `limit`; the name lookup is
+/// inside the limit too (a resolver that doesn't answer is a down network as well).
+pub fn port_answers(host: &str, port: u16, limit: std::time::Duration) -> bool {
+    use std::net::ToSocketAddrs;
+    let key = format!("{host}:{port}");
+    let lock = || PORT_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut w = lock();
+        if w.contains(&key) {
+            return false;
+        }
+        w.push(key.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (h, k) = (host.to_string(), key.clone());
+    let started = std::thread::Builder::new().name("port".into()).spawn(move || {
+        let ok = (h.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|a| std::net::TcpStream::connect_timeout(&a, limit).is_ok());
+        PORT_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != k);
+        let _ = tx.send(ok);
+    });
+    if started.is_err() {
+        lock().retain(|x| *x != key);
+        return false;
+    }
+    rx.recv_timeout(limit + std::time::Duration::from_millis(500)).unwrap_or(false)
+}
+
+/// Each mounted share's health: whether it answers a statvfs within
+/// [`crate::sys::storage::NET_LIMIT`] (a hard NFS mount whose server is gone never does), and
+/// for one that doesn't, whether its server's port answers. Slow: run it off the screen's
+/// thread.
+pub fn check_mounts(mounts: &[Mount]) -> Vec<Health> {
+    mounts
+        .iter()
+        .filter(|m| m.mounted)
+        .map(|m| {
+            let (a, _) = crate::sys::storage::probe(&m.target, crate::sys::storage::NET_LIMIT);
+            let up = if a == crate::sys::storage::Answer::Yes { None } else { server_port(&m.kind, &m.source).map(|(h, p)| port_answers(&h, p, std::time::Duration::from_secs(2))) };
+            (m.target.clone(), a, up)
+        })
+        .collect()
+}
+
+/// Put what [`check_mounts`] found into `st`: each mount's answer, and a warning for each one
+/// that doesn't answer, with why as far as can be told and what to do.
+pub fn apply_health(st: &mut State, health: &[Health]) {
+    use crate::sys::storage::Answer;
+    st.warnings.retain(|w| !w.health);
+    for (target, a, up) in health {
+        let Some(m) = st.mounts.iter_mut().find(|m| m.target == *target) else { continue };
+        m.answer = Some(a.clone());
+        m.server_up = *up;
+        let port = server_port(&m.kind, &m.source).map(|(h, p)| format!("{h} port {p}")).unwrap_or_else(|| "its server".into());
+        let text = match (a, up) {
+            (Answer::Yes, _) => continue,
+            (Answer::No, Some(false)) => format!("doesn't answer, and {port} doesn't either: the server is down or out of reach. Programs that touch it wait{}; once the server is back, M reconnects it", if m.kind == "nfs" && !m.options.split(',').any(|o| o == "soft") { " for ever (a hard mount, nfs(5))" } else { "" }),
+            (Answer::No, _) => format!("doesn't answer, though {port} does: the mount is stuck. M reconnects it (umount -f, then mount)"),
+            (Answer::Stale, _) => "stale: the server no longer knows these files (the export was changed or replaced). M reconnects it".to_string(),
+            (Answer::Error(e), _) => format!("{e}: M reconnects it"),
+        };
+        st.warnings.push(Warning { level: Level::Broken, about: format!("{} mount {}", m.kind.to_uppercase(), m.target), text, health: true });
+    }
+}
+
+/// Reconnect a share mounted from /etc/fstab: unmount it (forced: umount -f is for "an
+/// unreachable NFS system", umount(8); not lazily, after which "remounts of the share will not
+/// be possible"), mount it again, and check that it answers.
+pub fn remount_plan(st: &State, target: &str) -> Result<Plan, String> {
+    let target = target.trim().trim_end_matches('/');
+    let Some(m) = st.mounts.iter().find(|m| m.target == target) else { return Err(format!("no share of another machine is set up at {}", crate::util::sanitize(target))) };
+    if !m.fstab {
+        return Err(format!("{target} was mounted by hand, not from /etc/fstab, so how to mount it again isn't written down: unmount it (x) and add it with m"));
+    }
+    let mut p = Plan::new(format!("Reconnect {} at {target}", m.source), "shares");
+    if m.mounted {
+        p.steps.push(Step::run(&["timeout", "60", "umount", "-f", target]));
+    }
+    p.steps.push(Step::run(&["mount", target]));
+    // it answers now (stat -f asks the file system itself, as the panel's check does)
+    p.steps.push(Step::check(&["timeout", "15", "stat", "-f", "--", target]));
+    p.notes.push("nothing is changed to roll back: the same /etc/fstab entry is mounted again".into());
+    if m.mounted {
+        p.notes.push(format!("a program with files open there keeps it from unmounting (\"target is busy\"): fuser -vm {target} shows which"));
+    }
+    if m.server_up == Some(false) {
+        p.notes.push("its server didn't answer when last checked: while it is down the mount fails (an NFS mount retries for a while first, nfs(5) retry=)".into());
+    }
+    Ok(p)
 }
 
 /// What is shared and mounted here.
@@ -383,7 +499,7 @@ pub fn read(ctx: &Ctx) -> State {
             st.exports.push(Export { path, client, options, place: format!("{f}:{n}"), ours: f == NFS_FILE, live: live_now });
         }
         for n in pit {
-            st.warnings.push(Warning { level: Level::Risk, about: format!("{f}:{n}"), text: "an option list stands apart from its client (a space before \"(\"): that client gets the defaults, and the options go to everyone".into() });
+            st.warnings.push(Warning { level: Level::Risk, about: format!("{f}:{n}"), text: "an option list stands apart from its client (a space before \"(\"): that client gets the defaults, and the options go to everyone".into(), health: false });
         }
     }
     // --- Samba
@@ -420,7 +536,7 @@ pub fn read(ctx: &Ctx) -> State {
             let target = unescape(f[1]);
             let credentials = f[3].split(',').find_map(|o| o.strip_prefix("credentials=").or_else(|| o.strip_prefix("cred="))).unwrap_or("").to_string();
             let mounted = mounts.lines().any(|m| m.split_whitespace().nth(1).map(unescape).as_deref() == Some(target.as_str()) && m.split_whitespace().nth(2).and_then(net).is_some());
-            st.mounts.push(Mount { kind: kind.into(), source: unescape(f[0]), target, options: f[3].into(), mounted, fstab: true, ours: credentials.starts_with(CRED_DIR) || f[3].contains("x-ctrlpanel"), credentials });
+            st.mounts.push(Mount { kind: kind.into(), source: unescape(f[0]), target, options: f[3].into(), mounted, fstab: true, ours: credentials.starts_with(CRED_DIR) || f[3].contains("x-ctrlpanel"), credentials, ..Default::default() });
         }
     }
     for m in mounts.lines() {
@@ -441,7 +557,7 @@ pub fn read(ctx: &Ctx) -> State {
 /// What is risky or won't work.
 fn warn(ctx: &Ctx, st: &mut State) {
     let mut w = Vec::new();
-    let mut add = |level, about: &str, text: String| w.push(Warning { level, about: about.to_string(), text });
+    let mut add = |level, about: &str, text: String| w.push(Warning { level, about: about.to_string(), text, health: false });
     // NFS
     for e in &st.exports {
         let about = format!("NFS {} to {}", e.path, e.client);
@@ -950,6 +1066,44 @@ pub fn unmount_plan(ctx: &Ctx, st: &State, target: &str) -> Result<Plan, String>
 mod tests {
     use super::*;
     use crate::fsys::Root;
+
+    /// Where a share's server answers; each mounted share's health as warnings; the reconnect.
+    #[test]
+    fn share_health_and_reconnect() {
+        use crate::sys::storage::Answer;
+        assert_eq!(server_port("nfs", "nas:/srv/data"), Some(("nas".into(), 2049)));
+        assert_eq!(server_port("nfs", "[fd00::5]:/export"), Some(("fd00::5".into(), 2049)));
+        assert_eq!(server_port("smb", "//files.example/team"), Some(("files.example".into(), 445)));
+        assert_eq!(server_port("nfs", "nocolon"), None);
+        let mut st = State::default();
+        st.mounts = vec![
+            Mount { kind: "nfs".into(), source: "nas:/srv/a".into(), target: "/mnt/a".into(), options: "rw,_netdev".into(), mounted: true, fstab: true, ..Default::default() },
+            Mount { kind: "nfs".into(), source: "nas:/srv/b".into(), target: "/mnt/b".into(), options: "soft".into(), mounted: true, fstab: true, ..Default::default() },
+            Mount { kind: "smb".into(), source: "//files/t".into(), target: "/mnt/t".into(), mounted: true, fstab: true, ..Default::default() },
+            Mount { kind: "nfs".into(), source: "old:/x".into(), target: "/mnt/hand".into(), mounted: true, ..Default::default() },
+            Mount { kind: "nfs".into(), source: "nas:/srv/c".into(), target: "/mnt/c".into(), mounted: false, fstab: true, ..Default::default() },
+        ];
+        let h = vec![("/mnt/a".to_string(), Answer::No, Some(false)), ("/mnt/b".to_string(), Answer::No, Some(true)), ("/mnt/t".to_string(), Answer::Stale, None), ("/mnt/hand".to_string(), Answer::Yes, None)];
+        apply_health(&mut st, &h);
+        apply_health(&mut st, &h); // checked again: replaced, not added
+        let w: Vec<&Warning> = st.warnings.iter().filter(|w| w.health).collect();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].about == "NFS mount /mnt/a" && w[0].text.contains("nas port 2049 doesn't either") && w[0].text.contains("hard mount"), "{}", w[0].text);
+        assert!(w[1].text.contains("though nas port 2049 does") && !w[1].text.contains("hard mount"), "{}", w[1].text);
+        assert!(w[2].text.starts_with("stale"));
+        assert_eq!(st.mounts[3].answer, Some(Answer::Yes));
+        // the reconnect: forced unmount, mount from fstab, a check that it answers
+        let p = remount_plan(&st, "/mnt/a/").unwrap();
+        assert_eq!(p.steps, vec![Step::run(&["timeout", "60", "umount", "-f", "/mnt/a"]), Step::run(&["mount", "/mnt/a"]), Step::check(&["timeout", "15", "stat", "-f", "--", "/mnt/a"])]);
+        assert!(p.notes.iter().any(|n| n.contains("server didn't answer")));
+        // not mounted: just mounted; mounted by hand, or not a share: refused
+        assert_eq!(remount_plan(&st, "/mnt/c").unwrap().steps[0], Step::run(&["mount", "/mnt/c"]));
+        assert!(remount_plan(&st, "/mnt/hand").unwrap_err().contains("mounted by hand"));
+        assert!(remount_plan(&st, "/srv").is_err());
+        // what the CLI and JSON say
+        let j = serde_json::to_value(&st.mounts[0]).unwrap();
+        assert_eq!((j["answer"].as_str(), j["server_up"].as_bool()), (Some("no"), Some(false)));
+    }
 
     fn root(files: &[(&str, &str)]) -> Root {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -194,7 +194,7 @@ _ctrlpanel() {
                 ;;
             disk)
                 if ((n == 1)); then
-                    cand=(table part format delete mount umount)
+                    cand=(table part format delete mount umount remount)
                 elif ((n == 3)); then
                     case $sub in
                         table) cand=(gpt dos) ;;
@@ -435,14 +435,14 @@ _ctrlpanel() {
                 ;;
             shares)
                 if ((n == 1)); then
-                    cand=(list nfs smb mount unmount)
+                    cand=(list nfs smb mount unmount remount)
                 elif ((n == 2)) && [[ $sub == nfs ]]; then
                     cand=(add remove)
                 elif ((n == 2)) && [[ $sub == smb ]]; then
                     cand=(add remove password)
                 elif ((n == 2)) && [[ $sub == mount ]]; then
                     cand=(nfs smb)
-                elif ((n == 2)) && [[ $sub == unmount ]]; then
+                elif ((n == 2)) && [[ $sub == unmount || $sub == remount ]]; then
                     # the network mounts
                     mapfile -t cand < <(awk '$3 ~ /^(nfs4?|cifs|smb3)$/ { print $2 }' /proc/mounts /etc/fstab 2>/dev/null | sort -u)
                 elif ((n == 3)) && [[ $sub == smb && ${args[2]-} == password ]]; then

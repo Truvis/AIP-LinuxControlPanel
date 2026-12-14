@@ -51,6 +51,10 @@ pub struct Storage {
     table: TableView,
     /// Loads mounts, devices and fstab in the background.
     loader: Loader<Snapshot>,
+    /// The check of whether each mounted share answers (slow when one doesn't: off the screen's
+    /// thread), and when it last finished.
+    share_check: Loader<Vec<crate::sys::shares::Health>>,
+    checked_at: Option<(u64, String)>,
     /// Measures the entries of `dir` in the background (name, bytes, is a directory).
     scan: Loader<Vec<(String, u64, bool)>>,
     /// Mounted file systems with usage.
@@ -99,7 +103,7 @@ pub struct Storage {
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), health: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), shares: Default::default(), watch_until: 0 }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), share_check: Loader::default(), checked_at: None, scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), health: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), shares: Default::default(), watch_until: 0 }
     }
 }
 
@@ -152,8 +156,14 @@ impl Storage {
                     let p = if m.size > 0 { 100.0 * m.used as f64 / m.size as f64 } else { 0.0 };
                     // a file system can run out of inodes with space left: shown next to the space
                     let ip = if m.inodes > 0 { 100.0 * (m.inodes - m.inodes_free) as f64 / m.inodes as f64 } else { 0.0 };
-                    TRow::new(m.target.clone(), vec![m.target.clone(), m.source.clone(), m.fstype.clone(), fmt_bytes(m.size), fmt_bytes(m.avail), format!("{} {p:>3.0}%", bar(p / 100.0, 10)), format!("{ip:.0}%"), m.options.clone()])
-                        .color(5, pct_color(p))
+                    // a network file system that didn't answer has no numbers: what happened instead
+                    let quiet = m.answer.as_ref().filter(|a| **a != crate::sys::storage::Answer::Yes);
+                    let use_cell = match quiet {
+                        Some(a) => format!("{}  (M reconnects)", a.label()),
+                        None => format!("{} {p:>3.0}%", bar(p / 100.0, 10)),
+                    };
+                    TRow::new(m.target.clone(), vec![m.target.clone(), m.source.clone(), m.fstype.clone(), fmt_bytes(m.size), fmt_bytes(m.avail), use_cell, format!("{ip:.0}%"), m.options.clone()])
+                        .color(5, if quiet.is_some() { RED } else { pct_color(p) })
                         .color(6, pct_color(ip))
                         .color(7, DIM)
                 })
@@ -572,15 +582,74 @@ impl Storage {
         }
         for (i, m) in st.mounts.iter().enumerate() {
             rows.push(
-                TRow::new(format!("mnt:{i}"), vec![format!("{} mount", m.kind.to_uppercase()), m.target.clone(), m.source.clone(), if m.credentials.is_empty() { String::new() } else { format!("credentials {}", m.credentials) }, if m.mounted { "mounted".into() } else if m.options.contains("x-systemd.automount") { "on first use".into() } else { "not mounted".into() }, format!("{}{}", if m.fstab { "/etc/fstab" } else { "mounted by hand" }, if m.ours { " (ctrlpanel)" } else { "" })])
-                    .color(4, if m.mounted { GREEN } else { MUTED })
-                    .color(5, DIM),
+                {
+                    use crate::sys::storage::Answer;
+                    let (state, c) = match (m.mounted, &m.answer) {
+                        (true, Some(Answer::Yes)) => ("mounted, answering".to_string(), GREEN),
+                        (true, Some(a)) => (format!("mounted, {}{}", a.label(), match m.server_up { Some(false) => " (server down)", Some(true) => " (server up)", None => "" }), RED),
+                        (true, None) => ("mounted, checking…".to_string(), DIM),
+                        (false, _) if m.options.contains("x-systemd.automount") => ("on first use".to_string(), MUTED),
+                        (false, _) => ("not mounted".to_string(), MUTED),
+                    };
+                    TRow::new(format!("mnt:{i}"), vec![format!("{} mount", m.kind.to_uppercase()), m.target.clone(), m.source.clone(), if m.credentials.is_empty() { String::new() } else { format!("credentials {}", m.credentials) }, state, format!("{}{}", if m.fstab { "/etc/fstab" } else { "mounted by hand" }, if m.ours { " (ctrlpanel)" } else { "" })])
+                        .color(4, c)
+                        .color(5, DIM)
+                },
             );
         }
         if st.exports.is_empty() && st.shares.is_empty() && st.mounts.is_empty() {
             rows.push(TRow::new("none", vec![String::new(), "nothing shared or mounted: n exports a directory over NFS, s shares one with Samba, m mounts another machine's share".into()]).color(1, MUTED));
         }
         rows
+    }
+
+    /// Read the open tab's own state again (the disk map, SMART, LVM, autofs, RAID, Btrfs,
+    /// backups, network disks, shares).
+    fn reload_tab(&mut self, sh: &Shared) {
+        if self.sub == DISKS {
+            self.disks.activate();
+        }
+        if self.sub == HEALTH {
+            self.health.activate();
+        }
+        if self.sub == VOLUMES {
+            self.vols = crate::sys::volumes::read();
+            self.rebuild();
+        }
+        if self.sub == AUTOMOUNT {
+            self.autofs = crate::sys::autofs::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
+        if self.sub == RAID {
+            self.raid = crate::sys::mdraid::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
+        if self.sub == BTRFS {
+            self.btr = crate::sys::btrfs::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
+        if self.sub == BACKUPS {
+            self.bak = crate::sys::backups::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
+        if self.sub == NETDISKS {
+            self.nd = crate::sys::netdisk::read(&Ctx::system(sh.distro.family));
+            self.rebuild();
+        }
+        if self.sub == SHARES {
+            self.shares = crate::sys::shares::read(&Ctx::system(sh.distro.family));
+            self.check_shares();
+            self.rebuild();
+        }
+    }
+
+    /// Check, in the background, whether each mounted share answers ([`crate::sys::shares::check_mounts`]).
+    fn check_shares(&mut self) {
+        if self.share_check.busy() || !self.shares.mounts.iter().any(|m| m.mounted) {
+            return;
+        }
+        let mounts = self.shares.mounts.clone();
+        self.share_check.start(move || crate::sys::shares::check_mounts(&mounts));
     }
 
     /// What the selected Shares row is: ("nfs" | "smb" | "mnt" | "w", index).
@@ -648,6 +717,11 @@ impl Storage {
                 Some(m) => Act::plan(shares::unmount_plan(&ctx, st, &m.target)),
                 None => Act::None,
             },
+            (KeyCode::Char('M'), Some(("mnt", i))) => match st.mounts.get(i) {
+                Some(m) => Act::plan(shares::remount_plan(st, &m.target)),
+                None => Act::None,
+            },
+            (KeyCode::Char('M'), _) => Act::info("select a mount of another machine's share to reconnect"),
             (KeyCode::Char('x'), _) => Act::info("select an export, a share or a mount"),
             (KeyCode::Char('e'), s) => {
                 let path = match s {
@@ -716,6 +790,11 @@ impl Storage {
                     kv("From", m.source.clone(), CYAN),
                     kv("At", m.target.clone(), FG),
                     kv("State", if m.mounted { "mounted" } else if m.options.contains("x-systemd.automount") { "mounted on first use" } else { "not mounted" }, FG),
+                    kv("Answers", match (&m.answer, m.server_up) {
+                        (None, _) if m.mounted => "not checked yet (R checks again)".to_string(),
+                        (None, _) => "-".to_string(),
+                        (Some(a), up) => format!("{}{}", a.label(), match up { Some(true) => "; its server's port answers", Some(false) => "; its server's port doesn't answer either", None => "" }),
+                    }, if matches!(m.answer, Some(crate::sys::storage::Answer::Yes) | None) { FG } else { RED }),
                     kv("Options", m.options.clone(), MUTED),
                 ];
                 if !m.credentials.is_empty() {
@@ -928,11 +1007,14 @@ impl View for Storage {
     }
 
     /// Load mounts, devices and fstab, and rescan when the disk usage browser is shown.
-    fn activate(&mut self, _sh: &Shared) {
+    /// Read everything again: the mounts and devices, and the open tab's own state (R, and
+    /// after every change), so a refresh shows what is there now on every tab.
+    fn activate(&mut self, sh: &Shared) {
         self.loader.start(|| (storage::mounts(false), storage::devices(), manage::fstab_now()));
         if self.sub == 2 {
             self.rescan();
         }
+        self.reload_tab(sh);
     }
 
     /// Take in finished loads and scans.
@@ -941,6 +1023,19 @@ impl View for Storage {
     /// file says running).
     fn tick(&mut self, sh: &Shared) {
         let now = crate::util::now_epoch();
+        // Shares: take in a finished check of the mounted shares, and check again every 30
+        // seconds while the tab is open (a server can go away under a mount at any time)
+        if let Some(h) = self.share_check.poll() {
+            crate::sys::shares::apply_health(&mut self.shares, &h);
+            let hms = crate::util::fmt_local(now as i64);
+            self.checked_at = Some((now, hms.rsplit(' ').next().unwrap_or(&hms).to_string()));
+            if self.sub == SHARES {
+                self.rebuild();
+            }
+        }
+        if self.sub == SHARES && self.checked_at.as_ref().is_some_and(|(t, _)| now >= t + 30) {
+            self.check_shares();
+        }
         // a self-test running: read the drives again every 30 seconds to show how far it is
         if self.sub == HEALTH && self.health.testing() && now.is_multiple_of(30) {
             self.health.activate();
@@ -1057,7 +1152,13 @@ impl View for Storage {
                 let nfs = if !st.nfs { "NFS server not installed".to_string() } else { format!("NFS server {}", if st.nfs_active { "running" } else { "not running" }) };
                 let smb = if !st.smb { "Samba not installed".to_string() } else { format!("Samba {}", if st.smb_active { "running" } else { "not running" }) };
                 let risks = st.warnings.iter().filter(|w| w.level == crate::sys::shares::Level::Risk).count();
-                let title = format!("Shares: {nfs} · {smb}{}", if risks > 0 { format!(" · {risks} risk{}", if risks == 1 { "" } else { "s" }) } else { String::new() });
+                let down = self.shares.mounts.iter().filter(|m| m.mounted && m.answer.as_ref().is_some_and(|a| *a != crate::sys::storage::Answer::Yes)).count();
+                let checked = match (&self.checked_at, self.share_check.busy()) {
+                    (_, true) => " · checking the mounts…".to_string(),
+                    (Some((_, hms)), false) if self.shares.mounts.iter().any(|m| m.mounted) => format!(" · mounts checked {hms}"),
+                    _ => String::new(),
+                };
+                let title = format!("Shares: {nfs} · {smb}{}{}{checked}", if risks > 0 { format!(" · {risks} risk{}", if risks == 1 { "" } else { "s" }) } else { String::new() }, if down > 0 { format!(" · {down} not answering") } else { String::new() });
                 self.table.render(
                     f,
                     body,
@@ -1157,6 +1258,13 @@ impl View for Storage {
             && let Some(a) = self.share_key(k.code, sh)
         {
             return a;
+        }
+        // Mounts: M mounts the selected file system again in place (a network share reconnects)
+        if self.sub == 0 && k.code == KeyCode::Char('M') {
+            return match self.table.selected().and_then(|r| self.mounts.iter().find(|m| m.target == r.key)) {
+                Some(m) => remount_act(&m.target, &m.fstype, &m.options, sh),
+                None => Act::info("select a mounted file system to remount"),
+            };
         }
         if self.sub == 3 {
             let sel = self.table.selected().and_then(|r| self.fstab.iter().find(|e| e.line.to_string() == r.key)).cloned();
@@ -1340,6 +1448,7 @@ impl View for Storage {
         }
         if i == SHARES {
             self.shares = crate::sys::shares::read(&Ctx::system(_sh.distro.family));
+            self.check_shares();
         }
         if i == DISKS {
             self.disks.activate();
@@ -1360,57 +1469,23 @@ impl View for Storage {
     /// A change finished: read everything again, the volumes too when shown.
     fn applied(&mut self, sh: &Shared) {
         self.watch_until = crate::util::now_epoch() + 15;
-        if self.sub == DISKS {
-            self.disks.activate();
-        }
-        if self.sub == HEALTH {
-            self.health.activate();
-        }
-        if self.sub == VOLUMES {
-            self.vols = crate::sys::volumes::read();
-            self.rebuild();
-        }
-        if self.sub == AUTOMOUNT {
-            self.autofs = crate::sys::autofs::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == RAID {
-            self.raid = crate::sys::mdraid::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == BTRFS {
-            self.btr = crate::sys::btrfs::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == BACKUPS {
-            self.bak = crate::sys::backups::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == NETDISKS {
-            self.nd = crate::sys::netdisk::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == SHARES {
-            self.shares = crate::sys::shares::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
         self.activate(sh);
     }
 
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("Enter", "what uses the space")],
+            0 => vec![("Enter", "what uses the space"), ("M", "remount (a share reconnects)"), ("R", "refresh")],
             2 if crate::sys::fileperm::selinux_on() => vec![("Enter", "open"), ("Backspace", "up"), ("i", "details"), ("p", "permissions"), ("o", "owner"), ("r", "restore SELinux context")],
             2 => vec![("Enter", "open"), ("Backspace", "up"), ("i", "details"), ("p", "permissions"), ("o", "owner")],
-            3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount")],
+            3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount"), ("R", "refresh")],
             VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
             HEALTH => self.health.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
             BACKUPS => vec![("r", "run now"), ("t", "timer on/off"), ("l", "log"), ("e", "edit its file"), ("i", "details")],
-            SHARES => vec![("n", "export over NFS"), ("s", "share with Samba"), ("m", "mount a share"), ("p", "Samba password"), ("x", "remove the panel's"), ("e", "edit its file"), ("Enter", "details")],
-            NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("c", "connect / log in now"), ("d", "disconnect / log out for now"), ("x", "disconnect / log out and forget"), ("b", "at boot on/off")],
+            SHARES => vec![("n", "export over NFS"), ("s", "share with Samba"), ("m", "mount a share"), ("M", "reconnect a mount"), ("p", "Samba password"), ("x", "remove the panel's"), ("e", "edit its file"), ("R", "check again"), ("Enter", "details")],
+            NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("c", "connect / log in now"), ("d", "disconnect / log out for now"), ("x", "disconnect / log out and forget"), ("b", "at boot on/off"), ("R", "refresh")],
             BTRFS => vec![("c", "scrub"), ("s", "cancel the scrub"), ("b", "balance"), ("n", "new snapshot"), ("x", "delete a snapshot"), ("z", "reset error counters"), ("i", "details")],
             RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
             _ => vec![],
@@ -1710,4 +1785,19 @@ fn btrfs_detail(f: &crate::sys::btrfs::Fs, sub: Option<&crate::sys::btrfs::Subvo
         v.push(Line::from(if s.at.is_empty() { "not reachable through what is mounted".to_string() } else { format!("at {}", s.at) }));
     }
     v
+}
+
+/// The plan that mounts a mounted file system again in place: a network share is reconnected
+/// (unmounted and mounted from /etc/fstab, [`crate::sys::shares::remount_plan`]), a local one
+/// remounted with /etc/fstab's options ([`manage::remount_plan`]).
+pub fn remount_act(target: &str, fstype: &str, options: &str, sh: &Shared) -> Act {
+    let ctx = Ctx::system(sh.distro.family);
+    if crate::sys::storage::is_network(fstype) {
+        let st = crate::sys::shares::read(&ctx);
+        if st.mounts.iter().any(|m| m.target == target) {
+            return Act::plan(crate::sys::shares::remount_plan(&st, target));
+        }
+        return Act::warn(format!("{target} ({fstype}) is a network file system the panel doesn't manage: unmount and mount it again yourself"));
+    }
+    Act::plan(manage::remount_plan(target, fstype, options, &manage::fstab_now()))
 }

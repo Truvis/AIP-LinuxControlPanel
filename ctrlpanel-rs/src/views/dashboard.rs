@@ -215,7 +215,9 @@ impl Dashboard {
         }
         self.act_prev = Some((now, ctxt, forks));
         if self.ticks.is_multiple_of(10) {
-            self.disks = storage::mounts(false).into_iter().filter(|m| m.size > 0).collect();
+            // the screen's own thread: a network file system gets 0.3 s to answer, not the 2 s a
+            // loader gives it (one that doesn't answer has no size and drops out of the list)
+            self.disks = storage::mounts_within(false, std::time::Duration::from_millis(300)).into_iter().filter(|m| m.size > 0).collect();
         }
         if self.ticks.is_multiple_of(5) {
             self.sysfs = hw::temps(&crate::fsys::Root::default());

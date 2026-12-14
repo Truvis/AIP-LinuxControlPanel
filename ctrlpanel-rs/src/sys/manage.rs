@@ -299,6 +299,34 @@ pub fn fstab(text: &str, mounted: &BTreeSet<String>) -> Vec<Entry> {
 }
 
 /// /etc/fstab as it is now, with what is mounted.
+/// Mount a mounted local file system again in place: `mount -o remount DIR`. Given only the
+/// directory, mount reads /etc/fstab and applies its options ("does not read the fstab file if
+/// both device ... and dir are specified", mount(8)); with no entry there, the options it has
+/// now stay. `options_now` are its options as mounted, `fstab` the file's entries.
+pub fn remount_plan(target: &str, fstype: &str, options_now: &str, fstab: &[Entry]) -> Result<Plan, String> {
+    if crate::sys::storage::is_network(fstype) {
+        return Err(format!("{target} is a network share ({fstype}): Storage > Shares reconnects it (M)"));
+    }
+    if !target.starts_with('/') {
+        return Err(format!("{} isn't a mount point", crate::util::sanitize(target)));
+    }
+    let entry = fstab.iter().find(|e| e.target == target);
+    let mut p = Plan::new(format!("Remount {target}"), "storage")
+        .step(Step::run(&["mount", "-o", "remount", target]))
+        .step(Step::check(&["findmnt", "-n", "--mountpoint", target]));
+    match entry {
+        Some(e) => p.notes.push(format!("applies /etc/fstab's options again: {}", if e.options.is_empty() { "defaults" } else { e.options.as_str() })),
+        None => p.notes.push("not in /etc/fstab: it keeps the options it has now".into()),
+    }
+    let ro_now = options_now.split(',').any(|o| o == "ro");
+    let ro_wanted = entry.is_some_and(|e| e.options.split(',').any(|o| o == "ro"));
+    if ro_now && entry.is_some() && !ro_wanted {
+        p.notes.push("it is read-only now though /etc/fstab doesn't ask for that: ext4 and others make a file system read-only after an error (errors=remount-ro, ext4(5)). Read the kernel log (dmesg) and check it (fsck, unmounted) before making it writable again".into());
+    }
+    p.notes.push("nothing is changed to roll back: the same options are applied again".into());
+    Ok(p)
+}
+
 pub fn fstab_now() -> Vec<Entry> {
     // What is mounted (/proc/self/mounts) and which swap areas are on (/proc/swaps).
     let mut m: BTreeSet<String> = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(1)).map(|t| t.replace("\\040", " ")).collect();
@@ -995,6 +1023,20 @@ pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
 /// Account, fstab, package and firewall plans against temporary trees and scripted output.
 #[cfg(test)]
 mod tests {
+    /// Remount in place with fstab's options; a network share is sent to Shares; read-only
+    /// against fstab's wish points at the kernel log and fsck first.
+    #[test]
+    fn remount_in_place() {
+        let fstab = vec![Entry { target: "/srv/data".into(), options: "defaults,noatime".into(), fstype: "ext4".into(), ..Default::default() }];
+        let p = remount_plan("/srv/data", "ext4", "rw,noatime", &fstab).unwrap();
+        assert_eq!(p.steps, vec![Step::run(&["mount", "-o", "remount", "/srv/data"]), Step::check(&["findmnt", "-n", "--mountpoint", "/srv/data"])]);
+        assert!(p.notes[0].contains("defaults,noatime"));
+        let ro = remount_plan("/srv/data", "ext4", "ro,noatime", &fstab).unwrap();
+        assert!(ro.notes.iter().any(|n| n.contains("read-only now") && n.contains("fsck")));
+        assert!(remount_plan("/mnt/x", "xfs", "rw", &fstab).unwrap().notes[0].contains("not in /etc/fstab"));
+        assert!(remount_plan("/mnt/nas", "nfs4", "rw", &fstab).unwrap_err().contains("Shares"));
+    }
+
     use super::*;
     use crate::fsys::Root;
 
