@@ -210,15 +210,66 @@ What the sweep found, fixed with it:
   (the RHEL 8 family has 3.6); Amazon Linux 2023's image no longer ships vi; `e2e-rpm.sh` makes
   its own pending security update when none is pending.
 
-`sweep_vm.py` (in progress; this section is filled in as each guest finishes):
+`sweep_vm.py`: each group runs in a fresh overlay of the prepared guest. A cell lists checks
+passed per step: the suite, then its panel test, then any further steps (the suite after a
+reboot, auditd's rule sets, the share-health suite and its panel test). None failed.
 
-- Debian 12 (kernel 6.1, systemd 252, AppArmor): kernel modules 44, 5 after the reboot and the panel
-  9; troubleshooting 19 and 6; the rootkit scan 22 and 7; the security checks 22; btrfs 35 and 17;
-  the controls 31 (one skipped) and 47, auditd's rule sets 131; disks 130 and 18. The rootkit views
-  and footholds again on the final build, RAID, AppArmor, SMART, temperatures, network disks and
-  shares: running.
-- AlmaLinux 9 (SELinux), and Ubuntu 24.04's new groups (the rootkit views and footholds, btrfs,
-  auditd's rule sets): running.
+| Guest | kernel | btrfs | controls | disks | raid | MAC | smart | temps | netdisk | shares |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Debian 12 (6.1, systemd 252, AppArmor) | modules 44, 5, 9; troubleshoot 19, 6; rootscan 22, 7; checks 22; rootkit views 27, footholds 24 | 35, 17 | 31, 47, 131 | 130, 18 | 47, 14 | 41, 6, 2, 12, 9 | 57, 11 | 23, 13 | 42, 7, 20 | 52, 11, 26, 9 |
+| Fedora 44 (6.19, systemd 259, SELinux enforcing) | modules 42, 5, 9; troubleshoot 19, 6; rootscan 20, 7; checks 20; rootkit views 27, footholds 24 | 41, 17 | 33 with `--stig`, 42, 126 | 130, 18 | 44, 14 | 52, 18, 8 | 57, 11 | 23, 13 | 42, 7, 20 | 52, 11, 26, 9 |
+| Ubuntu 24.04 (6.8, systemd 255, AppArmor) | modules 43, 5, 9; troubleshoot 19, 6; rootscan 22, 7; checks 22; rootkit views 27, footholds 24 | 35, 17 | 35, 47, 136 | 130, 18 | 42, 14 | 41, 6, 2, 11, 9 | 52, 11 | 23, 13 | 42, 7, 20 | 52, 11, 26, 9 |
+| AlmaLinux 9.9 (5.14, systemd 252, SELinux enforcing) | modules 44, 5, 9; troubleshoot 19, 6; rootscan 22, 7; checks 20; rootkit views 27, footholds 21 | no btrfs in the kernel | 37 with `--stig`, 47, 127 | 114, 18 | 44, 14 | 52, 18, 8 | 52, 11 | 23, 13 | 42, 7, 20 | 52, 11, 26, 9 |
+
+Where the counts differ, the guest has less to stage; each was read from the suite's log:
+- AlmaLinux 9's kernel has no btrfs. Its disks suite checks that btrfs is refused ("which this
+  kernel can't mount") instead of formatting, growing and mounting it.
+- AlmaLinux 9 turns io_uring off (`kernel.io_uring_disabled=2`), so the io_uring foothold is
+  skipped.
+- Ubuntu 24.04's cloud kernel (drivetemp is in linux-modules-extra) and AlmaLinux 9's have no
+  drivetemp module, so loading it is neither offered nor tested.
+- The checks suite has two apt-only repository-key cases: an entry without Signed-By, and a key in
+  trusted.gpg.d that no package installed.
+- Fedora 44's SELinux policy refuses the mount over `/proc/PID` that the rootscan suite stages to
+  hide a process. The suite checks that refusal instead.
+
+Fixed on the way, in the panel:
+- **SMART with smartctl 7.2.** Its JSON has no `smart_support`, so support is now read from
+  `smartctl -i`.
+- **Formatting a file system the running kernel can't mount.** AlmaLinux 9 has no btrfs in its
+  kernel, while EPEL ships mkfs.btrfs.
+- **Troubleshoot's Pressure row where PSI is off.** EL 9's kernel is built with
+  `CONFIG_PSI_DEFAULT_DISABLED=y`, so there is no `/proc/pressure` without `psi=1`.
+
+Fixed on the way, in the tests:
+- the overlay is never smaller than its image;
+- dnf's mirrors are reached over https;
+- the work CD is copied into each group's guest, not only the prepared one, and stamped so a new CD
+  replaces the old;
+- the LIO target is set up through targetcli where tgt isn't packaged (EL 9);
+- `netdisk-servers.sh` no longer stops when targetcli has nothing to delete;
+- the NVMe temperature comes from SMART where the kernel has no nvme hwmon sensor;
+- the module is marked in modules_ui.py by name;
+- AlmaLinux 9's ss path and io_uring setting are handled in the rootkit suites.
+
+Two failures were the host's load, not the panel, and passed when rerun on a quieter host: Fedora
+44's modules_ui.py (the wrong rows marked) and Troubleshoot's "no critical finding" (CPU pressure at
+88% with four guests on four cores).
+
+Debian 12's first share-health run, before #106, failed on two bugs that #106 fixed:
+- A reconnect with the NFS server down ran `umount -f`, which took the mount off and then outlasted
+  its time limit. That was counted as a failure.
+- The Shares table cut "NOT ANSWERING, server down".
+
+On the main build all four guests pass both share-health suites, 26 and 9; the shares groups of
+Debian 12, Fedora 44 and AlmaLinux 9 were run again for this.
+
+`settings_ui.py` waited for "Changed from the default", which the Kernel tuning report has only on a
+real kernel. In a container the report says the settings are the host's. It now passes in both, 35
+of 35 in an Ubuntu 24.04 container.
+
+The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
+Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
 ## Apps › Activity against real servers
 
