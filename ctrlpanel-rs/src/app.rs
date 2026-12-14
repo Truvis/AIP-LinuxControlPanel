@@ -170,8 +170,9 @@ pub enum Act {
 /// files shown formatted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Panel {
-    /// The Settings form, with field `.0` in focus.
-    Settings(usize),
+    /// Change one of the panel's settings (by its row key in Settings): a toggle flips at once,
+    /// a choice opens a small form with only that setting.
+    Setting(&'static str),
     /// The Report form, with this report ("full" or a report::SECTIONS id) chosen.
     Report(String),
     /// Export a system profile.
@@ -463,7 +464,14 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
 }
 
 /// The tag of the Settings form, which the App answers itself.
-const SETTINGS_TAG: &str = "settings";
+/// The forms that change one setting each (Settings, Enter on its row).
+const THEME_TAG: &str = "setting-theme";
+const START_TAG: &str = "setting-start";
+const SSH_TAG: &str = "setting-ssh";
+/// Whether a form is one of the settings' (its button saves rather than previews).
+fn is_setting(tag: &str) -> bool {
+    tag.starts_with("setting-")
+}
 
 /// Settings' choices for opening the panel on SSH logins.
 const AUTOSTART_MODES: [&str; 3] = ["off", "everyone", "these users and groups"];
@@ -1283,7 +1291,7 @@ impl App {
         match a {
             Act::None => {}
             Act::Panel(p) => match p {
-                Panel::Settings(focus) => self.open_settings(focus),
+                Panel::Setting(key) => self.open_setting(key),
                 Panel::Report(section) => self.open_report(&section),
                 Panel::ProfileExport => self.open_profile_export(),
                 Panel::ProfileLoad => self.open_profile_load(),
@@ -1749,15 +1757,7 @@ impl App {
             }
             KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
             // every column in full, or fitted to the screen; remembered like the theme
-            KeyCode::Char('W') => {
-                set_wide(!wide());
-                let cfg = Config { wide: wide(), ..Config::load() };
-                let what = if wide() { "columns at full width: → ← scroll sideways (W to fit the screen)" } else { "columns fitted to the screen (W for full width)" };
-                match cfg.save() {
-                    Ok(_) => self.set_status(what, Level::Info),
-                    Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
-                }
-            }
+            KeyCode::Char('W') => self.toggle_wide(),
             KeyCode::Char(',') => self.open_settings_tab(0),
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
@@ -2181,27 +2181,8 @@ impl App {
                             self.handle(a);
                             return;
                         }
-                        if tag == SETTINGS_TAG {
-                            self.apply_settings(&values);
-                            // opening on SSH logins: previewed as a plan when it changes
-                            if let Some(a) = self.autostart_change(values.get(7).map(String::as_str).unwrap_or(""), values.get(8).map(String::as_str).unwrap_or("")) {
-                                self.handle(a);
-                                return;
-                            }
-                            match values.get(9).map(String::as_str) {
-                                Some("export…") => {
-                                    self.open_profile_export();
-                                    return;
-                                }
-                                Some("load…") => {
-                                    self.open_profile_load();
-                                    return;
-                                }
-                                _ => {}
-                            }
-                            // the tools ticked for install: a plan like any other
-                            if values.get(10).is_some_and(|v| v == "yes") {
-                                let a = Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &crate::sys::recommend::missing(self.sh.distro.family)));
+                        if is_setting(tag) {
+                            if let Some(a) = self.save_setting(tag, &values) {
                                 self.handle(a);
                             }
                             return;
@@ -2548,46 +2529,121 @@ impl App {
         self.dialog = Some(Dialog::NeedRoot { what: what.into() });
     }
 
-    /// Open Settings: the panel's own defaults, kept for next time. Its form is answered here,
-    /// not by a view (the tag "settings").
-    fn open_settings(&mut self, focus: usize) {
-        let c = Config::load();
-        let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
-        let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
-        let mut theme_choices = themes.clone();
-        theme_choices.push(AUTO_THEME);
-        let clock = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
-        let auto_only = |f: Field| Field { show_if: Some((0, AUTO_THEME.into())), ..f };
-        let fields = vec![
-            Field::choice("Colour theme", if c.auto { AUTO_THEME } else { THEMES[theme()].0 }, &theme_choices, "the colours of every screen (T also cycles them); Auto switches by the time of day"),
-            Field::check("Animations", motion(), "sliding tab underline, easing gauges, the fade behind windows"),
-            Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts"),
-            auto_only(Field::choice("Daytime theme", &c.day_theme, &themes, "used from day start")),
-            auto_only(Field::choice("Night theme", &c.night_theme, &themes, "used from night start")),
-            auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
-            auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
-        ];
-        // the recommended tools that are missing, offered for install on saving
-        let missing = crate::sys::recommend::missing(self.sh.distro.family);
-        let mut fields = fields;
-        // opening the panel on SSH logins (fields 7 and 8): a change is previewed as a plan
-        let auto = crate::sys::autostart::status(&crate::security::Ctx::system(self.sh.distro.family)).who;
-        let (mode, names) = match &auto {
-            None => (AUTOSTART_MODES[0], String::new()),
-            Some(w) if w.all => (AUTOSTART_MODES[1], String::new()),
-            Some(w) => (AUTOSTART_MODES[2], w.describe()),
-        };
-        fields.push(Field::choice("Open on SSH login", mode, &AUTOSTART_MODES, if self.sh.is_root { "open the panel when someone logs in over SSH (interactive logins only; quitting leaves the shell)" } else { "open the panel when someone logs in over SSH: changing it needs root" }));
-        fields.push(Field { show_if: Some((7, AUTOSTART_MODES[2].into())), ..Field::new("Users and groups", names, "user names and @group names, such as alice bob @wheel") });
-        // system profiles: export areas to a file, or load one (each opens its own form)
-        fields.push(Field::choice("System profile", "keep as is", &["keep as is", "export…", "load…"], "export chosen areas of this machine's configuration to a file, or load one here: previewed, one change"));
-        if !missing.is_empty() {
-            fields.push(Field::check("Install recommended tools", false, &format!("{} missing ({}): each lets the panel show more; previewed before anything installs", missing.len(), missing.join(", "))));
+    /// Every column in full, or fitted to the screen (W, or Settings › Wide columns); remembered.
+    fn toggle_wide(&mut self) {
+        set_wide(!wide());
+        let cfg = Config { wide: wide(), ..Config::load() };
+        let what = if wide() { "columns at full width: → ← scroll sideways (W to fit the screen)" } else { "columns fitted to the screen (W for full width)" };
+        match cfg.save() {
+            Ok(_) => self.set_status(what, Level::Info),
+            Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
         }
+    }
+
+    /// Change one setting (Settings, Enter on its row): a toggle flips at once and is saved; a
+    /// choice opens a form with that setting alone (the theme's with its Auto times); the tools
+    /// go straight to their install preview.
+    fn open_setting(&mut self, key: &str) {
+        let c = Config::load();
+        let form = |title: &str, fields: Vec<Field>, tag: &'static str| Dialog::Form { title: title.into(), fields, focus: 0, tag, error: String::new(), edit: false };
+        let dialog = match key {
+            "motion" => {
+                set_motion(!motion());
+                let what = format!("animations {}", if motion() { "on" } else { "off" });
+                match (Config { motion: motion(), ..c }).save() {
+                    Ok(_) => self.set_status(format!("{what} (saved)"), Level::Ok),
+                    Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
+                }
+                return;
+            }
+            "wide" => return self.toggle_wide(),
+            "tools" => {
+                let missing = crate::sys::recommend::missing(self.sh.distro.family);
+                if missing.is_empty() {
+                    return self.set_status("every recommended tool is installed", Level::Ok);
+                }
+                return self.handle(Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &missing)));
+            }
+            "theme" => {
+                let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
+                let mut choices = themes.clone();
+                choices.push(AUTO_THEME);
+                let clock = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+                let auto_only = |f: Field| Field { show_if: Some((0, AUTO_THEME.into())), ..f };
+                form(
+                    "Colour theme",
+                    vec![
+                        Field::choice("Colour theme", if c.auto { AUTO_THEME } else { THEMES[theme()].0 }, &choices, "the colours of every screen (T also cycles them); Auto switches by the time of day"),
+                        auto_only(Field::choice("Daytime theme", &c.day_theme, &themes, "used from day start")),
+                        auto_only(Field::choice("Night theme", &c.night_theme, &themes, "used from night start")),
+                        auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
+                        auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
+                    ],
+                    THEME_TAG,
+                )
+            }
+            "start" => {
+                let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
+                form("Open at", vec![Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts")], START_TAG)
+            }
+            "ssh" => {
+                let auto = crate::sys::autostart::status(&crate::security::Ctx::system(self.sh.distro.family)).who;
+                let (mode, names) = match &auto {
+                    None => (AUTOSTART_MODES[0], String::new()),
+                    Some(w) if w.all => (AUTOSTART_MODES[1], String::new()),
+                    Some(w) => (AUTOSTART_MODES[2], w.describe()),
+                };
+                let hint = if self.sh.is_root { "open the panel when someone logs in over SSH (interactive logins only; quitting leaves the shell)" } else { "open the panel when someone logs in over SSH: changing it needs root" };
+                form(
+                    "Open on SSH login",
+                    vec![
+                        Field::choice("Open on SSH login", mode, &AUTOSTART_MODES, hint),
+                        Field { show_if: Some((0, AUTOSTART_MODES[2].into())), ..Field::new("Users and groups", names, "user names and @group names, such as alice bob @wheel") },
+                    ],
+                    SSH_TAG,
+                )
+            }
+            _ => return,
+        };
         self.origin = self.cur;
         self.dropdown = None;
-        let focus = if focus < fields.len() && shown(&fields, focus) { focus } else { 0 };
-        self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus, tag: SETTINGS_TAG, error: String::new(), edit: false });
+        self.dialog = Some(dialog);
+    }
+
+    /// A setting's form answered: save it (one field on top of the saved settings, so the
+    /// others keep their values) and say so; the SSH login change is a plan to preview.
+    fn save_setting(&mut self, tag: &str, values: &[String]) -> Option<Act> {
+        let get = |i: usize| values.get(i).cloned().unwrap_or_default();
+        let mut c = Config::load();
+        let what = match tag {
+            THEME_TAG => {
+                // the Auto fields parse as the settings file has them
+                let parsed = Config::parse(&format!("theme={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4)));
+                c = Config { theme: parsed.theme, auto: parsed.auto, day_theme: parsed.day_theme, night_theme: parsed.night_theme, day_start: parsed.day_start, night_start: parsed.night_start, ..c };
+                if c.auto {
+                    // the theme Auto picks now is the one shown; the clock moves it on
+                    c.theme = theme_for(&c, local_minutes()).to_string();
+                    self.auto_theme = Some(c.clone());
+                } else {
+                    self.auto_theme = None;
+                }
+                if let Some(i) = theme_named(&c.theme) {
+                    set_theme(i);
+                }
+                if c.auto { format!("theme auto: {} by day from {:02}:{:02}, {} by night from {:02}:{:02}", c.day_theme, c.day_start / 60, c.day_start % 60, c.night_theme, c.night_start / 60, c.night_start % 60) } else { format!("theme {}", c.theme) }
+            }
+            START_TAG => {
+                c.start = Config::parse(&format!("start={}", get(0))).start;
+                format!("opens at {}", c.start)
+            }
+            SSH_TAG => return self.autostart_change(&get(0), &get(1)),
+            _ => return None,
+        };
+        match c.save() {
+            Ok(p) => self.set_status(format!("{what} (saved in {p})"), Level::Ok),
+            Err(e) => self.set_status(format!("{what}, not saved: {e}"), Level::Warn),
+        }
+        None
     }
 
     /// Whether a point is on the terminal panel's screen.
@@ -2700,30 +2756,6 @@ impl App {
             (Some(Err(e)), _) => Some(Act::warn(format!("Open on SSH login: {e}"))),
             (Some(Ok(w)), Some(n)) if &w == n => None,
             (Some(Ok(w)), _) => Some(Act::plan(autostart::on_plan(&ctx, &w))),
-        }
-    }
-
-    fn apply_settings(&mut self, values: &[String]) {
-        let get = |i: usize| values.get(i).cloned().unwrap_or_default();
-        let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4), get(5), get(6)));
-        if get(1).is_empty() {
-            c.motion = motion();
-        }
-        if c.auto {
-            // the theme Auto picks now is the one shown; the clock moves it on
-            c.theme = theme_for(&c, local_minutes()).to_string();
-            self.auto_theme = Some(c.clone());
-        } else {
-            self.auto_theme = None;
-        }
-        if let Some(i) = theme_named(&c.theme) {
-            set_theme(i);
-        }
-        set_motion(c.motion);
-        let what = format!("theme {}, animations {}, opens at {}", if c.auto { format!("auto ({} by day, {} by night)", c.day_theme, c.night_theme) } else { c.theme.clone() }, if c.motion { "on" } else { "off" }, c.start);
-        match c.save() {
-            Ok(p) => self.set_status(format!("settings saved: {what} ({p})"), Level::Ok),
-            Err(e) => self.set_status(format!("settings applied, not saved: {e}"), Level::Warn),
         }
     }
 
@@ -3305,7 +3337,7 @@ impl App {
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", if self.back.is_empty() { "cancel" } else { "back" })],
             Some(Dialog::Form { edit, tag, .. }) => {
-                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if *tag == SETTINGS_TAG { "save" } else { "preview" })];
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if is_setting(tag) { "save" } else { "preview" })];
                 if *edit {
                     h.push(("F2", "edit the file"));
                 }
@@ -3638,7 +3670,7 @@ impl App {
                 }
                 let r = small(w, text.len() as u16);
                 // Settings saves at once; everything else is previewed before it changes anything.
-                let mut buttons = vec![(if *tag == SETTINGS_TAG { "Enter  Save" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
+                let mut buttons = vec![(if is_setting(tag) { "Enter  Save" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }

@@ -77,12 +77,12 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The Settings rows: each setting and its value now.
+    /// The Settings rows, grouped (the group named on its first row): each setting, its value
+    /// now (coloured by what it is: on, off, a name, something missing) and what it does.
     fn settings_rows(sh: &Shared) -> Vec<TRow> {
         let c = crate::app::Config::load();
         let hm = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
         let theme = if c.auto { format!("Auto: {} from {}, {} from {}", c.day_theme, hm(c.day_start), c.night_theme, hm(c.night_start)) } else { c.theme.clone() };
-        let onoff = |b: bool| if b { "on" } else { "off" }.to_string();
         let ctx = crate::security::Ctx::system(sh.distro.family);
         let ssh = match crate::sys::autostart::status(&ctx).who {
             None => "off".to_string(),
@@ -92,21 +92,26 @@ impl Settings {
         let profiles = crate::sysprofile::list(crate::sysprofile::DIR).len();
         let missing = crate::sys::recommend::missing(sh.distro.family);
         let file = crate::app::config_dir().map(|d| d.join("config").display().to_string()).unwrap_or_else(|| "(no HOME: not kept)".into());
-        let row = |key: &str, what: &str, value: String, about: &str| TRow::new(key, vec![what.into(), value, about.into()]);
-        vec![
-            row("theme", "Colour theme", theme, "the colours of every screen; T cycles them, Auto follows the time of day"),
-            row("motion", "Animations", onoff(c.motion), "sliding tab underline, easing gauges, the fade behind windows"),
-            row("start", "Open at", c.start.clone(), "the section shown when the panel starts"),
-            row("wide", "Wide columns", onoff(c.wide), "tables show every column in full (W in any table switches it)"),
-            row("ssh", "Open on SSH login", ssh, "open the panel when someone logs in over SSH (previewed as a change; needs root)"),
-            row("export", "Export a system profile", format!("to {}", crate::sysprofile::DIR), "chosen areas of this machine's configuration, in a file another machine can load"),
-            row("load", "Load a system profile", if profiles == 0 { "none saved yet".into() } else { format!("{profiles} saved") }, "a profile's settings, checks, modules, holds and limits: previewed, one change"),
-            if missing.is_empty() { row("tools", "Recommended tools", "all installed".into(), "the tools the panel reads more with") } else { row("tools", "Recommended tools", format!("{} missing", missing.len()), &format!("{}: each lets the panel show more; installed as a previewed change", missing.join(", "))) },
-            row("file", "Settings file", file, "where the settings above are kept (key=value lines)"),
-        ]
-        .into_iter()
-        .map(|r| r.color(1, ACCENT))
-        .collect()
+        let onoff = |b: bool| (if b { "on" } else { "off" }.to_string(), if b { GREEN } else { MUTED });
+        // (key, group, setting, (value, its colour), what it does)
+        let rows: Vec<(&str, &str, &str, (String, ratatui::style::Color), String)> = vec![
+            ("theme", "Look", "Colour theme", (theme, ACCENT), "the colours of every screen; T cycles them, Auto follows the time of day".into()),
+            ("motion", "", "Animations", onoff(c.motion), "sliding tab underline, easing gauges, the fade behind windows".into()),
+            ("wide", "", "Wide columns", onoff(c.wide), "tables show every column in full; W in any table switches it".into()),
+            ("start", "Start-up", "Open at", (c.start.clone(), ACCENT), "the section shown when the panel starts".into()),
+            ("ssh", "", "Open on SSH login", (ssh.clone(), if ssh == "off" { MUTED } else { GREEN }), "open the panel when someone logs in over SSH (previewed as a change; needs root)".into()),
+            (
+                "tools",
+                "This machine",
+                "Recommended tools",
+                if missing.is_empty() { ("all installed".into(), GREEN) } else { (format!("{} missing", missing.len()), YELLOW) },
+                if missing.is_empty() { "the tools the panel reads more with".into() } else { format!("{}: each lets the panel show more; installed as a previewed change", missing.join(", ")) },
+            ),
+            ("export", "", "Export a system profile", (format!("to {}", crate::sysprofile::DIR), MUTED), "chosen areas of this machine's configuration, in a file another machine can load".into()),
+            ("load", "", "Load a system profile", (if profiles == 0 { "none saved yet".into() } else { format!("{profiles} saved") }, if profiles == 0 { MUTED } else { ACCENT }), "a profile's settings, checks, modules, holds and limits: previewed, one change".into()),
+            ("file", "Files", "Settings file", (file, MUTED), "where the settings above are kept (key=value lines); Enter opens it".into()),
+        ];
+        rows.into_iter().map(|(key, group, what, (value, col), about)| TRow::new(key, vec![group.into(), what.into(), value, about]).color(0, PURPLE).color(2, col)).collect()
     }
 
     /// The Report rows: one per report to write, then the ones written before, newest first.
@@ -166,9 +171,9 @@ impl View for Settings {
             0 => self.table.render(
                 f,
                 area,
-                "The panel's settings (Enter: change)",
-                &["SETTING", "NOW", "WHAT IT DOES"],
-                &[Constraint::Length(24), Constraint::Length(34), Constraint::Min(20)],
+                "The panel's settings (Enter changes the one selected)",
+                &["", "SETTING", "VALUE", "WHAT IT DOES"],
+                &[Constraint::Length(13), Constraint::Length(24), Constraint::Length(34), Constraint::Min(20)],
                 true,
             ),
             REPORT => {
@@ -202,19 +207,15 @@ impl View for Settings {
                 match (k.code, key.as_str()) {
                     (KeyCode::Enter, "export") => Act::Panel(Panel::ProfileExport),
                     (KeyCode::Enter, "load") => Act::Panel(Panel::ProfileLoad),
-                    (KeyCode::Enter, "wide") => Act::info("W in any table switches between columns in full and columns fitted to the screen"),
                     (KeyCode::Enter, "file") => match crate::app::config_dir() {
                         Some(d) if d.join("config").exists() => Act::Panel(Panel::File(d.join("config").display().to_string())),
                         _ => Act::info("no settings saved yet: the defaults are in use"),
                     },
                     // the form, with the setting's field in focus
-                    (KeyCode::Enter, k) => Act::Panel(Panel::Settings(match k {
-                        "motion" => 1,
-                        "start" => 2,
-                        "ssh" => 7,
-                        "tools" => 10,
-                        _ => 0,
-                    })),
+                    (KeyCode::Enter, k) => match ["theme", "motion", "wide", "start", "ssh", "tools"].iter().find(|s| **s == k) {
+                        Some(s) => Act::Panel(Panel::Setting(s)),
+                        None => Act::None,
+                    },
                     _ => Act::None,
                 }
             }
@@ -247,7 +248,7 @@ impl View for Settings {
     /// The keys.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.tab {
-            0 => vec![("Enter", "change"), ("T", "next theme"), ("W", "wide columns")],
+            0 => vec![("Enter", "change it"), ("T", "next theme"), ("W", "wide columns")],
             REPORT => vec![("Enter", "write, or open")],
             _ => vec![("↑↓", "scroll")],
         }
