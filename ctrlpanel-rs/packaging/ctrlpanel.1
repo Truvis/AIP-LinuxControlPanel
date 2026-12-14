@@ -133,11 +133,18 @@ settings have a row per disk.
 .BR "tune suggest" " [" \-\-json ]
 Suggestions for this machine, each with the evidence it fired on and whose advice it follows.
 .TP
+.BR "tune check" " [" \-\-json ]
+The settings whose value here the panel doesn't offer or describe: a distribution's kernel can
+take values the kernel's documentation doesn't list (Debian's and Ubuntu's perf_event_paranoid 3
+and 4). Exits 1 when a value has no description.
+.TP
 .BR "tune apply" " [" \-\-yes ]
 Apply every suggestion, now and at boot, as one change.
 .TP
 .BI "tune set" " SETTING VALUE" "\fR [" \-\-yes "\fR]"
-Change one setting now and at boot.
+Change one setting now and at boot. A sysctl takes any value its kernel takes, also one off the
+listed choices (a distribution's own level, a bitmask's combination); the preview says what the
+value means where it is known, and the kernel refuses one it doesn't take.
 .I SETTING
 is a sysctl key, the name of a /sys setting (transparent_hugepage, cpu_governor, zswap...), or
 .IR io_scheduler:DISK " or " read_ahead_kb:DISK .
@@ -571,7 +578,7 @@ and pockets and source packages, the repository ids of Fedora, AlmaLinux, Rocky 
 pacman sections of Arch and CachyOS), whether each is on by default, what it holds and what to
 know first, and common third\-party ones (EPEL, RPM Fusion, ELRepo, Docker CE, Microsoft,
 HashiCorp, Google Chrome, PostgreSQL, Node.js, nginx, MariaDB, MySQL, Redis, MongoDB, PHP,
-Grafana, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner,
+Grafana, Plex Media Server, Elastic, Zabbix, Netdata, Wazuh, Falco, Trivy, Tailscale, Kubernetes, GitLab Runner,
 Jenkins), each with its state here, its source, and when the key ctrlpanel stored expires.
 .TP
 .BR "pkg repo" " on|off \fIID\fP"
@@ -598,6 +605,9 @@ and dnf only see once the stored copy is replaced.
 Refresh the package metadata
 .RB ( "apt\-get update" ,
 .BR "dnf makecache" ).
+A source that fails while others refresh (a repository that moved or lost its Release file, a
+missing key) doesn't stop this, or any change that refreshes first: it is left out and named in
+a warning, with where its vendor moved it when that is known (Plex: repo.plex.tv).
 .TP
 .BR "pkg upgrade" " [" security | full ]
 Refresh the package metadata, work out what the upgrade will do and say so, then upgrade every

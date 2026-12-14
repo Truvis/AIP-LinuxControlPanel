@@ -194,12 +194,13 @@ pub fn host_of(addr: &str) -> String {
 /// left out).
 pub fn net_by_pid() -> HashMap<i32, NetUse> {
     let mut m: HashMap<i32, NetUse> = HashMap::new();
-    for l in crate::sys::net::sockets(true) {
+    let (listening, conns) = crate::sys::net::sockets_both();
+    for l in listening {
         if let Some(pid) = holder_pid(&l.process) {
             m.entry(pid).or_default().listen.push(format!("{}/{}", l.proto.trim_end_matches('6'), l.port));
         }
     }
-    for c in crate::sys::net::sockets(false) {
+    for c in conns {
         if let Some(pid) = holder_pid(&c.process) {
             let e = m.entry(pid).or_default();
             e.conns += 1;

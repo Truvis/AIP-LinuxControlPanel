@@ -58,6 +58,9 @@ struct Info {
     scheduled: Option<(String, u64)>,
     /// Software RAID arrays: name, level, health, whether it needs attention.
     raid: Vec<(String, String, String, bool)>,
+    /// Whether this load read the costlier facts too (logins, package changes, last): every 5
+    /// minutes and on a visit; in between they are kept from the load before.
+    heavy: bool,
 }
 
 /// The slowest facts, loaded on the first visit and every 30 minutes: SMART (smartctl opens
@@ -101,8 +104,13 @@ pub struct Dashboard {
     tx: u64,
     /// Mounted file systems with a size, refreshed every 10 seconds.
     disks: Vec<storage::Mount>,
-    /// Seconds sampled so far: paces the slower refreshes.
+    /// Samples taken so far: paces the mounts and temperatures.
     ticks: u64,
+    /// Seconds ticked so far: paces the reloads (sample() doesn't touch it, so a visit's own
+    /// sample can't push a reload past the second it is due).
+    secs: u64,
+    /// When the last sample was taken: a visit within the same second doesn't take another.
+    sampled: Option<Instant>,
     /// The slower facts, once loaded.
     info: Option<Info>,
     /// Loads `Info` on a background thread.
@@ -162,6 +170,7 @@ impl Dashboard {
     /// Take one sample of every live figure. Rates need two samples, so the first call only sets
     /// the baseline.
     fn sample(&mut self) {
+        self.sampled = Some(Instant::now());
         let (all, cores) = proc::cpu_times();
         if let Some((pa, pc)) = &self.prev {
             self.cpu = proc::cpu_pct(*pa, all);
@@ -220,13 +229,44 @@ impl Dashboard {
             self.disks = storage::mounts_within(false, std::time::Duration::from_millis(300)).into_iter().filter(|m| m.size > 0).collect();
         }
         if self.ticks.is_multiple_of(5) {
-            self.sysfs = hw::temps(&crate::fsys::Root::default());
+            self.sysfs = hw::temps_now();
             self.merge_temps();
         }
         if self.ticks.is_multiple_of(60) && !self.cmd_loader.busy() {
             self.cmd_loader.start(|| hw::command_temps(&crate::fsys::Root::default()));
         }
         self.ticks += 1;
+    }
+
+    /// Load the slower facts in the background: every 30 seconds, with the costlier ones
+    /// (`heavy`: the whole package log, a day of sshd's journal, last) every 5 minutes and on
+    /// a visit.
+    fn reload(&mut self, fam: crate::distro::Family, heavy: bool) {
+        if self.slow.is_none() && !self.slow_loader.busy() {
+            self.slow_loader.start(move || {
+                let root = crate::fsys::Root::default();
+                Slow { smart: smart::scan(), hints: if crate::util::container_kind().is_none() { hw::hints(&root, &hw::temps(&root)) } else { Vec::new() }, missing: crate::sys::recommend::missing(fam) }
+            });
+        }
+        self.loader.start(move || Info {
+            hostname: read_trim("/proc/sys/kernel/hostname"),
+            virt: crate::util::virt(),
+            time: systemd::time_settings(),
+            failed: run(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]).out.lines().filter_map(|l| l.split_whitespace().next()).map(sanitize).collect(),
+            problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true, ..Default::default() }).unwrap_or_default(),
+            logins: if heavy { crate::sys::users::failed_logins().ok().map(|v| v.iter().map(|f| f.count).sum()) } else { None },
+            pkg_changes: if heavy { packages::recent_changes(fam, 20) } else { Vec::new() },
+            sessions: crate::sys::users::sessions(),
+            // last's own lines, without the reboot pseudo-user and the closing "wtmp begins" line
+            recent_logins: if heavy { crate::sys::users::last_logins().into_iter().filter(|l| !l.starts_with("reboot") && !l.contains("wtmp begins") && !l.trim().is_empty()).take(20).collect() } else { Vec::new() },
+            scheduled: crate::sys::power::scheduled(),
+            // no arrays in /proc/mdstat: nothing to read (mdraid::read also walks every process)
+            raid: if std::fs::read_to_string("/proc/mdstat").is_ok_and(|m| m.lines().any(|l| l.starts_with("md"))) { crate::sys::mdraid::read(&crate::security::Ctx::system(fam)).arrays.into_iter().map(|a| (a.name.clone(), a.level.clone(), a.health(), a.trouble())).collect() } else { Vec::new() },
+            heavy,
+        });
+        if (self.needs.is_none() || self.secs.is_multiple_of(300)) && !self.needs_loader.busy() {
+            self.needs_loader.start(move || crate::sys::power::needs(fam));
+        }
     }
 }
 
@@ -435,39 +475,24 @@ impl View for Dashboard {
         "Dashboard"
     }
 
-    /// Take a sample right away and load the slower facts in the background.
+    /// Take a sample right away (unless one was taken this second) and load the slower facts
+    /// in the background.
     fn activate(&mut self, sh: &Shared) {
-        self.sample();
-        let fam = sh.distro.family;
-        if self.slow.is_none() && !self.slow_loader.busy() {
-            self.slow_loader.start(move || {
-                let root = crate::fsys::Root::default();
-                Slow { smart: smart::scan(), hints: if crate::util::container_kind().is_none() { hw::hints(&root, &hw::temps(&root)) } else { Vec::new() }, missing: crate::sys::recommend::missing(fam) }
-            });
+        if self.sampled.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
+            self.sample();
         }
-        self.loader.start(move || Info {
-            hostname: read_trim("/proc/sys/kernel/hostname"),
-            virt: crate::util::virt(),
-            time: systemd::time_settings(),
-            failed: run(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]).out.lines().filter_map(|l| l.split_whitespace().next()).map(sanitize).collect(),
-            problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true, ..Default::default() }).unwrap_or_default(),
-            logins: crate::sys::users::failed_logins().ok().map(|v| v.iter().map(|f| f.count).sum()),
-            pkg_changes: packages::recent_changes(fam, 20),
-            sessions: crate::sys::users::sessions(),
-            // last's own lines, without the reboot pseudo-user and the closing "wtmp begins" line
-            recent_logins: crate::sys::users::last_logins().into_iter().filter(|l| !l.starts_with("reboot") && !l.contains("wtmp begins") && !l.trim().is_empty()).take(20).collect(),
-            scheduled: crate::sys::power::scheduled(),
-            raid: crate::sys::mdraid::read(&crate::security::Ctx::system(fam)).arrays.into_iter().map(|a| (a.name.clone(), a.level.clone(), a.health(), a.trouble())).collect(),
-        });
-        if (self.needs.is_none() || self.ticks.is_multiple_of(300)) && !self.needs_loader.busy() {
-            self.needs_loader.start(move || crate::sys::power::needs(fam));
-        }
+        self.reload(sh.distro.family, true);
     }
 
-    /// Pick up the slower facts, and share the failed-unit count with the sidebar.
+    /// Pick up the slower facts, and share the failed-unit count with the sidebar.    /// Pick up the slower facts, and share the failed-unit count with the sidebar.
     fn poll(&mut self, sh: &Shared) {
-        if let Some(i) = self.loader.poll() {
+        if let Some(mut i) = self.loader.poll() {
             sh.summary.borrow_mut().failed_units = Some(i.failed.len());
+            // a light load keeps the costlier facts of the load before
+            if let (false, Some(old)) = (i.heavy, self.info.take()) {
+                (i.logins, i.pkg_changes, i.recent_logins) = (old.logins, old.pkg_changes, old.recent_logins);
+                i.heavy = old.heavy;
+            }
             self.info = Some(i);
             // ctrlpanel's own change history: readable without root only if it is shared
             if sh.engine().history_access().is_ok() {
@@ -495,15 +520,16 @@ impl View for Dashboard {
         self.activate(sh);
     }
 
-    /// Sample every second; reload the slower facts every 30 seconds.
-    fn tick(&mut self, _sh: &Shared) {
+    /// Sample every second; reload the slower facts every 30 seconds (the costlier ones every
+    /// 5 minutes), what needs a restart every 5 minutes, and SMART every 30 minutes.
+    fn tick(&mut self, sh: &Shared) {
         self.sample();
-        if self.ticks.is_multiple_of(30) && !self.loader.busy() {
-            self.activate(_sh);
-        }
-        // updates and SMART again every 30 minutes
-        if self.ticks.is_multiple_of(1800) && self.ticks > 0 {
+        self.secs += 1;
+        if self.secs.is_multiple_of(1800) {
             self.slow = None;
+        }
+        if self.secs.is_multiple_of(30) && !self.loader.busy() {
+            self.reload(sh.distro.family, self.secs.is_multiple_of(300));
         }
     }
 

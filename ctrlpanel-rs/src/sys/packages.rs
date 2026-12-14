@@ -491,6 +491,9 @@ pub fn parse_apt_update(out: &str) -> AptRefresh {
                 Some(t) if t.contains("EXPKEYSIG") || t.contains("expired") => "its signing key has expired".into(),
                 Some(t) if t.contains("is not signed") => "it isn't signed with a key apt trusts".into(),
                 Some(t) if t.contains("does not have a Release file") => "that release isn't there".into(),
+                // apt refuses a repository that had a Release file and lost it (a downgrade could
+                // hide behind that): its vendor moved it, or dropped this release
+                Some(t) if t.contains("no longer has a Release file") => "it no longer has a Release file at that address: moved or dropped".into(),
                 Some(t) if t.starts_with("Failed to fetch") => t.split("  ").nth(1).map(|r| r.trim().to_string()).unwrap_or_else(|| first(t)),
                 _ => under.as_deref().map(first).unwrap_or_else(|| "it couldn't be fetched".into()),
             };
@@ -504,6 +507,16 @@ pub fn parse_apt_update(out: &str) -> AptRefresh {
 /// dnf's and yum's option that leaves out a repository whose metadata can't be downloaded,
 /// rather than stopping (dnf.conf(5) skip_if_unavailable), for one run.
 pub const SKIP_UNAVAILABLE: &str = "--setopt=skip_if_unavailable=True";
+
+/// Where a vendor moved a repository that its old address no longer serves: what to do, for
+/// a source whose refresh failed. Plex moved from downloads.plex.tv/repo/deb to repo.plex.tv
+/// with Plex Media Server 1.43.0 (support.plex.tv article 235974187), signed by a new key.
+pub fn moved_repo(src: &str) -> Option<&'static str> {
+    if src.contains("downloads.plex.tv/repo/deb") || src.contains("downloads.plex.tv/repo/rpm") {
+        return Some("Plex moved its repository to https://repo.plex.tv (Plex Media Server 1.43.0), signed by a new key: add Plex Media Server from Packages > Sources (ctrlpanel pkg repo on plex), and turn the old downloads.plex.tv source off");
+    }
+    None
+}
 
 /// The repositories dnf or yum couldn't download metadata for: "Failed to download metadata
 /// for repo 'NAME'" (dnf 4), "Failed to download metadata (...) for repository \"NAME\""
@@ -636,6 +649,9 @@ pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::en
                         if u.failed.len() == 1 { "it" } else { "them" },
                         u.failed.iter().map(|(src, why)| format!("{src} ({why})")).collect::<Vec<_>>().join("; ")
                     ));
+                    if let Some(m) = u.failed.iter().find_map(|(src, _)| moved_repo(src)) {
+                        p.notes.insert(1, m.to_string());
+                    }
                 }
             }
             // security only: unattended-upgrade picks them; count what the security pocket offers
@@ -1028,6 +1044,17 @@ mod tests {
 
     /// apt-get update's own words (apt 2.6, Debian 12): one source unsigned, one release
     /// missing, one host unreachable, and none reachable at all.
+    #[test]
+    fn apt_update_source_moved_away() {
+        // Plex's old address after its move (repo.plex.tv): the lists had its Release file before
+        let plex = "Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease\nHit:2 http://archive.ubuntu.com/ubuntu noble-updates InRelease\nIgn:3 https://downloads.plex.tv/repo/deb public InRelease\nErr:4 https://downloads.plex.tv/repo/deb public Release\n  404  Not Found [IP: 192.0.2.20 443]\nReading package lists...\nE: The repository 'https://downloads.plex.tv/repo/deb public Release' no longer has a Release file.\nN: Updating from such a repository can't be done securely, and is therefore disabled by default.\n";
+        let u = parse_apt_update(plex);
+        assert_eq!(u.refreshed, 2);
+        assert_eq!(u.failed, vec![("https://downloads.plex.tv/repo/deb public".to_string(), "it no longer has a Release file at that address: moved or dropped".to_string())]);
+        assert!(moved_repo(&u.failed[0].0).is_some_and(|m| m.contains("repo.plex.tv")));
+        assert!(moved_repo("https://download.docker.com/linux/ubuntu noble").is_none());
+    }
+
     #[test]
     fn apt_update_sources() {
         let unsigned = "Hit:1 https://deb.debian.org/debian bookworm InRelease\nHit:2 https://deb.debian.org/debian bookworm-updates InRelease\nHit:3 https://deb.debian.org/debian-security bookworm-security InRelease\nGet:4 https://download.docker.com/linux/debian bookworm InRelease [46.6 kB]\nErr:4 https://download.docker.com/linux/debian bookworm InRelease\n  The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 7EA0A9C3F273FCD8\nReading package lists...\nW: GPG error: https://download.docker.com/linux/debian bookworm InRelease: The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 7EA0A9C3F273FCD8\nE: The repository 'https://download.docker.com/linux/debian bookworm InRelease' is not signed.\n";

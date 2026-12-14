@@ -24,7 +24,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::distro::Distro;
@@ -204,6 +204,32 @@ pub struct Field {
     pub multiline: bool,
 }
 
+/// A form hint as lines of at most `w` columns: its own line breaks kept, words wrapped, a
+/// line that starts with spaces continued under its text.
+fn wrap_hint(hint: &str, w: usize) -> Vec<String> {
+    let w = w.max(10);
+    let mut out = Vec::new();
+    for para in hint.split('\n') {
+        let indent = para.chars().take_while(|c| *c == ' ').count().min(w / 2);
+        let mut cur = " ".repeat(indent);
+        let mut empty = true;
+        for word in para.split_whitespace() {
+            let n = word.chars().count();
+            if !empty && cur.chars().count() + 1 + n > w {
+                out.push(std::mem::replace(&mut cur, " ".repeat(indent + 2)));
+                empty = true;
+            }
+            if !empty {
+                cur.push(' ');
+            }
+            cur.push_str(&crate::util::ellipsize(word, w.saturating_sub(indent + 2)));
+            empty = false;
+        }
+        out.push(cur);
+    }
+    out
+}
+
 impl Field {
     /// A text field with its label, starting value and hint.
     pub fn new(label: &str, value: impl Into<String>, hint: &str) -> Field {
@@ -228,8 +254,14 @@ impl Field {
         if choices.is_empty() || choices.len() > 64 {
             return Field::new(label, value, &format!("{hint}: {}", choices.join(" ")));
         }
-        let value = if choices.contains(&value) { value } else { choices.first().copied().unwrap_or("") };
-        Field { choices: choices.iter().map(|c| c.to_string()).collect(), ..Field::new(label, value, hint) }
+        // the value as it is stays chosen, also one off the list (a distribution's own level of a
+        // setting, say): never a silent switch to the first choice, which Enter would then apply
+        let mut all: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
+        if !value.is_empty() && !choices.contains(&value) {
+            all.push(value.to_string());
+        }
+        let value = if value.is_empty() { choices.first().copied().unwrap_or("") } else { value };
+        Field { choices: all, ..Field::new(label, value, hint) }
     }
 
     /// A yes or no field, drawn as a checkbox.
@@ -1225,6 +1257,15 @@ impl App {
             }
             Some(Dialog::Confirm { scroll, .. } | Dialog::Rollback { scroll, .. }) => *scroll = if down { scroll.saturating_add(3) } else { scroll.saturating_sub(3) },
             Some(Dialog::Editor { text, .. }) => text.scroll(down),
+            // an open drop-down list: the wheel moves through its choices
+            Some(Dialog::Form { fields, .. }) => {
+                if let Some((fi, hl)) = self.dropdown.as_mut() {
+                    let m = fields.get(*fi).map_or(0, |f| f.choices.len());
+                    if m > 0 {
+                        *hl = if down { (*hl + 1).min(m - 1) } else { hl.saturating_sub(1) };
+                    }
+                }
+            }
             Some(_) => {}
             None => {
                 for _ in 0..3 {
@@ -1503,7 +1544,12 @@ impl App {
                         } else {
                             format!("done: {title}  (change {}; undo it from Security > history)", rec.id)
                         };
-                        self.status = Some((msg, Level::Ok, Instant::now()));
+                        // done, with what it went ahead despite (a package source that didn't refresh)
+                        if rec.warnings.is_empty() {
+                            self.status = Some((msg, Level::Ok, Instant::now()));
+                        } else {
+                            self.status = Some((sanitize(&format!("{msg}. ⚠ {}", rec.warnings.join(" ⚠ "))), Level::Warn, Instant::now()));
+                        }
                         if *verb == "Applying" {
                             offer = std::mem::take(restart);
                             // a command that needs the terminal runs next, between frames
@@ -3831,7 +3877,13 @@ impl App {
                         text.push(Line::from(spans));
                     }
                     if on && !f.hint.is_empty() {
-                        text.push(Line::from(Span::styled(crate::util::ellipsize(&f.hint, box_w), fg(DIM))));
+                        // the whole hint, wrapped to the box (its own line breaks kept), up to 30 lines
+                        let lines = wrap_hint(&f.hint, box_w);
+                        let n = lines.len();
+                        for (j, l) in lines.into_iter().enumerate().take(30) {
+                            let l = if j == 29 && n > 30 { crate::util::ellipsize(&format!("{l} …"), box_w) } else { l };
+                            text.push(Line::from(Span::styled(l, fg(DIM))));
+                        }
                     }
                     text.push(Line::from(""));
                     layout.push((i, label_y, cols));
@@ -3870,12 +3922,18 @@ impl App {
                 if let (Some((i, y)), Some((_, hl))) = (anchor, self.dropdown) {
                     let f2 = &fields[i];
                     let m = f2.choices.len();
-                    let rows_n = m.min(12) as u16;
                     let bx = Rect { x: body.x, y: y + 1, width: (box_w as u16).min(body.width), height: 1 };
-                    let below = area.y + area.height - (bx.y + 1);
+                    // every choice where the screen has the room (under the box, or above it),
+                    // else as many as fit with a scrollbar and how many more each way
+                    // the key bar stays in sight: the list ends where the section's area does
+                    let bottom = if self.view_area.height > 0 { (self.view_area.y + self.view_area.height).min(area.y + area.height) } else { area.y + area.height };
+                    let below = bottom.saturating_sub(bx.y + 1);
+                    let above = bx.y.saturating_sub(area.y);
+                    let rows_n = (m as u16).min(below.max(above).saturating_sub(2).max(3));
                     let h = rows_n + 2;
-                    let ly = if below >= h { bx.y + 1 } else { bx.y.saturating_sub(h) };
-                    let lr = Rect { x: bx.x, y: ly, width: bx.width, height: h.min(area.height) };
+                    let ly = if below >= h || below >= above { bx.y + 1 } else { bx.y.saturating_sub(h) };
+                    let lr = Rect { x: bx.x, y: ly, width: bx.width, height: h.min(bottom.max(bx.y).saturating_sub(ly)) };
+                    let rows_n = rows_n.min(lr.height.saturating_sub(2)).max(1);
                     let top = hl.saturating_sub(rows_n as usize - 1).min(m.saturating_sub(rows_n as usize));
                     f.render_widget(Clear, lr);
                     let b = Block::bordered().border_type(BorderType::Rounded).border_style(fg(ACCENT)).style(Style::new().bg(PANEL).fg(FG));
@@ -3894,7 +3952,26 @@ impl App {
                     }
                     f.render_widget(Paragraph::new(lines), inner);
                     if m > rows_n as usize {
-                        f.render_widget(Paragraph::new(Span::styled(format!(" {}/{m} ", hl + 1), fg(MUTED))), Rect { x: lr.x + lr.width.saturating_sub(10), y: lr.y + lr.height - 1, width: 9.min(lr.width), height: 1 });
+                        // the scrollbar in the list's right edge, and what is out of sight each way
+                        let track = Rect { x: lr.x + lr.width.saturating_sub(1), y: lr.y + 1, width: 1, height: lr.height.saturating_sub(2) };
+                        let mut sb = ScrollbarState::new(m.saturating_sub(rows_n as usize) + 1).position(top);
+                        f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_symbol("█").thumb_style(fg(ACCENT)).track_symbol(Some("│")).track_style(fg(BORDER)).begin_symbol(None).end_symbol(None), track, &mut sb);
+                        let after = m - (top + rows_n as usize).min(m);
+                        let edge = |t: String, y: u16, right: bool| {
+                            let n = t.chars().count() as u16;
+                            let x = if right { lr.x + lr.width.saturating_sub(n + 2) } else { lr.x + 2 };
+                            (Paragraph::new(Span::styled(t, Style::new().fg(ACCENT).bg(PANEL))), Rect { x, y, width: n.min(lr.width.saturating_sub(4)), height: 1 })
+                        };
+                        if top > 0 {
+                            let (p, r) = edge(format!(" ▲ {top} more "), lr.y, false);
+                            f.render_widget(p, r);
+                        }
+                        if after > 0 {
+                            let (p, r) = edge(format!(" ▼ {after} more "), lr.y + lr.height - 1, false);
+                            f.render_widget(p, r);
+                        }
+                        let (p, r) = edge(format!(" {}/{m} ", hl + 1), lr.y + lr.height - 1, true);
+                        f.render_widget(p.style(fg(MUTED)), r);
                     }
                 }
             }
