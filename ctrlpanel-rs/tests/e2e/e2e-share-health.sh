@@ -59,7 +59,7 @@ t0=$(date +%s)
 out=$(timeout 60 "$BIN" shares 2>&1); rc=$?
 t=$(( $(date +%s) - t0 ))
 if [ $rc -ne 124 ] && [ $t -lt 20 ]; then ok "ctrlpanel shares came back in $t s"; else bad "ctrlpanel shares took $t s (exit $rc)"; fi
-has "$out" "NOT ANSWERING (server down)" "  it says NOT ANSWERING, server down"
+has "$out" "NOT ANSWERING, server down" "  it says NOT ANSWERING, server down"
 has "$out" "127.0.0.1 port 2049 doesn't either" "  the warning names the server's port"
 has "$out" "M reconnects it" "  and the fix"
 if [ $rc = 2 ]; then ok "  exit 2"; else bad "  exit $rc, wanted 2"; fi
@@ -77,8 +77,18 @@ has "$p" "mount $M" "  mounts it again"
 has "$p" "stat -f -- $M" "  checks that it answers"
 has "$p" "server didn't answer" "  and says the server didn't"
 timeout 300 "$BIN" -y shares remount $M >/tmp/shh-rm.out 2>&1; rc=$?
-if [ $rc -ne 0 ] && [ $rc -ne 124 ]; then ok "it fails (exit $rc): $(grep -m1 -i 'fail' /tmp/shh-rm.out | cut -c1-100)"; else bad "remount with the server down: exit $rc"; fi
-check "  umount -f took it off: nothing hung there" sh -c "! grep -q ' $M ' /proc/mounts"
+if [ $rc -ne 0 ] && [ $rc -ne 124 ]; then ok "it fails (exit $rc): $(grep -v '^ *!' /tmp/shh-rm.out | grep -m1 -i 'fail' | cut -c1-140)"; else bad "remount with the server down: exit $rc"; fi
+# the health check's own statfs can still hold the mount when umount -f runs: it runs again
+grep -q 'umount -f ran' /tmp/shh-rm.out && ok "  ($(grep -o 'the mount was busy: umount -f ran [0-9]* times' /tmp/shh-rm.out | head -1))"
+if grep -q " $M " /proc/mounts; then
+    bad "  umount -f took it off: it is still mounted"
+    # why, without touching the mount point (that would hang): the plan's words, and what waits
+    sed 's/^/        /' /tmp/shh-rm.out | tail -8
+    ps -eo pid,stat,wchan:24,args | awk '$2 ~ /D/' | sed 's/^/        D: /' | head -8
+    ls -l /proc/[0-9]*/cwd /proc/[0-9]*/fd/* 2>/dev/null | grep "$M" | sed 's/^/        uses it: /' | head -5
+else
+    ok "  umount -f took it off: nothing hung there"
+fi
 
 section "the server is back: it reconnects"
 systemctl start nfs-server

@@ -585,9 +585,10 @@ impl Storage {
                 {
                     use crate::sys::storage::Answer;
                     let (state, c) = match (m.mounted, &m.answer) {
-                        (true, Some(Answer::Yes)) => ("mounted, answering".to_string(), GREEN),
-                        (true, Some(a)) => (format!("mounted, {}{}", a.label(), match m.server_up { Some(false) => " (server down)", Some(true) => " (server up)", None => "" }), RED),
-                        (true, None) => ("mounted, checking…".to_string(), DIM),
+                        // short: the state column is narrow (the warning row and Enter say more)
+                        (true, Some(Answer::Yes)) => ("answering".to_string(), GREEN),
+                        (true, Some(a)) => (format!("{}{}", a.label(), match m.server_up { Some(false) => ", server down", Some(true) => ", server up", None => "" }), RED),
+                        (true, None) => ("checking…".to_string(), DIM),
                         (false, _) if m.options.contains("x-systemd.automount") => ("on first use".to_string(), MUTED),
                         (false, _) => ("not mounted".to_string(), MUTED),
                     };

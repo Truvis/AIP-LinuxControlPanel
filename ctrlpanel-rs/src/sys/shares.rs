@@ -260,10 +260,10 @@ pub fn apply_health(st: &mut State, health: &[Health]) {
         let port = server_port(&m.kind, &m.source).map(|(h, p)| format!("{h} port {p}")).unwrap_or_else(|| "its server".into());
         let text = match (a, up) {
             (Answer::Yes, _) => continue,
-            (Answer::No, Some(false)) => format!("doesn't answer, and {port} doesn't either: the server is down or out of reach. Programs that touch it wait{}; once the server is back, M reconnects it", if m.kind == "nfs" && !m.options.split(',').any(|o| o == "soft") { " for ever (a hard mount, nfs(5))" } else { "" }),
-            (Answer::No, _) => format!("doesn't answer, though {port} does: the mount is stuck. M reconnects it (umount -f, then mount)"),
-            (Answer::Stale, _) => "stale: the server no longer knows these files (the export was changed or replaced). M reconnects it".to_string(),
-            (Answer::Error(e), _) => format!("{e}: M reconnects it"),
+            (Answer::No, Some(false)) => format!("server down: M reconnects it once it is back. It doesn't answer, and {port} doesn't either; programs that touch it wait{}", if m.kind == "nfs" && !m.options.split(',').any(|o| o == "soft") { " for ever (a hard mount, nfs(5))" } else { "" }),
+            (Answer::No, _) => format!("stuck: M reconnects it (umount -f, then mount). It doesn't answer, though {port} does"),
+            (Answer::Stale, _) => "stale: M reconnects it. The server no longer knows these files (the export was changed or replaced)".to_string(),
+            (Answer::Error(e), _) => format!("M reconnects it: {e}"),
         };
         st.warnings.push(Warning { level: Level::Broken, about: format!("{} mount {}", m.kind.to_uppercase(), m.target), text, health: true });
     }
@@ -1088,8 +1088,8 @@ mod tests {
         apply_health(&mut st, &h); // checked again: replaced, not added
         let w: Vec<&Warning> = st.warnings.iter().filter(|w| w.health).collect();
         assert_eq!(w.len(), 3, "{w:?}");
-        assert!(w[0].about == "NFS mount /mnt/a" && w[0].text.contains("nas port 2049 doesn't either") && w[0].text.contains("hard mount"), "{}", w[0].text);
-        assert!(w[1].text.contains("though nas port 2049 does") && !w[1].text.contains("hard mount"), "{}", w[1].text);
+        assert!(w[0].about == "NFS mount /mnt/a" && w[0].text.starts_with("server down: M reconnects it") && w[0].text.contains("nas port 2049 doesn't either") && w[0].text.contains("hard mount"), "{}", w[0].text);
+        assert!(w[1].text.starts_with("stuck: M reconnects it") && w[1].text.contains("though nas port 2049 does") && !w[1].text.contains("hard mount"), "{}", w[1].text);
         assert!(w[2].text.starts_with("stale"));
         assert_eq!(st.mounts[3].answer, Some(Answer::Yes));
         // the reconnect: forced unmount, mount from fstab, a check that it answers

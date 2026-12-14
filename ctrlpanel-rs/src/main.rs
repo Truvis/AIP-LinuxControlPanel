@@ -1927,7 +1927,7 @@ fn shares_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             for m in &st.mounts {
                 let state = match (&m.answer, m.server_up) {
                     (Some(sys::storage::Answer::Yes), _) => "mounted, answering".to_string(),
-                    (Some(a), up) => format!("mounted, {}{}", a.label(), match up { Some(false) => " (server down)", Some(true) => " (server up)", None => "" }),
+                    (Some(a), up) => format!("mounted, {}{}", a.label(), match up { Some(false) => ", server down", Some(true) => ", server up", None => "" }),
                     (None, _) => (if m.mounted { "mounted" } else { "not mounted" }).to_string(),
                 };
                 println!("  {:<5} {:<30} {:<24} {}{}{}", m.kind.to_uppercase(), m.source, m.target, state, if m.fstab { ", in fstab" } else { "" }, if m.ours { "  (ctrlpanel)" } else { "" });

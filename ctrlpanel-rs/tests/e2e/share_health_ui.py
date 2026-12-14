@@ -81,6 +81,15 @@ def wait_for(*words, t=60):
     return False
 
 
+def wait_for_gone(word, t=60):
+    end = time.time() + t
+    while time.time() < end:
+        pump(0.5)
+        if word not in text():
+            return True
+    return False
+
+
 def clock():
     # the header's clock (HH:MM:SS in the top rows): the screen is drawn again when it changes
     m = re.search(r"\b\d\d:\d\d:\d\d\b", "\n".join(screen.display[:3]))
@@ -102,14 +111,14 @@ try:
     key("7", 3)
     for _ in range(12):  # v steps through Storage's tabs: ... Network disks, Shares
         key("v", 1.0)
-    check("Storage › Shares: the mount answers", wait_for("Shares:", M, "mounted, answering", t=60))
+    check("Storage › Shares: the mount answers", wait_for("Shares:", M, "answering", t=60) and "NOT ANSWERING" not in text())
     check("  its keys: M reconnects, R checks again", "reconnect a mount" in text() and "check again" in text())
 
     sh("systemctl stop nfs-server")
     key("R", 1)
-    check("the server stops, R checks again: NOT ANSWERING, server down", wait_for("NOT ANSWERING (server down)", t=60))
+    check("the server stops, R checks again: NOT ANSWERING, server down", wait_for("NOT ANSWERING, server down", t=60))
     check("  the title counts it", "1 not answering" in text())
-    check("  a warning row says what to do", "M reconnects it" in text())
+    check("  a warning row says what to do", "server down: M reconnects it" in text())
 
     # M on the mount's row: the reconnect's preview (answered Esc: nothing changes)
     key("/", 0.4)
@@ -136,7 +145,7 @@ try:
     for _ in range(12):
         key("v", 0.5)
     key("R", 1)
-    check("the server is back, R: the mount answers again", wait_for("mounted, answering", t=120))
+    check("the server is back, R: the mount answers again", wait_for("answering", t=120) and wait_for_gone("NOT ANSWERING", t=120))
 finally:
     sh("systemctl start nfs-server")
     os.kill(pid, 9)
