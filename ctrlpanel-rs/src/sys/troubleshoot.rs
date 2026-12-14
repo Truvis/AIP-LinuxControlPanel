@@ -386,7 +386,9 @@ pub fn pressure(ctx: &Ctx) -> (Vec<Finding>, Option<UseRow>) {
     let r = |k: &str| ctx.root.read_string(&format!("/proc/pressure/{k}")).as_deref().and_then(parse_psi);
     let (Some(mem), Some(io)) = (r("memory"), r("io")) else {
         let why = "Pressure stall information (PSI) says how much time tasks wait for CPU, memory and I/O; this kernel has it off. On RHEL 8 and later it is built in but off by default: the psi=1 kernel parameter (Startup › Boot) turns it on at a cost Red Hat puts under 1%.";
-        return (vec![f(Sev::Info, "Kernel", "no /proc/pressure: PSI is off", why, goto::KERNEL)], None);
+        // the grid keeps its Pressure row, saying why there is nothing in it
+        let row = UseRow { resource: "Pressure", utilization: ("-".into(), None), saturation: ("off in this kernel (psi=1 turns it on)".into(), None), errors: ("-".into(), None) };
+        return (vec![f(Sev::Info, "Kernel", "no /proc/pressure: PSI is off", why, goto::KERNEL)], Some(row));
     };
     let cpu = r("cpu");
     let mut v = Vec::new();
@@ -1043,7 +1045,9 @@ mod tests {
         // no PSI: an Info finding that says how to turn it on
         std::fs::remove_dir_all(dir.join("proc/pressure")).unwrap();
         let (none, row) = pressure(&ctx);
-        assert!(row.is_none() && none[0].what.contains("PSI is off") && none[0].why.contains("psi=1"));
+        assert!(none[0].what.contains("PSI is off") && none[0].why.contains("psi=1"));
+        // and the grid's Pressure row says so rather than going missing (RHEL 9's kernels)
+        assert!(row.is_some_and(|r| r.resource == "Pressure" && r.saturation.0.contains("psi=1") && r.saturation.1.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
