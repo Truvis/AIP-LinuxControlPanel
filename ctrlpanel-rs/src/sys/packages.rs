@@ -233,7 +233,13 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
             Ok(ups)
         }
         Family::Rhel => {
-            let o = run_timeout(&["dnf", "-q", "check-update"], std::time::Duration::from_secs(180));
+            let mut o = run_timeout(&["dnf", "-q", "check-update"], std::time::Duration::from_secs(180));
+            // one repository whose metadata can't be downloaded stops dnf 4 altogether
+            // (skip_if_unavailable is off on EL 8 and later): the rest are listed without it
+            let skip = o.code != 0 && o.code != 100 && !unavailable_repos(&format!("{}\n{}", o.err, o.out)).is_empty();
+            if skip {
+                o = run_timeout(&["dnf", SKIP_UNAVAILABLE, "-q", "check-update"], std::time::Duration::from_secs(180));
+            }
             // exit 100 means "updates available"
             if o.code != 0 && o.code != 100 {
                 return Err(o.reason());
@@ -242,7 +248,8 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
             // what is left before the last two hyphens.
             // package name -> the advisories that fix it
             let mut sec: HashMap<String, Vec<String>> = HashMap::new();
-            for (adv, p) in dnf_advisories(&run(&["dnf", "-q", "updateinfo", "list", "--security"]).out) {
+            let info: &[&str] = if skip { &["dnf", SKIP_UNAVAILABLE, "-q", "updateinfo", "list", "--security"] } else { &["dnf", "-q", "updateinfo", "list", "--security"] };
+            for (adv, p) in dnf_advisories(&run(info).out) {
                 let v = sec.entry(p.rsplitn(3, '-').last().unwrap_or(&p).to_string()).or_default();
                 if !v.contains(&adv) {
                     v.push(adv);
@@ -252,7 +259,7 @@ pub fn updates(f: Family) -> Result<Vec<Update>, String> {
                 .lines()
                 // One "name.arch version repository" line per update; continuation lines start with a space,
                 // and the Obsoleting section and the metadata note aren't updates.
-                .filter(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with("Obsoleting") && !l.starts_with("Last metadata"))
+                .filter(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with("Obsoleting") && !l.starts_with("Last metadata") && !l.starts_with("Ignoring repositories"))
                 .filter_map(|l| {
                     let f: Vec<&str> = l.split_whitespace().collect();
                     (f.len() >= 3).then(|| {
@@ -442,6 +449,92 @@ pub fn repair_plan() -> crate::engine::Plan {
         .note("dpkg --configure -a finishes configuring the packages that were unpacked; apt-get -f install then fixes broken dependencies. Neither can be rolled back")
 }
 
+/// What `apt-get update` said: how many sources refreshed (Hit, Get) and the ones that didn't,
+/// each with why, from its Err lines and the W:/E: lines that name the same place.
+#[derive(Debug, Default, PartialEq)]
+pub struct AptRefresh {
+    pub refreshed: usize,
+    pub failed: Vec<(String, String)>,
+}
+
+pub fn parse_apt_update(out: &str) -> AptRefresh {
+    let lines: Vec<&str> = out.lines().collect();
+    // "Hit:1 https://deb.debian.org/debian bookworm InRelease": a source is its URL and suite
+    let entry = |l: &str| -> Option<(String, String)> {
+        let (tag, rest) = l.split_once(':')?;
+        if !matches!(tag, "Hit" | "Get" | "Ign" | "Err") {
+            return None;
+        }
+        let w: Vec<&str> = rest.trim_start_matches(|c: char| c.is_ascii_digit()).split_whitespace().take(2).collect();
+        (w.len() == 2).then(|| (tag.to_string(), w.join(" ")))
+    };
+    let mut ok: Vec<String> = Vec::new();
+    let mut err: Vec<(String, Option<String>)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        match entry(l) {
+            Some((t, src)) if t == "Hit" || t == "Get" => ok.push(src),
+            // the line under Err says why, indented
+            Some((t, src)) if t == "Err" && !err.iter().any(|(e, _)| *e == src) => err.push((src, lines.get(i + 1).filter(|n| n.starts_with(' ')).map(|n| n.trim().to_string()))),
+            _ => {}
+        }
+    }
+    let failed: Vec<(String, String)> = err
+        .iter()
+        .map(|(src, under)| {
+            let (url, suite) = src.split_once(' ').unwrap_or((src.as_str(), ""));
+            let fetch = format!("{url}/dists/{suite}/");
+            // apt's own W:/E: line about this source, when there is one
+            let said = lines.iter().find(|x| (x.starts_with("E: ") || x.starts_with("W: ")) && (x.contains(src.as_str()) || x.contains(&fetch))).map(|x| &x[3..]);
+            let first = |t: &str| t.split("  ").next().unwrap_or(t).trim().to_string();
+            let why = match said {
+                Some(t) if t.contains("NO_PUBKEY") => format!("its signing key isn't here: NO_PUBKEY {}", t.split("NO_PUBKEY").nth(1).unwrap_or("").split_whitespace().next().unwrap_or("")),
+                Some(t) if t.contains("EXPKEYSIG") || t.contains("expired") => "its signing key has expired".into(),
+                Some(t) if t.contains("is not signed") => "it isn't signed with a key apt trusts".into(),
+                Some(t) if t.contains("does not have a Release file") => "that release isn't there".into(),
+                Some(t) if t.starts_with("Failed to fetch") => t.split("  ").nth(1).map(|r| r.trim().to_string()).unwrap_or_else(|| first(t)),
+                _ => under.as_deref().map(first).unwrap_or_else(|| "it couldn't be fetched".into()),
+            };
+            (sanitize(src), sanitize(&why))
+        })
+        .collect();
+    let refreshed = ok.iter().filter(|s| !err.iter().any(|(e, _)| e == *s)).collect::<std::collections::BTreeSet<_>>().len();
+    AptRefresh { refreshed, failed }
+}
+
+/// dnf's and yum's option that leaves out a repository whose metadata can't be downloaded,
+/// rather than stopping (dnf.conf(5) skip_if_unavailable), for one run.
+pub const SKIP_UNAVAILABLE: &str = "--setopt=skip_if_unavailable=True";
+
+/// The repositories dnf or yum couldn't download metadata for: "Failed to download metadata
+/// for repo 'NAME'" (dnf 4), "Failed to download metadata (...) for repository \"NAME\""
+/// (dnf5), "Cannot retrieve repository metadata (repomd.xml) for repository: NAME" (yum).
+pub fn unavailable_repos(out: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in out.lines() {
+        let name = if let Some(r) = l.split("for repo '").nth(1) {
+            r.split('\'').next()
+        } else if let Some(r) = l.split("for repository \"").nth(1) {
+            r.split('"').next()
+        } else if let Some(r) = l.split("for repository: ").nth(1) {
+            r.split_whitespace().next().map(|x| x.trim_end_matches('.'))
+        } else if let Some(r) = l.strip_prefix("Errors during downloading metadata for repository '") {
+            r.split('\'').next()
+        } else if let Some((name, _)) = l.split_once("???% |") {
+            // dnf5's progress line for a repository it couldn't load (where skip_if_unavailable is
+            // on, Fedora's default, it goes on without it): " broken   ???% |   0.0   B/s | ..."
+            Some(name.trim())
+        } else {
+            None
+        };
+        if let Some(n) = name.map(sanitize).filter(|n| !n.is_empty())
+            && !v.contains(&n)
+        {
+            v.push(n);
+        }
+    }
+    v
+}
+
 /// The plan for an upgrade, without a preview: its steps and the standing notes. `n` is how many
 /// updates are pending, if known.
 pub fn upgrade_plan(f: Family, kind: Kind, n: Option<usize>) -> Result<crate::engine::Plan, String> {
@@ -521,13 +614,28 @@ pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::en
             if root && refresh {
                 wait_for_apt(std::time::Duration::from_secs(300))?;
                 let r = run_timeout(&["apt-get", "update"], std::time::Duration::from_secs(600));
-                if !r.ok() {
-                    let all = format!("{}\n{}", r.err, r.out);
-                    let why = all.lines().find(|l| l.starts_with("E: ")).map(sanitize).unwrap_or_else(|| r.reason());
+                let all = format!("{}\n{}", r.out, r.err);
+                let u = parse_apt_update(&all);
+                // apt-get update exits 0 when no source could be fetched at all ("Some index
+                // files failed to download. They have been ignored"), and 100 when one source
+                // is unsigned or has no such release, however many others refreshed
+                if u.refreshed == 0 && (!u.failed.is_empty() || !r.ok()) {
+                    let why = u.failed.first().map(|(src, why)| format!("{src}: {why}")).or_else(|| all.lines().find(|l| l.starts_with("E: ")).map(sanitize)).unwrap_or_else(|| r.reason());
                     return Err(match failure_hint(&all) {
-                        Some(h) => format!("refreshing the package lists failed: {why} ({h})"),
-                        None => format!("refreshing the package lists failed: {why}"),
+                        Some(h) => format!("no package list could be refreshed ({why}); without them nothing can be said about what is out of date ({h})"),
+                        None => format!("no package list could be refreshed ({why}); without them nothing can be said about what is out of date: check the network and any proxy (Network), and the sources (Packages > Sources)"),
                     });
+                }
+                if !u.failed.is_empty() {
+                    // the lists that did refresh are what the upgrade uses: refreshing again in the
+                    // plan would stop it on the same source (apt-get update exits 100)
+                    p.steps.retain(|s| !matches!(s, crate::engine::Step::Run { argv, .. } if argv.len() == 2 && argv[0] == "apt-get" && argv[1] == "update"));
+                    p.notes.insert(0, format!(
+                        "{} of the package sources didn't refresh, so nothing from {} is upgraded now: {}. Packages > Sources turns a source off; a missing key is added from its vendor",
+                        u.failed.len(),
+                        if u.failed.len() == 1 { "it" } else { "them" },
+                        u.failed.iter().map(|(src, why)| format!("{src} ({why})")).collect::<Vec<_>>().join("; ")
+                    ));
                 }
             }
             // security only: unattended-upgrade picks them; count what the security pocket offers
@@ -575,12 +683,43 @@ pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::en
                 argv.push("--refresh");
             }
             argv.extend(cmd);
-            let o = run_timeout(&argv, std::time::Duration::from_secs(600));
-            let t = parse_dnf_summary(&format!("{}\n{}", o.out, o.err));
+            let mut o = run_timeout(&argv, std::time::Duration::from_secs(600));
+            let mut t = parse_dnf_summary(&format!("{}\n{}", o.out, o.err));
+            // a repository whose metadata can't be downloaded stops dnf altogether
+            // (skip_if_unavailable is off by default on EL 8 and later and on Fedora): asked again
+            // with it on for this run, the rest upgrade and the preview names what was left out
+            let mut left_out: Vec<String> = Vec::new();
+            if t.is_empty() {
+                let all = format!("{}\n{}", o.err, o.out);
+                let bad = unavailable_repos(&all);
+                if !bad.is_empty() {
+                    let mut again = argv.clone();
+                    again.insert(1, SKIP_UNAVAILABLE);
+                    let o2 = run_timeout(&again, std::time::Duration::from_secs(600));
+                    let all2 = format!("{}\n{}", o2.err, o2.out);
+                    let t2 = parse_dnf_summary(&all2);
+                    if !t2.is_empty() || all2.contains("Nothing to do") || all2.contains("No packages marked for update") {
+                        (o, t, left_out) = (o2, t2, bad);
+                        for st in p.steps.iter_mut() {
+                            if let crate::engine::Step::Run { argv, .. } = st
+                                && matches!(argv.first().map(String::as_str), Some("dnf" | "yum"))
+                            {
+                                argv.insert(1, SKIP_UNAVAILABLE.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            // dnf5 with skip_if_unavailable on (Fedora's default) leaves them out by itself
+            let forced = !left_out.is_empty();
+            if left_out.is_empty() {
+                left_out = unavailable_repos(&format!("{}\n{}", o.err, o.out));
+            }
+            let skipped = if left_out.is_empty() { String::new() } else { format!(" (left out, their metadata couldn't be downloaded: {})", left_out.join(", ")) };
             if t.is_empty() {
                 let all = format!("{}\n{}", o.err, o.out);
                 if all.contains("Nothing to do") || all.contains("No packages marked for update") {
-                    return Err("everything is up to date".into());
+                    return Err(format!("everything is up to date{skipped}"));
                 }
                 let why = all.lines().find(|l| l.starts_with("Error: ") || l.starts_with("error: ") || l.contains("Cannot find a valid baseurl") || l.starts_with("Could not retrieve mirrorlist")).map(sanitize).unwrap_or_else(|| o.reason());
                 return Err(match failure_hint(&all) {
@@ -590,6 +729,9 @@ pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::en
             }
             let n: usize = t.iter().filter(|(k, _)| matches!(k.as_str(), "upgrade" | "install" | "downgrade" | "reinstall")).map(|(_, n)| n).sum();
             p.title = format!("{} ({n} packages)", p.title);
+            if !left_out.is_empty() {
+                p.notes.insert(0, format!("{} repositor{} couldn't be reached and {} left out of this upgrade{}: {}. Packages > Sources turns a repository off", left_out.len(), if left_out.len() == 1 { "y" } else { "ies" }, if left_out.len() == 1 { "is" } else { "are" }, if forced { format!(" ({SKIP_UNAVAILABLE})") } else { String::new() }, left_out.join(", ")));
+            }
             let at = p.notes.len().saturating_sub(2);
             p.notes.insert(at, format!("{} will {}", rpm, t.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")));
             if let Some(r) = t.iter().find(|(k, _)| k == "remove" || k == "downgrade") {
@@ -871,6 +1013,39 @@ pub fn recent_changes(f: Family, n: usize) -> Vec<Change> {
 
 #[cfg(test)]
 mod tests {
+    /// The repositories dnf couldn't reach (AlmaLinux 9's dnf 4, Fedora's dnf5, EL 7's yum).
+    #[test]
+    fn unavailable_repositories() {
+        let dnf4 = "Errors during downloading metadata for repository 'broken':\n  - Curl error (6): Couldn't resolve host name\nError: Failed to download metadata for repo 'broken': Cannot download repomd.xml: Cannot download repodata/repomd.xml: All mirrors were tried\n";
+        assert_eq!(unavailable_repos(dnf4), ["broken"]);
+        assert_eq!(unavailable_repos("Failed to download metadata (repomd.xml) for repository \"vendor-x\"\n"), ["vendor-x"]);
+        assert_eq!(unavailable_repos("One of the configured repositories failed (Unknown),\nCannot retrieve repository metadata (repomd.xml) for repository: epel. Please verify its path and try again\n"), ["epel"]);
+        assert!(unavailable_repos("Last metadata expiration check: 0:01:02 ago.\nNothing to do.\n").is_empty());
+        // dnf5 (Fedora 44, skip_if_unavailable on): only its progress line names it
+        let dnf5 = "Updating and loading repositories:\n>>> Curl error (56): Failure when receiving data from the peer for https://repo.example.invalid/f44/repodata/repomd.xml\n>>> Usable URL not found\n broken                                 ???% |   0.0   B/s |   0.0   B |  00m00s\n Fedora 44 - x86_64 - Updates           100% |   7.9 MiB/s |  13.6 MiB |  00m02s\nRepositories loaded.\n";
+        assert_eq!(unavailable_repos(dnf5), ["broken"]);
+    }
+
+    /// apt-get update's own words (apt 2.6, Debian 12): one source unsigned, one release
+    /// missing, one host unreachable, and none reachable at all.
+    #[test]
+    fn apt_update_sources() {
+        let unsigned = "Hit:1 https://deb.debian.org/debian bookworm InRelease\nHit:2 https://deb.debian.org/debian bookworm-updates InRelease\nHit:3 https://deb.debian.org/debian-security bookworm-security InRelease\nGet:4 https://download.docker.com/linux/debian bookworm InRelease [46.6 kB]\nErr:4 https://download.docker.com/linux/debian bookworm InRelease\n  The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 7EA0A9C3F273FCD8\nReading package lists...\nW: GPG error: https://download.docker.com/linux/debian bookworm InRelease: The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 7EA0A9C3F273FCD8\nE: The repository 'https://download.docker.com/linux/debian bookworm InRelease' is not signed.\n";
+        assert_eq!(parse_apt_update(unsigned), AptRefresh { refreshed: 3, failed: vec![("https://download.docker.com/linux/debian bookworm".into(), "its signing key isn't here: NO_PUBKEY 7EA0A9C3F273FCD8".into())] });
+        let missing = "Ign:1 https://deb.debian.org/debian bookworm-nonexistent InRelease\nHit:2 https://deb.debian.org/debian bookworm InRelease\nHit:3 https://deb.debian.org/debian bookworm-updates InRelease\nHit:4 https://deb.debian.org/debian-security bookworm-security InRelease\nErr:5 https://deb.debian.org/debian bookworm-nonexistent Release\n  404  Not Found [IP: 192.0.2.10 443]\nReading package lists...\nE: The repository 'https://deb.debian.org/debian bookworm-nonexistent Release' does not have a Release file.\n";
+        assert_eq!(parse_apt_update(missing), AptRefresh { refreshed: 3, failed: vec![("https://deb.debian.org/debian bookworm-nonexistent".into(), "that release isn't there".into())] });
+        let unreachable = "Ign:1 https://repo.example.invalid/debian bookworm InRelease\nHit:2 https://deb.debian.org/debian bookworm InRelease\nErr:1 https://repo.example.invalid/debian bookworm InRelease\n  Invalid response from proxy: HTTP/1.1 502 Bad Gateway  Content-Type: text/plain  Connection: close     [IP: 192.0.2.10 3128]\nReading package lists...\nW: Failed to fetch https://repo.example.invalid/debian/dists/bookworm/InRelease  Invalid response from proxy: HTTP/1.1 502 Bad Gateway  Content-Type: text/plain\nW: Some index files failed to download. They have been ignored, or old ones used instead.\n";
+        assert_eq!(parse_apt_update(unreachable), AptRefresh { refreshed: 1, failed: vec![("https://repo.example.invalid/debian bookworm".into(), "Invalid response from proxy: HTTP/1.1 502 Bad Gateway".into())] });
+        // nothing reachable: apt-get update still exits 0
+        let none = "Ign:1 https://deb.debian.org/debian bookworm InRelease\nErr:1 https://deb.debian.org/debian bookworm InRelease\n  Could not connect to 192.0.2.10:3128 (192.0.2.10). - connect (111: Connection refused)\nErr:2 https://deb.debian.org/debian bookworm-updates InRelease\n  Unable to connect to 192.0.2.10:3128:\nReading package lists...\nW: Failed to fetch https://deb.debian.org/debian/dists/bookworm/InRelease  Could not connect to 192.0.2.10:3128 (192.0.2.10). - connect (111: Connection refused)\nW: Failed to fetch https://deb.debian.org/debian/dists/bookworm-updates/InRelease  Unable to connect to 192.0.2.10:3128:\nW: Some index files failed to download. They have been ignored, or old ones used instead.\n";
+        let r = parse_apt_update(none);
+        assert_eq!(r.refreshed, 0);
+        assert_eq!(r.failed[0].1, "Could not connect to 192.0.2.10:3128 (192.0.2.10). - connect (111: Connection refused)");
+        assert_eq!(r.failed.len(), 2);
+        // all well
+        assert_eq!(parse_apt_update("Hit:1 https://deb.debian.org/debian bookworm InRelease\nGet:2 https://deb.debian.org/debian-security bookworm-security InRelease [48.0 kB]\nReading package lists...\n"), AptRefresh { refreshed: 2, failed: vec![] });
+    }
+
     use super::*;
 
     fn fx(n: &str) -> String {
