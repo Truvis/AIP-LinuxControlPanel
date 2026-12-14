@@ -108,7 +108,7 @@ impl Meters {
         self.net_prev = Some(nets);
         // sensors are slower to read: every fifth second
         if self.n.is_multiple_of(5) {
-            self.temp = hw::temps(&crate::fsys::Root::default()).into_iter().max_by(|a, b| a.celsius.total_cmp(&b.celsius)).map(|t| (t.label.clone(), t.celsius, t.level()));
+            self.temp = hw::temps_now().into_iter().max_by(|a, b| a.celsius.total_cmp(&b.celsius)).map(|t| (t.label.clone(), t.celsius, t.level()));
         }
         self.n += 1;
         self.at = Some(now);

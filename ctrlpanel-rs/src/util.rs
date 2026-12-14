@@ -293,6 +293,13 @@ pub fn read_trim(path: &str) -> String {
 /// which sudo can't strip), /run/host/container-manager and /run/systemd/container, the
 /// WSL kernel release, OpenVZ's /proc/vz, and the files Docker and Podman leave in the image.
 pub fn container_kind() -> Option<String> {
+    // asked once: it can't change while the panel runs, and Ctx::system() (built by many
+    // periodic loaders) asks every time
+    static KIND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    KIND.get_or_init(container_kind_now).clone()
+}
+
+fn container_kind_now() -> Option<String> {
     // Exit code 127 means systemd-detect-virt isn't installed (minimal images, Alpine), in which
     // case its answer is ignored and the markers are read directly.
     let c = run(&["systemd-detect-virt", "--container"]);
@@ -343,6 +350,11 @@ fn container_from(detect: Option<(i32, &str)>, var: Option<&str>, read: &dyn Fn(
 /// Shown on the dashboard, and used by checks that don't apply in containers (kernel
 /// parameters a container can't change, boot settings it doesn't have).
 pub fn virt() -> String {
+    static VIRT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VIRT.get_or_init(virt_now).clone()
+}
+
+fn virt_now() -> String {
     let v = run(&["systemd-detect-virt"]);
     if v.code == 127 {
         return container_kind().unwrap_or_default();

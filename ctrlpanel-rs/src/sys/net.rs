@@ -243,8 +243,19 @@ pub struct Listener {
 /// Listening sockets (or, with false, all the others: connected and closing ones) with the
 /// process holding each, sorted by port.
 pub fn sockets(listening_only: bool) -> Vec<Listener> {
+    sockets_from(&proc::socket_owners(), proc::sockets(), listening_only)
+}
+
+/// The listening sockets and the connections, from one walk of every process's descriptors
+/// (the costly part of [`sockets`]: it reads every fd's link).
+pub fn sockets_both() -> (Vec<Listener>, Vec<Listener>) {
     let owners = proc::socket_owners();
-    let mut v: Vec<Listener> = proc::sockets()
+    let all = proc::sockets();
+    (sockets_from(&owners, all.clone(), true), sockets_from(&owners, all, false))
+}
+
+fn sockets_from(owners: &std::collections::HashMap<u64, String>, all: Vec<proc::Sock>, listening_only: bool) -> Vec<Listener> {
+    let mut v: Vec<Listener> = all
         .into_iter()
         // For UDP, an unconnected socket (UNCONN) is the listening kind.
         .filter(|s| if listening_only { s.state == "LISTEN" || s.state == "UNCONN" } else { s.state != "LISTEN" && s.state != "UNCONN" })
