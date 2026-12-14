@@ -73,7 +73,8 @@ def check(desc, ok, detail=""):
 
 pump(4)
 key("+", 3)
-check("Tuning opens", wait_for("Tuning", "Settings", t=30))
+# the section's name shows before its rows: wait for the table (a slow guest reads every setting first)
+check("Tuning opens, its settings read", wait_for("Tuning", "Common kernel settings", " of ", t=90))
 problems = []
 for i, r in enumerate(rows):
     print(f"     {i + 1}/{len(rows)} {r['id']} = {r['value']}", flush=True)
@@ -84,6 +85,15 @@ for i, r in enumerate(rows):
     key("\r", 1.0)
     key("\r", 1.5)                   # the form
     got = wait_for("now " + r["value"], t=10)
+    if not got:
+        # once more, after closing whatever opened (a filter typed before the rows were there)
+        for _ in range(3):
+            key("\x1b", 0.6)
+        key("/", 0.4)
+        key(r["id"] if "." in r["id"] else r["name"], 0.5)
+        key("\r", 1.5)
+        key("\r", 2)
+        got = wait_for("now " + r["value"], t=15)
     t = text()
     # the value is a choice (a pill, or the drop-down's box shows it)
     offered = any(f"  {r['value']}  " in l or f" {r['value']} " in l for l in t.splitlines() if "now " not in l)
