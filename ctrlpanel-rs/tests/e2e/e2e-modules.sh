@@ -33,13 +33,15 @@ $CP modules tree wireguard > $O/tree-wg.txt 2>&1
 # between kernels: 6.1's libchacha20poly1305 and libcurve25519_generic are gone by 6.19)
 deps() { modinfo -F depends "$1" 2>/dev/null | tr ',' '\n' | tr '-' '_' | grep . | LC_ALL=C sort -u | paste -sd' ' -; }
 WG=$(deps wireguard)
-check "wireguard requires what modinfo says ($WG)" sh -c "[ -n '$WG' ] && for d in $WG; do grep -Eq \"^(├─|└─) \$d( |\$)\" $O/tree-wg.txt || exit 1; done"
+# the requires section only (used by follows it), each line indented two columns
+sed -n '/^requires:/,/^used by:/p' $O/tree-wg.txt > $O/tree-wg-req.txt
+check "wireguard requires what modinfo says ($WG)" sh -c "[ -n '$WG' ] && for d in $WG; do grep -Eq \"^  (├─|└─) \$d( |\$)\" $O/tree-wg-req.txt || exit 1; done"
 # the first direct dependency that has its own (the ones before it have none, so it is
 # expanded here): they show one level down
 SUB=$(for d in $WG; do [ -n "$(deps $d)" ] && { echo "$d $(deps $d)"; break; }; done)
 if [ -n "$SUB" ]; then
     set -- $SUB; parent=$1; shift
-    check "  and $parent's own ($*), one level down" sh -c "for d in $*; do grep -Eq \"^(│  |   )(├─|└─) \$d( |\$)\" $O/tree-wg.txt || exit 1; done"
+    check "  and $parent's own ($*), one level down" sh -c "for d in $*; do grep -Eq \"^  (│  |   )(├─|└─) \$d( |\$)\" $O/tree-wg-req.txt || exit 1; done"
 else
     echo "  skip  none of wireguard's dependencies has its own in this kernel"
 fi
@@ -47,7 +49,7 @@ fi
 walk() { for d in $(deps "$1"); do case " $SEEN " in *" $d "*) echo "$d" ;; *) SEEN="$SEEN $d"; walk "$d" ;; esac; done; }
 TWICE=$(SEEN=; walk wireguard | head -n1)
 if [ -n "$TWICE" ]; then
-    check "a dependency met twice ($TWICE) is listed again, not expanded" grep -Eq "[├└]─ $TWICE( .*)?  \(shown above\)\$" $O/tree-wg.txt
+    check "a dependency met twice ($TWICE) is listed again, not expanded" grep -Eq "[├└]─ $TWICE( .*)?  \(shown above\)\$" $O/tree-wg-req.txt
 else
     echo "  skip  no module is reached twice in this kernel's wireguard tree"
 fi

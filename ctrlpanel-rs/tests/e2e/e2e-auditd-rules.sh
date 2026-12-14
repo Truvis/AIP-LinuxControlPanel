@@ -19,7 +19,7 @@ C=$D/50-ctrlpanel-custom.rules
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "  ok    $1"; }
 bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
-check() { if eval "$1"; then ok "$2"; else bad "$2"; fi; }
+check() { if eval "$1"; then ok "$2"; else bad "$2"; return 1; fi; }
 . /etc/os-release
 echo "$PRETTY_NAME, $(uname -m), kernel $(uname -r), $(auditctl -v 2>/dev/null || echo 'no auditctl')"
 
@@ -39,6 +39,25 @@ recent() { ausearch -k "$1" --start $2 -i 2>/dev/null | grep -c "^type=SYSCALL\|
 since() { date '+%x %T'; }
 # loaded: auditctl -l writes a watch without an ABI as "-w PATH -p wa -k KEY"
 loaded() { auditctl -l | grep -qE "(key=|-k )$1( |$)"; }
+# a trigger's records since $2: looked for again after 3 s if none yet (auditd writes the log
+# behind the kernel, later in a busy guest), said so when only the second look finds them
+seen() {
+    n=$(recent "$1" "$2")
+    if [ "$n" -eq 0 ]; then
+        sleep 3; n=$(recent "$1" "$2")
+        [ "$n" -gt 0 ] && echo "        $1: recorded, but only seen after 3 s more"
+    fi
+    echo "$n" > /tmp/seen.n
+}
+# why a trigger wasn't recorded: events the kernel dropped, the key's rules as loaded, and the
+# inode each path= or -w names now (a path rule binds to the inode it found when it loaded)
+why() {
+    auditctl -s | grep -E '^(lost|backlog|backlog_limit) ' | tr '\n' ' ' | sed 's/^/        kernel: /'; echo
+    auditctl -l | grep -E "(key=|-k )$1( |$)" | head -4 | sed 's/^/        rule: /'
+    for p in $(auditctl -l | grep -E "(key=|-k )$1( |$)" | grep -oE '(path=|-w )[^ ]+' | sed 's/^path=//; s/^-w //' | sort -u | head -4); do
+        stat -c "        now: %n inode %i on %m" "$p" 2>/dev/null || echo "        now: $p is gone"
+    done
+}
 
 echo "the default file"
 mkdir -p /srv/ctrlpanel-lab && echo x >/srv/ctrlpanel-lab/watched.conf
@@ -46,7 +65,8 @@ mkdir -p /srv/ctrlpanel-lab && echo x >/srv/ctrlpanel-lab/watched.conf
 check "[ -f $C ] && grep -q 'ctrlpanel controls auditd watch' $C && grep -q 'key=lab_watch' $C" "watch: written to $C with its comment"
 check "loaded lab_watch" "  and loaded"
 t=$(since); sleep 1; echo y >>/srv/ctrlpanel-lab/watched.conf; sleep 1
-check "[ \$(recent lab_watch \"$t\") -gt 0 ]" "  a write is recorded under its key"
+seen lab_watch "$t"
+check "[ \$(cat /tmp/seen.n) -gt 0 ]" "  a write is recorded under its key" || why lab_watch
 "$CP" controls auditd watch /srv/ctrlpanel-lab wa lab_dir --yes >/dev/null 2>&1
 check "grep -q 'dir=/srv/ctrlpanel-lab .*key=lab_dir' $C" "a folder: watched with dir= (everything under it)"
 t=$(since); sleep 1; touch /srv/ctrlpanel-lab/new-file; sleep 1
@@ -105,7 +125,8 @@ for s in "${sets[@]}"; do
         trigger_in "$s" "$k" >/dev/null 2>&1
         if [ $? -eq 2 ]; then skipped="$skipped $k"; continue; fi
         sleep 1
-        check "[ \$(recent $k \"$t\") -gt 0 ]" "  $k: its trigger is recorded"
+        seen "$k" "$t"
+        check "[ \$(cat /tmp/seen.n) -gt 0 ]" "  $k: its trigger is recorded" || why "$k"
     done
     [ -n "$skipped" ] && echo "        no harmless trigger here for:$skipped"
     "$CP" controls auditd remove "$s" --yes >/dev/null 2>&1

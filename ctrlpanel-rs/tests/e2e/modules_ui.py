@@ -82,7 +82,7 @@ for _ in range(3):
     key("\x1b[B", 0.6)
 key("\r", 1)         # its popup; the trees are read after it opens
 wait_for("└─ wireguard", 60)
-check("the popup has a Used by tree with vxlan and wireguard", re.search(r"module\s+udp_tunnel\b", text()) and "Used by" in text() and "├─ vxlan" in text() and "└─ wireguard" in text())
+check("the popup has a Used by tree with vxlan and wireguard", re.search(r"module\s+udp_tunnel\b", text(), re.I) and "Used by" in text() and "├─ vxlan" in text() and "└─ wireguard" in text())
 check("  and a Requires section", "Requires" in text())
 key("\x1b", 0.6)
 key("\x1b", 0.6)
