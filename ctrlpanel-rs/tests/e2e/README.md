@@ -110,56 +110,115 @@ PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed
   python3 tests/e2e/sweep_vm.py u2404:deb noble-server-cloudimg-amd64.img BINARY OUTDIR
 ```
 
+```bash
+PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed.iso CTRLPANEL_VM_PASSWORD=ctrlpanel \
+  CTRLPANEL_WORK_ISO=1 python3 tests/e2e/sweep_vm.py alma9:rpm AlmaLinux-9-GenericCloud.qcow2 BINARY OUTDIR \
+  kernel controls disks raid mac smart temps netdisk shares
+```
+
 - `compat.sh` starts each image with `sleep infinity` (no systemd, most tools missing), so every
   fallback path runs; `IMAGES="..."` picks other images.
 - `sweep.py` boots each distribution in a privileged Docker container whose PID 1 is
   `sweep-boot.sh`: it installs the packages the suites need (OpenSSH, cron, nginx, haproxy, ufw
-  or firewalld, sysstat, autofs, D-Bus...), moves itself into a cgroup2 directory of its own and
-  a cgroup namespace rooted there, then starts systemd. On a cgroup v1 host every container that
-  mounts cgroup2 sees the same root, and two systemds sharing it stop each other's units. Each
-  suite then runs as a transient service of that systemd (`systemd-run --wait --pipe`), as an
+  or firewalld, sysstat, autofs, D-Bus...), then the ones only some suites use, one at a time
+  where the distribution packages them (restic, borgmatic, rsnapshot, flatpak, ostree, zsh, fish;
+  rpm-build and createrepo_c), moves itself into a cgroup2 directory of its own and a cgroup
+  namespace rooted there, then starts systemd. On a cgroup v1 host every container that mounts
+  cgroup2 sees the same root, and two systemds sharing it stop each other's units. Each suite
+  then runs as a transient service of that systemd (`systemd-run --wait --pipe`), as an
   administrator's shell would: a process `docker exec` starts sits outside the container's
-  cgroups, where systemd 257's logind refuses it ("Protocol driver not attached"). The command
-  line matrix runs as root and as nobody too. Results go to `OUTDIR/results.json` and
-  `results.md`, each suite's output to `OUTDIR/NAME/SUITE.log`; run it again on the same OUTDIR to
-  resume (`FORCE=1` reruns finished distributions).
-- `sweep_vm.py` runs the suites that need a kernel of their own (disks and LVM, RAID, AppArmor or
-  SELinux, kernel modules, troubleshooting, the rootkit scan, temperatures, NBD and iSCSI, shares,
-  the controls) in a QEMU guest through `qemu_vm.py`: it prepares a guest from a cloud image once
-  (the packages, through the proxy, with apt pointed at https), then boots a fresh overlay per
-  group with the blank disks or ACPI tables the group needs. A guest whose kernel has no 9p (the
-  RHEL family) gets the work folder as a read-only CD (`CTRLPANEL_WORK_ISO=1`).
+  cgroups, where systemd 257's logind refuses it ("Protocol driver not attached"). The suites run
+  in `COMMON`'s order, then the family's own (`EXTRA`), then `e2e-upgrades.sh` last (`LAST`: it
+  installs every pending update, which `upgrades_ui.py` and `e2e-rpm.sh` read). A suite whose tool
+  the distribution doesn't package is skipped with the reason (`NEEDS`: restic, flatpak), so is a
+  pyte suite on Python before 3.8, and one that exits 0 saying there is nothing to test here.
+  `ARGS` gives a suite its arguments by family (`e2e-fwrules.sh` ufw or firewalld) and `PRE`/`POST`
+  what it needs set up (a firewall in charge for `e2e-fw-edit.sh`). The command line matrix runs
+  as root and as nobody too. Results go to `OUTDIR/results.json` and `results.md`, each suite's
+  output to `OUTDIR/NAME/SUITE.log`; run it again on the same OUTDIR to resume (`FORCE=1` reruns
+  finished distributions, `SUITES="a b"` only those).
+- `sweep_vm.py` runs the suites that need a kernel of their own (disks and LVM, RAID, btrfs,
+  AppArmor or SELinux, kernel modules, troubleshooting, the rootkit scan and its views and
+  footholds, temperatures, SMART, NBD and iSCSI, shares, the controls and auditd's rule sets) in a
+  QEMU guest through `qemu_vm.py`: it prepares a guest from a cloud image once (the packages,
+  through the proxy, with apt pointed at https), then boots a fresh overlay per group with the
+  blank disks or ACPI tables the group needs. A guest whose kernel has no 9p (the RHEL family)
+  gets the work folder as a read-only CD (`CTRLPANEL_WORK_ISO=1`), and no btrfs group (RHEL's
+  kernels have no btrfs). The kernel group reboots between the rootkit views and the footholds:
+  the kernel keeps the eBPF stand-in's `bpf_probe_write_user` warning, which the footholds'
+  clean-system scan rightly flags.
 
-### Results (2026-12-13)
+Not in the sweep, by design: the suites that test a tool rather than a distribution, which ran
+on each tool's own systems when written (the five network tools' `e2e-net.sh`, `e2e-net6.sh`,
+`e2e-routes.sh`, `e2e-bridges.sh`, `e2e-nat.sh`), and those that need a second machine or real
+servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its directory, the apps labs,
+`e2e-repos.sh`'s third-party mirrors).
+
+### Results (2026-12-14)
 
 `compat.sh --fuzz`: the 19 images in its list, each 300 of 300 command-line cases as root and as
 nobody, the fuzzer 6 of 6.
 
-`sweep.py`: 17735 checks, none failed. Each distribution ran the suites in `COMMON` (and the RPM
-or Arch ones) plus the command-line matrix as root and as nobody (counted as two suites):
+`sweep.py`: 20929 checks, none failed, the suites the fixes below touch run again on the final
+build. Each distribution ran `COMMON`, its family's suites and `e2e-upgrades.sh`, and the
+command-line matrix as root (300 cases) and as nobody (299), counted as two suites:
 
 | Distribution | systemd | Suites | Checks passed | Skipped |
 |---|---|---|---|---|
-| Debian 12 (bookworm) | systemd 252 | 15 | 1183 |  |
-| Debian 13 (trixie) | systemd 257 | 15 | 1183 |  |
-| Ubuntu 22.04.5 LTS | systemd 249 | 15 | 1183 |  |
-| Ubuntu 24.04.5 LTS | systemd 255 | 15 | 1183 |  |
-| Ubuntu 26.04.1 LTS | systemd 259 | 15 | 1182 |  |
-| AlmaLinux 8.10 (Cerulean Leopard) | systemd 239 | 17 | 1165 | e2e-interrupt.py (pyte needs Python 3.8) |
-| AlmaLinux 9.9 (Chartreuse Bobcat) | systemd 252 | 18 | 1192 |  |
-| AlmaLinux 10.3 (Mauve Lion) | systemd 257 | 18 | 1193 |  |
-| Rocky Linux 8.10 (Green Obsidian) | systemd 239 | 17 | 1165 | e2e-interrupt.py (pyte needs Python 3.8) |
-| CentOS Stream 9 | systemd 252 | 18 | 1182 |  |
-| CentOS Stream 10 (Coughlan) | systemd 257 | 18 | 1183 |  |
-| Fedora Linux 41 | systemd 256 | 18 | 1194 |  |
-| Fedora Linux 44 | systemd 259 | 18 | 1194 |  |
-| Amazon Linux 2023.12.20261204 | systemd 252 | 18 | 1185 |  |
-| Arch Linux | systemd 262 | 15 | 1168 | e2e-autofs.sh (autofs is only in the AUR) |
+| Debian 12 (bookworm) | systemd 252 | 25 | 1442 |  |
+| Debian 13 (trixie) | systemd 257 | 25 | 1443 |  |
+| Ubuntu 22.04.5 LTS | systemd 249 | 25 | 1442 |  |
+| Ubuntu 24.04.5 LTS | systemd 255 | 25 | 1443 |  |
+| Ubuntu 26.04.1 LTS | systemd 259 | 25 | 1444 |  |
+| AlmaLinux 8.10 (Cerulean Leopard) | systemd 239 | 23 | 1299 | e2e-backups.sh (restic isn't packaged here); e2e-interrupt.py (pyte needs Python 3.8); settings_ui.py (pyte needs Python 3.8); sshkeys_ui.py (pyte needs Python 3.8) |
+| AlmaLinux 9.9 (Chartreuse Bobcat) | systemd 252 | 26 | 1379 | e2e-backups.sh (restic isn't packaged here) |
+| AlmaLinux 10.3 (Mauve Lion) | systemd 257 | 26 | 1380 | e2e-backups.sh (restic isn't packaged here) |
+| Rocky Linux 8.10 (Green Obsidian) | systemd 239 | 23 | 1299 | e2e-backups.sh (restic isn't packaged here); e2e-interrupt.py (pyte needs Python 3.8); settings_ui.py (pyte needs Python 3.8); sshkeys_ui.py (pyte needs Python 3.8) |
+| CentOS Stream 9 | systemd 252 | 26 | 1369 | e2e-backups.sh (restic isn't packaged here) |
+| CentOS Stream 10 (Coughlan) | systemd 257 | 26 | 1370 | e2e-backups.sh (restic isn't packaged here) |
+| Fedora Linux 41 | systemd 256 | 27 | 1423 |  |
+| Fedora Linux 44 | systemd 259 | 27 | 1423 |  |
+| Amazon Linux 2023.12.20261204 | systemd 252 | 26 | 1378 | e2e-backups.sh (restic isn't packaged here) |
+| Arch Linux | systemd 262 | 24 | 1395 | e2e-autofs.sh (autofs is only in the AUR) |
 
-`sweep_vm.py`, Ubuntu 24.04 (kernel 6.8, systemd 255, AppArmor 4): disks 130 and the panel 18; RAID
-42 and 14; modules 43, 5 after the reboot; troubleshooting 19 and 6; rootkit scan 22; the security
-checks 22; temperatures 23 and 13; AppArmor 41 and 6 after the reboot; the Access control overview 9;
-network disks 42 before the reboot; shares 52.
+restic is in EPEL on the RHEL family, which the sweep leaves off (`e2e-backups.sh` ran on
+AlmaLinux 8 with EPEL when it was written); `upgrades_ui.py` runs on Debian and Ubuntu.
+
+What the sweep found, fixed with it:
+
+- **Ubuntu 26.04 keeps a package back even in a full upgrade.** Its apt 3.2.1 runs the 3.0 solver
+  by default (`APT::Solver "3.0"`), which won't remove a package installed by hand to upgrade
+  another, where the classic solver (`--solver internal`, still Debian 13's) does. The full
+  upgrade's preview said "(a hold or a conflict)"; it now dry-runs installing the kept-back
+  packages by name and names what that removes, which of those were installed by hand, and
+  `ctrlpanel pkg install NAME`.
+- **`pkg install` didn't say what apt removes.** `apt-get install -y` removes a package the new
+  one Breaks or Conflicts with without asking; the preview listed only what it installs. It now
+  says first what goes, and that a rollback doesn't bring it back.
+- **The RHEL family's security-update fix said "applied" while an update was left.** `dnf upgrade
+  --security` skips an update it can't install for a dependency problem and exits 0 (Amazon
+  Linux 2023 with ostree: ostree requires `/usr/bin/gpgv2`, which held gnupg2-minimal back). The
+  fix now checks afterwards and fails naming what dnf skipped; what it installed stays.
+- **The rootkit scan's kernel log reader** stopped at a record it couldn't parse; it now skips it.
+  (The kernel writes each record's header itself, so no program can make one unparsable; the
+  reader just doesn't depend on that.)
+- Test fixes: Arch's flatpak ships Flathub (adding it again is refused, as it should be); Debian
+  12's borgmatic package enables `borgmatic.timer` with no configuration (stor-backup-health
+  rightly flags it) and 1.7.7 reads only the sectioned configuration; `e2e-rootkit-views.sh`
+  compared `/dev/kmsg` records with dmesg's lines; `e2e-arch.sh` expected `pacman -Syu` where the
+  plan is the keyring, then `pacman -Su`; `e2e-autostart.py` used Python 3.7's `capture_output`
+  (the RHEL 8 family has 3.6); Amazon Linux 2023's image no longer ships vi; `e2e-rpm.sh` makes
+  its own pending security update when none is pending.
+
+`sweep_vm.py` (in progress; this section is filled in as each guest finishes):
+
+- Debian 12 (kernel 6.1, systemd 252, AppArmor): kernel modules 44, 5 after the reboot and the panel
+  9; troubleshooting 19 and 6; the rootkit scan 22 and 7; the security checks 22; btrfs 35 and 17;
+  the controls 31 (one skipped) and 47, auditd's rule sets 131; disks 130 and 18. The rootkit views
+  and footholds again on the final build, RAID, AppArmor, SMART, temperatures, network disks and
+  shares: running.
+- AlmaLinux 9 (SELinux), and Ubuntu 24.04's new groups (the rootkit views and footholds, btrfs,
+  auditd's rule sets): running.
 
 ## Apps › Activity against real servers
 

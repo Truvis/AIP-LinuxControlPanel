@@ -98,7 +98,17 @@ EOF
         grep -q "phased rollout.*lab-phase" /tmp/p.txt && ok "lab-phase is shown as deferred by phasing" || bad "phasing not shown: $(grep -i phas /tmp/p.txt)"
     fi
     "$CP" pkg upgrade full --dry-run >/tmp/f.txt 2>&1
-    grep -q "REMOVES 1 packages: lab-old" /tmp/f.txt && ok "the full upgrade's preview says it removes lab-old" || bad "full preview: $(grep -iE 'remov|Full' /tmp/f.txt | tr '\n' ' ')"
+    # apt's 3.0 solver (Ubuntu 26.04's default) won't remove lab-old, installed by hand, to
+    # upgrade lab-pkg, even in a dist-upgrade; the classic solver does
+    SOLVER3=0; apt-config dump APT::Solver | grep -qx 'APT::Solver "3.0";' && SOLVER3=1
+    if [ $SOLVER3 = 1 ]; then
+        grep -q "kept back even by a full upgrade: installing them removes lab-old, installed by hand, which apt's 3.0 solver won't remove" /tmp/f.txt && grep -q "ctrlpanel pkg install NAME" /tmp/f.txt &&
+            ok "the full upgrade's preview says apt's 3.0 solver keeps lab-pkg back for lab-old, and how to install it" || bad "full preview (3.0 solver): $(grep -iE 'kept|remov' /tmp/f.txt | tr '\n' ' ')"
+    else
+        grep -q "REMOVES 1 packages: lab-old" /tmp/f.txt && ok "the full upgrade's preview says it removes lab-old" || bad "full preview: $(grep -iE 'remov|Full' /tmp/f.txt | tr '\n' ' ')"
+    fi
+    "$CP" pkg install lab-pkg --dry-run >/tmp/i.txt 2>&1
+    grep -q "REMOVES 1 package(s) to make room (they conflict with it): lab-old" /tmp/i.txt && ok "installing lab-pkg by name: the preview says it removes lab-old" || bad "install preview: $(grep -iE 'remov|install' /tmp/i.txt | tr '\n' ' ')"
     grep -q "dist-upgrade" /tmp/f.txt && ok "a full upgrade is apt-get dist-upgrade" || bad "full: no dist-upgrade"
     apt-mark hold lab-conf >/dev/null
     "$CP" pkg upgrade --dry-run >/tmp/h.txt 2>&1
@@ -154,6 +164,10 @@ time.sleep(25)" &
 
     # the full upgrade
     "$CP" pkg upgrade full --yes >/tmp/d.txt 2>&1 && ok "full upgrade ran" || bad "full: $(grep -iE 'error|E:' /tmp/d.txt | head -3 | tr '\n' ' ')"
+    if [ $SOLVER3 = 1 ]; then
+        [ "$(apt_ver lab-pkg)" = 1.0 ] && [ -n "$(apt_ver lab-old)" ] && ok "apt's 3.0 solver kept lab-pkg back, as the preview said" || bad "3.0 solver: lab-pkg $(apt_ver lab-pkg), lab-old '$(apt_ver lab-old)'"
+        "$CP" pkg install lab-pkg --yes >/tmp/i2.txt 2>&1 && ok "installed by name, as the preview offered" || bad "pkg install lab-pkg: $(grep -iE 'error|E:' /tmp/i2.txt | head -3 | tr '\n' ' ')"
+    fi
     [ "$(apt_ver lab-pkg)" = 2.0 ] && [ -n "$(apt_ver lab-new)" ] && ok "lab-pkg 2.0 and lab-new installed" || bad "lab-pkg $(apt_ver lab-pkg), lab-new '$(apt_ver lab-new)'"
     dpkg-query -W -f '${Status}' lab-old 2>/dev/null | grep -q "^install ok installed" && bad "lab-old still installed" || ok "lab-old removed"
     "$CP" pkg upgrade --yes >/tmp/n.txt 2>&1

@@ -1242,8 +1242,20 @@ pub fn pending_sec_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String
         Family::Rhel => owned(&["dnf", "-y", "upgrade", "--security"]),
         _ => return Err("Arch supports only full upgrades: use Packages, then U".into()),
     };
-    Ok(Plan::default().step(Step::Run { argv, undo: None }).note("package upgrades aren't rolled back automatically; services may restart, and a new kernel needs a reboot"))
+    let mut plan = Plan::default().step(Step::Run { argv, undo: None }).note("package upgrades aren't rolled back automatically; services may restart, and a new kernel needs a reboot");
+    if ctx.family == Family::Rhel {
+        // dnf upgrade skips an update it can't install for a dependency problem and still exits
+        // 0 (seen on Amazon Linux 2023: ostree requires /usr/bin/gpgv2, which held gnupg2-minimal
+        // back): say which are left, and how to see why. What it installed stays.
+        plan = plan.step(Step::Check { argv: owned(&["sh", "-c", RHEL_SEC_LEFT]) }).note("if dnf skips a security update it can't install (a dependency problem), the fix fails naming it; what dnf did install stays");
+    }
+    Ok(plan)
 }
+
+/// After `dnf upgrade --security`: exit 1, naming them, if security updates are still pending
+/// (`dnf check-update --security` exits 100 and lists them as NAME.ARCH VERSION REPO).
+const RHEL_SEC_LEFT: &str = "left=$(dnf -q check-update --security 2>/dev/null | awk 'NF == 3 && $1 ~ /\\./ {print $1}' | tr '\\n' ' '); \
+    [ -z \"$left\" ] || { echo \"dnf skipped security updates it couldn't install (a dependency problem; dnf upgrade NAME shows why): $left\" >&2; exit 1; }";
 
 /// The active system-wide crypto policy: update-crypto-policies --show, or, where that tool
 /// isn't installed (it is crypto-policies-scripts; minimal images leave it out), the state file

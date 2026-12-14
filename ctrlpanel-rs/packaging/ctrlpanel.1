@@ -544,7 +544,8 @@ Search package names
 .TP
 \fBpkg install\fP|\fBremove\fP \fIPACKAGE\fP
 Install or remove a package; the preview lists what the package manager's dry run would
-install or remove with it.
+install or remove with it, and first what apt would remove to make room for a package that
+conflicts with it (a rollback doesn't install those again).
 .TP
 \fBpkg install\fP \fI/path/FILE\fP
 Install a package file on this machine: a .deb with apt\-get, an .rpm with dnf, a .pkg.tar.zst
@@ -607,7 +608,10 @@ Debian and Ubuntu, dnf \-\-security on the RHEL family; Arch upgrades only in fu
 upgrade (apt\-get dist\-upgrade, dnf distro\-sync), which may remove or replace packages and lists
 them first. Changed configuration files are kept; apt waits up to 5 minutes for another package
 manager to finish. Held packages, packages Ubuntu is still phasing in and packages that need a
-removal are named. With \-\-dry\-run the preview reads the cached metadata. Upgrades are not
+removal are named; where apt's 3.0 solver is in charge (Ubuntu 26.04) it won't remove a package
+installed by hand even in a full upgrade, and the preview names that package and offers
+.BR "pkg install" " NAME."
+With \-\-dry\-run the preview reads the cached metadata. Upgrades are not
 rolled back.
 .TP
 .B pkg repair
