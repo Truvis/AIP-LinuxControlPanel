@@ -49,8 +49,13 @@ section "remotes"
 check "unsigned over the network: refused, exit 1" sh -c "[ $rc = 1 ] && grep -q local /tmp/f1 && ! flatpak remotes --columns=name | grep -qx evil"
 "$CP" flatpak remote-add '--gpg-import=/etc/shadow' /srv --yes >/tmp/f2 2>&1; rc=$?
 check "a name that is an option: refused" [ $rc = 1 ]
-"$CP" flatpak remote-add flathub --dry-run >/tmp/f3 2>&1
-check "remote-add flathub alone: Flathub's own .flatpakrepo (dry run)" grep -q 'https://flathub.org/repo/flathub.flatpakrepo' /tmp/f3
+"$CP" flatpak remote-add flathub --dry-run >/tmp/f3 2>&1; rc=$?
+# Arch's flatpak package ships Flathub (/usr/share/flatpak/remotes.d), which flatpak adds itself
+if flatpak remotes --system --columns=name | grep -qx flathub; then
+    check "remote-add flathub where it is already there (Arch ships it): refused, saying so" sh -c "[ $rc = 1 ] && grep -q 'already a remote called flathub' /tmp/f3"
+else
+    check "remote-add flathub alone: Flathub's own .flatpakrepo (dry run)" grep -q 'https://flathub.org/repo/flathub.flatpakrepo' /tmp/f3
+fi
 "$CP" flatpak remote-add ctest $R/repo unsigned --yes >/tmp/f4 2>&1
 check "a local repository, unsigned: added" remote ctest
 check "listed as system, unsigned" sh -c "'$CP' flatpak | grep -q 'ctest .*system (unsigned)'"

@@ -550,7 +550,9 @@ pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::en
             let mut sim = parse_apt_sim(&o.out);
             split_phased(&mut sim);
             let holds: Vec<String> = run(&["apt-mark", "showhold"]).out.lines().map(sanitize).collect();
-            let notes = apt_notes(&sim, &holds, kind);
+            let unheld = unheld_kept(&sim, &holds);
+            let why = if unheld.is_empty() { None } else { kept_why(&unheld) };
+            let notes = apt_notes(&sim, &holds, kind, why.as_ref());
             if sim.upgrade.len() + sim.new.len() + sim.remove.len() == 0 {
                 let why = notes.iter().skip(1).cloned().collect::<Vec<_>>().join("; ");
                 return Err(if why.is_empty() { "everything is up to date".into() } else { format!("nothing to install now: {why}") });
@@ -613,9 +615,40 @@ pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::en
     Ok(p)
 }
 
+/// Why apt keeps back packages no hold keeps: what installing them by name would remove, which of
+/// those were installed by hand, and whether apt's 3.0 solver is in charge (Ubuntu 26.04's
+/// default, APT::Solver "3.0"): it won't remove a package installed by hand to upgrade another,
+/// even in a dist-upgrade, where the classic solver does.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct KeptWhy {
+    pub removes: Vec<String>,
+    pub manual: Vec<String>,
+    pub solver3: bool,
+}
+
+/// The kept-back packages no hold explains.
+fn unheld_kept(sim: &AptSim, holds: &[String]) -> Vec<String> {
+    sim.kept_back.iter().filter(|k| !holds.iter().any(|h| h.split(':').next() == k.split(':').next())).cloned().collect()
+}
+
+/// A dry run of installing the kept-back packages by name: None when apt refuses that too (a
+/// conflict it can't resolve).
+fn kept_why(kept: &[String]) -> Option<KeptWhy> {
+    let mut argv = vec!["apt-get", "-s", "-o", "Debug::NoLocking=1", "install", "--"];
+    argv.extend(kept.iter().take(12).map(String::as_str).filter(|n| !n.starts_with('-')));
+    let o = run_timeout(&argv, std::time::Duration::from_secs(120));
+    if !o.ok() {
+        return None;
+    }
+    let by_name = parse_apt_sim(&o.out);
+    let manual = run(&["apt-mark", "showmanual"]).out.lines().map(sanitize).filter(|m| by_name.remove.contains(m)).collect();
+    let solver3 = run(&["apt-config", "dump", "APT::Solver"]).out.lines().any(|l| l.trim() == "APT::Solver \"3.0\";");
+    Some(KeptWhy { removes: by_name.remove, manual, solver3 })
+}
+
 /// What an apt simulation means for the person confirming: what is installed and removed, and
-/// why anything stays behind.
-pub fn apt_notes(sim: &AptSim, holds: &[String], kind: Kind) -> Vec<String> {
+/// why anything stays behind (`why`: see [`KeptWhy`]).
+pub fn apt_notes(sim: &AptSim, holds: &[String], kind: Kind, why: Option<&KeptWhy>) -> Vec<String> {
     let list = |v: &[String]| {
         let mut s = v.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
         if v.len() > 12 {
@@ -638,9 +671,18 @@ pub fn apt_notes(sim: &AptSim, holds: &[String], kind: Kind) -> Vec<String> {
         n.push(format!("held (Packages > Installed: h releases): {}", list(holds)));
     }
     let other: Vec<String> = sim.kept_back.iter().filter(|k| !held.contains(k)).cloned().collect();
+    // installed by hand, under the 3.0 solver: not even a full upgrade removes them
+    let by_hand = why.filter(|w| w.solver3 && !w.manual.is_empty()).map(|_| ", installed by hand, which apt's 3.0 solver won't remove to upgrade another package".to_string());
+    let by_name = "`ctrlpanel pkg install NAME` installs one by name, after a preview of what it removes";
     if !other.is_empty() {
         n.push(if kind == Kind::Full {
-            format!("kept back even by a full upgrade (a hold or a conflict): {}", list(&other))
+            match why {
+                Some(w) if !w.removes.is_empty() => format!("kept back even by a full upgrade: installing them removes {}{}; {by_name}: {}", list(&w.removes), by_hand.unwrap_or_default(), list(&other)),
+                Some(_) => format!("kept back even by a full upgrade, though installing them by name works ({by_name}): {}", list(&other)),
+                None => format!("kept back even by a full upgrade (a conflict apt can't resolve): {}", list(&other)),
+            }
+        } else if let (Some(w), Some(h)) = (why, &by_hand) {
+            format!("kept back: they need {} removed{h}, not even in a full upgrade; {by_name}: {}", list(&w.removes), list(&other))
         } else {
             if holds.is_empty() {
                 format!("kept back: they need a package removed or replaced; a full upgrade (D) can install them: {}", list(&other))
@@ -854,9 +896,29 @@ mod tests {
         let mut ups: Vec<Update> = ["gcc-12-base", "libgcc-s1", "tar"].iter().map(|n| Update { name: n.to_string(), ..Update::default() }).collect();
         mark_apt_status(&mut ups, &h, &["gcc-12-base".to_string()]);
         assert_eq!(ups.iter().map(|u| u.status.as_str()).collect::<Vec<_>>(), ["held", "kept back (a hold)", ""]);
-        let notes = apt_notes(&h, &["gcc-12-base".to_string()], Kind::All);
+        let notes = apt_notes(&h, &["gcc-12-base".to_string()], Kind::All, None);
         assert!(notes[0].starts_with("upgrades 14 packages") && notes.iter().any(|n| n.starts_with("held")) && notes.iter().any(|n| n.contains("libgcc-s1") && n.contains("full upgrade (D)")));
-        assert!(apt_notes(&s, &[], Kind::All).iter().any(|n| n.contains("phased rollout") && n.contains("systemd")));
+        assert!(apt_notes(&s, &[], Kind::All, None).iter().any(|n| n.contains("phased rollout") && n.contains("systemd")));
+    }
+
+    /// lab-pkg 2.0 Breaks lab-old, installed by hand: apt's 3.0 solver (Ubuntu 26.04) keeps it
+    /// back even in a dist-upgrade, the classic one removes lab-old. Installing it by name works
+    /// with both.
+    #[test]
+    fn kept_back_by_the_3_0_solver() {
+        let sim = AptSim { upgrade: vec![("lab-conf".into(), "1.0".into(), "2.0".into())], kept_back: vec!["lab-pkg".into()], ..Default::default() };
+        let w = KeptWhy { removes: vec!["lab-old".into()], manual: vec!["lab-old".into()], solver3: true };
+        let full = apt_notes(&sim, &[], Kind::Full, Some(&w)).join("\n");
+        assert!(full.contains("kept back even by a full upgrade: installing them removes lab-old, installed by hand, which apt's 3.0 solver won't remove"), "{full}");
+        assert!(full.contains("ctrlpanel pkg install NAME") && full.ends_with(": lab-pkg"), "{full}");
+        let all = apt_notes(&sim, &[], Kind::All, Some(&w)).join("\n");
+        assert!(all.contains("kept back: they need lab-old removed, installed by hand") && all.contains("not even in a full upgrade"), "{all}");
+        // the classic solver: an upgrade's note sends to the full upgrade, as before
+        let classic = KeptWhy { solver3: false, ..w.clone() };
+        assert!(apt_notes(&sim, &[], Kind::All, Some(&classic)).join("\n").contains("a full upgrade (D) can install them: lab-pkg"));
+        // by name works without removing anything; and a conflict apt can't resolve
+        assert!(apt_notes(&sim, &[], Kind::Full, Some(&KeptWhy::default())).join("\n").contains("though installing them by name works"));
+        assert!(apt_notes(&sim, &[], Kind::Full, None).join("\n").contains("a conflict apt can't resolve): lab-pkg"));
         // older apt: phasing shows in the candidate's record
         assert_eq!(parse_phased("Package: lab-phase\nVersion: 2.0\nPhased-Update-Percentage: 0\n\nPackage: tar\nVersion: 1\n\nPackage: x\nPhased-Update-Percentage: 100\n"), ["lab-phase"]);
     }

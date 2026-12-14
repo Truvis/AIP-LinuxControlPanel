@@ -61,6 +61,12 @@ cleanup() {
     systemctl reset-failed 'e2e-restic-*' borgmatic.service 'ctrlpanel-run-*' >/dev/null 2>&1
 }
 cleanup
+# Debian 12's borgmatic package enables borgmatic.timer at install, with no configuration: a
+# scheduled job that does nothing, which stor-backup-health rightly flags. The restic checks below
+# expect their job alone, so the packaged timer is off until the borgmatic section (and turned
+# back on at the end)
+BORG_TIMER_ON=0
+if systemctl -q is-enabled borgmatic.timer 2>/dev/null; then BORG_TIMER_ON=1; systemctl disable --now borgmatic.timer >/dev/null 2>&1; fi
 mkdir -p "$B/data" && echo "the data" > "$B/data/file"
 printf 'RESTIC_REPOSITORY=%s/restic\nRESTIC_PASSWORD=right\n' "$B" > /etc/e2e-restic.env
 echo right > /etc/e2e-restic.pw
@@ -134,7 +140,10 @@ if command -v borgmatic >/dev/null && [ -e /usr/lib/systemd/system/borgmatic.ser
     section "borgmatic"
     mkdir -p /etc/borgmatic
     if [ -e /etc/borgmatic/config.yaml ]; then mv /etc/borgmatic/config.yaml /etc/borgmatic/config.yaml.e2e-saved; else touch /etc/borgmatic/.e2e-made; fi
-    cat > /etc/borgmatic/config.yaml <<EOF
+    # borgmatic before 1.8 (Debian 12: 1.7.7) takes only the sectioned layout, and before 1.7.10
+    # repositories as plain paths; 1.8 and later the flat one (the sections are deprecated)
+    if borgmatic --version 2>/dev/null | awk -F. '{exit !($1 > 1 || ($1 == 1 && $2 >= 8))}'; then
+        cat > /etc/borgmatic/config.yaml <<EOF
 source_directories:
     - $B/data
 repositories:
@@ -143,6 +152,19 @@ repositories:
 encryption_passphrase: "right horse"
 keep_daily: 7
 EOF
+    else
+        cat > /etc/borgmatic/config.yaml <<EOF
+location:
+    source_directories:
+        - $B/data
+    repositories:
+        - $B/borg
+storage:
+    encryption_passphrase: "right horse"
+retention:
+    keep_daily: 7
+EOF
+    fi
     chmod 600 /etc/borgmatic/config.yaml
     borgmatic repo-create --encryption repokey-blake2 >/dev/null 2>&1 || borgmatic rcreate --encryption repokey-blake2 >/dev/null 2>&1 || borgmatic init --encryption repokey-blake2 >/dev/null 2>&1
     systemctl enable --now borgmatic.timer >/dev/null 2>&1
@@ -201,6 +223,7 @@ t "running one needs root" "! runuser -u nobody -- '$CP' backups run $U --yes >/
 
 section "clean up"
 cleanup
+[ $BORG_TIMER_ON = 1 ] && systemctl enable borgmatic.timer >/dev/null 2>&1
 t "the test's units, cron files and repositories are gone" "! ls /etc/systemd/system/e2e-restic-* >/dev/null 2>&1 && ! [ -e $B ] && ! ls /etc/cron.d/e2e* >/dev/null 2>&1"
 
 echo

@@ -90,13 +90,14 @@ fn read_kmsg(path: &std::path::Path) -> Option<(Vec<Record>, Option<u64>)> {
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         (fd >= 0).then_some(fd)
     };
-    // one record a read; a record and its dictionary fit in a few KiB
-    let next = |fd: i32, buf: &mut [u8]| -> Result<Option<Record>, i32> {
+    // one record a read; a record and its dictionary fit in a few KiB. Ok(Some(None)): a record
+    // that didn't parse, skipped rather than taken for the end of the log
+    let next = |fd: i32, buf: &mut [u8]| -> Result<Option<Option<Record>>, i32> {
         loop {
             // SAFETY: reads into buf within its length.
             let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n > 0 {
-                return Ok(parse_record(&buf[..n as usize]));
+                return Ok(Some(parse_record(&buf[..n as usize])));
             }
             let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             // EPIPE: records were overwritten while reading; the next read goes on
@@ -109,9 +110,11 @@ fn read_kmsg(path: &std::path::Path) -> Option<(Vec<Record>, Option<u64>)> {
     let fd = open()?;
     let mut buf = vec![0u8; 16 << 10];
     let mut records = Vec::new();
+    let mut reads = 0;
     while let Ok(Some(r)) = next(fd, &mut buf) {
-        records.push(r);
-        if records.len() > 200_000 {
+        records.extend(r);
+        reads += 1;
+        if reads > 200_000 {
             break;
         }
     }
@@ -122,7 +125,7 @@ fn read_kmsg(path: &std::path::Path) -> Option<(Vec<Record>, Option<u64>)> {
         // SAFETY: lseek on our own descriptor; SEEK_DATA moves /dev/kmsg to the last clear.
         if unsafe { libc::lseek(fd, 0, libc::SEEK_DATA) } >= 0 {
             after_clear = Some(match next(fd, &mut buf) {
-                Ok(Some(r)) => r.seq,
+                Ok(Some(Some(r))) => r.seq,
                 _ => u64::MAX,
             });
         }

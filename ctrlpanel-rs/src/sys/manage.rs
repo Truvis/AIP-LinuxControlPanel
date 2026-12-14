@@ -493,7 +493,11 @@ pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
 
 /// What the package manager's dry run says it would install or remove; Err with its reason
 /// when the dry run itself fails (so the real run would too).
-fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<Vec<String>, String> {
+/// A dry run: the packages it installs (or removes, for a removal), and for an install, what
+/// apt removes to make room (a package the new one Breaks or Conflicts with: `apt-get install
+/// -y` removes those without asking; dnf without --allowerasing and pacman with --noconfirm
+/// refuse instead, and their dry runs fail).
+fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<(Vec<String>, Vec<String>), String> {
     let mut argv = sim.to_vec();
     argv.push(pkg);
     let o = ctx.cmd(&argv);
@@ -502,15 +506,24 @@ fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<Vec<St
         return Err(o.err.lines().chain(o.out.lines()).find(|l| l.starts_with("E:") || l.starts_with("error") || l.starts_with("Error")).map(crate::util::sanitize).unwrap_or_else(|| o.reason()));
     }
     let text = format!("{}\n{}", o.out, o.err);
-    // apt: the Inst or Remv lines; pacman --print: "name version" lines; dnf: the indented package
-    // lines of its transaction table.
-    let mut v: Vec<String> = match sim[0] {
-        "apt-get" => text.lines().filter_map(|l| l.strip_prefix(if install { "Inst " } else { "Remv " })).map(|l| l.split(' ').next().unwrap_or("").to_string()).collect(),
+    Ok(sim_lists(sim[0], &text, install))
+}
+
+/// What a dry run's output lists. apt: the Inst or Remv lines (and, for an install, the Remv
+/// lines too); pacman --print: "name version" lines; dnf: the indented package lines of its
+/// transaction table.
+fn sim_lists(tool: &str, text: &str, install: bool) -> (Vec<String>, Vec<String>) {
+    let apt = |prefix: &str| -> Vec<String> {
+        text.lines().filter_map(|l| l.strip_prefix(prefix)).map(|l| crate::util::sanitize(l.split(' ').next().unwrap_or(""))).filter(|n| !n.is_empty()).collect()
+    };
+    let mut v: Vec<String> = match tool {
+        "apt-get" => apt(if install { "Inst " } else { "Remv " }),
         "pacman" => text.lines().filter(|l| l.split_whitespace().count() == 2).map(|l| l.split(' ').next().unwrap_or("").to_string()).collect(),
-        _ => dnf_transaction(&text),
+        _ => dnf_transaction(text),
     };
     v.retain(|n| !n.is_empty());
-    Ok(v)
+    let removed = if tool == "apt-get" && install { apt("Remv ") } else { Vec::new() };
+    (v, removed)
 }
 
 /// The packages in dnf's transaction table: the indented rows under its section headings
@@ -603,8 +616,12 @@ pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
     let mut plan = Plan::new(format!("Install {name} {version} from {path}"), "packages").step(Step::run_undo(&inst, &rm));
     if ctx.family != Family::Arch {
         match simulated(ctx, &pm.sim_install, path, true) {
-            Ok(pulled) if !pulled.is_empty() => plan.notes.push(format!("installs {} package(s): {}", pulled.len(), pulled.join(" "))),
-            Ok(_) => {}
+            Ok((pulled, removed)) => {
+                removes_note(&mut plan, &removed);
+                if !pulled.is_empty() {
+                    plan.notes.push(format!("installs {} package(s): {}", pulled.len(), pulled.join(" ")));
+                }
+            }
             Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
         }
     }
@@ -613,8 +630,16 @@ pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
     Ok(plan)
 }
 
-/// Plan installing a package. The preview lists what the dry run says comes with it; the undo
-/// removes the package again (what it pulled in stays).
+/// An install that removes packages says so first: the undo removes what was installed, and
+/// doesn't bring those back.
+fn removes_note(plan: &mut Plan, removed: &[String]) {
+    if !removed.is_empty() {
+        plan.notes.insert(0, format!("REMOVES {} package(s) to make room (they conflict with it): {}; a rollback doesn't install them again", removed.len(), removed.join(" ")));
+    }
+}
+
+/// Plan installing a package. The preview lists what the dry run says comes with it, and what
+/// apt removes to make room; the undo removes the package again (what it pulled in stays).
 pub fn install(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
     if !valid_package(pkg) {
         return Err(format!("{pkg:?} isn't a package name"));
@@ -626,8 +651,14 @@ pub fn install(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
     rm.push(pkg);
     let mut plan = Plan::new(format!("Install {pkg}"), "packages").step(Step::run_undo(&inst, &rm));
     match simulated(ctx, &pm.sim_install, pkg, true) {
-        Ok(pulled) if !pulled.is_empty() => plan.notes.push(format!("installs {} package(s): {}", pulled.len(), pulled.join(" "))),
-        Ok(_) => plan.notes.push(format!("the dry run installs nothing: {pkg} may be installed already, or unknown")),
+        Ok((pulled, removed)) => {
+            removes_note(&mut plan, &removed);
+            plan.notes.push(if pulled.is_empty() {
+                format!("the dry run installs nothing: {pkg} may be installed already, or unknown")
+            } else {
+                format!("installs {} package(s): {}", pulled.len(), pulled.join(" "))
+            });
+        }
         Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
     }
     plan.notes.push("a rollback removes the package again; packages it pulled in stay until autoremove".into());
@@ -647,7 +678,7 @@ pub fn remove(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
     inst.push(pkg);
     let mut plan = Plan::new(format!("Remove {pkg}"), "packages").step(Step::run_undo(&rm, &inst));
     match simulated(ctx, &pm.sim_remove, pkg, false) {
-        Ok(gone) => {
+        Ok((gone, _)) => {
             let others: Vec<&str> = gone.iter().map(String::as_str).filter(|g| *g != pkg).collect();
             if !others.is_empty() {
                 plan.notes.insert(0, format!("also removes what depends on it: {}", others.join(" ")));
@@ -966,6 +997,25 @@ pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
 mod tests {
     use super::*;
     use crate::fsys::Root;
+
+    /// `apt-get -s install lab-pkg` where lab-pkg 2.0 Breaks lab-old (recorded on Ubuntu 26.04,
+    /// apt 3.2.1): what comes with it, and what goes to make room.
+    #[test]
+    fn install_dry_run_names_removals() {
+        let out = "The following packages will be REMOVED:\n  lab-old\nThe following NEW packages will be installed:\n  lab-new\n\
+                   The following packages will be upgraded:\n  lab-pkg\n1 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.\n\
+                   Remv lab-old [1.0]\nInst lab-new (1.0 localhost [all])\nInst lab-pkg [1.0] (2.0 localhost [all])\n\
+                   Conf lab-new (1.0 localhost [all])\nConf lab-pkg (2.0 localhost [all])\n";
+        assert_eq!(sim_lists("apt-get", out, true), (vec!["lab-new".to_string(), "lab-pkg".into()], vec!["lab-old".to_string()]));
+        // a removal's dry run: the Remv lines, nothing "removed to make room"
+        assert_eq!(sim_lists("apt-get", out, false), (vec!["lab-old".to_string()], vec![]));
+        let mut p = Plan::new("Install lab-pkg", "packages");
+        removes_note(&mut p, &["lab-old".into()]);
+        assert!(p.notes[0].starts_with("REMOVES 1 package(s) to make room") && p.notes[0].contains("lab-old"));
+        let mut q = Plan::new("Install x", "packages");
+        removes_note(&mut q, &[]);
+        assert!(q.notes.is_empty());
+    }
 
     /// ufw show added with a comment: the comment one argument, so delete gets it right.
     #[test]

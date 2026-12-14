@@ -16,7 +16,9 @@ ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 # The real program behind /usr/bin/vi (often a link), its package and that package's first
-# configuration file in /etc.
+# configuration file in /etc. Amazon Linux 2023's image (2023.12.20261204) has no vi: it is
+# installed then.
+[ -e /usr/bin/vi ] || dnf -y -q install vim-minimal >/dev/null 2>&1 || { echo "no vi, and vim-minimal can't be installed"; exit 1; }
 prog=$(readlink -f /usr/bin/vi)
 pkg=$(rpm -qf --qf '%{NAME}\n' "$prog")
 conf=$(rpm -qc "$pkg" | grep -m1 '^/etc/')
