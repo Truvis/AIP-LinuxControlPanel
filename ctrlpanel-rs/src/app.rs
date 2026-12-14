@@ -3763,7 +3763,7 @@ impl App {
                 // Each field a label above an input box (a dark well, lit when it has the focus);
                 // options as pills, a yes/no field as a checkbox; the focused field's hint right
                 // under its box. Hidden fields leave no space.
-                let w = 72.min(area.width.saturating_sub(4)).max(36);
+                let w = box_width(area, title);
                 let box_w = (w as usize).saturating_sub(10);
                 let rows: Vec<usize> = (0..fields.len()).filter(|&i| shown(fields, i)).collect();
                 let mut text: Vec<Line> = Vec::new();
@@ -3992,16 +3992,21 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
     }
     let ty = band.y + band.height / 2;
     let stacked = STACKED.with(|s| s.get());
-    // on top of other boxes: Back (to the one under it) and Close all, at the band's right end
-    let nav_w: u16 = if stacked { 38 } else { 0 };
-    let t = crate::util::ellipsize(title.trim(), band.width.saturating_sub(8 + nav_w) as usize);
+    // on top of other boxes: Back (to the one under it) and Close all, at the band's right end,
+    // in the longest labels that leave the title whole (the title wins: it says what the box is)
+    let title = title.trim();
+    let nav = stacked.then(|| nav_labels(band.width, title.chars().count() as u16));
+    let nav_w = nav.map_or(0, |(b, c)| nav_width(b, c));
+    let t = crate::util::ellipsize(title, band.width.saturating_sub(8 + nav_w) as usize);
     f.render_widget(Paragraph::new(Line::from(Span::styled(format!("   ◆  {t}"), Style::new().fg(BG).add_modifier(Modifier::BOLD)))), Rect { y: ty, height: 1, ..band });
-    if stacked && band.width > nav_w + 10 {
+    if let Some((back, close)) = nav
+        && band.width > nav_w + 10
+    {
         let x = band.x + band.width - nav_w;
         let parts = vec![
-            (Span::styled(" ‹ Back  Esc ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)), Some(Hit::Key(KeyCode::Esc))),
+            (Span::styled(back, Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)), Some(Hit::Key(KeyCode::Esc))),
             (Span::raw("  "), None),
-            (Span::styled(" ✕ Close all  Ctrl-W ", Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD)), Some(Hit::Close)),
+            (Span::styled(close, Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD)), Some(Hit::Close)),
         ];
         clickable_line(f, Rect { x, y: ty, width: nav_w, height: 1 }, parts, Style::new());
     }
@@ -4032,6 +4037,29 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: Vec<Line>, scr
         clickable_line(f, Rect { x, width: row.width.saturating_sub(x - row.x), ..row }, parts, Style::new());
     }
     body
+}
+
+/// The Back and Close all buttons of a box on top of others, longest first.
+const NAV_LABELS: [(&str, &str); 3] = [(" ‹ Back  Esc ", " ✕ Close all  Ctrl-W "), (" ‹ Back ", " ✕ Close all "), (" ‹ ", " ✕ ")];
+
+/// The columns the Back and Close all buttons take, with the gap between them and a margin.
+fn nav_width(back: &str, close: &str) -> u16 {
+    (back.chars().count() + 2 + close.chars().count() + 2) as u16
+}
+
+/// The longest Back and Close all labels that leave a title of `title_w` characters whole in a
+/// title band `band_w` wide (the title takes "   ◆  " and two columns after it); the shortest
+/// when none does.
+fn nav_labels(band_w: u16, title_w: u16) -> (&'static str, &'static str) {
+    NAV_LABELS.into_iter().find(|(b, c)| 8 + title_w + nav_width(b, c) <= band_w).unwrap_or(NAV_LABELS[2])
+}
+
+/// A form's or question's width in `area`: 72 columns, wider on top of other boxes when its
+/// title and the full Back and Close all buttons need it (the frame's borders included).
+fn box_width(area: Rect, title: &str) -> u16 {
+    let (b, c) = NAV_LABELS[0];
+    let want = if STACKED.with(|s| s.get()) { (2 + 8 + title.trim().chars().count() as u16 + nav_width(b, c)).max(72) } else { 72 };
+    want.min(area.width.saturating_sub(4)).max(36)
 }
 
 /// The rows a popup's frame takes besides its text: borders, title band, gaps and buttons.
@@ -4671,5 +4699,25 @@ mod tests {
         for (name, i) in START_AT {
             assert_eq!(views[i].name(), name);
         }
+    }
+
+    #[test]
+    fn back_and_close_shorten_before_the_title() {
+        // the iSCSI targets form on top of the Network disks list: 72 columns, a 70-column band
+        let t = "iSCSI targets at 127.0.0.1:3260";
+        let n = t.chars().count() as u16;
+        let (b, c) = nav_labels(70, n);
+        assert_eq!((b, c), (" ‹ Back ", " ✕ Close all "));
+        assert!(8 + n + nav_width(b, c) <= 70);
+        assert_eq!(nav_labels(200, n), NAV_LABELS[0]);
+        assert_eq!(nav_labels(30, n), NAV_LABELS[2]);
+        // a stacked form grows to fit its title and the full buttons; a lone one stays 72
+        let area = Rect::new(0, 0, 200, 50);
+        STACKED.with(|s| s.set(true));
+        let w = box_width(area, t);
+        assert_eq!(nav_labels(w - 2, n), NAV_LABELS[0]);
+        assert_eq!(box_width(Rect::new(0, 0, 60, 50), t), 56);
+        STACKED.with(|s| s.set(false));
+        assert_eq!(box_width(area, t), 72);
     }
 }

@@ -38,12 +38,12 @@ def groups(fam):
             (f"sh /work/e2e-apparmor.sh {B} 3", 600), ("python3 /work/mac_ui.py", 900)])
     return {
         "disks": ("4x1G", "", [(f"sh /work/e2e-disks.sh {B}", 3600), (f"python3 /work/disks_ui.py {B}", 1200)]),
-        "raid": ("4x256M", "", [(f"sh /work/e2e-raid.sh {B}", 2400), (f"python3 /work/raid_ui.py {B}", 900)]),
+        "raid": ("4x256M", "", [(f"sh /work/e2e-raid.sh {B}", 5400), (f"python3 /work/raid_ui.py {B}", 900)]),
         "mac": ("", "", mac + [(f"sh /work/e2e-mac-overview.sh {B}", 1500)]),
         "kernel": ("", "", [(f"sh /work/e2e-modules.sh {B} 1", 1500), "reboot", (f"sh /work/e2e-modules.sh {B} 2", 600),
                             ("python3 /work/modules_ui.py", 900), (f"sh /work/e2e-troubleshoot.sh {B}", 1500),
                             (f"python3 /work/troubleshoot_ui.py {B}", 900), (f"sh /work/e2e-rootscan.sh {B} /work/rk", 1500),
-                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 900),
+                            (f"python3 /work/rootscan_ui.py {B}", 900), (f"sh /work/e2e-checks.sh {B}", 3600),
                             # these two plant inert stand-ins (and take them away): after the checks
                             # that expect a clean system, with a reboot between them, since the
                             # kernel keeps logging the eBPF stand-in's bpf_probe_write_user warning
@@ -62,7 +62,7 @@ def groups(fam):
                              (f"python3 /work/netdisk_ui.py {B}", 1200)]),
         "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200)]),
         # AIDE builds and checks its database: well over an hour under emulation (TCG)
-        "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 7200),
+        "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 10800),
                               (f"python3 /work/controls_ui.py {B}", 900),
                               # installs auditd itself where the controls left it out
                               (f"bash /work/e2e-auditd-rules.sh {B} /work/audit-triggers.sh", 2400)]),
@@ -85,6 +85,17 @@ def counts(text):
             if m:
                 return int(m.group(1)), int(m.group(2))
     return None
+
+
+def proxy_script(fam, proxy):
+    """The package manager pointed at this run's proxy: a guest prepared by an earlier run has
+    that run's (its port changes between sessions)."""
+    p = proxy
+    if not p:
+        return "true"
+    if fam == "deb":
+        return f"printf 'Acquire::http::Proxy \"{p}\";\\nAcquire::https::Proxy \"{p}\";\\n' > /etc/apt/apt.conf.d/90proxy"
+    return f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf"
 
 
 def setup_script(fam, proxy):
@@ -178,6 +189,7 @@ def main():
             res[g] = entry
             save()
             continue
+        vm("run", vname, proxy_script(fam, os.environ.get("PROXY", "")), "120", timeout=240, env=genv)
         for i, step in enumerate(steps):
             if step == "reboot":
                 code, o = vm("reboot", vname, timeout=1200, env=genv)
@@ -191,6 +203,14 @@ def main():
             fails = [l.strip() for l in o.splitlines() if re.match(r"\s*(FAIL|not ok)\b", l)]
             entry["steps"].append({"step": cmd.split()[1].rsplit("/", 1)[-1] + (" " + cmd.split()[-1] if cmd.split()[-1] in ("1", "2", "3", "before", "after", "--stig") else ""),
                                    "rc": code, "passed": n[0] if n else None, "failed": n[1] if n else None, "fails": fails[:30]})
+            # a step that ran out of time is still running in the guest: the next one would be
+            # typed into its shell and fail for that, so the group stops here
+            if "TimeoutError: no match for 'CPEND" in o:
+                entry["steps"][-1]["timeout"] = tmo
+                entry["steps"] += [{"step": s if s == "reboot" else s[0].split()[1].rsplit("/", 1)[-1], "skipped": "the step before ran out of time"} for s in steps[i + 1:]]
+                res[g] = entry
+                save()
+                break
             res[g] = entry
             save()
         vm("stop", vname, timeout=600, env=genv)

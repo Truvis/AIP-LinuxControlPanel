@@ -10,6 +10,7 @@
 # balances; i shows the details. The disks are cleared at the end.
 #   python3 btrfs_ui.py [path to ctrlpanel]
 import glob, os, pty, select, subprocess, sys, time, fcntl, termios, struct, pyte
+import ptykeys
 
 CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
 ROWS, COLS = 50, 220
@@ -53,9 +54,15 @@ def text():
     return "\n".join(l.rstrip() for l in screen.display)
 
 
+_keys = None
+
+
 def key(k, t=1.0):
-    os.write(fd, k.encode())
-    pump(t)
+    # one key at a time, each read by the panel before the next is sent (ptykeys.py)
+    global _keys
+    if _keys is None:
+        _keys = ptykeys.Keys(pid, fd, pump)
+    _keys.send(k, t)
 
 
 def check(desc, cond):
@@ -79,7 +86,12 @@ def wait_for(*words, t=60):
 
 
 def filt(word):
+    # "/" edits the filter that is there: Backspace clears it first. (Clearing it with Esc
+    # first is fragile: in a busy guest the panel can read Esc and the "/" after it in one go,
+    # which is Alt-/, and the name typed next then runs as keys.)
     key("/", 0.4)
+    for _ in range(40):
+        key("\x7f", 0.01)
     for c in word:
         key(c, 0.05)
     key("\r", 1.0)
@@ -122,7 +134,6 @@ try:
     check(f"  Enter previews the read-only snapshot {snap}", wait_for(f"Snapshot /mnt/b as /mnt/b/.snapshots/{snap}", "subvolume snapshot -r", t=30))
     key("y", 4)
     check("  y makes it (read-only)", wait_for("done: Snapshot", t=30) and "readonly" in sh(f"btrfs subvolume show /mnt/b/.snapshots/{snap}").stdout)
-    key("\x1b", 0.8)
     filt(snap)
     check("  its row says snapshot, read-only", wait_for("snapshot, read-only", t=20))
     key("x", 2)
@@ -138,7 +149,6 @@ try:
     check("  its name typed: the preview deletes it, one-way", wait_for(f"Delete the snapshot /mnt/b/.snapshots/{snap}", "one-way", t=30))
     key("y", 4)
     check("  y deletes it", wait_for("done: Delete", t=30) and sh(f"btrfs subvolume show /mnt/b/.snapshots/{snap}").returncode != 0)
-    key("\x1b", 0.8)
     filt("uitest")
     key("b", 2)
     check("b opens the balance form (50% by default)", wait_for("Balance uitest", "50", t=20))

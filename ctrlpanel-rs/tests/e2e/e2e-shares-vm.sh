@@ -24,7 +24,9 @@ pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "  ok    $*"; }
 bad() { fail=$((fail + 1)); echo "  FAIL  $*"; }
 check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
-cp_() { "$BIN" -y "$@" > /tmp/sh-out 2>&1; local rc=$?; [ $rc -ne 0 ] && sed 's/^/        /' /tmp/sh-out | tail -12; return $rc; }
+# a failed ctrlpanel command's last lines go to the log (fd 3: check silences stdout and stderr)
+exec 3>&1
+cp_() { "$BIN" -y "$@" > /tmp/sh-out 2>&1; local rc=$?; [ $rc -ne 0 ] && sed 's/^/        /' /tmp/sh-out | tail -12 >&3; return $rc; }
 . /etc/os-release
 echo "== $PRETTY_NAME, kernel $(uname -r), SELinux $(getenforce 2>/dev/null || echo none)"
 id alice >/dev/null 2>&1 || useradd -m alice

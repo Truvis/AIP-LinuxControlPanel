@@ -80,6 +80,8 @@ check("  Enter: the preview names the directory, the client and read-only", wait
 check("  and says what exports(5) does by default", "root_squash" in text() and "2049" in text())
 key("n", 1.5)
 check("  n: nothing changed", wait_for("nothing was changed", t=10) and not os.path.exists("/etc/exports.d/ctrlpanel.exports"))
+check("  and the form comes back, as filled in", "Export a directory over NFS" in text() and "127.0.0.1" in text())
+key("\x1b", 1.5)
 
 key("s", 1.5)
 check("s: the Samba share form, Users shown for these users", wait_for("Share a directory with Samba", "Name", "Who", "Users", t=45))

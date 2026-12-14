@@ -3,11 +3,12 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# Kernel modules end to end on a real kernel with module support (Debian 12's 6.1 kernel in a
-# QEMU guest; a container shares its host's kernel, which may have no modules at all):
-# dependency trees, unloading with the modules that hold one, a holder that isn't a module
-# refusing it, several modules at once, adding a module with parameters now and at every boot
-# (checked across a real reboot), and blocking with the modules that need it.
+# Kernel modules end to end on a real kernel with module support (a QEMU guest: Debian 12's
+# 6.1, Ubuntu 24.04's 6.8, Fedora 44's 6.19; a container shares its host's kernel, which may
+# have no modules at all): dependency trees, unloading with the modules that hold one, a
+# holder that isn't a module refusing it, several modules at once, adding a module with
+# parameters now and at every boot (checked across a real reboot), and blocking with the
+# modules that need it.
 #   sh e2e-modules.sh [path to ctrlpanel] [1|2]
 # Phase 1 ends with a module added for the next boot; reboot, then run phase 2.
 # Uses wireguard and vxlan (both hold udp_tunnel) and dummy (its numdummies parameter shows as
@@ -28,9 +29,30 @@ if [ "$PHASE" = 1 ]; then
 section "trees: what wireguard requires, what holds udp_tunnel"
 modprobe wireguard; modprobe vxlan
 $CP modules tree wireguard > $O/tree-wg.txt 2>&1
-check "wireguard requires udp_tunnel and libchacha20poly1305" sh -c "grep -q '├─ libchacha20poly1305' $O/tree-wg.txt && grep -q '└─ udp_tunnel' $O/tree-wg.txt"
-check "  and their own dependencies, one level down" grep -q '│  └─ libchacha' $O/tree-wg.txt
-check "a dependency met twice is listed again, not expanded" grep -q 'libcurve25519_generic  (loaded)  (shown above)' $O/tree-wg.txt
+# what the kernel says each module needs, sorted as the panel lists them (the names change
+# between kernels: 6.1's libchacha20poly1305 and libcurve25519_generic are gone by 6.19)
+deps() { modinfo -F depends "$1" 2>/dev/null | tr ',' '\n' | tr '-' '_' | grep . | LC_ALL=C sort -u | paste -sd' ' -; }
+WG=$(deps wireguard)
+# the requires section only (used by follows it), each line indented two columns
+sed -n '/^requires:/,/^used by:/p' $O/tree-wg.txt > $O/tree-wg-req.txt
+check "wireguard requires what modinfo says ($WG)" sh -c "[ -n '$WG' ] && for d in $WG; do grep -Eq \"^  (├─|└─) \$d( |\$)\" $O/tree-wg-req.txt || exit 1; done"
+# the first direct dependency that has its own (the ones before it have none, so it is
+# expanded here): they show one level down
+SUB=$(for d in $WG; do [ -n "$(deps $d)" ] && { echo "$d $(deps $d)"; break; }; done)
+if [ -n "$SUB" ]; then
+    set -- $SUB; parent=$1; shift
+    check "  and $parent's own ($*), one level down" sh -c "for d in $*; do grep -Eq \"^  (│  |   )(├─|└─) \$d( |\$)\" $O/tree-wg-req.txt || exit 1; done"
+else
+    echo "  skip  none of wireguard's dependencies has its own in this kernel"
+fi
+# a module reached by two paths is listed again, not expanded
+walk() { for d in $(deps "$1"); do case " $SEEN " in *" $d "*) echo "$d" ;; *) SEEN="$SEEN $d"; walk "$d" ;; esac; done; }
+TWICE=$(SEEN=; walk wireguard | head -n1)
+if [ -n "$TWICE" ]; then
+    check "a dependency met twice ($TWICE) is listed again, not expanded" grep -Eq "[├└]─ $TWICE( .*)?  \(shown above\)\$" $O/tree-wg-req.txt
+else
+    echo "  skip  no module is reached twice in this kernel's wireguard tree"
+fi
 $CP modules tree udp_tunnel > $O/tree-udp.txt 2>&1
 check "udp_tunnel is used by vxlan and wireguard" sh -c "grep -q '├─ vxlan' $O/tree-udp.txt && grep -q '└─ wireguard' $O/tree-udp.txt"
 check "the JSON parses and names both holders" sh -c "$CP modules tree udp_tunnel --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert sorted(n[\"name\"] for n in d[\"used_by\"]) == [\"vxlan\", \"wireguard\"]'"

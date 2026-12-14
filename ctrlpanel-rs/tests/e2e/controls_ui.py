@@ -12,6 +12,7 @@
 # preview is answered n.
 #   python3 controls_ui.py [CTRLPANEL]
 import os, pty, select, sys, time, fcntl, termios, struct, shutil, pyte
+import ptykeys
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
 ROWS, COLS = 50, 220
@@ -40,9 +41,15 @@ def text():
     return "\n".join(l.rstrip() for l in screen.display)
 
 
+_keys = None
+
+
 def key(k, t=1.0):
-    os.write(fd, k.encode())
-    pump(t)
+    # one key at a time, each read by the panel before the next is sent (ptykeys.py)
+    global _keys
+    if _keys is None:
+        _keys = ptykeys.Keys(pid, fd, pump)
+    _keys.send(k, t)
 
 
 def check(desc, cond):
@@ -182,7 +189,8 @@ check("I: AIDE's page", wait_for("AIDE", t=60) and side_has("└ ▸ AIDE"))
 if shutil.which("aide"):
     check("  what it watches", wait_for("WATCHES", t=30))
     key("u", 2)
-    if os.path.exists("/var/lib/aide/aide.db"):
+    # Debian's database is aide.db, the RHEL family's aide.db.gz
+    if any(os.path.exists(f"/var/lib/aide/{d}") for d in ("aide.db", "aide.db.gz")):
         check("u previews the database update", wait_for("Update AIDE's database", t=60))
         check("  keeping the old one for a rollback", "ctrlpanel-before" in text())
         key("n", 1)
