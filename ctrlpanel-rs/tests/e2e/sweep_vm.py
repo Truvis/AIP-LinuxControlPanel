@@ -87,6 +87,17 @@ def counts(text):
     return None
 
 
+def proxy_script(fam, proxy):
+    """The package manager pointed at this run's proxy: a guest prepared by an earlier run has
+    that run's (its port changes between sessions)."""
+    p = proxy
+    if not p:
+        return "true"
+    if fam == "deb":
+        return f"printf 'Acquire::http::Proxy \"{p}\";\\nAcquire::https::Proxy \"{p}\";\\n' > /etc/apt/apt.conf.d/90proxy"
+    return f"sed -i '/^proxy=/d' /etc/dnf/dnf.conf; echo proxy={p} >> /etc/dnf/dnf.conf"
+
+
 def setup_script(fam, proxy):
     """Guest setup: the proxy and its CA, then the packages (each on its own if the set fails)."""
     p = proxy
@@ -178,6 +189,7 @@ def main():
             res[g] = entry
             save()
             continue
+        vm("run", vname, proxy_script(fam, os.environ.get("PROXY", "")), "120", timeout=240, env=genv)
         for i, step in enumerate(steps):
             if step == "reboot":
                 code, o = vm("reboot", vname, timeout=1200, env=genv)

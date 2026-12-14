@@ -182,7 +182,8 @@ check("I: AIDE's page", wait_for("AIDE", t=60) and side_has("└ ▸ AIDE"))
 if shutil.which("aide"):
     check("  what it watches", wait_for("WATCHES", t=30))
     key("u", 2)
-    if os.path.exists("/var/lib/aide/aide.db"):
+    # Debian's database is aide.db, the RHEL family's aide.db.gz
+    if any(os.path.exists(f"/var/lib/aide/{d}") for d in ("aide.db", "aide.db.gz")):
         check("u previews the database update", wait_for("Update AIDE's database", t=60))
         check("  keeping the old one for a rollback", "ctrlpanel-before" in text())
         key("n", 1)
