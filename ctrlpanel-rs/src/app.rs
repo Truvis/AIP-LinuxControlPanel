@@ -478,9 +478,6 @@ const AUTOSTART_MODES: [&str; 3] = ["off", "everyone", "these users and groups"]
 /// The tag of the Report form, which the App answers itself.
 const REPORT_TAG: &str = "report";
 
-/// The header's rows (of its three) for the host line and the meters.
-const HEADER_ROWS: (u16, u16) = (1, 2);
-
 /// The tag of the Export profile form, which the App answers itself.
 const PROFILE_EXPORT_TAG: &str = "profile-export";
 /// The tag of the Load profile form, which the App answers itself.
@@ -2800,10 +2797,9 @@ impl App {
         f.render_widget(Paragraph::new(crate::logo::mini()), mark);
         hit(mark, Hit::About);
         let after = mark.x + mark.width + 1 - header.x;
-        // the host on the middle row, the live meters under it
-        let row = |y: u16| Rect { x: header.x + after, y: header.y + y, width: header.width.saturating_sub(after + 1), height: 1 };
-        self.draw_header(f, row(HEADER_ROWS.0));
-        crate::meters::draw(f, Rect { x: row(0).x + 1, ..row(HEADER_ROWS.1) }, &self.meters);
+        // the host and the live meters beside the mark (see draw_header)
+        let row = |y: u16| Rect { x: header.x + after + 1, y: header.y + y, width: header.width.saturating_sub(after + 2), height: 1 };
+        self.draw_header(f, [row(0), row(1), row(2)]);
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
         // (The built-in sections list their sub-sections in the sidebar tree; an app's section
@@ -3101,42 +3097,83 @@ impl App {
 
     /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
     /// and uptime on the left; About, the dry-run and root markers and the local time on the right.
-    fn draw_header(&self, f: &mut Frame, area: Rect) {
+    /// The header's two ends: on the left the panel's name, then the host, the distribution,
+    /// the kernel and the uptime with the same separator between each; on the right DRY RUN,
+    /// root or read-only, and the clock. `room` is the width the left end may take: short of it,
+    /// the family's test note goes first.
+    fn header_ends(&self, room: usize) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
         let host = crate::util::read_trim("/proc/sys/kernel/hostname");
         let kernel = crate::util::read_trim("/proc/sys/kernel/osrelease");
         let up = fmt_duration(crate::sys::proc::uptime_secs());
         let fam = self.sh.distro.family;
-        let mut spans = vec![
-            Span::styled(" ctrlpanel ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
-            // sethostname(2) accepts any bytes, escape sequences included, so the name is sanitized.
-            Span::styled(format!("  {}", sanitize(&host)), bold(FG)),
-            Span::styled(format!("  {}", self.sh.distro.name), fg(MUTED)),
+        // the segments after the name, the first to go last when short of room: the host, the
+        // distribution, the uptime, the kernel
+        // (sethostname(2) accepts any bytes, escape sequences included, so the name is sanitized)
+        let mut segs: Vec<(u8, Span<'static>)> = vec![
+            (3, Span::styled(sanitize(&host), bold(FG))),
+            (2, Span::styled(self.sh.distro.name.clone(), fg(ACCENT))),
+            (0, Span::styled(kernel, fg(MUTED))),
+            (1, Span::styled(format!("up {up}"), fg(MUTED))),
         ];
-        let note = fam.test_note().map(|note| Span::styled(format!(" ({}: {note})", fam.label()), fg(YELLOW)));
-        let tail = Span::styled(format!("  {kernel}  up {up}"), fg(MUTED));
+        let build = |segs: &[(u8, Span<'static>)]| {
+            let mut v = vec![Span::styled(" ctrlpanel ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD))];
+            for (i, (_, s)) in segs.iter().enumerate() {
+                v.push(Span::styled(if i == 0 { "  " } else { "  ·  " }, fg(DIM)));
+                v.push(s.clone());
+            }
+            v
+        };
+        let width = |v: &[Span]| v.iter().map(Span::width).sum::<usize>();
+        while width(&build(&segs)) > room && segs.len() > 1 {
+            let lowest = segs.iter().enumerate().min_by_key(|(_, (rank, _))| *rank).map_or(0, |(i, _)| i);
+            segs.remove(lowest);
+        }
+        let mut left = build(&segs);
+        if let Some(note) = fam.test_note() {
+            let n = Span::styled(format!("  ({}: {note})", fam.label()), fg(YELLOW));
+            if width(&left) + n.width() <= room {
+                left.push(n);
+            }
+        }
         let right = vec![
             if self.sh.dry_run { Span::styled(" DRY RUN ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)) } else { Span::raw("") },
+            Span::raw(if self.sh.dry_run { " " } else { "" }),
             if self.sh.is_root { Span::styled(" root ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)) } else { Span::styled(" read-only ", Style::new().fg(BG).bg(MUTED)) },
-            Span::styled(format!(" {} ", local_time()), fg(MUTED)),
+            Span::styled(format!("  {} ", local_time()), bold(FG)),
         ];
-        let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
-        // two columns between the two sides, so the uptime never runs into the markers
-        let [l, _, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(2), Constraint::Length(rw)]).areas(area);
-        // short of room, the family note goes first (the kernel and uptime say more)
-        let width = |v: &[Span]| v.iter().map(|s| s.width()).sum::<usize>();
-        if let Some(n) = note
-            && width(&spans) + n.width() + tail.width() <= l.width as usize
-        {
-            spans.push(n);
-        }
-        spans.push(tail);
+        (left, right)
+    }
+
+    /// The header beside the mark: on one row when the host, the meters and the markers fit
+    /// side by side (the meters spread over the room between), else the host on the first row
+    /// and the meters spread over the whole second one.
+    fn draw_header(&self, f: &mut Frame, rows: [Rect; 3]) {
+        let width = |v: &[Span]| v.iter().map(Span::width).sum::<usize>();
+        let full = rows[1].width as usize;
+        // the left end gets what the right one leaves, less a gap of two
+        let (_, right) = self.header_ends(full);
+        let room = full.saturating_sub(right.iter().map(Span::width).sum::<usize>() + 2);
+        let (left, right) = self.header_ends(room);
+        let (lw, rw) = (width(&left), width(&right));
+        let meters = crate::meters::min_width(&self.meters);
+        let one_line = lw + 4 + meters + 4 + rw <= full;
+        let (id_row, meter_row) = if one_line { (rows[1], rows[1]) } else { (rows[0], rows[1]) };
+        let r = Rect { x: id_row.x + id_row.width.saturating_sub(rw as u16), width: (rw as u16).min(id_row.width), ..id_row };
+        f.render_widget(Paragraph::new(Line::from(left)).style(Style::new().bg(PANEL)), Rect { width: (lw as u16).min(id_row.width), ..id_row });
+        f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
         if !self.sh.is_root {
             // after the DRY RUN label when there is one
-            let x = if self.sh.dry_run { 9 } else { 0 };
+            let x = if self.sh.dry_run { 10 } else { 0 };
             hit(Rect { x: r.x + x, y: r.y, width: 11u16.min(r.width.saturating_sub(x)), height: 1 }, Hit::ReadOnly);
         }
-        f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
-        f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
+        let m = if one_line {
+            // between the two ends, four columns from each
+            let x = meter_row.x + lw as u16 + 4;
+            Rect { x, width: (meter_row.width as usize).saturating_sub(lw + rw + 8) as u16, ..meter_row }
+        } else {
+            meter_row
+        };
+        crate::meters::draw(f, m, &self.meters);
     }
 
     /// The terminal panel: a bordered screen of the shell, lit when it has the keyboard.
