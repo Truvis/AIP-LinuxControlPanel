@@ -12,7 +12,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Color;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::engine::{Plan, Step};
@@ -158,11 +158,17 @@ impl Tuning {
         let k = row.knob();
         let Some(now) = row.value.clone() else { return Act::info(format!("{} isn't on this system", k.name)) };
         self.editing = Some(pos);
-        let hint = format!("now {now} · default {}{}", k.default, if k.systemd.is_empty() { String::new() } else { format!(" · systemd {}", k.systemd) });
+        let hint = value_hint(&row, &now);
         let choices: Vec<&str> = row.choices.iter().map(String::as_str).collect();
-        let value = if choices.is_empty() { Field::new("Value", now.clone(), &format!("{hint}. {}", k.values)) } else { Field::choice("Value", &now, &choices, &format!("{hint}. {}", k.values)) };
         let place = row.dev.as_ref().map_or(k.place(), |d| k.place().replace('*', d));
-        Act::Form { title: format!(" {} ({place}) ", row.label()), fields: vec![value, Field::check("Keep after reboot", true, "also set at boot (sysctl.d, tmpfiles.d or a udev rule)")], tag: "tuning-set" }
+        let mut fields = vec![if choices.is_empty() { Field::new("Value", now.clone(), &hint) } else { Field::choice("Value", &now, &choices, &hint) }];
+        // a sysctl takes what its kernel takes, also off the list: a distribution's own level,
+        // a bitmask the list doesn't spell out
+        if !choices.is_empty() && matches!(k.source, tn::Source::Sysctl(_)) {
+            fields.push(Field::new("Or another value", "", "used instead of the choice above when filled in; the kernel refuses a value it doesn't take, and then nothing is changed"));
+        }
+        fields.push(Field::check("Keep after reboot", true, "also set at boot (sysctl.d, tmpfiles.d or a udev rule)"));
+        Act::Form { title: format!(" {} ({place}) ", row.label()), fields, tag: "tuning-set" }
     }
 
     /// Details: what a setting does, its values, default, the file that sets it at boot, the doc.
@@ -178,12 +184,26 @@ impl Tuning {
             lines.push(kv("systemd sets", k.systemd, FG));
         }
         lines.push(kv("At boot", row.boot.as_ref().map_or("nothing sets it".to_string(), |(v, f)| format!("{v} (from {f})")), FG));
-        if !row.choices.is_empty() {
-            lines.push(kv("Takes", row.choices.join(", "), FG));
-        }
         lines.push(Line::from(""));
         lines.push(Line::from(format!("{}.", k.about)));
-        lines.push(Line::from(format!("Values: {}.", k.values)));
+        let now = row.value.clone().unwrap_or_default();
+        let listed = value_list(&row, &now);
+        if listed.is_empty() {
+            if !row.choices.is_empty() {
+                lines.push(kv("Takes", row.choices.join(", "), FG));
+            }
+            lines.push(Line::from(format!("Values: {}.", k.values)));
+        } else {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Values", bold(FG))));
+            for (v, m, on) in listed {
+                lines.push(Line::from(vec![Span::styled(format!("{}{v:>10}  ", if on { "▸" } else { " " }), if on { bold(ACCENT) } else { fg(FG) }), Span::styled(m, fg(if on { FG } else { MUTED }))]));
+            }
+            if let Some(a) = tn::advice(k) {
+                lines.push(Line::from(""));
+                lines.push(Line::from(format!("When to change it: {a}.")));
+            }
+        }
         lines.push(Line::from(""));
         lines.push(kv("Documented", k.doc, CYAN));
         Act::Detail(row.label(), lines)
@@ -409,7 +429,10 @@ impl View for Tuning {
             "tuning-set" => {
                 let pos = self.editing.ok_or("no setting")?;
                 let row = self.rows().get(pos).cloned().ok_or("no setting")?;
-                tn::set_plan(&self.ctx(), &row, values.first().map(String::as_str).unwrap_or(""), keep(1)).map(Act::Confirm)
+                // Value, then (a sysctl with choices) Or another value, then Keep after reboot
+                let (other, keep_at) = if values.len() == 3 { (values[1].trim(), 2) } else { ("", 1) };
+                let value = if other.is_empty() { values.first().map(String::as_str).unwrap_or("") } else { other };
+                tn::set_plan(&self.ctx(), &row, value, keep(keep_at)).map(Act::Confirm)
             }
             "tuning-bdp" => {
                 let num = |i: usize| values.get(i).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
@@ -447,4 +470,41 @@ impl View for Tuning {
         let n = self.data.as_ref()?.suggestions.len();
         (n > 0).then(|| (n.to_string(), YELLOW))
     }
+}
+
+/// Every value a setting takes with what it means (from the kernel's documentation, and a
+/// distribution's own levels), the value it has now marked; one it has that isn't listed is
+/// listed too. Empty when nothing is known value by value.
+fn value_list(row: &tn::Row, now: &str) -> Vec<(String, String, bool)> {
+    let k = row.knob();
+    let tn::Source::Sysctl(key) = k.source else { return Vec::new() };
+    let levels = tn::levels(key);
+    if levels.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<(String, String, bool)> = levels.iter().map(|(val, m)| (val.to_string(), m.to_string(), *val == now)).collect();
+    if !now.is_empty() && !levels.iter().any(|(val, _)| *val == now) {
+        v.push((now.to_string(), "not in the kernel's documentation: this kernel's own (a distribution patch, or a bitmask's combination)".into(), true));
+    }
+    v
+}
+
+/// The form's hint for a setting's value: now and the defaults, every value with what it
+/// means (the one it has now marked), and when to change it.
+fn value_hint(row: &tn::Row, now: &str) -> String {
+    let k = row.knob();
+    let mut h = format!("now {now} · kernel default {}{}", k.default, if k.systemd.is_empty() { String::new() } else { format!(" · systemd sets {}", k.systemd) });
+    let listed = value_list(row, now);
+    if listed.is_empty() {
+        h.push_str(&format!("\n{}", k.values));
+        return h;
+    }
+    let w = listed.iter().map(|(v, _, _)| v.chars().count()).max().unwrap_or(1);
+    for (v, m, on) in &listed {
+        h.push_str(&format!("\n {} {v:>w$}  {m}", if *on { "▸" } else { " " }));
+    }
+    if let Some(a) = tn::advice(k) {
+        h.push_str(&format!("\nWhen to change it: {a}"));
+    }
+    h
 }

@@ -247,7 +247,7 @@ _ctrlpanel() {
             *) _arguments $common '--json[JSON output]' '1:process ID or subcommand:(signal set)' && ret=0 ;;
           esac
           ;;
-        tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
+        tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest check apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
         manpage) ret=0 ;;
         startup) _ctrlpanel_startup && ret=0 ;;

@@ -133,11 +133,18 @@ settings have a row per disk.
 .BR "tune suggest" " [" \-\-json ]
 Suggestions for this machine, each with the evidence it fired on and whose advice it follows.
 .TP
+.BR "tune check" " [" \-\-json ]
+The settings whose value here the panel doesn't offer or describe: a distribution's kernel can
+take values the kernel's documentation doesn't list (Debian's and Ubuntu's perf_event_paranoid 3
+and 4). Exits 1 when a value has no description.
+.TP
 .BR "tune apply" " [" \-\-yes ]
 Apply every suggestion, now and at boot, as one change.
 .TP
 .BI "tune set" " SETTING VALUE" "\fR [" \-\-yes "\fR]"
-Change one setting now and at boot.
+Change one setting now and at boot. A sysctl takes any value its kernel takes, also one off the
+listed choices (a distribution's own level, a bitmask's combination); the preview says what the
+value means where it is known, and the kernel refuses one it doesn't take.
 .I SETTING
 is a sysctl key, the name of a /sys setting (transparent_hugepage, cpu_governor, zswap...), or
 .IR io_scheduler:DISK " or " read_ahead_kb:DISK .

@@ -71,8 +71,9 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 |---|---|---|---|
 | `tune` | Kernel settings: the value now, the documented default, what boot sets (a disk's settings per disk) | `--json` | no |
 | `tune suggest` | Suggestions for this machine, with the evidence and whose advice each follows | `--json` | no |
+| `tune check` | The settings whose value here the panel doesn't offer or describe: a distribution's kernel can take values the kernel's documentation doesn't list (Debian's and Ubuntu's perf_event_paranoid 3 and 4). Exits 1 when a value has no description | `--json` | no |
 | `tune apply` | Apply every suggestion, now and at boot, as one change | `--yes`, `--dry-run` | yes |
-| `tune set SETTING VALUE` | Change one setting now and at boot; SETTING is a sysctl key, a /sys setting's name or `io_scheduler:DISK`, `read_ahead_kb:DISK` | `--yes`, `--dry-run` | yes |
+| `tune set SETTING VALUE` | Change one setting now and at boot; SETTING is a sysctl key, a /sys setting's name or `io_scheduler:DISK`, `read_ahead_kb:DISK`. A sysctl takes any value its kernel takes, also one off its listed choices (a distribution's own level, a bitmask's combination): the preview says what the value means where it is known, and the kernel refuses one it doesn't take | `--yes`, `--dry-run` | yes |
 | `tune profiles` | The built-in profiles and those saved in /etc/ctrlpanel/profiles | `--json` | no |
 | `tune profile NAME` | Apply a profile, now and at boot, as one change | `--yes`, `--dry-run` | yes |
 | `tune buffers MBIT RTT_MS` | TCP buffer limits for a link (ESnet's cases by bandwidth-delay product; limits only raised) | `--yes`, `--dry-run` | yes |

@@ -103,6 +103,7 @@ USAGE
                                               its firewall rules, as a change that waits to be kept
   ctrlpanel tune [--json]                     kernel settings: the value now, the default, what boot sets
   ctrlpanel tune suggest [--json]             suggestions for this machine, with the evidence and the advice
+  ctrlpanel tune check [--json]               values here the panel doesn't offer or describe (a distribution's own)
   ctrlpanel tune apply [--yes]                apply every suggestion, now and at boot, as one change
   ctrlpanel tune set SETTING VALUE [--yes]    change one setting now and at boot (SETTING: a sysctl key, a
                                               /sys setting's name, or io_scheduler:DISK, read_ahead_kb:DISK)
@@ -1262,6 +1263,20 @@ fn tune_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 println!("change one with: ctrlpanel tune set SETTING VALUE");
             }
             ExitCode::SUCCESS
+        }
+        // what on this system the panel doesn't offer or describe: a distribution's own value
+        (Some("check"), 1) => {
+            let c = tn::check(&rows);
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&c.iter().map(|(n, v, w)| serde_json::json!({"setting": n, "value": v, "issue": w})).collect::<Vec<_>>()).unwrap_or_default());
+            } else if c.is_empty() {
+                println!("every setting's value here is offered and described ({} settings read)", rows.iter().filter(|r| r.value.is_some()).count());
+            } else {
+                for (n, v, w) in &c {
+                    println!("{n:<34} {v:<12} {w}");
+                }
+            }
+            if c.iter().any(|(_, _, w)| w.starts_with("no description")) { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
         (Some("suggest"), 1) => {
             let s = tn::suggest(&rows, &tn::Facts::gather(&fsys::Root::default()));
