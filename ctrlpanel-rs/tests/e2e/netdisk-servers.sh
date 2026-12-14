@@ -22,6 +22,10 @@ if getent passwd nbd >/dev/null; then
 fi
 printf '[generic]\n%s    allowlist = true\n[data]\n    exportname = /srv/nbd/data.img\n    readonly = false\n' "$owner" >/etc/nbd-server/config
 IQN=iqn.2026-12.test.ctrlpanel:disk1
+# a guest prepared before targetcli was on the list
+if ! command -v tgt-admin >/dev/null && ! command -v targetcli >/dev/null && command -v dnf >/dev/null; then
+    dnf -y -q install targetcli >/dev/null 2>&1
+fi
 if command -v tgt-admin >/dev/null; then
     mkdir -p /etc/tgt/conf.d
     cat >/etc/tgt/conf.d/ctrlpanel-test.conf <<CONF
