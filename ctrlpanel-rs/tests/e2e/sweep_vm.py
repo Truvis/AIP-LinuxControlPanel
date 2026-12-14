@@ -62,7 +62,7 @@ def groups(fam):
                              (f"python3 /work/netdisk_ui.py {B}", 1200)]),
         "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200)]),
         # AIDE builds and checks its database: well over an hour under emulation (TCG)
-        "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 7200),
+        "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 10800),
                               (f"python3 /work/controls_ui.py {B}", 900),
                               # installs auditd itself where the controls left it out
                               (f"bash /work/e2e-auditd-rules.sh {B} /work/audit-triggers.sh", 2400)]),
