@@ -248,6 +248,15 @@ pub fn check_mounts(mounts: &[Mount]) -> Vec<Health> {
         .collect()
 }
 
+/// Whether each mounted share's server answers on its port, without touching the mount: for a
+/// reconnect, whose umount -f a statfs still waiting on the mount (in this process) would find
+/// busy.
+pub fn check_servers(st: &mut State) {
+    for m in st.mounts.iter_mut().filter(|m| m.mounted) {
+        m.server_up = server_port(&m.kind, &m.source).map(|(h, p)| port_answers(&h, p, std::time::Duration::from_secs(2)));
+    }
+}
+
 /// Put what [`check_mounts`] found into `st`: each mount's answer, and a warning for each one
 /// that doesn't answer, with why as far as can be told and what to do.
 pub fn apply_health(st: &mut State, health: &[Health]) {

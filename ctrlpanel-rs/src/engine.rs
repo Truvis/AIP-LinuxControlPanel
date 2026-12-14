@@ -1680,7 +1680,9 @@ fn lock_wait_retry(argv: &[String], o: &crate::util::Output) -> Option<Vec<Strin
 /// then finds the mount still held by whatever was waiting in one, such as a statfs from a
 /// health check: that lets go a moment later, and the same command then unmounts it.
 fn forced_umount_busy(argv: &[String], o: &crate::util::Output) -> bool {
-    forced_umount(argv) && format!("{}\n{}", o.err, o.out).contains("target is busy")
+    let all = format!("{}\n{}", o.err, o.out);
+    // util-linux says "target is busy"; nfs-utils' umount.nfs and umount.nfs4, "device is busy"
+    forced_umount(argv) && (all.contains("target is busy") || all.contains("device is busy"))
 }
 
 /// umount -f (or --force, or -f among other short options), possibly under timeout(1).
@@ -1833,6 +1835,8 @@ mod tests {
         assert!(!forced_umount_busy(&argv(&["umount", "/mnt/share"]), &busy));
         assert!(!forced_umount_busy(&argv(&["umount", "-f", "/mnt/share"]), &out("umount: /mnt/share: not mounted.")));
         assert!(!forced_umount_busy(&argv(&["mount", "-f", "/mnt/share"]), &busy));
+        // Fedora 44: the NFS helper's words
+        assert!(forced_umount_busy(&argv(&["timeout", "60", "umount", "-f", "/mnt/sh-health"]), &out("umount.nfs4: /mnt/sh-health: device is busy")));
         let timed_out = crate::util::Output { code: 124, out: String::new(), err: "umount: timed out after 60s".into() };
         let mounts = "/dev/vda1 / ext4 rw 0 0\n127.0.0.1:/srv/b /mnt/my\\040share nfs4 rw 0 0\n";
         assert!(forced_umount_done(&argv(&["timeout", "60", "umount", "-f", "/mnt/share"]), &timed_out, mounts));
