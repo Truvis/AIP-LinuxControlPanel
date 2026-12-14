@@ -7,6 +7,7 @@
 # guest, with pyte): the popup tree, Space marks, an
 # action on several marked modules, and the add form. Answers every preview with Esc.
 import os, pty, re, select, sys, time, fcntl, termios, struct, subprocess, pyte
+import ptykeys
 
 ROWS, COLS = 50, 200
 subprocess.run("modprobe wireguard; modprobe vxlan", shell=True)
@@ -35,9 +36,15 @@ def text():
     return "\n".join(l.rstrip() for l in screen.display)
 
 
+_keys = None
+
+
 def key(k, t=1.0):
-    os.write(fd, k.encode())
-    pump(t)
+    # one key at a time, each read by the panel before the next is sent (ptykeys.py)
+    global _keys
+    if _keys is None:
+        _keys = ptykeys.Keys(pid, fd, pump)
+    _keys.send(k, t)
 
 
 def check(desc, cond):

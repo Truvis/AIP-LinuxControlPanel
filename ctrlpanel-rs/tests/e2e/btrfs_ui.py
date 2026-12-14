@@ -10,6 +10,7 @@
 # balances; i shows the details. The disks are cleared at the end.
 #   python3 btrfs_ui.py [path to ctrlpanel]
 import glob, os, pty, select, subprocess, sys, time, fcntl, termios, struct, pyte
+import ptykeys
 
 CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
 ROWS, COLS = 50, 220
@@ -53,9 +54,15 @@ def text():
     return "\n".join(l.rstrip() for l in screen.display)
 
 
+_keys = None
+
+
 def key(k, t=1.0):
-    os.write(fd, k.encode())
-    pump(t)
+    # one key at a time, each read by the panel before the next is sent (ptykeys.py)
+    global _keys
+    if _keys is None:
+        _keys = ptykeys.Keys(pid, fd, pump)
+    _keys.send(k, t)
 
 
 def check(desc, cond):
