@@ -28,7 +28,7 @@ read-only CD made at boot (genisoimage, volume CPWORK) when $CTRLPANEL_WORK_ISO 
 copies it to /work the first time; what a test writes there stays in the guest. The overlay disk, the serial socket and QEMU's log
 go next to this script's state folder ($CTRLPANEL_VM_DIR, default ./vm).
 """
-import os, re, signal, socket, subprocess, sys, time
+import json, os, re, signal, socket, subprocess, sys, time
 
 HERE = os.path.abspath(os.environ.get("CTRLPANEL_VM_DIR", "vm"))
 WORK = os.path.abspath(os.environ.get("CTRLPANEL_WORK", "work"))
@@ -77,7 +77,12 @@ def boot(name, image, mem="2048"):
     overlay = os.path.join(HERE, f"{name}.qcow2")
     if os.path.exists(overlay):
         os.remove(overlay)
-    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", os.path.abspath(image), overlay, "8G"], check=True)
+    # 8 GiB, or the image's own size where that is bigger: an overlay smaller than its image
+    # cuts the disk short, and the kernel drops a partition table whose partitions end past the
+    # end (AlmaLinux 9's 10 GiB cloud image then found no root file system)
+    info = json.loads(subprocess.run(["qemu-img", "info", "--output=json", os.path.abspath(image)], capture_output=True, text=True, check=True).stdout)
+    size = max(8 << 30, int(info.get("virtual-size", 0)))
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", os.path.abspath(image), overlay, str(size)], check=True)
     sp = sock_path(name)
     if os.path.exists(sp):
         os.remove(sp)
