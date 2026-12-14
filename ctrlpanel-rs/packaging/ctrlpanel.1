@@ -611,6 +611,10 @@ manager to finish. Held packages, packages Ubuntu is still phasing in and packag
 removal are named; where apt's 3.0 solver is in charge (Ubuntu 26.04) it won't remove a package
 installed by hand even in a full upgrade, and the preview names that package and offers
 .BR "pkg install" " NAME."
+A source that doesn't refresh (an unsigned or unreachable third\-party repository) doesn't stop
+the upgrade: apt upgrades from the sources that did refresh, dnf leaves the repository out
+(\-\-setopt=skip_if_unavailable=True), and the preview names each one with why. When no source
+refreshes at all the upgrade stops and says so.
 With \-\-dry\-run the preview reads the cached metadata. Upgrades are not
 rolled back.
 .TP
