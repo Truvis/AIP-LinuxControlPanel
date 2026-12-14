@@ -64,7 +64,8 @@ mkdir -p /srv/ctrlpanel-lab && echo x >/srv/ctrlpanel-lab/watched.conf
 "$CP" controls auditd watch /srv/ctrlpanel-lab/watched.conf wa lab_watch --yes >/tmp/a.txt 2>&1
 check "[ -f $C ] && grep -q 'ctrlpanel controls auditd watch' $C && grep -q 'key=lab_watch' $C" "watch: written to $C with its comment"
 check "loaded lab_watch" "  and loaded"
-t=$(since); sleep 1; echo y >>/srv/ctrlpanel-lab/watched.conf; sleep 1
+# the write from a subshell, a process made after recording was turned on (see trigger_in)
+t=$(since); sleep 1; (echo y >>/srv/ctrlpanel-lab/watched.conf); sleep 1
 seen lab_watch "$t"
 check "[ \$(cat /tmp/seen.n) -gt 0 ]" "  a write is recorded under its key" || why lab_watch
 "$CP" controls auditd watch /srv/ctrlpanel-lab wa lab_dir --yes >/dev/null 2>&1

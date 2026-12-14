@@ -136,7 +136,11 @@ trigger_legacy() {
 }
 
 # The trigger for a key of a set: set 45 watches the legacy calls, the others the usual ones.
-trigger_in() { case $1 in 45-*) trigger_legacy "$2" ;; *) trigger "$2" ;; esac; }
+# in a subshell: a process made now. The kernel reads the task list ("-a task,never", in
+# Fedora's own rules) only when a process starts (auditctl(8)), so the shell running these,
+# started before the test turned recording on, records nothing itself: a write it redirects
+# would go unseen where one by a program it starts is recorded.
+trigger_in() { ( case $1 in 45-*) trigger_legacy "$2" ;; *) trigger "$2" ;; esac ); }
 
 # The keys of a rules file in rules.d, in file order (trigger says which it has a test for).
 triggers_for() {
