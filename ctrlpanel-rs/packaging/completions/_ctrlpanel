@@ -226,7 +226,8 @@ _ctrlpanel() {
             part) _arguments $common '1:subcommand:' '2:disk:_files -W /dev' '3:size (or all): ' '4:kind:(linux swap efi)' && ret=0 ;;
             format) _arguments $common '1:subcommand:' '2:partition:_files -W /dev' '3:file system:(ext4 xfs btrfs vfat swap)' '4:label: ' && ret=0 ;;
             mount) _arguments $common '--boot[add an /etc/fstab line too]' '1:subcommand:' '2:partition:_files -W /dev' '3:mount point:_files -/' '4:options: ' && ret=0 ;;
-            *) _arguments $common '--json[JSON output]' '1:subcommand:(table part format delete mount umount)' '2:partition or disk:_files -W /dev' && ret=0 ;;
+            remount) _arguments $common '1:subcommand:' '2:mount point:_directories' && ret=0 ;;
+            *) _arguments $common '--json[JSON output]' '1:subcommand:(table part format delete mount umount remount)' '2:partition or disk:_files -W /dev' && ret=0 ;;
           esac
           ;;
         container) _arguments $common '--json[JSON output]' '1:subcommand:(start stop restart policy rm)' '2:name: ' '3:policy:(no always unless-stopped on-failure)' && ret=0 ;;
@@ -308,14 +309,14 @@ _ctrlpanel() {
         shares)
           # words[1] is shares: CURRENT 2 is nfs, smb, mount or unmount, 3 its action
           if (( CURRENT == 2 )); then
-            _values 'shares' 'list[what is shared and mounted]' 'nfs[NFS exports]' 'smb[Samba shares]' 'mount[mount another machine share]' 'unmount[unmount one and forget it]' && ret=0
+            _values 'shares' 'list[what is shared and mounted]' 'nfs[NFS exports]' 'smb[Samba shares]' 'mount[mount another machine share]' 'unmount[unmount one and forget it]' 'remount[reconnect one mounted from fstab]' && ret=0
           elif (( CURRENT == 3 )) && [[ $words[2] == nfs ]]; then
             _values 'nfs' 'add[export a directory]' 'remove[stop exporting it]' && ret=0
           elif (( CURRENT == 3 )) && [[ $words[2] == smb ]]; then
             _values 'smb' 'add[share a directory]' 'remove[stop sharing it]' 'password[set a Samba password]' && ret=0
           elif (( CURRENT == 3 )) && [[ $words[2] == mount ]]; then
             _values 'kind' 'nfs[HOST:/path]' 'smb[//HOST/share]' && ret=0
-          elif (( CURRENT == 3 )) && [[ $words[2] == unmount ]]; then
+          elif (( CURRENT == 3 )) && [[ $words[2] == unmount || $words[2] == remount ]]; then
             _directories && ret=0
           elif (( CURRENT == 4 )) && [[ $words[2] == smb && $words[3] == password ]]; then
             _users && ret=0

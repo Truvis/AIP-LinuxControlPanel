@@ -611,6 +611,10 @@ manager to finish. Held packages, packages Ubuntu is still phasing in and packag
 removal are named; where apt's 3.0 solver is in charge (Ubuntu 26.04) it won't remove a package
 installed by hand even in a full upgrade, and the preview names that package and offers
 .BR "pkg install" " NAME."
+A source that doesn't refresh (an unsigned or unreachable third\-party repository) doesn't stop
+the upgrade: apt upgrades from the sources that did refresh, dnf leaves the repository out
+(\-\-setopt=skip_if_unavailable=True), and the preview names each one with why. When no source
+refreshes at all the upgrade stops and says so.
 With \-\-dry\-run the preview reads the cached metadata. Upgrades are not
 rolled back.
 .TP
@@ -800,10 +804,14 @@ What this machine serves and mounts: NFS exports from /etc/exports and /etc/expo
 client with its access in words, and whether the kernel exports it now: exportfs \-v), Samba
 shares as testparm \-s loads them (path, read-only or not, who may connect, guests), the users
 with a Samba password (pdbedit \-L), and other machines' NFS and SMB shares mounted here or in
-/etc/fstab. What is risky or broken is listed after: no_root_squash, read-write to everyone,
-insecure, an option list apart from its client (a space before "("), guests who can write, SMB1
-allowed, users without a Samba password, a password in /etc/fstab. Exit 2 when something is
-risky. In the panel: Storage \(fc Shares.
+/etc/fstab, each mounted one with whether it answers: a statvfs of its mount point gets 2 seconds
+(an NFS mount is hard by default and waits for a dead server for ever, nfs(5)), and for one that
+doesn't, whether its server's port (2049 or 445) answers. What is risky or broken is listed
+after: no_root_squash, read-write to everyone, insecure, an option list apart from its client (a
+space before "("), guests who can write, SMB1 allowed, users without a Samba password, a
+password in /etc/fstab, a mounted share that doesn't answer or is stale. Exit 2 when something
+is risky or a mounted share doesn't answer. In the panel: Storage \(fc Shares, checked again
+every 30 seconds while it is open.
 .TP
 \fBshares nfs add\fP \fIPATH CLIENTS\fP [\fBrw\fP|\fBro\fP] [\fIOPTIONS\fP]
 Export \fIPATH\fP to \fICLIENTS\fP (host names, addresses, networks such as 10.0.0.0/24,
@@ -848,6 +856,12 @@ that local user (uid= and gid=), so they can write.
 \fBshares unmount\fP \fIDIR\fP
 Unmount a share mounted from another machine and forget it: its fstab line, and the
 credentials file the panel made for it.
+.TP
+\fBshares remount\fP \fIDIR\fP
+Reconnect a share mounted from /etc/fstab: umount \-f (for an unreachable NFS server,
+umount(8); not \-l, after which the share can't be mounted again), mount \fIDIR\fP again,
+and check that it answers. A share mounted by hand is refused: how to mount it isn't written
+down. Changes no setting, so there is nothing to roll back.
 .TP
 .BR netdisk " [" list "] [" \-\-json ]
 Network block devices: NBD devices (configured in /etc/nbdtab or connected: /sys/block/nbdN/pid),
@@ -1197,6 +1211,12 @@ line by UUID too (options default to defaults,nofail).
 .TP
 .BI "disk umount" " PART" | DIR
 Unmount it; /, /boot, /boot/efi, /usr, /var and /home are refused. A rollback mounts it again.
+.TP
+.BI "disk remount" " DIR"
+Mount the file system at DIR again in place (mount \-o remount DIR), which applies its
+/etc/fstab options again (given only the directory, mount reads /etc/fstab, mount(8)). One the
+kernel made read-only after an error is pointed at dmesg and fsck first. A network share is
+reconnected as \fBshares remount\fP does.
 .TP
 .BR pv " [" \-\-json "] | " "pv add" " \fIDEV\fP | " "pv remove" " \fIDEV\fP"
 LVM physical volumes: the list; make one of an empty, unmounted device (refused when it holds a

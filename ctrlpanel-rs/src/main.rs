@@ -1897,7 +1897,10 @@ fn shares_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         return fail("changing shares needs root (try --dry-run to preview)".into());
     }
     let ctx = Ctx::system(d.family);
-    let st = shares::read(&ctx);
+    let mut st = shares::read(&ctx);
+    // whether each mounted share answers (2 s each at most: a dead server doesn't hang this)
+    let health = shares::check_mounts(&st.mounts);
+    shares::apply_health(&mut st, &health);
     let access = |w: Option<&&str>| match w.copied() {
         None | Some("ro") => Ok(false),
         Some("rw") => Ok(true),
@@ -1922,7 +1925,12 @@ fn shares_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             println!("{}", paint("Mounted from other machines", "1"));
             for m in &st.mounts {
-                println!("  {:<5} {:<30} {:<24} {}{}{}", m.kind.to_uppercase(), m.source, m.target, if m.mounted { "mounted" } else { "not mounted" }, if m.fstab { ", in fstab" } else { "" }, if m.ours { "  (ctrlpanel)" } else { "" });
+                let state = match (&m.answer, m.server_up) {
+                    (Some(sys::storage::Answer::Yes), _) => "mounted, answering".to_string(),
+                    (Some(a), up) => format!("mounted, {}{}", a.label(), match up { Some(false) => ", server down", Some(true) => ", server up", None => "" }),
+                    (None, _) => (if m.mounted { "mounted" } else { "not mounted" }).to_string(),
+                };
+                println!("  {:<5} {:<30} {:<24} {}{}{}", m.kind.to_uppercase(), m.source, m.target, state, if m.fstab { ", in fstab" } else { "" }, if m.ours { "  (ctrlpanel)" } else { "" });
             }
             for w in &st.warnings {
                 let c = match w.level {
@@ -1932,7 +1940,9 @@ fn shares_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 };
                 println!("{}  {}: {}", paint(&format!("{:<6}", format!("{:?}", w.level).to_lowercase()), c), w.about, w.text);
             }
-            return if st.warnings.iter().any(|w| w.level == Level::Risk) { ExitCode::from(2) } else { ExitCode::SUCCESS };
+            // 2: a risk, or a mounted share that doesn't answer (for a monitoring script)
+            let down = st.mounts.iter().any(|m| m.answer.as_ref().is_some_and(|a| *a != sys::storage::Answer::Yes));
+            return if down || st.warnings.iter().any(|w| w.level == Level::Risk) { ExitCode::from(2) } else { ExitCode::SUCCESS };
         }
         ["nfs", "add", path, clients, more @ ..] if more.len() <= 2 => match access(more.first()) {
             Ok(rw) => shares::nfs_add_plan(&ctx, &st, path, clients, rw, more.get(1).copied().unwrap_or("")),
@@ -1951,7 +1961,8 @@ fn shares_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         ["smb", "password", user] => shares::smb_password_plan(&ctx, &st, user),
         ["mount", kind @ ("nfs" | "smb"), source, target, more @ ..] if more.len() <= 2 => shares::mount_plan(&ctx, &st, kind, source, target, more.first().copied().unwrap_or(""), more.get(1).copied().unwrap_or("")),
         ["unmount", target] => shares::unmount_plan(&ctx, &st, target),
-        _ => Err("usage: ctrlpanel shares [list] | nfs add PATH CLIENTS [rw|ro] [OPTIONS] | nfs remove PATH [CLIENT] | smb add NAME PATH [rw|ro] [USERS|guest] | smb remove NAME | smb password USER | mount nfs HOST:/PATH DIR | mount smb //HOST/SHARE DIR [USER|guest] [OWNER] | unmount DIR".into()),
+        ["remount", target] => shares::remount_plan(&st, target),
+        _ => Err("usage: ctrlpanel shares [list] | nfs add PATH CLIENTS [rw|ro] [OPTIONS] | nfs remove PATH [CLIENT] | smb add NAME PATH [rw|ro] [USERS|guest] | smb remove NAME | smb password USER | mount nfs HOST:/PATH DIR | mount smb //HOST/SHARE DIR [USER|guest] [OWNER] | unmount DIR | remount DIR".into()),
     };
     plan_or_fail(plan, o)
 }
@@ -4057,6 +4068,23 @@ fn disk_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             let opts = if arg(3).is_empty() { if o.boot { "defaults,nofail".to_string() } else { "defaults".to_string() } } else { arg(3) };
             disks::mount_plan(&Ctx::system(d.family), p, &arg(2), &opts, o.boot).map(|p| (p, None))
         }),
+        // a mounted file system again in place, with /etc/fstab's options (a network share is
+        // reconnected: ctrlpanel shares remount)
+        Some("remount") => {
+            let want = arg(1);
+            let target = want.trim_end_matches('/');
+            let target = if target.is_empty() { "/" } else { target };
+            match sys::storage::mounts_within(true, std::time::Duration::from_millis(300)).into_iter().find(|m| m.target == target) {
+                Some(m) if sys::storage::is_network(&m.fstype) => {
+                    let mut st = sys::shares::read(&Ctx::system(d.family));
+                    let h = sys::shares::check_mounts(&st.mounts);
+                    sys::shares::apply_health(&mut st, &h);
+                    sys::shares::remount_plan(&st, target).map(|p| (p, None))
+                }
+                Some(m) => sys::manage::remount_plan(target, &m.fstype, &m.options, &sys::manage::fstab_now()).map(|p| (p, None)),
+                None => Err(format!("nothing is mounted at {}", util::sanitize(&want))),
+            }
+        }
         // a partition, or the place it is mounted
         Some("umount") => {
             let want = arg(1);

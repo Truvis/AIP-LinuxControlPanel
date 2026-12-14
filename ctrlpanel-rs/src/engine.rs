@@ -1675,11 +1675,32 @@ fn lock_wait_retry(argv: &[String], o: &crate::util::Output) -> Option<Vec<Strin
     Some(v)
 }
 
+/// A forced unmount (umount -f, possibly under timeout) that found the mount busy. umount -f
+/// first aborts the requests waiting on the unreachable server (the file system's umount_begin),
+/// then finds the mount still held by whatever was waiting in one, such as a statfs from a
+/// health check: that lets go a moment later, and the same command then unmounts it.
+fn forced_umount_busy(argv: &[String], o: &crate::util::Output) -> bool {
+    let at = argv.iter().position(|a| a.rsplit('/').next() == Some("umount"));
+    at.is_some_and(|i| argv[i + 1..].iter().any(|a| a == "-f" || a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))))
+        && format!("{}\n{}", o.err, o.out).contains("target is busy")
+}
+
 /// Run a step's command; once more, waiting for dpkg's lock, when another package run held it
 /// ([`lock_wait_retry`]); and once more after refreshing the metadata when it failed only
 /// because that was out of date ([`stale_metadata_refresh`]). The output says which.
 fn run_step(argv: &[String], timeout: Duration) -> crate::util::Output {
     let mut o = run_with_start_limit_retry(argv, timeout);
+    let mut tries = 1;
+    while !o.ok() && tries < 4 && forced_umount_busy(argv, &o) {
+        std::thread::sleep(Duration::from_secs(2));
+        o = run_with_start_limit_retry(argv, timeout);
+        tries += 1;
+    }
+    if tries > 1 {
+        // the first line is what a failure reports (Output::reason): umount's own, then this
+        let note = format!("the mount was busy: umount -f ran {tries} times, 2 s apart");
+        o.err = if o.ok() { format!("({note})\n{}", o.err) } else { format!("{} ({note})\n{}", o.reason(), o.err) };
+    }
     if o.ok() {
         return o;
     }
@@ -1791,6 +1812,12 @@ mod tests {
         assert_eq!(lock_wait_retry(&argv(&["apt-get", "-y", "-o", "DPkg::Lock::Timeout=300", "upgrade"]), &held), None);
         assert_eq!(lock_wait_retry(&argv(&["apt-get", "-y", "install", "x"]), &out("E: Unable to locate package x")), None);
         assert_eq!(lock_wait_retry(&argv(&["dnf", "-y", "install", "x"]), &held), None);
+        let busy = out("umount: /mnt/share: target is busy.");
+        assert!(forced_umount_busy(&argv(&["timeout", "60", "umount", "-f", "/mnt/share"]), &busy));
+        assert!(forced_umount_busy(&argv(&["/usr/bin/umount", "-fv", "/mnt/share"]), &busy));
+        assert!(!forced_umount_busy(&argv(&["umount", "/mnt/share"]), &busy));
+        assert!(!forced_umount_busy(&argv(&["umount", "-f", "/mnt/share"]), &out("umount: /mnt/share: not mounted.")));
+        assert!(!forced_umount_busy(&argv(&["mount", "-f", "/mnt/share"]), &busy));
     }
 
     /// A fresh, empty directory to use as the managed system, unique to this test and process.
