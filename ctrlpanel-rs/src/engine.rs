@@ -1680,9 +1680,21 @@ fn lock_wait_retry(argv: &[String], o: &crate::util::Output) -> Option<Vec<Strin
 /// then finds the mount still held by whatever was waiting in one, such as a statfs from a
 /// health check: that lets go a moment later, and the same command then unmounts it.
 fn forced_umount_busy(argv: &[String], o: &crate::util::Output) -> bool {
+    forced_umount(argv) && format!("{}\n{}", o.err, o.out).contains("target is busy")
+}
+
+/// umount -f (or --force, or -f among other short options), possibly under timeout(1).
+fn forced_umount(argv: &[String]) -> bool {
     let at = argv.iter().position(|a| a.rsplit('/').next() == Some("umount"));
     at.is_some_and(|i| argv[i + 1..].iter().any(|a| a == "-f" || a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))))
-        && format!("{}\n{}", o.err, o.out).contains("target is busy")
+}
+
+/// A forced unmount that ran out of time with its mount point already off the mount table
+/// (`mounts`, /proc/self/mounts): NFS's last calls to an unreachable server, as the file system
+/// goes, can outlast the unmount itself. That is an unmount done, not a failure.
+fn forced_umount_done(argv: &[String], o: &crate::util::Output, mounts: &str) -> bool {
+    let Some(target) = argv.last().map(|t| t.trim_end_matches('/')) else { return false };
+    o.code == 124 && forced_umount(argv) && target.starts_with('/') && !mounts.lines().any(|l| l.split(' ').nth(1).is_some_and(|m| crate::sys::storage::unescape(m) == target))
 }
 
 /// Run a step's command; once more, waiting for dpkg's lock, when another package run held it
@@ -1695,6 +1707,9 @@ fn run_step(argv: &[String], timeout: Duration) -> crate::util::Output {
         std::thread::sleep(Duration::from_secs(2));
         o = run_with_start_limit_retry(argv, timeout);
         tries += 1;
+    }
+    if !o.ok() && forced_umount_done(argv, &o, &std::fs::read_to_string("/proc/self/mounts").unwrap_or_default()) {
+        o = crate::util::Output { code: 0, err: format!("({}, with the mount already off: the file system's last calls to the unreachable server outlasted the unmount)\n", o.err.trim()), out: o.out };
     }
     if tries > 1 {
         // the first line is what a failure reports (Output::reason): umount's own, then this
@@ -1818,6 +1833,12 @@ mod tests {
         assert!(!forced_umount_busy(&argv(&["umount", "/mnt/share"]), &busy));
         assert!(!forced_umount_busy(&argv(&["umount", "-f", "/mnt/share"]), &out("umount: /mnt/share: not mounted.")));
         assert!(!forced_umount_busy(&argv(&["mount", "-f", "/mnt/share"]), &busy));
+        let timed_out = crate::util::Output { code: 124, out: String::new(), err: "umount: timed out after 60s".into() };
+        let mounts = "/dev/vda1 / ext4 rw 0 0\n127.0.0.1:/srv/b /mnt/my\\040share nfs4 rw 0 0\n";
+        assert!(forced_umount_done(&argv(&["timeout", "60", "umount", "-f", "/mnt/share"]), &timed_out, mounts));
+        assert!(!forced_umount_done(&argv(&["timeout", "60", "umount", "-f", "/mnt/my share"]), &timed_out, mounts));
+        assert!(!forced_umount_done(&argv(&["timeout", "60", "umount", "/mnt/share"]), &timed_out, mounts));
+        assert!(!forced_umount_done(&argv(&["umount", "-f", "/mnt/share"]), &busy, mounts));
     }
 
     /// A fresh, empty directory to use as the managed system, unique to this test and process.
