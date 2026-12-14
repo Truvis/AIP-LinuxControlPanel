@@ -67,7 +67,7 @@ _ctrlpanel() {
             audit) cand+=(--json --fail-only) ;;
             fix) cand+=(--failed) ;;
             history | cleanup) cand+=(--json) ;;
-            tune) [[ -z $sub || $sub == suggest || $sub == profiles ]] && cand+=(--json) ;;
+            tune) [[ -z $sub || $sub == suggest || $sub == check || $sub == profiles ]] && cand+=(--json) ;;
             mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix && $sub != new && $sub != import && $sub != export && $sub != passphrase && $sub != delete ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
@@ -257,7 +257,7 @@ _ctrlpanel() {
                 ;;
             tune)
                 if ((n == 1)); then
-                    cand=(suggest apply set profiles profile buffers)
+                    cand=(suggest check apply set profiles profile buffers)
                 elif ((n == 2)) && [[ $sub == set ]]; then
                     # setting names: the second column of `ctrlpanel tune`
                     mapfile -t cand < <(_ctrlpanel_run tune | awk 'NF > 2 && $1 != "change" { print $2 }')

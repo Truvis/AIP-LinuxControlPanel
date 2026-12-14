@@ -786,6 +786,23 @@ docker exec archb sh -c 'pacman -Sy --noconfirm && pacman -S --noconfirm --neede
 docker exec archb bash /work/e2e-arch.sh
 ```
 
+## Tuning on a real kernel
+
+A distribution's kernel can take values the kernel's documentation doesn't list (Debian's and
+Ubuntu's `kernel.perf_event_paranoid` 3 and Ubuntu's 4), and only a real kernel shows them (a
+container reads its host's). The `kernel` group of `sweep_vm.py` runs both in each guest:
+
+- `e2e-tuning.sh BINARY` (root):
+  - `tune check` finds no value without a description (and prints this kernel's differences);
+  - every setting with choices previews cleanly at its value now;
+  - a value typed in that isn't a choice previews, saying what it means, while a word isn't taken;
+  - four settings are set and rolled back (perf_event_paranoid, protected_fifos, kptr_restrict,
+    tcp_slow_start_after_idle), each checked in /proc/sys and in the sysctl.d file.
+- `tuning_ui.py BINARY`: opens every setting's form from Tuning › Settings and checks that it
+  shows the value now, offers it as a choice even off the documented list, marks it in the list
+  of what each value means, and previews that value. `ONLY=ID,ID` limits it to those settings;
+  `DUMP=1` prints each form.
+
 ## Kernel modules in QEMU
 
 Containers share their host's kernel, which may have no module support, so the module tests run

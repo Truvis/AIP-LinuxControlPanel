@@ -1554,12 +1554,251 @@ fn set_block_plan(ctx: &Ctx, row: &Row, file: &str, value: &str, keep: bool) -> 
 }
 
 /// The plan that sets one setting: now, and at boot when `keep`.
+/// What each value of a sysctl means, from the kernel's documentation, and values a
+/// distribution's kernel adds (marked by whose): for the settings form and the details.
+pub fn levels(key: &str) -> &'static [(&'static str, &'static str)] {
+    LEVELS.iter().find(|(k, _)| *k == key).map_or(&[], |(_, v)| v)
+}
+
+/// The value meanings by sysctl (see [`levels`]). Sources: docs.kernel.org admin-guide/sysctl
+/// (kernel, vm, fs, net), networking/ip-sysctl, admin-guide/LSM/Yama; distribution levels from
+/// their kernel patches.
+const LEVELS: &[(&str, &[(&str, &str)])] = &[
+    // admin-guide/sysctl/vm
+    ("vm.overcommit_memory", &[
+        ("0", "heuristic: refuses obvious overcommits of RAM plus swap (the default)"),
+        ("1", "always overcommit: allocations succeed until memory really runs out (Redis asks for it)"),
+        ("2", "never overcommit: strict accounting against swap plus overcommit_ratio of RAM"),
+    ]),
+    ("vm.panic_on_oom", &[
+        ("0", "the OOM killer ends a process and the system goes on (the default)"),
+        ("1", "panic, unless the shortage is limited to a cgroup, cpuset or memory policy"),
+        ("2", "always panic, even for a cgroup's or cpuset's shortage"),
+    ]),
+    ("vm.page-cluster", &[
+        ("0", "one page per swap read: no read-ahead (zram, fast SSD swap)"),
+        ("1", "two pages per swap read"),
+        ("2", "four pages per swap read"),
+        ("3", "eight pages per swap read (the default)"),
+    ]),
+    ("vm.unprivileged_userfaultfd", &[
+        ("0", "users without CAP_SYS_PTRACE handle only user-mode faults (the default)"),
+        ("1", "any user may use userfaultfd without limits"),
+    ]),
+    // networking/ip-sysctl and admin-guide/sysctl/net
+    ("net.ipv4.ip_forward", &[
+        ("0", "this host doesn't route IPv4 between interfaces (the default)"),
+        ("1", "routes IPv4 between interfaces; writing it resets every interface's own settings to the defaults"),
+    ]),
+    ("net.ipv6.conf.all.forwarding", &[
+        ("0", "this host doesn't route IPv6"),
+        ("1", "routes IPv6 on every interface; router advertisements are then ignored unless accept_ra is 2"),
+    ]),
+    ("net.core.default_qdisc", &[
+        ("pfifo_fast", "the kernel's built-in default: three priority bands, no queue management"),
+        ("fq_codel", "fair queueing with CoDel: keeps latency low under load, needs no tuning"),
+        ("fq", "fair queueing with pacing: the pair for the bbr congestion control"),
+        ("cake", "fair queueing, shaping and NAT awareness in one (sch_cake module)"),
+    ]),
+    ("net.ipv4.icmp_echo_ignore_all", &[
+        ("0", "answers ping (the default)"),
+        ("1", "ignores every ping to this host: hides it, and breaks monitoring that pings"),
+    ]),
+    ("net.ipv6.conf.all.disable_ipv6", &[
+        ("0", "IPv6 on (the default)"),
+        ("1", "IPv6 off on every interface; writing all also sets default, for new interfaces"),
+    ]),
+    ("net.ipv4.tcp_syncookies", &[
+        ("0", "no SYN cookies: a SYN flood fills the queue"),
+        ("1", "SYN cookies when a listener's SYN queue overflows (the default)"),
+        ("2", "SYN cookies always (for testing)"),
+    ]),
+    ("net.ipv4.tcp_fastopen", &[
+        ("0", "TCP Fast Open off"),
+        ("1", "as a client: data in the opening SYN (the default)"),
+        ("2", "as a server: accept data in the SYN"),
+        ("3", "both client and server"),
+        // other bits combine with those: 0x4 client without a cookie, 0x200 server without
+        // one, 0x400 every listener
+    ]),
+    ("net.ipv4.tcp_slow_start_after_idle", &[
+        ("0", "a connection keeps its speed after a pause"),
+        ("1", "a connection starts slow again after an idle period, RFC 2861 (the default)"),
+    ]),
+    ("net.ipv4.tcp_mtu_probing", &[
+        ("0", "off: the path MTU comes only from ICMP (the default)"),
+        ("1", "probing starts once an ICMP black hole is detected (ESnet recommends it for fast paths and jumbo frames)"),
+        ("2", "always on, starting from tcp_base_mss"),
+    ]),
+    ("net.core.bpf_jit_harden", &[
+        ("0", "BPF JIT hardening off (the default)"),
+        ("1", "hardening for programs of unprivileged users"),
+        ("2", "hardening for every program"),
+    ]),
+    // admin-guide/sysctl/kernel and admin-guide/LSM/Yama
+    ("kernel.dmesg_restrict", &[
+        ("0", "anyone may read the kernel log"),
+        ("1", "reading the kernel log (dmesg) needs CAP_SYSLOG"),
+    ]),
+    ("kernel.kptr_restrict", &[
+        ("0", "kernel addresses printed hashed"),
+        ("1", "%pK addresses show as zeros unless the reader has CAP_SYSLOG"),
+        ("2", "%pK addresses always show as zeros"),
+    ]),
+    ("kernel.yama.ptrace_scope", &[
+        ("0", "classic: a process may attach to any of the same user's processes"),
+        ("1", "restricted: only to its descendants, or one that allows it (PR_SET_PTRACER)"),
+        ("2", "admin only: attaching needs CAP_SYS_PTRACE"),
+        ("3", "no attaching at all; can't be changed again until reboot"),
+    ]),
+    ("kernel.unprivileged_bpf_disabled", &[
+        ("0", "ordinary users may call bpf()"),
+        ("1", "no bpf() for ordinary users, and it can't be turned back on until reboot"),
+        ("2", "no bpf() for ordinary users; an admin may set 0 or 1 later"),
+    ]),
+    // upstream -1 to 2 (default 2); 3 is Debian's patch (2016, also Ubuntu since 16.10, LP
+    // #1612790); 4 is Ubuntu's own (its capability check: Ubuntu kernel-team SRU for LP #2131046)
+    ("kernel.perf_event_paranoid", &[
+        ("-1", "every user may use (almost) every event, and the mlock limit is ignored"),
+        ("0", "users without CAP_PERFMON: no ftrace function or raw tracepoints"),
+        ("1", "as 0, and no CPU-wide events: users measure only their own programs"),
+        ("2", "as 1, and no kernel profiling (the kernel's default)"),
+        ("3", "Debian's and Ubuntu's kernels: no perf events at all without CAP_SYS_ADMIN"),
+        ("4", "Ubuntu's kernels: no perf events at all without CAP_SYS_ADMIN (CAP_PERFMON too once Ubuntu's fix for LP #2131046 is in)"),
+    ]),
+    ("kernel.randomize_va_space", &[
+        ("0", "no address randomization"),
+        ("1", "stack, mmap base, libraries and vDSO randomized"),
+        ("2", "as 1, and the heap too (the default without CONFIG_COMPAT_BRK)"),
+    ]),
+    ("kernel.panic_on_oops", &[
+        ("0", "try to go on after an oops"),
+        ("1", "panic at once (and reboot, when kernel.panic is set)"),
+    ]),
+    ("kernel.nmi_watchdog", &[
+        ("0", "hard lockup detector off"),
+        ("1", "hard lockup detector on (off by default in KVM guests)"),
+    ]),
+    ("kernel.numa_balancing", &[
+        ("0", "off: memory stays on the node it was allocated on"),
+        ("1", "moves pages next to the CPU using them, for less remote memory access"),
+        ("2", "memory tiering: hot pages to fast memory"),
+        ("3", "both"),
+    ]),
+    ("kernel.split_lock_mitigate", &[
+        ("0", "only a warning in the kernel log when a program splits a lock"),
+        ("1", "slows down a program that splits locks, so it can't stall the others (the default)"),
+    ]),
+    ("kernel.io_uring_disabled", &[
+        ("0", "every process may create io_uring instances (the default)"),
+        ("1", "only privileged processes and the io_uring_group may"),
+        ("2", "no process may create one, those open keep working (Google does this on ChromeOS and its production servers)"),
+    ]),
+    // sched_autogroup_enabled: admin-guide/sysctl/kernel; dev.tty: Kconfig LDISC_AUTOLOAD,
+    // LEGACY_TIOCSTI help
+    ("kernel.sched_autogroup_enabled", &[
+        ("0", "no autogroups: every task competes on its own"),
+        ("1", "each session gets its own scheduler group, so a busy build doesn't slow the desktop"),
+    ]),
+    ("dev.tty.ldisc_autoload", &[
+        ("0", "only CAP_SYS_MODULE processes may load a line discipline module by using it"),
+        ("1", "any user may load one by opening a tty with it"),
+    ]),
+    ("dev.tty.legacy_tiocsti", &[
+        ("0", "pushing characters into a terminal's input (TIOCSTI) needs CAP_SYS_ADMIN"),
+        ("1", "any process may push characters into its terminal's input"),
+    ]),
+    // admin-guide/sysctl/fs
+    ("fs.protected_symlinks", &[
+        ("0", "symlinks followed anywhere"),
+        ("1", "in sticky world-writable folders (/tmp), only the owner's or the folder owner's links are followed"),
+    ]),
+    ("fs.protected_hardlinks", &[
+        ("0", "anyone may hard-link any file"),
+        ("1", "a hard link needs ownership of the file, or read and write access to it"),
+    ]),
+    ("fs.protected_fifos", &[
+        ("0", "no limits"),
+        ("1", "in sticky world-writable folders, no O_CREAT open of someone else's FIFO"),
+        ("2", "as 1, and in sticky group-writable folders"),
+    ]),
+    ("fs.protected_regular", &[
+        ("0", "no limits"),
+        ("1", "in sticky world-writable folders, no O_CREAT open of someone else's file"),
+        ("2", "as 1, and in sticky group-writable folders"),
+    ]),
+    ("fs.suid_dumpable", &[
+        ("0", "no core dumps of programs that changed privileges (the default)"),
+        ("1", "debugging: every program dumps core, owned by the user (leaks secrets)"),
+        ("2", "dumps only to a pipe handler or an absolute path in core_pattern, readable by root"),
+    ]),
+];
+
+/// A setting whose value here isn't what the panel offers or describes: the setting's label,
+/// its value, and what is off. For `ctrlpanel tune check`: a distribution's kernel can differ
+/// from the kernel's documentation (Debian's and Ubuntu's perf_event_paranoid levels, say).
+pub fn check(rows: &[Row]) -> Vec<(String, String, String)> {
+    let mut v = Vec::new();
+    for r in rows {
+        let Some(now) = r.value.as_deref() else { continue };
+        let k = r.knob();
+        let described = match k.source {
+            Source::Sysctl(key) => {
+                let l = levels(key);
+                l.is_empty() || l.iter().any(|(val, _)| *val == now)
+            }
+            _ => true,
+        };
+        let listed = r.choices.is_empty() || r.choices.iter().any(|c| c == now);
+        match (listed, described) {
+            (true, true) => {}
+            (false, true) => v.push((r.label(), now.to_string(), format!("not among the choices ({}), but described: the form offers it as it is", r.choices.join(", ")))),
+            (_, false) => v.push((r.label(), now.to_string(), format!("no description for this value (documented: {})", match k.source {
+                Source::Sysctl(key) => levels(key).iter().map(|(val, _)| *val).collect::<Vec<_>>().join(", "),
+                _ => String::new(),
+            }))),
+        }
+    }
+    v
+}
+
+/// The setting's own advice (`Knob::values`) where it says more than [`levels`] already does: a
+/// text that only lists what two or more of the values mean is left out.
+pub fn advice(k: &Knob) -> Option<&'static str> {
+    let Source::Sysctl(key) = k.source else { return Some(k.values) };
+    let l = levels(key);
+    let listed = k.values.split([',', ';']).filter(|part| part.split_whitespace().next().is_some_and(|t| l.iter().any(|(v, _)| *v == t))).count();
+    (listed < 2).then_some(k.values)
+}
+
+/// Set a setting to `value`: one of its choices, or for a sysctl any value its kernel takes (a
+/// distribution's own level, a bitmask the list doesn't spell out), noted in the preview.
 pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, String> {
     let k = row.knob();
     let value = norm(value);
-    if !row.choices.is_empty() && !row.choices.contains(&value) {
-        return Err(format!("{} takes one of: {}", k.name, row.choices.join(", ")));
+    let off_list = !row.choices.is_empty() && !row.choices.contains(&value);
+    if off_list {
+        let Source::Sysctl(key) = k.source else { return Err(format!("{} takes one of: {}", k.name, row.choices.join(", "))) };
+        let numeric = row.choices.iter().all(|c| c.parse::<i64>().is_ok());
+        let ok = if numeric { value.parse::<i64>().is_ok() } else { !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') };
+        if !ok {
+            return Err(format!("{} takes {}", k.name, if numeric { "a whole number" } else { "one word (letters, digits, _ and -)" }));
+        }
+        let mut p = set_plan_any(ctx, row, &value, keep)?;
+        let known = levels(key).iter().find(|(v, _)| *v == value).map(|(_, m)| m.to_string());
+        p.notes.insert(0, match known {
+            Some(m) => format!("{value}: {m}"),
+            None => format!("{value} isn't one of the values listed for {} ({}): the kernel decides, and if it refuses the value nothing is changed", k.name, row.choices.join(", ")),
+        });
+        return Ok(p);
     }
+    set_plan_any(ctx, row, &value, keep)
+}
+
+/// [`set_plan`] once the value has been checked.
+fn set_plan_any(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, String> {
+    let k = row.knob();
+    let value = value.to_string();
     match k.source {
         Source::Sysctl(key) => security::set_sysctl_plan(ctx, key, &value, keep),
         Source::Block { file, .. } => set_block_plan(ctx, row, file, &value, keep),
@@ -2275,6 +2514,64 @@ mod tests {
     /// A per-disk setting has a row per whole disk (loop and dm devices left out), its udev
     /// rule round-trips, and a set writes /sys now plus the rule; a spinning disk without a
     /// scheduler gets mq-deadline suggested.
+    #[test]
+    fn every_value_described() {
+        // each sysctl offered as a choice has a meaning for every value it offers, and the
+        // kernel's default is among them where it is a plain value
+        for k in KNOBS.iter().filter(|k| !k.choices.is_empty()) {
+            let Source::Sysctl(key) = k.source else { continue };
+            let l = levels(key);
+            for c in k.choices {
+                assert!(l.iter().any(|(v, m)| v == c && m.len() > 3), "{key} = {c} has no meaning");
+            }
+            if k.default.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                assert!(k.choices.contains(&k.default), "{key}: default {} isn't a choice", k.default);
+            }
+        }
+        // advice that only repeats the values is left out; advice that adds something stays
+        let by = |key: &str| KNOBS.iter().find(|k| matches!(k.source, Source::Sysctl(s) if s == key)).unwrap();
+        assert_eq!(advice(by("kernel.perf_event_paranoid")), None);
+        assert!(advice(by("net.ipv4.ip_forward")).is_some_and(|a| a.contains("routers")));
+        // and no meaning for a setting that isn't one
+        for (key, _) in LEVELS {
+            assert!(KNOBS.iter().any(|k| matches!(k.source, Source::Sysctl(s) if s == *key)), "{key} isn't a Tuning setting");
+        }
+    }
+
+    #[test]
+    fn value_off_the_list() {
+        // Ubuntu's kernel: perf_event_paranoid 4, past the kernel's documented 2
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-tn-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Root(dir.clone());
+        root.write_atomic("/proc/sys/kernel/perf_event_paranoid", b"4\n", 0o644, None).unwrap();
+        root.write_atomic("/sys/kernel/mm/transparent_hugepage/enabled", b"always [madvise] never\n", 0o644, None).unwrap();
+        let ctx = Ctx::fake(root.clone(), crate::distro::Family::Debian, &[]);
+        let rows = read(&ctx);
+        let perf = rows.iter().find(|r| matches!(r.knob().source, Source::Sysctl("kernel.perf_event_paranoid"))).unwrap();
+        assert_eq!(perf.value.as_deref(), Some("4"));
+        // check names it as off the list but described; 9 would be undescribed
+        let c = check(std::slice::from_ref(perf));
+        assert!(c.len() == 1 && c[0].1 == "4" && c[0].2.contains("described"), "{c:?}");
+        let mut odd = perf.clone();
+        odd.value = Some("9".into());
+        assert!(check(&[odd])[0].2.starts_with("no description"));
+        // 4 again, or 3: allowed, with what it means first in the preview
+        let p = set_plan(&ctx, perf, "4", true).unwrap();
+        assert!(p.notes[0].starts_with("4: Ubuntu's kernels"), "{:?}", p.notes);
+        let p = set_plan(&ctx, perf, "3", false).unwrap();
+        assert!(p.notes[0].starts_with("3: Debian's and Ubuntu's kernels"), "{:?}", p.notes);
+        // a number nobody documents: allowed, the kernel decides
+        let p = set_plan(&ctx, perf, "7", false).unwrap();
+        assert!(p.notes[0].contains("the kernel decides"), "{:?}", p.notes);
+        // not a number: refused before anything runs
+        assert!(set_plan(&ctx, perf, "max", false).unwrap_err().contains("a whole number"));
+        // a /sys value must be one the kernel lists
+        let thp = rows.iter().find(|r| r.knob().id() == "transparent_hugepage").unwrap();
+        assert!(set_plan(&ctx, thp, "sometimes", false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn per_disk_settings() {
         let dir = std::env::temp_dir().join(format!("ctrlpanel-tn-blk-{}", std::process::id()));
