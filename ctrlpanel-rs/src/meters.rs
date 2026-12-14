@@ -145,35 +145,38 @@ struct Part {
     to: (usize, usize),
 }
 
-/// The meters as parts, left to right.
-fn parts(m: &Meters) -> Vec<Part> {
-    let label = |t: &str| Span::styled(format!("{t} "), fg(MUTED));
-    let track = |pct: f64, w: usize| Span::styled(bar(pct, w), Style::new().fg(pct_color(pct)).bg(BG));
+/// The meters as parts, left to right. Each label has a colour of its own; a value is in the
+/// level's colour once it is high; the numbers are padded to a fixed width, so a meter doesn't
+/// move as its value changes; a bar's empty part is a visible track.
+fn parts(m: &Meters, bar_w: usize) -> Vec<Part> {
+    let label = |t: &str, c| Span::styled(format!("{t} "), bold(c));
+    let track = |pct: f64, w: usize| Span::styled(bar(pct, w), Style::new().fg(pct_color(pct)).bg(BORDER));
     let value = |t: String, c| Span::styled(t, bold(c));
     // a space before the number keeps a full bar from running into 100%
     let pctv = |p: f64| value(format!(" {p:>3.0}%"), if p >= 75.0 { pct_color(p) } else { FG });
     let procs = (crate::views::PROCESSES, 0);
     let mut v = Vec::new();
     match m.cpu {
-        Some(c) => v.push(Part { full: vec![label("CPU"), track(c, 5), pctv(c)], short: vec![label("CPU"), pctv(c)], to: procs }),
-        None => v.push(Part { full: vec![label("CPU"), value("  …".into(), MUTED)], short: vec![label("CPU"), value("…".into(), MUTED)], to: procs }),
+        Some(c) => v.push(Part { full: vec![label("CPU", CYAN), track(c, bar_w), pctv(c)], short: vec![label("CPU", CYAN), pctv(c)], to: procs }),
+        None => v.push(Part { full: vec![label("CPU", CYAN), track(0.0, bar_w), value("    …".into(), MUTED)], short: vec![label("CPU", CYAN), value("   …".into(), MUTED)], to: procs }),
     }
-    v.push(Part { full: vec![label("MEM"), track(m.mem, 5), pctv(m.mem)], short: vec![label("MEM"), pctv(m.mem)], to: procs });
+    v.push(Part { full: vec![label("MEM", PURPLE), track(m.mem, bar_w), pctv(m.mem)], short: vec![label("MEM", PURPLE), pctv(m.mem)], to: procs });
     if let Some(s) = m.swap {
-        v.push(Part { full: vec![label("SWAP"), pctv(s)], short: vec![label("SWP"), pctv(s)], to: procs });
+        v.push(Part { full: vec![label("SWAP", PURPLE), pctv(s)], short: vec![label("SWP", PURPLE), pctv(s)], to: procs });
     }
     // the load against the CPUs: a full machine has a load of one per CPU
     let lp = m.load * 100.0 / m.cpus.max(1) as f64;
     let lc = if lp >= 75.0 { pct_color(lp) } else { FG };
-    let load = vec![label("LOAD"), value(format!("{:.2}", m.load), lc), Span::styled(format!("/{}", m.cpus.max(1)), fg(DIM))];
+    let load = vec![label("LOAD", YELLOW), value(format!("{:>5.2}", m.load), lc), Span::styled(format!("/{}", m.cpus.max(1)), fg(MUTED))];
     v.push(Part { short: load.clone(), full: load, to: (crate::views::TROUBLESHOOT, crate::views::TROUBLE_NOW) });
-    let io = |a: Option<(u64, u64)>, l: &str, r: &str, w: &str| match a {
-        Some((x, y)) => vec![label(l), Span::styled(r.to_string(), fg(DIM)), value(short_rate(x), FG), Span::styled(format!(" {w}"), fg(DIM)), value(short_rate(y), FG)],
-        None => vec![label(l), value("…".into(), MUTED)],
+    // rates right-aligned in 5 columns: "12.3M" at most below a terabyte a second
+    let io = |a: Option<(u64, u64)>, l: &str, c, r: &str, w: &str| match a {
+        Some((x, y)) => vec![label(l, c), Span::styled(r.to_string(), fg(MUTED)), value(format!("{:>5}", short_rate(x)), FG), Span::styled(format!(" {w}"), fg(MUTED)), value(format!("{:>5}", short_rate(y)), FG)],
+        None => vec![label(l, c), Span::styled(r.to_string(), fg(MUTED)), value("    …".into(), MUTED), Span::styled(format!(" {w}"), fg(MUTED)), value("    …".into(), MUTED)],
     };
-    let disk = io(m.disk, "DISK", "r ", "w ");
+    let disk = io(m.disk, "DISK", GREEN, "r ", "w ");
     v.push(Part { short: disk.clone(), full: disk, to: (crate::views::PROCESSES, crate::views::processes::DISK_IO) });
-    let netp = io(m.net, "NET", "↓", "↑");
+    let netp = io(m.net, "NET", ACCENT, "↓", "↑");
     v.push(Part { short: netp.clone(), full: netp, to: (crate::views::NETWORK, crate::views::NET_TRAFFIC) });
     if let Some((_, c, heat)) = &m.temp {
         let col = match heat {
@@ -181,31 +184,63 @@ fn parts(m: &Meters) -> Vec<Part> {
             hw::Heat::Warm => YELLOW,
             _ => RED,
         };
-        let t = vec![label("TEMP"), value(format!("{c:.0}°C"), col)];
+        let t = vec![label("TEMP", RED), value(format!("{c:>3.0}°C"), col)];
         v.push(Part { short: t.clone(), full: t, to: (0, 0) });
     }
     v
 }
 
-/// Draw the meters on one row; each opens where it is broken down when clicked. Short of room,
-/// the bars go first, then the meters at the right end.
+/// The narrowest the meters fit in: every one in full with the smallest gap, or None when they
+/// need their short forms.
+pub fn min_width(m: &Meters) -> usize {
+    let ps = parts(m, BAR);
+    ps.iter().map(|p| p.full.iter().map(Span::width).sum::<usize>()).sum::<usize>() + MIN_GAP * ps.len().saturating_sub(1)
+}
+
+/// The smallest gap between two meters.
+const MIN_GAP: usize = 3;
+/// The CPU and memory bars: this wide at least, wider (up to BAR_MAX) where the row has the
+/// room, rather than wide gaps.
+const BAR: usize = 6;
+const BAR_MAX: usize = 10;
+/// The widest a gap grows to before the bars take the room.
+const GAP_MAX: usize = 6;
+
+/// The meters on one row, spread evenly across it (the same gap between each two, the first at
+/// the left edge and the last at the right one); each opens where it is broken down when
+/// clicked. Short of room, the bars go first, then the meters at the right end.
 pub fn draw(f: &mut Frame, area: Rect, m: &Meters) {
-    let ps = parts(m);
-    let gap = 3usize;
-    let width = |full: bool| ps.iter().map(|p| (if full { &p.full } else { &p.short }).iter().map(Span::width).sum::<usize>() + gap).sum::<usize>();
-    let full = width(true) <= area.width as usize;
-    let mut out: Vec<(Span<'static>, Option<Hit>)> = Vec::new();
+    let w = area.width as usize;
+    // room past the smallest gaps: the gaps grow to GAP_MAX, then the two bars take the rest
+    let n = parts(m, BAR).len();
+    let spare = w.saturating_sub(min_width(m));
+    let bar_w = (BAR + spare.saturating_sub(n.saturating_sub(1) * (GAP_MAX - MIN_GAP)) / 2).min(BAR_MAX);
+    let ps = parts(m, bar_w);
+    let width = |full: bool| ps.iter().map(|p| (if full { &p.full } else { &p.short }).iter().map(Span::width).sum::<usize>()).sum::<usize>();
+    let full = width(true) + MIN_GAP * ps.len().saturating_sub(1) <= w;
+    let sizes: Vec<usize> = ps.iter().map(|p| (if full { &p.full } else { &p.short }).iter().map(Span::width).sum()).collect();
+    // as many as fit with the smallest gap, then the room left shared out between them
+    let mut n = 0usize;
     let mut used = 0usize;
-    for p in ps {
-        let spans = if full { p.full } else { p.short };
-        let w: usize = spans.iter().map(Span::width).sum();
-        if used + w > area.width as usize {
+    for s in &sizes {
+        let need = used + s + if n > 0 { MIN_GAP } else { 0 };
+        if need > w {
             break;
         }
-        used += w + gap;
+        used = need;
+        n += 1;
+    }
+    let gaps = n.saturating_sub(1);
+    let spare = w.saturating_sub(used);
+    let mut out: Vec<(Span<'static>, Option<Hit>)> = Vec::new();
+    for (i, p) in ps.into_iter().take(n).enumerate() {
+        if i > 0 {
+            // the spare columns spread over the gaps, the first ones a column wider when it doesn't divide
+            let extra = spare / gaps + usize::from(i <= spare % gaps);
+            out.push((Span::raw(" ".repeat(MIN_GAP + extra)), None));
+        }
         let h = Some(Hit::Open(p.to.0, p.to.1));
-        out.extend(spans.into_iter().map(|s| (s, h.clone())));
-        out.push((Span::raw(" ".repeat(gap)), None));
+        out.extend((if full { p.full } else { p.short }).into_iter().map(|s| (s, h.clone())));
     }
     clickable_line(f, area, out, Style::new().bg(PANEL));
 }
@@ -232,18 +267,18 @@ mod tests {
         assert!(m.cpu.is_none() && m.mem > 0.0 && m.cpus >= 1);
         assert!(!m.sample(), "one sample a second");
         // every meter goes somewhere real, and the first second has no rates yet
-        let ps = parts(&m);
+        let ps = parts(&m, BAR);
         assert!(ps.iter().all(|p| p.to.0 <= crate::views::SETTINGS && !p.full.is_empty() && !p.short.is_empty()));
         let text = |p: &Part| p.full.iter().map(|s| s.content.to_string()).collect::<String>();
         assert!(text(&ps[0]).starts_with("CPU") && text(&ps[0]).contains('…'));
         m.cpu = Some(42.0);
         m.disk = Some((2048, 3_565_158));
         m.net = Some((0, 500));
-        let all: Vec<String> = parts(&m).iter().map(text).collect();
-        assert!(all.iter().any(|t| t == "DISK r 2K w 3.4M"), "{all:?}");
-        assert!(all.iter().any(|t| t == "NET ↓0 ↑500B"), "{all:?}");
+        let all: Vec<String> = parts(&m, BAR).iter().map(text).collect();
+        assert!(all.iter().any(|t| t == "DISK r    2K w  3.4M"), "{all:?}");
+        assert!(all.iter().any(|t| t == "NET ↓    0 ↑ 500B"), "{all:?}");
         assert!(all.iter().any(|t| t.starts_with("CPU ") && t.ends_with(" 42%")), "{all:?}");
         m.cpu = Some(100.0);
-        assert!(text(&parts(&m)[0]).ends_with("█████  100%") || text(&parts(&m)[0]).ends_with("█ 100%"), "{:?}", text(&parts(&m)[0]));
+        assert!(text(&parts(&m, BAR)[0]).ends_with("██████ 100%"), "{:?}", text(&parts(&m, BAR)[0]));
     }
 }

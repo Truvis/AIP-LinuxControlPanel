@@ -801,4 +801,12 @@ impl View for Users {
     fn table(&mut self) -> Option<&mut TableView> {
         if self.is_table() { Some(&mut self.table) } else { None }
     }
+
+    /// The text pane's every line, where the tab shown isn't a table.
+    fn page_text(&mut self) -> Option<String> {
+        if self.table().is_some() {
+            return None;
+        }
+        Some(self.text.plain()).filter(|t| !t.trim().is_empty())
+    }
 }

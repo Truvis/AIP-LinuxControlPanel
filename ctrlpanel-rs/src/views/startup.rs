@@ -662,4 +662,12 @@ impl View for Startup {
     fn table(&mut self) -> Option<&mut TableView> {
         (self.sub < BOOT).then_some(&mut self.table)
     }
+
+    /// The text pane's every line, where the tab shown isn't a table.
+    fn page_text(&mut self) -> Option<String> {
+        if self.table().is_some() {
+            return None;
+        }
+        Some(self.text.plain()).filter(|t| !t.trim().is_empty())
+    }
 }

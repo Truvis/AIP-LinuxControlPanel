@@ -1247,6 +1247,11 @@ pub fn default_dir() -> String {
 
 /// Write `text` as a new file in `dir` (made 0700 if missing), mode 0600; returns its path.
 pub fn save(dir: &str, section: &str, text: &str) -> Result<String, String> {
+    save_as(dir, section, "md", text)
+}
+
+/// [`save`] with another file extension (Copy's text files).
+pub fn save_as(dir: &str, section: &str, ext: &str, text: &str) -> Result<String, String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{dir}: {e}"))?;
@@ -1256,7 +1261,7 @@ pub fn save(dir: &str, section: &str, text: &str) -> Result<String, String> {
     let base = format!("{}/ctrlpanel-{section}-{host}-{stamp}", dir.trim_end_matches('/'));
     let mut n = 1;
     let (path, mut f) = loop {
-        let path = if n == 1 { format!("{base}.md") } else { format!("{base}-{n}.md") };
+        let path = if n == 1 { format!("{base}.{ext}") } else { format!("{base}-{n}.{ext}") };
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
             Ok(f) => break (path, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,

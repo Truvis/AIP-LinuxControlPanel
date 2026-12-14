@@ -170,8 +170,9 @@ pub enum Act {
 /// files shown formatted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Panel {
-    /// The Settings form, with field `.0` in focus.
-    Settings(usize),
+    /// Change one of the panel's settings (by its row key in Settings): a toggle flips at once,
+    /// a choice opens a small form with only that setting.
+    Setting(&'static str),
     /// The Report form, with this report ("full" or a report::SECTIONS id) chosen.
     Report(String),
     /// Export a system profile.
@@ -362,6 +363,11 @@ pub trait View {
     fn table(&mut self) -> Option<&mut TableView> {
         None
     }
+    /// The page's text where it isn't a table (a text pane, every line, scrolled out of view
+    /// too): what Copy's "the whole page" takes.
+    fn page_text(&mut self) -> Option<String> {
+        None
+    }
     /// The section's tabs, drawn above it by the shell: clicked, or ← and → (v too).
     fn tabs(&self) -> &'static [&'static str] {
         &[]
@@ -463,15 +469,31 @@ fn suspend<T>(t: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Result<T> {
 }
 
 /// The tag of the Settings form, which the App answers itself.
-const SETTINGS_TAG: &str = "settings";
+/// The forms that change one setting each (Settings, Enter on its row).
+const THEME_TAG: &str = "setting-theme";
+const START_TAG: &str = "setting-start";
+const SSH_TAG: &str = "setting-ssh";
+const SYMBOLS_TAG: &str = "setting-symbols";
+/// The Copy form (y): what to copy, and where.
+const COPY_TAG: &str = "copy";
+const COPY_ROW: &str = "the selected row";
+const COPY_TSV: &str = "the whole table (tab-separated)";
+const COPY_MD: &str = "the whole table (Markdown)";
+const COPY_PAGE: &str = "the whole page";
+const COPY_SCREEN: &str = "what is on the screen";
+const COPY_MOUSE: &str = "select it with the mouse instead";
+const COPY_TO: [&str; 3] = ["the clipboard", "a file", "both"];
+/// The Symbols setting's choices, as the form shows them (see `crate::glyphs`).
+const SYMBOL_CHOICES: [&str; 4] = ["auto", "unicode", "console", "ascii"];
+/// Whether a form is one of the settings' (its button saves rather than previews).
+fn is_setting(tag: &str) -> bool {
+    tag.starts_with("setting-")
+}
 
 /// Settings' choices for opening the panel on SSH logins.
 const AUTOSTART_MODES: [&str; 3] = ["off", "everyone", "these users and groups"];
 /// The tag of the Report form, which the App answers itself.
 const REPORT_TAG: &str = "report";
-
-/// The header's rows (of its three) for the host line and the meters.
-const HEADER_ROWS: (u16, u16) = (1, 2);
 
 /// The tag of the Export profile form, which the App answers itself.
 const PROFILE_EXPORT_TAG: &str = "profile-export";
@@ -809,6 +831,13 @@ pub struct App {
     /// What was last copied or cut in the panel (Ctrl-V pastes it; the terminal's clipboard
     /// gets it too, through OSC 52).
     clipboard: String,
+    /// "What is on the screen" was chosen in Copy: the next frame's view area is copied (to the
+    /// clipboard, to a file).
+    copy_screen: Option<(bool, bool)>,
+    /// The mouse is the terminal's (Copy, "select it with the mouse"): the next key takes it back.
+    mouse_off: bool,
+    /// Where the section was last drawn.
+    view_area: Rect,
     /// The settings while the theme follows the time of day (Settings: Auto).
     auto_theme: Option<Config>,
     /// The person asked to restart the panel as root: run_tui says so once it has left.
@@ -875,7 +904,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -909,6 +938,7 @@ impl App {
             set_motion(cfg.motion);
         }
         set_wide(cfg.wide);
+        crate::glyphs::set_tier(crate::glyphs::from_env(&cfg.symbols).0);
         // Start on the chosen section (the Dashboard unless Settings says otherwise) with one
         // start-up message: read-only, a change that was cut off, or the dry run (set last, so it
         // wins).
@@ -990,7 +1020,10 @@ impl App {
                 dirty = self.term_open || dirty;
             }
             if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
-                t.draw(|f| self.draw(f))?;
+                t.draw(|f| {
+                    self.draw(f);
+                    crate::glyphs::apply(f.buffer_mut());
+                })?;
                 last_draw = Instant::now();
                 dirty = false;
             }
@@ -1283,7 +1316,7 @@ impl App {
         match a {
             Act::None => {}
             Act::Panel(p) => match p {
-                Panel::Settings(focus) => self.open_settings(focus),
+                Panel::Setting(key) => self.open_setting(key),
                 Panel::Report(section) => self.open_report(&section),
                 Panel::ProfileExport => self.open_profile_export(),
                 Panel::ProfileLoad => self.open_profile_load(),
@@ -1547,6 +1580,12 @@ impl App {
     /// A key press. Ctrl-C quits; otherwise the open dialog, the filter, the section keys or the
     /// global keys take it, and anything else goes to the view.
     fn on_key(&mut self, k: KeyEvent) {
+        // the mouse was handed to the terminal (Copy): any key takes it back, and does nothing else
+        if self.mouse_off {
+            let _ = execute!(stdout(), MouseClicks);
+            self.mouse_off = false;
+            return self.set_status("the mouse is the panel's again", Level::Info);
+        }
         // The terminal panel, while it has the keyboard, gets every key (Ctrl-C included) but F12,
         // which hides it, and Ctrl-], which gives the keyboard back to the panel.
         if self.term_open && self.term_focus && self.dialog.is_none() {
@@ -1749,15 +1788,8 @@ impl App {
             }
             KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
             // every column in full, or fitted to the screen; remembered like the theme
-            KeyCode::Char('W') => {
-                set_wide(!wide());
-                let cfg = Config { wide: wide(), ..Config::load() };
-                let what = if wide() { "columns at full width: → ← scroll sideways (W to fit the screen)" } else { "columns fitted to the screen (W for full width)" };
-                match cfg.save() {
-                    Ok(_) => self.set_status(what, Level::Info),
-                    Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
-                }
-            }
+            KeyCode::Char('W') => self.toggle_wide(),
+            KeyCode::Char('y') => self.open_copy(),
             KeyCode::Char(',') => self.open_settings_tab(0),
             KeyCode::Char('T') => {
                 set_theme(theme() + 1);
@@ -2181,29 +2213,14 @@ impl App {
                             self.handle(a);
                             return;
                         }
-                        if tag == SETTINGS_TAG {
-                            self.apply_settings(&values);
-                            // opening on SSH logins: previewed as a plan when it changes
-                            if let Some(a) = self.autostart_change(values.get(7).map(String::as_str).unwrap_or(""), values.get(8).map(String::as_str).unwrap_or("")) {
-                                self.handle(a);
-                                return;
-                            }
-                            match values.get(9).map(String::as_str) {
-                                Some("export…") => {
-                                    self.open_profile_export();
-                                    return;
-                                }
-                                Some("load…") => {
-                                    self.open_profile_load();
-                                    return;
-                                }
-                                _ => {}
-                            }
-                            // the tools ticked for install: a plan like any other
-                            if values.get(10).is_some_and(|v| v == "yes") {
-                                let a = Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &crate::sys::recommend::missing(self.sh.distro.family)));
+                        if is_setting(tag) {
+                            if let Some(a) = self.save_setting(tag, &values) {
                                 self.handle(a);
                             }
+                            return;
+                        }
+                        if tag == COPY_TAG {
+                            self.do_copy(values.first().map_or("", String::as_str), values.get(1).map_or(COPY_TO[0], String::as_str));
                             return;
                         }
                         // the process form's own error stays; any other form goes to its view
@@ -2274,7 +2291,8 @@ impl App {
             ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
             ("status bar", "a click on a file it names opens it (a Markdown report formatted); elsewhere copies the message. Shift+drag selects text in most terminals"),
             ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
-            (",", "the Settings section: theme, animations, where to open, reports, About"),
+            ("y", "copy: the selected row, the table, the page or the screen, to the clipboard or a file; or hand the mouse to the terminal"),
+            (",", "the Settings section: Enter changes the setting selected (theme, animations, symbols, where to open...); reports, About"),
             ("header meters", "a click on CPU, memory, load, disk, network or temperature opens where it is broken down"),
             ("q / Ctrl-C", "quit"),
         ] {
@@ -2548,46 +2566,203 @@ impl App {
         self.dialog = Some(Dialog::NeedRoot { what: what.into() });
     }
 
-    /// Open Settings: the panel's own defaults, kept for next time. Its form is answered here,
-    /// not by a view (the tag "settings").
-    fn open_settings(&mut self, focus: usize) {
-        let c = Config::load();
-        let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
-        let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
-        let mut theme_choices = themes.clone();
-        theme_choices.push(AUTO_THEME);
-        let clock = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
-        let auto_only = |f: Field| Field { show_if: Some((0, AUTO_THEME.into())), ..f };
-        let fields = vec![
-            Field::choice("Colour theme", if c.auto { AUTO_THEME } else { THEMES[theme()].0 }, &theme_choices, "the colours of every screen (T also cycles them); Auto switches by the time of day"),
-            Field::check("Animations", motion(), "sliding tab underline, easing gauges, the fade behind windows"),
-            Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts"),
-            auto_only(Field::choice("Daytime theme", &c.day_theme, &themes, "used from day start")),
-            auto_only(Field::choice("Night theme", &c.night_theme, &themes, "used from night start")),
-            auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
-            auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
-        ];
-        // the recommended tools that are missing, offered for install on saving
-        let missing = crate::sys::recommend::missing(self.sh.distro.family);
-        let mut fields = fields;
-        // opening the panel on SSH logins (fields 7 and 8): a change is previewed as a plan
-        let auto = crate::sys::autostart::status(&crate::security::Ctx::system(self.sh.distro.family)).who;
-        let (mode, names) = match &auto {
-            None => (AUTOSTART_MODES[0], String::new()),
-            Some(w) if w.all => (AUTOSTART_MODES[1], String::new()),
-            Some(w) => (AUTOSTART_MODES[2], w.describe()),
-        };
-        fields.push(Field::choice("Open on SSH login", mode, &AUTOSTART_MODES, if self.sh.is_root { "open the panel when someone logs in over SSH (interactive logins only; quitting leaves the shell)" } else { "open the panel when someone logs in over SSH: changing it needs root" }));
-        fields.push(Field { show_if: Some((7, AUTOSTART_MODES[2].into())), ..Field::new("Users and groups", names, "user names and @group names, such as alice bob @wheel") });
-        // system profiles: export areas to a file, or load one (each opens its own form)
-        fields.push(Field::choice("System profile", "keep as is", &["keep as is", "export…", "load…"], "export chosen areas of this machine's configuration to a file, or load one here: previewed, one change"));
-        if !missing.is_empty() {
-            fields.push(Field::check("Install recommended tools", false, &format!("{} missing ({}): each lets the panel show more; previewed before anything installs", missing.len(), missing.join(", "))));
+    /// Every column in full, or fitted to the screen (W, or Settings › Wide columns); remembered.
+    fn toggle_wide(&mut self) {
+        set_wide(!wide());
+        let cfg = Config { wide: wide(), ..Config::load() };
+        let what = if wide() { "columns at full width: → ← scroll sideways (W to fit the screen)" } else { "columns fitted to the screen (W for full width)" };
+        match cfg.save() {
+            Ok(_) => self.set_status(what, Level::Info),
+            Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
         }
+    }
+
+    /// Copy (y): what this section has to copy (its selected row, its table, its page, the
+    /// screen), and where to (the clipboard through OSC 52, a file, both); or hand the mouse to
+    /// the terminal to select with it.
+    fn open_copy(&mut self) {
+        let mut what: Vec<&str> = Vec::new();
+        if let Some(t) = self.views[self.cur].table()
+            && !t.rows.is_empty()
+        {
+            if t.selected().is_some() {
+                what.push(COPY_ROW);
+            }
+            what.extend([COPY_TSV, COPY_MD]);
+        }
+        if self.views[self.cur].page_text().is_some() {
+            what.push(COPY_PAGE);
+        }
+        what.extend([COPY_SCREEN, COPY_MOUSE]);
+        let fields = vec![
+            Field::choice("Copy", what[0], &what, "a table's rows as you see them (filtered, sorted); a page's every line; or the screen as drawn"),
+            Field::choice("To", COPY_TO[0], &COPY_TO, "the clipboard through the terminal (OSC 52: most terminals, SSH too; tmux needs set-clipboard on), or a file (0600) when it can't"),
+        ];
         self.origin = self.cur;
         self.dropdown = None;
-        let focus = if focus < fields.len() && shown(&fields, focus) { focus } else { 0 };
-        self.dialog = Some(Dialog::Form { title: "Settings".into(), fields, focus, tag: SETTINGS_TAG, error: String::new(), edit: false });
+        self.dialog = Some(Dialog::Form { title: format!("Copy from {}", self.views[self.cur].label()), fields, focus: 0, tag: COPY_TAG, error: String::new(), edit: false });
+    }
+
+    /// Copy what was chosen: now, or for the screen at the next frame.
+    fn do_copy(&mut self, what: &str, to: &str) {
+        let (clip, file) = (to != COPY_TO[1], to != COPY_TO[0]);
+        let text = match what {
+            COPY_MOUSE => {
+                // the panel stops reading the mouse until a key: the terminal's own selection works
+                let _ = execute!(stdout(), DisableMouseCapture);
+                self.mouse_off = true;
+                return self.set_status("the mouse is the terminal's now: drag to select, copy as the terminal does (often Ctrl+Shift+C); any key gives it back", Level::Info);
+            }
+            COPY_SCREEN => {
+                self.copy_screen = Some((clip, file));
+                return;
+            }
+            COPY_ROW => self.views[self.cur].table().and_then(|t| t.row_text()),
+            COPY_TSV => self.views[self.cur].table().map(|t| t.text(false)),
+            COPY_MD => self.views[self.cur].table().map(|t| t.text(true)),
+            COPY_PAGE => self.views[self.cur].page_text(),
+            _ => None,
+        };
+        match text {
+            Some(t) if !t.trim().is_empty() => self.deliver(t, clip, file),
+            _ => self.set_status("nothing to copy here", Level::Info),
+        }
+    }
+
+    /// Hand copied text over: to the clipboard, to a new file in the reports folder, or both
+    /// (the status names the file; a click on it opens it).
+    fn deliver(&mut self, text: String, clip: bool, file: bool) {
+        let mut said = Vec::new();
+        if file {
+            let section: String = self.views[self.cur].label().chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+            match crate::report::save_as(&crate::report::default_dir(), &format!("copy-{section}"), "txt", &text) {
+                Ok(p) => said.push(format!("saved to {p}")),
+                Err(e) => said.push(format!("not saved: {e}")),
+            }
+        }
+        if clip {
+            let lines = text.lines().count();
+            self.copy(text);
+            said.insert(0, format!("copied {lines} line{} to the clipboard (where the terminal allows it; Ctrl-V pastes it here)", if lines == 1 { "" } else { "s" }));
+        }
+        self.set_status(said.join("; "), Level::Info);
+    }
+
+    /// Change one setting (Settings, Enter on its row): a toggle flips at once and is saved; a
+    /// choice opens a form with that setting alone (the theme's with its Auto times); the tools
+    /// go straight to their install preview.
+    fn open_setting(&mut self, key: &str) {
+        let c = Config::load();
+        let form = |title: &str, fields: Vec<Field>, tag: &'static str| Dialog::Form { title: title.into(), fields, focus: 0, tag, error: String::new(), edit: false };
+        let dialog = match key {
+            "motion" => {
+                set_motion(!motion());
+                let what = format!("animations {}", if motion() { "on" } else { "off" });
+                match (Config { motion: motion(), ..c }).save() {
+                    Ok(_) => self.set_status(format!("{what} (saved)"), Level::Ok),
+                    Err(e) => self.set_status(format!("{what} (not saved: {e})"), Level::Warn),
+                }
+                return;
+            }
+            "wide" => return self.toggle_wide(),
+            "tools" => {
+                let missing = crate::sys::recommend::missing(self.sh.distro.family);
+                if missing.is_empty() {
+                    return self.set_status("every recommended tool is installed", Level::Ok);
+                }
+                return self.handle(Act::plan(crate::sys::recommend::install_plan(self.sh.distro.family, &missing)));
+            }
+            "theme" => {
+                let themes: Vec<&str> = THEMES.iter().map(|t| t.0).collect();
+                let mut choices = themes.clone();
+                choices.push(AUTO_THEME);
+                let clock = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+                let auto_only = |f: Field| Field { show_if: Some((0, AUTO_THEME.into())), ..f };
+                form(
+                    "Colour theme",
+                    vec![
+                        Field::choice("Colour theme", if c.auto { AUTO_THEME } else { THEMES[theme()].0 }, &choices, "the colours of every screen (T also cycles them); Auto switches by the time of day"),
+                        auto_only(Field::choice("Daytime theme", &c.day_theme, &themes, "used from day start")),
+                        auto_only(Field::choice("Night theme", &c.night_theme, &themes, "used from night start")),
+                        auto_only(Field::new("Day starts", clock(c.day_start), "HH:MM, local time")),
+                        auto_only(Field::new("Night starts", clock(c.night_start), "HH:MM, local time")),
+                    ],
+                    THEME_TAG,
+                )
+            }
+            "symbols" => {
+                let (now, from) = crate::glyphs::from_env(&c.symbols);
+                let hint = format!("auto: from TERM and the locale (now {}, from {from}); console: what the Linux text console's fonts hold (square corners, whole-cell bars); ascii: plain ASCII", now.name());
+                form("Symbols", vec![Field::choice("Symbols", &c.symbols, &SYMBOL_CHOICES, &hint)], SYMBOLS_TAG)
+            }
+            "start" => {
+                let starts: Vec<&str> = START_AT.iter().map(|t| t.0).collect();
+                form("Open at", vec![Field::choice("Open at", &c.start, &starts, "the section shown when the panel starts")], START_TAG)
+            }
+            "ssh" => {
+                let auto = crate::sys::autostart::status(&crate::security::Ctx::system(self.sh.distro.family)).who;
+                let (mode, names) = match &auto {
+                    None => (AUTOSTART_MODES[0], String::new()),
+                    Some(w) if w.all => (AUTOSTART_MODES[1], String::new()),
+                    Some(w) => (AUTOSTART_MODES[2], w.describe()),
+                };
+                let hint = if self.sh.is_root { "open the panel when someone logs in over SSH (interactive logins only; quitting leaves the shell)" } else { "open the panel when someone logs in over SSH: changing it needs root" };
+                form(
+                    "Open on SSH login",
+                    vec![
+                        Field::choice("Open on SSH login", mode, &AUTOSTART_MODES, hint),
+                        Field { show_if: Some((0, AUTOSTART_MODES[2].into())), ..Field::new("Users and groups", names, "user names and @group names, such as alice bob @wheel") },
+                    ],
+                    SSH_TAG,
+                )
+            }
+            _ => return,
+        };
+        self.origin = self.cur;
+        self.dropdown = None;
+        self.dialog = Some(dialog);
+    }
+
+    /// A setting's form answered: save it (one field on top of the saved settings, so the
+    /// others keep their values) and say so; the SSH login change is a plan to preview.
+    fn save_setting(&mut self, tag: &str, values: &[String]) -> Option<Act> {
+        let get = |i: usize| values.get(i).cloned().unwrap_or_default();
+        let mut c = Config::load();
+        let what = match tag {
+            THEME_TAG => {
+                // the Auto fields parse as the settings file has them
+                let parsed = Config::parse(&format!("theme={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4)));
+                c = Config { theme: parsed.theme, auto: parsed.auto, day_theme: parsed.day_theme, night_theme: parsed.night_theme, day_start: parsed.day_start, night_start: parsed.night_start, ..c };
+                if c.auto {
+                    // the theme Auto picks now is the one shown; the clock moves it on
+                    c.theme = theme_for(&c, local_minutes()).to_string();
+                    self.auto_theme = Some(c.clone());
+                } else {
+                    self.auto_theme = None;
+                }
+                if let Some(i) = theme_named(&c.theme) {
+                    set_theme(i);
+                }
+                if c.auto { format!("theme auto: {} by day from {:02}:{:02}, {} by night from {:02}:{:02}", c.day_theme, c.day_start / 60, c.day_start % 60, c.night_theme, c.night_start / 60, c.night_start % 60) } else { format!("theme {}", c.theme) }
+            }
+            START_TAG => {
+                c.start = Config::parse(&format!("start={}", get(0))).start;
+                format!("opens at {}", c.start)
+            }
+            SSH_TAG => return self.autostart_change(&get(0), &get(1)),
+            SYMBOLS_TAG => {
+                c.symbols = crate::glyphs::Tier::parse(&get(0)).map_or("auto", |t| t.name()).to_string();
+                let (t, from) = crate::glyphs::from_env(&c.symbols);
+                crate::glyphs::set_tier(t);
+                format!("symbols {} ({}, from {from})", c.symbols, t.name())
+            }
+            _ => return None,
+        };
+        match c.save() {
+            Ok(p) => self.set_status(format!("{what} (saved in {p})"), Level::Ok),
+            Err(e) => self.set_status(format!("{what}, not saved: {e}"), Level::Warn),
+        }
+        None
     }
 
     /// Whether a point is on the terminal panel's screen.
@@ -2703,30 +2878,6 @@ impl App {
         }
     }
 
-    fn apply_settings(&mut self, values: &[String]) {
-        let get = |i: usize| values.get(i).cloned().unwrap_or_default();
-        let mut c = Config::parse(&format!("theme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={}\nnight_start={}", get(0), get(1), get(2), get(3), get(4), get(5), get(6)));
-        if get(1).is_empty() {
-            c.motion = motion();
-        }
-        if c.auto {
-            // the theme Auto picks now is the one shown; the clock moves it on
-            c.theme = theme_for(&c, local_minutes()).to_string();
-            self.auto_theme = Some(c.clone());
-        } else {
-            self.auto_theme = None;
-        }
-        if let Some(i) = theme_named(&c.theme) {
-            set_theme(i);
-        }
-        set_motion(c.motion);
-        let what = format!("theme {}, animations {}, opens at {}", if c.auto { format!("auto ({} by day, {} by night)", c.day_theme, c.night_theme) } else { c.theme.clone() }, if c.motion { "on" } else { "off" }, c.start);
-        match c.save() {
-            Ok(p) => self.set_status(format!("settings saved: {what} ({p})"), Level::Ok),
-            Err(e) => self.set_status(format!("settings applied, not saved: {e}"), Level::Warn),
-        }
-    }
-
     // --------------------------------------------------------------------------- drawing
 
     /// Draw one frame: header, sidebar, the current view, status and key hints, then the dialog.
@@ -2768,10 +2919,9 @@ impl App {
         f.render_widget(Paragraph::new(crate::logo::mini()), mark);
         hit(mark, Hit::About);
         let after = mark.x + mark.width + 1 - header.x;
-        // the host on the middle row, the live meters under it
-        let row = |y: u16| Rect { x: header.x + after, y: header.y + y, width: header.width.saturating_sub(after + 1), height: 1 };
-        self.draw_header(f, row(HEADER_ROWS.0));
-        crate::meters::draw(f, Rect { x: row(0).x + 1, ..row(HEADER_ROWS.1) }, &self.meters);
+        // the host and the live meters beside the mark (see draw_header)
+        let row = |y: u16| Rect { x: header.x + after + 1, y: header.y + y, width: header.width.saturating_sub(after + 2), height: 1 };
+        self.draw_header(f, [row(0), row(1), row(2)]);
         self.draw_sidebar(f, side);
         // The section's tabs, then the toolbar of its table, then the section itself.
         // (The built-in sections list their sub-sections in the sidebar tree; an app's section
@@ -2818,6 +2968,17 @@ impl App {
             }
         }
         self.views[self.cur].draw(f, main, &self.sh);
+        self.view_area = main;
+        if let Some((clip, file)) = self.copy_screen.take() {
+            let b = f.buffer_mut();
+            let mut text = String::new();
+            for y in main.y..main.y + main.height {
+                let line: String = (main.x..main.x + main.width).map(|x| b[(x, y)].symbol().to_string()).collect();
+                text.push_str(line.trim_end());
+                text.push('\n');
+            }
+            self.deliver(text, clip, file);
+        }
         self.draw_status(f, status);
         // A dialog takes every click: one that only shows something closes on a click beside it,
         // one that waits for an answer ignores it.
@@ -3069,42 +3230,83 @@ impl App {
 
     /// The top bar: name, host, distribution (with a note when its family is less tested), kernel
     /// and uptime on the left; About, the dry-run and root markers and the local time on the right.
-    fn draw_header(&self, f: &mut Frame, area: Rect) {
+    /// The header's two ends: on the left the panel's name, then the host, the distribution,
+    /// the kernel and the uptime with the same separator between each; on the right DRY RUN,
+    /// root or read-only, and the clock. `room` is the width the left end may take: short of it,
+    /// the family's test note goes first.
+    fn header_ends(&self, room: usize) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
         let host = crate::util::read_trim("/proc/sys/kernel/hostname");
         let kernel = crate::util::read_trim("/proc/sys/kernel/osrelease");
         let up = fmt_duration(crate::sys::proc::uptime_secs());
         let fam = self.sh.distro.family;
-        let mut spans = vec![
-            Span::styled(" ctrlpanel ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
-            // sethostname(2) accepts any bytes, escape sequences included, so the name is sanitized.
-            Span::styled(format!("  {}", sanitize(&host)), bold(FG)),
-            Span::styled(format!("  {}", self.sh.distro.name), fg(MUTED)),
+        // the segments after the name, the first to go last when short of room: the host, the
+        // distribution, the uptime, the kernel
+        // (sethostname(2) accepts any bytes, escape sequences included, so the name is sanitized)
+        let mut segs: Vec<(u8, Span<'static>)> = vec![
+            (3, Span::styled(sanitize(&host), bold(FG))),
+            (2, Span::styled(self.sh.distro.name.clone(), fg(ACCENT))),
+            (0, Span::styled(kernel, fg(MUTED))),
+            (1, Span::styled(format!("up {up}"), fg(MUTED))),
         ];
-        let note = fam.test_note().map(|note| Span::styled(format!(" ({}: {note})", fam.label()), fg(YELLOW)));
-        let tail = Span::styled(format!("  {kernel}  up {up}"), fg(MUTED));
+        let build = |segs: &[(u8, Span<'static>)]| {
+            let mut v = vec![Span::styled(" ctrlpanel ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD))];
+            for (i, (_, s)) in segs.iter().enumerate() {
+                v.push(Span::styled(if i == 0 { "  " } else { "  ·  " }, fg(DIM)));
+                v.push(s.clone());
+            }
+            v
+        };
+        let width = |v: &[Span]| v.iter().map(Span::width).sum::<usize>();
+        while width(&build(&segs)) > room && segs.len() > 1 {
+            let lowest = segs.iter().enumerate().min_by_key(|(_, (rank, _))| *rank).map_or(0, |(i, _)| i);
+            segs.remove(lowest);
+        }
+        let mut left = build(&segs);
+        if let Some(note) = fam.test_note() {
+            let n = Span::styled(format!("  ({}: {note})", fam.label()), fg(YELLOW));
+            if width(&left) + n.width() <= room {
+                left.push(n);
+            }
+        }
         let right = vec![
             if self.sh.dry_run { Span::styled(" DRY RUN ", Style::new().fg(BG).bg(YELLOW).add_modifier(Modifier::BOLD)) } else { Span::raw("") },
+            Span::raw(if self.sh.dry_run { " " } else { "" }),
             if self.sh.is_root { Span::styled(" root ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)) } else { Span::styled(" read-only ", Style::new().fg(BG).bg(MUTED)) },
-            Span::styled(format!(" {} ", local_time()), fg(MUTED)),
+            Span::styled(format!("  {} ", local_time()), bold(FG)),
         ];
-        let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
-        // two columns between the two sides, so the uptime never runs into the markers
-        let [l, _, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(2), Constraint::Length(rw)]).areas(area);
-        // short of room, the family note goes first (the kernel and uptime say more)
-        let width = |v: &[Span]| v.iter().map(|s| s.width()).sum::<usize>();
-        if let Some(n) = note
-            && width(&spans) + n.width() + tail.width() <= l.width as usize
-        {
-            spans.push(n);
-        }
-        spans.push(tail);
+        (left, right)
+    }
+
+    /// The header beside the mark: on one row when the host, the meters and the markers fit
+    /// side by side (the meters spread over the room between), else the host on the first row
+    /// and the meters spread over the whole second one.
+    fn draw_header(&self, f: &mut Frame, rows: [Rect; 3]) {
+        let width = |v: &[Span]| v.iter().map(Span::width).sum::<usize>();
+        let full = rows[1].width as usize;
+        // the left end gets what the right one leaves, less a gap of two
+        let (_, right) = self.header_ends(full);
+        let room = full.saturating_sub(right.iter().map(Span::width).sum::<usize>() + 2);
+        let (left, right) = self.header_ends(room);
+        let (lw, rw) = (width(&left), width(&right));
+        let meters = crate::meters::min_width(&self.meters);
+        let one_line = lw + 4 + meters + 4 + rw <= full;
+        let (id_row, meter_row) = if one_line { (rows[1], rows[1]) } else { (rows[0], rows[1]) };
+        let r = Rect { x: id_row.x + id_row.width.saturating_sub(rw as u16), width: (rw as u16).min(id_row.width), ..id_row };
+        f.render_widget(Paragraph::new(Line::from(left)).style(Style::new().bg(PANEL)), Rect { width: (lw as u16).min(id_row.width), ..id_row });
+        f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
         if !self.sh.is_root {
             // after the DRY RUN label when there is one
-            let x = if self.sh.dry_run { 9 } else { 0 };
+            let x = if self.sh.dry_run { 10 } else { 0 };
             hit(Rect { x: r.x + x, y: r.y, width: 11u16.min(r.width.saturating_sub(x)), height: 1 }, Hit::ReadOnly);
         }
-        f.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(PANEL)), l);
-        f.render_widget(Paragraph::new(Line::from(right)).style(Style::new().bg(PANEL)), r);
+        let m = if one_line {
+            // between the two ends, four columns from each
+            let x = meter_row.x + lw as u16 + 4;
+            Rect { x, width: (meter_row.width as usize).saturating_sub(lw + rw + 8) as u16, ..meter_row }
+        } else {
+            meter_row
+        };
+        crate::meters::draw(f, m, &self.meters);
     }
 
     /// The terminal panel: a bordered screen of the shell, lit when it has the keyboard.
@@ -3305,7 +3507,7 @@ impl App {
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Esc", if self.back.is_empty() { "cancel" } else { "back" })],
             Some(Dialog::Form { edit, tag, .. }) => {
-                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if *tag == SETTINGS_TAG { "save" } else { "preview" })];
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if is_setting(tag) { "save" } else if *tag == COPY_TAG { "copy" } else { "preview" })];
                 if *edit {
                     h.push(("F2", "edit the file"));
                 }
@@ -3372,6 +3574,7 @@ impl App {
                 let text = c.label.rsplit_once(" (").map_or(c.label.as_str(), |(l, _)| l).trim_start_matches(|ch: char| !ch.is_alphanumeric()).trim().to_lowercase();
                 items.push(BarItem::Key { cap: key_name(c.key), text, code: Some(c.key), quiet: false });
             }
+            items.push(BarItem::Key { cap: "y".into(), text: "copy".into(), code: Some(KeyCode::Char('y')), quiet: true });
             items.push(BarItem::Key { cap: "F12".into(), text: "terminal".into(), code: Some(KeyCode::F(12)), quiet: true });
             items.push(BarItem::Key { cap: "?".into(), text: "help".into(), code: Some(KeyCode::Char('?')), quiet: true });
             items.push(BarItem::Key { cap: "q".into(), text: "quit".into(), code: Some(KeyCode::Char('q')), quiet: true });
@@ -3638,7 +3841,7 @@ impl App {
                 }
                 let r = small(w, text.len() as u16);
                 // Settings saves at once; everything else is previewed before it changes anything.
-                let mut buttons = vec![(if *tag == SETTINGS_TAG { "Enter  Save" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
+                let mut buttons = vec![(if is_setting(tag) { "Enter  Save" } else if *tag == COPY_TAG { "Enter  Copy" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }
@@ -4099,6 +4302,9 @@ pub(crate) struct Config {
     pub(crate) night_start: u32,
     /// Tables show every column in full (W).
     pub(crate) wide: bool,
+    /// The symbols drawn: "auto" (from TERM and the locale), "unicode", "console" or "ascii"
+    /// (see `crate::glyphs`).
+    pub(crate) symbols: String,
 }
 
 /// The theme choice that follows the time of day.
@@ -4106,7 +4312,7 @@ const AUTO_THEME: &str = "Auto (time of day)";
 
 impl Default for Config {
     fn default() -> Config {
-        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60, wide: false }
+        Config { theme: THEMES[0].0.into(), motion: true, start: START_AT[0].0.into(), auto: false, day_theme: "Day".into(), night_theme: THEMES[0].0.into(), day_start: 7 * 60, night_start: 19 * 60, wide: false, symbols: "auto".into() }
     }
 }
 
@@ -4166,6 +4372,7 @@ impl Config {
                     "off" | "no" | "false" | "0" => c.wide = false,
                     _ => {}
                 },
+                "symbols" => c.symbols = crate::glyphs::Tier::parse(v).map_or("auto", |t| t.name()).to_string(),
                 "motion" | "animations" => match v.to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => c.motion = true,
                     "off" | "no" | "false" | "0" => c.motion = false,
@@ -4185,7 +4392,7 @@ impl Config {
     /// The settings as the text of the `config` file.
     fn render(&self) -> String {
         format!(
-            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\nwide_columns={}\n",
+            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\nwide_columns={}\nsymbols={}\n",
             if self.auto { "auto" } else { &self.theme },
             if self.motion { "on" } else { "off" },
             self.start,
@@ -4195,7 +4402,8 @@ impl Config {
             self.day_start % 60,
             self.night_start / 60,
             self.night_start % 60,
-            if self.wide { "on" } else { "off" }
+            if self.wide { "on" } else { "off" },
+            self.symbols
         )
     }
 

@@ -5,9 +5,10 @@
 # SPDX-License-Identifier: MIT
 # The header's live meters and the Settings section, as root with pyte: the meters on the
 # header's bottom row (and the old Report, Settings and About labels gone), live values after a
-# second, each meter's click opening where it is broken down; , opening Settings, Enter on a row
-# opening the form at that setting (Animations toggled and saved, then put back), the profile
-# forms and the settings file; the Report tab writing the Kernel tuning report and listing it,
+# second, each meter's click opening where it is broken down; , opening Settings with its groups,
+# Enter changing the one setting selected (a form with Colour theme alone; Animations flipped at
+# once and saved, then put back; Symbols set to ascii, every glyph on the screen then ASCII, and
+# back to auto), the profile forms and the settings file; y copying the selected row; the Report tab writing the Kernel tuning report and listing it,
 # Enter opening it formatted; A and a click on the mark opening About.
 #   python3 settings_ui.py [path to ctrlpanel]
 import os, pty, re, select, struct, subprocess, sys, time, fcntl, termios, pyte
@@ -89,57 +90,92 @@ def goto(n):
 
 pump(5)
 head = screen.display[:3]
-check("the meters on the header's bottom row", all(w in head[2] for w in ("CPU", "MEM", "LOAD", "DISK", "NET")))
-check("  the host on the middle row, root and the time at its right", "ctrlpanel" in head[1] and "root" in head[1])
+# beside the mark: the host line and the meters on two rows, or on one where the width allows
+meters = next((l for l in head if "CPU" in l and "MEM" in l), "")
+host = next((l for l in head if "ctrlpanel" in l), "")
+check("the meters in the header, on one row", all(w in meters for w in ("CPU", "MEM", "LOAD", "DISK", "NET")))
+check("  the host line with root and the time at its right", "ctrlpanel" in host and re.search(r"root +\d\d:\d\d", host) is not None)
 check("  no Report, Settings or About label in the header", not any(w in "".join(head) for w in ("Report", "Settings", "About")))
 pump(2.5)
-head = screen.display[2]
-check("  CPU shows a percentage after a second", re.search(r"CPU \S* *\d+%", head) is not None)
-check("  disk and network rates after a second", re.search(r"DISK r\S+ w\S+", head.replace("r ", "r").replace("w ", "w")) is not None and re.search(r"NET ↓\S+ ↑\S+", head) is not None)
+meters = next((l for l in screen.display[:3] if "CPU" in l), "")
+check("  CPU shows a percentage after a second", re.search(r"CPU \S* *\d+%", meters) is not None)
+check("  disk and network rates after a second", re.search(r"DISK r +\S+ w +\S+", meters) is not None and re.search(r"NET ↓ *\S+ ↑ *\S+", meters) is not None)
+at = [meters.find(w + " ") for w in ("CPU", "MEM", "LOAD", "DISK", "NET")]
+check("  in order: CPU, MEM, LOAD, DISK, NET", all(a >= 0 for a in at) and at == sorted(at))
 
 # each meter opens where it is broken down
+def meter_at(label):
+    """The meter's column and row: on the header's first rows, wherever the width put it."""
+    for y in range(3):
+        x = screen.display[y].find(label + " ")
+        if x >= 0:
+            return x, y
+    return -1, 1
+
+
 for label, want in (("NET", "Traffic"), ("DISK", "Disk I/O"), ("LOAD", "Right now (USE)"), ("MEM", "List"), ("CPU", "List")):
     key("1", 1.5)
-    x = screen.display[2].find(label + " ")
-    click(x + 1, 2)
+    x, y = meter_at(label)
+    click(x + 1, y)
     # the sidebar cuts a long name at its edge: "Right now (USE" fits
     check(f"a click on {label} opens {want}", sub() and want.startswith(sub()))
-x = screen.display[2].find("TEMP ")
+x, y = meter_at("TEMP")
 if x >= 0:
     key("2", 1.5)
-    click(x + 1, 2)
+    click(x + 1, y)
     check("a click on TEMP opens the Dashboard", row("System") and row("CPU"))
 
-# , opens the Settings section; its rows open the form at their setting
+# , opens the Settings section: its settings grouped; Enter changes the one selected
 key(",", 1.5)
 check(", opens Settings › Settings", sub() == "Settings" and row(", Settings"))
-check("  with every setting and its value", all(row(w) for w in ("Colour theme", "Animations", "Open at", "Open on SSH login", "Export a system profile", "Recommended tools", "Settings file")))
-motion = "on" if row("Animations", " on ") else "off"
-goto(1)
+check("  with every setting and its value", all(row(w) for w in ("Colour theme", "Animations", "Wide columns", "Symbols", "Open at", "Open on SSH login", "Export a system profile", "Recommended tools", "Settings file")))
+check("  under their groups", all(row(g) for g in ("Look", "Start-up", "This machine", "Files")))
+# a choice: a form with that setting alone
+goto(0)
 key("\r", 1.5)
-check("Enter on Animations opens the Settings form", row("◆  Settings"))
-key(" ", 0.5)
-key("\r", 2)
+check("Enter on Colour theme opens a form with it alone", row("◆  Colour theme") and not row("◆  Settings") and not any("[x]" in l or "[ ]" in l for l in screen.display))
+key("\x1b", 0.8)
+# a toggle: flipped at once and saved, no form
+motion = "on" if row("Animations", " on ") else "off"
 flipped = "off" if motion == "on" else "on"
-check(f"  space flipped Animations (the field in focus) and saved it: {flipped}", wait_for(f"animations {flipped}", t=5))
+goto(1)
+key("\r", 2)
+check(f"Enter on Animations flips it at once and saves it: {flipped}", wait_for(f"animations {flipped} (saved)", t=5) and not row("◆  "))
 pump(2.5)
 check("  the row shows the new value", row("Animations", f" {flipped} "))
-key("\r", 1.5)
-key(" ", 0.5)
 key("\r", 2)
-check(f"  and back: {motion}", wait_for(f"animations {motion}", t=5))
-goto(5)
+check(f"  and back: {motion}", wait_for(f"animations {motion} (saved)", t=5))
+# Symbols: ascii leaves nothing but ASCII on the screen, then back to auto
+goto(3)
+key("\r", 1.5)
+check("Enter on Symbols opens its form", row("◆  Symbols"))
+for _ in range(3):
+    key("\x1b[C", 0.3)
+key("\r", 2)
+pump(1.5)
+check("  ascii: the screen is plain ASCII", wait_for("symbols ascii", t=5) and all(ord(c) < 128 for l in screen.display for c in l))
+goto(3)
+key("\r", 1.5)
+key("\x1b[C", 0.3)
+key("\r", 2)
+check("  and back to auto: Unicode again", wait_for("symbols auto", t=5) and any(ord(c) > 127 for l in screen.display for c in l))
+goto(7)
 key("\r", 1.5)
 check("Export a system profile opens its form", row("◆  Export a system profile"))
 key("\x1b", 0.8)
-goto(6)
+goto(8)
 key("\r", 1.5)
 check("Load a system profile opens its form", row("◆  Load a system profile"))
 key("\x1b", 0.8)
-goto(8)
+goto(9)
 key("\r", 1.5)
 check("the settings file opens", wait_for("motion=", "theme=", t=5))
 key("\x1b", 0.8)
+# y: Copy, the selected row to the clipboard
+key("y", 1.5)
+check("y opens Copy", row("◆  Copy from Settings"))
+key("\r", 1.5)
+check("  Enter copies the selected row", wait_for("copied", "to the clipboard", t=5))
 
 # the Report tab: write the Kernel tuning report, then open it from the list
 key("v", 1.5)

@@ -105,6 +105,55 @@ impl AppView {
         self.app.confs.iter().find(|c| &c.path == key)
     }
 
+    /// The file a configuration entry stands for: itself, or where its link points (a
+    /// sites-enabled entry is a link to sites-available), resolved without touching the disk.
+    fn target(c: &Conf) -> String {
+        match &c.link {
+            Some(t) => normalize(&if t.starts_with('/') { t.clone() } else { format!("{}/{t}", c.path.rsplit_once('/').map_or("", |(d, _)| d)) }),
+            None => c.path.clone(),
+        }
+    }
+
+    /// Edit an entry: the file itself, or the one its link points to when that stays in the
+    /// app's own configuration (where Debian's sites-enabled links go); a secret is refused.
+    fn edit(&self, c: &Conf) -> Act {
+        if apps::secret(&c.path) {
+            return Act::info(format!("{} looks like a secret; edit it outside ctrlpanel", c.path));
+        }
+        let path = Self::target(c);
+        if c.link.is_some() {
+            let inside = self.app.dirs.iter().any(|d| path.starts_with(&format!("{}/", d.trim_end_matches('/'))));
+            if !inside || apps::secret(&path) {
+                return Act::info(format!("{} is a link to {path}, outside {}'s configuration: edit that file there", c.path, self.app.title));
+            }
+            if !Root::default().exists(&path) {
+                return Act::warn(format!("{} is a link to {path}, which doesn't exist", c.path));
+            }
+            return Act::Edit { path, initial: None };
+        }
+        Act::Edit { path, initial: if c.missing { Some(String::new()) } else { None } }
+    }
+
+    /// The app's main configuration file, for e outside the Config tab: the profile's first
+    /// root that is a file (sshd_config), else, in the app's own directories, a file named after
+    /// the app nearest their top (nginx.conf, haproxy.cfg), else the one nearest the top.
+    fn main_conf(&self) -> Option<&Conf> {
+        let usable = |c: &&Conf| !c.missing && !apps::secret(&c.path);
+        let roots: &[&str] = self.app.profile().map_or(&[], |p| p.roots);
+        if let Some(c) = roots.iter().find_map(|r| self.app.confs.iter().filter(usable).find(|c| c.path == *r)) {
+            return Some(c);
+        }
+        let mut names: Vec<&str> = self.app.profile().map_or(Vec::new(), |p| p.names.to_vec());
+        names.push(&self.app.id);
+        let base = |c: &Conf| c.path.rsplit('/').next().unwrap_or("").to_string();
+        let depth = |c: &Conf| c.path.matches('/').count();
+        // in the app's own directories first: /etc/nginx/nginx.conf before /etc/default/nginx
+        let inside = |c: &Conf| self.app.dirs.iter().any(|d| c.path.starts_with(&format!("{}/", d.trim_end_matches('/'))));
+        let mut v: Vec<&Conf> = self.app.confs.iter().filter(usable).filter(|c| c.link.is_none()).collect();
+        v.sort_by_key(|c| (!inside(c), !names.iter().any(|n| base(c).starts_with(n)), depth(c), c.path.clone()));
+        v.first().copied()
+    }
+
     /// Refill the current sub-view: the overview (units, ports, files, check, what runs after a
     /// change), the file table, the effective configuration, or the log.
     fn rebuild(&mut self) {
@@ -332,19 +381,27 @@ impl View for AppView {
 
     /// v switches sub-view, c checks the configuration, r reloads. In Config: Enter views a file,
     /// e edits it, n makes a new one, x removes one, t turns a site, conf or module on or off.
-    fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
+    fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match k.code {
             // the tree's keys and the process popup's actions, but c and r: check and reload
             _ if self.sub == PROCS && !matches!(k.code, KeyCode::Char('c' | 'r')) => self.ptree.key(k).unwrap_or(Act::None),
-            _ if self.sub == ACTIVITY && !matches!(k.code, KeyCode::Char('c' | 'r')) => self.activity.key(k, &self.app),
+            _ if self.sub == ACTIVITY && !matches!(k.code, KeyCode::Char('c' | 'r' | 'e')) => self.activity.key(k, &self.app),
             KeyCode::Char('c') => self.check_now(),
             KeyCode::Char('r') => Act::Confirm(apps::service_plan(&self.app, "reload")),
             KeyCode::Enter if self.sub == CONFIG => self.selected().map_or(Act::None, |c| self.view_file(c)),
             KeyCode::Char('e') if self.sub == CONFIG => match self.selected() {
-                Some(c) if apps::secret(&c.path) => Act::info(format!("{} looks like a secret; edit it outside ctrlpanel", c.path)),
-                Some(c) if c.link.is_some() => Act::info(format!("{} is a link to {}: edit that file", c.path, c.link.clone().unwrap_or_default())),
-                Some(c) => Act::Edit { path: c.path.clone(), initial: if c.missing { Some(String::new()) } else { None } },
+                Some(c) => self.edit(c),
                 None => Act::None,
+            },
+            // elsewhere (Overview, Effective, Logs): the main configuration file, shown selected
+            // in Config
+            KeyCode::Char('e') => match self.main_conf().cloned() {
+                Some(c) => {
+                    let _ = self.set_tab(CONFIG, sh);
+                    self.table.select_key(&c.path);
+                    self.edit(&c)
+                }
+                None => Act::info(format!("{} has no configuration file to edit", self.app.title)),
             },
             KeyCode::Char('n') if self.sub == CONFIG => {
                 if self.app.dirs.is_empty() {
@@ -360,10 +417,7 @@ impl View for AppView {
             KeyCode::Char('t') if self.sub == CONFIG => match self.selected() {
                 Some(c) => {
                     // on a sites-enabled link, act on the file it points to
-                    let path = match &c.link {
-                        Some(t) if c.path.contains("-enabled/") => normalize(&if t.starts_with('/') { t.clone() } else { format!("{}/{t}", c.path.rsplit_once('/').map_or("", |(d, _)| d)) }),
-                        _ => c.path.clone(),
-                    };
+                    let path = if c.path.contains("-enabled/") { Self::target(c) } else { c.path.clone() };
                     Act::plan(apps::toggle_plan(&self.app, &Root::default(), &path))
                 }
                 None => Act::None,
@@ -463,10 +517,11 @@ impl View for AppView {
             vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]
         } else if self.sub == ACTIVITY {
             let mut v = self.activity.hints(&self.app.id);
+            v.push(("e", "edit config"));
             v.push(("r", "reload the app"));
             v
         } else {
-            vec![("c", "check config"), ("r", "reload")]
+            vec![("e", "edit config"), ("c", "check config"), ("r", "reload")]
         }
     }
 
@@ -479,6 +534,14 @@ impl View for AppView {
             _ => None,
         }
     }
+
+    /// The text pane's every line, where the tab shown isn't a table.
+    fn page_text(&mut self) -> Option<String> {
+        if self.table().is_some() {
+            return None;
+        }
+        Some(self.text.plain()).filter(|t| !t.trim().is_empty())
+    }
 }
 
 /// The view's own helpers.
@@ -489,5 +552,48 @@ mod tests {
     fn link_targets_are_normalized() {
         assert_eq!(super::normalize("/etc/nginx/sites-enabled/../sites-available/default"), "/etc/nginx/sites-available/default");
         assert_eq!(super::normalize("/etc/./a//b"), "/etc/a/b");
+    }
+
+    fn conf(path: &str, link: Option<&str>) -> crate::sys::apps::Conf {
+        crate::sys::apps::Conf { path: path.into(), origin: crate::sys::apps::Origin::Package, changed: None, missing: false, size: 1, link: link.map(str::to_string) }
+    }
+
+    /// e on a sites-enabled link edits the file it points to (Debian's nginx and Apache), not a
+    /// note to go and edit it; a link out of the app's configuration, or to nothing, says so.
+    #[test]
+    fn edit_follows_links() {
+        use crate::app::Act;
+        let dir = std::env::temp_dir().join(format!("cp-applink-{}", std::process::id()));
+        let d = dir.display().to_string();
+        std::fs::create_dir_all(dir.join("sites-available")).unwrap();
+        std::fs::write(dir.join("sites-available/default"), "server {}\n").unwrap();
+        std::fs::write(dir.join("nginx.conf"), "http {}\n").unwrap();
+        let app = crate::sys::apps::App {
+            id: "nginx".into(),
+            title: "nginx".into(),
+            package: String::new(),
+            version: String::new(),
+            units: Vec::new(),
+            profile: Some("nginx"),
+            confs: vec![
+                // the service's defaults, outside the app's directory, sort first by name
+                conf("/etc/default/nginx", None),
+                conf(&format!("{d}/mime.types"), None),
+                conf(&format!("{d}/nginx.conf"), None),
+                conf(&format!("{d}/sites-enabled/default"), Some("../sites-available/default")),
+                conf(&format!("{d}/sites-enabled/gone"), Some("../sites-available/gone")),
+                conf(&format!("{d}/sites-enabled/out"), Some("/srv/www/site.conf")),
+            ],
+            dirs: vec![d.clone()],
+        };
+        let v = super::AppView::new(app);
+        let edit = |i: usize| v.edit(&v.app.confs[i + 1]);
+        assert!(matches!(edit(2), Act::Edit { ref path, initial: None } if *path == format!("{d}/sites-available/default")));
+        assert!(matches!(edit(3), Act::Status(ref m, _) if m.contains("doesn't exist")));
+        assert!(matches!(edit(4), Act::Status(ref m, _) if m.contains("outside nginx's configuration")));
+        assert!(matches!(edit(1), Act::Edit { ref path, .. } if path.ends_with("/nginx.conf")));
+        // outside Config, e goes to the file named after the app, not the first one listed
+        assert_eq!(v.main_conf().map(|c| c.path.clone()), Some(format!("{d}/nginx.conf")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

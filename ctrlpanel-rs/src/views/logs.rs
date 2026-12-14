@@ -676,6 +676,14 @@ impl View for Logs {
         }
     }
 
+    /// The text pane's every line, where the tab shown isn't a table.
+    fn page_text(&mut self) -> Option<String> {
+        if self.table().is_some() {
+            return None;
+        }
+        Some(self.text.plain()).filter(|t| !t.trim().is_empty())
+    }
+
     /// The Journal's filters.
     fn form(&mut self, tag: &str, values: Vec<String>, sh: &Shared) -> Result<Act, String> {
         let v = |i: usize| values.get(i).map_or("", |s| s.trim());
