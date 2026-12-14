@@ -113,10 +113,12 @@ else
     bad "bind mount over ps: $(cat $O/m.err)"
 fi
 # exec: the namespace's last process is $NS itself, so killing it ends the namespace
-unshare -m --propagation private sh -c "mount --bind $O/fake /usr/bin/ss; mount -t tmpfs cprk /proc/1 2>$O/p1.err; exec sleep 120" & NS=$!
+# a tool the image has (AlmaLinux 9's cloud image has no ss)
+OTHER=$(for t in /usr/bin/ss /usr/sbin/ss /usr/sbin/ip /usr/bin/id; do [ -e $t ] && echo $t && break; done)
+unshare -m --propagation private sh -c "mount --bind $O/fake $OTHER; mount -t tmpfs cprk /proc/1 2>$O/p1.err; exec sleep 120" & NS=$!
 sleep 2
 scan
-check "review: a file over /usr/bin/ss in another namespace" has review mount "/usr/bin/ss"
+check "review: a file over $OTHER in another namespace" has review mount "$OTHER"
 if [ -s $O/p1.err ]; then
     ok "the tmpfs over /proc/1 was refused here ($(cat $O/p1.err)): nothing to find"
 else

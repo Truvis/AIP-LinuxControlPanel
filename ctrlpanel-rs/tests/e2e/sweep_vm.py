@@ -25,7 +25,7 @@ PKGS = {
     "deb": "python3 lvm2 xfsprogs btrfs-progs dosfstools e2fsprogs fdisk mdadm nbd-client nbd-server "
            "open-iscsi tgt smbclient cron gnupg openssh-server smartmontools",
     "rpm": "python3 lvm2 xfsprogs btrfs-progs dosfstools e2fsprogs util-linux mdadm iscsi-initiator-utils "
-           "nbd scsi-target-utils samba-client policycoreutils-python-utils cronie gnupg2 openssh-server audit smartmontools",
+           "nbd scsi-target-utils targetcli samba-client policycoreutils-python-utils cronie gnupg2 openssh-server audit smartmontools",
 }
 B = "/work/ctrlpanel"
 

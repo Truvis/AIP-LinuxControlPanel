@@ -60,7 +60,10 @@ if [ $# -lt 4 ]; then
     exit 2
 fi
 D1=$1 D2=$2 D3=$3 D4=$4
-for t in sfdisk mkfs.ext4 mkfs.xfs mkfs.btrfs mkfs.vfat mkswap pvcreate python3; do
+# btrfs where this kernel mounts it: RHEL 9 and its rebuilds leave it out (EPEL still has mkfs.btrfs)
+BT=btrfs
+grep -qw btrfs /proc/filesystems || modprobe -n -q btrfs 2>/dev/null || BT=
+for t in sfdisk mkfs.ext4 mkfs.xfs ${BT:+mkfs.btrfs} mkfs.vfat mkswap pvcreate python3; do
     command -v $t >/dev/null || { echo "$t isn't installed"; exit 2; }
 done
 # a clean start: nothing of an earlier run mounted, on, in fstab or in LVM, the disks blank
@@ -132,7 +135,7 @@ refused "a kind that isn't one" "linux, swap or efi" disk part /dev/$D2 10M ntfs
 section "file systems on a gpt and a dos partition"
 for X in $D1 $D2; do
     P=$(pn $X 1)
-    for fs in ext4 xfs btrfs vfat swap; do
+    for fs in ext4 xfs $BT vfat swap; do
         lab=cp$fs; [ $fs = vfat ] && lab=CPVFAT
         do_ "$P: $fs" disk format /dev/$P $fs $lab
         chk "$P ($(label $X)): $fs, labelled $lab" '[ "$(blk $P TYPE)" = $fs ] && [ "$(blk $P LABEL)" = $lab ]'
@@ -144,9 +147,12 @@ chk "format: a wrong name typed cancels" 'grep -q cancelled $O/out.txt && [ "$(b
 refused "format: a label with a space" "Label" disk format /dev/$P ext4 "a b"
 refused "format: a file system it doesn't make" "one of" disk format /dev/$P ntfs
 refused "format: not a partition or volume" "no partition or volume" disk format /dev/nothing ext4
+if [ -z "$BT" ] && command -v mkfs.btrfs >/dev/null; then
+    refused "format: btrfs, which this kernel can't mount" "can't mount btrfs" disk format /dev/$P btrfs
+fi
 
 section "mounts: each file system, for this boot and at every boot"
-for fs in ext4 xfs btrfs vfat; do
+for fs in ext4 xfs $BT vfat; do
     do_ "$fs on $P" disk format /dev/$P $fs
     M=/mnt/cp-$fs
     do_ "$fs: mount for this boot" disk mount /dev/$P $M
@@ -242,7 +248,7 @@ chk "nothing free in cpvg" '[ "$(vgs --noheadings --units b --nosuffix -o vg_fre
 rb
 chk "rolled back: rest gone, space free again" '! lvs cpvg/rest >/dev/null 2>&1 && [ "$(vgs --noheadings --units b --nosuffix -o vg_free cpvg | tr -d " ")" -gt 0 ]'
 n=0
-for fs in ext4 xfs btrfs; do
+for fs in ext4 xfs $BT; do
     n=$((n + 1)); M=/mnt/cpl-$fs
     do_ "$fs on cpvg/data$n, named /dev/cpvg/data$n" disk format /dev/cpvg/data$n $fs lv$fs
     chk "$fs on the volume (blkid)" '[ "$(blkid -p -o value -s TYPE /dev/cpvg/data$n)" = $fs ]'
@@ -258,7 +264,7 @@ for fs in ext4 xfs btrfs; do
 done
 refused "lv remove: mounted" "in use" lv remove cpvg/data1
 refused "vg remove: volumes in it" "still holds" vg remove cpvg
-for fs in ext4 xfs btrfs; do do_ "unmount /mnt/cpl-$fs" disk umount /mnt/cpl-$fs; done
+for fs in ext4 xfs $BT; do do_ "unmount /mnt/cpl-$fs" disk umount /mnt/cpl-$fs; done
 echo wrong | "$CP" lv remove cpvg/data1 > $O/out.txt 2>&1
 chk "lv remove: a wrong name typed cancels" 'grep -q cancelled $O/out.txt && lvs cpvg/data1 >/dev/null 2>&1'
 for n in 1 2 3; do do_ "lv data$n removed" lv remove cpvg/data$n; done

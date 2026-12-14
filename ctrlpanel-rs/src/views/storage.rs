@@ -1122,7 +1122,7 @@ impl View for Storage {
             }
             BTRFS => {
                 let st = &self.btr;
-                let title = if st.filesystems.is_empty() { "Btrfs".to_string() } else if st.installed { format!("Btrfs: {} file system{} (c scrub · b balance · n snapshot · x delete · z reset counters)", st.filesystems.len(), if st.filesystems.len() == 1 { "" } else { "s" }) } else { "Btrfs (btrfs-progs isn't installed: scrub, balance and snapshots need it)".to_string() };
+                let title = if st.filesystems.is_empty() && !crate::sys::disks::kernel_mounts("btrfs") { "Btrfs (this kernel can't mount btrfs: RHEL 9 and its rebuilds leave it out)".to_string() } else if st.filesystems.is_empty() { "Btrfs".to_string() } else if st.installed { format!("Btrfs: {} file system{} (c scrub · b balance · n snapshot · x delete · z reset counters)", st.filesystems.len(), if st.filesystems.len() == 1 { "" } else { "s" }) } else { "Btrfs (btrfs-progs isn't installed: scrub, balance and snapshots need it)".to_string() };
                 self.table.render(
                     f,
                     body,

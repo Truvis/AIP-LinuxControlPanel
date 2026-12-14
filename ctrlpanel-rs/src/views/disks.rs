@@ -234,7 +234,7 @@ impl Disks {
             (KeyCode::Char('f'), Item::Part(di, ci, _)) => {
                 let p = &s.devs[*di].children[*ci];
                 self.target = Some(it.clone());
-                let fs: Vec<&str> = disks::FILESYSTEMS.iter().copied().filter(|f| crate::util::which(&if *f == "swap" { "mkswap".to_string() } else { format!("mkfs.{f}") })).collect();
+                let fs: Vec<&str> = disks::FILESYSTEMS.iter().copied().filter(|f| crate::util::which(&if *f == "swap" { "mkswap".to_string() } else { format!("mkfs.{f}") }) && disks::kernel_mounts(f)).collect();
                 Act::Form { title: format!(" Make a file system on {} ", p.path), tag: "disk-format", fields: vec![Field::choice("File system", "ext4", &fs, "ext4: the usual; xfs: large files; btrfs: snapshots; vfat: shared with other systems"), Field::new("Label", "", "optional"), confirm(&p.name)] }
             }
             (KeyCode::Char('d'), Item::Part(di, ci, _)) => {

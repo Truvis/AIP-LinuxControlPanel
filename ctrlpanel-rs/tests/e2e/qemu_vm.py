@@ -91,6 +91,10 @@ def boot(name, image, mem="2048"):
     iso = None
     if os.environ.get("CTRLPANEL_WORK_ISO"):
         iso = os.path.join(HERE, f"{name}-work.iso")
+        # a stamp for this CD: the guest copies it to /work when its /work has another (a guest
+        # booted from a prepared image has the prep's copy), and keeps /work across reboots
+        with open(os.path.join(WORK, ".cd-stamp"), "w") as f:
+            f.write(f"{name} {time.time_ns()}\n")
         subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-V", "CPWORK", "-o", iso, WORK], check=True)
     # blank disks: "N" or "NxSIZE"; CTRLPANEL_VM_DISK_BUS gives each one's bus in order
     # (virtio, sata, nvme or scsi; virtio for the rest): QEMU's SATA and NVMe drives answer
@@ -147,8 +151,13 @@ def boot(name, image, mem="2048"):
 def run(name, cmd, timeout=600):
     s = connect(name)
     tag = f"CPEND{int(time.time() * 1000)}"
-    mount = ("mountpoint -q /work || [ -e /work/.from-cd ] || { mkdir -p /work; mount -t 9p -o trans=virtio,version=9p2000.L work /work 2>/dev/null"
-             " || { mkdir -p /mnt/cpwork && mount -o ro LABEL=CPWORK /mnt/cpwork && cp -a /mnt/cpwork/. /work/ && touch /work/.from-cd && umount /mnt/cpwork; }; }")
+    # 9p where the kernel has it; otherwise the CD, copied to /work when its stamp isn't the one
+    # /work has (a guest booted from a prepared image starts with the prep's copy)
+    mount = ("mountpoint -q /work || [ \"$(cat /work/.cd-stamp 2>/dev/null)\" = \"$(cat /run/cpwork-stamp 2>/dev/null)\" -a -s /run/cpwork-stamp ] || "
+             "{ mkdir -p /work; mount -t 9p -o trans=virtio,version=9p2000.L work /work 2>/dev/null"
+             " || { mkdir -p /mnt/cpwork && mount -o ro LABEL=CPWORK /mnt/cpwork && cp /mnt/cpwork/.cd-stamp /run/cpwork-stamp"
+             " && { [ \"$(cat /work/.cd-stamp 2>/dev/null)\" = \"$(cat /run/cpwork-stamp)\" ] || { rm -rf /work && mkdir -p /work && cp -a /mnt/cpwork/. /work/; }; }"
+             "; umount /mnt/cpwork; }; }")
     s.sendall(f"{mount}; ( {cmd} ) 2>&1; echo {tag} $?\n".encode())
     out = read_until(s, rf"{tag} (\d+)", timeout)
     # the last sentinel with a status is the real one (an echoed command line has "$?")

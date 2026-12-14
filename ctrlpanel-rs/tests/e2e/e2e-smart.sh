@@ -120,8 +120,14 @@ section "temperatures"
 T=$($CP temps 2>&1 | plain); echo "$T" > $O/temps.txt
 has "$(printf '%s\n' "$T" | grep "^$SATA ")" "smartctl" "the SATA disk's temperature comes from SMART"
 has "$T" "hot 60: the drive-reported operating maximum" "  with the disk-drive rule of thumb (QEMU gives no SCT limits)"
-has "$(printf '%s\n' "$T" | grep "^$NV ")" " nvme" "the NVMe drive's from its hwmon sensor"
-if [ "$(printf '%s\n' "$T" | grep -c "^$NV")" = 1 ]; then ok "  and not again from SMART"; else bad "NVMe temperature listed twice"; fi
+if grep -qx nvme /sys/class/hwmon/*/name 2>/dev/null; then
+  has "$(printf '%s\n' "$T" | grep "^$NV ")" " nvme" "the NVMe drive's from its hwmon sensor"
+else
+  # CONFIG_NVME_HWMON is off in some kernels (AlmaLinux 9's): SMART's reading is the one there is
+  echo "     (no nvme hwmon sensor: this kernel is built without CONFIG_NVME_HWMON)"
+  has "$(printf '%s\n' "$T" | grep "^$NV ")" "smartctl" "the NVMe drive's from SMART, with no hwmon sensor"
+fi
+if [ "$(printf '%s\n' "$T" | grep -c "^$NV")" = 1 ]; then ok "  and only once"; else bad "NVMe temperature listed $(printf '%s\n' "$T" | grep -c "^$NV") times"; fi
 hasnt "$T" "sensors-detect" "no motherboard hint in a VM"
 if modinfo -n drivetemp >/dev/null 2>&1; then
   has "$T" "$SATA: no live temperature sensor. The drivetemp module" "drivetemp exists: offered for the SATA disk"

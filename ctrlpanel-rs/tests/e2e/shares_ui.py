@@ -66,7 +66,9 @@ key("7", 2)          # Storage
 for _ in range(12):  # ... Network disks, Shares
     key("v", 1.0)
 check("Storage > Shares shows the NFS server's and Samba's state", wait_for("Shares: NFS server", "Samba"))
-check("  with its keys in the key bar", all(k in text() for k in ["export over NFS", "share with Samba", "mount a share", "Samba password"]))
+# the frame arrives top first: under load the title can be new while the key bar is still the
+# Network disks tab's, so this waits for the key bar too
+check("  with its keys in the key bar", wait_for("export over NFS", "share with Samba", "mount a share", "Samba password", t=20))
 
 key("n", 1.5)
 check("n: the NFS export form", wait_for("Export a directory over NFS", "Directory", "Clients", "Access", "Options", t=10))

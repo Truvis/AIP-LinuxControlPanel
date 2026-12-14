@@ -347,6 +347,26 @@ pub fn delete_part_plan(d: &Dev, part: &Dev, number: u32, busy: &[(String, Vec<S
 /// The file systems the panel can make, when their mkfs is installed.
 pub const FILESYSTEMS: [&str; 5] = ["ext4", "xfs", "btrfs", "vfat", "swap"];
 
+/// Whether the running kernel can mount `fs`: built in or loaded (/proc/filesystems), or a
+/// module of that name in its modules.dep or modules.builtin. RHEL 9 and its rebuilds leave
+/// btrfs out (# CONFIG_BTRFS_FS is not set) while EPEL still ships mkfs.btrfs. True when it can't
+/// be told (no /lib/modules for this kernel, as in a container).
+pub fn kernel_mounts(fs: &str) -> bool {
+    let rel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let dir = format!("/lib/modules/{}", rel.trim());
+    kernel_mounts_with(fs, &std::fs::read_to_string("/proc/filesystems").unwrap_or_default(), std::fs::read_to_string(format!("{dir}/modules.dep")).ok().as_deref(), std::fs::read_to_string(format!("{dir}/modules.builtin")).ok().as_deref())
+}
+
+fn kernel_mounts_with(fs: &str, filesystems: &str, dep: Option<&str>, builtin: Option<&str>) -> bool {
+    if fs == "swap" || filesystems.lines().any(|l| l.split_whitespace().last() == Some(fs)) {
+        return true;
+    }
+    let Some(dep) = dep else { return true };
+    // "kernel/fs/btrfs/btrfs.ko.xz: kernel/lib/raid6/raid6_pq.ko.xz ..." and "kernel/fs/vfat/vfat.ko"
+    let named = |l: &str| l.split(':').next().and_then(|m| m.rsplit('/').next()).and_then(|f| f.split(".ko").next()) == Some(fs);
+    dep.lines().any(named) || builtin.is_some_and(|b| b.lines().any(named))
+}
+
 /// The plan that makes file system `fs` on `part` (labelled `label`): one-way.
 pub fn format_plan(part: &Dev, fs: &str, label: &str, busy: &[(String, Vec<String>)]) -> Result<Plan, String> {
     refuse_busy(busy)?;
@@ -366,6 +386,9 @@ pub fn format_plan(part: &Dev, fs: &str, label: &str, busy: &[(String, Vec<Strin
     };
     if !crate::util::which(&argv[0]) {
         return Err(format!("{} isn't installed", argv[0]));
+    }
+    if !kernel_mounts(fs) {
+        return Err(format!("this kernel can't mount {fs}: it isn't built in and has no module for it (RHEL 9 and its rebuilds leave btrfs out), so a file system made now couldn't be used here"));
     }
     if !label.is_empty() {
         argv.push(if fs == "vfat" { "-n".into() } else { "-L".into() });
@@ -496,6 +519,23 @@ fn refuse_busy(busy: &[(String, Vec<String>)]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_systems_this_kernel_mounts() {
+        let fsl = "nodev\tsysfs\nnodev\ttmpfs\n\text4\n\txfs\n";
+        // AlmaLinux 9: no btrfs anywhere
+        let el9 = "kernel/fs/xfs/xfs.ko.xz: kernel/fs/xfs/foo.ko.xz\nkernel/fs/fat/vfat.ko.xz: kernel/fs/fat/fat.ko.xz\n";
+        assert!(!kernel_mounts_with("btrfs", fsl, Some(el9), Some("kernel/fs/ext4/ext4.ko\n")));
+        assert!(kernel_mounts_with("vfat", fsl, Some(el9), None));
+        assert!(kernel_mounts_with("ext4", fsl, Some(el9), None));
+        assert!(kernel_mounts_with("swap", "", Some(""), None));
+        // Debian: btrfs a module, not loaded yet
+        assert!(kernel_mounts_with("btrfs", fsl, Some("kernel/fs/btrfs/btrfs.ko: kernel/lib/raid6/raid6_pq.ko\n"), None));
+        // built in
+        assert!(kernel_mounts_with("btrfs", fsl, Some(""), Some("kernel/fs/btrfs/btrfs.ko\n")));
+        // no modules directory (a container): can't tell, so not refused
+        assert!(kernel_mounts_with("btrfs", fsl, None, None));
+    }
+
     use super::*;
 
     /// lsblk's and sfdisk's JSON (util-linux 2.39), free space and in-use checks.
