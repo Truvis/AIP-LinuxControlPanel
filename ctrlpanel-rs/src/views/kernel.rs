@@ -216,8 +216,10 @@ impl Kernel {
 
     /// The selected loaded module: its verdict and why, origin, package, file and taint.
     fn module_detail(&self) -> Act {
-        let (Some(g), Some(row)) = (&self.integ, self.table.selected()) else { return Act::None };
-        let Some(p) = g.prov.iter().find(|p| p.name == row.key) else { return Act::None };
+        let Some(row) = self.table.selected() else { return Act::None };
+        let Some((g, p)) = self.integ.as_ref().and_then(|g| g.prov.iter().find(|p| p.name == row.key).map(|p| (g, p))) else {
+            return self.module_detail_early(row);
+        };
         let c = match p.trust.level() {
             Level::Alert => RED,
             Level::Review => YELLOW,
@@ -475,6 +477,25 @@ impl Kernel {
     /// A module's state for the tree lines: loaded, built in, blocked...; empty when unknown.
     fn mod_state(&self, name: &str) -> String {
         self.integ.as_ref().and_then(|g| g.inv.modules.iter().find(|m| m.name == name)).map(|m| m.state.to_string()).unwrap_or_default()
+    }
+
+    /// A loaded module's popup while the scan of every module's file and package still runs
+    /// (minutes with rpm in a slow machine): what /proc/modules and modinfo tell now, the trees
+    /// included, and that the verdict comes with the scan.
+    fn module_detail_early(&self, row: &TRow) -> Act {
+        let name = row.key.clone();
+        let cell = |i: usize| row.cells.get(i).cloned().unwrap_or_default();
+        let mut lines = vec![
+            kv("Module", name.clone(), CYAN),
+            kv("Verdict", "checking: each module's file and package are still being read (Enter again once its row has a verdict)", DIM),
+            kv("Size", cell(8), FG),
+            kv("References", cell(9), FG),
+        ];
+        if !cell(10).is_empty() {
+            lines.push(kv("Needed by", cell(10), FG));
+        }
+        lines.extend(self.tree_lines(&name, true));
+        Act::Detail(name, lines)
     }
 
     /// The Requires and Used by trees of a module, as popup lines.
@@ -904,5 +925,25 @@ impl View for Kernel {
     /// The table, for the / filter, in the table sub-views.
     fn table(&mut self) -> Option<&mut TableView> {
         if self.is_table() { Some(&mut self.table) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_module_popup_has_the_trees() {
+        // before the scan of every module's file and package: the row /proc/modules gives
+        let mut k = Kernel::default();
+        k.sub = LOADED;
+        let cells = ["udp_tunnel", "checking…", "", "", "", "", "", "", "40.0 KiB", "2", "vxlan, wireguard"];
+        k.table.set_rows(vec![TRow::new("udp_tunnel", cells.iter().map(|c| c.to_string()).collect::<Vec<String>>())]);
+        let Act::Detail(title, lines) = k.module_detail() else { panic!("no popup before the scan") };
+        let text: String = lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect::<Vec<_>>().join(" ");
+        assert_eq!(title, "udp_tunnel");
+        assert!(text.contains("Enter again once its row has a verdict"), "{text}");
+        assert!(text.contains("vxlan, wireguard") && text.contains("40.0 KiB"), "{text}");
+        assert!(text.contains("Requires (modinfo depends") && text.contains("Used by (modules holding it"), "{text}");
     }
 }
