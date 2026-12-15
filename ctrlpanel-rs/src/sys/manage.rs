@@ -531,7 +531,13 @@ fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<(Vec<S
     let o = ctx.cmd(&argv);
     // dnf's --assumeno answers no and exits 1 after listing the transaction
     if !o.ok() && !(sim[0] == "dnf" && o.out.contains("Transaction Summary")) {
-        return Err(o.err.lines().chain(o.out.lines()).find(|l| l.starts_with("E:") || l.starts_with("error") || l.starts_with("Error")).map(crate::util::sanitize).unwrap_or_else(|| o.reason()));
+        let first = o.err.lines().chain(o.out.lines()).find(|l| l.starts_with("E:") || l.starts_with("error") || l.starts_with("Error"));
+        return Err(match first {
+            // dnf's "Error:" alone: the reason is on the next line, which reason() joins to it
+            Some(l) if l.trim().ends_with(':') && !l.trim().contains(' ') => o.reason(),
+            Some(l) => crate::util::sanitize(l),
+            None => o.reason(),
+        });
     }
     let text = format!("{}\n{}", o.out, o.err);
     Ok(sim_lists(sim[0], &text, install))

@@ -348,6 +348,31 @@ None failed, and the panel never exited. Reading the screens found these, all fi
 The forms refused as they start (about 40 a distribution) each name the field they need, or say
 that nothing was changed.
 
+Then on the sweep's other distributions (main as of #113; AlmaLinux 8 and Rocky 8 are left out
+because pyte needs Python 3.8):
+
+| Distribution | Screens |
+|---|---|
+| Debian 13 | 649 |
+| Ubuntu 22.04 | 649 |
+| Ubuntu 26.04 | 649 |
+| Fedora 41 | 655 |
+| AlmaLinux 10 | 659 |
+| CentOS Stream 9 | 655 |
+| CentOS Stream 10 | 653 |
+| Amazon Linux 2023 | 656 |
+
+None failed, and the review list stayed empty. Where a form refuses its defaults on some
+distributions and not others, the reason is the system: only Arch has a network configuration
+tool, autofs isn't installed on Arch, and Arch's Flatpak ships Flathub already. Two things read
+wrong, both fixed:
+- **AlmaLinux 10: a removal dnf refuses** read "the dry run fails: Error:". dnf puts the reason on
+  the line after ("Problem: The operation would result in broken dependencies for the following
+  protected packages: systemd"). A one-word heading is now joined to the line after it.
+- **Amazon Linux 2023: the time zone** read "unknown". Its image copies /etc/localtime instead of
+  linking it, so timedatectl names no zone. The panel now reads the zone from the file's TZif
+  footer (UTC0 is UTC).
+
 ## Apps › Activity against real servers
 
 `apps-lab.sh deb|rpm` sets up the servers Activity reads in a sweep container (started the way
