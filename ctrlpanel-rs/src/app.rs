@@ -1251,7 +1251,8 @@ impl App {
 
     /// Set the status message. It is sanitized, as it can quote file content or command output.
     fn set_status(&mut self, s: impl Into<String>, l: Level) {
-        let mut s = sanitize(&s.into());
+        // an I/O error's Display ends in Rust's " (os error N)", which says nothing to a person
+        let mut s = crate::util::plain_io(&sanitize(&s.into()));
         // For the UI tests (CTRLPANEL_STATUS_SEQ set): number each message, so the same message
         // twice still shows as a new one.
         if std::env::var_os("CTRLPANEL_STATUS_SEQ").is_some() {
@@ -1477,7 +1478,12 @@ impl App {
                             Ok(t) => (t, true),
                             Err(_) => return self.set_status(format!("{path} isn't UTF-8 text; ctrlpanel edits text files only"), Level::Warn),
                         },
-                        Err(e) => return self.set_status(format!("{path}: {e}"), Level::Warn),
+                        // not there yet: edit it as a new file (saving creates it, after its preview)
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.set_status(format!("{path} doesn't exist yet: saving creates it"), Level::Info);
+                            (String::new(), false)
+                        }
+                        Err(e) => return self.set_status(format!("{path} can't be read: {e}"), Level::Warn),
                     },
                 };
                 // Edited here, in a popup; F2 there hands it to the external editor instead.
@@ -3904,7 +3910,10 @@ impl App {
                     layout.push((i, label_y, cols));
                 }
                 if !error.is_empty() {
-                    text.push(Line::from(Span::styled(crate::util::ellipsize(error, box_w), bold(RED))));
+                    // the whole reason, wrapped: cut to one line it lost the part that says what to do
+                    for l in wrap_hint(error, box_w).into_iter().take(8) {
+                        text.push(Line::from(Span::styled(l, bold(RED))));
+                    }
                 }
                 let r = small(w, text.len() as u16);
                 // Settings saves at once; everything else is previewed before it changes anything.

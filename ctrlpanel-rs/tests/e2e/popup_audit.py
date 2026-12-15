@@ -173,13 +173,15 @@ passed = failed = 0
 
 def save():
     with open(REPORT, "w") as f:
-        json.dump({"family": FAM, "findings": findings, "review": review, "screens": screens}, f, indent=1)
+        json.dump({"family": FAM, "findings": findings, "review": review, "refused": refused, "screens": screens}, f)
 
 
 def judge(place):
     global passed, failed
     bad = check(place)
-    if len(screens) % 20 == 0:
+    # every screen's text is kept: written now and then, so a run stopped at its time limit
+    # still leaves most of it
+    if len(screens) % 60 == 0:
         save()
     if bad:
         failed += 1
@@ -214,6 +216,111 @@ def visit(k, tab=None):
         until(lambda: where()[2] == tab, 1.0)
 
 
+def status():
+    """The status line's text."""
+    ls = lines()
+    for i, l in enumerate(ls):
+        if l.startswith("╭ status"):
+            return ls[i + 1].strip("│ ") if i + 1 < len(ls) else ""
+    return ""
+
+
+# keys the shell owns (sections, sub-tabs, copy, theme, quit...) and keys that change the
+# panel's own settings or move the table: the action phase leaves them alone
+SHELL_KEYS = set("qyWTAv<>/?,0123456789-=+*!")
+SKIP_LABELS = ("sidebar", "quit", "help", "copy", "terminal", "filter", "sort", "column", "wide", "theme", "only", "scroll")
+# sections whose keys act at once on the panel's own preferences
+NO_ACTIONS = {"Settings"}
+
+
+def view_keys(bar):
+    """The single-key actions the key bar offers: (key, what it does)."""
+    out = []
+    for line in bar.splitlines():
+        body = line.strip().strip("│").strip()
+        if not body or body.startswith("╭") or body.startswith("╰"):
+            continue
+        for part in re.split(r"\s{4,}", body):
+            k, _, label = part.partition("  ")
+            k, label = k.strip(), label.strip()
+            if len(k) == 1 and k not in SHELL_KEYS and label and not any(w in label.lower() for w in SKIP_LABELS):
+                out.append((k, label))
+    return out
+
+
+def alive():
+    try:
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)
+    except ChildProcessError:
+        return False
+
+
+refused = {}
+
+
+def form_reason():
+    """The reason a form gives for refusing what it was sent: its lines just above its buttons."""
+    ls = lines()
+    for y, l in enumerate(ls):
+        i = l.find("Enter  Preview")
+        if i < 0:
+            continue
+        left, right = l.rfind("│", 0, i), l.find("│", i)
+        if left < 0 or right < 0:
+            return ""
+        out = []
+        for up in range(y - 1, 0, -1):
+            t = ls[up][left + 1:right].strip()
+            if not t:
+                if out:
+                    break
+                continue
+            out.insert(0, t)
+        return " ".join(out)
+    return ""
+
+
+def preparing():
+    """A plan being worked out in the background: Esc cancels, nothing else is offered."""
+    b = keybar()
+    return "Esc  cancel" in b and not any(w in b for w in ("Tab ↑↓", "y  apply", "Enter"))
+
+
+def actions(k, tab, name, sec, base):
+    """Each of the view's own keys on its first row: what it opens, and a form sent as it
+    starts (its preview, or why it is refused). A preview is closed, never applied."""
+    for kc, label in view_keys(base):
+        key("\x1b[H", 0.2)
+        st = status()
+        os.write(fd, kc.encode())
+        opened = until(lambda: keybar() != base or status() != st, 1.0)
+        if not alive():
+            return f"the panel exited after {kc} ({label}) on {name}"
+        if opened:
+            settle(2)
+            place = f"{name}, {kc} ({label})"
+            judge(place)
+            if "Tab ↑↓" in keybar() and "preview" in keybar():
+                st = status()
+                os.write(fd, b"\r")
+                # the form closes for a preview (prepared in the background first, at most a
+                # minute) or stays with a reason on the status line
+                until(lambda: "Tab ↑↓" not in keybar() or status() != st, 3)
+                until(lambda: not preparing(), 60)
+                settle(2)
+                if not alive():
+                    return f"the panel exited after sending {kc} ({label})'s form on {name}"
+                judge(place + ", sent as it starts")
+                if "Tab ↑↓" in keybar():
+                    why = form_reason() or status()
+                    # a box drawn in the "reason": the form opened another dialog over itself
+                    refused[place] = "(led to another dialog)" if any(c in why for c in "╭╰▄▀") else why
+            close(base)
+        if where()[0] != sec or (tab and where()[2] != tab):
+            visit(k, tab)
+    return None
+
+
 pump(10)
 for k in SECTIONS:
     visit(k)
@@ -242,6 +349,16 @@ for k in SECTIONS:
                 # a popup that went to another section, or to another sub-tab: back here
                 if where()[0] != sec or (tab and where()[2] != tab):
                     visit(k, tab)
+        if sec not in NO_ACTIONS:
+            died = actions(k, tab, name, sec, base)
+            if died:
+                failed += 1
+                print(f"  FAIL  {died}")
+                findings.append({"where": name, "found": [died]})
+                break
+    else:
+        continue
+    break
 
 os.write(fd, b"q")
 pump(1)
@@ -254,5 +371,9 @@ if review:
     print(f"\nanother family's tools named ({FAM} here), for review:")
     for l, place in sorted(review.items(), key=lambda x: x[1]):
         print(f"  {place}: {l}")
+if refused:
+    print("\nforms refused as they start (a required field, or a reason worth reading), for review:")
+    for place, why in refused.items():
+        print(f"  {place}: {why}")
 print(f"\npopup_audit: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

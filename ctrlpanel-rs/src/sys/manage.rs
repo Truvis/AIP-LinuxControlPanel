@@ -660,6 +660,33 @@ pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
 
 /// An install that removes packages says so first: the undo removes what was installed, and
 /// doesn't bring those back.
+/// The installed packages that depend on `pkg` (hard dependencies only): apt-cache rdepends on
+/// Debian and Ubuntu, pacman's "Required By" on Arch. dnf's dry run already lists what a removal
+/// takes with it, so the RHEL family has nothing here.
+fn needed_by(ctx: &Ctx, pkg: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    match ctx.family {
+        Family::Debian => {
+            let o = ctx.cmd(&["apt-cache", "rdepends", "--installed", "--no-recommends", "--no-suggests", "--no-enhances", "--no-conflicts", "--no-breaks", "--no-replaces", "--", pkg]);
+            for l in o.out.lines().skip_while(|l| !l.starts_with("Reverse Depends:")).skip(1) {
+                // "  |name" marks one of alternatives
+                let n = l.trim().trim_start_matches('|').to_string();
+                if !n.is_empty() && n != pkg && !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        Family::Arch => {
+            let o = ctx.cmd(&["pacman", "-Qi", "--", pkg]);
+            if let Some(v) = o.out.lines().find_map(|l| l.strip_prefix("Required By").and_then(|r| r.trim_start().strip_prefix(':'))) {
+                out.extend(v.split_whitespace().filter(|n| *n != "None").map(str::to_string));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// The note for a package manager's dry run that failed. pacman's "target not found" on Arch
 /// most often means the package is only in the AUR, which pacman doesn't use.
 fn dry_run_failed(ctx: &Ctx, e: &str) -> String {
@@ -719,7 +746,14 @@ pub fn remove(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
                 plan.notes.insert(0, format!("also removes what depends on it: {}", others.join(" ")));
             }
         }
-        Err(e) => plan.notes.insert(0, dry_run_failed(ctx, &e)),
+        Err(e) => {
+            plan.notes.insert(0, dry_run_failed(ctx, &e));
+            // apt and pacman refuse without saying why: name the installed packages that need it
+            let need = needed_by(ctx, pkg);
+            if !need.is_empty() {
+                plan.notes.insert(1, format!("installed packages that need it: {} (remove those first, or keep it)", need.join(" ")));
+            }
+        }
     }
     plan.notes.push("a rollback installs it again (the latest version, from the configured repositories); its configuration files stay on disk meanwhile".into());
     Ok(plan)
@@ -1030,6 +1064,19 @@ pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
 /// Account, fstab, package and firewall plans against temporary trees and scripted output.
 #[cfg(test)]
 mod tests {
+    /// Who needs a package: apt-cache rdepends (alternatives and repeats folded) and pacman's
+    /// Required By ("None" is nobody).
+    #[test]
+    fn needed_by_names_dependents() {
+        let rdep = "adduser\nReverse Depends:\n  openssh-server\n  apt\n  |cron-daemon-common\n  openssh-server\n";
+        let deb = Ctx::fake(tree("need-deb", &[]), Family::Debian, &[("apt-cache rdepends --installed --no-recommends --no-suggests --no-enhances --no-conflicts --no-breaks --no-replaces -- adduser", 0, rdep)]);
+        assert_eq!(needed_by(&deb, "adduser"), ["openssh-server", "apt", "cron-daemon-common"]);
+        let qi = "Name            : acl\nRequired By     : coreutils  sed  tar\nOptional For    : None\n";
+        let arch = Ctx::fake(tree("need-arch", &[]), Family::Arch, &[("pacman -Qi -- acl", 0, qi), ("pacman -Qi -- lonely", 0, "Name            : lonely\nRequired By     : None\n")]);
+        assert_eq!(needed_by(&arch, "acl"), ["coreutils", "sed", "tar"]);
+        assert!(needed_by(&arch, "lonely").is_empty());
+    }
+
     /// A failed dry run: pacman's "target not found" on Arch points at the AUR; other families
     /// and other errors are shown as they are.
     #[test]

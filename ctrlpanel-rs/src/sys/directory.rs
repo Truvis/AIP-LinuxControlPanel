@@ -365,6 +365,7 @@ pub fn join(st: &State, server: &str, base: &str, tls: &str, cacert: &str, name:
             }
         }
         None if valid_host(server) => format!("{}://{server}", if tls == Transport::Ldaps { "ldaps" } else { "ldap" }),
+        None if server.trim().is_empty() => return Err("Server: the directory server's host name or address, or an ldap:// URI".into()),
         None => return Err(format!("{}: the server's host name or address, or an ldap:// URI", crate::util::sanitize(server))),
     };
     let base = base.trim().to_string();

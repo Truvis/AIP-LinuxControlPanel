@@ -103,6 +103,26 @@ impl Output {
     }
 }
 
+/// A message with Rust's " (os error N)" taken off the I/O errors in it: "No such file or
+/// directory (os error 2)" reads "No such file or directory".
+pub fn plain_io(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(" (os error ") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + " (os error ".len()..];
+        match after.find(')') {
+            Some(j) if j > 0 && after[..j].chars().all(|c| c.is_ascii_digit() || c == '-') => rest = &after[j + 1..],
+            _ => {
+                out.push_str(" (os error ");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Run a command with the standard timeout. `argv[0]` is the program (looked up on PATH),
 /// the rest are its arguments, passed as-is with no shell in between.
 pub fn run(argv: &[&str]) -> Output {
@@ -610,6 +630,17 @@ pub fn du(path: &Path, budget: &mut usize) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod plain_io_tests {
+    /// Rust's error numbers come off; other parentheses stay.
+    #[test]
+    fn plain_io_drops_error_numbers() {
+        assert_eq!(super::plain_io("/etc/x: No such file or directory (os error 2)"), "/etc/x: No such file or directory");
+        assert_eq!(super::plain_io("a (os error 13); b (os error 2) left"), "a; b left");
+        assert_eq!(super::plain_io("kept (os error x) and (other)"), "kept (os error x) and (other)");
+    }
 }
 
 #[cfg(test)]
