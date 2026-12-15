@@ -129,7 +129,7 @@ impl Place {
             Place::Network(t, m) => format!("a network share ({t} at {m})"),
             Place::OtherFs(m) => format!("this machine, the file system at {m}"),
             Place::SameAsRoot => "this machine, the same file system as /".into(),
-            Place::Unknown => "unknown".into(),
+            Place::Unknown => "the path doesn't say where".into(),
         }
     }
 }
@@ -240,7 +240,9 @@ impl Job {
             return match self.kind {
                 Kind::Snapshot => "this machine (snapshots)".into(),
                 Kind::Agent => "the backup server".into(),
-                Kind::Backup => "unknown".into(),
+                // idle: no configuration, so no destination yet
+                Kind::Backup if self.idle => "nowhere yet: it has no configuration".into(),
+                Kind::Backup => "not named in its command or configuration".into(),
             };
         }
         self.dests.iter().map(|d| format!("{} ({})", d.target, d.place.text())).collect::<Vec<_>>().join(", ")

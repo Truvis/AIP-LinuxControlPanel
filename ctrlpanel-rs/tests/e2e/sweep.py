@@ -41,7 +41,7 @@ COMMON = ["e2e.sh", "e2e-hooks.sh", "e2e-preload.sh", "e2e-checks.sh", "e2e-pers
           "e2e-report.sh", "e2e-apps.sh", "e2e-manage.sh", "e2e-perfhist.sh", "e2e-autofs.sh",
           "e2e-interrupt.py", "e2e-startup.sh", "e2e-sshkeys.sh", "sshkeys_ui.py", "settings_ui.py",
           "e2e-backups.sh", "e2e-flatpak.sh", "e2e-autostart.py",
-          "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh"]
+          "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh", "popup_audit.py"]
 EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch": ["e2e-arch.sh"],
          "deb": ["upgrades_ui.py"]}
 # after everything else: it installs every pending update, which the suites before it read
@@ -62,6 +62,8 @@ PRE = {"e2e-autostart.py": "install -m 755 /work/ctrlpanel /usr/local/bin/ctrlpa
 POST = {"e2e-autostart.py": "rm -f /usr/local/bin/ctrlpanel",
         "e2e-fw-edit.sh": "if command -v ufw >/dev/null; then ufw --force disable >/dev/null; else systemctl stop firewalld; fi"}
 TIMEOUT = 1800
+# suites that need longer: popup_audit.py walks every section, sub-tab and popup
+TIMEOUTS = {"popup_audit.py": 3600}
 COUNTS = [re.compile(r"(\d+) passed, (\d+) failed"), re.compile(r"passed (\d+), failed (\d+)")]
 
 
@@ -191,7 +193,7 @@ def run_distro(name, binary, out, results, lock):
         cmd = inside(c)
         cmd = cmd[:-1] + env + ["--"]
         try:
-            r = sh([*cmd, runner, f"/work/{suite}", "/work/ctrlpanel", *ARGS.get((fam, suite), [])], timeout=TIMEOUT)
+            r = sh([*cmd, runner, f"/work/{suite}", "/work/ctrlpanel", *ARGS.get((fam, suite), [])], timeout=TIMEOUTS.get(suite, TIMEOUT))
             text, rc = r.stdout + r.stderr, r.returncode
         except subprocess.TimeoutExpired as e:
             text, rc = (e.stdout or b"").decode(errors="replace") + "\nTIMEOUT", -1

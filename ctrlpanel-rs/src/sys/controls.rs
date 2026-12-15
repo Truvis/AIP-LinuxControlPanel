@@ -269,6 +269,9 @@ fn rule_files_in(ctx: &Ctx, dir: &str) -> Vec<RuleFile> {
 pub struct AuditPage {
     /// `auditctl -s`.
     pub status: Vec<(String, String)>,
+    /// Why `auditctl -s` said nothing, when it didn't: not installed, not root, a container, or
+    /// auditctl's own error.
+    pub status_note: String,
     /// The loaded rules with what each records (`auditctl -l`, or audit.rules without root).
     pub rules: Vec<(String, String)>,
     /// Where those were read.
@@ -343,7 +346,21 @@ pub fn audit_page(ctx: &Ctx) -> AuditPage {
         None if samples.is_empty() && ctx.have("auditctl") => "this auditd package ships no sample rule sets".into(),
         None => String::new(),
     };
-    let status = parse_audit_status(&ctx.cmd(&["auditctl", "-s"]).out);
+    let st = ctx.cmd(&["auditctl", "-s"]);
+    let status = parse_audit_status(&st.out);
+    let status_note = if !status.is_empty() {
+        String::new()
+    } else if !ctx.have("auditctl") {
+        "auditctl isn't installed (it comes with auditd)".into()
+    } else if !ctx.is_root {
+        "the state needs root to read (auditctl -s)".into()
+    } else if ctx.in_container {
+        // the audit netlink socket isn't namespaced: a container's auditctl is refused (EPERM or
+        // ECONNREFUSED), and the host's auditd is the one that records
+        "a container can't ask the kernel: auditing belongs to the host".into()
+    } else {
+        format!("auditctl -s: {}", st.reason())
+    };
     let texts: Vec<(String, String)> = files.iter().map(|f| (f.name.clone(), ctx.file(&f.path).unwrap_or_default())).collect();
     let off = status.iter().any(|(k, v)| k == "enabled" && v == "0");
     let groups = audit_groups(&a.rules, &texts, off);
@@ -351,7 +368,7 @@ pub fn audit_page(ctx: &Ctx) -> AuditPage {
     let boot_audit = ctx.file("/proc/cmdline").map(|c| c.split_whitespace().any(|w| w == "audit=1"));
     let idle_files = texts.iter().filter(|(_, t)| idle_rules(t)).map(|(n, _)| n.clone()).collect();
     let custom = ctx.file(crate::sys::auditrules::CUSTOM);
-    AuditPage { status, rules: a.rules, rules_from: a.rules_from, files, sample_dir, samples, samples_note, groups, never_in, boot_audit, idle_files, custom }
+    AuditPage { status, status_note, rules: a.rules, rules_from: a.rules_from, files, sample_dir, samples, samples_note, groups, never_in, boot_audit, idle_files, custom }
 }
 
 /// A rules file with no rule, only rules commented out or a recipe for them ("-a always" or
@@ -707,7 +724,8 @@ pub fn audit_summary(page: &AuditPage) -> Vec<(Tone, String, String)> {
         Some("1") => add(Tone::Good, "Auditing", "on: the kernel records what the rules below select".into()),
         Some("2") => add(Tone::Good, "Auditing", "on, and the rules are locked until reboot (-e 2): none can be added or removed before then".into()),
         Some("0") => add(Tone::Bad, "Auditing", "off in the kernel: nothing below is recorded".into()),
-        _ => add(Tone::Note, "Auditing", "unknown: the state needs root to read (auditctl -s)".into()),
+        _ if page.status_note.is_empty() => add(Tone::Note, "Auditing", "unknown: the state needs root to read (auditctl -s)".into()),
+        _ => add(Tone::Note, "Auditing", format!("unknown: {}", page.status_note)),
     }
     let rules = page.groups.iter().filter(|g| !g.off && !g.exclusions).map(|g| g.rules.len()).sum::<usize>();
     if let Some(g) = page.groups.iter().find(|g| g.off) {
@@ -1576,6 +1594,17 @@ mod tests {
             idle_files: texts.iter().filter(|(_, t)| idle_rules(t)).map(|(n, _)| n.clone()).collect(),
             ..Default::default()
         }
+    }
+
+    /// auditd's state unread: the summary says why (a container, auditctl missing), and falls
+    /// back to root when no reason was recorded.
+    #[test]
+    fn audit_state_unread_says_why() {
+        let line = |p: &AuditPage| audit_summary(p).into_iter().find(|(_, l, _)| l == "Auditing").unwrap().2;
+        let p = AuditPage { status_note: "a container can't ask the kernel: auditing belongs to the host".into(), ..Default::default() };
+        assert_eq!(line(&p), "unknown: a container can't ask the kernel: auditing belongs to the host");
+        assert_eq!(line(&AuditPage::default()), "unknown: the state needs root to read (auditctl -s)");
+        assert!(line(&fedora_page()).starts_with("on:"));
     }
 
     /// The loaded rules grouped by key: "-a task,never" first and stopping every other group,

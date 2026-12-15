@@ -89,7 +89,7 @@ impl Disks {
             let k = format!("disk:{}", d.path);
             self.items.insert(k.clone(), Item::Disk(di));
             rows.push(
-                TRow::new(k, vec![d.name.clone(), "disk".into(), fmt_bytes(d.size), t.as_ref().map_or_else(|| if !self.snap.sfdisk { "unknown (no sfdisk)".into() } else if d.fstype.is_empty() { "no table".into() } else { format!("{} (whole disk)", d.fstype) }, |t| t.label.clone()), d.model.clone(), d.mounts.join(", "), if in_use { self.snap.busy[di].iter().map(|(_, w)| w.join("; ")).next().unwrap_or_default() } else { "free to change".into() }])
+                TRow::new(k, vec![d.name.clone(), "disk".into(), fmt_bytes(d.size), t.as_ref().map_or_else(|| if !self.snap.sfdisk { "unknown: no sfdisk (the fdisk package)".into() } else if d.fstype.is_empty() { "no table".into() } else { format!("{} (whole disk)", d.fstype) }, |t| t.label.clone()), d.model.clone(), d.mounts.join(", "), if in_use { self.snap.busy[di].iter().map(|(_, w)| w.join("; ")).next().unwrap_or_default() } else { "free to change".into() }])
                     .color(0, ACCENT)
                     .color(6, if in_use { YELLOW } else { GREEN }),
             );

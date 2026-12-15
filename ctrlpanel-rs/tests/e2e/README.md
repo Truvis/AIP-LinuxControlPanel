@@ -272,6 +272,47 @@ of 35 in an Ubuntu 24.04 container.
 The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
 Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
+## What every screen says
+
+`popup_audit.py` reads every screen and popup as the panel shows it, in `--dry-run`, as root with
+pyte. It visits each section and each sub-tab, and on each one presses Enter and `i` on the first
+two rows. A form or a plan is closed with Esc, never confirmed. Settings' rows are left alone,
+because Enter there saves a preference at once.
+
+Each screen fails on text no one should see:
+- Rust debug output (`Some(`, `Ok(`, `Err(`, `{:?}`);
+- a panic;
+- a raw I/O error "(os error N)";
+- an escape or replacement character;
+- NaN.
+
+Lines that name another package family's tools and not this one's (apt on Fedora, dnf on Debian)
+are listed for review rather than failed: generic advice names both, and a file shown may say
+anything. The report, every screen's text included, goes to `popup_audit.json` beside the binary.
+`sweep.py` runs it on every distribution, with an hour allowed.
+
+```bash
+python3 tests/e2e/popup_audit.py ./ctrlpanel 2 report.json
+```
+
+First run (booted sweep containers, main as of #111): Debian 12 286 screens, Ubuntu 24.04 289,
+Fedora 44 291, AlmaLinux 9 290 and Arch 284. None failed, and the review list held one row.
+Reading the screens for softer trouble ("unknown", errors, "can't") found these, all fixed:
+- **Security › auditd** said "the state needs root to read" when the panel ran as root. The cause
+  was auditctl missing (Debian and Fedora images), or a container: the kernel answers audit
+  requests only from the initial PID namespace. It now says which.
+- **Clean-up's "Settings of removed packages"** said "Debian and Ubuntu only (dpkg)" on Fedora and
+  Arch. It now says where those settings go instead: FILE.rpmsave (rpm) and FILE.pacsave
+  (pacman).
+- **Storage › Backups** said "to: unknown" for a borgmatic job with no configuration. It now says
+  "nowhere yet: it has no configuration".
+- **Startup › Boot** said "Boot loader unknown" in a container, which has none.
+- **Storage › Disks** said "unknown (no sfdisk)". It now names the fdisk package.
+- **The lsm= form** said "built in: unknown" where the kernel's config and securityfs can't be
+  read. It now says so.
+- **A masked service's detail** printed systemd-analyze's "is masked, cannot analyze".
+- **On Arch**, pacman's "target not found" now adds that the package may be in the AUR.
+
 ## Apps › Activity against real servers
 
 `apps-lab.sh deb|rpm` sets up the servers Activity reads in a sweep container (started the way

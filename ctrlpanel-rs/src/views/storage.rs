@@ -508,7 +508,8 @@ impl Storage {
                 let to = match (j.kind, j.dests.as_slice()) {
                     (Kind::Snapshot, _) => "snapshots here".to_string(),
                     (Kind::Agent, _) => "the backup server".to_string(),
-                    (_, []) => "?".to_string(),
+                    (_, []) if j.idle => "nowhere yet".to_string(),
+                    (_, []) => "not named".to_string(),
                     (_, d) => d
                         .iter()
                         .map(|d| match &d.place {

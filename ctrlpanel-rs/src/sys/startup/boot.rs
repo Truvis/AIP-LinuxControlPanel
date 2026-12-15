@@ -893,6 +893,10 @@ pub fn boot_report(root: &Root, family: Family) -> BootReport {
     };
     facts.push(("Boots into".into(), format!("{target}{what}")));
     let mut loader = b.loader.label().to_string();
+    // a container has none: its host's kernel was started long before it
+    if b.loader == LoaderKind::Unknown && root.is_real() && crate::util::container_kind().is_some() {
+        loader = "none here: a container starts on its host's kernel".into();
+    }
     if !b.loader_info.is_empty() {
         loader.push_str(&format!(" ({})", b.loader_info));
     }
