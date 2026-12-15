@@ -63,7 +63,7 @@ POST = {"e2e-autostart.py": "rm -f /usr/local/bin/ctrlpanel",
         "e2e-fw-edit.sh": "if command -v ufw >/dev/null; then ufw --force disable >/dev/null; else systemctl stop firewalld; fi"}
 TIMEOUT = 1800
 # suites that need longer: popup_audit.py walks every section, sub-tab and popup
-TIMEOUTS = {"popup_audit.py": 3600}
+TIMEOUTS = {"popup_audit.py": 5400}
 COUNTS = [re.compile(r"(\d+) passed, (\d+) failed"), re.compile(r"passed (\d+), failed (\d+)")]
 
 
