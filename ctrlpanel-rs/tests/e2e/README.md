@@ -928,6 +928,31 @@ key, so a trigger meant for a broad rule must not match a specific one first.
 - The AlmaLinux image has no diffutils or procps, so `e2e-alma.sh` compares files with sha256sum
   and reads sysctls from /proc/sys.
 
+## What the panel costs at rest
+
+`idle_cpu.py` opens each section in `--dry-run`, lets its first load pass (15 seconds, excluded),
+then reads the panel's own CPU time over 25 seconds, the programs it waited for included. No
+tracer is attached. Under strace each traced system call stops the panel, and #110's first
+figures came out several times too high that way: Dashboard 0.43 CPU-seconds a second, Tuning
+0.37, Processes 0.34. Those runs also counted the startup audit in the first section's figure.
+
+On main as of #116 plus this branch, in this repository's Ubuntu 24.04 development container,
+every section stays under 2% of one CPU:
+
+| Section | CPU s/s | Section | CPU s/s | Section | CPU s/s |
+|---|---|---|---|---|---|
+| Dashboard | 0.0056 | Network | 0.0088 | Kernel | 0.0048 |
+| Processes | 0.0112 | Storage | 0.0048 | Clean-up | 0.0060 |
+| Services | 0.0040 | Users | 0.0060 | Tuning | 0.0064 |
+| Startup | 0.0048 | Packages | 0.0048 | Containers | 0.0180 |
+| Logs | 0.0052 | Security | 0.0064 | Troubleshoot | 0.0056 |
+
+Containers is the highest: it asks docker for its containers on each refresh.
+
+```bash
+python3 tests/e2e/idle_cpu.py ./ctrlpanel 25 15
+```
+
 ## Screenshots
 
 The screens in `screenshots/` come from `capture.py`, a tour of every section and tab with the
