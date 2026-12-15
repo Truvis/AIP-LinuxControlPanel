@@ -185,6 +185,12 @@ command-line matrix as root (300 cases) and as nobody (299), counted as two suit
 restic is in EPEL on the RHEL family, which the sweep leaves off (`e2e-backups.sh` ran on
 AlmaLinux 8 with EPEL when it was written); `upgrades_ui.py` runs on Debian and Ubuntu.
 
+AlmaLinux and Rocky 8 again, on main as of #116 with python3.12 from AppStream running the pyte
+suites: 27 suites each, none failed, only `e2e-backups.sh` skipped (restic). AlmaLinux 8 passed
+2039 checks and Rocky 8 2038. That is the table's 1299 plus the four suites that skipped before:
+`popup_audit.py` (652 and 651 screens), `e2e-interrupt.py` (28), `settings_ui.py` (35) and
+`sshkeys_ui.py` (25).
+
 What the sweep found, fixed with it:
 
 - **Ubuntu 26.04 keeps a package back even in a full upgrade.** Its apt 3.2.1 runs the 3.0 solver
@@ -441,6 +447,38 @@ another apart from the firewall's. Two messages were the tools' own, both now wo
 - **Fedora 41: what a Flatpak remote offers.** Refreshing a system remote's summary goes through
   flatpak's system helper, which a normal user may not start ("Authorization error: The name is
   not activatable"). It now says listing it needs root here, with flatpak's reason after.
+
+### A row a page down, the last row, and the RHEL 8 family
+
+With the page-down and last rows (each read once), each view's keys on its last row, and
+AlmaLinux and Rocky 8 running the walk through python3.12. This used main as of #116 plus this
+branch's first two commits. Every walk is 170 to 210 screens longer than with the first two rows
+alone (Debian 12 as root: 649 before, 824 now):
+
+| Distribution | As root | As nobody |
+|---|---|---|
+| Debian 12 | 824 | 853 |
+| Ubuntu 24.04 | 826 | 860 |
+| Fedora 44 | 845 | 865 |
+| AlmaLinux 8 | 834 | 852 |
+| Rocky 8 | 833 | 852 |
+| AlmaLinux 9 | 831 | 858 |
+| Arch | 814 | 853 |
+
+None failed. Fixed on the way:
+- **Logs › Crashes on AlmaLinux and Rocky 8** showed coredumpctl's "invalid option -- 'n'".
+  systemd 239 has no `-n`, so the list is now read without it where it is refused, and the newest
+  200 are kept.
+- **The repository catalog on Debian and Ubuntu** (a page-down row) said "the dnf repository's
+  metadata isn't signed" for Falco, and the same for MySQL, Redis and Trivy. Zabbix and Netdata
+  explained EPEL there. Those clauses now show on the RHEL family only.
+- **Packages › Flatpak as nobody** (Fedora 44): what a system remote offers was refused (it needs
+  root), and the reason sat in a table row, cut at 34 columns, with install still offered. The
+  reason now fills the pane, and only Back is offered.
+- **The key bar** (found reading the audit's key lists, not failed by it): in an 80x24 terminal it
+  showed 6 of Startup's 13 keys and never help or quit. Only its first row keeps room for the
+  selected row's name now. It takes three rows where the terminal has 30, and ends with "?  more
+  keys" where the keys still don't fit.
 
 ## Apps › Activity against real servers
 
