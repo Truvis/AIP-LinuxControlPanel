@@ -411,6 +411,28 @@ ctrlpanel with sudo"). Fixed:
   says none is in charge: ufw's own state needs root too.
 - **The Rules tab's title** nested "(run ctrlpanel with sudo)" inside its own parentheses.
 
+Then on the sweep's other distributions (main as of #115):
+
+| Distribution | Screens |
+|---|---|
+| Debian 13 | 649 |
+| Ubuntu 22.04 | 648 |
+| Ubuntu 26.04 | 650 |
+| Fedora 41 | 654 |
+| AlmaLinux 10 | 656 |
+| CentOS Stream 9 | 654 |
+| CentOS Stream 10 | 652 |
+| Amazon Linux 2023 | 655 |
+
+None failed, the review list stayed empty, and no form refused on one distribution but not
+another apart from the firewall's. Two messages were the tools' own, both now worded:
+- **AlmaLinux 10: an upgrade's preview.** dnf 4.20 runs even its dry run only as root ("Error:
+  This command has to be run with superuser privileges"). It now says dnf works out an upgrade
+  only as root here. Fedora's dnf 5 answered a normal user.
+- **Fedora 41: what a Flatpak remote offers.** Refreshing a system remote's summary goes through
+  flatpak's system helper, which a normal user may not start ("Authorization error: The name is
+  not activatable"). It now says listing it needs root here, with flatpak's reason after.
+
 ## Apps › Activity against real servers
 
 `apps-lab.sh deb|rpm` sets up the servers Activity reads in a sweep container (started the way
