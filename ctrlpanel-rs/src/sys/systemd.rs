@@ -363,7 +363,7 @@ pub fn journal(q: &JournalQuery) -> Result<Vec<Entry>, String> {
     // journalctl can exit non-zero (some journal files unreadable) and still print entries:
     // those count.
     if !o.ok() && o.out.trim().is_empty() {
-        return Err(o.reason());
+        return Err(journal_error(&o));
     }
     // a journalctl built without PCRE2 refuses --grep: ask without it and match here
     if !o.ok()
@@ -377,9 +377,21 @@ pub fn journal(q: &JournalQuery) -> Result<Vec<Entry>, String> {
     }
     let entries: Vec<Entry> = o.out.lines().filter_map(parse_entry).collect();
     if entries.is_empty() && !o.err.trim().is_empty() {
-        return Err(o.reason());
+        return Err(journal_error(&o));
     }
     Ok(entries)
+}
+
+/// journalctl's failure in words. "No journal files were opened due to insufficient
+/// permissions" says who can read it: root, and the systemd-journal, adm and wheel groups
+/// (journalctl(1)).
+pub fn journal_error(o: &crate::util::Output) -> String {
+    let r = o.reason();
+    if r.contains("insufficient permissions") {
+        "the system journal needs root, or membership in the systemd-journal, adm or wheel group (journalctl(1))".into()
+    } else {
+        r
+    }
 }
 
 /// Every field of the entry at `cursor`, sorted by name; binary values shown by their size.
@@ -555,6 +567,19 @@ pub fn valid_hostname(h: &str) -> bool {
 }
 
 /// Parsers and validators.
+#[cfg(test)]
+mod journal_error_tests {
+    use crate::util::Output;
+    /// No journal file readable: who can read them; any other failure as journalctl gave it.
+    #[test]
+    fn journal_error_says_who_can_read() {
+        let denied = Output { code: 1, out: String::new(), err: "No journal files were opened due to insufficient permissions.\n".into() };
+        assert!(super::journal_error(&denied).starts_with("the system journal needs root, or membership in the systemd-journal"));
+        let other = Output { code: 1, out: String::new(), err: "Failed to add match 'x': Invalid argument\n".into() };
+        assert_eq!(super::journal_error(&other), "Failed to add match 'x': Invalid argument");
+    }
+}
+
 #[cfg(test)]
 mod tz_tests {
     /// The rule at the end of a copied /etc/localtime: UTC0 is UTC; others as they are; not a

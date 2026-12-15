@@ -358,8 +358,14 @@ pub fn state(ctx: &Ctx) -> State {
     }
     let mut firewalld_running = false;
     if ctx.have("firewall-cmd") {
-        firewalld_running = ctx.cmd(&["firewall-cmd", "--state"]).out.trim() == "running";
-        st.tools.push(format!("firewalld: {}", if firewalld_running { "running" } else { "installed, not running" }));
+        let o = ctx.cmd(&["firewall-cmd", "--state"]);
+        // without root, polkit refuses even --state ("Authorization failed", exit 253): the
+        // service's own state answers then
+        let refused = !o.ok() && o.out.trim().is_empty() && (o.err.contains("Authorization failed") || !ctx.is_root);
+        let active = refused && ctx.cmd(&["systemctl", "is-active", "firewalld.service"]).out.trim() == "active";
+        firewalld_running = o.out.trim() == "running" || active;
+        let what = if active { "running (its state and rules need root to read)" } else if firewalld_running { "running" } else { "installed, not running" };
+        st.tools.push(format!("firewalld: {what}"));
     }
     if ctx.have("nft") {
         let v = ctx.cmd(&["nft", "--version"]).out.split_whitespace().nth(1).unwrap_or("").to_string();
@@ -789,7 +795,9 @@ pub fn nft_persist(ctx: &Ctx, chain: &(String, String, String), rules: &[Rule]) 
 /// The manager's own view, for the Firewall tab: `ufw status verbose`, `firewall-cmd
 /// --list-all`, the nftables ruleset as nft prints it, or `iptables -S` (a heading, then lines).
 pub fn detail(ctx: &Ctx, st: &State) -> (String, Vec<String>) {
-    let lines = |o: crate::util::Output| if o.ok() { crate::util::sanitize_lines(&o.out) } else { vec![o.reason()] };
+    // without root the tools refuse ("Operation not permitted (you must be root)", polkit's
+    // "Authorization failed"): the state already says the rules need root, so nothing is added
+    let lines = |o: crate::util::Output| if o.ok() { crate::util::sanitize_lines(&o.out) } else if !ctx.is_root { Vec::new() } else { vec![o.reason()] };
     match st.manager {
         Manager::Ufw => ("ufw status verbose".into(), lines(ctx.cmd(&["ufw", "status", "verbose"]))),
         Manager::Firewalld => ("firewall-cmd --list-all".into(), lines(ctx.cmd(&["firewall-cmd", "--list-all"]))),
@@ -837,15 +845,18 @@ pub fn rule_tool(ctx: &Ctx, st: &State) -> Result<&'static str, String> {
 /// they list them; for raw nftables and iptables, the ones ctrlpanel added (tagged by comment;
 /// the administrator's own rules are theirs to edit in their configuration).
 pub fn rules(ctx: &Ctx, st: &State) -> Result<(String, Vec<Rule>), String> {
+    // without root, ufw and firewall-cmd refuse ("You need to be root", polkit's "Authorization
+    // failed."): say that, with the tool
+    let refused = |tool: &str, o: &crate::util::Output| if ctx.is_root { o.reason() } else { format!("{tool}'s rules need root to read (run ctrlpanel with sudo)") };
     match rule_tool(ctx, st)? {
         "ufw" => {
             let o = ctx.cmd(&["ufw", "show", "added"]);
-            if o.ok() { Ok(("ufw".into(), crate::sys::manage::ufw_rules(&o.out))) } else { Err(o.reason()) }
+            if o.ok() { Ok(("ufw".into(), crate::sys::manage::ufw_rules(&o.out))) } else { Err(refused("ufw", &o)) }
         }
         "firewalld" => {
             let p = ctx.cmd(&["firewall-cmd", "--list-ports"]);
             if !p.ok() {
-                return Err(p.reason());
+                return Err(refused("firewalld", &p));
             }
             Ok(("firewalld".into(), crate::sys::manage::firewalld_rules(&p.out, &ctx.cmd(&["firewall-cmd", "--list-services"]).out, &ctx.cmd(&["firewall-cmd", "--list-rich-rules"]).out)))
         }

@@ -20,9 +20,13 @@ import pyte
 
 # each line as it comes: a suite runner that stops this at its time limit keeps what was printed
 sys.stdout.reconfigure(line_buffering=True)
-CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
-NROWS = int(sys.argv[2]) if len(sys.argv) > 2 else 2
-REPORT = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(CP)), "popup_audit.json")
+# --as-nobody: the panel runs as uid 65534 (read-only, as a person without sudo uses it); the
+# walker stays root, and never accepts the offer to restart as root
+AS_NOBODY = "--as-nobody" in sys.argv
+ARGS = [a for a in sys.argv[1:] if a != "--as-nobody"]
+CP = ARGS[0] if len(ARGS) > 0 and ARGS[0] else "/work/ctrlpanel"
+NROWS = int(ARGS[1]) if len(ARGS) > 1 and ARGS[1] else 2
+REPORT = ARGS[2] if len(ARGS) > 2 and ARGS[2] else os.path.join(os.path.dirname(os.path.abspath(CP)), "popup_audit_user.json" if AS_NOBODY else "popup_audit.json")
 ROWS, COLS = 46, 180
 SECTIONS = "1234567890-=+*!,"
 # Enter on these sub-tabs acts at once (a preference flipped and saved): only i is pressed there
@@ -66,8 +70,15 @@ OWN = {"deb": re.compile(r"\b(apt|apt-get|dpkg)\b"), "rpm": re.compile(r"\b(dnf|
        "arch": re.compile(r"\bpacman\b")}[FAM]
 
 os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
+HOME = "/tmp/popup-audit-home"
+if AS_NOBODY:
+    os.makedirs(HOME, exist_ok=True)
+    os.chmod(HOME, 0o1777)
 pid, fd = pty.fork()
 if pid == 0:
+    if AS_NOBODY:
+        os.environ["HOME"] = HOME
+        os.execvp("setpriv", ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", CP, "--dry-run"])
     os.execv(CP, [CP, "--dry-run"])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 screen = pyte.Screen(COLS, ROWS)
@@ -375,5 +386,5 @@ if refused:
     print("\nforms refused as they start (a required field, or a reason worth reading), for review:")
     for place, why in refused.items():
         print(f"  {place}: {why}")
-print(f"\npopup_audit: {passed} passed, {failed} failed")
+print(f"\npopup_audit{' as nobody' if AS_NOBODY else ''}: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
