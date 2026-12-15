@@ -3910,7 +3910,10 @@ impl App {
                     layout.push((i, label_y, cols));
                 }
                 if !error.is_empty() {
-                    text.push(Line::from(Span::styled(crate::util::ellipsize(error, box_w), bold(RED))));
+                    // the whole reason, wrapped: cut to one line it lost the part that says what to do
+                    for l in wrap_hint(error, box_w).into_iter().take(8) {
+                        text.push(Line::from(Span::styled(l, bold(RED))));
+                    }
                 }
                 let r = small(w, text.len() as u16);
                 // Settings saves at once; everything else is previewed before it changes anything.

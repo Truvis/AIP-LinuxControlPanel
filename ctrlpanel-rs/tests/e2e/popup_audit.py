@@ -173,13 +173,15 @@ passed = failed = 0
 
 def save():
     with open(REPORT, "w") as f:
-        json.dump({"family": FAM, "findings": findings, "review": review, "refused": refused, "screens": screens}, f, indent=1)
+        json.dump({"family": FAM, "findings": findings, "review": review, "refused": refused, "screens": screens}, f)
 
 
 def judge(place):
     global passed, failed
     bad = check(place)
-    if len(screens) % 20 == 0:
+    # every screen's text is kept: written now and then, so a run stopped at its time limit
+    # still leaves most of it
+    if len(screens) % 60 == 0:
         save()
     if bad:
         failed += 1
@@ -256,6 +258,28 @@ def alive():
 refused = {}
 
 
+def form_reason():
+    """The reason a form gives for refusing what it was sent: its lines just above its buttons."""
+    ls = lines()
+    for y, l in enumerate(ls):
+        i = l.find("Enter  Preview")
+        if i < 0:
+            continue
+        left, right = l.rfind("│", 0, i), l.find("│", i)
+        if left < 0 or right < 0:
+            return ""
+        out = []
+        for up in range(y - 1, 0, -1):
+            t = ls[up][left + 1:right].strip()
+            if not t:
+                if out:
+                    break
+                continue
+            out.insert(0, t)
+        return " ".join(out)
+    return ""
+
+
 def preparing():
     """A plan being worked out in the background: Esc cancels, nothing else is offered."""
     b = keybar()
@@ -288,7 +312,7 @@ def actions(k, tab, name, sec, base):
                     return f"the panel exited after sending {kc} ({label})'s form on {name}"
                 judge(place + ", sent as it starts")
                 if "Tab ↑↓" in keybar():
-                    refused[place] = status()
+                    refused[place] = form_reason() or status()
             close(base)
         if where()[0] != sec or (tab and where()[2] != tab):
             visit(k, tab)
