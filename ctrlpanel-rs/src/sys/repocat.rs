@@ -689,7 +689,10 @@ pub fn set_series_plan(ctx: &Ctx, id: &str, on: bool, series: Option<&str>, fetc
         return switch_plan(ctx, &e, k, to, fetch);
     }
     match (&st, on) {
-        (State::Shown, _) => return Err(format!("{}: {}", k.name, if k.warn.is_empty() { "ctrlpanel only shows it" } else { k.warn })),
+        (State::Shown, _) => {
+            let w = k.warn_for(e.family);
+            return Err(format!("{}: {}", k.name, if w.is_empty() { "ctrlpanel only shows it" } else { &w }));
+        }
         (State::On, true) => return Err(format!("{} is already on", k.name)),
         (State::Off, false) => return Err(format!("{} is already off", k.name)),
         (_, false) if k.required => return Err(format!("{} is needed by the system: ctrlpanel won't turn it off", k.name)),
@@ -807,8 +810,9 @@ pub fn set_series_plan(ctx: &Ctx, id: &str, on: bool, series: Option<&str>, fetc
         }
         Ctl::Third(t) => third_plan(ctx, &e, k, t, on, &mut plan, fetch)?,
     }
-    if on && !k.warn.is_empty() {
-        plan.notes.push(k.warn.into());
+    let warn = k.warn_for(e.family);
+    if on && !warn.is_empty() {
+        plan.notes.push(warn);
     }
     if on && offered.len() > 1 {
         plan.notes.push(format!("release series {} (also offered here: {}; ctrlpanel pkg repo on {} SERIES)", e.series, offered.iter().filter(|s| **s != e.series).copied().collect::<Vec<_>>().join(", "), k.id));
@@ -1299,6 +1303,18 @@ pub fn apt_src_edit_skip(text: &str, deb822: bool, on: bool, codename: &str, for
 
 /// A catalog entry, optional by default; `Known { required: true, ..k(..) }` and the like for more.
 #[allow(clippy::too_many_arguments)]
+impl Known {
+    /// What to read first, here: its clauses ("; " between them) for this package family. A
+    /// clause that starts "rpm: " is about the RHEL family's repository only (dnf's unsigned
+    /// metadata, EPEL, the EL 8 module) and is left out on the others.
+    pub fn warn_for(&self, family: Family) -> String {
+        self.warn.split("; ").filter_map(|c| match c.strip_prefix("rpm: ") {
+            Some(r) => (family == Family::Rhel).then_some(r),
+            None => Some(c),
+        }).filter(|c| !c.is_empty()).collect::<Vec<_>>().join("; ")
+    }
+}
+
 const fn k(id: &'static str, name: &'static str, distros: &'static [&'static str], origin: Origin, about: &'static str, warn: &'static str, ctl: Ctl, source: &'static str) -> Known {
     Known { id, name, distros, origin, default_in: &[], required: false, only: always, series: &[], about, warn, ctl, source }
 }
@@ -1415,8 +1431,8 @@ pub static KNOWN: &[Known] = &[
     k("nodejs-26", "Node.js 26 LTS (NodeSource)", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Node.js 26 and npm, built by NodeSource", "replaces the distribution's nodejs and npm (pinned to priority 600 on apt); one NodeSource version at a time", Ctl::Third(&Third { base: "nodesource.com/*_26.x", first: &[], instead: &["nodejs-24"], how: How::Keyed { fingerprints: &["6F71 F525 2828 41EE DAF8 51B4 2F59 B5F9 9B1B E0B4", "242B 8138 31AF 0956 2B6C 46F7 6B88 DA4E 3AF2 8A14"], published: false, setup: v::nodesource_26 } }), "https://github.com/nodesource/distributions"),
     Known { series: &["18", "17", "16", "15", "14"], ..k("pgdg", "PostgreSQL (PGDG)", &["fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "PostgreSQL (postgresqlNN-server: 18, 17, 16, 15 or 14) and its extensions, from the PostgreSQL project", "on the 8 releases the distribution's postgresql module is turned off first (and reset when it is removed)", Ctl::Third(&Third { base: "download.postgresql.org/pub/repos/yum", first: &[], instead: &[], how: How::Keyed { fingerprints: &["D4BF 08AE 67A0 B4C7 A1DB CCD2 40BC A2B4 08B4 0D20", "B031 F89F C983 E982 6290 6B6E 177B 343B B973 8825"], published: false, setup: v::pgdg_rpm } }), "https://www.postgresql.org/download/linux/redhat/") },
     Known { series: &["11.8", "11.4", "10.11", "12.3"], ..k("mariadb", "MariaDB", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MariaDB Community Server and its tools, from MariaDB (series 11.8, 11.4, 10.11 or 12.3)", "replaces the distribution's mariadb and mysql packages; can't be on with MySQL's repository", Ctl::Third(&Third { base: "mariadb.com/repo|mariadb.org", first: &[], instead: &["mysql"], how: How::Keyed { fingerprints: &["177F 4010 FE56 CA33 3630 0305 F165 6F24 C74C D1D8"], published: true, setup: v::mariadb } }), "https://mariadb.com/kb/en/gpg/") },
-    Known { series: &["8.4", "9.7"], ..k("mysql", "MySQL", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MySQL Community Server and MySQL's tools (Shell, Router), from Oracle (the 8.4 or 9.7 long-term series)", "the dnf repository's metadata isn't signed (each package is); on the 8 releases the mysql module is turned off first; can't be on with MariaDB's repository", Ctl::Third(&Third { base: "repo.mysql.com", first: &[], instead: &["mariadb"], how: How::Keyed { fingerprints: &["BCA4 3417 C3B4 85DD 128E C6D4 B7B3 B788 A8D3 785C"], published: true, setup: v::mysql } }), "https://dev.mysql.com/doc/refman/8.4/en/checking-gpg-signature.html") },
-    k("redis", "Redis", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Redis Open Source, from Redis", "the dnf repository's metadata isn't signed (each package is); replaces the distribution's redis or valkey-compat-redis", Ctl::Third(&Third { base: "packages.redis.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["5431 8FA4 052D 1E61 A6B6 F7BB 5F43 49D6 BF53 AA0C"], published: false, setup: v::redis } }), "https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/"),
+    Known { series: &["8.4", "9.7"], ..k("mysql", "MySQL", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MySQL Community Server and MySQL's tools (Shell, Router), from Oracle (the 8.4 or 9.7 long-term series)", "rpm: the dnf repository's metadata isn't signed (each package is); rpm: on the 8 releases the mysql module is turned off first; can't be on with MariaDB's repository", Ctl::Third(&Third { base: "repo.mysql.com", first: &[], instead: &["mariadb"], how: How::Keyed { fingerprints: &["BCA4 3417 C3B4 85DD 128E C6D4 B7B3 B788 A8D3 785C"], published: true, setup: v::mysql } }), "https://dev.mysql.com/doc/refman/8.4/en/checking-gpg-signature.html") },
+    k("redis", "Redis", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Redis Open Source, from Redis", "rpm: the dnf repository's metadata isn't signed (each package is); replaces the distribution's redis or valkey-compat-redis", Ctl::Third(&Third { base: "packages.redis.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["5431 8FA4 052D 1E61 A6B6 F7BB 5F43 49D6 BF53 AA0C"], published: false, setup: v::redis } }), "https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/"),
     k("mongodb", "MongoDB 9.0", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "MongoDB Community Server 9.0 and its tools, from MongoDB", "each major version has its own key and repository; MongoDB's licence is the SSPL", Ctl::Third(&Third { base: "repo.mongodb.org", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B3B4 2B6C 39E5 CDDE C0A2 7E3C F366 D55B 602E 502D"], published: false, setup: v::mongodb } }), "https://www.mongodb.com/docs/manual/administration/install-community-linux/"),
     k("nginx", "nginx (nginx.org)", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "nginx's own stable builds, newer than the distribution's, with its modules", "replaces the distribution's nginx (pinned to priority 900 on apt)", Ctl::Third(&Third { base: "nginx.org/packages", first: &[], instead: &[], how: How::Keyed { fingerprints: &["573B FD6B 3D8F BC64 1079 A6AB ABF5 BD82 7BD9 BF62", "8540 A6F1 8833 A80E 9C16 53A4 2FD2 1310 B49F 6B46", "9E9B E90E ACBC DE69 FE9B 204C BCDC D8A3 8D88 A2B3"], published: true, setup: v::nginx } }), "https://nginx.org/en/linux_packages.html"),
     k("php", "PHP (Remi's safe repository)", &["rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Current PHP versions (php84, php85 and their extensions) installed beside the distribution's, from Remi Collet", "needs EPEL, which is set up with it", Ctl::Third(&Third { base: "remirepo.net", first: &["epel"], instead: &[], how: How::Keyed { fingerprints: &["6B38 FEA7 231F 87F5 2B9C A9D8 5550 9759 5F11 735A", "B1AB F71E 14C9 D748 97E1 98A8 B195 27F1 478F 8947", "CF1D F005 7CE8 5DFF 5B2F 2A37 C2FD 3B2C 2A09 48E4"], published: true, setup: v::remi } }), "https://rpms.remirepo.net/KEYS.txt"),
@@ -1427,11 +1443,11 @@ pub static KNOWN: &[Known] = &[
     k("plex", "Plex Media Server", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Plex Media Server, from Plex's own repository", "the old downloads.plex.tv/repo address no longer works: turn that source off", Ctl::Third(&third("repo.plex.tv", &[], How::Keyed { fingerprints: &["6EFF EB47 8A65 59D7 5C7C 4FE7 06C5 2179 0B9C FFDE"], published: false, setup: v::plex })), "https://support.plex.tv/articles/235974187-enable-repository-updating-for-supported-linux-server-distributions/"),
     k("grafana", "Grafana", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Grafana (OSS and Enterprise), Loki, Alloy and Grafana's other agents", "", Ctl::Third(&Third { base: "apt.grafana.com|rpm.grafana.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["B53A E77B ADB6 30A6 8304 6005 963F A277 1045 8545"], published: false, setup: v::grafana } }), "https://grafana.com/docs/grafana/latest/setup-grafana/installation/debian/"),
     Known { series: &["9.x", "8.x"], ..k("elastic", "Elastic", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Elasticsearch, Kibana, Logstash and the Beats (9.x or 8.x), from Elastic", "Elastic ships its .repo turned off, so upgrades happen only when asked: turn it off in Sources after installing for the same", Ctl::Third(&Third { base: "artifacts.elastic.co/packages", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4609 5ACC 8548 582C 1A26 99A9 D27D 666C D88E 42B4"], published: true, setup: v::elastic } }), "https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-with-debian-package") },
-    k("zabbix", "Zabbix 7.0 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Zabbix server, proxy, web front end and agents (7.0 LTS), from Zabbix", "on RHEL's family EPEL has zabbix packages too: Zabbix's docs add excludepkgs=zabbix* to EPEL's [epel] section", Ctl::Third(&Third { base: "repo.zabbix.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4C3D 6F2C C75F 5146 754F C374 D913 219A B533 3005"], published: false, setup: v::zabbix } }), "https://www.zabbix.com/documentation/7.0/en/manual/installation/install_from_packages"),
-    k("netdata", "Netdata", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Netdata monitoring agent, from Netdata", "needs EPEL on RHEL's family, which is set up with it", Ctl::Third(&Third { base: "repository.netdata.cloud/repos/stable", first: &["epel"], instead: &[], how: How::Keyed { fingerprints: &["6E15 5DC1 5390 6B73 765A 74A9 9DD4 A74C ECFA 8F4F"], published: true, setup: v::netdata } }), "https://learn.netdata.cloud/docs/netdata-agent/installation/linux/native-linux-distribution-packages"),
+    k("zabbix", "Zabbix 7.0 LTS", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Zabbix server, proxy, web front end and agents (7.0 LTS), from Zabbix", "rpm: on RHEL's family EPEL has zabbix packages too: Zabbix's docs add excludepkgs=zabbix* to EPEL's [epel] section", Ctl::Third(&Third { base: "repo.zabbix.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["4C3D 6F2C C75F 5146 754F C374 D913 219A B533 3005"], published: false, setup: v::zabbix } }), "https://www.zabbix.com/documentation/7.0/en/manual/installation/install_from_packages"),
+    k("netdata", "Netdata", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Netdata monitoring agent, from Netdata", "rpm: needs EPEL on RHEL's family, which is set up with it", Ctl::Third(&Third { base: "repository.netdata.cloud/repos/stable", first: &["epel"], instead: &[], how: How::Keyed { fingerprints: &["6E15 5DC1 5390 6B73 765A 74A9 9DD4 A74C ECFA 8F4F"], published: true, setup: v::netdata } }), "https://learn.netdata.cloud/docs/netdata-agent/installation/linux/native-linux-distribution-packages"),
     k("wazuh", "Wazuh 4.x", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Wazuh agent, manager, indexer and dashboard (4.x), from Wazuh", "Wazuh advises turning it off once the agent is installed, so an upgrade can't move the agent past the manager's version", Ctl::Third(&Third { base: "packages.wazuh.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["0DCF CA55 47B1 9D2A 6099 5060 96B3 EE5F 2911 1145"], published: false, setup: v::wazuh } }), "https://documentation.wazuh.com/current/installation-guide/wazuh-agent/wazuh-agent-package-linux.html"),
-    k("falco", "Falco", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Falco, the CNCF runtime security engine (syscall rules), from the Falco project", "the dnf repository's metadata isn't signed (each package is); its kernel-module driver needs the kernel headers, the modern eBPF one doesn't", Ctl::Third(&Third { base: "download.falco.org", first: &[], instead: &[], how: How::Keyed { fingerprints: &["478B 2FBB C75F 4237 B731 DA43 6510 6822 B35B 1B1F"], published: true, setup: v::falco } }), "https://falco.org/docs/setup/packages/"),
-    k("trivy", "Trivy", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Trivy, Aqua Security's scanner for vulnerabilities, misconfigurations and secrets", "the dnf repository's metadata isn't signed (each package is)", Ctl::Third(&Third { base: "aquasecurity.github.io/trivy-repo|get.trivy.dev", first: &[], instead: &[], how: How::Keyed { fingerprints: &["825A D903 6F7C 850E 6A6F ED49 35B8 ACA4 4FD9 CA9F"], published: false, setup: v::trivy } }), "https://trivy.dev/docs/latest/getting-started/installation/"),
+    k("falco", "Falco", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Falco, the CNCF runtime security engine (syscall rules), from the Falco project", "rpm: the dnf repository's metadata isn't signed (each package is); its kernel-module driver needs the kernel headers, the modern eBPF one doesn't", Ctl::Third(&Third { base: "download.falco.org", first: &[], instead: &[], how: How::Keyed { fingerprints: &["478B 2FBB C75F 4237 B731 DA43 6510 6822 B35B 1B1F"], published: true, setup: v::falco } }), "https://falco.org/docs/setup/packages/"),
+    k("trivy", "Trivy", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "Trivy, Aqua Security's scanner for vulnerabilities, misconfigurations and secrets", "rpm: the dnf repository's metadata isn't signed (each package is)", Ctl::Third(&Third { base: "aquasecurity.github.io/trivy-repo|get.trivy.dev", first: &[], instead: &[], how: How::Keyed { fingerprints: &["825A D903 6F7C 850E 6A6F ED49 35B8 ACA4 4FD9 CA9F"], published: false, setup: v::trivy } }), "https://trivy.dev/docs/latest/getting-started/installation/"),
     k("tailscale", "Tailscale", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "The Tailscale client and daemon (WireGuard mesh VPN), from Tailscale", "", Ctl::Third(&Third { base: "pkgs.tailscale.com", first: &[], instead: &[], how: How::Keyed { fingerprints: &["2596 A99E AAB3 3821 893C 0A79 458C A832 957F 5868"], published: false, setup: v::tailscale } }), "https://tailscale.com/kb/1031/install-linux"),
     Known { series: &["1.37", "1.36", "1.35"], ..k("kubernetes", "Kubernetes", &["debian", "ubuntu", "fedora", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "kubeadm, kubelet, kubectl and cri-tools for one Kubernetes minor version (1.37, 1.36 or 1.35, those the project supports), from the Kubernetes project's pkgs.k8s.io", "one repository per minor version; dnf installs them only with --disableexcludes=kubernetes, and on apt hold them (apt-mark hold kubelet kubeadm kubectl). The project renews its short-lived key: refresh it (ctrlpanel pkg repo refresh kubernetes)", Ctl::Third(&Third { base: "pkgs.k8s.io", first: &[], instead: &[], how: How::Keyed { fingerprints: &["DE15 B144 86CD 377B 9E87 6E1A 2346 54DA 9A29 6436"], published: false, setup: v::kubernetes } }), "https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/") },
     k("gitlab-runner", "GitLab Runner", &["debian", "ubuntu", "rhel", "centos", "almalinux", "rocky"], Origin::ThirdParty, "GitLab Runner, which runs GitLab CI/CD jobs, from GitLab", "", Ctl::Third(&Third { base: "packages.gitlab.com/runner/gitlab-runner", first: &[], instead: &[], how: How::Keyed { fingerprints: &["F640 3F65 44A3 8863 DAA0 B6E0 3F01 618A 5131 2F3F", "931D A69C FA3A FEBB C97D AA8C 6C57 C29C 6BA7 5A4E"], published: true, setup: v::gitlab_runner } }), "https://docs.gitlab.com/omnibus/update/package_signatures/"),
@@ -1864,6 +1880,26 @@ pub fn apt_edit_skip(text: &str, deb822: bool, part: AptPart, add: bool, codenam
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dnf's notes (unsigned metadata, EPEL, the EL 8 module) on the RHEL family only.
+    #[test]
+    fn notes_for_the_family() {
+        let k = |id: &str| KNOWN.iter().find(|k| k.id == id).unwrap();
+        assert_eq!(k("trivy").warn_for(Family::Debian), "");
+        assert_eq!(k("trivy").warn_for(Family::Rhel), "the dnf repository's metadata isn't signed (each package is)");
+        assert_eq!(k("falco").warn_for(Family::Debian), "its kernel-module driver needs the kernel headers, the modern eBPF one doesn't");
+        assert_eq!(k("mysql").warn_for(Family::Debian), "can't be on with MariaDB's repository");
+        assert!(k("mysql").warn_for(Family::Rhel).contains("on the 8 releases the mysql module is turned off first"));
+        assert_eq!(k("netdata").warn_for(Family::Debian), "");
+        // every entry: no tag left in what is shown, and nothing about dnf off the RHEL family
+        for e in KNOWN {
+            for f in [Family::Debian, Family::Rhel, Family::Arch] {
+                let w = e.warn_for(f);
+                assert!(!w.contains("rpm: "), "{}: {w}", e.id);
+                assert!(f == Family::Rhel || !w.contains("the dnf repository"), "{}: {w}", e.id);
+            }
+        }
+    }
 
     /// CentOS 7's CentOS-Base.repo and CentOS-CR.repo, and CentOS Stream 8's BaseOS,
     /// Extras-common and HighAvailability files, as the images ship them.

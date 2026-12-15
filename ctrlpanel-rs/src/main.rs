@@ -3113,7 +3113,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                             _ => "",
                         };
                         let keys: Vec<serde_json::Value> = sys::repocat::keys_here(&ctx, &e, k).into_iter().map(|(path, exp)| serde_json::json!({"path": path, "expires": exp.map(sys::repocat::day)})).collect();
-                        serde_json::json!({"id": k.id, "name": k.name, "state": st.word(), "detail": why, "origin": format!("{here:?}").to_lowercase(), "required": k.required, "about": k.about, "warning": k.warn, "source": k.source, "keys": keys, "series": sys::repocat::series_offered(&e, k), "series_here": sys::repocat::series_here(&ctx, &e, k)})
+                        serde_json::json!({"id": k.id, "name": k.name, "state": st.word(), "detail": why, "origin": format!("{here:?}").to_lowercase(), "required": k.required, "about": k.about, "warning": k.warn_for(ctx.family), "source": k.source, "keys": keys, "series": sys::repocat::series_offered(&e, k), "series_here": sys::repocat::series_here(&ctx, &e, k)})
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -3138,8 +3138,9 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 if let sys::repocat::State::Partly(w) | sys::repocat::State::Unavailable(w) = st {
                     println!("{:30}{}", "", paint(w, "2"));
                 }
-                if !k.warn.is_empty() {
-                    println!("{:30}{}", "", paint(k.warn, "33"));
+                let warn = k.warn_for(ctx.family);
+                if !warn.is_empty() {
+                    println!("{:30}{}", "", paint(&warn, "33"));
                 }
                 let offered = sys::repocat::series_offered(&e, k);
                 if offered.len() > 1 {
