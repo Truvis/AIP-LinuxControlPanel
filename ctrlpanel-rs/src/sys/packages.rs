@@ -742,6 +742,11 @@ pub fn upgrade_preview(f: Family, kind: Kind, refresh: bool) -> Result<crate::en
                 if all.contains("Nothing to do") || all.contains("No packages marked for update") {
                     return Err(format!("everything is up to date{skipped}"));
                 }
+                // dnf 4 runs even its dry run only as root ("This command has to be run with
+                // superuser privileges"); Fedora's dnf 5 answered a normal user in the audit
+                if all.contains("has to be run with superuser privileges") {
+                    return Err(format!("{rpm} works out an upgrade only as root here (run ctrlpanel with sudo)"));
+                }
                 let why = all.lines().find(|l| l.starts_with("Error: ") || l.starts_with("error: ") || l.contains("Cannot find a valid baseurl") || l.starts_with("Could not retrieve mirrorlist")).map(sanitize).unwrap_or_else(|| o.reason());
                 return Err(match failure_hint(&all) {
                     Some(h) => format!("{rpm} couldn't work out the upgrade: {why} ({h})"),

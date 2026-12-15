@@ -119,6 +119,12 @@ pub fn available(ctx: &Ctx, remote: &Remote) -> Result<Vec<Ref>, String> {
     let inst = inst_flag(&remote.installation);
     let o = ctx.cmd(&["flatpak", "remote-ls", &inst, "--app", "--columns=application,name,version,branch,download-size", &remote.name]);
     if !o.ok() {
+        // a system remote's summary is refreshed through flatpak's system helper, which a normal
+        // user may not start ("Authorization error: The name is not activatable", "Permission
+        // denied"): root lists it
+        if !ctx.is_root && inst == "--system" {
+            return Err(format!("what {} offers needs root to list here (flatpak: {})", remote.name, o.reason()));
+        }
         return Err(format!("flatpak remote-ls {}: {}", remote.name, o.reason()));
     }
     Ok(o.out
