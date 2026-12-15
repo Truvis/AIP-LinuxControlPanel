@@ -444,6 +444,10 @@ impl View for Packages {
             let missing = self.rec.iter().filter(|r| !r.2).count();
             let title = if missing == 0 { "Recommended tools: all installed".to_string() } else { format!("Recommended tools: {missing} missing; each lets the panel show more (Enter: install · a: install all missing)") };
             self.table.render(f, body, &title, &["", "TOOL", "PACKAGE", "WHAT IT ADDS"], &[Constraint::Length(10), Constraint::Length(14), Constraint::Length(30), Constraint::Min(30)], true);
+        } else if let (FLATPAK, Some((r, Some(Err(e))))) = (self.sub, &self.fp_browse) {
+            // a remote whose list can't be read (as root only, its server down): the reason whole,
+            // and only the way back
+            placeholder(f, body, &format!("{}: what it offers (b back)", if r.title.is_empty() { &r.name } else { &r.title }), e, RED);
         } else if self.sub == FLATPAK {
             let title = match &self.fp_browse {
                 Some((r, _)) => format!("{}: what it offers (i or Enter installs · b back)", if r.title.is_empty() { &r.name } else { &r.title }),
@@ -732,6 +736,7 @@ impl View for Packages {
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
             CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
+            FLATPAK if matches!(self.fp_browse, Some((_, Some(Err(_))))) => vec![("b", "back to the remotes")],
             FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],
             FLATPAK => vec![("n", "add a remote"), ("Enter", "what a remote offers"), ("i", "install"), ("x", "remove"), ("u", "update all"), ("c", "remove unused runtimes")],
             _ => vec![("f", "find"), ("i", "install"), ("x", "remove"), ("l", "install a file")],
