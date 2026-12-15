@@ -319,6 +319,35 @@ Reading the screens for softer trouble ("unknown", errors, "can't") found these,
 - **A masked service's detail** printed systemd-analyze's "is masked, cannot analyze".
 - **On Arch**, pacman's "target not found" now adds that the package may be in the AUR.
 
+With the action phase (main as of #112, then this branch's fixes), each walk comes to about 650 screens:
+
+| Distribution | First run | With the fixes |
+|---|---|---|
+| Debian 12 | 649 | 649 |
+| Ubuntu 24.04 | 652 | (not rerun) |
+| Fedora 44 | 658 | 658 |
+| AlmaLinux 9 | 656 | (not rerun) |
+| Arch | 643 | 643 |
+
+None failed, and the panel never exited. Reading the screens found these, all fixed:
+- **`e` on a file that isn't there yet** (`/etc/auto.master` without autofs, `/etc/mdadm/mdadm.conf`
+  without mdadm) showed "No such file or directory (os error 2)". It now opens the file empty,
+  and saving creates it. Every status message also loses Rust's "(os error N)".
+- **A form's reason for refusing** was cut to one line ("no network configuration tool found
+  (netplan, NetworkManager,…"). It now wraps, up to 8 lines.
+- **A removal apt or pacman refuses** ("pkgProblemResolver::Resolve generated breaks", "could not
+  satisfy dependencies") now lists the installed packages that need the package (apt-cache
+  rdepends, pacman's Required By). dnf already listed what it would take with it.
+- **Three forms sent empty** read " isn't a block device here", " isn't a module name" and ": the
+  server's host name…". They now name the field.
+- **The iSCSI form** names this family's package (iscsi-initiator-utils on the RHEL family,
+  open-iscsi elsewhere).
+- **Packages' search and install-a-file prompts** name this system's tool and file type, not all
+  three families'.
+
+The forms refused as they start (about 40 a distribution) each name the field they need, or say
+that nothing was changed.
+
 ## Apps › Activity against real servers
 
 `apps-lab.sh deb|rpm` sets up the servers Activity reads in a sweep container (started the way
