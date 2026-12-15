@@ -703,7 +703,7 @@ impl MacView {
                 Act::Form {
                     title: " LSM order (lsm=) ".into(),
                     tag: "lsm-order",
-                    fields: vec![Field::new("Order", cur, &format!("comma-separated, from the next boot; built in: {}", if l.builtin.is_empty() { "unknown".to_string() } else { l.builtin.join(",") }))],
+                    fields: vec![Field::new("Order", cur, &format!("comma-separated, from the next boot; built in: {}", if l.builtin.is_empty() { "can't be read here (the kernel's /boot/config file and /sys/kernel/security/lsm)".to_string() } else { l.builtin.join(",") }))],
                 }
             }
             KeyCode::Char('x') => self.lsm_plan(None),

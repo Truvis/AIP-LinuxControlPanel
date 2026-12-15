@@ -224,7 +224,12 @@ pub fn exposure_all() -> HashMap<String, (f64, String)> {
 pub fn exposure_detail(unit: &str) -> Vec<String> {
     let o = run(&["systemd-analyze", "security", "--no-pager", unit]);
     if !o.ok() {
-        return vec![o.reason()];
+        let why = o.reason();
+        // systemd-analyze refuses a masked unit ("... is masked, cannot analyze.")
+        if why.contains("is masked") {
+            return vec!["not scored: the unit is masked, so it can't start".into()];
+        }
+        return vec![format!("not scored: {why}")];
     }
     // The ✗ lines are the settings that add exposure; the overall score goes first.
     let mut lines: Vec<String> = o.out.lines().filter(|l| l.trim_start().starts_with('✗')).map(sanitize).collect();

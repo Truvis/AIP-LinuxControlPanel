@@ -338,8 +338,13 @@ pub fn dpkg_rc() -> Vec<(String, Vec<String>)> {
 
 /// Settings files that removed Debian packages left behind (dpkg state rc), and their size.
 fn est_dpkg_configs(f: Family) -> Estimate {
-    if f != Family::Debian || !which("dpkg-query") {
-        return Estimate::unavailable("Debian and Ubuntu only (dpkg)");
+    match f {
+        // rpm and pacman keep a removed package's changed settings under another name instead:
+        // rpm(8) as FILE.rpmsave, pacman(8) as FILE.pacsave (and FILE.rpmnew/.pacnew on upgrade)
+        Family::Rhel => return Estimate::unavailable("Debian and Ubuntu only: rpm keeps a removed package's changed settings as FILE.rpmsave"),
+        Family::Arch => return Estimate::unavailable("Debian and Ubuntu only: pacman keeps a removed package's changed settings as FILE.pacsave"),
+        _ if f != Family::Debian || !which("dpkg-query") => return Estimate::unavailable("Debian and Ubuntu only (dpkg)"),
+        _ => {}
     }
     let v = dpkg_rc();
     if v.is_empty() {

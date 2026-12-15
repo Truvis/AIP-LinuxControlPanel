@@ -650,7 +650,7 @@ pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
                     plan.notes.push(format!("installs {} package(s): {}", pulled.len(), pulled.join(" ")));
                 }
             }
-            Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
+            Err(e) => plan.notes.insert(0, dry_run_failed(ctx, &e)),
         }
     }
     plan.notes.push("a package from a file comes from outside the repositories: it gets no updates unless a repository carries it, and only its source vouches for it".into());
@@ -660,6 +660,13 @@ pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
 
 /// An install that removes packages says so first: the undo removes what was installed, and
 /// doesn't bring those back.
+/// The note for a package manager's dry run that failed. pacman's "target not found" on Arch
+/// most often means the package is only in the AUR, which pacman doesn't use.
+fn dry_run_failed(ctx: &Ctx, e: &str) -> String {
+    let aur = if ctx.family == Family::Arch && e.contains("target not found") { " (not in Arch's repositories: it may be in the AUR, which pacman doesn't install from)" } else { "" };
+    format!("the package manager's dry run fails, so this will too: {e}{aur}")
+}
+
 fn removes_note(plan: &mut Plan, removed: &[String]) {
     if !removed.is_empty() {
         plan.notes.insert(0, format!("REMOVES {} package(s) to make room (they conflict with it): {}; a rollback doesn't install them again", removed.len(), removed.join(" ")));
@@ -687,7 +694,7 @@ pub fn install(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
                 format!("installs {} package(s): {}", pulled.len(), pulled.join(" "))
             });
         }
-        Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
+        Err(e) => plan.notes.insert(0, dry_run_failed(ctx, &e)),
     }
     plan.notes.push("a rollback removes the package again; packages it pulled in stay until autoremove".into());
     Ok(plan)
@@ -712,7 +719,7 @@ pub fn remove(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
                 plan.notes.insert(0, format!("also removes what depends on it: {}", others.join(" ")));
             }
         }
-        Err(e) => plan.notes.insert(0, format!("the package manager's dry run fails, so this will too: {e}")),
+        Err(e) => plan.notes.insert(0, dry_run_failed(ctx, &e)),
     }
     plan.notes.push("a rollback installs it again (the latest version, from the configured repositories); its configuration files stay on disk meanwhile".into());
     Ok(plan)
@@ -1023,6 +1030,17 @@ pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
 /// Account, fstab, package and firewall plans against temporary trees and scripted output.
 #[cfg(test)]
 mod tests {
+    /// A failed dry run: pacman's "target not found" on Arch points at the AUR; other families
+    /// and other errors are shown as they are.
+    #[test]
+    fn dry_run_failure_note() {
+        let arch = Ctx::fake(tree("dry-arch", &[]), Family::Arch, &[]);
+        let deb = Ctx::fake(tree("dry-deb", &[]), Family::Debian, &[]);
+        assert!(dry_run_failed(&arch, "error: target not found: autofs").ends_with("which pacman doesn't install from)"));
+        assert_eq!(dry_run_failed(&arch, "error: failed to synchronize"), "the package manager's dry run fails, so this will too: error: failed to synchronize");
+        assert!(!dry_run_failed(&deb, "E: Unable to locate package target not found").contains("AUR"));
+    }
+
     /// Remount in place with fstab's options; a network share is sent to Shares; read-only
     /// against fstab's wish points at the kernel log and fsck first.
     #[test]
