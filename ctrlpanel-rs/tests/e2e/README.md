@@ -210,7 +210,8 @@ What the sweep found, fixed with it:
   (the RHEL 8 family has 3.6); Amazon Linux 2023's image no longer ships vi; `e2e-rpm.sh` makes
   its own pending security update when none is pending.
 
-`sweep_vm.py`: each group runs in a fresh overlay of the prepared guest. A cell lists checks
+`sweep_vm.py`, on one build of main as of #106 (#107 to #109 were merged after): each group runs in
+a fresh overlay of the prepared guest. A cell lists checks
 passed per step: the suite, then its panel test, then any further steps (the suite after a
 reboot, auditd's rule sets, the share-health suite and its panel test). None failed.
 
@@ -261,8 +262,8 @@ Debian 12's first share-health run, before #106, failed on two bugs that #106 fi
   its time limit. That was counted as a failure.
 - The Shares table cut "NOT ANSWERING, server down".
 
-On the main build all four guests pass both share-health suites, 26 and 9; the shares groups of
-Debian 12, Fedora 44 and AlmaLinux 9 were run again for this.
+On that build all four guests pass both share-health suites, 26 and 9; the shares groups of Debian
+12, Fedora 44 and AlmaLinux 9 were run again for this.
 
 `settings_ui.py` waited for "Changed from the default", which the Kernel tuning report has only on a
 real kernel. In a container the report says the settings are the host's. It now passes in both, 35
