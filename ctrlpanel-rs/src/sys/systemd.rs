@@ -436,7 +436,41 @@ pub fn time_settings() -> TimeSettings {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".into())
     };
-    TimeSettings { timezone: get("Timezone"), ntp: get("NTP"), synced: get("NTPSynchronized") }
+    let mut timezone = get("Timezone");
+    // no name (timedatectl's "n/a"): /etc/localtime was copied, not linked to a named zone
+    // (Amazon Linux's image); the zone in effect is the rule at the end of that file
+    if timezone == "unknown" {
+        timezone = localtime_zone().unwrap_or(timezone);
+    }
+    TimeSettings { timezone, ntp: get("NTP"), synced: get("NTPSynchronized") }
+}
+
+/// The zone /etc/localtime holds: the name it links to under zoneinfo, or, for a copied file,
+/// the POSIX TZ rule at the end of it (tzfile(5): version 2 and later end in "\nRULE\n").
+fn localtime_zone() -> Option<String> {
+    if let Ok(t) = std::fs::read_link("/etc/localtime") {
+        let t = t.to_string_lossy().to_string();
+        return t.split_once("zoneinfo/").map(|(_, z)| z.to_string());
+    }
+    tz_footer(&std::fs::read("/etc/localtime").ok()?)
+}
+
+/// A TZif file's footer rule: "UTC0" reads UTC; another rule ("EST5EDT,M3.2.0,M11.1.0") as it is.
+fn tz_footer(b: &[u8]) -> Option<String> {
+    if !b.starts_with(b"TZif") || b.last() != Some(&b'\n') {
+        return None;
+    }
+    let body = &b[..b.len() - 1];
+    let start = body.iter().rposition(|&c| c == b'\n')? + 1;
+    let rule = std::str::from_utf8(&body[start..]).ok()?;
+    if rule.is_empty() || !rule.chars().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    // a fixed zone with no offset: its abbreviation ("UTC0", "GMT0")
+    Some(match rule.strip_suffix('0') {
+        Some(name) if name.chars().all(|c| c.is_ascii_uppercase()) && !name.is_empty() => name.to_string(),
+        _ => rule.to_string(),
+    })
 }
 
 /// The plan that sets the host name, undone by setting `old` again.
@@ -521,6 +555,20 @@ pub fn valid_hostname(h: &str) -> bool {
 }
 
 /// Parsers and validators.
+#[cfg(test)]
+mod tz_tests {
+    /// The rule at the end of a copied /etc/localtime: UTC0 is UTC; others as they are; not a
+    /// TZif file, or no rule, is nothing.
+    #[test]
+    fn tz_footer_reads_the_rule() {
+        let utc = b"TZif2\0\0\0\0\0\0\0\0UTC\0\nUTC0\n";
+        assert_eq!(super::tz_footer(utc).as_deref(), Some("UTC"));
+        assert_eq!(super::tz_footer(b"TZif2 data\nEST5EDT,M3.2.0,M11.1.0\n").as_deref(), Some("EST5EDT,M3.2.0,M11.1.0"));
+        assert_eq!(super::tz_footer(b"not a zone file\nUTC0\n"), None);
+        assert_eq!(super::tz_footer(b"TZif2 data\n\n"), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

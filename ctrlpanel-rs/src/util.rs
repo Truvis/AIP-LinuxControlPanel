@@ -92,14 +92,17 @@ impl Output {
         // progress and housekeeping lines, not the failure: systemctl's, and yum's on a system
         // without the C.UTF-8 locale (CentOS 7)
         let note = |l: &str| ["Created symlink ", "Removed \"", "Removed '", "Removed /", "Synchronizing state of ", "Executing: ", "Failed to set locale", "Loaded plugins:", "Determining fastest mirrors"].iter().any(|p| l.starts_with(p));
-        self.err
-            .lines()
-            .chain(self.out.lines())
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !note(l))
-            .map(sanitize)
+        let mut lines = self.err.lines().chain(self.out.lines()).map(str::trim).filter(|l| !l.is_empty() && !note(l));
+        match lines.next() {
+            // a heading alone ("Error:", dnf's): the reason is the line after it
+            Some(l) if l.ends_with(':') && !l.contains(' ') => match lines.next() {
+                Some(n) => sanitize(&format!("{l} {n}")),
+                None => sanitize(l),
+            },
+            Some(l) => sanitize(l),
             // Nothing printed at all: the exit code is the only clue.
-            .unwrap_or_else(|| format!("exit {}", self.code))
+            None => format!("exit {}", self.code),
+        }
     }
 }
 
@@ -630,6 +633,21 @@ pub fn du(path: &Path, budget: &mut usize) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::Output;
+    /// dnf's "Error:" alone on a line takes the line after it; other first lines stand alone.
+    #[test]
+    fn reason_joins_a_bare_heading() {
+        let dnf = Output { code: 1, out: String::new(), err: "Error: \n Problem: The operation would result in broken dependencies for the following protected packages: systemd\n  - package x requires y\n".into() };
+        assert_eq!(dnf.reason(), "Error: Problem: The operation would result in broken dependencies for the following protected packages: systemd");
+        let apt = Output { code: 100, out: String::new(), err: "E: Unable to locate package nope\n".into() };
+        assert_eq!(apt.reason(), "E: Unable to locate package nope");
+        assert_eq!(Output { code: 3, out: String::new(), err: String::new() }.reason(), "exit 3");
+        assert_eq!(Output { code: 1, out: String::new(), err: "Error:\n".into() }.reason(), "Error:");
+    }
 }
 
 #[cfg(test)]
