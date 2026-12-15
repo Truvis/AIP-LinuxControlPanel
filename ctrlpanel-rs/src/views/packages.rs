@@ -499,9 +499,25 @@ impl View for Packages {
                     Act::info("checkupdates syncs its own copy of the package databases: refreshing")
                 }
             },
-            KeyCode::Char('f') => Act::Input { prompt: "Search packages (names; apt-cache search, dnf search, pacman -Ss)".into(), initial: self.term.clone(), tag: "search" },
+            KeyCode::Char('f') => {
+                let how = match sh.distro.family {
+                    crate::distro::Family::Debian => "apt-cache search",
+                    crate::distro::Family::Rhel => "dnf search",
+                    crate::distro::Family::Arch => "pacman -Ss",
+                    _ => "the package manager's search",
+                };
+                Act::Input { prompt: format!("Search packages (names; {how})"), initial: self.term.clone(), tag: "search" }
+            }
             // a package file on this machine (a download, a vendor's package)
-            KeyCode::Char('l') => Act::Input { prompt: "Install a package file: its full path (.deb on Debian and Ubuntu, .rpm on RHEL and Fedora, .pkg.tar.zst on Arch)".into(), initial: String::new(), tag: "file" },
+            KeyCode::Char('l') => {
+                let kind = match sh.distro.family {
+                    crate::distro::Family::Debian => "a .deb",
+                    crate::distro::Family::Rhel => "an .rpm",
+                    crate::distro::Family::Arch => "a .pkg.tar.zst",
+                    _ => "a .deb, .rpm or .pkg.tar.zst",
+                };
+                Act::Input { prompt: format!("Install a package file: the full path of {kind} file"), initial: String::new(), tag: "file" }
+            }
             KeyCode::Char('i') if self.sub == 2 => match self.table.selected() {
                 // the package manager's dry run takes seconds: worked out in the background
                 Some(r) => {
