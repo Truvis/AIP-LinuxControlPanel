@@ -320,7 +320,13 @@ impl State {
                 m => m.tool(),
             }),
         };
-        if self.read_error.is_some() && !self.v4 && !self.v6 { format!("Firewall: unknown ({who}; the rules need root to read)") } else { format!("Firewall: {on}; {who}") }
+        match self.read_error {
+            // nothing read: with no manager found, whether one is in charge can't be told either
+            // (ufw's own state needs root too)
+            Some(_) if !self.v4 && !self.v6 && self.manager == Manager::None => "Firewall: unknown (the rules, and so who manages them, need root to read)".into(),
+            Some(_) if !self.v4 && !self.v6 => format!("Firewall: unknown ({who}; the rules need root to read)"),
+            _ => format!("Firewall: {on}; {who}"),
+        }
     }
 }
 
@@ -1072,6 +1078,17 @@ pub fn setup_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Rules unreadable: with a manager found (firewalld from its service), it is named; with
+    /// none found, the summary doesn't claim none is in charge.
+    #[test]
+    fn summary_when_rules_need_root() {
+        let st = State { read_error: Some("needs root".into()), manager: Manager::Firewalld, ..Default::default() };
+        assert_eq!(st.summary(), "Firewall: unknown (managed by firewalld; the rules need root to read)");
+        let none = State { read_error: Some("needs root".into()), ..Default::default() };
+        assert_eq!(none.summary(), "Firewall: unknown (the rules, and so who manages them, need root to read)");
+        assert!(State::default().summary().ends_with("no firewall manager is in charge"));
+    }
     use super::*;
 
     /// Debian's default /etc/nftables.conf, loaded: an inet filter table whose chains have no

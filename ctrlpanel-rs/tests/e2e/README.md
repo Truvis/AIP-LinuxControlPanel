@@ -373,6 +373,44 @@ wrong, both fixed:
   linking it, so timedatectl names no zone. The panel now reads the zone from the file's TZif
   footer (UTC0 is UTC).
 
+### As a person without sudo
+
+`popup_audit_user.py` runs the same walk with the panel as uid 65534 (`popup_audit.py
+--as-nobody`): read-only, the way someone without sudo uses it. The walker stays root and starts
+the panel through setpriv, with a HOME of its own. It never accepts the offer to restart as root:
+Esc keeps the panel read-only. `sweep.py` runs it only when `SUITES` names it.
+
+```bash
+EXTRA_CA=/path/to/proxy-ca.crt SUITES=popup_audit_user.py python3 tests/e2e/sweep.py BINARY OUTDIR deb12 fed44
+```
+
+Run on the five main distributions (main as of #114), then again with this branch's fixes:
+
+| Distribution | First run | With the fixes |
+|---|---|---|
+| Debian 12 | 649 | 649 |
+| Ubuntu 24.04 | 648 | (not rerun) |
+| Fedora 44 | 655 | 657 |
+| AlmaLinux 9 | 653 | (not rerun) |
+| Arch | 641 | 641 |
+
+None failed, and the panel never exited. Read-only, every change offers to restart as root
+("Making changes needs root"), and most limits are worded the panel's way ("needs root", "run
+ctrlpanel with sudo"). Fixed:
+- **Fedora: firewalld read as not running.** As a normal user, `firewall-cmd --state` gets
+  polkit's "Authorization failed" (exit 253). That read as "firewalld: installed, not running"
+  and "no firewall manager is in charge", beside "firewalld.service: enabled, active", and
+  `ctrlpanel fw` said to set a firewall up. The service's state answers now: "running (its
+  state and rules need root to read)", and `ctrlpanel fw` says firewalld's rules need root.
+- **The journal** showed journalctl's "No journal files were opened due to insufficient
+  permissions" in the Journal, Sources and a unit's log. It now says the system journal needs
+  root or the systemd-journal, adm or wheel group (journalctl(1)).
+- **The firewall pane** added the tools' raw refusals ("Operation not permitted (you must be
+  root)", "netlink: Error: cache initialization failed") under the line that already says the
+  rules need root. Those are gone. With nothing read and no manager found, the summary no longer
+  says none is in charge: ufw's own state needs root too.
+- **The Rules tab's title** nested "(run ctrlpanel with sudo)" inside its own parentheses.
+
 ## Apps › Activity against real servers
 
 `apps-lab.sh deb|rpm` sets up the servers Activity reads in a sweep container (started the way
