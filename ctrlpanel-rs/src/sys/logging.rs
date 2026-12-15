@@ -1402,7 +1402,7 @@ pub fn sources(ctx: &Ctx, rules: &[Rule], syslog_gets_journal: bool) -> Result<V
         o = ctx.cmd(&["journalctl", "--no-pager", "-b", "-o", "json", &n]);
     }
     if !o.ok() && o.out.trim().is_empty() {
-        return Err(if o.code == 127 { "journalctl isn't available (no systemd journal here)".into() } else { o.reason() });
+        return Err(if o.code == 127 { "journalctl isn't available (no systemd journal here)".into() } else { crate::sys::systemd::journal_error(&o) });
     }
     let mut by: HashMap<String, Source> = HashMap::new();
     for line in o.out.lines() {

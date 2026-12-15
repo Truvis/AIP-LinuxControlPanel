@@ -687,7 +687,8 @@ impl View for Network {
             5 => {
                 let s = &self.data.snap;
                 let on = self.fw_tab_name().map_or("all interfaces (rules that name none)".to_string(), |t| format!("interface {t}"));
-                let from = if s.sources.is_empty() { s.notes.first().cloned().unwrap_or_else(|| "no packet filter rules could be read".into()) } else { s.sources.join(", ") };
+                // a note's own "(run ctrlpanel with sudo)" would nest inside the title's parentheses
+                let from = if s.sources.is_empty() { s.notes.first().map(|n| n.replace(" (", ": ").replace(')', "")).unwrap_or_else(|| "no packet filter rules could be read".into()) } else { s.sources.join(", ") };
                 let title = format!("Rules on {on}, in the order the kernel checks them  ({from}; i/I interface · a {} automatic rules · m managed list)", if self.fw_auto { "hide" } else { "show" });
                 self.table.render(
                     f,

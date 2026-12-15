@@ -47,6 +47,8 @@ EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch":
 # after everything else: it installs every pending update, which the suites before it read
 # (upgrades_ui.py's pending updates, e2e-rpm.sh's pending security update)
 LAST = ["e2e-upgrades.sh"]
+# run only when SUITES names them (they add most of an hour each)
+OPTIONAL = ["popup_audit_user.py"]
 SKIP = {("arch", "e2e-autofs.sh"): "autofs is only in the AUR"}
 # a suite whose tool isn't packaged for the distribution (sweep-boot.sh's extras) is skipped,
 # saying so, rather than failed
@@ -63,7 +65,7 @@ POST = {"e2e-autostart.py": "rm -f /usr/local/bin/ctrlpanel",
         "e2e-fw-edit.sh": "if command -v ufw >/dev/null; then ufw --force disable >/dev/null; else systemctl stop firewalld; fi"}
 TIMEOUT = 1800
 # suites that need longer: popup_audit.py walks every section, sub-tab and popup
-TIMEOUTS = {"popup_audit.py": 5400}
+TIMEOUTS = {"popup_audit.py": 5400, "popup_audit_user.py": 5400}
 COUNTS = [re.compile(r"(\d+) passed, (\d+) failed"), re.compile(r"passed (\d+), failed (\d+)")]
 
 
@@ -169,7 +171,7 @@ def run_distro(name, binary, out, results, lock):
     note("os", sh(["docker", "exec", c, "sh", "-c", ". /etc/os-release; echo $PRETTY_NAME"]).stdout.strip())
     # pyte needs Python 3.8 (AlmaLinux and Rocky 8 have 3.6)
     py38 = sh([*inside(c), "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], timeout=120).returncode == 0
-    for suite in COMMON + EXTRA[fam] + LAST:
+    for suite in COMMON + EXTRA[fam] + LAST + [s for s in OPTIONAL if s in only]:
         if only and suite not in only:
             continue
         if (fam, suite) in SKIP:

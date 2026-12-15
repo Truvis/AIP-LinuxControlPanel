@@ -320,7 +320,13 @@ impl State {
                 m => m.tool(),
             }),
         };
-        if self.read_error.is_some() && !self.v4 && !self.v6 { format!("Firewall: unknown ({who}; the rules need root to read)") } else { format!("Firewall: {on}; {who}") }
+        match self.read_error {
+            // nothing read: with no manager found, whether one is in charge can't be told either
+            // (ufw's own state needs root too)
+            Some(_) if !self.v4 && !self.v6 && self.manager == Manager::None => "Firewall: unknown (the rules, and so who manages them, need root to read)".into(),
+            Some(_) if !self.v4 && !self.v6 => format!("Firewall: unknown ({who}; the rules need root to read)"),
+            _ => format!("Firewall: {on}; {who}"),
+        }
     }
 }
 
@@ -358,8 +364,14 @@ pub fn state(ctx: &Ctx) -> State {
     }
     let mut firewalld_running = false;
     if ctx.have("firewall-cmd") {
-        firewalld_running = ctx.cmd(&["firewall-cmd", "--state"]).out.trim() == "running";
-        st.tools.push(format!("firewalld: {}", if firewalld_running { "running" } else { "installed, not running" }));
+        let o = ctx.cmd(&["firewall-cmd", "--state"]);
+        // without root, polkit refuses even --state ("Authorization failed", exit 253): the
+        // service's own state answers then
+        let refused = !o.ok() && o.out.trim().is_empty() && (o.err.contains("Authorization failed") || !ctx.is_root);
+        let active = refused && ctx.cmd(&["systemctl", "is-active", "firewalld.service"]).out.trim() == "active";
+        firewalld_running = o.out.trim() == "running" || active;
+        let what = if active { "running (its state and rules need root to read)" } else if firewalld_running { "running" } else { "installed, not running" };
+        st.tools.push(format!("firewalld: {what}"));
     }
     if ctx.have("nft") {
         let v = ctx.cmd(&["nft", "--version"]).out.split_whitespace().nth(1).unwrap_or("").to_string();
@@ -789,7 +801,9 @@ pub fn nft_persist(ctx: &Ctx, chain: &(String, String, String), rules: &[Rule]) 
 /// The manager's own view, for the Firewall tab: `ufw status verbose`, `firewall-cmd
 /// --list-all`, the nftables ruleset as nft prints it, or `iptables -S` (a heading, then lines).
 pub fn detail(ctx: &Ctx, st: &State) -> (String, Vec<String>) {
-    let lines = |o: crate::util::Output| if o.ok() { crate::util::sanitize_lines(&o.out) } else { vec![o.reason()] };
+    // without root the tools refuse ("Operation not permitted (you must be root)", polkit's
+    // "Authorization failed"): the state already says the rules need root, so nothing is added
+    let lines = |o: crate::util::Output| if o.ok() { crate::util::sanitize_lines(&o.out) } else if !ctx.is_root { Vec::new() } else { vec![o.reason()] };
     match st.manager {
         Manager::Ufw => ("ufw status verbose".into(), lines(ctx.cmd(&["ufw", "status", "verbose"]))),
         Manager::Firewalld => ("firewall-cmd --list-all".into(), lines(ctx.cmd(&["firewall-cmd", "--list-all"]))),
@@ -837,15 +851,18 @@ pub fn rule_tool(ctx: &Ctx, st: &State) -> Result<&'static str, String> {
 /// they list them; for raw nftables and iptables, the ones ctrlpanel added (tagged by comment;
 /// the administrator's own rules are theirs to edit in their configuration).
 pub fn rules(ctx: &Ctx, st: &State) -> Result<(String, Vec<Rule>), String> {
+    // without root, ufw and firewall-cmd refuse ("You need to be root", polkit's "Authorization
+    // failed."): say that, with the tool
+    let refused = |tool: &str, o: &crate::util::Output| if ctx.is_root { o.reason() } else { format!("{tool}'s rules need root to read (run ctrlpanel with sudo)") };
     match rule_tool(ctx, st)? {
         "ufw" => {
             let o = ctx.cmd(&["ufw", "show", "added"]);
-            if o.ok() { Ok(("ufw".into(), crate::sys::manage::ufw_rules(&o.out))) } else { Err(o.reason()) }
+            if o.ok() { Ok(("ufw".into(), crate::sys::manage::ufw_rules(&o.out))) } else { Err(refused("ufw", &o)) }
         }
         "firewalld" => {
             let p = ctx.cmd(&["firewall-cmd", "--list-ports"]);
             if !p.ok() {
-                return Err(p.reason());
+                return Err(refused("firewalld", &p));
             }
             Ok(("firewalld".into(), crate::sys::manage::firewalld_rules(&p.out, &ctx.cmd(&["firewall-cmd", "--list-services"]).out, &ctx.cmd(&["firewall-cmd", "--list-rich-rules"]).out)))
         }
@@ -1061,6 +1078,17 @@ pub fn setup_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Rules unreadable: with a manager found (firewalld from its service), it is named; with
+    /// none found, the summary doesn't claim none is in charge.
+    #[test]
+    fn summary_when_rules_need_root() {
+        let st = State { read_error: Some("needs root".into()), manager: Manager::Firewalld, ..Default::default() };
+        assert_eq!(st.summary(), "Firewall: unknown (managed by firewalld; the rules need root to read)");
+        let none = State { read_error: Some("needs root".into()), ..Default::default() };
+        assert_eq!(none.summary(), "Firewall: unknown (the rules, and so who manages them, need root to read)");
+        assert!(State::default().summary().ends_with("no firewall manager is in charge"));
+    }
     use super::*;
 
     /// Debian's default /etc/nftables.conf, loaded: an inet filter table whose chains have no
