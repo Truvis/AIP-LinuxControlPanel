@@ -143,11 +143,15 @@ pub fn coredumps() -> Result<Vec<Crash>, String> {
     if !which("coredumpctl") {
         return Err("coredumpctl isn't installed: crashes aren't collected by systemd-coredump here".into());
     }
-    let o = run(&["coredumpctl", "list", "--no-pager", "--no-legend", "-r", "-n", "200"]);
+    let mut o = run(&["coredumpctl", "list", "--no-pager", "--no-legend", "-r", "-n", "200"]);
+    // systemd 239 (the RHEL 8 family) has no -n: all of them, the newest 200 kept
+    if !o.ok() && o.err.contains("invalid option") {
+        o = run(&["coredumpctl", "list", "--no-pager", "--no-legend", "-r"]);
+    }
     if !o.ok() && !o.err.contains("No coredumps") {
         return Err(o.reason());
     }
-    Ok(parse_coredumps(&o.out))
+    Ok(parse_coredumps(&o.out).into_iter().take(200).collect())
 }
 
 /// What the machine is, in lines: maker and model, firmware, CPU, memory, PCI and USB devices.
@@ -206,6 +210,9 @@ mod tests {
         assert_eq!(parse_banned("Status for the jail: sshd\n|- Filter\n`- Actions\n   |- Currently banned:\t2\n   `- Banned IP list:\t203.0.113.5 198.51.100.7\n"), ["203.0.113.5", "198.51.100.7"]);
         let c = parse_coredumps("Mon 2026-12-07 10:02:03 UTC  1234     0     0 SIGSEGV present  /usr/bin/myapp  1.2M\n");
         assert_eq!((c[0].time.as_str(), c[0].pid.as_str(), c[0].signal.as_str(), c[0].exe.as_str()), ("Mon 2026-12-07 10:02:03 UTC", "1234", "SIGSEGV", "/usr/bin/myapp"));
+        // systemd 239 (the RHEL 8 family, listed without -n): no SIZE column
+        let c = parse_coredumps("Tue 2026-12-15 17:31:18 UTC   4321     0     0  11 present   /usr/sbin/mydaemon\n");
+        assert_eq!((c[0].pid.as_str(), c[0].exe.as_str(), c[0].size.as_str()), ("4321", "/usr/sbin/mydaemon", "-"));
         let p = unban_plan("sshd", "203.0.113.5").unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "fail2ban-client set sshd unbanip 203.0.113.5" && u.join(" ") == "fail2ban-client set sshd banip 203.0.113.5"));
         assert!(valid_host("db.example.com") && valid_host("2001:db8::1") && !valid_host("-c 1") && !valid_host("a b"));

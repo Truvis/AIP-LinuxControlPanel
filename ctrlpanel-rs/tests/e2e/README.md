@@ -131,7 +131,8 @@ PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed
   in `COMMON`'s order, then the family's own (`EXTRA`), then `e2e-upgrades.sh` last (`LAST`: it
   installs every pending update, which `upgrades_ui.py` and `e2e-rpm.sh` read). A suite whose tool
   the distribution doesn't package is skipped with the reason (`NEEDS`: restic, flatpak), so is a
-  pyte suite on Python before 3.8, and one that exits 0 saying there is nothing to test here.
+  pyte suite on Python before 3.8 (AlmaLinux and Rocky 8 get AppStream's python3.12 beside their
+  3.6, which runs those suites there), and one that exits 0 saying there is nothing to test here.
   `ARGS` gives a suite its arguments by family (`e2e-fwrules.sh` ufw or firewalld) and `PRE`/`POST`
   what it needs set up (a firewall in charge for `e2e-fw-edit.sh`). The command line matrix runs
   as root and as nobody too. Results go to `OUTDIR/results.json` and `results.md`, each suite's
@@ -276,11 +277,14 @@ Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
 `popup_audit.py` reads every screen and popup as the panel shows it, in `--dry-run`, as root with
 pyte. It visits each section and each sub-tab, and on each one presses Enter and `i` on the first
-two rows. A form or a plan is closed with Esc, never confirmed. Settings' rows are left alone,
-because Enter there saves a preference at once.
+two rows, on a row a page down and on the last row. It reads each row once, so on a short table
+the page-down and last rows are skipped where they are rows already read. A form or a plan is
+closed with Esc, never confirmed. Settings' rows are left alone, because Enter there saves a
+preference at once.
 
-Then it presses each of the view's own keys on its first row (the shell's keys, and Settings'
-section, are left alone). It judges what each key opens. A form is sent as it starts, and the
+Then it presses each of the view's own keys on its first row, and again on its last row where a
+table has another row there (a stopped service, a disabled source, a package not installed: a
+form starts from what the row is). The shell's keys, and Settings' section, are left alone. It judges what each key opens. A form is sent as it starts, and the
 walker judges the plan preview it leads to, or the reason the form gives for refusing (listed
 for review). A preview is closed and never applied: `y` is never pressed. If the panel exits
 after a key, the walk stops there and fails.
@@ -299,7 +303,12 @@ anything. The report, every screen's text included, goes to `popup_audit.json` b
 
 ```bash
 python3 tests/e2e/popup_audit.py ./ctrlpanel 2 report.json
+AUDIT_SECTIONS="34" python3 tests/e2e/popup_audit.py ./ctrlpanel    # Services and Startup only
 ```
+
+A popup is noticed by the key bar changing. The selected row's name, at the key bar's right end,
+is left out of that comparison: a move to another row changes it. Before that was left out, a
+move to row 2 read as a popup opened, so row 2's `i` was judged on the plain screen.
 
 First run (booted sweep containers, main as of #111): Debian 12 286 screens, Ubuntu 24.04 289,
 Fedora 44 291, AlmaLinux 9 290 and Arch 284. None failed, and the review list held one row.
