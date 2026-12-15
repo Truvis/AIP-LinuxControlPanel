@@ -43,8 +43,9 @@ else
     # target through targetcli, open to any initiator (no ACLs, no CHAP), as tgt's default is;
     # target.service restores /etc/target/saveconfig.json at boot
     tgt=target
-    targetcli /iscsi delete $IQN >/dev/null 2>&1
-    targetcli /backstores/fileio delete disk1 >/dev/null 2>&1
+    # left from an earlier run, if any (nothing to delete is no failure under set -e)
+    targetcli /iscsi delete $IQN >/dev/null 2>&1 || true
+    targetcli /backstores/fileio delete disk1 >/dev/null 2>&1 || true
     targetcli /backstores/fileio create disk1 /srv/iscsi/disk1.img >/dev/null
     targetcli /iscsi create $IQN >/dev/null
     targetcli /iscsi/$IQN/tpg1/luns create /backstores/fileio/disk1 >/dev/null

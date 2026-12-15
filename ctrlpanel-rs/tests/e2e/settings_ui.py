@@ -192,7 +192,9 @@ pump(2.5)
 check("  listed under the reports to write, newest first", row("saved", "tuning-"))
 goto(13)
 key("\r", 2)
-check("Enter on it opens it formatted", wait_for("Kernel tuning", "Changed from the default", t=5))
+# the settings themselves on a real kernel; in a container, that they are the host's
+check("Enter on it opens it formatted", wait_for("Kernel tuning: ", "Markdown, formatted", t=5)
+      and ("Changed from the default" in text() or "shares its host's kernel" in text()))
 key("\x1b", 0.8)
 if path:
     os.remove(path)

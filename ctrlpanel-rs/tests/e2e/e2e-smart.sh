@@ -147,7 +147,7 @@ if modinfo -n drivetemp >/dev/null 2>&1; then
   $CP rollback latest --yes >/dev/null 2>&1
   [ -e /sys/module/drivetemp ] && bad "the rollback left drivetemp loaded" || ok "a rollback unloads it and removes the boot file"
 else
-  echo "     (no drivetemp module in this kernel: Ubuntu ships it in linux-modules-extra)"
+  echo "     (no drivetemp module in this kernel; Ubuntu ships it in linux-modules-extra)"
   hasnt "$T" "no live temperature sensor" "no drivetemp offered where the kernel has none"
 fi
 
