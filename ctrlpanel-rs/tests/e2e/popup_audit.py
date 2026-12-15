@@ -312,7 +312,9 @@ def actions(k, tab, name, sec, base):
                     return f"the panel exited after sending {kc} ({label})'s form on {name}"
                 judge(place + ", sent as it starts")
                 if "Tab ↑↓" in keybar():
-                    refused[place] = form_reason() or status()
+                    why = form_reason() or status()
+                    # a box drawn in the "reason": the form opened another dialog over itself
+                    refused[place] = "(led to another dialog)" if any(c in why for c in "╭╰▄▀") else why
             close(base)
         if where()[0] != sec or (tab and where()[2] != tab):
             visit(k, tab)

@@ -308,6 +308,9 @@ pub struct Add {
 pub fn add_plan(root: &Root, a: &Add, known: bool, builtin: bool, parms: &[(String, String)], loaded: bool, at_boot: &str) -> Result<crate::engine::Plan, String> {
     use crate::engine::{Plan, Step};
     let name = norm(a.name.trim());
+    if name.is_empty() {
+        return Err("Module: a module of this kernel, such as wireguard (Kernel › Could load lists them)".into());
+    }
     if !valid_name(&name) {
         return Err(format!("{} isn't a module name", sanitize(&a.name)));
     }

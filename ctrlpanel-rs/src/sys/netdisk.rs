@@ -453,7 +453,9 @@ fn portal(p: &str) -> Result<String, String> {
 /// sendtargets discovery without saving node records: (portal, target) found.
 pub fn discover(ctx: &Ctx, p: &str) -> Result<Vec<(String, String)>, String> {
     if !ctx.have("iscsiadm") {
-        return Err("iscsiadm isn't installed (open-iscsi; iscsi-initiator-utils on RHEL)".into());
+        // its package: iscsi-initiator-utils on the RHEL family, open-iscsi elsewhere
+        let pkg = if ctx.family == crate::distro::Family::Rhel { "iscsi-initiator-utils" } else { "open-iscsi" };
+        return Err(format!("iscsiadm isn't installed (the {pkg} package)"));
     }
     let p = portal(p)?;
     let o = ctx.cmd(&["iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", &p, "-o", "nonpersistent"]);

@@ -279,6 +279,12 @@ pyte. It visits each section and each sub-tab, and on each one presses Enter and
 two rows. A form or a plan is closed with Esc, never confirmed. Settings' rows are left alone,
 because Enter there saves a preference at once.
 
+Then it presses each of the view's own keys on its first row (the shell's keys, and Settings'
+section, are left alone). It judges what each key opens. A form is sent as it starts, and the
+walker judges the plan preview it leads to, or the reason the form gives for refusing (listed
+for review). A preview is closed and never applied: `y` is never pressed. If the panel exits
+after a key, the walk stops there and fails.
+
 Each screen fails on text no one should see:
 - Rust debug output (`Some(`, `Ok(`, `Err(`, `{:?}`);
 - a panic;
@@ -289,7 +295,7 @@ Each screen fails on text no one should see:
 Lines that name another package family's tools and not this one's (apt on Fedora, dnf on Debian)
 are listed for review rather than failed: generic advice names both, and a file shown may say
 anything. The report, every screen's text included, goes to `popup_audit.json` beside the binary.
-`sweep.py` runs it on every distribution, with an hour allowed.
+`sweep.py` runs it on every distribution, with 90 minutes allowed.
 
 ```bash
 python3 tests/e2e/popup_audit.py ./ctrlpanel 2 report.json

@@ -1584,6 +1584,9 @@ impl View for Storage {
             return match tag {
                 "lvm-pv" => {
                     let dev = get(0).trim().to_string();
+                    if dev.is_empty() {
+                        return Err("Device: a disk or partition, such as /dev/sdb or /dev/sdb1 (Disks lists them)".into());
+                    }
                     if !volumes::is_block(&dev) {
                         return Err(format!("{dev} isn't a block device here (Disks lists them)"));
                     }
