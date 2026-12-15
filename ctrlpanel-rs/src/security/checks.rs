@@ -1342,7 +1342,7 @@ pub fn fs_scan(ctx: &Ctx) -> &FsScan {
 /// directories without the sticky bit, and setuid/setgid programs.
 fn scan(ctx: &Ctx) -> FsScan {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let skipped = |p: &str| SCAN_SKIP.iter().any(|s| p == *s || p.starts_with(&format!("{s}/")));
+    let skipped = |p: &str| SCAN_SKIP.iter().any(|s| under(p, s));
     // The device numbers of the local disk file systems (and /): the walk stays on these and
     // doesn't cross into other mounts.
     let mut devs = HashSet::new();
@@ -1359,6 +1359,9 @@ fn scan(ctx: &Ctx) -> FsScan {
     'walk: while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(ctx.root.p(&dir)) else { continue };
         let top = dir == "/";
+        // whether the directory is in a tree of system commands and libraries, worked out once
+        // for its entries: one of them is in one when the directory is, or when it is the tree
+        let sys_dir = SYS_TREES.iter().any(|t| under(&dir, t));
         for e in rd.flatten() {
             r.scanned += 1;
             if r.scanned > SCAN_BUDGET {
@@ -1366,7 +1369,8 @@ fn scan(ctx: &Ctx) -> FsScan {
                 break 'walk;
             }
             let path = format!("{}/{}", dir.trim_end_matches('/'), e.file_name().to_string_lossy());
-            if skipped(&path) {
+            // a link is never followed: the type from the directory itself saves a stat
+            if skipped(&path) || e.file_type().is_ok_and(|t| t.is_symlink()) {
                 continue;
             }
             let Ok(md) = e.metadata() else { continue };
@@ -1376,7 +1380,7 @@ fn scan(ctx: &Ctx) -> FsScan {
                 continue;
             }
             let mode = md.permissions().mode();
-            if SYS_TREES.iter().any(|t| path == *t || path.starts_with(&format!("{t}/"))) {
+            if sys_dir || SYS_TREES.contains(&path.as_str()) {
                 let mut why = Vec::new();
                 // a directory with the sticky bit protects its files from other writers
                 if mode & 0o022 != 0 && !(md.is_dir() && mode & 0o1000 != 0) {
@@ -1425,6 +1429,11 @@ fn scan(ctx: &Ctx) -> FsScan {
     r.sysbin.sort();
     r.caps.sort();
     r
+}
+
+/// `p` is the path `t` or a path under it.
+fn under(p: &str, t: &str) -> bool {
+    p.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// The trees of system commands and libraries (the STIG's binary and library directories):

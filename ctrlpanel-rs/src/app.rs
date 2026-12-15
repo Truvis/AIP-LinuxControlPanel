@@ -204,6 +204,22 @@ pub struct Field {
     pub multiline: bool,
 }
 
+/// The header's host name, kernel release and uptime, read at most once a second: the header
+/// is drawn up to four times a second, and twice a frame to fit its width.
+fn header_facts() -> (String, String, u64) {
+    type Facts = (std::time::Instant, String, String, u64);
+    static LAST: std::sync::Mutex<Option<Facts>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, h, k, u)) = last.as_ref()
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return (h.clone(), k.clone(), *u);
+    }
+    let f = (crate::util::read_trim("/proc/sys/kernel/hostname"), crate::util::read_trim("/proc/sys/kernel/osrelease"), crate::sys::proc::uptime_secs());
+    *last = Some((Instant::now(), f.0.clone(), f.1.clone(), f.2));
+    f
+}
+
 /// A form hint as lines of at most `w` columns: its own line breaks kept, words wrapped, a
 /// line that starts with spaces continued under its text.
 fn wrap_hint(hint: &str, w: usize) -> Vec<String> {
@@ -3281,9 +3297,8 @@ impl App {
     /// root or read-only, and the clock. `room` is the width the left end may take: short of it,
     /// the family's test note goes first.
     fn header_ends(&self, room: usize) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
-        let host = crate::util::read_trim("/proc/sys/kernel/hostname");
-        let kernel = crate::util::read_trim("/proc/sys/kernel/osrelease");
-        let up = fmt_duration(crate::sys::proc::uptime_secs());
+        let (host, kernel, up) = header_facts();
+        let up = fmt_duration(up);
         let fam = self.sh.distro.family;
         // the segments after the name, the first to go last when short of room: the host, the
         // distribution, the uptime, the kernel
