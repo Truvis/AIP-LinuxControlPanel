@@ -2368,8 +2368,14 @@ impl App {
         }
         v.push(Line::from(""));
         v.push(heading(self.views[self.cur].name()));
-        for (k, d) in self.views[self.cur].hints() {
+        let hints = self.views[self.cur].hints();
+        for (k, d) in &hints {
             v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+        }
+        // the section's buttons its keys don't list (the key bar shows them the same way)
+        let listed: Vec<KeyCode> = hints.iter().flat_map(|(k, _)| k.split('/').filter_map(hint_key)).collect();
+        for c in self.views[self.cur].chips().into_iter().filter(|c| c.button && !listed.contains(&c.key)) {
+            v.push(Line::from(vec![Span::styled(format!("  {:<20}", key_name(c.key)), bold(ACCENT)), Span::styled(chip_text(&c.label), fg(FG))]));
         }
         v.push(Line::from(""));
         v.push(heading("Changes"));
@@ -2969,9 +2975,11 @@ impl App {
         // The body is a 22-column sidebar, a one-column gutter and the view.
         // The status line is a bordered box when the terminal has the rows for it.
         let sh_rows = if area.height >= 24 { 3 } else { 1 };
-        // The key bar: one row of keys, padded; two when they don't fit on one.
-        let items = self.bar_items();
-        let bar_lines = bar_rows(&items, area.width.saturating_sub(4 + area.width / 3) as usize).len().clamp(1, 2) as u16;
+        // The key bar: one row of keys, padded; two when they don't fit on one, three where the
+        // terminal has the rows for it (bar_plan says what it does with keys that still don't fit).
+        let main_keys = self.dialog.is_none() && !(self.term_open && self.term_focus);
+        let (bar_name, bar_keys) = bar_plan(self.bar_items(), area.width, if area.height >= 30 { 3 } else { 2 }, main_keys);
+        let bar_lines = bar_keys.len().max(1) as u16;
         let [header, mut body, status, hints] = Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(sh_rows), Constraint::Length(bar_lines + 2)]).areas(area);
         // the terminal panel, when shown, takes the lower two fifths of the body
         if self.term_open && body.height >= 14 {
@@ -3095,7 +3103,7 @@ impl App {
         if self.dialog.is_none() {
             self.dialog_since.set(None);
         }
-        self.draw_hints(f, hints, items);
+        self.draw_hints(f, hints, bar_name, bar_keys);
         // the colour theme, over everything drawn (the faded backdrop has its colours already),
         // then the decorated themes' background and bars
         recolor(f.buffer_mut());
@@ -3638,8 +3646,7 @@ impl App {
         if self.dialog.is_none() && !term_keys {
             // the section's buttons that its keys don't already list
             for c in self.views[self.cur].chips().into_iter().filter(|c| c.button && !keys.contains(&c.key)) {
-                let text = c.label.rsplit_once(" (").map_or(c.label.as_str(), |(l, _)| l).trim_start_matches(|ch: char| !ch.is_alphanumeric()).trim().to_lowercase();
-                items.push(BarItem::Key { cap: key_name(c.key), text, code: Some(c.key), quiet: false });
+                items.push(BarItem::Key { cap: key_name(c.key), text: chip_text(&c.label), code: Some(c.key), quiet: false });
             }
             items.push(BarItem::Key { cap: "y".into(), text: "copy".into(), code: Some(KeyCode::Char('y')), quiet: true });
             items.push(BarItem::Key { cap: "F12".into(), text: "terminal".into(), code: Some(KeyCode::F(12)), quiet: true });
@@ -3650,8 +3657,8 @@ impl App {
     }
 
     /// The key bar: the selected row's name, then each key as a filled key cap and what it does
-    /// (help and quit quieter), on one row or two, padded. Each key is clickable.
-    fn draw_hints(&self, f: &mut Frame, area: Rect, items: Vec<BarItem>) {
+    /// (help and quit quieter), in the rows bar_plan laid out, padded. Each key is clickable.
+    fn draw_hints(&self, f: &mut Frame, area: Rect, name: Option<String>, rows: Vec<Vec<BarItem>>) {
         // framed like the filter bar, so the keys read as a bar of their own; the frame takes the
         // padding the band had, so the keys keep their places
         let framed = area.height >= 3;
@@ -3664,14 +3671,12 @@ impl App {
         let inner = Rect { x: area.x + 1, y: area.y + u16::from(framed), width: area.width.saturating_sub(2), height: area.height.saturating_sub(2 * u16::from(framed)) };
         // The selected row's name sits at the right end, so the keys keep their places whether or
         // not a row is selected (a click aimed at a key can't land on another one, quit included).
-        let (named, items): (Vec<BarItem>, Vec<BarItem>) = items.into_iter().partition(|i| matches!(i, BarItem::Selected(_)));
-        if let Some(BarItem::Selected(n)) = named.first() {
+        if let Some(n) = name {
             let t = format!("▸ {n} ");
             let w = (t.chars().count() as u16).min(inner.width / 3);
             f.render_widget(Paragraph::new(Span::styled(t, Style::new().fg(section()).bg(PANEL).add_modifier(Modifier::BOLD))), Rect { x: inner.x + inner.width - w, y: inner.y, width: w, height: 1 });
         }
-        let width = inner.width.saturating_sub(2 + inner.width / 3) as usize;
-        for (i, row) in bar_rows(&items, width).into_iter().enumerate().take(inner.height as usize) {
+        for (i, row) in rows.iter().enumerate().take(inner.height as usize) {
             let mut parts = vec![(Span::raw(" "), None)];
             for it in row {
                 parts.extend(it.spans());
@@ -4337,20 +4342,61 @@ impl BarItem {
     }
 }
 
-/// The key bar's items in rows that fit `width`.
-fn bar_rows(items: &[BarItem], width: usize) -> Vec<Vec<&BarItem>> {
-    let mut rows: Vec<Vec<&BarItem>> = vec![Vec::new()];
+/// Where each row starts, for items `widths` wide after a leading space: the first row `first`
+/// columns, the others `full`. An item wider than its row has the row to itself.
+fn row_starts(widths: &[usize], first: usize, full: usize) -> Vec<usize> {
+    let mut starts = vec![0];
     let mut used = 1;
-    for it in items {
-        let w = it.width();
-        if used + w > width && !rows.last().is_some_and(|r| r.is_empty()) {
-            rows.push(Vec::new());
+    for (i, w) in widths.iter().enumerate() {
+        let room = if starts.len() == 1 { first } else { full };
+        if used + w > room && starts.last() != Some(&i) {
+            starts.push(i);
             used = 1;
         }
-        rows.last_mut().unwrap().push(it);
         used += w;
     }
-    rows
+    starts
+}
+
+/// The key bar laid out for a bar `width` columns wide (its frame included): the selected row's
+/// name, and the keys in rows. On a section (`main`) the name sits at the right end of the first
+/// row, which keeps a third of its width for it whether or not a row is selected (the keys keep
+/// their places, and a click can't land on another one); the rows after it have the full width.
+/// There it takes at most `max` rows: where the keys still don't fit, the quiet ones (copy,
+/// terminal, help, quit) give way first, then the section's own from the end, and the last row
+/// ends with "?  more keys" (the help lists every key), so none is cut off without saying so. A
+/// box's keys (a form, the editor, a preview) take the rows they need: ? would be typed there,
+/// and Esc, which is last, must stay.
+fn bar_plan(items: Vec<BarItem>, width: u16, max: usize, main: bool) -> (Option<String>, Vec<Vec<BarItem>>) {
+    let mut name = None;
+    let mut keys = Vec::new();
+    for it in items {
+        match it {
+            BarItem::Selected(n) => name = name.or(Some(n)),
+            k => keys.push(k),
+        }
+    }
+    let inner = width.saturating_sub(2);
+    let full = inner.saturating_sub(2) as usize;
+    let first = if main { inner.saturating_sub(2 + inner / 3) as usize } else { full };
+    let max = max.max(1);
+    let fits = |ks: &[BarItem]| row_starts(&ks.iter().map(BarItem::width).collect::<Vec<_>>(), first, full).len() <= max;
+    if main && !fits(&keys) {
+        keys.retain(|k| !matches!(k, BarItem::Key { quiet: true, .. }));
+        keys.push(BarItem::Key { cap: "?".into(), text: "more keys".into(), code: Some(KeyCode::Char('?')), quiet: false });
+        while keys.len() > 1 && !fits(&keys) {
+            keys.remove(keys.len() - 2);
+        }
+    }
+    let starts = row_starts(&keys.iter().map(BarItem::width).collect::<Vec<_>>(), first, full);
+    let mut rest = keys.into_iter();
+    let rows = starts.iter().enumerate().map(|(i, s)| rest.by_ref().take(starts.get(i + 1).map_or(usize::MAX, |e| e - s)).collect()).collect();
+    (name, rows)
+}
+
+/// What a button does, for the key bar and the help: "⇄ TCP buffers… (b)" is "tcp buffers…".
+fn chip_text(label: &str) -> String {
+    label.rsplit_once(" (").map_or(label, |(l, _)| l).trim_start_matches(|ch: char| !ch.is_alphanumeric()).trim().to_lowercase()
 }
 
 /// A key's name as the key bar shows it.
@@ -4820,5 +4866,69 @@ mod tests {
         assert_eq!(box_width(Rect::new(0, 0, 60, 50), t), 56);
         STACKED.with(|s| s.set(false));
         assert_eq!(box_width(area, t), 72);
+    }
+
+    fn bar_keys(main: &[(&str, &str)]) -> Vec<BarItem> {
+        let mut items = vec![BarItem::Selected("containerd.service".into())];
+        items.extend(main.iter().map(|(k, d)| BarItem::Key { cap: k.to_string(), text: d.to_string(), code: hint_key(k), quiet: false }));
+        for (k, d) in [("y", "copy"), ("F12", "terminal"), ("?", "help"), ("q", "quit")] {
+            items.push(BarItem::Key { cap: k.into(), text: d.into(), code: hint_key(k), quiet: true });
+        }
+        items
+    }
+
+    fn texts(rows: &[Vec<BarItem>]) -> Vec<String> {
+        rows.iter().flatten().filter_map(|i| if let BarItem::Key { text, .. } = i { Some(text.clone()) } else { None }).collect()
+    }
+
+    // Startup › At boot's keys
+    const STARTUP: [(&str, &str); 10] = [("←", "sidebar"), ("e", "boot on"), ("d", "off"), ("E", "…and start"), ("D", "stop now"), ("m", "mask"), ("M", "unmask"), ("a", "all units"), ("l", "logs"), ("Enter", "details")];
+
+    #[test]
+    fn key_bar_says_when_keys_do_not_fit() {
+        // 80 columns, two rows: what fits, then "?  more keys" last; copy, terminal, help and
+        // quit give way first (the help lists them)
+        let (name, rows) = bar_plan(bar_keys(&STARTUP), 80, 2, true);
+        assert_eq!(name.as_deref(), Some("containerd.service"));
+        assert_eq!(rows.len(), 2);
+        let t = texts(&rows);
+        assert_eq!(t.last().map(String::as_str), Some("more keys"));
+        assert!(t.starts_with(&["sidebar".to_string(), "boot on".into(), "off".into()]));
+        assert!(!t.iter().any(|x| x == "quit" || x == "help"));
+        // the first row leaves a third for the name, the second has the full width
+        let inner = 78usize;
+        let w = |r: &Vec<BarItem>| 1 + r.iter().map(BarItem::width).sum::<usize>();
+        assert!(w(&rows[0]) <= inner - 2 - inner / 3);
+        assert!(w(&rows[1]) <= inner - 2 && w(&rows[1]) > inner - 2 - inner / 3);
+        // a third row where the terminal has it: every key, help and quit included
+        let (_, rows) = bar_plan(bar_keys(&STARTUP), 100, 3, true);
+        let t = texts(&rows);
+        assert!(rows.len() <= 3 && t.len() == 14 && t.last().map(String::as_str) == Some("quit"));
+        // wide: every key on two rows
+        let (_, rows) = bar_plan(bar_keys(&STARTUP), 180, 2, true);
+        assert_eq!((rows.len(), texts(&rows).len()), (2, 14));
+        // the narrowest terminal still has the way to the rest
+        let (_, rows) = bar_plan(bar_keys(&STARTUP), 60, 2, true);
+        assert_eq!(texts(&rows).last().map(String::as_str), Some("more keys"));
+    }
+
+    #[test]
+    fn a_box_keeps_every_key() {
+        // the editor's keys at 60 columns: no "?" (it would be typed), Esc last and shown
+        let ed = [("Ctrl-S", "save and preview"), ("Shift+arrows", "select"), ("Ctrl-C/X/V", "copy, cut, paste"), ("Ctrl-Z", "undo"), ("F2", "external editor"), ("Esc", "close")];
+        let items: Vec<BarItem> = ed.iter().map(|(k, d)| BarItem::Key { cap: k.to_string(), text: d.to_string(), code: hint_key(k), quiet: false }).collect();
+        let (name, rows) = bar_plan(items, 60, 2, false);
+        let t = texts(&rows);
+        assert!(name.is_none());
+        assert_eq!(t.len(), 6);
+        assert_eq!(t.last().map(String::as_str), Some("close"));
+        assert!(rows.iter().all(|r| 1 + r.iter().map(BarItem::width).sum::<usize>() <= 56 || r.len() == 1));
+    }
+
+    #[test]
+    fn button_text() {
+        assert_eq!(chip_text("⇄ TCP buffers… (b)"), "tcp buffers…");
+        assert_eq!(chip_text("+ Install (i)"), "install");
+        assert_eq!(chip_text("▶ Preview"), "preview");
     }
 }

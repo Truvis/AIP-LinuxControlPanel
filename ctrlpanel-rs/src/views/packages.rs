@@ -63,6 +63,8 @@ pub struct Packages {
     /// The keys ctrlpanel stored for the catalog's third-party entries: entry id, key file, when it
     /// expires.
     cat_keys: Vec<(&'static str, String, Option<u64>)>,
+    /// The package family the catalog was read for: its notes differ by family.
+    cat_family: crate::distro::Family,
     /// The release series of the catalog's entries that have several here: entry id, the series
     /// offered for this release (the default first), the one ctrlpanel set up.
     cat_series: Vec<Series>,
@@ -93,6 +95,7 @@ impl Packages {
     fn load_catalog(&mut self, sh: &Shared) {
         let ctx = Ctx::system(sh.distro.family);
         self.cat = crate::sys::repocat::catalog(&ctx);
+        self.cat_family = ctx.family;
         let e = crate::sys::repocat::env(&ctx);
         self.cat_keys = self.cat.iter().flat_map(|(k, _, _)| crate::sys::repocat::keys_here(&ctx, &e, k).into_iter().map(move |(p, x)| (k.id, p, x))).collect();
         self.cat_series = self
@@ -173,7 +176,7 @@ impl Packages {
                         about = format!("series {} (V); {about}", offered.join(", "));
                     }
                     // the description last: a flexible last column may be cut short rather than scroll
-                    TRow::new(k.id.to_string(), vec![st.word().to_string(), name, origin.to_string(), if k.warn.is_empty() { String::new() } else { "!".into() }, about])
+                    TRow::new(k.id.to_string(), vec![st.word().to_string(), name, origin.to_string(), if k.warn_for(self.cat_family).is_empty() { String::new() } else { "!".into() }, about])
                         .color(0, match st {
                             State::On if soon => YELLOW,
                             State::On => GREEN,
@@ -441,6 +444,10 @@ impl View for Packages {
             let missing = self.rec.iter().filter(|r| !r.2).count();
             let title = if missing == 0 { "Recommended tools: all installed".to_string() } else { format!("Recommended tools: {missing} missing; each lets the panel show more (Enter: install · a: install all missing)") };
             self.table.render(f, body, &title, &["", "TOOL", "PACKAGE", "WHAT IT ADDS"], &[Constraint::Length(10), Constraint::Length(14), Constraint::Length(30), Constraint::Min(30)], true);
+        } else if let (FLATPAK, Some((r, Some(Err(e))))) = (self.sub, &self.fp_browse) {
+            // a remote whose list can't be read (as root only, its server down): the reason whole,
+            // and only the way back
+            placeholder(f, body, &format!("{}: what it offers (b back)", if r.title.is_empty() { &r.name } else { &r.title }), e, RED);
         } else if self.sub == FLATPAK {
             let title = match &self.fp_browse {
                 Some((r, _)) => format!("{}: what it offers (i or Enter installs · b back)", if r.title.is_empty() { &r.name } else { &r.title }),
@@ -547,7 +554,7 @@ impl View for Packages {
                 None => Act::None,
             },
             KeyCode::Char('i') | KeyCode::Enter if self.sub == CATALOG => match self.table.selected().and_then(|r| self.cat.iter().find(|(k, _, _)| k.id == r.key)) {
-                Some((k, st, _)) => Act::Detail(k.name.to_string(), catalog_detail(k, st, &self.cat_keys, self.cat_series.iter().find(|(id, _, _)| *id == k.id))),
+                Some((k, st, _)) => Act::Detail(k.name.to_string(), catalog_detail(k, st, &self.cat_keys, self.cat_series.iter().find(|(id, _, _)| *id == k.id), self.cat_family)),
                 None => Act::None,
             },
             // the release series to add it with, or to move it to
@@ -729,6 +736,7 @@ impl View for Packages {
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
             CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
+            FLATPAK if matches!(self.fp_browse, Some((_, Some(Err(_))))) => vec![("b", "back to the remotes")],
             FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],
             FLATPAK => vec![("n", "add a remote"), ("Enter", "what a remote offers"), ("i", "install"), ("x", "remove"), ("u", "update all"), ("c", "remove unused runtimes")],
             _ => vec![("f", "find"), ("i", "install"), ("x", "remove"), ("l", "install a file")],
@@ -753,13 +761,13 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), lists_at: None, installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_series: Vec::new(), series_for: None, holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), lists_at: None, installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_family: crate::distro::Family::Other, cat_series: Vec::new(), series_for: None, holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
 }
 
 /// The Catalog tab's detail pane for one repository: what it is, its state here, what to know,
 /// how ctrlpanel changes it, and where the facts come from.
-fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::State, keys: &[(&'static str, String, Option<u64>)], series: Option<&Series>) -> Vec<Line<'static>> {
+fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::State, keys: &[(&'static str, String, Option<u64>)], series: Option<&Series>, family: crate::distro::Family) -> Vec<Line<'static>> {
     use crate::sys::repocat::{Ctl, How, State};
     let mut v = vec![Line::from(k.about.to_string()), Line::from("")];
     let state = match st {
@@ -779,8 +787,9 @@ fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::Stat
     if k.required {
         v.push(Line::from("The system needs it: it can be turned back on, not off."));
     }
-    if !k.warn.is_empty() {
-        v.push(Line::from(Span::styled(format!("Read first: {}", k.warn), Style::default().fg(YELLOW))));
+    let warn = k.warn_for(family);
+    if !warn.is_empty() {
+        v.push(Line::from(Span::styled(format!("Read first: {warn}"), Style::default().fg(YELLOW))));
     }
     let how = match k.ctl {
         Ctl::AptComponent(c) => format!("the {c} component, in every entry of the distribution's archive in the apt sources"),

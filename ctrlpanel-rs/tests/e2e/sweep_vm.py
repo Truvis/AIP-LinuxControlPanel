@@ -200,7 +200,20 @@ def main():
             res[g] = entry
             save()
             continue
-        vm("run", vname, proxy_script(fam, os.environ.get("PROXY", "")), "120", timeout=240, env=genv)
+        # the proxy set, and seen set: without it a group that installs a package (the controls'
+        # fail2ban) skips that part, which reads as fewer checks rather than a failure. Right after
+        # boot under TCG the guest can take minutes to answer
+        if os.environ.get("PROXY"):
+            check = "grep -q '^proxy=' /etc/dnf/dnf.conf" if fam == "rpm" else "grep -q Proxy /etc/apt/apt.conf.d/90proxy"
+            for _ in range(3):
+                try:
+                    code, o = vm("run", vname, proxy_script(fam, os.environ["PROXY"]) + "; " + check, "300", timeout=420, env=genv)
+                except subprocess.TimeoutExpired:
+                    code, o = 1, "timed out"
+                if code == 0:
+                    break
+            else:
+                entry["proxy"] = "not set: " + o.strip()[-200:]
         for i, step in enumerate(steps):
             if step == "reboot":
                 code, o = vm("reboot", vname, timeout=1200, env=genv)

@@ -38,7 +38,12 @@ use crate::distro::Family;
 use crate::engine::{owned, sysctl_path, Plan, Step};
 use crate::fsys::{lookup_id, name_of, Root};
 use crate::sys::packages;
-use crate::util::{bin_path, run, sanitize, which, Output};
+use crate::util::{bin_path, run, run_timeout, sanitize, which, Output};
+
+/// How long a package manager query may take when it refreshes its metadata first (dnf with an
+/// expired cache downloads each repository's, EPEL's tens of megabytes on a slow link): the
+/// update check's limit.
+pub const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 // ------------------------------------------------------------------------------- types
 
@@ -619,13 +624,27 @@ impl Ctx {
     /// ask the same thing share one run. In tests the output comes from the script, and anything
     /// unscripted is "command not found" (exit 127, as from a shell).
     pub fn cmd(&self, argv: &[&str]) -> Output {
+        self.cmd_within(argv, None)
+    }
+
+    /// [`Ctx::cmd`] for a package manager query that may refresh its metadata first: the time
+    /// limit is [`METADATA_TIMEOUT`] rather than the usual 30 seconds, which a slow mirror
+    /// passes, so that "couldn't be read" isn't said of repositories that were only slow.
+    pub fn cmd_metadata(&self, argv: &[&str]) -> Output {
+        self.cmd_within(argv, Some(METADATA_TIMEOUT))
+    }
+
+    fn cmd_within(&self, argv: &[&str], timeout: Option<std::time::Duration>) -> Output {
         let key = argv.join(" ");
         if let Some(o) = self.cache.borrow().get(&key) {
             return o.clone();
         }
         let o = match &self.fake {
             Some(f) => f.get(&key).cloned().unwrap_or_else(|| Output { code: 127, out: String::new(), err: format!("{}: command not found", argv[0]) }),
-            None => run(argv),
+            None => match timeout {
+                Some(t) => run_timeout(argv, t),
+                None => run(argv),
+            },
         };
         self.cache.borrow_mut().insert(key, o.clone());
         o

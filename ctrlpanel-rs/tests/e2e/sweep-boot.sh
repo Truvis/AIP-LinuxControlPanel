@@ -48,6 +48,9 @@ ca() {
         dnf -y install --setopt=install_weak_deps=False $rpm ||
             for p in $rpm; do dnf -y install --setopt=install_weak_deps=False "$p" || echo "MISSING $p"; done
         for p in $extra; do dnf -y install --setopt=install_weak_deps=False "$p" || echo "MISSING $p"; done
+        # EL8's python3 is 3.6 and pyte needs 3.8: AppStream's python3.12 runs the terminal suites
+        python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' ||
+            dnf -y install --setopt=install_weak_deps=False python3.12 || echo "MISSING python3.12"
         ;;
     arch)
         pacman -Syu --noconfirm --needed $arch ||

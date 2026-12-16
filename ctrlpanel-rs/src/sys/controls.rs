@@ -1243,7 +1243,8 @@ pub fn fail2ban_install_plan(ctx: &Ctx) -> Result<Plan, String> {
         pkgs.push("python3-systemd");
     }
     if ctx.family == Family::Rhel && !ctx.installed().contains("fail2ban") {
-        let o = ctx.cmd(&["dnf", "-q", "list", "--available", "fail2ban"]);
+        // dnf refreshes expired metadata first: EPEL's alone can take more than the usual 30 s
+        let o = ctx.cmd_metadata(&["dnf", "-q", "list", "--available", "fail2ban"]);
         if !o.ok() {
             let text = format!("{} {}", o.out, o.err);
             let fedora = ctx.file("/etc/os-release").is_some_and(|t| t.lines().any(|l| l.trim() == "ID=fedora" || l.trim() == "ID=\"fedora\""));

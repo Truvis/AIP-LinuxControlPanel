@@ -1191,7 +1191,7 @@ pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
         }
         Family::Rhel => {
-            let o = ctx.cmd(&["dnf", "-q", "updateinfo", "list", "--security"]);
+            let o = ctx.cmd_metadata(&["dnf", "-q", "updateinfo", "list", "--security"]);
             if !o.ok() {
                 return Finding::error(format!("dnf updateinfo: {}", o.reason()));
             }
@@ -1201,8 +1201,8 @@ pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
             // CentOS Stream's repositories publish no advisories (no updateinfo): with updates
             // waiting and no advisory of any kind for them, security fixes can't be told apart
-            let all = ctx.cmd(&["dnf", "-q", "updateinfo", "list"]);
-            let pending = ctx.cmd(&["dnf", "-q", "check-update"]);
+            let all = ctx.cmd_metadata(&["dnf", "-q", "updateinfo", "list"]);
+            let pending = ctx.cmd_metadata(&["dnf", "-q", "check-update"]);
             let waiting = if pending.code == 100 { dnf_pending_count(&pending.out) } else { 0 };
             if waiting > 0 && all.ok() && crate::sys::packages::dnf_advisories(&all.out).is_empty() {
                 Finding::warn(format!(

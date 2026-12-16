@@ -131,7 +131,8 @@ PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed
   in `COMMON`'s order, then the family's own (`EXTRA`), then `e2e-upgrades.sh` last (`LAST`: it
   installs every pending update, which `upgrades_ui.py` and `e2e-rpm.sh` read). A suite whose tool
   the distribution doesn't package is skipped with the reason (`NEEDS`: restic, flatpak), so is a
-  pyte suite on Python before 3.8, and one that exits 0 saying there is nothing to test here.
+  pyte suite on Python before 3.8 (AlmaLinux and Rocky 8 get AppStream's python3.12 beside their
+  3.6, which runs those suites there), and one that exits 0 saying there is nothing to test here.
   `ARGS` gives a suite its arguments by family (`e2e-fwrules.sh` ufw or firewalld) and `PRE`/`POST`
   what it needs set up (a firewall in charge for `e2e-fw-edit.sh`). The command line matrix runs
   as root and as nobody too. Results go to `OUTDIR/results.json` and `results.md`, each suite's
@@ -183,6 +184,12 @@ command-line matrix as root (300 cases) and as nobody (299), counted as two suit
 
 restic is in EPEL on the RHEL family, which the sweep leaves off (`e2e-backups.sh` ran on
 AlmaLinux 8 with EPEL when it was written); `upgrades_ui.py` runs on Debian and Ubuntu.
+
+AlmaLinux and Rocky 8 again, on main as of #116 with python3.12 from AppStream running the pyte
+suites: 27 suites each, none failed, only `e2e-backups.sh` skipped (restic). AlmaLinux 8 passed
+2039 checks and Rocky 8 2038. That is the table's 1299 plus the four suites that skipped before:
+`popup_audit.py` (652 and 651 screens), `e2e-interrupt.py` (28), `settings_ui.py` (35) and
+`sshkeys_ui.py` (25).
 
 What the sweep found, fixed with it:
 
@@ -269,6 +276,22 @@ On that build all four guests pass both share-health suites, 26 and 9; the share
 real kernel. In a container the report says the settings are the host's. It now passes in both, 35
 of 35 in an Ubuntu 24.04 container.
 
+Again after #116, every group: Debian 12 on main as of #116, and AlmaLinux 9 on this branch. None
+failed, and every count matched the table above. AlmaLinux 9's controls group needed two fixes
+first. Its first runs skipped fail2ban ("the package repositories can't be reached here"), giving 25
+and 42 checks instead of 37 and 47:
+- **The proxy step lost its result.** It got two minutes right after boot under TCG, and its result
+  was dropped, so dnf.conf kept no proxy. `sweep_vm.py` now retries it, checks the proxy is set, and
+  records "proxy: not set" in the group's results when it isn't.
+- **The panel gave dnf 30 seconds.** With the proxy set, the panel still refused: "the package
+  repositories couldn't be read, so fail2ban can't be installed now: dnf: timed out after 30s".
+  With expired metadata, `dnf list --available` first downloads each repository's, EPEL's
+  included. In the guest that took 154 s. dnf queries that may refresh metadata now get the update
+  check's 180 s: this one and the security check's `updateinfo` and `check-update`.
+
+With both fixed, the group gave 37, 47 and 127 (fail2ban installed; the one skip is the
+nginx-http-auth jail, with no nginx in the guest, as on Debian).
+
 The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
 Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
@@ -276,11 +299,14 @@ Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
 `popup_audit.py` reads every screen and popup as the panel shows it, in `--dry-run`, as root with
 pyte. It visits each section and each sub-tab, and on each one presses Enter and `i` on the first
-two rows. A form or a plan is closed with Esc, never confirmed. Settings' rows are left alone,
-because Enter there saves a preference at once.
+two rows, on a row a page down and on the last row. It reads each row once, so on a short table
+the page-down and last rows are skipped where they are rows already read. A form or a plan is
+closed with Esc, never confirmed. Settings' rows are left alone, because Enter there saves a
+preference at once.
 
-Then it presses each of the view's own keys on its first row (the shell's keys, and Settings'
-section, are left alone). It judges what each key opens. A form is sent as it starts, and the
+Then it presses each of the view's own keys on its first row, and again on its last row where a
+table has another row there (a stopped service, a disabled source, a package not installed: a
+form starts from what the row is). The shell's keys, and Settings' section, are left alone. It judges what each key opens. A form is sent as it starts, and the
 walker judges the plan preview it leads to, or the reason the form gives for refusing (listed
 for review). A preview is closed and never applied: `y` is never pressed. If the panel exits
 after a key, the walk stops there and fails.
@@ -299,7 +325,12 @@ anything. The report, every screen's text included, goes to `popup_audit.json` b
 
 ```bash
 python3 tests/e2e/popup_audit.py ./ctrlpanel 2 report.json
+AUDIT_SECTIONS="34" python3 tests/e2e/popup_audit.py ./ctrlpanel    # Services and Startup only
 ```
+
+A popup is noticed by the key bar changing. The selected row's name, at the key bar's right end,
+is left out of that comparison: a move to another row changes it. Before that was left out, a
+move to row 2 read as a popup opened, so row 2's `i` was judged on the plain screen.
 
 First run (booted sweep containers, main as of #111): Debian 12 286 screens, Ubuntu 24.04 289,
 Fedora 44 291, AlmaLinux 9 290 and Arch 284. None failed, and the review list held one row.
@@ -432,6 +463,38 @@ another apart from the firewall's. Two messages were the tools' own, both now wo
 - **Fedora 41: what a Flatpak remote offers.** Refreshing a system remote's summary goes through
   flatpak's system helper, which a normal user may not start ("Authorization error: The name is
   not activatable"). It now says listing it needs root here, with flatpak's reason after.
+
+### A row a page down, the last row, and the RHEL 8 family
+
+With the page-down and last rows (each read once), each view's keys on its last row, and
+AlmaLinux and Rocky 8 running the walk through python3.12. This used main as of #116 plus this
+branch's first two commits. Every walk is 170 to 210 screens longer than with the first two rows
+alone (Debian 12 as root: 649 before, 824 now):
+
+| Distribution | As root | As nobody |
+|---|---|---|
+| Debian 12 | 824 | 853 |
+| Ubuntu 24.04 | 826 | 860 |
+| Fedora 44 | 845 | 865 |
+| AlmaLinux 8 | 834 | 852 |
+| Rocky 8 | 833 | 852 |
+| AlmaLinux 9 | 831 | 858 |
+| Arch | 814 | 853 |
+
+None failed. Fixed on the way:
+- **Logs › Crashes on AlmaLinux and Rocky 8** showed coredumpctl's "invalid option -- 'n'".
+  systemd 239 has no `-n`, so the list is now read without it where it is refused, and the newest
+  200 are kept.
+- **The repository catalog on Debian and Ubuntu** (a page-down row) said "the dnf repository's
+  metadata isn't signed" for Falco, and the same for MySQL, Redis and Trivy. Zabbix and Netdata
+  explained EPEL there. Those clauses now show on the RHEL family only.
+- **Packages › Flatpak as nobody** (Fedora 44): what a system remote offers was refused (it needs
+  root), and the reason sat in a table row, cut at 34 columns, with install still offered. The
+  reason now fills the pane, and only Back is offered.
+- **The key bar** (found reading the audit's key lists, not failed by it): in an 80x24 terminal it
+  showed 6 of Startup's 13 keys and never help or quit. Only its first row keeps room for the
+  selected row's name now. It takes three rows where the terminal has 30, and ends with "?  more
+  keys" where the keys still don't fit.
 
 ## Apps › Activity against real servers
 
@@ -918,6 +981,31 @@ key, so a trigger meant for a broad rule must not match a specific one first.
   exited 0), then gives it a stand-in device and checks the real write.
 - The AlmaLinux image has no diffutils or procps, so `e2e-alma.sh` compares files with sha256sum
   and reads sysctls from /proc/sys.
+
+## What the panel costs at rest
+
+`idle_cpu.py` opens each section in `--dry-run`, lets its first load pass (15 seconds, excluded),
+then reads the panel's own CPU time over 25 seconds, the programs it waited for included. No
+tracer is attached. Under strace each traced system call stops the panel, and #110's first
+figures came out several times too high that way: Dashboard 0.43 CPU-seconds a second, Tuning
+0.37, Processes 0.34. Those runs also counted the startup audit in the first section's figure.
+
+On main as of #116 plus this branch, in this repository's Ubuntu 24.04 development container,
+every section stays under 2% of one CPU:
+
+| Section | CPU s/s | Section | CPU s/s | Section | CPU s/s |
+|---|---|---|---|---|---|
+| Dashboard | 0.0056 | Network | 0.0088 | Kernel | 0.0048 |
+| Processes | 0.0112 | Storage | 0.0048 | Clean-up | 0.0060 |
+| Services | 0.0040 | Users | 0.0060 | Tuning | 0.0064 |
+| Startup | 0.0048 | Packages | 0.0048 | Containers | 0.0180 |
+| Logs | 0.0052 | Security | 0.0064 | Troubleshoot | 0.0056 |
+
+Containers is the highest: it asks docker for its containers on each refresh.
+
+```bash
+python3 tests/e2e/idle_cpu.py ./ctrlpanel 25 15
+```
 
 ## Screenshots
 

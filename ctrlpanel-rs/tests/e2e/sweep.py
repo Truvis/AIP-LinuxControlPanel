@@ -169,8 +169,15 @@ def run_distro(name, binary, out, results, lock):
     note("services", setup_services(c, fam))
     note("systemd", sh(["docker", "exec", c, "sh", "-c", "systemctl --version | head -1"]).stdout.strip())
     note("os", sh(["docker", "exec", c, "sh", "-c", ". /etc/os-release; echo $PRETTY_NAME"]).stdout.strip())
-    # pyte needs Python 3.8 (AlmaLinux and Rocky 8 have 3.6)
-    py38 = sh([*inside(c), "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], timeout=120).returncode == 0
+    # pyte needs Python 3.8: AlmaLinux and Rocky 8 have 3.6 as python3, and sweep-boot.sh adds
+    # AppStream's python3.12 beside it
+    py = None
+    for cand in ("python3", "python3.12"):
+        if sh([*inside(c), cand, "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], timeout=120).returncode == 0:
+            py = cand
+            break
+    py38 = py is not None
+    note("python", py or "older than 3.8")
     for suite in COMMON + EXTRA[fam] + LAST + [s for s in OPTIONAL if s in only]:
         if only and suite not in only:
             continue
@@ -186,7 +193,7 @@ def run_distro(name, binary, out, results, lock):
         if need and sh(["docker", "exec", c, "sh", "-c", f"command -v {need}"], timeout=60).returncode:
             res["suites"][suite] = {"skipped": f"{need} isn't packaged here"}
             continue
-        runner = "python3" if suite.endswith(".py") else ("bash" if "bash" in body.split("\n", 1)[0] else "sh")
+        runner = (py or "python3") if suite.endswith(".py") else ("bash" if "bash" in body.split("\n", 1)[0] else "sh")
         if suite in PRE:
             sh(["docker", "exec", c, "sh", "-c", PRE[suite]], timeout=300)
         t1 = time.time()

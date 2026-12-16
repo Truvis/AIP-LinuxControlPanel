@@ -5,9 +5,10 @@
 # SPDX-License-Identifier: MIT
 """What every screen and popup says, read and checked, as root with pyte in --dry-run.
 
-Each section and each of its sub-tabs; on each, the first rows' Enter and i popups (a form or a
-plan is closed with Esc, never confirmed; Settings' rows are left alone, Enter there saves a
-preference at once). Every screen is checked for text no one should see: Rust debug output
+Each section and each of its sub-tabs; on each, the Enter and i popups of the first rows, of a
+row a page down and of the last row, each row read once (a form or a plan is closed with Esc,
+never confirmed; Settings' rows are left alone, Enter there saves a preference at once); then the
+view's own keys on its first row and on its last. Every screen is checked for text no one should see: Rust debug output
 (Some(, Ok(, Err(), a panic, a raw I/O error "(os error N)", an escape or replacement character,
 NaN. The lines that name another package family's tools and not this one's (apt on Fedora, dnf
 on Debian) are listed for review, not failed: generic advice names both, and a file shown may be
@@ -28,7 +29,8 @@ CP = ARGS[0] if len(ARGS) > 0 and ARGS[0] else "/work/ctrlpanel"
 NROWS = int(ARGS[1]) if len(ARGS) > 1 and ARGS[1] else 2
 REPORT = ARGS[2] if len(ARGS) > 2 and ARGS[2] else os.path.join(os.path.dirname(os.path.abspath(CP)), "popup_audit_user.json" if AS_NOBODY else "popup_audit.json")
 ROWS, COLS = 46, 180
-SECTIONS = "1234567890-=+*!,"
+# AUDIT_SECTIONS="24" walks only those sections (a quick look at one part)
+SECTIONS = os.environ.get("AUDIT_SECTIONS") or "1234567890-=+*!,"
 # Enter on these sub-tabs acts at once (a preference flipped and saved): only i is pressed there
 NO_ENTER = {"Settings › Settings"}
 
@@ -115,8 +117,10 @@ def lines():
 
 
 def keybar():
-    """The Keys box at the bottom: it changes when a popup or a form takes the keys."""
-    return "\n".join(lines()[-5:])
+    """The Keys box at the bottom: it changes when a popup or a form takes the keys. The selected
+    row's name (▸ name, at its right) is left out: it changes as the row does, and a move to
+    another row would read as a popup."""
+    return "\n".join(re.sub(r"\s+│$", " │", re.sub(r"▸[^│]*", "", l)) for l in lines()[-5:])
 
 
 def sidebar():
@@ -227,6 +231,35 @@ def visit(k, tab=None):
         until(lambda: where()[2] == tab, 1.0)
 
 
+def marked():
+    """The table's highlighted row (▌ just inside its border; the top bar's meters draw ▌ too)."""
+    return "\n".join(l[22:] for l in lines()[4:-6] if "│▌" in l)
+
+
+def steady(t=1.5):
+    """Pump until the highlight stops moving (two reads 0.15 s apart agree): a Home then a
+    Page Down passes through the first row on its way."""
+    last, end = None, time.time() + t
+    while time.time() < end:
+        pump(0.15)
+        cur = marked()
+        if cur == last:
+            return
+        last = cur
+
+
+def selected():
+    """Which row a key acts on: the highlighted row, or where there is no table (the Dashboard's
+    tiles, a page of text), all the view shows."""
+    return marked() or "\n".join(l[22:] for l in lines()[4:-6])
+
+
+# where the popups are read: the first NROWS rows, a row a page down, the last row
+HOME, END = "\x1b[H", "\x1b[F"
+ROW_MOVES = [([HOME] + ["\x1b[B"] * r, f"row {r + 1}") for r in range(NROWS)] + \
+    [([HOME, "\x1b[6~"], "a page down"), ([END], "last row")]
+
+
 def status():
     """The status line's text."""
     ls = lines()
@@ -297,11 +330,12 @@ def preparing():
     return "Esc  cancel" in b and not any(w in b for w in ("Tab ↑↓", "y  apply", "Enter"))
 
 
-def actions(k, tab, name, sec, base):
-    """Each of the view's own keys on its first row: what it opens, and a form sent as it
-    starts (its preview, or why it is refused). A preview is closed, never applied."""
+def actions(k, tab, name, sec, base, move=HOME):
+    """Each of the view's own keys on the row move goes to (the first, or the last): what it
+    opens, and a form sent as it starts (its preview, or why it is refused). A preview is
+    closed, never applied."""
     for kc, label in view_keys(base):
-        key("\x1b[H", 0.2)
+        key(move, 0.2)
         st = status()
         os.write(fd, kc.encode())
         opened = until(lambda: keybar() != base or status() != st, 1.0)
@@ -345,23 +379,41 @@ for k in SECTIONS:
         name = f"{sec} › {cur}" if cur else sec
         judge(name)
         base = keybar()
-        for r in range(NROWS):
+        seen = set()
+        for moves, row in ROW_MOVES:
+            for m in moves:
+                key(m, 0.05)
+            steady()
+            here = selected()
+            # a row already read (a short table: a page down and the last are rows before)
+            if here in seen:
+                continue
+            seen.add(here)
             for kk, label in (("\r", "Enter"), ("i", "i")):
                 if kk == "\r" and name in NO_ENTER:
                     continue
-                key("\x1b[H", 0.1)
-                for _ in range(r):
-                    key("\x1b[B", 0.05)
+                # back on the row where a popup closed left the view elsewhere
+                if selected() != here:
+                    for m in moves:
+                        key(m, 0.05)
+                    steady()
                 os.write(fd, kk.encode())
                 if until(lambda: keybar() != base, 0.8):
                     settle(3)
-                    judge(f"{name}, row {r + 1}, {label}")
+                    judge(f"{name}, {row}, {label}")
                     close(base)
                 # a popup that went to another section, or to another sub-tab: back here
                 if where()[0] != sec or (tab and where()[2] != tab):
                     visit(k, tab)
         if sec not in NO_ACTIONS:
+            key(HOME, 0.2)
+            first = marked()
             died = actions(k, tab, name, sec, base)
+            key(END, 0.2)
+            # the last row's own keys too, where a table has another row there (a stopped
+            # service, a disabled source, a package not installed: forms start from the row)
+            if not died and first and marked() != first:
+                died = actions(k, tab, name + ", last row", sec, base, END)
             if died:
                 failed += 1
                 print(f"  FAIL  {died}")
