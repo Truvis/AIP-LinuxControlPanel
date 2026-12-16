@@ -276,13 +276,21 @@ On that build all four guests pass both share-health suites, 26 and 9; the share
 real kernel. In a container the report says the settings are the host's. It now passes in both, 35
 of 35 in an Ubuntu 24.04 container.
 
-Again after #116, every group: Debian 12 on main as of #116, and AlmaLinux 9 on this branch (main
-plus the key bar and the RHEL 8 Crashes fix). None failed, and every count matched the table above.
-The one exception was AlmaLinux 9's controls group, whose first run lost the proxy. That run's
-proxy step got two minutes right after boot and its result was dropped, so dnf had no way out.
-fail2ban couldn't be installed, and the suite skipped its part ("the package repositories can't be
-reached here"): 25 and 42 checks instead of 37 and 47. `sweep_vm.py` now retries that step, checks
-the proxy is set, and records "proxy: not set" in the group's results when it isn't.
+Again after #116, every group: Debian 12 on main as of #116, and AlmaLinux 9 on this branch. None
+failed, and every count matched the table above. AlmaLinux 9's controls group needed two fixes
+first. Its first runs skipped fail2ban ("the package repositories can't be reached here"), giving 25
+and 42 checks instead of 37 and 47:
+- **The proxy step lost its result.** It got two minutes right after boot under TCG, and its result
+  was dropped, so dnf.conf kept no proxy. `sweep_vm.py` now retries it, checks the proxy is set, and
+  records "proxy: not set" in the group's results when it isn't.
+- **The panel gave dnf 30 seconds.** With the proxy set, the panel still refused: "the package
+  repositories couldn't be read, so fail2ban can't be installed now: dnf: timed out after 30s".
+  With expired metadata, `dnf list --available` first downloads each repository's, EPEL's
+  included. In the guest that took 154 s. dnf queries that may refresh metadata now get the update
+  check's 180 s: this one and the security check's `updateinfo` and `check-update`.
+
+With both fixed, the group gave 37, 47 and 127 (fail2ban installed; the one skip is the
+nginx-http-auth jail, with no nginx in the guest, as on Debian).
 
 The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
 Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
