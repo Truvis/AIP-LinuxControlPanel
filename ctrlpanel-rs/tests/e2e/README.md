@@ -276,6 +276,14 @@ On that build all four guests pass both share-health suites, 26 and 9; the share
 real kernel. In a container the report says the settings are the host's. It now passes in both, 35
 of 35 in an Ubuntu 24.04 container.
 
+Again after #116, every group: Debian 12 on main as of #116, and AlmaLinux 9 on this branch (main
+plus the key bar and the RHEL 8 Crashes fix). None failed, and every count matched the table above.
+The one exception was AlmaLinux 9's controls group, whose first run lost the proxy. That run's
+proxy step got two minutes right after boot and its result was dropped, so dnf had no way out.
+fail2ban couldn't be installed, and the suite skipped its part ("the package repositories can't be
+reached here"): 25 and 42 checks instead of 37 and 47. `sweep_vm.py` now retries that step, checks
+the proxy is set, and records "proxy: not set" in the group's results when it isn't.
+
 The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
 Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
