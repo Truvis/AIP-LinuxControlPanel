@@ -312,9 +312,18 @@ Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 `popup_audit.py` reads every screen and popup as the panel shows it, in `--dry-run`, as root with
 pyte. It visits each section and each sub-tab, and on each one presses Enter and `i` on the first
 two rows, on a row a page down and on the last row. It reads each row once, so on a short table
-the page-down and last rows are skipped where they are rows already read. A form or a plan is
-closed with Esc, never confirmed. Settings' rows are left alone, because Enter there saves a
-preference at once.
+the page-down and last rows are skipped where they are rows already read.
+
+It then does the same on one row of each kind. It steps down the table (at most `AUDIT_SCAN`
+rows, 400) and cuts each row at the header's column starts. Of the first four columns, it takes
+the one with the fewest values (at least two, at most `AUDIT_KINDS`, 12), and opens the first row
+of each value. At boot's masked unit, a login script off or on for every user, a cron job and a
+periodic script, a third-party catalog entry: each opens other popups than the rows above it.
+Where no column has so few values (names, PIDs), it opens 8 rows spread through the table
+instead. `AUDIT_KINDS=0` walks as before.
+
+A form or a plan is closed with Esc, never confirmed. Settings' rows are left alone, because Enter
+there saves a preference at once.
 
 Then it presses each of the view's own keys on its first row, and again on its last row where a
 table has another row there (a stopped service, a disabled source, a package not installed: a
