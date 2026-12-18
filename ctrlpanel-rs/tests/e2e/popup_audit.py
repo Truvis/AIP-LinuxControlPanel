@@ -229,6 +229,8 @@ def visit(k, tab=None):
             return
         os.write(fd, b"v")
         until(lambda: where()[2] == tab, 1.0)
+    if where()[2] != tab and os.environ.get("AUDIT_DEBUG"):
+        print(f"  (couldn't reach {tab!r}; on {where()!r})\n" + "\n".join(lines()), flush=True)
 
 
 def marked():
