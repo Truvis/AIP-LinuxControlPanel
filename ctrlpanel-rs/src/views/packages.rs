@@ -215,7 +215,9 @@ impl Packages {
             let installed = |id: &str, b: &str| self.fp_data.as_ref().and_then(|d| d.as_ref()).is_some_and(|d| d.refs.iter().any(|x| x.id == id && x.branch == b && !x.runtime));
             return match list {
                 None => vec![TRow::new("busy", vec![String::new(), format!("reading {} {}", r.name, spinner())])],
-                Some(Err(e)) => vec![TRow::new("err", vec!["error".into(), e.clone()]).color(1, RED)],
+                // the pane shows the reason in place of the table; a row here would be one Enter
+                // opens (the shell's row popup) behind it
+                Some(Err(_)) => Vec::new(),
                 Some(Ok(v)) if v.is_empty() => vec![TRow::new("none", vec![String::new(), format!("{} offers no apps", r.name)])],
                 Some(Ok(v)) => v
                     .iter()

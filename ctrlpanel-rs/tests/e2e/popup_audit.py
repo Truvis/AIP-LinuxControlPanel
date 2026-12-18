@@ -458,6 +458,13 @@ for k in SECTIONS:
         visit(k, tab)
         settle(4)
         sec, _, cur = where()
+        # a sub-tab v can't reach (the panel refusing it) hides every tab after it: walking
+        # the one it stays on instead would read it again under its own name and pass
+        if tab and cur != tab:
+            failed += 1
+            print(f"  FAIL  {sec} › {tab}\n          not reached with v: still on {cur!r} ({status()[:160]})", flush=True)
+            findings.append({"where": f"{sec} › {tab}", "found": [f"not reached with v: still on {cur!r}"]})
+            continue
         name = f"{sec} › {cur}" if cur else sec
         judge(name)
         base = keybar()
