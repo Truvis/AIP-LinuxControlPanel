@@ -1174,8 +1174,23 @@ fn dnf_pending_count(out: &str) -> usize {
         .count()
 }
 
-/// Security updates waiting: from apt's cached lists, dnf's security advisories, or
-/// arch-audit when it is installed.
+/// A dnf query answered from dnf's cache (`-C`), as apt's check reads the cached lists: with
+/// expired metadata dnf otherwise downloads every repository's before it answers, which on a slow
+/// mirror takes minutes. With no cache at all (dnf 4 and 5 both say "Cache-only enabled but no
+/// cache"), the query refreshing it. The answer, and whether it came from the cache.
+fn dnf_query(ctx: &Ctx, args: &[&str]) -> (crate::util::Output, bool) {
+    let cached: Vec<&str> = ["dnf", "-C", "-q"].into_iter().chain(args.iter().copied()).collect();
+    let o = ctx.cmd(&cached);
+    // check-update exits 100 with updates waiting: the message, not the status, says no cache
+    if !format!("{}\n{}", o.out, o.err).contains("Cache-only enabled but no cache") {
+        return (o, true);
+    }
+    let fresh: Vec<&str> = ["dnf", "-q"].into_iter().chain(args.iter().copied()).collect();
+    (ctx.cmd_metadata(&fresh), false)
+}
+
+/// Security updates waiting: from apt's cached lists, dnf's security advisories (from its cache
+/// where it has one), or arch-audit when it is installed.
 pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
     match ctx.family {
         Family::Debian => {
@@ -1191,25 +1206,26 @@ pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
         }
         Family::Rhel => {
-            let o = ctx.cmd_metadata(&["dnf", "-q", "updateinfo", "list", "--security"]);
+            let (o, cached) = dnf_query(ctx, &["updateinfo", "list", "--security"]);
             if !o.ok() {
                 return Finding::error(format!("dnf updateinfo: {}", o.reason()));
             }
+            let from = if cached { " in dnf's cached metadata (refresh it in Packages to be sure)" } else { "" };
             let sec: Vec<String> = crate::sys::packages::dnf_advisories(&o.out).into_iter().map(|(a, p)| format!("{a} {p}")).collect();
             if !sec.is_empty() {
                 return Finding::fail(format!("{} security advisory update(s) waiting", sec.len())).items(sec);
             }
             // CentOS Stream's repositories publish no advisories (no updateinfo): with updates
             // waiting and no advisory of any kind for them, security fixes can't be told apart
-            let all = ctx.cmd_metadata(&["dnf", "-q", "updateinfo", "list"]);
-            let pending = ctx.cmd_metadata(&["dnf", "-q", "check-update"]);
+            let (all, _) = dnf_query(ctx, &["updateinfo", "list"]);
+            let (pending, _) = dnf_query(ctx, &["check-update"]);
             let waiting = if pending.code == 100 { dnf_pending_count(&pending.out) } else { 0 };
             if waiting > 0 && all.ok() && crate::sys::packages::dnf_advisories(&all.out).is_empty() {
                 Finding::warn(format!(
                     "{waiting} update(s) waiting, and no repository here publishes advisories (CentOS Stream ships none), so which of them fix security issues can't be told: install them all"
                 ))
             } else {
-                Finding::pass("no pending security advisories")
+                Finding::pass(format!("no pending security advisories{from}"))
             }
         }
         Family::Arch => {
