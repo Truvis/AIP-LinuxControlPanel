@@ -46,6 +46,14 @@ def connect(name):
     return s
 
 
+class Timeout(TimeoutError):
+    """read_until ran out of time: `out` is everything read until then."""
+
+    def __init__(self, msg, out):
+        super().__init__(msg)
+        self.out = out
+
+
 def read_until(s, pattern, timeout):
     buf = b""
     end = time.time() + timeout
@@ -60,7 +68,7 @@ def read_until(s, pattern, timeout):
                 return buf.decode("utf-8", "replace")
         except socket.timeout:
             pass
-    raise TimeoutError(f"no match for {pattern!r} in {timeout}s; last output: {buf[-600:].decode('utf-8', 'replace')!r}")
+    raise Timeout(f"no match for {pattern!r} in {timeout}s; last output: {buf[-600:].decode('utf-8', 'replace')!r}", buf.decode("utf-8", "replace"))
 
 
 def login(s):
@@ -159,7 +167,14 @@ def run(name, cmd, timeout=600):
              " && { [ \"$(cat /work/.cd-stamp 2>/dev/null)\" = \"$(cat /run/cpwork-stamp)\" ] || { rm -rf /work && mkdir -p /work && cp -a /mnt/cpwork/. /work/; }; }"
              "; umount /mnt/cpwork; }; }")
     s.sendall(f"{mount}; ( {cmd} ) 2>&1; echo {tag} $?\n".encode())
-    out = read_until(s, rf"{tag} (\d+)", timeout)
+    try:
+        out = read_until(s, rf"{tag} (\d+)", timeout)
+    except Timeout as e:
+        # everything the step printed, and a kernel message on the console (a soft lockup's
+        # register dump): the last 600 bytes alone lost what it was
+        print(e.out.replace("\r", ""))
+        print(f"TIMEOUT: no end after {timeout}s")
+        return 124
     # the last sentinel with a status is the real one (an echoed command line has "$?")
     m = list(re.finditer(rf"{tag} (\d+)", out))[-1]
     body, code = out[:m.start()], int(m.group(1))

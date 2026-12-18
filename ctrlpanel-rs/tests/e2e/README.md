@@ -292,6 +292,18 @@ and 42 checks instead of 37 and 47:
 With both fixed, the group gave 37, 47 and 127 (fail2ban installed; the one skip is the
 nginx-http-auth jail, with no nginx in the guest, as on Debian).
 
+Fedora 44 and Ubuntu 24.04 again, on main as of #117, every group, both guests side by side: none
+failed, and every count matched the table above, but three:
+- **Fedora 44's controls suite gave 46, not 33.** fail2ban installs now. In the #106 run it was
+  skipped ("the package repositories can't be reached here") through the same 30-second dnf limit
+  as AlmaLinux 9's.
+- **Ubuntu 24.04's `mac_ui.py` gave 12, not 11**, as Debian 12's did: one more check passes.
+- **Fedora 44's auditd rule sets ran past their 40 minutes once.** The guest's kernel printed a
+  register dump at emergency level, past `dmesg -n 1`: a soft lockup, most likely, with two TCG
+  guests sharing the host. Only the dump's last 600 bytes were kept. The suite then passed in a
+  fresh guest (126), and the whole controls group passed run alone (46, 47 and 126).
+  `qemu_vm.py` now keeps everything a step printed when it runs out of time.
+
 The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
 Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
