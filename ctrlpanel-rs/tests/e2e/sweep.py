@@ -208,6 +208,9 @@ def run_distro(name, binary, out, results, lock):
             text, rc = r.stdout + r.stderr, r.returncode
         except subprocess.TimeoutExpired as e:
             text, rc = (e.stdout or b"").decode(errors="replace") + "\nTIMEOUT", -1
+            # the time limit stops docker exec, not the transient unit in the container: the suite
+            # would run on, and the next run couldn't replace /work/ctrlpanel ("Text file busy")
+            sh(["docker", "exec", c, "pkill", "-f", f"/work/{suite}"], timeout=60)
         if suite in POST:
             sh(["docker", "exec", c, "sh", "-c", POST[suite]], timeout=300)
         with open(os.path.join(logs, suite + ".log"), "w") as f:
