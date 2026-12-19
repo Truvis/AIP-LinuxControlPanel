@@ -494,7 +494,7 @@ fn summary(a: &Audit, fw: &Fw, listeners: &[sys::net::Listener], upd: &Result<Ve
 /// The hardening audit: the score by category, then every failing and warning check, most
 /// severe first, with its evidence, how to fix it and its references, then the passing ones in
 /// one line each and the ones that don't apply with the reason.
-fn security_section(a: &Audit) -> String {
+fn security_section(a: &Audit, d: &Distro) -> String {
     let mut s = String::from("## Hardening audit\n\n");
     let _ = writeln!(s, "{}\n", score_method(a));
     // by category, a bar of the share passing
@@ -522,7 +522,7 @@ fn security_section(a: &Audit) -> String {
             .into_iter()
             .map(|i| {
                 let (c, f) = (&a.cat[i], &a.findings[i]);
-                let refs: Vec<String> = c.refs.list().into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}: {v}")).collect();
+                let refs: Vec<String> = c.refs.list_for(d).into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}: {v}")).collect();
                 // the detail, then the first few specifics behind it (the evidence)
                 let mut found = f.detail.clone();
                 if !f.items.is_empty() && !f.items.iter().all(|x| found.contains(x.as_str())) {
@@ -1208,7 +1208,7 @@ pub fn build(d: &Distro, section: &str) -> Result<String, String> {
     if let Some(a) = &audit
         && want("security")
     {
-        s.push_str(&security_section(a));
+        s.push_str(&security_section(a, d));
     }
     if want("firewall") {
         s.push_str(&firewall_section(&fw, &listeners));

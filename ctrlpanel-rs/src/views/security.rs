@@ -31,6 +31,8 @@ const APPARMOR: usize = CONTROLS + crate::views::controls::APPARMOR;
 pub struct Security {
     /// The distribution family, for the audit context.
     family: Family,
+    /// The running distribution, so a check's references list its own benchmarks first.
+    distro: crate::distro::Distro,
     /// Every check, in catalog order.
     catalog: Vec<Check>,
     /// The audit's result for each check, in the same order as `catalog`.
@@ -97,6 +99,7 @@ impl Security {
     pub fn new(sh: &Shared) -> Security {
         Security {
             family: sh.distro.family,
+            distro: sh.distro.clone(),
             catalog: catalog::all(),
             findings: vec![],
             loader: Loader::default(),
@@ -191,7 +194,7 @@ impl Security {
                 v.push(Line::from(Span::styled(format!("  • {it}"), fg(FG))));
             }
         }
-        let refs = c.refs.list();
+        let refs = c.refs.list_for(&self.distro);
         if !refs.is_empty() {
             v.push(Line::from(""));
             v.push(heading("References"));

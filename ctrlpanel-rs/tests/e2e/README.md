@@ -426,6 +426,21 @@ wrong, both fixed:
   linking it, so timedatectl names no zone. The panel now reads the zone from the file's TZif
   footer (UTC0 is UTC).
 
+### How fast each sub-tab shows
+
+`tab_latency.py` times every sub-tab switch (`v`) in every section, from the key to the sidebar
+marking the new tab, and fails one over `TAB_LIMIT` seconds (0.5). A command the panel runs on
+its UI thread when a tab opens shows up here, and in use as keys that land late: the popup
+audit's `v` went past Packages › Installed on Ubuntu 22.04, because opening it ran `apt-mark
+showhold` there (a second, where apt keeps no cache). The holds now load in the background.
+
+```bash
+python3 tests/e2e/tab_latency.py /work/ctrlpanel     # in a sweep container, with pyte on PYTHONPATH
+```
+
+On Ubuntu 22.04, 83 switches: main as of #121 took 1.07 s for Installed (the rest at most
+0.07 s); with the fix the slowest is 0.07 s.
+
 ### As a person without sudo
 
 `popup_audit_user.py` runs the same walk with the panel as uid 65534 (`popup_audit.py
@@ -561,6 +576,36 @@ IDs (`dnf-automatic_apply_updates`) in a check's references on Debian and Arch, 
 picked by their value column. The four later distributions added nothing to fix: every walk as
 nobody reached all nine Security tabs, with Change history's reason in place of its table, and
 dnf's upgrade preview said it needs root on the RHEL 8 and 9 family, as worded for AlmaLinux 10.
+
+### The other eight
+
+The same two walks on the sweep's other eight distributions, main as of #121, both on the same
+binary. Root's counts in brackets are the last walk these had, with the first two rows only
+(main as of #115):
+
+| Distribution | As root | As nobody |
+|---|---|---|
+| Debian 13 | 947 (649) | 903 |
+| Ubuntu 22.04 | 942 (648) | 896 |
+| Ubuntu 26.04 | 947 (650) | 917 |
+| Fedora 41 | 969 (654) | 920 |
+| AlmaLinux 10 | 964 (656) | 925 |
+| CentOS Stream 9 | 956 (654) | 921 |
+| CentOS Stream 10 | 954 (652) | 919 |
+| Amazon Linux 2023 | 923 (655) | 889 |
+
+One screen failed, on Ubuntu 22.04, in both walks: the check for a sub-tab `v` can't reach found
+that Packages › Installed was passed by. Opening Installed ran `apt-mark showhold` on the panel's
+UI thread, a second there (apt keeps no cache in the container), so the walker's next `v` landed
+late and went on to Recommended. The holds now load in the background (`tab_latency.py`, above).
+The Packages walk on Ubuntu 22.04 then reached Installed as root and as nobody (97 screens each,
+0 failed). On CentOS Stream 9 with dnf's versionlock plugin, `dnf versionlock list` takes 0.44 s
+and Installed took 0.56 s to show; no sub-tab takes over 0.12 s there now.
+
+The review list held the known items only (a test script's name, ComplianceAsCode rule IDs in a
+check's references). The forms refused as they start each name the field they need, or that
+nothing changed; the ones that differ between distributions differ with the system (no network
+configuration tool in the Debian and Ubuntu containers, autofs paths, a disk to confirm by name).
 
 ## Apps › Activity against real servers
 

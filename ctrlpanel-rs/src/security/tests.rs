@@ -992,3 +992,18 @@ fn file_system_walk() {
     assert!(s.sysbin[0].1.starts_with("world-writable") && s.sysbin[1].1.starts_with("group-writable"), "{:?}", s.sysbin);
     assert!(!s.truncated);
 }
+
+#[test]
+fn references_list_the_systems_own_benchmarks_first() {
+    let r = Refs { cac: "rule_x", cis_u24: "1.1", stig_u24: "UBTU-24-1", cis_d12: "2.2", cis_r9: "3.3", stig_r9: "RHEL-09-1", other: "KSPP" };
+    let names = |os: &str| r.list_for(&crate::distro::parse(os)).iter().map(|(k, _)| *k).collect::<Vec<_>>();
+    let all = r.list().iter().map(|(k, _)| *k).collect::<Vec<_>>();
+    assert_eq!(names("ID=rocky\nID_LIKE=\"rhel centos fedora\"\n")[..2], ["CIS RHEL 9 v2.0.0", "DISA STIG RHEL 9 V2R10"]);
+    assert_eq!(names("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n")[..2], ["CIS Ubuntu 24.04 v1.0.0", "DISA STIG Ubuntu 24.04 V1R6"]);
+    assert_eq!(names("ID=debian\n")[0], "CIS Debian 12 v1.1.0");
+    // the rest keep their order, and nothing is dropped
+    let rhel = names("ID=almalinux\nID_LIKE=\"rhel centos fedora\"\n");
+    assert_eq!(rhel[2..], ["CIS Ubuntu 24.04 v1.0.0", "DISA STIG Ubuntu 24.04 V1R6", "CIS Debian 12 v1.1.0", "ComplianceAsCode", "Also"]);
+    assert_eq!(names("ID=arch\n"), all);
+    assert_eq!(names("ID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n"), all);
+}

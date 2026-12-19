@@ -1237,6 +1237,10 @@ How the references were gathered: CIS control numbers and DISA STIG IDs come fro
 The benchmark documents themselves weren't read. KSPP refers to the Kernel Self Protection
 Project's [recommended settings](https://kspp.github.io/Recommended_Settings).
 
+A check's popup and the Markdown report list the running system's own benchmarks first: Ubuntu's
+on Ubuntu and the distributions that name it in `ID_LIKE`, Debian's on the rest of that family,
+RHEL's on the RHEL family. The others follow, since a site may audit against any of them.
+
 Where CIS and the STIGs disagree, the check follows CIS and says what the STIG wants (for
 example ClientAliveCountMax, PASS_MAX_DAYS, UMASK). In the Fix column, "single" means the fix
 is never part of a bulk selection.
