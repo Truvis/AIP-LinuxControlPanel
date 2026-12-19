@@ -229,6 +229,23 @@ impl Refs {
         .filter(|(_, v)| !v.is_empty())
         .collect()
     }
+
+    /// The same, with this system's own benchmarks first: Ubuntu's on Ubuntu and its
+    /// derivatives, Debian's on the rest of the family, RHEL's on the RHEL family. The others
+    /// follow in display order: a site may still audit against one of them.
+    pub fn list_for(&self, d: &crate::distro::Distro) -> Vec<(&'static str, &'static str)> {
+        use crate::distro::Family;
+        let own: &[&str] = match d.family {
+            Family::Rhel => &["CIS RHEL", "DISA STIG RHEL"],
+            Family::Debian if d.ubuntu => &["CIS Ubuntu", "DISA STIG Ubuntu"],
+            Family::Debian => &["CIS Debian"],
+            _ => &[],
+        };
+        let mut v = self.list();
+        // stable: each group keeps its order
+        v.sort_by_key(|(k, _)| !own.iter().any(|o| k.starts_with(o)));
+        v
+    }
 }
 
 /// What value a setting must have.

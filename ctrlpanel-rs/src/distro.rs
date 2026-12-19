@@ -91,6 +91,9 @@ pub struct Distro {
     pub version: String,
     /// Which family it behaves like.
     pub family: Family,
+    /// Ubuntu or a derivative of it (ID or ID_LIKE names ubuntu: Mint, Pop!_OS): Ubuntu's
+    /// benchmarks are its own, Debian's for the rest of the family.
+    pub ubuntu: bool,
 }
 
 /// Read and parse the running system's /etc/os-release.
@@ -125,7 +128,8 @@ pub fn parse(text: &str) -> Distro {
         Family::Other
     };
     let name = Some(get("PRETTY_NAME")).filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone());
-    Distro { id, name, version: get("VERSION_ID"), family }
+    let ubuntu = words.contains(&"ubuntu");
+    Distro { id, name, version: get("VERSION_ID"), family, ubuntu }
 }
 
 
@@ -139,6 +143,9 @@ mod tests {
     fn families() {
         let f = |s: &str| parse(s).family;
         assert_eq!(f("ID=ubuntu\nID_LIKE=debian\n"), Family::Debian);
+        assert!(parse("ID=ubuntu\nID_LIKE=debian\n").ubuntu);
+        assert!(parse("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n").ubuntu);
+        assert!(!parse("ID=debian\n").ubuntu);
         assert_eq!(f("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\""), Family::Debian);
         assert_eq!(f("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\""), Family::Rhel);
         assert_eq!(f("ID=fedora\n"), Family::Rhel);
