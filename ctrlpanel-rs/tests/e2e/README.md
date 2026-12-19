@@ -525,12 +525,18 @@ None failed. Fixed on the way:
 
 With the row-of-each-kind walk on main as of #119. The walks as root used main's binary (this
 branch changes the panel only where a person without sudo looks, and in the catalog's notes);
-the walks as nobody used this branch's. Root's counts in brackets are the walk before this one:
+the walks as nobody used this branch's. Ubuntu 24.04, AlmaLinux 8 and 9 and Rocky 8 ran after,
+on main as of #120, both walks on the same binary. Root's counts in brackets are the walk before
+this one:
 
 | Distribution | As root | As nobody |
 |---|---|---|
 | Debian 12 | 945 (824) | 907 |
+| Ubuntu 24.04 | 950 (826) | 913 |
 | Fedora 44 | 976 (845) | 933 |
+| AlmaLinux 8 | 951 (834) | 917 |
+| Rocky 8 | 948 (833) | 916 |
+| AlmaLinux 9 | 954 (831) | 919 |
 | Arch | 939 (814) | 888 |
 
 None failed. The earlier counts as nobody aren't compared: where the panel's state directory was
@@ -552,7 +558,9 @@ Fixed on the way:
 
 The rest of the review list was benign: a test script's name in Disk usage, ComplianceAsCode rule
 IDs (`dnf-automatic_apply_updates`) in a check's references on Debian and Arch, and sysctl rows
-picked by their value column.
+picked by their value column. The four later distributions added nothing to fix: every walk as
+nobody reached all nine Security tabs, with Change history's reason in place of its table, and
+dnf's upgrade preview said it needs root on the RHEL 8 and 9 family, as worded for AlmaLinux 10.
 
 ## Apps › Activity against real servers
 
