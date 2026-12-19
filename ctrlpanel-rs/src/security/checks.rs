@@ -1216,8 +1216,11 @@ pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
                 return Finding::fail(format!("{} security advisory update(s) waiting", sec.len())).items(sec);
             }
             // CentOS Stream's repositories publish no advisories (no updateinfo): with updates
-            // waiting and no advisory of any kind for them, security fixes can't be told apart
-            let (all, _) = dnf_query(ctx, &["updateinfo", "list"]);
+            // waiting and no advisory in the metadata at all, security fixes can't be told apart.
+            // --all: every advisory for an installed package, applied or not; without it only
+            // those for the waiting updates, none when they are bugfixes the distribution issued
+            // no advisory for (AlmaLinux's tzdata), which read as "no advisories here"
+            let (all, _) = dnf_query(ctx, &["updateinfo", "list", "--all"]);
             let (pending, _) = dnf_query(ctx, &["check-update"]);
             let waiting = if pending.code == 100 { dnf_pending_count(&pending.out) } else { 0 };
             if waiting > 0 && all.ok() && crate::sys::packages::dnf_advisories(&all.out).is_empty() {
