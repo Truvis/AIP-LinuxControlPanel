@@ -339,6 +339,12 @@ failed, and every count matched the table above, but three:
   fresh guest (126), and the whole controls group passed run alone (46, 47 and 126).
   `qemu_vm.py` now keeps everything a step printed when it runs out of time.
 
+Debian 12 and AlmaLinux 9 again on main as of #125, after #117 to #125 (the latency fixes, the
+references, the Change history and Flatpak screens without root, the systemd and advisory fixes):
+every group on Debian 12 and the eight AlmaLinux 9's kernel has, both guests side by side, each
+prepared afresh from its cloud image. None failed, and every count matched the table above. The
+kernel group also runs Tuning now: 16 and 2 on both.
+
 The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
 Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
