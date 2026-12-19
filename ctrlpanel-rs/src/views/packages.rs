@@ -72,6 +72,10 @@ pub struct Packages {
     series_for: Option<&'static str>,
     /// Packages held at their version, read with the installed list.
     holds: Vec<String>,
+    /// Reads the holds in the background: apt-mark and dnf versionlock take a second or more
+    /// (apt rebuilds its cache where none is kept), and on the UI thread every key typed in
+    /// that time landed late (v past the tab it was meant for).
+    holds_loader: Loader<Vec<String>>,
     /// The recommended tools for this family: the tool, its package, whether it is here.
     rec: Vec<(crate::sys::recommend::Tool, &'static str, bool)>,
     /// Reads Flatpak's remotes and installed refs in the background.
@@ -426,6 +430,12 @@ impl View for Packages {
                 self.rebuild();
             }
         }
+        if let Some(h) = self.holds_loader.poll() {
+            self.holds = h;
+            if self.sub == 1 {
+                self.rebuild();
+            }
+        }
     }
 
     /// The sub-view tabs (with the package manager in use) and the current table.
@@ -665,7 +675,8 @@ impl View for Packages {
             self.rebuild();
         }
         self.repos = crate::sys::repos::all(sh.distro.family);
-        self.holds = crate::sys::repos::holds(sh.distro.family);
+        let f = sh.distro.family;
+        self.holds_loader.start(move || crate::sys::repos::holds(f));
         if self.sub == SOURCES {
             self.rebuild();
         }
@@ -715,7 +726,8 @@ impl View for Packages {
             self.fp_load(sh);
         }
         if i == 1 {
-            self.holds = crate::sys::repos::holds(sh.distro.family);
+            let f = sh.distro.family;
+            self.holds_loader.start(move || crate::sys::repos::holds(f));
         }
         if self.sub == 1 && self.data_installed.as_ref().map_or(true, |v| v.is_empty()) {
             let f = sh.distro.family;
@@ -763,7 +775,7 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), lists_at: None, installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_family: crate::distro::Family::Other, cat_series: Vec::new(), series_for: None, holds: Vec::new(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
+        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), lists_at: None, installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_family: crate::distro::Family::Other, cat_series: Vec::new(), series_for: None, holds: Vec::new(), holds_loader: Loader::default(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
 }
 
