@@ -229,6 +229,8 @@ def visit(k, tab=None):
             return
         os.write(fd, b"v")
         until(lambda: where()[2] == tab, 1.0)
+    if where()[2] != tab and os.environ.get("AUDIT_DEBUG"):
+        print(f"  (couldn't reach {tab!r}; on {where()!r})\n" + "\n".join(lines()), flush=True)
 
 
 def marked():
@@ -254,10 +256,90 @@ def selected():
     return marked() or "\n".join(l[22:] for l in lines()[4:-6])
 
 
-# where the popups are read: the first NROWS rows, a row a page down, the last row
-HOME, END = "\x1b[H", "\x1b[F"
-ROW_MOVES = [([HOME] + ["\x1b[B"] * r, f"row {r + 1}") for r in range(NROWS)] + \
+# where the popups are read: the first NROWS rows, a row a page down, the last row, then one
+# row of each kind (row_kinds)
+HOME, END, DOWN = "\x1b[H", "\x1b[F", "\x1b[B"
+ROW_MOVES = [([HOME] + [DOWN] * r, f"row {r + 1}") for r in range(NROWS)] + \
     [([HOME, "\x1b[6~"], "a page down"), ([END], "last row")]
+# AUDIT_KINDS=0 reads only those; the rows stepped through to find the kinds, at most
+KINDS = int(os.environ.get("AUDIT_KINDS", "12"))
+SCAN = int(os.environ.get("AUDIT_SCAN", "400"))
+SPREAD = 8
+
+
+def table_box():
+    """The highlighted table's box: (title line, header line, x of its left border), or None."""
+    ls = lines()
+    for y, l in enumerate(ls):
+        x = l.find("│▌")
+        if x < 0 or y < 4:
+            continue
+        for up in range(y - 1, 0, -1):
+            c = ls[up][x:x + 1]
+            if c == "╭":
+                return ls[up], ls[up + 1] if up + 1 < y else "", x
+            if c != "│":
+                return None
+    return None
+
+
+def row_count():
+    """The highlighted table's row count, from its title ("Services · 212", "· 3 of 212" while
+    filtered, the column range " · 2-6/8 ▸" after it): None where there is none."""
+    box = table_box()
+    m = box and re.search(r"· (\d+)(?: of \d+)?(?=\s*(?:·|─|$))", box[0])
+    return int(m.group(1)) if m else None
+
+
+def row_cells():
+    """The highlighted row's first four columns, cut where the header's columns start (an empty
+    cell stays empty instead of shifting the rest)."""
+    box = table_box()
+    row = next((l for l in lines()[4:-6] if "│▌" in l), "")
+    if not box or not row:
+        return ()
+    # after the border and the marker column, as the row's cells are
+    head, x = box[1][box[2] + 2:], box[2]
+    starts = [m.start() for m in re.finditer(r"(?:(?<=\s\s)|^)\S", head)][:5] or [0]
+    body = row[x + 2:]
+    edges = starts + [len(body)] if len(starts) < 5 else starts
+    return tuple(body[a:b].strip() for a, b in zip(edges, edges[1:]))[:4]
+
+
+def row_kinds():
+    """Rows to read beyond ROW_MOVES: the first row of each value of the table's state-like
+    column (the one of its first four with the fewest values, two at least: enabled or masked,
+    a source on or off, a package installed or not open other popups and forms than the rows
+    above them), at most KINDS; where no column has so few, SPREAD rows spread through the
+    table. Found by stepping down from the first row, at most SCAN rows."""
+    n = row_count()
+    if not n or n <= NROWS or KINDS <= 0:
+        return []
+    key(HOME, 0.1)
+    steady()
+    rows = []
+    for i in range(min(n, SCAN)):
+        if i:
+            prev = marked()
+            os.write(fd, DOWN.encode())
+            until(lambda: marked() != prev, 0.3)
+        rows.append(row_cells())
+    best = None
+    for c in range(4):
+        vals = [r[c] if c < len(r) else "" for r in rows]
+        k = len(set(vals))
+        if 2 <= k <= KINDS and (best is None or k < best[0]):
+            best = (k, c, vals)
+    if best:
+        first = {}
+        for i, v in enumerate(best[2]):
+            first.setdefault(v, i)
+        picks = sorted(first.values())
+        label = lambda i: f"row {i + 1} ({best[2][i][:24] or 'empty'!r})"
+    else:
+        picks = sorted({round(j * (len(rows) - 1) / (SPREAD - 1)) for j in range(SPREAD)})
+        label = lambda i: f"row {i + 1} of {n}"
+    return [([HOME, DOWN * i], label(i)) for i in picks if i >= NROWS]
 
 
 def status():
@@ -376,11 +458,18 @@ for k in SECTIONS:
         visit(k, tab)
         settle(4)
         sec, _, cur = where()
+        # a sub-tab v can't reach (the panel refusing it) hides every tab after it: walking
+        # the one it stays on instead would read it again under its own name and pass
+        if tab and cur != tab:
+            failed += 1
+            print(f"  FAIL  {sec} › {tab}\n          not reached with v: still on {cur!r} ({status()[:160]})", flush=True)
+            findings.append({"where": f"{sec} › {tab}", "found": [f"not reached with v: still on {cur!r}"]})
+            continue
         name = f"{sec} › {cur}" if cur else sec
         judge(name)
         base = keybar()
         seen = set()
-        for moves, row in ROW_MOVES:
+        for moves, row in ROW_MOVES + row_kinds():
             for m in moves:
                 key(m, 0.05)
             steady()

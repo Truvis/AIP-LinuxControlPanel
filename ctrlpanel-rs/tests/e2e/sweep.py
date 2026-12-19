@@ -65,7 +65,9 @@ POST = {"e2e-autostart.py": "rm -f /usr/local/bin/ctrlpanel",
         "e2e-fw-edit.sh": "if command -v ufw >/dev/null; then ufw --force disable >/dev/null; else systemctl stop firewalld; fi"}
 TIMEOUT = 1800
 # suites that need longer: popup_audit.py walks every section, sub-tab and popup
-TIMEOUTS = {"popup_audit.py": 5400, "popup_audit_user.py": 5400}
+# a row of each kind (popup_audit.py) makes a walk about 1.2 to 1.5 times as long; as nobody, with
+# three distributions at once on four cores, past 90 minutes
+TIMEOUTS = {"popup_audit.py": 10800, "popup_audit_user.py": 10800}
 COUNTS = [re.compile(r"(\d+) passed, (\d+) failed"), re.compile(r"passed (\d+), failed (\d+)")]
 
 
@@ -206,6 +208,9 @@ def run_distro(name, binary, out, results, lock):
             text, rc = r.stdout + r.stderr, r.returncode
         except subprocess.TimeoutExpired as e:
             text, rc = (e.stdout or b"").decode(errors="replace") + "\nTIMEOUT", -1
+            # the time limit stops docker exec, not the transient unit in the container: the suite
+            # would run on, and the next run couldn't replace /work/ctrlpanel ("Text file busy")
+            sh(["docker", "exec", c, "pkill", "-f", f"/work/{suite}"], timeout=60)
         if suite in POST:
             sh(["docker", "exec", c, "sh", "-c", POST[suite]], timeout=300)
         with open(os.path.join(logs, suite + ".log"), "w") as f:

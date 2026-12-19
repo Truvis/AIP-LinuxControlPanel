@@ -47,6 +47,8 @@ pub struct Security {
     only_problems: bool,
     /// z: show the change history instead of the checks.
     history_mode: bool,
+    /// Why the history can't be read here (root only), shown in its place.
+    history_denied: Option<String>,
     /// The change records, newest first.
     history: Vec<Record>,
     /// The history table.
@@ -103,6 +105,7 @@ impl Security {
             picked: BTreeSet::new(),
             only_problems: false,
             history_mode: false,
+            history_denied: None,
             history: vec![],
             htable: TableView::default(),
             audited: None,
@@ -322,6 +325,10 @@ impl View for Security {
             return;
         }
         f.render_widget(Paragraph::new(self.summary_line()), top);
+        if let (true, Some(why)) = (self.history_mode, &self.history_denied) {
+            placeholder(f, body, "Change history", why, YELLOW);
+            return;
+        }
         if self.history_mode {
             self.htable.render(
                 f,
@@ -505,7 +512,7 @@ impl View for Security {
             return self.controls.hints();
         }
         if self.history_mode {
-            vec![("Enter", "roll back")]
+            if self.history_denied.is_some() { Vec::new() } else { vec![("Enter", "roll back")] }
         } else {
             vec![("f", "fix"), ("space", "select"), ("a", "select low-risk"), ("F", "fix selected"), ("u", "undo last")]
         }
@@ -583,10 +590,10 @@ impl View for Security {
             self.history_mode = false;
             return Act::None;
         }
-        if let Err(e) = sh.engine().history_access() {
-            return Act::info(e);
-        }
-        self.history = sh.engine().history();
+        // without root the tab opens and says why it is empty: refusing to switch kept v (next
+        // sub-tab) on Checks, with Certificates and Controls behind it out of reach
+        self.history_denied = sh.engine().history_access().err();
+        self.history = if self.history_denied.is_some() { Vec::new() } else { sh.engine().history() };
         self.rebuild_history();
         // a selection kept from an earlier visit would point at an older change once new ones
         // are on top

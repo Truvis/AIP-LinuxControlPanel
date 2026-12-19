@@ -312,9 +312,19 @@ Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 `popup_audit.py` reads every screen and popup as the panel shows it, in `--dry-run`, as root with
 pyte. It visits each section and each sub-tab, and on each one presses Enter and `i` on the first
 two rows, on a row a page down and on the last row. It reads each row once, so on a short table
-the page-down and last rows are skipped where they are rows already read. A form or a plan is
-closed with Esc, never confirmed. Settings' rows are left alone, because Enter there saves a
-preference at once.
+the page-down and last rows are skipped where they are rows already read. A sub-tab it can't
+reach with `v` fails: walking the one the panel stayed on instead would read that one again.
+
+It then does the same on one row of each kind. It steps down the table (at most `AUDIT_SCAN`
+rows, 400) and cuts each row at the header's column starts. Of the first four columns, it takes
+the one with the fewest values (at least two, at most `AUDIT_KINDS`, 12), and opens the first row
+of each value. At boot's masked unit, a login script off or on for every user, a cron job and a
+periodic script, a third-party catalog entry: each opens other popups than the rows above it.
+Where no column has so few values (names, PIDs), it opens 8 rows spread through the table
+instead. `AUDIT_KINDS=0` walks as before.
+
+A form or a plan is closed with Esc, never confirmed. Settings' rows are left alone, because Enter
+there saves a preference at once.
 
 Then it presses each of the view's own keys on its first row, and again on its last row where a
 table has another row there (a stopped service, a disabled source, a package not installed: a
@@ -421,7 +431,10 @@ wrong, both fixed:
 `popup_audit_user.py` runs the same walk with the panel as uid 65534 (`popup_audit.py
 --as-nobody`): read-only, the way someone without sudo uses it. The walker stays root and starts
 the panel through setpriv, with a HOME of its own. It never accepts the offer to restart as root:
-Esc keeps the panel read-only. `sweep.py` runs it only when `SUITES` names it.
+Esc keeps the panel read-only. `sweep.py` runs it only when `SUITES` names it. Where
+`/var/lib/ctrlpanel` is missing (a fresh container), it first makes it root's alone (0700), as
+it is once root has applied any change: without it the change history reads as empty to anyone,
+and the walk never meets the refusal a person without sudo gets there.
 
 ```bash
 EXTRA_CA=/path/to/proxy-ca.crt SUITES=popup_audit_user.py python3 tests/e2e/sweep.py BINARY OUTDIR deb12 fed44
@@ -507,6 +520,39 @@ None failed. Fixed on the way:
   showed 6 of Startup's 13 keys and never help or quit. Only its first row keeps room for the
   selected row's name now. It takes three rows where the terminal has 30, and ends with "?  more
   keys" where the keys still don't fit.
+
+### One row of each kind
+
+With the row-of-each-kind walk on main as of #119. The walks as root used main's binary (this
+branch changes the panel only where a person without sudo looks, and in the catalog's notes);
+the walks as nobody used this branch's. Root's counts in brackets are the walk before this one:
+
+| Distribution | As root | As nobody |
+|---|---|---|
+| Debian 12 | 945 (824) | 907 |
+| Fedora 44 | 976 (845) | 933 |
+| Arch | 939 (814) | 888 |
+
+None failed. The earlier counts as nobody aren't compared: where the panel's state directory was
+root's alone, those walks never got past Security › Change history (the first item below).
+Fixed on the way:
+- **Security › Change history as nobody**: the panel refused the tab ("readable by root only")
+  and stayed on Checks, so `v` never reached Certificates, Controls or the tool sub-sections after
+  it, and the walk read Checks again in their place. The tab now opens with the reason where the
+  table would be. The walk now fails a sub-tab `v` can't reach, and starts from root's state
+  directory; with main's binary it fails 8 (Change history and every tab after it).
+- **The repository catalog on Fedora** (rows of a kind not opened before): the notes for Node.js,
+  nginx and Kubernetes spoke of apt pinning and `apt-mark hold`. Those clauses are now marked
+  `apt:` and show on Debian and Ubuntu only, as `rpm:` ones show on the RHEL family only.
+- **Packages › Flatpak as nobody** (Fedora 44): Enter on a remote's refusal opened a popup for a
+  hidden "error" row behind the reason. The table is empty there now.
+- **sweep.py**: the two audit suites get 3 hours. A suite that runs out of time is now stopped
+  in the container too: it went on running, and the next run's copy of it failed with "Text file
+  busy".
+
+The rest of the review list was benign: a test script's name in Disk usage, ComplianceAsCode rule
+IDs (`dnf-automatic_apply_updates`) in a check's references on Debian and Arch, and sysctl rows
+picked by their value column.
 
 ## Apps › Activity against real servers
 
