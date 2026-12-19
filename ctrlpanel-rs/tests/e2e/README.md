@@ -426,6 +426,21 @@ wrong, both fixed:
   linking it, so timedatectl names no zone. The panel now reads the zone from the file's TZif
   footer (UTC0 is UTC).
 
+### How fast each sub-tab shows
+
+`tab_latency.py` times every sub-tab switch (`v`) in every section, from the key to the sidebar
+marking the new tab, and fails one over `TAB_LIMIT` seconds (0.5). A command the panel runs on
+its UI thread when a tab opens shows up here, and in use as keys that land late: the popup
+audit's `v` went past Packages › Installed on Ubuntu 22.04, because opening it ran `apt-mark
+showhold` there (a second, where apt keeps no cache). The holds now load in the background.
+
+```bash
+python3 tests/e2e/tab_latency.py /work/ctrlpanel     # in a sweep container, with pyte on PYTHONPATH
+```
+
+On Ubuntu 22.04, 83 switches: main as of #121 took 1.07 s for Installed (the rest at most
+0.07 s); with the fix the slowest is 0.07 s.
+
 ### As a person without sudo
 
 `popup_audit_user.py` runs the same walk with the panel as uid 65534 (`popup_audit.py
