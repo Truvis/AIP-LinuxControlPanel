@@ -353,7 +353,7 @@ impl Startup {
         }
         if let Some(name) = key.strip_prefix("unit:") {
             let mut lines = vec![heading("State")];
-            lines.extend(crate::views::kv_lines(&systemd::show(name)));
+            lines.extend(crate::views::unit_state(name));
             lines.push(Line::from(""));
             lines.push(heading("Unit file and drop-ins"));
             lines.extend(crate::views::plain(&systemd::cat(name), FG));
