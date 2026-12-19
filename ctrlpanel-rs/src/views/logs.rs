@@ -59,6 +59,9 @@ pub struct Logs {
     journal: crate::views::journal::Journal,
     /// The crashes, or why they can't be listed.
     crashes: Option<Result<Vec<crate::sys::diag::Crash>, String>>,
+    /// Reads them in the background: coredumpctl searches the journal, which grows with the
+    /// system, and on the UI thread the tab waited for it.
+    crash_loader: Loader<Result<Vec<crate::sys::diag::Crash>, String>>,
     /// Reads what forwards logs, in the background.
     fwd_loader: Loader<logfwd::State>,
     /// What forwards logs.
@@ -431,6 +434,13 @@ impl View for Logs {
     /// Take in a finished report (and start counting sources when that tab is shown).
     fn poll(&mut self, sh: &Shared) {
         self.journal.poll();
+        if let Some(r) = self.crash_loader.poll() {
+            if let Ok(v) = &r {
+                let rows = v.iter().map(|c| TRow::new(c.pid.clone(), vec![c.time.clone(), c.exe.clone(), c.pid.clone(), c.uid.clone(), c.signal.clone(), c.corefile.clone(), c.size.clone()]).color(4, RED).color(5, if c.corefile == "present" { FG } else { DIM })).collect();
+                self.table.set_rows(rows);
+            }
+            self.crashes = Some(r);
+        }
         if let Some(r) = self.loader.poll() {
             self.report = Some(r);
             if self.sub == SOURCES {
@@ -612,11 +622,9 @@ impl View for Logs {
         self.sub = i;
         if i == CRASHES {
             self.table = TableView::default();
-            self.crashes = Some(crate::sys::diag::coredumps());
-            if let Some(Ok(v)) = &self.crashes {
-                let rows = v.iter().map(|c| TRow::new(c.pid.clone(), vec![c.time.clone(), c.exe.clone(), c.pid.clone(), c.uid.clone(), c.signal.clone(), c.corefile.clone(), c.size.clone()]).color(4, RED).color(5, if c.corefile == "present" { FG } else { DIM })).collect();
-                self.table.set_rows(rows);
-            }
+            // "reading coredumpctl…" until it answers
+            self.crashes = None;
+            self.crash_loader.start(crate::sys::diag::coredumps);
             return Act::None;
         }
         if i == JOURNAL {
