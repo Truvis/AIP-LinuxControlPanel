@@ -23,6 +23,21 @@ use crate::util::fmt_bytes;
 type Snapshot = (Vec<Mount>, Result<Vec<Device>, String>, Vec<Entry>);
 
 /// The sub-views, cycled with v.
+/// A tab's own state, read on a loader's thread: reading it asks systemctl, the journal or LVM's
+/// tools, a round trip each, and on the UI thread every key typed meanwhile waited.
+enum Part {
+    Vols((Vec<crate::sys::volumes::Vg>, Vec<crate::sys::volumes::Lv>, Vec<crate::sys::volumes::Swap>, Vec<crate::sys::volumes::Pv>)),
+    Autofs(crate::sys::autofs::State),
+    Raid(crate::sys::mdraid::State),
+    Btr(crate::sys::btrfs::State),
+    Bak(crate::sys::backups::State),
+    Nd(crate::sys::netdisk::State),
+    Shares(crate::sys::shares::State),
+}
+
+/// The tabs whose state [`Part`] reads.
+const PART_TABS: [usize; 7] = [VOLUMES, AUTOMOUNT, RAID, BTRFS, BACKUPS, NETDISKS, SHARES];
+
 const SUBS: [&str; 13] = ["Mounts", "Block devices", "Disk usage", "fstab", "Volumes and swap", "Disks", "Disk health", "Automount", "RAID", "Btrfs", "Backups", "Network disks", "Shares"];
 /// LVM and swap.
 const VOLUMES: usize = 4;
@@ -98,12 +113,17 @@ pub struct Storage {
     /// RAID and Btrfs are read again every few seconds until then (seconds since 1970): a
     /// change was just made, and what it started may show a moment later.
     watch_until: u64,
+    /// Reads the open tab's state ([`Part`]) in the background.
+    part: Loader<Part>,
+    /// The tabs whose state has arrived once (a bit each): until then the tab says it is reading
+    /// rather than show an empty state as if there were nothing.
+    loaded: u32,
 }
 
 impl Default for Storage {
     /// Start on Mounts, with the disk usage browser at /.
     fn default() -> Self {
-        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), share_check: Loader::default(), checked_at: None, scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), health: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), shares: Default::default(), watch_until: 0 }
+        Storage { sub: 0, table: TableView::default(), loader: Loader::default(), share_check: Loader::default(), checked_at: None, scan: Loader::default(), mounts: vec![], devices: Ok(vec![]), dir: "/".into(), entries: vec![], fstab: vec![], vols: Default::default(), disks: Default::default(), health: Default::default(), perm: None, autofs: Default::default(), af_point: None, raid: Default::default(), raid_for: None, btr: Default::default(), btr_for: None, bak: Default::default(), nd: Default::default(), nd_found: Default::default(), shares: Default::default(), watch_until: 0, part: Loader::default(), loaded: 0 }
     }
 }
 
@@ -614,35 +634,27 @@ impl Storage {
         if self.sub == HEALTH {
             self.health.activate();
         }
-        if self.sub == VOLUMES {
-            self.vols = crate::sys::volumes::read();
-            self.rebuild();
+        self.read_part(self.sub, sh.distro.family);
+    }
+
+    /// Read tab `tab`'s own state on a loader's thread ([`Part`]); nothing for the other tabs.
+    /// A tab switched away from drops the read still on its way.
+    fn read_part(&mut self, tab: usize, family: crate::distro::Family) {
+        if !PART_TABS.contains(&tab) {
+            return;
         }
-        if self.sub == AUTOMOUNT {
-            self.autofs = crate::sys::autofs::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == RAID {
-            self.raid = crate::sys::mdraid::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == BTRFS {
-            self.btr = crate::sys::btrfs::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == BACKUPS {
-            self.bak = crate::sys::backups::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == NETDISKS {
-            self.nd = crate::sys::netdisk::read(&Ctx::system(sh.distro.family));
-            self.rebuild();
-        }
-        if self.sub == SHARES {
-            self.shares = crate::sys::shares::read(&Ctx::system(sh.distro.family));
-            self.check_shares();
-            self.rebuild();
-        }
+        self.part.start(move || {
+            let ctx = Ctx::system(family);
+            match tab {
+                VOLUMES => Part::Vols(crate::sys::volumes::read()),
+                AUTOMOUNT => Part::Autofs(crate::sys::autofs::read(&ctx)),
+                RAID => Part::Raid(crate::sys::mdraid::read(&ctx)),
+                BTRFS => Part::Btr(crate::sys::btrfs::read(&ctx)),
+                BACKUPS => Part::Bak(crate::sys::backups::read(&ctx)),
+                NETDISKS => Part::Nd(crate::sys::netdisk::read(&ctx)),
+                _ => Part::Shares(crate::sys::shares::read(&ctx)),
+            }
+        });
     }
 
     /// Check, in the background, whether each mounted share answers ([`crate::sys::shares::check_mounts`]).
@@ -1051,19 +1063,50 @@ impl View for Storage {
         // a backup can run for hours and a read of the jobs asks the journal (tens of ms on
         // this thread): every 10 seconds once the change's first seconds have passed
         let every = if self.sub == BACKUPS && now >= self.watch_until { 10 } else { 3 };
-        if (busy || now < self.watch_until) && now.is_multiple_of(every) {
-            let ctx = Ctx::system(sh.distro.family);
-            match self.sub {
-                RAID => self.raid = crate::sys::mdraid::read(&ctx),
-                BTRFS => self.btr = crate::sys::btrfs::read(&ctx),
-                _ => self.bak = crate::sys::backups::read(&ctx),
-            }
-            self.rebuild();
+        if (busy || now < self.watch_until) && now.is_multiple_of(every) && !self.part.busy() {
+            self.read_part(self.sub, sh.distro.family);
         }
     }
 
     fn poll(&mut self, _sh: &Shared) {
         self.disks.poll();
+        if let Some(p) = self.part.poll() {
+            let tab = match p {
+                Part::Vols(v) => {
+                    self.vols = v;
+                    VOLUMES
+                }
+                Part::Autofs(a) => {
+                    self.autofs = a;
+                    AUTOMOUNT
+                }
+                Part::Raid(r) => {
+                    self.raid = r;
+                    RAID
+                }
+                Part::Btr(b) => {
+                    self.btr = b;
+                    BTRFS
+                }
+                Part::Bak(b) => {
+                    self.bak = b;
+                    BACKUPS
+                }
+                Part::Nd(n) => {
+                    self.nd = n;
+                    NETDISKS
+                }
+                Part::Shares(st) => {
+                    self.shares = st;
+                    self.check_shares();
+                    SHARES
+                }
+            };
+            self.loaded |= 1 << tab;
+            if self.sub == tab {
+                self.rebuild();
+            }
+        }
         self.health.poll();
         if let Some((m, d, e)) = self.loader.poll() {
             self.mounts = m;
@@ -1084,6 +1127,10 @@ impl View for Storage {
     /// The sub-view tabs and the current table.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
         let body = area;
+        if PART_TABS.contains(&self.sub) && self.loaded & (1 << self.sub) == 0 {
+            placeholder(f, body, SUBS[self.sub], &format!("reading {} {}", SUBS[self.sub].to_lowercase(), spinner()), MUTED);
+            return;
+        }
         if self.sub == DISKS {
             self.disks.draw(f, body);
             return;
@@ -1431,28 +1478,7 @@ impl View for Storage {
     fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
         self.sub = i;
         self.table = TableView::default();
-        if i == VOLUMES {
-            self.vols = crate::sys::volumes::read();
-        }
-        if i == AUTOMOUNT {
-            self.autofs = crate::sys::autofs::read(&Ctx::system(_sh.distro.family));
-        }
-        if i == RAID {
-            self.raid = crate::sys::mdraid::read(&Ctx::system(_sh.distro.family));
-        }
-        if i == BTRFS {
-            self.btr = crate::sys::btrfs::read(&Ctx::system(_sh.distro.family));
-        }
-        if i == BACKUPS {
-            self.bak = crate::sys::backups::read(&Ctx::system(_sh.distro.family));
-        }
-        if i == NETDISKS {
-            self.nd = crate::sys::netdisk::read(&Ctx::system(_sh.distro.family));
-        }
-        if i == SHARES {
-            self.shares = crate::sys::shares::read(&Ctx::system(_sh.distro.family));
-            self.check_shares();
-        }
+        self.read_part(i, _sh.distro.family);
         if i == DISKS {
             self.disks.activate();
             return Act::None;
