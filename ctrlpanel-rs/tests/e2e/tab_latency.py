@@ -3,29 +3,41 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-"""How long each sub-tab takes to show: in every section, v from one sub-tab to the next, timed
-from the key to the sidebar marking the new one. A command run on the UI thread when a tab
-opens shows here as a slow switch, and in use as keys that land late (Packages > Installed ran
-apt-mark on it: a second where apt keeps no cache). Fails when a switch takes over LIMIT
-seconds (env TAB_LIMIT, 0.5). The panel runs --dry-run as the calling user.
+"""How long the panel takes to show what a key asks for: each section, opened the first time and
+again, and each sub-tab (v), timed from the key to the sidebar selecting it. A command the panel
+runs on its UI thread when a view opens shows here as a slow switch, and in use as keys that land
+late (Packages > Installed ran apt-mark on it: a second where apt keeps no cache). Fails when
+one takes over LIMIT seconds (env TAB_LIMIT, 0.5). The panel runs --dry-run; with --as-nobody
+as uid 65534 (tab_latency_user.py), the walker staying root.
 
-  python3 tab_latency.py [path to ctrlpanel] [rounds]
+  python3 tab_latency.py [path to ctrlpanel] [--as-nobody]
 """
 import fcntl, os, pty, re, select, struct, sys, termios, time
 
 import pyte
 
-CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
-ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+AS_NOBODY = "--as-nobody" in sys.argv
+ARGS = [a for a in sys.argv[1:] if a != "--as-nobody"]
+CP = ARGS[0] if ARGS else "/work/ctrlpanel"
 LIMIT = float(os.environ.get("TAB_LIMIT", "0.5"))
-os.environ.update(TERM="xterm-256color", LANG="C.UTF-8")
+# Dashboard last: the panel opens on it, and a key that changes nothing would be timed out
+SECTIONS = "234567890-=+*!,1"
+ROWS, COLS = 46, 180
+# the theme whose sidebar background where() knows
+os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
+HOME = "/tmp/tab-latency-home"
+if AS_NOBODY:
+    os.makedirs(HOME, exist_ok=True)
+    os.chmod(HOME, 0o1777)
 pid, fd = pty.fork()
 if pid == 0:
+    if AS_NOBODY:
+        os.environ["HOME"] = HOME
+        os.execvp("setpriv", ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", CP, "--dry-run"])
     os.execv(CP, [CP, "--dry-run"])
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
-screen = pyte.Screen(200, 50)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+screen = pyte.Screen(COLS, ROWS)
 stream = pyte.ByteStream(screen)
-NAME = r"([A-Za-z0-9 &'/.()-]+?)\s*│"
 
 
 def pump(t):
@@ -38,42 +50,67 @@ def pump(t):
                 return
 
 
-def marked():
-    """The sub-tab the sidebar marks (▸)."""
-    for l in screen.display:
-        m = re.search(r"[├└] ▸ " + NAME, l)
-        if m:
-            return m.group(1).strip()
-    return None
+def where():
+    """The selected section's name and its current sub-tab, as popup_audit.py reads them: the
+    section by the sidebar's selection background, the sub-tab by its ▸."""
+    side = []
+    for y in range(4, ROWS - 8):
+        t = screen.display[y][:22]
+        if t.startswith("│") and t.strip("│ "):
+            side.append((t.strip("│ ").rstrip(), screen.buffer[y][3].bg not in ("default", "1a1b26")))
+    for i, (t, sel) in enumerate(side):
+        if sel and not t.startswith(("├", "└")):
+            sec = re.split(r"\s{2,}", t[2:].strip() if len(t) > 2 and t[1] == " " else t)[0]
+            cur, n = "", 0
+            for s, _ in side[i + 1:]:
+                if not s.startswith(("├", "└")):
+                    break
+                n += 1
+                if s[1:].strip().startswith("▸"):
+                    cur = s[1:].strip()[1:].strip()
+            return sec, cur, n
+    return "", "", 0
 
 
-def tabs():
-    return [m.group(1).strip() for l in screen.display for m in [re.search(r"[├└] (?:▸ )?" + NAME, l)] if m]
+def timed(keys, changed):
+    """Send keys; seconds until changed(before, now) holds (15 at most), and where() then."""
+    before, t0 = where(), time.time()
+    os.write(fd, keys)
+    while time.time() - t0 < 15:
+        pump(0.01)
+        now = where()
+        if now[0] and changed(before, now):
+            break
+    return round(time.time() - t0, 2), where()
 
 
 pump(8)
 rows = []
-for sec in "1234567890-=+*!,":
-    os.write(fd, sec.encode())
-    pump(3)
-    n = len(tabs())
-    if n < 2:
-        continue
-    for _ in range(ROUNDS * n):
-        before, t0 = marked(), time.time()
-        os.write(fd, b"v")
-        while time.time() - t0 < 15:
-            pump(0.01)
-            if marked() not in (None, before):
-                break
-        rows.append((round(time.time() - t0, 2), sec, marked() or f"(after {before})"))
-        # the tab's own loading, in the background, before the next switch
-        pump(1.0)
+for visit in ("first", "again"):
+    for k in SECTIONS:
+        t, (sec, cur, n) = timed(k.encode(), lambda b, a: a[0] != b[0] or a[1] != b[1])
+        if not sec:
+            continue
+        rows.append((t, f"{sec} ({visit} visit)"))
+        # the view's own loading, in the background, before the next key
+        pump(1.5)
+        if visit == "again":
+            continue
+        # its sub-tabs once the sidebar has drawn them (the frame that selects the section
+        # may not list them yet)
+        n = where()[2]
+        for _ in range(n):
+            t, (_, tab, _) = timed(b"v", lambda b, a: a[1] != b[1])
+            rows.append((t, f"{sec} › {tab or '?'}"))
+            pump(1.0)
 os.write(fd, b"q")
 pump(1)
 rows.sort(reverse=True)
 slow = [r for r in rows if r[0] > LIMIT]
-for t, sec, name in slow:
-    print(f"  FAIL  section {sec}, {name}: {t} s")
-print(f"tab_latency: {len(rows)} switches, slowest {rows[0][0] if rows else 0} s ({rows[0][2] if rows else '-'}), {len(slow)} over {LIMIT} s")
+for t, what in slow:
+    print(f"  FAIL  {what}: {t} s")
+who = " as nobody" if AS_NOBODY else ""
+print("slowest: " + "; ".join(f"{w} {t} s" for t, w in rows[:5]))
+# in the form sweep.py counts
+print(f"tab_latency{who}: {len(rows) - len(slow)} passed, {len(slow)} failed (switches over {LIMIT} s)")
 sys.exit(1 if slow or not rows else 0)
