@@ -488,9 +488,15 @@ on Fedora 41. Every Services tab ran `systemctl is-system-running` on the UI thr
 round trip, 30 ms on a quiet system); it now runs on the loader's thread before the unit list.
 Tracing the panel's threads over a whole walk (`strace -f`, which thread starts each process)
 found one more command there: Logs › Crashes ran `coredumpctl`, which searches the journal, and
-now loads in the background. The UI thread still starts 9 processes in a walk, all small:
+now loads in the background. That left 9 processes on the UI thread in a walk, all small:
 Storage's `systemctl` and `journalctl -n 1` queries for Automount, RAID, Backups and Shares,
-and `uname -m` for the catalog. The other 264 run on loaders' threads.
+and `uname -m` for the catalog. Storage now reads each tab's state (Volumes, Automount, RAID,
+Btrfs, Backups, Network disks, Shares) on a loader's thread too, and says it is reading until it
+arrives: traced on Debian 13, one process is left on the UI thread in a whole walk
+(`dpkg --print-architecture`, for the catalog), 283 on loaders' threads. The panel tests that
+drive those tabs pass as before (`backups_ui.py` 11 in a Debian 13 container; in the Debian 12
+guest RAID 47 and 14, Btrfs 35 and 17, network disks 42, 7 and 20, shares 52, 11, 26 and 9,
+disks 130 and 18), and the Storage walk 120 screens.
 
 Then on all 15, as root and as nobody: 115 views each, none over 0.5 s. The slowest anywhere was
 0.42 s (Security › Checks as nobody on AlmaLinux 10), then Storage › Backups (0.39 s, Ubuntu
