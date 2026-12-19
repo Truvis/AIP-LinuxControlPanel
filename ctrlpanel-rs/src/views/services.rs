@@ -77,15 +77,13 @@ impl Services {
     /// Load the current sub-view in the background, or say why systemd can't be asked.
     fn load(&mut self) {
         self.err = None;
-        if let Err(e) = systemd::available() {
-            self.err = Some(e);
-            return;
-        }
         let kind = if self.sub == 2 { "socket" } else { "service" };
+        // whether systemd answers is asked on the loader's thread too: a D-Bus round trip, up to
+        // half a second on a busy system, and on the UI thread every tab switch waited for it
         if self.sub == 1 {
-            self.timers.start(systemd::timers);
+            self.timers.start(|| systemd::available().and_then(|()| systemd::timers()));
         } else {
-            self.units.start(move || systemd::units(kind));
+            self.units.start(move || systemd::available().and_then(|()| systemd::units(kind)));
         }
     }
 
