@@ -155,6 +155,41 @@ on each tool's own systems when written (the five network tools' `e2e-net.sh`, `
 servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its directory, the apps labs,
 `e2e-repos.sh`'s third-party mirrors).
 
+### Results (2026-12-19)
+
+`sweep.py` on main as of #124, every suite but the two popup audits (they ran on all 15 just
+before, under "What every screen says"), the latency check included: 415 suites, 24646 checks,
+none failed once the fix below was in. The command-line matrix counts as two suites (root and
+nobody); AlmaLinux and Rocky 8 now run the pyte suites through python3.12.
+
+| Distribution | Suites | Checks passed | Skipped |
+|---|---|---|---|
+| Debian 12 | 27 | 1679 | |
+| Debian 13 | 27 | 1680 | |
+| Ubuntu 22.04 | 27 | 1679 | |
+| Ubuntu 24.04 | 27 | 1680 | |
+| Ubuntu 26.04 | 27 | 1681 | |
+| Fedora 41 | 29 | 1660 | |
+| Fedora 44 | 29 | 1660 | |
+| AlmaLinux 8 | 28 | 1617 | e2e-backups.sh (restic isn't packaged here) |
+| AlmaLinux 9 | 28 | 1616 | e2e-backups.sh (restic isn't packaged here) |
+| AlmaLinux 10 | 28 | 1617 | e2e-backups.sh (restic isn't packaged here) |
+| Rocky 8 | 28 | 1617 | e2e-backups.sh (restic isn't packaged here) |
+| CentOS Stream 9 | 28 | 1606 | e2e-backups.sh (restic isn't packaged here) |
+| CentOS Stream 10 | 28 | 1607 | e2e-backups.sh (restic isn't packaged here) |
+| Amazon Linux 2023 | 28 | 1615 | e2e-backups.sh (restic isn't packaged here) |
+| Arch | 26 | 1632 | e2e-autofs.sh (autofs is only in the AUR) |
+
+Fixed on the way:
+- **`upd-pending-security` on AlmaLinux 8, 9 and 10** (`e2e-rpm.sh`): after its fix installed the
+  security update, the check still didn't pass, though nothing security-related was left. With
+  updates waiting and no advisory for any of them, it said no repository here publishes
+  advisories ("CentOS Stream ships none") and warned: it asked dnf only for the advisories of the
+  waiting updates, and a bugfix the distribution issued none for (AlmaLinux's tzdata) was enough,
+  while the metadata held 817. It now asks for every advisory (`updateinfo list --all`). Reproduced
+  on AlmaLinux 8 by downgrading tzdata: warn before, pass now; CentOS Stream 9, whose metadata has
+  none, still warns. `e2e-rpm.sh` again on the three, in fresh containers: 21 of 21 each.
+
 ### Results (2026-12-14)
 
 `compat.sh --fuzz`: the 19 images in its list, each 300 of 300 command-line cases as root and as

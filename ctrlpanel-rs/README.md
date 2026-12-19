@@ -2019,7 +2019,8 @@ interfaces come from sysfs and getifaddrs.
   module and clock checks N/A (the container is found from `container=`, /run/host and PID 1's
   environment, since systemd-detect-virt isn't there), the dashboard says the platform is
   unknown rather than bare metal, and `startup target` says it can't tell instead of printing
-  nothing.
+  nothing. Services says systemd isn't running there, and a unit's popup reads its file and
+  drop-ins from systemd's unit directories instead of showing systemctl's refusal.
 - `tests/e2e/e2e-deploy.sh`: deployment, in all seven systems (58 to 65 checks each). install.sh
   installs, reinstalls, upgrades from 0.4.1 and downgrades to it, refuses a binary that doesn't
   match SHA256SUMS and a non-root system install, installs `--user` as nobody, under `--prefix`

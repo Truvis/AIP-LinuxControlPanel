@@ -930,14 +930,19 @@ fn pending_security_without_advisories() {
     let pending = "\nbash.x86_64                5.1.8-10.el9          baseos\nkernel.x86_64             5.14.0-650.el9        baseos\nObsoleting Packages\ngrub2-tools.x86_64        1:2.06-120.el9        baseos\n";
     let run = |cmds: &[(&str, i32, &str)]| evaluate(&Ctx::fake(root.clone(), Family::Rhel, cmds), &check);
     // CentOS Stream: two updates, no advisories at all
-    let f = run(&[("dnf -C -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list", 0, ""), ("dnf -C -q check-update", 100, pending)]);
+    let f = run(&[("dnf -C -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list --all", 0, ""), ("dnf -C -q check-update", 100, pending)]);
     assert_eq!(f.status, Status::Warn, "{f:?}");
     assert!(f.detail.contains("2 update(s) waiting") && f.detail.contains("CentOS Stream"), "{}", f.detail);
     // AlmaLinux: advisories exist, none of them security
-    let f = run(&[("dnf -C -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list", 0, "ALBA-2026:1234 bugfix bash-5.1.8-10.el9.x86_64\n"), ("dnf -C -q check-update", 100, pending)]);
+    let f = run(&[("dnf -C -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list --all", 0, "ALBA-2026:1234 bugfix bash-5.1.8-10.el9.x86_64\n"), ("dnf -C -q check-update", 100, pending)]);
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    // AlmaLinux 8 after the security fix: a tzdata update waiting with no advisory of its own,
+    // while the metadata holds hundreds (the earlier advisories, applied): not "none published"
+    let tz = "\ntzdata.noarch               2026a-1.el8           baseos\n";
+    let f = run(&[("dnf -C -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list --all", 0, "ALSA-2026:114262 Moderate/Sec. expat-2.5.0-12.el8_10.x86_64\n"), ("dnf -C -q check-update", 100, tz)]);
     assert_eq!(f.status, Status::Pass, "{f:?}");
     // nothing waiting
-    let f = run(&[("dnf -C -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list", 0, ""), ("dnf -C -q check-update", 0, "")]);
+    let f = run(&[("dnf -C -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list --all", 0, ""), ("dnf -C -q check-update", 0, "")]);
     assert_eq!(f.status, Status::Pass, "{f:?}");
     // read from dnf's cache, and said so
     assert!(f.detail.contains("cached metadata"), "{}", f.detail);
@@ -949,7 +954,7 @@ fn pending_security_without_advisories() {
     ]);
     assert_eq!(f.status, Status::Fail, "{f:?}");
     assert!(f.detail.contains("1 security advisory") && !f.detail.contains("cached"), "{}", f.detail);
-    let f = run(&[("dnf -C -q updateinfo list --security", 1, nocache), ("dnf -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list", 1, nocache), ("dnf -q updateinfo list", 0, ""), ("dnf -C -q check-update", 1, nocache), ("dnf -q check-update", 0, "")]);
+    let f = run(&[("dnf -C -q updateinfo list --security", 1, nocache), ("dnf -q updateinfo list --security", 0, ""), ("dnf -C -q updateinfo list --all", 1, nocache), ("dnf -q updateinfo list --all", 0, ""), ("dnf -C -q check-update", 1, nocache), ("dnf -q check-update", 0, "")]);
     assert_eq!((f.status, f.detail.as_str()), (Status::Pass, "no pending security advisories"), "{f:?}");
     let _ = std::fs::remove_dir_all(&root.0);
 }
