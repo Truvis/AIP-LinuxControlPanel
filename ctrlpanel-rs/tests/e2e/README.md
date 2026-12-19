@@ -441,8 +441,19 @@ nobody, from root's state directory as `popup_audit_user.py` does. The sweep run
 python3 tests/e2e/tab_latency.py /work/ctrlpanel     # in a sweep container, with pyte on PYTHONPATH
 ```
 
-On Ubuntu 22.04: main as of #121 took 1.07 to 1.29 s for Installed; with the fix, 112 views as
-root and 115 as nobody, the slowest 0.36 s (Kernel › sysctl).
+On Ubuntu 22.04, main as of #121 took 1.07 to 1.29 s for Installed. The first run on all 15
+sweep distributions (main as of #122) found one more over the limit: Services › Sockets, 0.54 s
+on Fedora 41. Every Services tab ran `systemctl is-system-running` on the UI thread (a D-Bus
+round trip, 30 ms on a quiet system); it now runs on the loader's thread before the unit list.
+Tracing the panel's threads over a whole walk (`strace -f`, which thread starts each process)
+found one more command there: Logs › Crashes ran `coredumpctl`, which searches the journal, and
+now loads in the background. The UI thread still starts 9 processes in a walk, all small:
+Storage's `systemctl` and `journalctl -n 1` queries for Automount, RAID, Backups and Shares,
+and `uname -m` for the catalog. The other 264 run on loaders' threads.
+
+Then on all 15, as root and as nobody: 115 views each, none over 0.5 s. The slowest anywhere was
+0.42 s (Security › Checks as nobody on AlmaLinux 10), then Storage › Backups (0.39 s, Ubuntu
+24.04) and Packages on its first visit (0.36 s, AlmaLinux 9), with four containers running.
 
 ### As a person without sudo
 
