@@ -455,6 +455,18 @@ Then on all 15, as root and as nobody: 115 views each, none over 0.5 s. The slow
 0.42 s (Security › Checks as nobody on AlmaLinux 10), then Storage › Backups (0.39 s, Ubuntu
 24.04) and Packages on its first visit (0.36 s, AlmaLinux 9), with four containers running.
 
+### Without systemd
+
+The walk also runs where no systemd is PID 1 (a container started without it, a chroot): here,
+in the development container, as root with `--dry-run`, main as of #123: 805 screens, none
+failed. Three screens showed systemctl's own refusal: Services said only "offline", and the
+popup of a unit (Startup › At boot, Scheduled) showed "System has not been booted with systemd
+as init system (PID 1). Can't operate." under the unit file, with its state empty. Services now
+says systemd isn't running here; the popup reads the unit file and its drop-ins from systemd's
+unit directories, in its order, and says the state has none to show. Booted, nothing changes
+(Debian 12, Services and Startup, 113 screens). Walked again without systemd: 92 screens, none
+failed, no systemctl refusal left.
+
 ### As a person without sudo
 
 `popup_audit_user.py` runs the same walk with the panel as uid 65534 (`popup_audit.py

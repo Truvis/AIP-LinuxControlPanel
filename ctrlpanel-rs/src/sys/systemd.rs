@@ -39,8 +39,13 @@ pub fn available() -> Result<(), String> {
         return Err("systemctl not found: this system doesn't use systemd".into());
     }
     let state = o.out.trim();
-    if state == "offline" || (o.out.trim().is_empty() && !o.ok()) {
-        return Err(o.reason());
+    // offline: systemctl is here but no systemd runs as PID 1 (a container started without
+    // it, a chroot, WSL 1); its one word alone told the reader nothing
+    if state == "offline" {
+        return Err("systemd isn't running here (systemctl is-system-running: offline), so there are no units to list: a container or chroot started without it".into());
+    }
+    if state.is_empty() && !o.ok() {
+        return Err(format!("systemd didn't answer: {}", o.reason()));
     }
     Ok(())
 }
@@ -200,10 +205,54 @@ pub fn show(unit: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The unit file and its drop-ins, as systemctl cat shows them (or the error).
+/// The unit file and its drop-ins, as systemctl cat shows them (or the error). Where systemctl
+/// can't reach systemd (none runs as PID 1: a container or chroot started without it), the same
+/// files read from disk.
 pub fn cat(unit: &str) -> Vec<String> {
     let o = run(&["systemctl", "cat", "--no-pager", unit]);
-    if o.ok() { o.out.lines().map(sanitize).collect() } else { vec![o.reason()] }
+    if o.ok() {
+        return o.out.lines().map(sanitize).collect();
+    }
+    let why = o.reason();
+    if unreachable(&why)
+        && let Some(v) = cat_from(&crate::fsys::Root::default(), unit)
+    {
+        return v;
+    }
+    vec![why]
+}
+
+/// Whether systemctl's answer says no systemd could be reached, rather than anything about the
+/// unit: not booted with systemd, or no bus to it.
+pub fn unreachable(why: &str) -> bool {
+    why.contains("has not been booted with systemd") || why.contains("Failed to connect to bus") || why.contains("Failed to connect to system scope bus")
+}
+
+/// Where systemd looks for unit files, first wins (systemd.unit(5), "Unit File Load Path").
+pub const UNIT_DIRS: [&str; 5] = ["/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"];
+
+/// The unit's file (an instance's template, getty@tty1.service's getty@.service) from the first
+/// directory that has it, then the .conf drop-ins of every directory, headed `# PATH` as
+/// systemctl cat heads them. None when no file is found.
+pub fn cat_from(root: &crate::fsys::Root, unit: &str) -> Option<Vec<String>> {
+    let template = unit.split_once('@').and_then(|(name, rest)| rest.rsplit_once('.').map(|(_, ext)| format!("{name}@.{ext}")));
+    let names: Vec<&str> = std::iter::once(unit).chain(template.as_deref()).collect();
+    let main = names.iter().find_map(|n| UNIT_DIRS.iter().map(|d| format!("{d}/{n}")).find(|p| root.read_string(p).is_some()))?;
+    let mut files = vec![main];
+    for n in &names {
+        for d in UNIT_DIRS {
+            let mut confs: Vec<String> = root.list(&format!("{d}/{n}.d")).into_iter().filter(|f| f.ends_with(".conf")).map(|f| format!("{d}/{n}.d/{f}")).collect();
+            confs.sort();
+            files.extend(confs);
+        }
+    }
+    let mut v = vec!["(systemd isn't running here: the files on disk)".to_string()];
+    for f in files {
+        v.push(String::new());
+        v.push(format!("# {f}"));
+        v.extend(root.read_string(&f).unwrap_or_default().lines().map(sanitize));
+    }
+    Some(v)
 }
 
 /// Exposure scores for all services from `systemd-analyze security` (systemd 240+).
@@ -621,5 +670,38 @@ mod tests {
     fn text_columns() {
         let (c, rest) = split_cols("ssh.service loaded active running OpenBSD Secure Shell server", 4).unwrap();
         assert_eq!((c[0], c[3], rest), ("ssh.service", "running", "OpenBSD Secure Shell server"));
+    }
+}
+
+#[cfg(test)]
+mod cat_from_tests {
+    use super::*;
+
+    /// With no systemd to ask: the unit's file from the first directory that has it (an
+    /// instance's template), then every directory's .conf drop-ins, each headed by its path.
+    #[test]
+    fn unit_files_from_disk() {
+        let dir = std::env::temp_dir().join(format!("cp-units-{}", std::process::id()));
+        let root = crate::fsys::Root(dir.clone());
+        let put = |p: &str, t: &str| root.write_atomic(p, t.as_bytes(), 0o644, None).unwrap();
+        put("/usr/lib/systemd/system/web.service", "[Service]\nExecStart=/usr/bin/web\n");
+        put("/etc/systemd/system/web.service", "[Service]\nExecStart=/opt/web\n");
+        put("/etc/systemd/system/web.service.d/limits.conf", "[Service]\nMemoryMax=1G\n");
+        put("/etc/systemd/system/web.service.d/notes.txt", "not a drop-in\n");
+        put("/usr/lib/systemd/system/getty@.service", "[Service]\nExecStart=-/sbin/agetty\n");
+        let web = cat_from(&root, "web.service").unwrap();
+        // /etc's file wins over /usr/lib's, and only .conf files count as drop-ins
+        assert!(web.contains(&"# /etc/systemd/system/web.service".to_string()), "{web:?}");
+        assert!(!web.iter().any(|l| l.contains("/usr/lib/systemd/system/web.service")), "{web:?}");
+        assert!(web.contains(&"# /etc/systemd/system/web.service.d/limits.conf".to_string()) && web.contains(&"MemoryMax=1G".to_string()), "{web:?}");
+        assert!(!web.iter().any(|l| l.contains("notes.txt")), "{web:?}");
+        assert!(web[0].contains("systemd isn't running here"), "{web:?}");
+        let getty = cat_from(&root, "getty@tty1.service").unwrap();
+        assert!(getty.contains(&"# /usr/lib/systemd/system/getty@.service".to_string()), "{getty:?}");
+        assert!(cat_from(&root, "none.service").is_none());
+        assert!(unreachable("System has not been booted with systemd as init system (PID 1). Can't operate."));
+        assert!(unreachable("Failed to connect to bus: No such file or directory"));
+        assert!(!unreachable("No files found for none.service."));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

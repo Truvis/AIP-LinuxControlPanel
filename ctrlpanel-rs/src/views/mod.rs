@@ -124,6 +124,16 @@ pub fn kv_lines(pairs: &[(String, String)]) -> Vec<Line<'static>> {
     pairs.iter().map(|(k, v)| kv(k, v.clone(), FG)).collect()
 }
 
+/// A unit's state as systemctl show gives it, or why there is none: with no systemd reached
+/// (a container or chroot started without it) systemctl shows nothing at all.
+pub fn unit_state(unit: &str) -> Vec<Line<'static>> {
+    let st = crate::sys::systemd::show(unit);
+    if st.is_empty() {
+        return vec![Line::from(Span::styled("  none to show: systemctl didn't answer (no systemd running here, or no bus to it)", fg(MUTED)))];
+    }
+    kv_lines(&st)
+}
+
 /// Lines of one color, for text panes and dialogs.
 pub fn plain(lines: &[String], color: ratatui::style::Color) -> Vec<Line<'static>> {
     lines.iter().map(|l| Line::from(Span::styled(l.clone(), fg(color)))).collect()

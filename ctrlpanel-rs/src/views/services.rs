@@ -297,7 +297,7 @@ impl View for Services {
             KeyCode::Enter => {
                 let Some(u) = self.selected_unit() else { return Act::None };
                 let mut lines = vec![heading("State")];
-                lines.extend(crate::views::kv_lines(&systemd::show(&u)));
+                lines.extend(crate::views::unit_state(&u));
                 if u.ends_with(".service") {
                     lines.push(Line::from(""));
                     lines.push(heading("Sandboxing (systemd-analyze security, worst items first)"));
