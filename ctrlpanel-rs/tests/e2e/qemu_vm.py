@@ -54,6 +54,20 @@ class Timeout(TimeoutError):
         self.out = out
 
 
+def wait_login(s, total=900):
+    """The login prompt. Output printed after it leaves it no longer last on the console (under
+    load, cloud-init's closing lines can come after getty's prompt), and a match only at the end
+    then waited out the whole limit: after a quiet minute a newline has getty print it again."""
+    end = time.time() + total
+    while True:
+        try:
+            return read_until(s, r"login: ?$", max(1, min(60, end - time.time())))
+        except Timeout:
+            if time.time() >= end:
+                raise
+            s.sendall(b"\n")
+
+
 def read_until(s, pattern, timeout):
     buf = b""
     end = time.time() + timeout
@@ -147,7 +161,7 @@ def boot(name, image, mem="2048"):
             break
         time.sleep(0.2)
     s = connect(name)
-    out = read_until(s, r"login: ?$", 900)
+    out = wait_login(s)
     login(s)
     # no line wrapping or colour noise in what `run` reads
     s.sendall(b"stty cols 400 rows 50 -echo; export TERM=dumb PAGER=cat SYSTEMD_PAGER=cat; dmesg -n 1\n")
@@ -190,7 +204,9 @@ def reboot(name):
     """Reboot the guest and log in again (the overlay disk keeps its state)."""
     s = connect(name)
     s.sendall(b"systemctl reboot\n")
-    read_until(s, r"login: ?$", 900)
+    # the shell's prompt can still be on the console: the old system's "login:" isn't wanted
+    time.sleep(15)
+    wait_login(s)
     login(s)
     s.sendall(b"stty cols 400 rows 50 -echo; export TERM=dumb PAGER=cat SYSTEMD_PAGER=cat; dmesg -n 1\n")
     time.sleep(1)

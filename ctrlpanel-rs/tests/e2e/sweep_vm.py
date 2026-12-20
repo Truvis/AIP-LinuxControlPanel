@@ -175,6 +175,7 @@ def main():
         if code:
             res["error"] = "prep didn't boot: " + o[-400:]
             save()
+            vm("stop", f"{name}-prep", timeout=600, env=env)
             sys.exit(1)
         code, o = vm("run", f"{name}-prep", setup_script(fam, os.environ.get("PROXY", "")), "2400", timeout=2500, env=env)
         res["prep"] = {"missing": re.findall(r"MISSING (\S+)", o), "done": "setup-done" in o}
@@ -199,6 +200,8 @@ def main():
             entry["error"] = "didn't boot: " + o[-300:]
             res[g] = entry
             save()
+            # a guest that never answered still runs: left, it took the CPU from every group after
+            vm("stop", vname, timeout=600, env=genv)
             continue
         # the proxy set, and seen set: without it a group that installs a package (the controls'
         # fail2ban) skips that part, which reads as fewer checks rather than a failure. Right after
