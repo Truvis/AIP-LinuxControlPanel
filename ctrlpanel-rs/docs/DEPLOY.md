@@ -543,7 +543,10 @@ binary: cargo audit, Syft, Trivy and Grype [12].
 
 ## Publishing the package repositories
 
-[.github/workflows/release.yml](../../.github/workflows/release.yml) runs on a tag `vX.Y.Z`:
+[.github/workflows/release.yml](../../.github/workflows/release.yml) publishes a release when
+`main` gets a commit whose Cargo.toml version has no release and no tag yet (a version bump
+merged: the workflow tags that commit `vX.Y.Z` itself), or when a tag `vX.Y.Z` is pushed
+([packaging/repo/release-plan.sh](../packaging/repo/release-plan.sh) decides). It then:
 
 1. builds the release with `release.sh` (tests, the glibc 2.17 binary, .deb, .rpm, tarballs,
    SBOM, sums) on Ubuntu 24.04, refusing a tag that isn't Cargo.toml's version;
@@ -553,13 +556,15 @@ binary: cargo audit, Syft, Trivy and Grype [12].
    pacman repositories with `build-repos.sh` (each in a container of its own family: Debian 12,
    AlmaLinux 9, Arch), signs them, and deploys the folder to GitHub Pages.
 
-Run it by hand (Actions, release, Run workflow) with a tag to build that release again, or with
-no tag to rebuild only the repositories, after changing the key or the scripts. Third-party
+A commit on `main` that changes the packaging scripts or the workflow, without a new version,
+runs step 3 alone, so the repositories always come from the current scripts. Run it by hand
+(Actions, release, Run workflow) with a tag to build that release again, or with no tag to
+rebuild only the repositories, after changing the key. Third-party
 actions are pinned to full commit SHAs, as GitHub's hardening guide recommends [19]. GitHub's
 limits are far above what this needs: a Pages site up to 1 GB with a soft 100 GB of traffic a
 month, and release files up to 2 GiB each [20][21]; five releases make a site of about 100 MB.
 
-**Once, before the first tag:**
+**Once, before the first release:**
 
 1. Make the packaging key, on a machine you trust, in a fresh keyring:
 
@@ -589,7 +594,8 @@ month, and release files up to 2 GiB each [20][21]; five releases make a site of
    **GitHub Actions** [22].
 
 **Each release:** raise the version (Cargo.toml, then what `cargo test` names: the RPM spec,
-the PKGBUILD, the docs), commit, then tag and push the tag:
+the PKGBUILD, the docs) and merge it to `main`: the workflow tags the merge `vX.Y.Z` and
+publishes everything. Or tag a commit yourself and push the tag:
 
 ```bash
 git tag v0.6.1 && git push origin v0.6.1
@@ -631,6 +637,7 @@ on every distribution (see [tests/e2e/README.md](../tests/e2e/README.md)).
 | `package ctrlpanel-0.6.0-1.x86_64 does not verify: no signature` | RPM 6 with signatures enforced (Fedora 45): `sudo dnf install ./ctrlpanel-0.6.0-1.x86_64.rpm`, or import the publisher's key; `rpm -i --nosignature` only after checking SHA256SUMS |
 | no man page after installing a package | the image skips documentation (Fedora's container images set `tsflags=nodocs` in `/etc/dnf/dnf.conf`); `ctrlpanel manpage \| man -l -` works anyway |
 | `ctrlpanel: ... isn't the key this script was published with` | the key on the site isn't the one the installer carries: a deployment half-way (try again in a minute), or someone changed it; don't work around it |
+| the release workflow's deploy says `Tag "vX.Y.Z" is not allowed to deploy to github-pages due to environment protection rules` | a run started by pushing a tag: the `github-pages` environment lets only `main` deploy. Add the tag pattern `v*` under Settings, Environments, github-pages, Deployment branches and tags, or release by merging the version bump to `main` instead |
 | apt `NO_PUBKEY`, dnf `repomd.xml GPG signature verification error` or pacman `invalid or corrupted database (PGP signature)` for ctrlpanel | the repository is signed with a key the host doesn't have (the key was replaced or extended): run the installer again, which fetches the current key, after checking its fingerprint |
 | `cannot execute binary file: Exec format error` | not x86_64 (a Raspberry Pi, an ARM server): build from source |
 | `the panel needs a terminal` | stdin or stdout isn't a terminal (a pipe, `ssh host cmd` without `-t`); use `ssh -t`, or the commands |
