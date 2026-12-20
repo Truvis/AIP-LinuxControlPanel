@@ -3,17 +3,19 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# Decide what the release workflow publishes, and print it as tag=, release= and ref= lines for
-# $GITHUB_OUTPUT:
+# Decide what the release workflow publishes, and print it as tag=, release=, ref= and pages=
+# lines for $GITHUB_OUTPUT:
 #   a tag pushed                 release that tag (ref: the tag)
 #   a commit on main             release vVERSION (Cargo.toml) if it has no release and no tag yet,
-#                                to be tagged on this commit; otherwise no release (the package
-#                                repositories are still rebuilt)
+#                                to be tagged on this commit; otherwise no release, and the package
+#                                repositories rebuilt only if the commits changed packaging/repo or
+#                                the workflow
 #   run by hand with a tag       release that tag (ref: the tag, or this commit if it is new)
-#   run by hand with no tag      no release
+#   run by hand with no tag      no release; the repositories rebuilt
+# After a release the repositories are always rebuilt.
 #
-# Environment, from the workflow: EVENT, REF_TYPE, REF_NAME, INPUT_TAG, GITHUB_SHA, GH_REPO, and
-# GH_TOKEN for gh.
+# Environment, from the workflow: EVENT, REF_TYPE, REF_NAME, INPUT_TAG, GITHUB_SHA, BEFORE (the
+# commit main was at before the push), GH_REPO, and GH_TOKEN for gh.
 
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -43,5 +45,18 @@ case $EVENT in
         ;;
 esac
 if [ "$release" = true ] && has_tag "$tag"; then ref=refs/tags/$tag; else ref=$GITHUB_SHA; fi
-echo "release-plan: $EVENT on ${REF_NAME-}: version $version, tag ${tag:-none}, release $release, ref $ref" >&2
-printf 'tag=%s\nrelease=%s\nref=%s\n' "$tag" "$release" "$ref"
+
+# the package repositories: after a release, by hand, or when the push changed what builds them
+pages=false
+if [ "$release" = true ] || [ "$EVENT" = workflow_dispatch ]; then
+    pages=true
+elif [ -n "${BEFORE-}" ] && [ "${BEFORE#*[!0]}" != "$BEFORE" ]; then
+    # BEFORE is all zeros for a branch that didn't exist before: nothing to compare with
+    if changed=$(gh api "repos/$GH_REPO/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename' 2>/dev/null); then
+        if echo "$changed" | grep -Eq '^(ctrlpanel-rs/packaging/repo/|\.github/workflows/release\.yml$)'; then pages=true; fi
+    else
+        echo "release-plan: couldn't compare $BEFORE with $GITHUB_SHA: the repositories stay as they are" >&2
+    fi
+fi
+echo "release-plan: $EVENT on ${REF_NAME-}: version $version, tag ${tag:-none}, release $release, ref $ref, pages $pages" >&2
+printf 'tag=%s\nrelease=%s\nref=%s\npages=%s\n' "$tag" "$release" "$ref" "$pages"

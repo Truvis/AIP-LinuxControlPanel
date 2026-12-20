@@ -1439,7 +1439,13 @@ mod tests {
         assert_eq!((o.dests[0].target.as_str(), &o.dests[0].place), ("b2:bucket", &Place::Remote));
         assert_eq!(o.health(now).0, Health::Off);
         let s = &st.jobs[3];
-        assert_eq!((s.tool.as_str(), s.every, s.scheduled, s.dests[0].target.as_str()), ("rsnapshot", Some(14400), true, "/srv/rsnap/"));
+        // cron skips a file in /etc/cron.d that root doesn't own: run by a user other than root,
+        // the test's file is that user's
+        let roots = unsafe { libc::geteuid() } == 0;
+        assert_eq!((s.tool.as_str(), s.every, s.scheduled, s.dests[0].target.as_str()), ("rsnapshot", Some(14400), roots, "/srv/rsnap/"));
+        if !roots {
+            assert!(s.off.contains("not owned by root"), "{}", s.off);
+        }
         assert!(s.last_ok.is_some(), "the newest snapshot directory's time");
         assert_eq!(s.last_start, Some(1_796_900_000), "cron's log line");
         // as a user: no journal, so only what systemctl show says

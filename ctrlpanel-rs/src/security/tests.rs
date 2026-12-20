@@ -252,7 +252,17 @@ fn batch_leaves_out_what_cant_be_fixed() {
     assert!(plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err().starts_with("ssh-root-login: refusing"));
     root.chmod("/etc/shadow", 0o640).unwrap();
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
-    assert!(plan_fix(&ctx, &[&check("ssh-root-login"), &check("files-shadow")]).unwrap_err().starts_with("none of these can be fixed here: ssh-root-login"));
+    let both = plan_fix(&ctx, &[&check("ssh-root-login"), &check("files-shadow")]);
+    if root.stat("/etc/shadow").unwrap().uid == 0 {
+        // shadow is right now: nothing in the batch can be made
+        assert!(both.unwrap_err().starts_with("none of these can be fixed here: ssh-root-login"));
+    } else {
+        // run by a user other than root, the test's /etc/shadow is that user's, so giving it to
+        // root is still to do, and the SSH change is still the one left out
+        let plan = both.unwrap();
+        assert_eq!(plan.steps, vec![Step::Chown { path: "/etc/shadow".into(), uid: 0, gid: 0 }]);
+        assert!(plan.notes[0].starts_with("left out, can't be fixed here: ssh-root-login"), "{:?}", plan.notes);
+    }
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -993,8 +1003,17 @@ fn file_system_walk() {
     assert_eq!(s.ww_dirs, ["/srv/open"]);
     assert_eq!(s.suid, ["/opt/s"]);
     let sys: Vec<&str> = s.sysbin.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(sys, ["/usr/bin/ww", "/usr/lib/x/g"], "{:?}", s.sysbin);
-    assert!(s.sysbin[0].1.starts_with("world-writable") && s.sysbin[1].1.starts_with("group-writable"), "{:?}", s.sysbin);
+    let why = |p: &str| s.sysbin.iter().find(|(q, _)| q == p).map(|(_, w)| w.as_str()).unwrap_or("");
+    // The walk also reports system files a regular account owns (UID 1000 and up, but not
+    // nobody): run by such an account, everything the test made in /usr is one.
+    let me = unsafe { libc::geteuid() };
+    if me >= 1000 && me != 65534 {
+        assert_eq!(sys, ["/usr/bin", "/usr/bin/ok", "/usr/bin/ww", "/usr/lib", "/usr/lib/x", "/usr/lib/x/g"], "{:?}", s.sysbin);
+        assert!(s.sysbin.iter().all(|(_, w)| w.contains(&format!("owned by uid {me}"))), "{:?}", s.sysbin);
+    } else {
+        assert_eq!(sys, ["/usr/bin/ww", "/usr/lib/x/g"], "{:?}", s.sysbin);
+    }
+    assert!(why("/usr/bin/ww").starts_with("world-writable") && why("/usr/lib/x/g").starts_with("group-writable"), "{:?}", s.sysbin);
     assert!(!s.truncated);
 }
 
