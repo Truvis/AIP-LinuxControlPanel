@@ -1091,6 +1091,53 @@ sh packaging/make-source-tarball.sh /tmp/src
 bash tests/e2e/makepkg-sim.sh packaging/arch /tmp/src/ctrlpanel-rs-0.5.0.tar.gz
 ```
 
+### Package repositories
+
+`pkgrepo_sweep.py` tests the signed apt, dnf and pacman repositories (`packaging/repo`) and the
+one-line installer on every distribution in `sweep.py`, in plain containers (no systemd needed).
+It serves three sites built with a throwaway key: `site1` (release 1), `site2` (releases 1 and
+2, the update) and `site-evil` (release 3, signed with another key). Each container gets a
+folder of its own on the test web server and "publishes" a site by copying it there; the
+packages are the same binary with package revisions 1, 2 and 3 (`PKG_RELEASE`).
+
+```bash
+mkdir -p /tmp/pr/key && cd /tmp/pr
+export GNUPGHOME=$(mktemp -d)
+gpg --batch --passphrase test --pinentry-mode loopback --quick-gen-key 'test <t@ctrlpanel.invalid>' rsa4096 sign 1d
+gpg --batch --passphrase test --pinentry-mode loopback --armor --export-secret-keys > key/signing-key.asc
+echo test > key/passphrase
+mkdir evil && GNUPGHOME=$(mktemp -d) sh -c 'gpg --batch --passphrase "" --quick-gen-key evil rsa3072 sign 1d &&
+  gpg --batch --armor --export-secret-keys > evil/signing-key.asc'
+B=/path/to/ctrlpanel-x86_64-linux-gnu; P=/path/to/ctrlpanel-rs/packaging
+for r in 1 2 3; do
+  mkdir -p rel$r && PKG_RELEASE=$r sh $P/deb/build-deb.sh $B rel$r && PKG_RELEASE=$r sh $P/rpm/build-rpm.sh $B rel$r
+  sh $P/make-binary-tarball.sh $B rel$r
+done
+U=http://172.17.0.1:8765
+PKG_RELEASE=1 sh $P/repo/build-repos.sh -o sites/site1 -u $U key rel1
+PKG_RELEASE=2 sh $P/repo/build-repos.sh -o sites/site2 -u $U key rel1 rel2
+PKG_RELEASE=3 sh $P/repo/build-repos.sh -o sites/site-evil -u $U evil rel1 rel2 rel3
+EXTRA_CA=/path/to/proxy-ca.crt JOBS=5 python3 /path/to/ctrlpanel-rs/tests/e2e/pkgrepo_sweep.py sites out
+```
+
+The web server listens on the docker bridge (172.17.0.1:8765; `HOST=` and `PORT=` change it),
+and the containers reach the distribution mirrors through the default bridge network
+(`EXTRA_CA`: a CA for a TLS-intercepting proxy in front of them). Logs are in `out/NAME.log`.
+
+Results (2026-12-20), 30 checks on each of the 15 distributions, all passing: Debian 12 and 13;
+Ubuntu 22.04, 24.04 and 26.04; Fedora 41 and 44 (dnf 5, rpm 6 on 44); AlmaLinux 8, 9 and 10;
+Rocky 8; CentOS Stream 9 and 10; Amazon Linux 2023; Arch. A repository signed with the wrong key
+was refused everywhere with the installed version unchanged (apt `NO_PUBKEY`, dnf `repomd.xml
+GPG signature verification error`, pacman `invalid or corrupted database (PGP signature)`); dnf
+5 reports it and exits 0, as `skip_if_unavailable=1` asks. Found and fixed on the way: the Arch
+container image ships its pacman keyring without the local key `--lsign-key` signs with (the
+installer now runs `pacman-key --init` when there is none), pacman refuses any install while a
+configured repository was never synced (the installer then syncs them all), and Debian's and
+Ubuntu's rpm call `gpg2`, which they no longer ship (`rpmsign` now gets `__gpg`). The .rpm built
+by Ubuntu 24.04's rpmbuild (the release workflow's) installed and verified on rpm 4.14
+(AlmaLinux 8) and rpm 6.0 (Fedora 44); `sign-release.sh` on Ubuntu 24.04 signed it and
+SHA256SUMS, checked there and on AlmaLinux 8.
+
 ### fish
 
 In fish the commands are the same, except the `for` loops (`for d in noble stonking alma9 alma10;
