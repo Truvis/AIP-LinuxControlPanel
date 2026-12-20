@@ -3,12 +3,13 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# Build ctrlpanel_VERSION-1_amd64.deb from the release binary, with dpkg-deb only.
+# Build ctrlpanel_VERSION-REL_amd64.deb from the release binary, with dpkg-deb only.
 #
 #   sh packaging/deb/build-deb.sh [BINARY] [OUTDIR]
 #
 # BINARY defaults to dist/ctrlpanel-x86_64-linux-gnu, OUTDIR to dist. Set MAINTAINER to the
-# packager ("Name <mail>"); the default is a placeholder.
+# packager ("Name <mail>"); the default is a placeholder. PKG_RELEASE (default 1) is the package's
+# own revision, raised to publish the same version packaged again.
 # Installs /usr/bin/ctrlpanel, the man page, the bash, zsh and fish completions and the docs.
 # Removing the package keeps /var/lib/ctrlpanel (the change history); purging deletes it.
 
@@ -20,6 +21,8 @@ bin=${1:-$top/dist/ctrlpanel-x86_64-linux-gnu}
 out=${2:-$top/dist}
 # .invalid is a reserved top-level domain (RFC 2606): the placeholder can't reach anyone.
 maintainer=${MAINTAINER:-ctrlpanel packagers <packagers@ctrlpanel.invalid>}
+# the package's revision (Debian's -N after the version)
+rel=${PKG_RELEASE:-1}
 command -v dpkg-deb >/dev/null || { echo "build-deb: needs dpkg-deb" >&2; exit 1; }
 
 # The version comes from the binary itself, so the package can't claim another one.
@@ -50,7 +53,7 @@ gzip -9nc "$top/README.md" > "$doc/README.md.gz"
 if [ -f "$top/dist/THIRD-PARTY-LICENSES.txt" ]; then gzip -9nc "$top/dist/THIRD-PARTY-LICENSES.txt" > "$doc/THIRD-PARTY-LICENSES.txt.gz"; fi
 # The changelog needs an RFC 5322 date in English, after the maintainer and two spaces.
 date=$(LC_ALL=C date -u -R)
-printf 'ctrlpanel (%s-1) unstable; urgency=medium\n\n  * Release %s.\n\n -- %s  %s\n' "$version" "$version" "$maintainer" "$date" | gzip -9n > "$doc/changelog.Debian.gz"
+printf 'ctrlpanel (%s-%s) unstable; urgency=medium\n\n  * Release %s.\n\n -- %s  %s\n' "$version" "$rel" "$version" "$maintainer" "$date" | gzip -9n > "$doc/changelog.Debian.gz"
 {
     # The machine-readable copyright format: in the License text an empty line is written " ."
     echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
@@ -82,7 +85,7 @@ size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
 # Unquoted EOF: $version, $maintainer and $size are filled in.
 cat > "$root/DEBIAN/control" <<EOF
 Package: ctrlpanel
-Version: $version-1
+Version: $version-$rel
 Architecture: amd64
 Maintainer: $maintainer
 Installed-Size: $size
@@ -112,7 +115,7 @@ chmod 0755 "$root/DEBIAN/postrm"
 (cd "$root" && find usr -type f -exec md5sum {} + | sort -k2) > "$root/DEBIAN/md5sums"
 
 mkdir -p "$out"
-deb=$out/ctrlpanel_${version}-1_amd64.deb
+deb=$out/ctrlpanel_${version}-${rel}_amd64.deb
 # --root-owner-group: every file is root's in the archive, whoever built it; -Zxz: xz.
 dpkg-deb --root-owner-group -Zxz --build "$root" "$deb" >/dev/null
 echo "$deb"

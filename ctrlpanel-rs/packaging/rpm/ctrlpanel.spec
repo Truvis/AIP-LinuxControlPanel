@@ -1,9 +1,10 @@
 # Binary RPM of the prebuilt release: no compiler needed. Build with packaging/rpm/build-rpm.sh.
 # The package header. Version must match Cargo.toml (doc_tests checks it). Release counts builds
-# of one version, followed by the distribution's tag (the dist macro; empty where it isn't set).
+# of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
+# distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
 Version:        0.6.0
-Release:        1%{?dist}
+Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
 URL:            https://github.com/Truvis/AIP-LinuxControlPanel

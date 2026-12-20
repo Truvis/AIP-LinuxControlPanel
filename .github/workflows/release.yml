@@ -1,0 +1,186 @@
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
+#
+# A tag vX.Y.Z builds the release (ctrlpanel-rs/packaging/release.sh), signs it, publishes it as
+# a GitHub release, then rebuilds the signed apt, dnf and pacman repositories from the newest
+# releases and deploys them to GitHub Pages. Run it by hand (Actions, release, Run workflow) to
+# build a tag again, or with no tag to rebuild only the repositories (after changing the key or
+# these scripts). Setting up: ctrlpanel-rs/docs/DEPLOY.md, "Package repositories".
+#
+# Secrets: CTRLPANEL_SIGNING_KEY (the armored secret key) and, if it has one,
+# CTRLPANEL_SIGNING_PASSPHRASE. Third-party actions are pinned to full commit SHAs.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish again (empty: rebuild only the package repositories)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# one release or deployment at a time; a second waits rather than cancelling the first
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # how many of the newest releases the apt and dnf repositories keep (pacman keeps the newest)
+  KEEP_RELEASES: "5"
+
+jobs:
+  release:
+    name: Build, sign and publish the release
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        working-directory: ctrlpanel-rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: The tag names Cargo.toml's version
+        run: |
+          version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::the tag is $TAG but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Build tools
+        run: |
+          sudo apt-get update -q
+          # rpm: rpmbuild and rpmsign; dpkg-deb, gpg and objdump are on the runner already
+          sudo apt-get install -y -q rpm
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1 cargo-zigbuild==0.24.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          cargo install --locked --quiet cargo-cyclonedx@0.5.10
+
+      - name: Build the release (tests, glibc 2.17 binary, packages, SBOM, sums)
+        env:
+          # the .deb's Maintainer field ("Name <mail>"), from a repository variable if one is set
+          MAINTAINER: ${{ vars.CTRLPANEL_MAINTAINER }}
+        run: sh packaging/release.sh
+
+      - name: Sign the .rpm and SHA256SUMS
+        env:
+          SIGNING_KEY: ${{ secrets.CTRLPANEL_SIGNING_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.CTRLPANEL_SIGNING_PASSPHRASE }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::warning::CTRLPANEL_SIGNING_KEY isn't set: the release goes out unsigned and the package repositories can't be built"
+            exit 0
+          fi
+          k="$RUNNER_TEMP/key"
+          (umask 077 && mkdir -p "$k" && printf '%s\n' "$SIGNING_KEY" > "$k/signing-key.asc" &&
+            if [ -n "$SIGNING_PASSPHRASE" ]; then printf '%s\n' "$SIGNING_PASSPHRASE" > "$k/passphrase"; fi)
+          sh packaging/repo/sign-release.sh "$k" dist
+          rm -rf "$k"
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${TAG#v}
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Install or update with your package manager (apt, dnf, yum or pacman):
+
+          \`\`\`
+          curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+          \`\`\`
+
+          Or take a file below: the binary (glibc 2.17 or newer, x86-64), the binary with its man page and
+          completions (\`ctrlpanel-$version-x86_64-linux-gnu.tar.gz\`), the .deb, the .rpm, the source, the
+          SBOM and \`SHA256SUMS\`. With a signing key set up, \`SHA256SUMS.asc\` signs the sums and
+          \`RPM-GPG-KEY-ctrlpanel\` is the key:
+          \`gpg --import RPM-GPG-KEY-ctrlpanel && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS\`.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "ctrlpanel $version" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+  pages:
+    name: Build the package repositories
+    needs: release
+    # after a release, or on its own when run by hand with no tag
+    if: always() && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Download the newest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags=$(gh release list --exclude-drafts --exclude-pre-releases --limit "$KEEP_RELEASES" --json tagName --jq '.[].tagName')
+          if [ -z "$tags" ]; then
+            echo "::error::there is no published release to build the repositories from"
+            exit 1
+          fi
+          for t in $tags; do
+            gh release download "$t" -D "$RUNNER_TEMP/releases/$t" -p '*.deb' -p '*.rpm' -p 'ctrlpanel-*-x86_64-linux-gnu.tar.gz'
+          done
+          ls -R "$RUNNER_TEMP/releases"
+
+      - name: Build and sign the repositories
+        env:
+          SIGNING_KEY: ${{ secrets.CTRLPANEL_SIGNING_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.CTRLPANEL_SIGNING_PASSPHRASE }}
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::set the CTRLPANEL_SIGNING_KEY secret first (ctrlpanel-rs/docs/DEPLOY.md, Package repositories)"
+            exit 1
+          fi
+          k="$RUNNER_TEMP/key"
+          (umask 077 && mkdir -p "$k" && printf '%s\n' "$SIGNING_KEY" > "$k/signing-key.asc" &&
+            if [ -n "$SIGNING_PASSPHRASE" ]; then printf '%s\n' "$SIGNING_PASSPHRASE" > "$k/passphrase"; fi)
+          sh ctrlpanel-rs/packaging/repo/build-repos.sh -o "$RUNNER_TEMP/site" -u "$BASE_URL" "$k" "$RUNNER_TEMP"/releases/*
+          rm -rf "$k"
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site
+          # aur/ctrlpanel-bin/.SRCINFO starts with a dot
+          include-hidden-files: true
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: pages
+    if: always() && needs.pages.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

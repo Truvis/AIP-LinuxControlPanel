@@ -15,9 +15,21 @@ a SIEM, and take it off again. Every command, option and key is in [OPTIONS.md](
 - [Audit trail and SIEM](#audit-trail-and-siem)
 - [Upgrade, roll back, remove](#upgrade-roll-back-remove)
 - [Publishing a release](#publishing-a-release)
+- [Publishing the package repositories](#publishing-the-package-repositories)
 - [Troubleshooting](#troubleshooting)
 
 ## Quick start
+
+With the system's own package manager (apt, dnf, yum or pacman), once the first release is
+published through the [release workflow](#publishing-the-package-repositories) (until then this
+address answers 404, and the source line below is the way in):
+
+```bash
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+```
+
+Updates then come with the system's: `apt upgrade`, `dnf upgrade`, `pacman -Syu`. See
+[Package repository](#package-repository-apt-dnf-pacman).
 
 From source, in one line on any machine (it installs what's missing, builds and installs; see
 the README's [Quick start](https://github.com/Truvis/AIP-LinuxControlPanel#quick-start) and
@@ -80,12 +92,14 @@ A release is one archive with the source and a `dist/` folder:
 | File | What |
 |---|---|
 | `ctrlpanel-x86_64-linux-gnu` | the binary: every crate compiled in, needs only glibc 2.17 or newer, stripped, with a build id |
+| `ctrlpanel-0.6.0-x86_64-linux-gnu.tar.gz` | the binary with its man page, completions and licenses in one folder: what the Arch packages hold |
 | `ctrlpanel_0.6.0-1_amd64.deb` | Debian package (`/usr/bin`, man page, completions, docs) |
 | `ctrlpanel-0.6.0-1.x86_64.rpm` | RPM package, the same files |
 | `ctrlpanel-rs-0.6.0.tar.gz` | the source, for the Arch PKGBUILD or your own build |
 | `ctrlpanel.cdx.json` | the SBOM (CycloneDX 1.6): the 82 crates the build compiles, procedural macros included |
 | `THIRD-PARTY-LICENSES.txt` | the licenses of those crates |
 | `SHA256SUMS` | checksums of all of the above |
+| `SHA256SUMS.asc`, `RPM-GPG-KEY-ctrlpanel` | the checksums signed with the packaging key, and that key (releases built by the workflow with a key set up) |
 
 Check before installing. NIST's Secure Software Development Framework asks software producers to
 give acquirers a way to verify release integrity (SP 800-218, practice PS.2) [1]. SHA256SUMS is
@@ -93,6 +107,7 @@ that information; if the publisher also signs it, check the signature first:
 
 ```bash
 cd dist
+gpg --import RPM-GPG-KEY-ctrlpanel && gpg --verify SHA256SUMS.asc SHA256SUMS   # a signed release
 sha256sum -c SHA256SUMS                       # each line must say OK
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity=releases@example.org --certificate-oidc-issuer=https://accounts.example.org
@@ -101,12 +116,14 @@ grype sbom:./ctrlpanel.cdx.json                # optional: known vulnerabilities
 ```
 
 `install.sh`, the Ansible playbook and the cloud-init example check SHA256SUMS themselves and
-refuse a binary that doesn't match.
+refuse a binary that doesn't match. On GitHub, the release workflow attaches the same files to
+the release one by one, instead of in an archive.
 
 ## Install: pick one way
 
 | Way | For | Files go to | Upgrade | Remove |
 |---|---|---|---|---|
+| [package repository](#package-repository-apt-dnf-pacman) | Debian, Ubuntu, RHEL and its rebuilds, Fedora, Amazon Linux 2023, Arch | `/usr` | `apt upgrade`, `dnf upgrade`, `pacman -Syu` | the installer's `--remove` (keeps the history) |
 | [install.sh](#installsh) | any distribution | `/usr/local` (or `--prefix`, or `--user` for `~/.local`) | run it again | `--uninstall` (keeps the history), `--purge` |
 | [.deb](#deb-and-rpm) | Debian, Ubuntu, Proxmox VE | `/usr` | `apt install ./newer.deb` | `apt remove` (keeps), `apt purge` |
 | [.rpm](#deb-and-rpm) | RHEL, AlmaLinux, Rocky, Fedora | `/usr` | `dnf install ./newer.rpm` | `dnf remove` (keeps the history) |
@@ -153,6 +170,83 @@ Where the completions go, and why:
 | zsh | `/usr/local/share/zsh/site-functions/_ctrlpanel`, which zsh puts on `$fpath` whatever prefix it was built for (Debian, Ubuntu, Fedora, RHEL, Arch); a zsh built without it gets the first site-functions folder on its `$fpath` | `~/.local/share/zsh/site-functions/` plus a line for `~/.zshrc` | zsh's configure adds `/usr/local/share/zsh/site-functions` unless it already is the site folder or site folders are turned off (`--disable-site-fndir`), and init.c puts it first on `$fpath` [3]; Guix builds zsh without it [13]. The installer asks zsh for its `$fpath` rather than assuming |
 | fish | `/etc/fish/completions/ctrlpanel.fish` | `~/.config/fish/completions/` | fish always reads `/etc/fish/completions` [4]; it reads `/usr/local/share/fish/vendor_completions.d` only when XDG_DATA_DIRS lists `/usr/local/share` (checked with fish 3.7), which SSH sessions often don't set |
 
+### Package repository (apt, dnf, pacman)
+
+Signed apt, dnf and pacman repositories, published on GitHub Pages by the
+[release workflow](#publishing-the-package-repositories). Nothing is compiled on the machine:
+the package manager installs the release binary, and updates it with everything else.
+
+```bash
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh                    # add the repository, install
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh -s -- --repo-only  # add the repository only
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh -s -- --remove     # remove both
+```
+
+The installer ([packaging/repo/install-repo.sh](../packaging/repo/install-repo.sh), published
+with the address and the key's checksums filled in) finds apt, dnf, yum or pacman and does what
+the "by hand" lines below do. It refuses a key file whose SHA-256 isn't the one it was published
+with, so a key swapped on the server without the installer stops the install. Run it again at
+any time: it rewrites the same files. `REPO_URL=URL` points it at another copy of the
+repository (a mirror, a test server). `--remove` removes the package, the repository and its
+key; `/var/lib/ctrlpanel` (the change history) stays.
+
+What it writes, and what is checked on every update:
+
+| Family | Repository | Key | What is verified |
+|---|---|---|---|
+| apt | `/etc/apt/sources.list.d/ctrlpanel.sources` (deb822, suite `stable`, component `main`, amd64) | `/etc/apt/keyrings/ctrlpanel.gpg`, named by `Signed-By` | the signed `InRelease` (or `Release` with `Release.gpg`), which carries the SHA-256 of the package lists, which carry the SHA-256 of each .deb. The key is trusted for this repository only, as Debian asks of third-party repositories (in `/etc/apt/keyrings`, `Signed-By` on the entry, never `trusted.gpg.d` or `apt-key`) [16] |
+| dnf, yum | `/etc/yum.repos.d/ctrlpanel.repo` | `/etc/pki/rpm-gpg/RPM-GPG-KEY-ctrlpanel`, imported into rpm | `gpgcheck=1` (each package's signature) and `repo_gpgcheck=1` (the metadata's, `repomd.xml.asc`) [17] |
+| pacman | a `[ctrlpanel]` section at the end of `/etc/pacman.conf`, `SigLevel = Required` | added with `pacman-key --add` and signed locally (`--lsign-key`) | the signatures of the database and of each package |
+
+Two choices behind those files, both trade-offs. The dnf file says `skip_if_unavailable=1`: if
+the site is down, or its metadata doesn't verify, dnf says so and carries on with the system's
+own updates instead of stopping them all (nothing unsigned is installed either way); apt behaves
+that way by itself. The apt `Release` carries no `Valid-Until`, the date after which clients
+treat it as expired [18]: the repository is signed only when a release is built, so a date there
+would expire between releases. The cost is that an old copy of the repository, served again,
+still verifies: it could hold back an update, but not change a package. On Arch, the installer
+syncs only its own database (a pacman configuration with nothing else in it), so installing
+doesn't leave the system's other databases newer than its installed packages; a system that has
+never synced at all (a fresh container) gets them all synced, as pacman refuses to install
+anything while one is missing.
+
+By hand, the same thing (the key's fingerprint is on the
+[repository's page](https://truvis.github.io/AIP-LinuxControlPanel/) and in each release's
+notes):
+
+```bash
+# Debian, Ubuntu and derivatives
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/ctrlpanel.gpg | sudo tee /etc/apt/keyrings/ctrlpanel.gpg >/dev/null
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/apt/ctrlpanel.sources | sudo tee /etc/apt/sources.list.d/ctrlpanel.sources >/dev/null
+sudo apt update && sudo apt install ctrlpanel
+```
+
+```bash
+# Fedora, RHEL, AlmaLinux, Rocky Linux, CentOS Stream, Amazon Linux 2023
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/rpm/ctrlpanel.repo | sudo tee /etc/yum.repos.d/ctrlpanel.repo >/dev/null
+sudo dnf install ctrlpanel        # check the fingerprint dnf shows before accepting the key
+```
+
+```bash
+# Arch Linux, CachyOS, EndeavourOS, Manjaro
+curl -fsSLo /tmp/ctrlpanel.asc https://truvis.github.io/AIP-LinuxControlPanel/ctrlpanel.asc
+sudo pacman-key --add /tmp/ctrlpanel.asc
+sudo pacman-key --lsign-key FINGERPRINT
+printf '\n[ctrlpanel]\nSigLevel = Required\nServer = https://truvis.github.io/AIP-LinuxControlPanel/arch/$arch\n' | sudo tee -a /etc/pacman.conf >/dev/null
+sudo pacman -Syu ctrlpanel
+```
+
+Tested with [tests/e2e/e2e-pkgrepo.sh](../tests/e2e/e2e-pkgrepo.sh) in plain containers of all 15
+distributions in the test matrix (Debian 12 and 13; Ubuntu 22.04, 24.04 and 26.04; Fedora 41 and
+44; AlmaLinux 8, 9 and 10; Rocky 8; CentOS Stream 9 and 10; Amazon Linux 2023; Arch), 30 checks
+each, all passing: refused without root; installed by the one line; run again; an update
+published and installed by the package manager; a repository signed with another key refused
+(apt: `NO_PUBKEY`; dnf 4 and 5: `repomd.xml GPG signature verification error`; pacman: `invalid
+or corrupted database (PGP signature)`) with the installed version unchanged; a key file that
+isn't the published one refused before anything is written; `--repo-only` then the package
+manager; and `--remove`. Built with a throwaway RSA 4096 key that has a passphrase.
+
 ### .deb and .rpm
 
 ```bash
@@ -184,12 +278,19 @@ Debian Policy keeps packages out of `/usr/local`, which belongs to the administr
 `/usr/local/bin` comes first on PATH and would shadow the package.
 
 Build them yourself from a binary with `sh packaging/deb/build-deb.sh` (needs dpkg-deb) and
-`sh packaging/rpm/build-rpm.sh` (needs rpmbuild); set `MAINTAINER="Name <mail>"` for the .deb.
-To serve them from your own repository, add the .deb to an aptly or reprepro repository, or the
-.rpm to a folder you index with createrepo_c, and install with plain `apt install ctrlpanel` or
-`dnf install ctrlpanel`.
+`sh packaging/rpm/build-rpm.sh` (needs rpmbuild); set `MAINTAINER="Name <mail>"` for the .deb and
+`PKG_RELEASE=N` for a package revision other than 1 (the same version packaged again). The .rpm
+carries no distribution tag and an xz payload, so one file installs on every RPM distribution
+here, rpm 4.14 (AlmaLinux 8) to rpm 6 (Fedora 44). To serve them from a repository of your own,
+[packaging/repo/build-repos.sh](../packaging/repo/build-repos.sh) builds the same signed apt,
+dnf and pacman repositories the release workflow publishes, into a folder any web server can
+serve (see [Publishing the package repositories](#publishing-the-package-repositories)).
 
 ### Arch and CachyOS
+
+The [package repository](#package-repository-apt-dnf-pacman) has the release binary as a pacman
+package. On the AUR, once published there, `ctrlpanel-bin` is the same release binary and
+`ctrlpanel` builds from source with the PKGBUILD below. To build from source here:
 
 ```bash
 sh packaging/make-source-tarball.sh               # writes the tarball and its sum into packaging/arch
@@ -378,8 +479,9 @@ ATT&CK T1574.006 and T1547.006/T1014 in the matching audit checks.
 
 ## Upgrade, roll back, remove
 
-**Upgrade** the same way you installed: run install.sh again (it says "upgraded A -> B"),
-`apt install` or `dnf install` the newer package, or build the new PKGBUILD. The change history
+**Upgrade** the same way you installed: from the package repository, with the system's own
+updates (`apt upgrade`, `dnf upgrade`, `pacman -Syu`); otherwise run install.sh again (it says
+"upgraded A -> B"), `apt install` or `dnf install` the newer package, or build the new PKGBUILD. The change history
 stays, and newer versions read records written by older ones (new fields have defaults).
 install.sh, dpkg and rpm put the new binary in place with a rename, so a ctrlpanel that is
 running keeps working while it is replaced.
@@ -393,7 +495,8 @@ says "downgraded A -> B"). Releases before 0.4.2 can't print their man page and 
 so install.sh installs them without, and removes the newer ones. Older versions can read newer
 records, but only 0.4.1 and later show interrupted changes.
 
-**Remove**: `install.sh --uninstall`, `apt remove`, `dnf remove` or `pacman -R` remove the
+**Remove**: `install.sh --uninstall`, `apt remove`, `dnf remove`, `pacman -R` or the package
+repository installer's `--remove` (which also removes the repository and its key) remove the
 program and keep `/var/lib/ctrlpanel`, so the history and its backups survive a reinstall.
 `install.sh --purge` and `apt purge` delete it as well, after which those changes can't be
 rolled back (the journal entries stay). With rpm and pacman, delete it by hand:
@@ -410,7 +513,11 @@ build machine's glibc. cargo-zigbuild finds zig on PATH or as the ziglang Python
 `CTRLPANEL_HOST_GLIBC=1` asks for a binary built against this machine's glibc, which then runs
 only where glibc is at least as new.
 
-Then sign. Signing the .rpm changes its bytes, so do it first and write SHA256SUMS again:
+The [release workflow](#publishing-the-package-repositories) does all of this on a tag, signs
+with `sh packaging/repo/sign-release.sh KEYDIR dist` (the .rpm, then SHA256SUMS again,
+SHA256SUMS.asc and the public key as RPM-GPG-KEY-ctrlpanel), publishes the release and the
+package repositories. By hand, sign the same way or with your own tools. Signing the .rpm
+changes its bytes, so do it first and write SHA256SUMS again:
 
 ```bash
 rpmsign --addsign --define "_gpg_name KEY-FINGERPRINT" dist/ctrlpanel-0.6.0-1.x86_64.rpm
@@ -434,6 +541,87 @@ the 156 that Cargo.lock allows, including optional backends that never get built
 among them run during the build and leave no code of their own behind). Tools that read SBOMs or scan the
 binary: cargo audit, Syft, Trivy and Grype [12].
 
+## Publishing the package repositories
+
+[.github/workflows/release.yml](../../.github/workflows/release.yml) runs on a tag `vX.Y.Z`:
+
+1. builds the release with `release.sh` (tests, the glibc 2.17 binary, .deb, .rpm, tarballs,
+   SBOM, sums) on Ubuntu 24.04, refusing a tag that isn't Cargo.toml's version;
+2. signs it with `sign-release.sh` and publishes it as a GitHub release (or adds the files to the
+   release if the tag has one already);
+3. downloads the .deb, .rpm and binary tarball of the newest 5 releases, builds the apt, dnf and
+   pacman repositories with `build-repos.sh` (each in a container of its own family: Debian 12,
+   AlmaLinux 9, Arch), signs them, and deploys the folder to GitHub Pages.
+
+Run it by hand (Actions, release, Run workflow) with a tag to build that release again, or with
+no tag to rebuild only the repositories, after changing the key or the scripts. Third-party
+actions are pinned to full commit SHAs, as GitHub's hardening guide recommends [19]. GitHub's
+limits are far above what this needs: a Pages site up to 1 GB with a soft 100 GB of traffic a
+month, and release files up to 2 GiB each [20][21]; five releases make a site of about 100 MB.
+
+**Once, before the first tag:**
+
+1. Make the packaging key, on a machine you trust, in a fresh keyring:
+
+   ```bash
+   export GNUPGHOME=$(mktemp -d)
+   gpg --quick-gen-key "ctrlpanel packages <packages@example.org>" rsa4096 sign 5y
+   gpg --armor --export-secret-keys > signing-key.asc
+   gpg --fingerprint
+   ```
+
+   RSA 4096 is what the tests used, and every apt, rpm and pacman in the matrix accepted it. A
+   passphrase is optional (the workflow reads it from a second secret). Keep `signing-key.asc`
+   and the revocation certificate gpg wrote to `$GNUPGHOME/openpgp-revocs.d/` offline, then
+   delete `$GNUPGHOME`. Hosts check every update against this key until it expires: before
+   then, extend it (`gpg --quick-set-expire FINGERPRINT 5y`), update the secret, run the workflow
+   again, and run the installer again on each host to give it the extended key.
+2. Store it as Actions secrets (Settings, Secrets and variables, Actions), or with the GitHub CLI:
+
+   ```bash
+   gh secret set CTRLPANEL_SIGNING_KEY < signing-key.asc
+   gh secret set CTRLPANEL_SIGNING_PASSPHRASE          # only if the key has one; it asks
+   ```
+
+   Optionally set the repository variable `CTRLPANEL_MAINTAINER` ("Name <mail>") for the .deb's
+   Maintainer field.
+3. Turn on Pages with the workflow as its source: Settings, Pages, Build and deployment, Source:
+   **GitHub Actions** [22].
+
+**Each release:** raise the version (Cargo.toml, then what `cargo test` names: the RPM spec,
+the PKGBUILD, the docs), commit, then tag and push the tag:
+
+```bash
+git tag v0.6.1 && git push origin v0.6.1
+```
+
+**The AUR** needs an account of your own with an SSH key. Each run puts `PKGBUILD` and `.SRCINFO`
+for `ctrlpanel-bin` (the release binary, downloaded from the GitHub release) at
+`https://truvis.github.io/AIP-LinuxControlPanel/aur/ctrlpanel-bin/`. The first time, and after
+each release:
+
+```bash
+git clone ssh://aur@aur.archlinux.org/ctrlpanel-bin.git && cd ctrlpanel-bin
+curl -fsSLO https://truvis.github.io/AIP-LinuxControlPanel/aur/ctrlpanel-bin/PKGBUILD
+curl -fsSLO https://truvis.github.io/AIP-LinuxControlPanel/aur/ctrlpanel-bin/.SRCINFO
+git add PKGBUILD .SRCINFO && git commit -m "ctrlpanel-bin $(sed -n 's/^pkgver=//p' PKGBUILD)" && git push
+```
+
+**Try it without GitHub**, with a throwaway key and any web server: build the packages, then the
+site, then serve it and point the installer at it.
+
+```bash
+sh packaging/release.sh
+sh packaging/repo/sign-release.sh KEYDIR dist        # KEYDIR: signing-key.asc and, if needed, passphrase
+sh packaging/repo/build-repos.sh -o site -u http://HOST:8000 KEYDIR dist
+(cd site && python3 -m http.server 8000)
+curl -fsSL http://HOST:8000/install.sh | sudo sh      # on a test machine
+```
+
+`build-repos.sh` needs docker or podman (`CONTAINER=podman`); behind a TLS-intercepting proxy,
+`EXTRA_CA=FILE` gives the containers its CA. `tests/e2e/pkgrepo_sweep.py` runs the full test
+on every distribution (see [tests/e2e/README.md](../tests/e2e/README.md)).
+
 ## Troubleshooting
 
 | Symptom | Cause, fix |
@@ -442,6 +630,8 @@ binary: cargo audit, Syft, Trivy and Grype [12].
 | `doesn't run here (... version 'GLIBC_2.39' not found ...)` | the binary was built against a newer glibc than this system has (a local build, or `CTRLPANEL_HOST_GLIBC=1`): use the release binary, or build here |
 | `package ctrlpanel-0.6.0-1.x86_64 does not verify: no signature` | RPM 6 with signatures enforced (Fedora 45): `sudo dnf install ./ctrlpanel-0.6.0-1.x86_64.rpm`, or import the publisher's key; `rpm -i --nosignature` only after checking SHA256SUMS |
 | no man page after installing a package | the image skips documentation (Fedora's container images set `tsflags=nodocs` in `/etc/dnf/dnf.conf`); `ctrlpanel manpage \| man -l -` works anyway |
+| `ctrlpanel: ... isn't the key this script was published with` | the key on the site isn't the one the installer carries: a deployment half-way (try again in a minute), or someone changed it; don't work around it |
+| apt `NO_PUBKEY`, dnf `repomd.xml GPG signature verification error` or pacman `invalid or corrupted database (PGP signature)` for ctrlpanel | the repository is signed with a key the host doesn't have (the key was replaced or extended): run the installer again, which fetches the current key, after checking its fingerprint |
 | `cannot execute binary file: Exec format error` | not x86_64 (a Raspberry Pi, an ARM server): build from source |
 | `the panel needs a terminal` | stdin or stdout isn't a terminal (a pipe, `ssh host cmd` without `-t`); use `ssh -t`, or the commands |
 | `TERM=dumb can't show the panel` | Emacs shells, some CI consoles; use a terminal emulator, or the commands |
@@ -471,3 +661,10 @@ binary: cargo audit, Syft, Trivy and Grype [12].
 13. GNU Guix, zsh configure flags (`--disable-site-fndir`): https://debbugs.gnu.org/db/41/41662.html
 14. RPM 6.0.0 release notes, enforcing signature checking by default: https://rpm.org/releases/6.0.0
 15. Fedora change, enforcing signature checking by default (Fedora 45): https://fedoraproject.org/wiki/Changes/Enforcing_signature_checking_by_default
+16. Debian wiki, Instructions to connect to a third-party repository (keyrings, Signed-By, no trusted.gpg.d or apt-key): https://wiki.debian.org/DebianRepository/UseThirdParty
+17. DNF configuration reference, `repo_gpgcheck` and `skip_if_unavailable`: https://dnf.readthedocs.io/en/latest/conf_ref.html
+18. Debian wiki, repository format, Date and Valid-Until: https://wiki.debian.org/DebianRepository/Format
+19. GitHub, security hardening for GitHub Actions, pinning actions to a full-length commit SHA: https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions
+20. GitHub Pages limits: https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits
+21. About releases (file size limit): https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases
+22. GitHub, configuring a publishing source for a Pages site (GitHub Actions): https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site

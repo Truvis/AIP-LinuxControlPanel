@@ -4,7 +4,8 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 # Build a complete release into dist/: the binary (for glibc 2.17, with cargo-zigbuild), the .deb
-# and .rpm (when dpkg-deb and rpmbuild are there), the source tarball for the PKGBUILD,
+# and .rpm (when dpkg-deb and rpmbuild are there), the source tarball for the PKGBUILD, the
+# binary tarball (the binary, man page, completions and licenses) for the prebuilt Arch package,
 # THIRD-PARTY-LICENSES.txt, the SBOM (with cargo-cyclonedx) and SHA256SUMS over all of them. Runs
 # the unit tests first, and refuses a binary that needs a glibc newer than 2.17.
 #
@@ -76,6 +77,8 @@ python3 packaging/sbom.py dist/ctrlpanel.cdx.json || echo "release: no SBOM (car
 if command -v dpkg-deb >/dev/null 2>&1; then sh packaging/deb/build-deb.sh dist/ctrlpanel-x86_64-linux-gnu dist; fi
 if command -v rpmbuild >/dev/null 2>&1; then sh packaging/rpm/build-rpm.sh dist/ctrlpanel-x86_64-linux-gnu dist; fi
 sh packaging/make-source-tarball.sh dist >/dev/null
+# the binary with its man page, completions and licenses: what the Arch packages are made from
+sh packaging/make-binary-tarball.sh dist/ctrlpanel-x86_64-linux-gnu dist >/dev/null
 rm -f packaging/arch/ctrlpanel-rs-*.tar.gz   # an older release's tarball doesn't belong next to this PKGBUILD
 cp dist/ctrlpanel-rs-"$version".tar.gz packaging/arch/
 
@@ -86,6 +89,9 @@ echo
 echo "dist/ for ctrlpanel $version:"
 (cd dist && ls -l)
 echo
-echo "Sign the checksums before publishing, for example:"
+echo "Sign before publishing: with the packaging key (signs the .rpm, writes SHA256SUMS again and"
+echo "SHA256SUMS.asc; the release workflow does this),"
+echo "  sh packaging/repo/sign-release.sh KEYDIR dist"
+echo "or the checksums alone:"
 echo "  cosign sign-blob --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS"
 echo "  minisign -Sm dist/SHA256SUMS"

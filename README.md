@@ -46,10 +46,24 @@ how it works. The full reference (every key, command, check and limit) is
 
 ## Quick start
 
-One line. It works out your distribution, installs whatever is missing (git, curl, a C
-compiler, CA certificates, and Rust 1.88 or newer through rustup when the machine has no Rust
-that new), clones this repository, builds ctrlpanel and installs it with its man page and
-shell completions:
+**With your package manager** (apt, dnf, yum or pacman), from the first published release on;
+until then this address answers 404, and the source line below is the way in:
+
+```bash
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+```
+
+It adds ctrlpanel's signed repository to the system's package manager and installs the prebuilt
+binary (x86-64, glibc 2.17 or newer): nothing is compiled. Updates then come with the system's
+own (`apt upgrade`, `dnf upgrade`, `pacman -Syu`), and `| sudo sh -s -- --remove` takes it all
+away again. Tested in containers of all 15 distributions listed above, including an update and a
+repository signed with the wrong key (refused). The steps by hand, and what is verified, are in
+[Package repository](ctrlpanel-rs/docs/DEPLOY.md#package-repository-apt-dnf-pacman).
+
+**From source**, one line. It works out your distribution, installs whatever is missing (git,
+curl, a C compiler, CA certificates, and Rust 1.88 or newer through rustup when the machine has
+no Rust that new), clones this repository, builds ctrlpanel and installs it with its man page
+and shell completions:
 
 ```bash
 (curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
@@ -92,8 +106,8 @@ installed a working binary; the wget fallback ran on a Debian 12 with no curl.
 
 ## Install step by step
 
-There is no prebuilt release on GitHub yet, so the way in is clone, build, install. It takes a
-few minutes, most of it the release build. Build as your normal user and install with `sudo`:
+Before the first published release (and on other architectures), the way in is clone, build,
+install. It takes a few minutes, most of it the release build. Build as your normal user and install with `sudo`:
 rustup puts cargo in your home directory, where root's `PATH` won't find it.
 
 **1. Build tools and git** (one block, for your distribution):

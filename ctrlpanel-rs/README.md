@@ -23,7 +23,18 @@ terminal escape sequences before it is drawn.
 
 ## Quick start
 
-One line: it works out the distribution, installs whatever is missing (git, curl, a C compiler,
+With the system's package manager (apt, dnf, yum or pacman), once the first release is published
+(until then this address answers 404; use the source line below):
+
+```bash
+curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+```
+
+It adds ctrlpanel's signed repository and installs the prebuilt binary; updates then come with
+`apt upgrade`, `dnf upgrade` or `pacman -Syu`. Details, the steps by hand and removal:
+[docs/DEPLOY.md](docs/DEPLOY.md#package-repository-apt-dnf-pacman).
+
+From source, in one line: it works out the distribution, installs whatever is missing (git, curl, a C compiler,
 CA certificates, Rust 1.88 or newer through rustup), clones the repository, builds ctrlpanel and
 installs it with its man page and completions. Run it as your normal user (it uses `sudo` only
 for packages and the install):
