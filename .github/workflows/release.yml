@@ -4,7 +4,7 @@
 # Publishes a release and the package repositories. A release is built (ctrlpanel-rs/packaging/
 # release.sh), signed and published as a GitHub release when:
 #   - main gets a commit whose Cargo.toml version has no release and no tag yet (a version bump
-#     merged): the workflow creates the tag vX.Y.Z on that commit;
+#     merged, or a fix after a release that failed): the workflow creates the tag vX.Y.Z on it;
 #   - a tag vX.Y.Z is pushed;
 #   - it is run by hand (Actions, release, Run workflow) with a tag, to build that tag again (or to
 #     tag the chosen branch, if the tag doesn't exist yet).
@@ -20,13 +20,9 @@ name: release
 
 on:
   push:
+    # every commit on main: the plan job (seconds) decides whether there is anything to do
     tags: ["v*"]
     branches: [main]
-    # on main, only what can change a release or the repositories
-    paths:
-      - ctrlpanel-rs/Cargo.toml
-      - ctrlpanel-rs/packaging/**
-      - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
       tag:
@@ -56,6 +52,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       release: ${{ steps.plan.outputs.release }}
       ref: ${{ steps.plan.outputs.ref }}
+      pages: ${{ steps.plan.outputs.pages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,6 +65,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          BEFORE: ${{ github.event.before }}
         run: sh ctrlpanel-rs/packaging/repo/release-plan.sh >> "$GITHUB_OUTPUT"
 
   release:
@@ -159,9 +157,9 @@ jobs:
   pages:
     name: Build the package repositories
     needs: [plan, release]
-    # after a release, or on its own (no release to make) when main's scripts changed or it is
-    # run by hand with no tag; never after a failed release
-    if: always() && needs.plan.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    # after a release, or on its own (no release to make) when main's packaging scripts or this
+    # workflow changed or it is run by hand with no tag; never after a failed release
+    if: always() && needs.plan.outputs.pages == 'true' && (needs.release.result == 'success' || needs.release.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
       contents: read

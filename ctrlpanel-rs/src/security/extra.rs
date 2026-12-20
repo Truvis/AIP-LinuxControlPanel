@@ -1920,7 +1920,8 @@ mod tests {
         w("/root/.profile", "export PATH=/usr/bin::/usr/sbin\n");
         let p = root_path_detect(&ctx, &c);
         assert_eq!(p.status, super::super::Status::Fail);
-        assert!(p.items[0].contains("an empty entry"));
+        // run by a user other than root, the temporary tree is that user's, which is a finding too
+        assert!(p.items.iter().any(|i| i.contains("an empty entry")), "{:?}", p.items);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -545,8 +545,10 @@ binary: cargo audit, Syft, Trivy and Grype [12].
 
 [.github/workflows/release.yml](../../.github/workflows/release.yml) publishes a release when
 `main` gets a commit whose Cargo.toml version has no release and no tag yet (a version bump
-merged: the workflow tags that commit `vX.Y.Z` itself), or when a tag `vX.Y.Z` is pushed
-([packaging/repo/release-plan.sh](../packaging/repo/release-plan.sh) decides). It then:
+merged, or the next commit after a release run that failed: the workflow tags that commit
+`vX.Y.Z` itself), or when a tag `vX.Y.Z` is pushed
+([packaging/repo/release-plan.sh](../packaging/repo/release-plan.sh) decides, in seconds, on
+every commit to `main`). It then:
 
 1. builds the release with `release.sh` (tests, the glibc 2.17 binary, .deb, .rpm, tarballs,
    SBOM, sums) on Ubuntu 24.04, refusing a tag that isn't Cargo.toml's version;
@@ -556,8 +558,8 @@ merged: the workflow tags that commit `vX.Y.Z` itself), or when a tag `vX.Y.Z` i
    pacman repositories with `build-repos.sh` (each in a container of its own family: Debian 12,
    AlmaLinux 9, Arch), signs them, and deploys the folder to GitHub Pages.
 
-A commit on `main` that changes the packaging scripts or the workflow, without a new version,
-runs step 3 alone, so the repositories always come from the current scripts. Run it by hand
+A commit on `main` that changes `packaging/repo/` or the workflow, without a new version, runs
+step 3 alone, so the repositories always come from the current scripts. Run it by hand
 (Actions, release, Run workflow) with a tag to build that release again, or with no tag to
 rebuild only the repositories, after changing the key. Third-party
 actions are pinned to full commit SHAs, as GitHub's hardening guide recommends [19]. GitHub's
