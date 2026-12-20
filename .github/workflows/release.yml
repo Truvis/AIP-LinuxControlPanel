@@ -1,11 +1,17 @@
 # Copyright (c) 2026 TRUValue Information Security
 # SPDX-License-Identifier: MIT
 #
-# A tag vX.Y.Z builds the release (ctrlpanel-rs/packaging/release.sh), signs it, publishes it as
-# a GitHub release, then rebuilds the signed apt, dnf and pacman repositories from the newest
-# releases and deploys them to GitHub Pages. Run it by hand (Actions, release, Run workflow) to
-# build a tag again, or with no tag to rebuild only the repositories (after changing the key or
-# these scripts). Setting up: ctrlpanel-rs/docs/DEPLOY.md, "Package repositories".
+# Publishes a release and the package repositories. A release is built (ctrlpanel-rs/packaging/
+# release.sh), signed and published as a GitHub release when:
+#   - main gets a commit whose Cargo.toml version has no release and no tag yet (a version bump
+#     merged): the workflow creates the tag vX.Y.Z on that commit;
+#   - a tag vX.Y.Z is pushed;
+#   - it is run by hand (Actions, release, Run workflow) with a tag, to build that tag again (or to
+#     tag the chosen branch, if the tag doesn't exist yet).
+# After a release, and after any other change on main to the scripts or this file, the signed apt,
+# dnf and pacman repositories are rebuilt from the newest releases and deployed to GitHub Pages
+# (run by hand with no tag to do only that). Setting up: ctrlpanel-rs/docs/DEPLOY.md, "Publishing
+# the package repositories".
 #
 # Secrets: CTRLPANEL_SIGNING_KEY (the armored secret key) and, if it has one,
 # CTRLPANEL_SIGNING_PASSPHRASE. Third-party actions are pinned to full commit SHAs.
@@ -15,6 +21,12 @@ name: release
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    # on main, only what can change a release or the repositories
+    paths:
+      - ctrlpanel-rs/Cargo.toml
+      - ctrlpanel-rs/packaging/**
+      - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
       tag:
@@ -35,14 +47,38 @@ env:
   KEEP_RELEASES: "5"
 
 jobs:
+  plan:
+    name: Decide what to publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
+      ref: ${{ steps.plan.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: sh ctrlpanel-rs/packaging/repo/release-plan.sh >> "$GITHUB_OUTPUT"
+
   release:
     name: Build, sign and publish the release
-    if: github.event_name == 'push' || inputs.tag != ''
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
-      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      TAG: ${{ needs.plan.outputs.tag }}
       GH_REPO: ${{ github.repository }}
     defaults:
       run:
@@ -50,7 +86,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ env.TAG }}
+          # the tag, or the commit it is about to be created on
+          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
 
       - name: The tag names Cargo.toml's version
@@ -112,15 +149,19 @@ jobs:
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
-          else
+          elif gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" dist/* --verify-tag --title "ctrlpanel $version" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            # no tag yet (a version bump on main): the release creates it on the commit built
+            gh release create "$TAG" dist/* --target "$(git rev-parse HEAD)" --title "ctrlpanel $version" --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
   pages:
     name: Build the package repositories
-    needs: release
-    # after a release, or on its own when run by hand with no tag
-    if: always() && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    needs: [plan, release]
+    # after a release, or on its own (no release to make) when main's scripts changed or it is
+    # run by hand with no tag; never after a failed release
+    if: always() && needs.plan.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
