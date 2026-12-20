@@ -345,6 +345,15 @@ every group on Debian 12 and the eight AlmaLinux 9's kernel has, both guests sid
 prepared afresh from its cloud image. None failed, and every count matched the table above. The
 kernel group also runs Tuning now: 16 and 2 on both.
 
+Fedora 44 and Ubuntu 24.04 on main as of #127 (Storage's tabs read in the background), every
+group, side by side: none failed, every count as in the table above (Fedora 44's controls 46, 47
+and 126, as after #117; Ubuntu 24.04's `mac_ui.py` 12), and Tuning 16 and 2 on both. Ubuntu
+24.04's raid group didn't boot the first time: getty's "login:" came before cloud-init's last
+lines, and `qemu_vm.py` matched it only at the end of the console output, so it waited out its
+900 seconds. That guest was also left running, slowing every group after it. `qemu_vm.py` now
+sends a newline after a quiet minute, so getty prints the prompt again, and `sweep_vm.py` stops a
+guest it gave up on. The raid group again, with that: 42 and 14.
+
 The Tuning screen on a real kernel (`e2e-tuning.sh` and `tuning_ui.py`) is in its own section below:
 Debian 12 (perf_event_paranoid 3) and Ubuntu 24.04 (4).
 
