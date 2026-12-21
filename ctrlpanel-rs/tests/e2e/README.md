@@ -1333,14 +1333,25 @@ Results (this branch's build for glibc 2.17):
   Prometheus scraped `net metrics --http` behind an inetd-style listener (each connection as
   standard input and output, as `Accept=yes` gives it): target up, the hostile labels read back
   exactly; node_exporter read the textfile, `node_textfile_scrape_error` 0.
-- `e2e-netmon-systemd.sh` on the 15 sweep distributions: SYSTEMD_RESULTS
+- `e2e-netmon-systemd.sh` on the 15 sweep distributions (systemd 239 to 262): 43 passed, 0 failed
+  each. Debian 12, Ubuntu 24.04, AlmaLinux 8, Rocky 8, Arch and Fedora 44 ran the final build;
+  the other nine the build one step before it (the same but for the interpreter list and the
+  total cap, which this suite doesn't reach). Another address was refused at the socket and
+  answered once allowed on every one, AlmaLinux 8 and Rocky 8 (systemd 239) included.
+  `systemd-analyze security`: the sampler 2.7 (systemd 239) to 3.1, OK, for its two new
+  capabilities (2.2 to 2.6 before); a scrape 0.8 (239, SAFE) to 1.3, OK.
+- Network's walk (`AUDIT_SECTIONS=6`: every screen, popup and key of its 21 tabs) and the latency
+  check, as root and as nobody, on the final build: Debian 12 197 and 180 screens, Ubuntu 24.04
+  196 and 181, AlmaLinux 8 206 and 184, Rocky 8 204 and 184, Arch 209 and 191, Fedora 44 197
+  and 179, all passed; 126 views each, none over 0.5 s, the slowest 0.28 s (Packages › Catalog
+  on AlmaLinux 8, Kernel › Hardware on Arch).
 - Network › Egress with real samples, driven with pyte as root and as nobody (`egress_ui.py`): the table, a
   deleted program, Enter's destinations, the alert form for the selected program, the
   Prometheus form, ↓ in Alerts and in TCP health, nobody seeing counts and no destinations: 21
   passed, 0 failed.
 - The command line on all 15 sweep distributions, root and nobody (`e2e-netdiag-cli.sh`, now with
   `net metrics`, `--http` fed from a file, `net egress` and the new refusals): 63 passed, 0
-  failed each. Unit tests: UNIT_RESULTS passed.
+  failed each. Unit tests: 644 passed.
 
 Found and fixed on the way:
 - `net metrics --http` was refused by the option parser ("unknown option --http") before the
@@ -1359,6 +1370,10 @@ Found and fixed on the way:
   effect in that case"). An endpoint on an outside address is now refused where the unified
   cgroup hierarchy isn't mounted, its plan says a firewall rule is the second lock, and the
   scrape service has `IPAddressDeny=any` of its own, as the man page advises.
+- RHEL 8's system Python is /usr/libexec/platform-python3.6, which the interpreter list didn't
+  know: every system Python script (dnf among them) was one program. Found by the systemd suite
+  on AlmaLinux 8 and Rocky 8; `platform-python` (and `python3.6m`-style names, pypy, zsh, ksh)
+  are in the list now.
 - The profile's first sample alerted on everything already running when a rule had `after 0`:
   it is now the baseline, as the first sample is for the rates.
 - The profile was capped per program (1,000 destinations) and in programs (2,000): a user

@@ -886,7 +886,7 @@ as long as the samples; at most 500 programs, 1,000 destinations each and 20,000
 oldest seen going first (1.5 MB at that size; a sample then takes about 30 ms). To name another
 user's process the sampler's service keeps CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH besides
 CAP_NET_RAW (reading /proc/PID/exe and the sockets in /proc/PID/fd); `systemd-analyze security`
-rates it 3.1 for that, OK.
+rates it 2.7 (systemd 239) to 3.1 for that, OK.
 
 The rules that use it:
 
