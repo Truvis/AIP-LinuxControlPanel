@@ -525,7 +525,31 @@ every minute: it adds a row per interface to
 .IR /etc/ctrlpanel/net\-alerts.conf .
 Off keeps the samples and the rules. Kept 30 days unless
 .B keep
-says otherwise.
+says otherwise. Each sample also records which programs connect out, and to where
+(the egress profile, from
+.BR "ss \-tuanp" ).
+.TP
+\fBnet monitor prometheus on\fP [\fBlisten\fP \fIADDR\fP:\fIPORT\fP] [\fBallow\fP \fIADDR\fP|\fICIDR\fP...] | \fBnet monitor prometheus off\fP
+Serve the monitor's metrics at
+.RI http:// ADDR : PORT /metrics
+(127.0.0.1:19100 unless given): a systemd socket
+.RI ( ctrlpanel\-metrics.socket ,
+.BR Accept=yes )
+starts
+.B ctrlpanel net metrics \-\-http
+for each scrape as a dynamic user with no capabilities; no program stays running. Addresses
+other than loopback and those allowed are refused
+.RB ( IPAddressDeny=any ).
+A port something already listens on is refused.
+.TP
+\fBnet monitor textfile\fP [\fIDIR\fP|\fBoff\fP]
+Write the metrics to
+.IR DIR /ctrlpanel_net.prom
+at each sample (a new file renamed over the old) for node_exporter's textfile collector;
+.I DIR
+is read from node_exporter's
+.B \-\-collector.textfile.directory
+when left out.
 .TP
 \fBnet usage\fP [\fIIFACE\fP] [\fBrange\fP \fB1h\fP|\fB6h\fP|\fB24h\fP|\fB7d\fP|\fB30d\fP] [\fB\-\-json\fP]
 Traffic per interface from the samples: average rates, the busiest minute, totals, errors,
@@ -541,12 +565,27 @@ add or remove a rule. A rule is one of
 \fBgateway loss above\fP \fIPCT\fP,
 \fBdns\fP \fINAME\fP or
 \fBinternet\fP, each but flap with an optional \fBfor\fP \fIMIN\fP (that many samples in a
-row); \fIIFACE\fP \fB*\fP checks each interface. An alert goes to the journal
+row); \fIIFACE\fP \fB*\fP checks each interface. Or an egress rule:
+\fBegress new\-program\fP,
+\fBegress new\-port\fP \fIPROGRAM\fP|\fB*\fP or
+\fBegress new\-dest\fP \fIPROGRAM\fP, each with an optional \fBafter\fP \fIDAYS\fP
+(7 unless given): a program, a port or an address new to the egress profile, once that many
+days of learning are over. An alert goes to the journal
 .RB ( "journalctl \-t ctrlpanel\-netmon" )
 once when it starts and once when it ends.
 .TP
 \fBnet sample\fP [\fB\-\-dry\-run\fP] [\fB\-\-json\fP]
 Take one sample now: what the timer runs. With \fB\-\-dry\-run\fP nothing is written.
+.TP
+\fBnet egress\fP [\fIPROGRAM\fP] [\fB\-\-json\fP]
+The egress profile: each program that has connected out, its systemd unit, ports, and the
+addresses it went to with first and last seen. Kept for root
+.RI ( /var/lib/ctrlpanel\-net/egress.json ,
+mode 0600); other users get the counts.
+.TP
+\fBnet metrics\fP [\fB\-\-http\fP]
+The monitor's metrics in Prometheus's text format; with \fB\-\-http\fP, answer one HTTP
+request on standard input and output (what the socket's service runs).
 .SS Accounts, fstab, packages and firewall rules
 Accounts change through
 .BR useradd ,

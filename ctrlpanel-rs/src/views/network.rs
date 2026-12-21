@@ -22,7 +22,7 @@ use crate::ui::*;
 use crate::util::fmt_bytes;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 20] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding", "Diagnose", "Speed test", "Path", "Compare", "LAN test", "Live rates", "TCP health", "History", "Usage", "Alerts"];
+const SUBS: [&str; 21] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding", "Diagnose", "Speed test", "Path", "Compare", "LAN test", "Live rates", "TCP health", "History", "Usage", "Alerts", "Egress"];
 /// Traffic: which processes use the network and how much, with a drill-down to one's connections.
 const TRAFFIC: usize = 6;
 /// Tools: ping, the route, DNS, a TCP port.

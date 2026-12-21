@@ -3,7 +3,8 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# Network › Diagnose's and the monitor's commands in a plain container of any distribution, as root and as nobody:
+# Network › Diagnose's and the monitor's commands (Usage, Alerts, Egress, the metrics for
+# Prometheus) in a plain container of any distribution, as root and as nobody:
 # whatever tools the image lacks (curl, ping, mtr, iperf3, python), every command answers (JSON
 # that parses as far as grep can tell, all twelve layers, no panic), says what is missing
 # instead of failing, and refuses bad input. No data is sent beyond the checks' few requests.
@@ -78,6 +79,25 @@ for who in root nobody; do
         run "$CP" net sample > /dev/null 2> "$T/e.err"; rc=$?
         [ "$rc" = 1 ] && grep -q "needs root" "$T/e.err" && ok "a sample as nobody: refused" || bad "sample as nobody: exit $rc $(cat "$T/e.err")"
     fi
+    # egress and Prometheus: the metrics as text and over HTTP on stdin/stdout (what the socket's
+    # service runs), the profile's absence explained, bad input refused
+    run "$CP" net metrics > "$T/m.prom" 2> "$T/e.err"; rc=$?
+    [ "$rc" = 0 ] && grep -q '^# TYPE ctrlpanel_net_receive_bytes_total counter$' "$T/m.prom" && grep -q '^ctrlpanel_build_info{version="' "$T/m.prom" && ok "net metrics: the text format" || bad "net metrics: exit $rc $(head -2 "$T/e.err")"
+    printf 'GET /metrics HTTP/1.1\r\nHost: x\r\nAccept: text/plain;version=0.0.4\r\n\r\n' > "$T/req"
+    run "$CP" net metrics --http < "$T/req" > "$T/h.txt" 2> "$T/e.err"; rc=$?
+    [ "$rc" = 0 ] && head -1 "$T/h.txt" | grep -q '^HTTP/1.1 200 OK' && grep -q '^ctrlpanel_net_up{' "$T/h.txt" && ok "net metrics --http: 200 and the metrics" || bad "metrics --http: exit $rc $(head -2 "$T/h.txt") $(head -2 "$T/e.err")"
+    printf 'DELETE / HTTP/1.1\r\n\r\n' | run "$CP" net metrics --http > "$T/h.txt" 2>&1
+    head -1 "$T/h.txt" | grep -q ' 405 ' && ok "net metrics --http: DELETE is 405" || bad "405: $(head -2 "$T/h.txt")"
+    : | run "$CP" net metrics --http > "$T/h.txt" 2>&1; rc=$?
+    [ "$rc" = 0 ] && head -1 "$T/h.txt" | grep -q ' 405 ' && ok "net metrics --http: an empty request answered, no hang" || bad "empty request: exit $rc $(head -2 "$T/h.txt")"
+    run "$CP" net egress > "$T/e.txt" 2>&1; rc=$?
+    [ "$rc" = 1 ] && grep -q "no egress profile" "$T/e.txt" && ok "net egress before monitoring: says so" || bad "net egress: exit $rc $(head -2 "$T/e.txt")"
+    run "$CP" net alerts add egress new-dest '*' --dry-run > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && ok "egress new-dest * refused: $(head -1 "$T/e.err" | cut -c1-80)" || bad "new-dest *: exit $rc"
+    run "$CP" net monitor prometheus on listen nonsense --dry-run > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && ok "prometheus on listen nonsense: refused" || bad "bad listen: exit $rc"
+    run "$CP" net monitor textfile relative/dir --dry-run > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && ok "textfile relative/dir: refused" || bad "relative textfile dir: exit $rc"
 done
 
 echo

@@ -1291,6 +1291,96 @@ Found and fixed on the way:
   no man page, and each systemd words that its own way (239, 252 and 262 differ): the check leaves
   those lines out.
 
+### Egress profiles and Prometheus
+
+`e2e-netegress.sh` drives Network › Egress and the egress rules in the same kind of namespace lab:
+a client behind a router that accepts on every port used, connections held open by
+`egress-hold.py` (python, inert) through repeated samples. The positives copy what was reported:
+Redis turned miner, known on 6379 and then on a pool's 14433 (Migo, Cado Security and Darktrace
+2024, https://www.darktrace.com/blog/migo-a-redis-miner-with-novel-system-weakening-techniques),
+a mail gateway's `openssl s_client -connect IP:8080` (Barracuda ESG, Mandiant 2023,
+https://cloud.google.com/blog/topics/threat-intelligence/barracuda-esg-exploited-globally), and
+a program that deleted its own file. The negatives: what runs at the first sample (the
+baseline), inbound connections to a port served here, loopback, the same connections again, a
+rule still learning, a port rule that names another program. The variations: argv[0] and comm
+changed (`[kworker/0:1]`, `kworker`: the profile names the file that runs), connected UDP, an
+IPv4-mapped IPv6 socket (skipped where the kernel has no IPv6; the mapping is in the unit tests),
+interpreters named by their script, `python -c`, another user's process, a burst of 8 new
+programs (5 alerts and one that counts the rest), a connection that comes and goes between two
+samples (not seen: the documented blind spot). Then the profile as root and as nobody (counts
+only), the metrics, the textfile (written atomically; a directory that is a link refused), a
+destination older than kept forgotten and new again when it comes back, a corrupt profile, and
+the rule refusals.
+
+```bash
+docker run --rm --privileged -v "$PWD/work:/work" IMAGE sh /work/e2e-netegress.sh
+```
+
+`e2e-netmon-systemd.sh` (above) now also checks, where systemd runs: the sampler's service names
+another user's connection from inside its sandbox (CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH), the
+textfile written through `ReadWritePaths=` and taken away again, an older service file updated
+by `monitor on`, and the endpoint: GET 200 with `text/plain; version=0.0.4`, HEAD without a
+body, 404, 405, each scrape a dynamic user with no capabilities and no new privileges, a client
+that sends nothing dropped after 5 seconds, six that hang up mid-answer (three with a reset) not
+counted as failures, `systemd-analyze verify` silent, another address refused at the socket and
+answered once allowed, a busy port refused, bad input refused, `off` leaving nothing listening.
+
+Results (this branch's build for glibc 2.17):
+- `e2e-netegress.sh` in a privileged Debian 12 container: 43 passed, 0 failed (IPv4-mapped IPv6
+  skipped: no IPv6 in this kernel).
+- `promtool check metrics` (Prometheus 3.17) on the lab's metrics, the endpoint's and the
+  textfile, and on metrics with hostile label values (`"`, `\`, spaces): nothing to say. A real
+  Prometheus scraped `net metrics --http` behind an inetd-style listener (each connection as
+  standard input and output, as `Accept=yes` gives it): target up, the hostile labels read back
+  exactly; node_exporter read the textfile, `node_textfile_scrape_error` 0.
+- `e2e-netmon-systemd.sh` on the 15 sweep distributions (systemd 239 to 262): 43 passed, 0 failed
+  each. Debian 12, Ubuntu 24.04, AlmaLinux 8, Rocky 8, Arch and Fedora 44 ran the final build;
+  the other nine the build one step before it (the same but for the interpreter list and the
+  total cap, which this suite doesn't reach). Another address was refused at the socket and
+  answered once allowed on every one, AlmaLinux 8 and Rocky 8 (systemd 239) included.
+  `systemd-analyze security`: the sampler 2.7 (systemd 239) to 3.1, OK, for its two new
+  capabilities (2.2 to 2.6 before); a scrape 0.8 (239, SAFE) to 1.3, OK.
+- Network's walk (`AUDIT_SECTIONS=6`: every screen, popup and key of its 21 tabs) and the latency
+  check, as root and as nobody, on the final build: Debian 12 197 and 180 screens, Ubuntu 24.04
+  196 and 181, AlmaLinux 8 206 and 184, Rocky 8 204 and 184, Arch 209 and 191, Fedora 44 197
+  and 179, all passed; 126 views each, none over 0.5 s, the slowest 0.28 s (Packages › Catalog
+  on AlmaLinux 8, Kernel › Hardware on Arch).
+- Network › Egress with real samples, driven with pyte as root and as nobody (`egress_ui.py`): the table, a
+  deleted program, Enter's destinations, the alert form for the selected program, the
+  Prometheus form, ↓ in Alerts and in TCP health, nobody seeing counts and no destinations: 21
+  passed, 0 failed.
+- The command line on all 15 sweep distributions, root and nobody (`e2e-netdiag-cli.sh`, now with
+  `net metrics`, `--http` fed from a file, `net egress` and the new refusals): 63 passed, 0
+  failed each. Unit tests: 644 passed.
+
+Found and fixed on the way:
+- `net metrics --http` was refused by the option parser ("unknown option --http") before the
+  command saw it: every scrape through the socket would have failed. The unit tests called the
+  HTTP code directly; the real Prometheus scrape found it. `--http` is now a global option, and
+  the command-line check feeds it a request from a file on every distribution.
+- A program new in a sample with two connections was reported as new and then as connecting to
+  a new address. One alert per new program now.
+- A scraper that hung up mid-answer ended the scrape with SIGPIPE and left a failed unit in
+  `systemctl --failed` (seen once on Ubuntu 26.04). The scrape now ignores SIGPIPE and a closed
+  or reset connection.
+- ↑ and ↓ didn't move the selection on Usage, Alerts and Egress, nor on Diagnose's tables (the
+  views never passed them to their table; only the mouse could). Found by the pyte check.
+- systemd skips `IPAddressAllow=`/`IPAddressDeny=` where the kernel or hierarchy lacks cgroup
+  eBPF, logging it only at debug level (systemd.resource-control(5): "These settings will have no
+  effect in that case"). An endpoint on an outside address is now refused where the unified
+  cgroup hierarchy isn't mounted, its plan says a firewall rule is the second lock, and the
+  scrape service has `IPAddressDeny=any` of its own, as the man page advises.
+- RHEL 8's system Python is /usr/libexec/platform-python3.6, which the interpreter list didn't
+  know: every system Python script (dnf among them) was one program. Found by the systemd suite
+  on AlmaLinux 8 and Rocky 8; `platform-python` (and `python3.6m`-style names, pypy, zsh, ksh)
+  are in the list now.
+- The profile's first sample alerted on everything already running when a rule had `after 0`:
+  it is now the baseline, as the first sample is for the rates.
+- The profile was capped per program (1,000 destinations) and in programs (2,000): a user
+  opening connections from many programs could grow it toward two million entries, read and
+  written by root each minute. 20,000 destinations in all now (500 programs), the oldest seen
+  going first: 1.5 MB, a sample 24 to 31 ms (20 ms of CPU, 12 MB at most).
+
 ### fish
 
 In fish the commands are the same, except the `for` loops (`for d in noble stonking alma9 alma10;

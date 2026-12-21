@@ -272,9 +272,24 @@ USAGE
   ctrlpanel net alerts add RULE...            add a rule: rate IFACE rx|tx|any above MBPS[%] [for MIN],
                                               errors|drops IFACE above N [for MIN], down IFACE [for MIN],
                                               flap IFACE above N in MIN, gateway loss above PCT [for MIN],
-                                              dns NAME [for MIN], internet [for MIN] (IFACE * for each)
+                                              dns NAME [for MIN], internet [for MIN] (IFACE * for each),
+                                              egress new-program|new-port PROGRAM|new-dest PROGRAM
+                                              [after DAYS] (a program, a port or an address new
+                                              to the egress profile once DAYS of learning are over)
   ctrlpanel net alerts remove N               remove rule N (as net alerts numbers them)
   ctrlpanel net sample [--dry-run] [--json]   take one sample now (what the timer runs each minute)
+  ctrlpanel net egress [PROGRAM] [--json]     the egress profile: each program that connects out, its
+                                              unit, ports and destinations with first and last seen
+                                              (root reads it; others get the counts)
+  ctrlpanel net metrics                       the monitor's metrics in Prometheus's text format
+  ctrlpanel net monitor prometheus on [listen ADDR:PORT] [allow ADDR|CIDR...]
+                                              serve them at http://ADDR:PORT/metrics (127.0.0.1:19100
+                                              by default): a systemd socket starts a sandboxed
+                                              `net metrics --http` for each scrape; others refused
+  ctrlpanel net monitor prometheus off        stop serving them
+  ctrlpanel net monitor textfile [DIR|off]    write DIR/ctrlpanel_net.prom at each sample for
+                                              node_exporter's textfile collector (DIR found from its
+                                              command line when left out)
 
   ctrlpanel netdisk [--json]                  network block devices: NBD devices (nbd-client) and
                                               iSCSI targets (iscsiadm), their disks and mounts
@@ -626,6 +641,8 @@ struct Opts {
     boot: bool,
     /// --wake: smart reads a spun-down drive too (it spins up).
     wake: bool,
+    /// --http: `net metrics` answers one HTTP request on standard input and output.
+    http: bool,
 }
 
 /// Parse the options, refuse control characters in arguments, detect the distribution, and
@@ -641,7 +658,7 @@ fn main() -> ExitCode {
     if util::is_root() {
         let _ = unsafe { util::harden_root_env() };
     }
-    let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false, boot: false, wake: false };
+    let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false, boot: false, wake: false, http: false };
     let mut pos: Vec<String> = Vec::new();
     // env::args() panics on an argument that isn't valid Unicode: such an argument ends the
     // program with a panic message rather than a usage error.
@@ -663,6 +680,7 @@ fn main() -> ExitCode {
             "--all" => o.all = true,
             "--boot" => o.boot = true,
             "--wake" => o.wake = true,
+            "--http" => o.http = true,
             "-h" | "--help" => {
                 print!("{HELP}\nABOUT\n");
                 for (k, v) in ABOUT {
@@ -2264,7 +2282,7 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     if let Some(v @ ("diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history")) = rest.first().map(String::as_str) {
         return netdiag_cmd(v, &rest[1..], o);
     }
-    if let Some(v @ ("usage" | "alerts" | "monitor" | "sample")) = rest.first().map(String::as_str) {
+    if let Some(v @ ("usage" | "alerts" | "monitor" | "sample" | "egress" | "metrics")) = rest.first().map(String::as_str) {
         return netmon_cmd(d, v, &rest[1..], o);
     }
     let ctx = Ctx::system(d.family);
@@ -3575,6 +3593,7 @@ fn temps_cmd(o: &Opts) -> ExitCode {
 /// `net diagnose|speed|path|compare|lan|tcp|history`: Network › Diagnose on the command line.
 /// ctrlpanel net usage | alerts | monitor | sample: the network monitor (history and alerts).
 fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::netmetrics as mx;
     use sys::netmon as nm;
     let fail = |e: String| {
         eprintln!("{e}");
@@ -3646,7 +3665,32 @@ fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 ["on"] => change(nm::on_plan(&ctx, &st)),
                 ["off"] => change(nm::off_plan(&st)),
                 ["keep", n] => change(n.parse().map_err(|_| "keep DAYS: a number of days".to_string()).and_then(|n| nm::keep_plan(&ctx, n))),
-                _ => fail("usage: ctrlpanel net monitor [status] | on | off | keep DAYS".into()),
+                ["prometheus", "off"] => change(mx::endpoint_off_plan(&ctx)),
+                ["prometheus", "on", more @ ..] => {
+                    let mut listen = mx::DEFAULT_LISTEN.to_string();
+                    let mut allow: Vec<String> = Vec::new();
+                    let mut it = more.iter();
+                    while let Some(w) = it.next() {
+                        match (*w, it.clone().next()) {
+                            ("listen", Some(v)) => {
+                                listen = v.to_string();
+                                it.next();
+                            }
+                            ("allow", Some(_)) => {
+                                allow.extend(it.by_ref().map(|a| a.to_string()));
+                            }
+                            _ => return fail("usage: ctrlpanel net monitor prometheus on [listen ADDR:PORT] [allow ADDR|CIDR...]".into()),
+                        }
+                    }
+                    change(mx::endpoint_plan(&ctx, &listen, &allow))
+                }
+                ["textfile", "off"] => change(mx::textfile_plan(&ctx, &st, None)),
+                ["textfile"] => match mx::node_exporter_dir(std::path::Path::new("/proc")) {
+                    Some(d) => change(mx::textfile_plan(&ctx, &st, Some(&d))),
+                    None => fail("textfile DIR: node_exporter's --collector.textfile.directory (none found running)".into()),
+                },
+                ["textfile", dir] => change(mx::textfile_plan(&ctx, &st, Some(dir))),
+                _ => fail("usage: ctrlpanel net monitor [status] | on | off | keep DAYS | prometheus on [listen ADDR:PORT] [allow CIDR...] | prometheus off | textfile [DIR|off]".into()),
             }
         }
         "alerts" => {
@@ -3754,7 +3798,78 @@ fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        _ => fail("usage: ctrlpanel net usage|alerts|monitor|sample".into()),
+        "metrics" => match words.as_slice() {
+            [] if o.http => match mx::serve_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(format!("metrics: {e}")),
+            },
+            [] => {
+                print!("{}", mx::render_system());
+                ExitCode::SUCCESS
+            }
+            _ => fail("usage: ctrlpanel net metrics [--http]".into()),
+        },
+        "egress" => {
+            let prog = match words.as_slice() {
+                [] => None,
+                [p] => Some(*p),
+                _ => return fail("usage: ctrlpanel net egress [PROGRAM] [--json]".into()),
+            };
+            let path = std::path::Path::new(nm::DATA_DIR).join("egress.json");
+            let e = match std::fs::read_to_string(&path) {
+                Ok(t) => match serde_json::from_str::<sys::netegress::Egress>(&t) {
+                    Ok(e) => e,
+                    Err(err) => return fail(format!("{}: {err}", path.display())),
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let st = nm::status(&ctx);
+                    if o.json {
+                        json(&st.egress);
+                        return ExitCode::SUCCESS;
+                    }
+                    println!("{} program(s) connect out; which, and to where, is kept for root alone ({}, mode 0600)", st.egress.programs.len(), path.display());
+                    return ExitCode::SUCCESS;
+                }
+                Err(_) => {
+                    let st = nm::status(&ctx);
+                    return fail(if st.via.is_empty() { "no egress profile: monitoring is off (ctrlpanel net monitor on)".into() } else { "no egress profile yet: it starts at the next sample".into() });
+                }
+            };
+            let pick: Vec<(&String, &sys::netegress::Prog)> = e.programs.iter().filter(|(k, p)| prog.is_none_or(|q| sys::netegress::matches(q, k, &p.unit))).collect();
+            if let Some(q) = prog
+                && pick.is_empty()
+            {
+                return fail(format!("{}: no program in the profile matches (a path, a name or a unit)", util::sanitize(q)));
+            }
+            if o.json {
+                json(&pick.iter().map(|(k, p)| ((*k).clone(), (*p).clone())).collect::<std::collections::BTreeMap<String, sys::netegress::Prog>>());
+                return ExitCode::SUCCESS;
+            }
+            println!("{} (learning since {}; {} connection(s) with no process to name in the last sample)", paint("Egress profile", "1"), util::fmt_local(e.started), e.unnamed);
+            if prog.is_none() {
+                let h = ["PROGRAM", "UNIT", "NOW", "DESTS", "PORTS", "FIRST SEEN", "LAST SEEN"];
+                println!("  {:<44} {:<28} {:>4} {:>6}  {:<24} {:<17} {}", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+                for (k, p) in &pick {
+                    let mut ports: Vec<(&String, &sys::netegress::Seen)> = p.ports.iter().collect();
+                    ports.sort_by(|a, b| b.1.n.cmp(&a.1.n).then(a.0.cmp(b.0)));
+                    let ports: Vec<&str> = ports.iter().take(4).map(|(k, _)| k.as_str()).collect();
+                    let name = if k.contains(" (deleted)") { paint(k, "31") } else { (*k).clone() };
+                    println!("  {:<44} {:<28} {:>4} {:>6}  {:<24} {:<17} {}", name, if p.unit.is_empty() { "-" } else { &p.unit }, p.now, p.dests.len(), ports.join(" "), util::fmt_local(p.seen.first), util::fmt_local(p.seen.last));
+                }
+                return ExitCode::SUCCESS;
+            }
+            for (k, p) in &pick {
+                println!();
+                println!("{}  unit {}  since {}, last {}, {} connection(s) now", paint(k, "1"), if p.unit.is_empty() { "-" } else { &p.unit }, util::fmt_local(p.seen.first), util::fmt_local(p.seen.last), p.now);
+                let mut d: Vec<(&String, &sys::netegress::Seen)> = p.dests.iter().collect();
+                d.sort_by(|a, b| b.1.last.cmp(&a.1.last).then(a.0.cmp(b.0)));
+                for (dest, s) in d {
+                    println!("  {:<46} {:<17} {:<17} {:>6}", dest, util::fmt_local(s.first), util::fmt_local(s.last), s.n);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        _ => fail("usage: ctrlpanel net usage|alerts|monitor|sample|egress|metrics".into()),
     }
 }
 
