@@ -400,6 +400,13 @@ python3 tests/e2e/popup_audit.py ./ctrlpanel 2 report.json
 AUDIT_SECTIONS="34" python3 tests/e2e/popup_audit.py ./ctrlpanel    # Services and Startup only
 ```
 
+`sweep.py` passes `AUDIT_SECTIONS`, `AUDIT_KINDS`, `AUDIT_SCAN` and `TAB_LIMIT` on to the suites
+it runs, so one section can be walked on several distributions:
+
+```bash
+EXTRA_CA=/path/to/proxy-ca.crt AUDIT_SECTIONS=6 SUITES="popup_audit.py popup_audit_user.py" python3 tests/e2e/sweep.py BINARY OUTDIR deb12 fed44
+```
+
 A popup is noticed by the key bar changing. The selected row's name, at the key bar's right end,
 is left out of that comparison: a move to another row changes it. Before that was left out, a
 move to row 2 read as a popup opened, so row 2's `i` was judged on the plain screen.
@@ -1171,6 +1178,58 @@ and ca-certificates (Debian 12 with those, for the results below).
 nobody, with whatever tools the image lacks: every command answers, all twelve layers are in the
 JSON, nothing panics, a missing tool is named, and bad input (an unknown interface, a server URL
 that isn't http(s), a host with a `;`, a target starting with `-`, an unknown size) is refused.
+
+`LAB_SKIP_SPEED=1` leaves out the shaped-link speed checks where the CPU, not the link, is the
+bottleneck (QEMU without KVM). The lab also runs in a Debian 12 guest, whose kernel has the IPv6
+the sandbox's container kernel lacks:
+
+```bash
+CTRLPANEL_WORK=work python3 tests/e2e/qemu_vm.py boot ndv6 debian-12-nocloud-amd64.qcow2 3072
+python3 tests/e2e/qemu_vm.py run ndv6 'apt-get install -y iproute2 iputils-ping iputils-tracepath mtr-tiny iperf3 curl python3 openssl iptables' 2400
+python3 tests/e2e/qemu_vm.py run ndv6 'LAB_SKIP_SPEED=1 sh /work/e2e-netdiag.sh' 5400
+```
+
+Results (this branch's build for glibc 2.17):
+- `e2e-netdiag.sh` in a privileged Debian 12 container: 44 passed, 0 failed. Bufferbloat 0.1 →
+  186 to 213 ms on the 400 ms queue, 13 ms on the 5 ms one; download 49.3 Mb/s on 50, upload 19
+  on 20; LAN 28.9 Mb/s on 30; a server that isn't there ends the speed test in 4 s, with curl's
+  reason (it took about two minutes: each of twenty URLs in curl's batch had its own connection
+  timeout).
+- The same in a Debian 12 guest (QEMU, TCG; kernel 6.1 with IPv6), `LAB_SKIP_SPEED=1`: 40 passed,
+  0 failed, IPv6 included: healthy, broken past the router, and as nobody.
+- `e2e-netdiag-cli.sh` on all 15 sweep distributions: 36 passed, 0 failed each.
+- The Network section's walk (`AUDIT_SECTIONS=6`, every screen, popup and key of its 18 tabs)
+  and the latency check (every section and tab, 0.5 s limit), as root and as nobody:
+  none failed. Root: Debian 12 164 screens, Fedora 44 169, AlmaLinux 9 170, Ubuntu 24.04 164,
+  Arch 171; nobody: 146, 148, 148, 147 and 158; latency 123 views each, root and nobody, the
+  slowest 0.16 s (Packages › Catalog). That walk ran on the build before the last fixes, which
+  change no screen but Diagnose's first visit: Network › Diagnose was the second-slowest switch
+  everywhere (0.13 to 0.15 s, `ip` run on the UI thread for the interface list); it now reads
+  them in the background, and here it left the five slowest (0.13 s before, under 0.08 after).
+  The walker leaves `r` alone (a key the shell owns elsewhere), so Diagnose's own run in the
+  panel was driven with pyte: all twelve layers, the verdict, the detail popup.
+- Unit tests: 627 passed, the DNS reply parser among them, fed 40,000 random and mutated replies.
+- Idle CPU on each Diagnose tab (`--dry-run`, 20 s after 15 s to settle): 0.0035 to 0.0074 s/s,
+  against 0.0085 on Interfaces. The binary grew by 0.6 MB (15.5 MB, against 14.9 for 0.6.0).
+
+Found and fixed on the way:
+- iperf3's report was read only after it exited: a long LAN test (20 s on 8 connections: 67,948
+  bytes, more than a pipe's 64 KiB) left iperf3 waiting on the write until the time limit.
+- The speed test asked an unreachable server twenty times before saying so (above).
+- Diagnose added systemd-resolved's servers even where /etc/resolv.conf doesn't point at its stub,
+  so programs never ask them; in a network namespace, resolvectl answers for the host's link.
+- The DNS probe's query id was the same on every run (RFC 5452 asks for a random one), and a
+  stream of other packets kept its receive loop past its timeout.
+- curl read ~/.curlrc (one in a HOME that sudo kept could change what it writes, and where): it
+  now runs with -q. Interface names refuse `.` and `..`.
+- Loaded latency counted the sizing transfer and each round's ramp-up: it now counts once a
+  round of parallel transfers has run 0.75 s.
+- A speed test that measured nothing (no curl, no answer) went into History as a row of dashes;
+  it now says why. Compare said "no ping answer" where ping isn't installed; the gateway check
+  now names that, with the neighbour table's state.
+- In the lab: under BBR (this kernel's default) the 400 ms queue never filled (27 to 46 ms, and
+  ping agreed), so the lab's web server sends with CUBIC; IPv6 addresses were flushed by the link
+  faults (`keep_addr_on_down`); a bare `wait` waited for the lab's servers.
 
 ### fish
 

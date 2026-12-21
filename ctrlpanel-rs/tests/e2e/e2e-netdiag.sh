@@ -47,6 +47,9 @@ cleanup
 
 # ------------------------------------------------------------------------------ the lab
 for ns in client router inet; do ip netns add "$ns"; ip -n "$ns" link set lo up; done
+# IPv6 addresses survive a link going down, as IPv4's do: the link and carrier faults below would
+# otherwise flush them, and IPv6 stayed broken for every check after
+for ns in client router; do add6 ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.keep_addr_on_down=1; done
 ip link add c0 netns client type veth peer name r0 netns router
 ip link add c1 netns client type veth peer name r2 netns router
 ip link add r1 netns router type veth peer name i0 netns inet
@@ -99,6 +102,8 @@ diagnose() { c "$CP" net diagnose "$@" --json > "$L/d.json" 2> "$L/d.err"; }
 st() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((c["st"] for c in d["checks"] if c["layer"]==sys.argv[2]), "none"))' "$L/d.json" "$1"; }
 res() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((c["result"] for c in d["checks"] if c["layer"]==sys.argv[2]), ""))' "$L/d.json" "$1"; }
 fails() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(c["layer"] for c in d["checks"] if c["st"]=="Fail"))' "$L/d.json"; }
+# why LAYER...: the failing checks' results and evidence, for a failure message
+why() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("; ".join(c["layer"]+": "+c["result"]+" ["+" | ".join(c["evidence"])+"]" for c in d["checks"] if c["st"]=="Fail"))' "$L/d.json"; }
 expect() { # expect LAYER STATUS[|STATUS] WHAT
     got=$(st "$1")
     case "|$2|" in *"|$got|"*) ok "$3: $1 is $got ($(res "$1"))" ;; *) bad "$3: $1 is $got, wanted $2 ($(res "$1"))" ;; esac
@@ -203,32 +208,46 @@ expect "Internet (IPv4)" Skip "and nothing beyond it is tried"
 section "as nobody"
 ip netns exec client setpriv --reuid=65534 --regid=65534 --clear-groups env -u https_proxy -u HTTPS_PROXY HOME=/tmp "$CP" net diagnose c0 --json > "$L/d.json" 2> "$L/d.err"
 f=$(fails)
-[ -z "$f" ] && ok "no layer fails as nobody" || bad "layers fail as nobody: $f ($(cat "$L/d.err"))"
+[ -z "$f" ] && ok "no layer fails as nobody" || bad "layers fail as nobody: $(why) $(cat "$L/d.err")"
 expect "Internet (IPv4)" Ok "as nobody, bound to c0"
 
 section "speed test against a shaped link"
-# 50 Mb/s down and 20 up, each with a big queue (400 ms): bufferbloat must show. The lab's web
-# server sends with CUBIC, as most servers do: under BBR (some kernels' default) the sender paces
-# at the bottleneck's rate and the queue never fills (27 to 46 ms here, against 182 with CUBIC)
-ip netns exec router tc qdisc add dev r0 root tbf rate 50mbit burst 64kb latency 400ms
-ip netns exec router tc qdisc add dev r1 root tbf rate 20mbit burst 64kb latency 400ms
-c "$CP" net speed c0 size small --json > "$L/s.json" 2> "$L/s.err"
-num() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=eval(sys.argv[2], {}, {"d": d}); print("" if v is None else round(v, 1))' "$L/s.json" "$1"; }
-down=$(num 'd["down_mbps"]'); up=$(num 'd["up_mbps"]'); idle=$(num 'd["idle"]["median"] if d["idle"] else None'); ld=$(num 'd["loaded_down"]["median"] if d["loaded_down"] else None')
-echo "    measured: down $down Mb/s, up $up Mb/s, idle $idle ms, loaded down $ld ms"
-python3 -c "import sys; sys.exit(0 if 40 <= float('${down:-0}') <= 55 else 1)" && ok "download $down Mb/s on a 50 Mb/s link" || bad "download $down Mb/s on a 50 Mb/s link"
-python3 -c "import sys; sys.exit(0 if 15 <= float('${up:-0}') <= 22 else 1)" && ok "upload $up Mb/s on a 20 Mb/s link" || bad "upload $up Mb/s on a 20 Mb/s link"
-BIG=$(python3 -c "print(float('${ld:-0}') - float('${idle:-0}'))")
-python3 -c "import sys; sys.exit(0 if $BIG > 30 else 1)" && ok "a 400 ms queue shows as bufferbloat ($idle → $ld ms)" || bad "the big queue doesn't show: $idle → $ld ms"
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["colo"]=="LAB" and "client_ip" in d else 1)' "$L/s.json" && ok "Cloudflare's headers read (location LAB)" || bad "the server's headers weren't read"
-# the same rate with a short queue: little bloat
-ip netns exec router tc qdisc replace dev r0 root tbf rate 50mbit burst 64kb latency 5ms
-ip netns exec router tc qdisc replace dev r1 root tbf rate 20mbit burst 64kb latency 5ms
-c "$CP" net speed c0 size small --json > "$L/s.json" 2> "$L/s.err"
-idle=$(num 'd["idle"]["median"] if d["idle"] else None'); ld=$(num 'd["loaded_down"]["median"] if d["loaded_down"] else None'); down=$(num 'd["down_mbps"]')
-python3 -c "import sys; s = float('${ld:-999}') - float('${idle:-0}'); sys.exit(0 if s < 30 and $BIG > 2 * s else 1)" && ok "a short queue shows little bloat ($idle → $ld ms, $down Mb/s), under half the big queue's" || bad "a short queue still shows bloat: $idle → $ld ms (big queue +$BIG ms)"
-ip netns exec router tc qdisc del dev r0 root
-ip netns exec router tc qdisc del dev r1 root
+# LAB_SKIP_SPEED=1 under emulation (QEMU without KVM): the CPU, not the shaped link, is the
+# bottleneck there, so no queue builds and the rates are the emulator's
+if [ -n "${LAB_SKIP_SPEED:-}" ]; then
+    echo "  -     shaped-link speed checks: not run (LAB_SKIP_SPEED)"
+else
+    # 50 Mb/s down and 20 up, each with a big queue (400 ms): bufferbloat must show. The lab's web
+    # server sends with CUBIC, as most servers do: under BBR (some kernels' default) the sender paces
+    # at the bottleneck's rate and the queue never fills (27 to 46 ms here, against 182 with CUBIC)
+    ip netns exec router tc qdisc add dev r0 root tbf rate 50mbit burst 64kb latency 400ms
+    ip netns exec router tc qdisc add dev r1 root tbf rate 20mbit burst 64kb latency 400ms
+    c "$CP" net speed c0 size small --json > "$L/s.json" 2> "$L/s.err"
+    num() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=eval(sys.argv[2], {}, {"d": d}); print("" if v is None else round(v, 1))' "$L/s.json" "$1"; }
+    down=$(num 'd["down_mbps"]'); up=$(num 'd["up_mbps"]'); idle=$(num 'd["idle"]["median"] if d["idle"] else None'); ld=$(num 'd["loaded_down"]["median"] if d["loaded_down"] else None')
+    echo "    measured: down $down Mb/s, up $up Mb/s, idle $idle ms, loaded down $ld ms"
+    python3 -c "import sys; sys.exit(0 if 40 <= float('${down:-0}') <= 55 else 1)" && ok "download $down Mb/s on a 50 Mb/s link" || bad "download $down Mb/s on a 50 Mb/s link"
+    python3 -c "import sys; sys.exit(0 if 15 <= float('${up:-0}') <= 22 else 1)" && ok "upload $up Mb/s on a 20 Mb/s link" || bad "upload $up Mb/s on a 20 Mb/s link"
+    BIG=$(python3 -c "print(float('${ld:-0}') - float('${idle:-0}'))")
+    python3 -c "import sys; sys.exit(0 if $BIG > 30 else 1)" && ok "a 400 ms queue shows as bufferbloat ($idle → $ld ms)" || bad "the big queue doesn't show: $idle → $ld ms"
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["colo"]=="LAB" and "client_ip" in d else 1)' "$L/s.json" && ok "Cloudflare's headers read (location LAB)" || bad "the server's headers weren't read"
+    # the same rate with a short queue: little bloat
+    ip netns exec router tc qdisc replace dev r0 root tbf rate 50mbit burst 64kb latency 5ms
+    ip netns exec router tc qdisc replace dev r1 root tbf rate 20mbit burst 64kb latency 5ms
+    c "$CP" net speed c0 size small --json > "$L/s.json" 2> "$L/s.err"
+    idle=$(num 'd["idle"]["median"] if d["idle"] else None'); ld=$(num 'd["loaded_down"]["median"] if d["loaded_down"] else None'); down=$(num 'd["down_mbps"]')
+    python3 -c "import sys; s = float('${ld:-999}') - float('${idle:-0}'); sys.exit(0 if s < 30 and $BIG > 2 * s else 1)" && ok "a short queue shows little bloat ($idle → $ld ms, $down Mb/s), under half the big queue's" || bad "a short queue still shows bloat: $idle → $ld ms (big queue +$BIG ms)"
+    ip netns exec router tc qdisc del dev r0 root
+    ip netns exec router tc qdisc del dev r1 root
+fi
+# a server that isn't there: the test ends in seconds, saying why (each URL of curl's batch of
+# twenty had its own connection timeout: two minutes before it gave up)
+t0=$(date +%s)
+c "$CP" net speed c0 server https://10.8.0.99 --json > "$L/sx.json" 2> "$L/sx.err"
+t=$(( $(date +%s) - t0 ))
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["down_mbps"] is None and any("answer" in n for n in d["notes"]) else 1)' "$L/sx.json" && [ "$t" -lt 15 ] \
+    && ok "a server that isn't there: no test, in $t s ($(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["notes"][-1])' "$L/sx.json"))" \
+    || bad "a server that isn't there: ${t} s, $(head -c 300 "$L/sx.json")"
 
 section "path, compare, LAN, TCP health, history"
 c "$CP" net path 1.1.1.1 c0 --json > "$L/p.json" 2> "$L/p.err"

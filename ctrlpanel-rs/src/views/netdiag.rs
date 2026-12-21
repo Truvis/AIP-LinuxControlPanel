@@ -59,6 +59,8 @@ pub struct Diag {
     target: String,
     /// The interfaces, for the picker and the titles; read when first shown and on i.
     links: Vec<Link>,
+    /// The interfaces, read in the background on the first visit (`ip` takes a tenth of a second)
+    links_loader: Loader<Vec<Link>>,
     table: TableView,
     text: TextPane,
     // Diagnose
@@ -140,6 +142,9 @@ impl Diag {
     /// "eth0 (Ethernet, 192.168.1.23)" for titles.
     fn iface_label(&self) -> String {
         let i = self.iface();
+        if i.is_empty() && self.links_loader.busy() {
+            return "… reading the interfaces".into();
+        }
         if i.is_empty() {
             return "no interface with a default route (i: pick one)".into();
         }
@@ -155,8 +160,8 @@ impl Diag {
         self.page = p.min(PAGES.len() - 1);
         self.table = TableView::default();
         self.text = TextPane::default();
-        if self.links.is_empty() {
-            self.links = nd::links();
+        if self.links.is_empty() && !self.links_loader.busy() {
+            self.links_loader.start(nd::links);
         }
         match self.page {
             HISTORY => self.hist = nd::history(),
@@ -195,7 +200,7 @@ impl Diag {
                     Ok(SpeedMsg::Ev(sp::Event::Rate { up, mbps })) => push(if up { &mut self.live_up } else { &mut self.live_down }, mbps, 60),
                     Ok(SpeedMsg::Done(r)) => {
                         let r = *r;
-                        let _ = nd::record(&Entry { when: r.when, kind: "speed".into(), iface: r.iface.clone(), summary: r.summary(), down: r.down_mbps, up: r.up_mbps, idle_ms: r.idle.as_ref().map(|l| l.median), loaded_ms: [&r.loaded_down, &r.loaded_up].iter().filter_map(|l| l.as_ref().map(|l| l.median)).reduce(f64::max) });
+                        let _ = nd::record(&Entry { when: r.when, kind: "speed".into(), iface: r.iface.clone(), summary: r.record_line(), down: r.down_mbps, up: r.up_mbps, idle_ms: r.idle.as_ref().map(|l| l.median), loaded_ms: [&r.loaded_down, &r.loaded_up].iter().filter_map(|l| l.as_ref().map(|l| l.median)).reduce(f64::max) });
                         self.speed = Some(r);
                         self.speed_rx = None;
                         self.phase.clear();
@@ -232,6 +237,12 @@ impl Diag {
         }
         if let Some(t) = self.tcp_loader.poll() {
             self.tcp = t;
+            changed = true;
+        }
+        if let Some(l) = self.links_loader.poll() {
+            if self.links.is_empty() {
+                self.links = l;
+            }
             changed = true;
         }
         if changed {
@@ -786,6 +797,20 @@ mod tests {
         assert_eq!(spark(&z, 10), "▁▁");
         let long: VecDeque<f64> = (0..100).map(f64::from).collect();
         assert_eq!(spark(&long, 40).chars().count(), 40);
+    }
+
+    #[test]
+    fn interfaces_load_in_the_background() {
+        let mut d = Diag::default();
+        d.set_page(DIAGNOSE);
+        // the page is there at once, saying it is reading; the list arrives on a poll
+        assert!(d.links_loader.busy() || !d.links.is_empty());
+        let t = Instant::now();
+        while d.links_loader.busy() && t.elapsed() < std::time::Duration::from_secs(20) {
+            d.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!d.links_loader.busy());
     }
 
     #[test]

@@ -605,7 +605,10 @@ pub fn dns_query(server: IpAddr, name: &str, qtype: u16, iface: Option<&str>, ti
 pub fn dns_servers(iface: &str) -> (Vec<IpAddr>, bool) {
     let resolv = crate::util::read("/etc/resolv.conf");
     let (mut v, stub) = parse_resolv(&resolv);
-    if which("resolvectl") {
+    // resolved's servers only when programs ask it (the stub in resolv.conf): otherwise they ask
+    // the servers in resolv.conf and resolved's are beside the point; and in a network namespace
+    // of its own, resolvectl reaches the host's resolved, which answers for a host interface
+    if stub && which("resolvectl") {
         let o = run_timeout(&["resolvectl", "dns", iface], Duration::from_secs(3));
         let g = run_timeout(&["resolvectl", "dns"], Duration::from_secs(3));
         let mut found = parse_resolvectl(&o.out);
@@ -1000,7 +1003,8 @@ pub fn diagnose(o: &Opts, each: &mut dyn FnMut(&Check)) -> Vec<Check> {
                 }
                 (_, "REACHABLE" | "STALE" | "DELAY" | "PROBE" | "PERMANENT") if p.error.is_empty() => ck("Gateway", St::Info, format!("{g} is on the link (neighbour {n}) but drops ping"), ev, "many routers don't answer ping; the checks below tell whether it forwards traffic", None),
                 (_, "FAILED" | "INCOMPLETE") => ck("Gateway", St::Fail, format!("{g} doesn't answer on the link (neighbour {n})"), ev, "no ARP/NDP answer: the gateway is off or on another VLAN, the address is wrong, or the cable, port or Wi-Fi association is bad", Some(goto::INTERFACES)),
-                _ if !p.error.is_empty() => ck("Gateway", St::Info, format!("{g}: not tested ({})", p.error), ev, "", None),
+                // not pinged (no ping, or not allowed): the neighbour table still says whether it is there
+                (_, n) if !p.error.is_empty() => ck("Gateway", St::Info, format!("{g} not pinged: {}{}", p.error, if n.is_empty() { String::new() } else { format!("; neighbour {n}") }), ev, "", None),
                 _ => ck("Gateway", St::Warn, format!("{g} doesn't answer ping"), ev, "the gateway is down or filters ping; the checks below tell whether it forwards", None),
             }
         }
@@ -1315,7 +1319,16 @@ fn quick(l: &Link, target: &str) -> Quick {
     q.gateway = match l.gw4.as_ref().or(l.gw6.as_ref()).map(|r| r.gateway.clone()).filter(|g| !g.is_empty()) {
         Some(g) => {
             let p = ping(&g, Some(&l.name), 3, None, false);
-            if p.received > 0 { format!("{:.1} ms, {:.0}% loss", p.avg_ms.unwrap_or(0.0), p.loss().unwrap_or(0.0)) } else { format!("no ping answer ({})", if neigh_state(&l.name, &g).is_empty() { "no neighbour".into() } else { neigh_state(&l.name, &g) }) }
+            let n = neigh_state(&l.name, &g);
+            let n = if n.is_empty() { "no neighbour".to_string() } else { format!("neighbour {n}") };
+            if p.received > 0 {
+                format!("{:.1} ms, {:.0}% loss", p.avg_ms.unwrap_or(0.0), p.loss().unwrap_or(0.0))
+            } else if !p.error.is_empty() {
+                // not pinged (no ping, or not allowed): the neighbour table still says whether it is there
+                format!("{n}; {}", p.error)
+            } else {
+                format!("no ping answer ({n})")
+            }
         }
         None => "no default route".into(),
     };

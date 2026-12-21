@@ -215,6 +215,16 @@ impl SpeedResult {
     }
 
     /// One line: the numbers people compare.
+    /// The history's line: the figures, or why there are none (a run that measured nothing
+    /// says so, instead of a row of dashes).
+    pub fn record_line(&self) -> String {
+        if self.down_mbps.is_none() && self.up_mbps.is_none() && self.idle.is_none() {
+            format!("no test: {}", self.notes.last().map(String::as_str).unwrap_or("nothing measured"))
+        } else {
+            self.summary()
+        }
+    }
+
     pub fn summary(&self) -> String {
         let f = |x: Option<f64>| x.map(|m| format!("{m:.1}")).unwrap_or_else(|| "-".into());
         format!(
@@ -275,6 +285,19 @@ impl Drop for Kids {
 
 /// One latency batch: `n` requests on one connection; per request the time to first byte less
 /// the server's own time; also the response headers (for Cloudflare's view of the client).
+/// One request to the server before the test: one that doesn't answer fails it in seconds, with
+/// curl's reason, not after twenty connection timeouts (each URL of a batch has its own).
+fn reach(srv: &Server, bind: &Option<String>) -> Result<(), String> {
+    let mut a = curl_args(bind, 10);
+    a.extend(["-o".into(), "/dev/null".into(), "-w".into(), "%{http_code}".into(), srv.ping()]);
+    let o = Command::new(&a[0]).args(&a[1..]).env("LC_ALL", "C").stdin(Stdio::null()).output().map_err(|e| format!("curl didn't start: {e}"))?;
+    match String::from_utf8_lossy(&o.stdout).trim().parse::<u16>().unwrap_or(0) {
+        200..=399 => Ok(()),
+        0 => Err(sanitize(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no answer").trim_start_matches("curl: "))),
+        code => Err(format!("it answered {code}")),
+    }
+}
+
 fn latency_batch(srv: &Server, bind: &Option<String>, n: usize) -> (Vec<f64>, String) {
     let mut a = curl_args(bind, 15);
     a.extend(["-D".into(), "-".into(), "-w".into(), "LAT %{time_pretransfer} %{time_starttransfer} %{http_code}\n".into()]);
@@ -543,6 +566,11 @@ pub fn run(o: &Opts, ev: Option<Sender<Event>>) -> SpeedResult {
     if !px.is_empty() {
         r.notes.push(format!("through a proxy ({}): the figures are for the path to and through it", px.join(", ")));
     }
+    send(Event::Phase(format!("reaching {}", o.server.label())));
+    if let Err(e) = reach(&o.server, &bind) {
+        r.notes.push(format!("{} didn't answer: {e}", o.server.label()));
+        return r;
+    }
     // 1. latency at rest
     send(Event::Phase("latency at rest: 20 requests on one connection".into()));
     let (idle, headers) = latency_batch(&o.server, &bind, 20);
@@ -753,6 +781,14 @@ mod tests {
         assert_eq!(Size::parse("large"), Some(Size::Large));
         assert_eq!(Size::parse("huge"), None);
         assert_eq!(Size::Normal.budget(), (50_000_000, 20_000_000));
+    }
+
+    #[test]
+    fn a_run_that_measured_nothing_says_why() {
+        let mut r = SpeedResult { notes: vec!["curl isn't installed: the speed test needs it".into()], ..Default::default() };
+        assert_eq!(r.record_line(), "no test: curl isn't installed: the speed test needs it");
+        r.down_mbps = Some(42.0);
+        assert!(r.record_line().starts_with("down 42.0 Mb/s"));
     }
 
     #[test]

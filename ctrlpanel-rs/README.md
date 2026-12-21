@@ -776,7 +776,7 @@ changes the system.
 | Address | IPv4 and global IPv6 addresses, DHCP-given or static, lifetimes | a 169.254.x.x address: no DHCP answer |
 | Route | the default routes and their metrics | no default route through it, or another interface preferred |
 | Gateway | `ping -I`, and the neighbour (ARP/NDP) table | no ARP answer: wrong VLAN, gateway off, wrong address; loss on the local link |
-| DNS | each server for the interface asked directly (the panel's own query, RFC 1035, out of the interface), and the system resolver (getaddrinfo) | resolvers down or unreachable, a slow resolver, a broken stub |
+| DNS | each server programs here ask, asked directly (the panel's own query, RFC 1035, out of the interface): those in /etc/resolv.conf, or systemd-resolved's for the interface where resolv.conf points at its stub; and the system resolver (getaddrinfo) | resolvers down or unreachable, a slow resolver, a broken stub |
 | Internet (IPv4, IPv6) | a TCP connection to two operators' anycast addresses (1.1.1.1, 8.8.8.8 and their IPv6) | the gateway doesn't forward, an outbound filter; broken IPv6 that makes programs wait for IPv4 (RFC 8305) |
 | Web | `http://cp.cloudflare.com/generate_204` must answer 204 (anything else is a captive portal or a filter, RFC 8908/8910), then HTTPS to Cloudflare's trace page | sign in on the portal; a TLS failure with HTTP working: the clock, missing CA certificates, interception |
 | Path MTU | `ping -M do` at the interface's MTU, then a search for the largest that passes | packets that vanish without an ICMP answer: an MTU black hole (RFC 2923) |

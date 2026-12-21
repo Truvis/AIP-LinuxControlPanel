@@ -3664,7 +3664,7 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
             });
             let r = sp::run(&sp::Opts { iface: iface.clone(), server, size, streams, cancel: Default::default() }, Some(tx));
             let _ = printer.join();
-            let _ = nd::record(&nd::Entry { when: r.when, kind: "speed".into(), iface: r.iface.clone(), summary: r.summary(), down: r.down_mbps, up: r.up_mbps, idle_ms: r.idle.as_ref().map(|l| l.median), loaded_ms: [&r.loaded_down, &r.loaded_up].iter().filter_map(|l| l.as_ref().map(|l| l.median)).reduce(f64::max) });
+            let _ = nd::record(&nd::Entry { when: r.when, kind: "speed".into(), iface: r.iface.clone(), summary: r.record_line(), down: r.down_mbps, up: r.up_mbps, idle_ms: r.idle.as_ref().map(|l| l.median), loaded_ms: [&r.loaded_down, &r.loaded_up].iter().filter_map(|l| l.as_ref().map(|l| l.median)).reduce(f64::max) });
             if o.json {
                 json(&r);
             } else {
