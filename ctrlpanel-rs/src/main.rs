@@ -259,6 +259,22 @@ USAGE
                                               wait for one iperf3 test from another machine
   ctrlpanel net tcp [--json]                  TCP health per connection: RTT, retransmits, window
   ctrlpanel net history [--json]              past diagnoses, speed, path and LAN tests
+  ctrlpanel net monitor [status] [--json]     network monitoring: on or off, last sample, alerts now
+  ctrlpanel net monitor on|off                a sample of every interface each minute (a systemd
+                                              timer, or cron) with the alert rules; off keeps the data
+  ctrlpanel net monitor keep DAYS             days of samples kept (30 by default)
+  ctrlpanel net usage [IFACE] [range 1h|6h|24h|7d|30d] [--json]
+                                              traffic per interface from the samples: averages, the
+                                              busiest minute, totals, errors, drops, time without carrier
+  ctrlpanel net alerts [--json]               the alert rules and whether each is alerting now
+  ctrlpanel net alerts log [--json]           alerts as they started and ended (also in the journal,
+                                              journalctl -t ctrlpanel-netmon)
+  ctrlpanel net alerts add RULE...            add a rule: rate IFACE rx|tx|any above MBPS[%] [for MIN],
+                                              errors|drops IFACE above N [for MIN], down IFACE [for MIN],
+                                              flap IFACE above N in MIN, gateway loss above PCT [for MIN],
+                                              dns NAME [for MIN], internet [for MIN] (IFACE * for each)
+  ctrlpanel net alerts remove N               remove rule N (as net alerts numbers them)
+  ctrlpanel net sample [--dry-run] [--json]   take one sample now (what the timer runs each minute)
 
   ctrlpanel netdisk [--json]                  network block devices: NBD devices (nbd-client) and
                                               iSCSI targets (iscsiadm), their disks and mounts
@@ -2248,6 +2264,9 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     if let Some(v @ ("diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history")) = rest.first().map(String::as_str) {
         return netdiag_cmd(v, &rest[1..], o);
     }
+    if let Some(v @ ("usage" | "alerts" | "monitor" | "sample")) = rest.first().map(String::as_str) {
+        return netmon_cmd(d, v, &rest[1..], o);
+    }
     let ctx = Ctx::system(d.family);
     let links = sys::net::interfaces();
     let names: Vec<String> = links.iter().map(|i| i.name.clone()).collect();
@@ -3554,6 +3573,191 @@ fn temps_cmd(o: &Opts) -> ExitCode {
 /// SMART (sys::smart): every drive's health in a table, or everything about one; self-tests,
 /// aborting one, and turning SMART on.
 /// `net diagnose|speed|path|compare|lan|tcp|history`: Network › Diagnose on the command line.
+/// ctrlpanel net usage | alerts | monitor | sample: the network monitor (history and alerts).
+fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::netmon as nm;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let json = |v: &dyn erased_json::Ser| println!("{}", v.json());
+    let ctx = Ctx::system(d.family);
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let change = |p: Result<Plan, String>| -> ExitCode {
+        if !util::is_root() && !o.dry {
+            return fail("that changes the system: it needs root (try --dry-run to preview)".into());
+        }
+        match p {
+            Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
+            Err(e) => fail(e),
+        }
+    };
+    let now = util::now_epoch() as i64;
+    match verb {
+        "sample" => {
+            if !words.is_empty() {
+                return fail("usage: ctrlpanel net sample [--dry-run] [--json]".into());
+            }
+            match nm::sample(!o.dry) {
+                Ok(r) => {
+                    if o.json {
+                        json(&r);
+                    } else {
+                        if r.rows.is_empty() {
+                            for (name, state, speed) in &r.read {
+                                println!("  {:<15} {}{}  (baseline)", name, state.label(), speed.map(|s| format!(", {s} Mb/s")).unwrap_or_default());
+                            }
+                        }
+                        for row in &r.rows {
+                            let (rx, tx) = row.mbps();
+                            println!("  {:<15} ↓ {:>9} Mb/s  ↑ {:>9} Mb/s  {:>4} s  {}", row.iface, nm::fmt_rate(rx), nm::fmt_rate(tx), row.secs, row.state.label());
+                        }
+                        for e in &r.events {
+                            println!("{} {}", paint(if e.kind == "alert" { "ALERT" } else { "CLEAR" }, if e.kind == "alert" { "31;1" } else { "32" }), e.msg);
+                        }
+                        for n in &r.notes {
+                            println!("{}", paint(&format!("note: {n}"), "33"));
+                        }
+                        println!("{} interface(s), {} rule(s){}", r.read.len(), r.rules, if o.dry { ", nothing written (dry run)" } else { "" });
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "monitor" => {
+            let st = nm::status(&ctx);
+            match words.as_slice() {
+                [] | ["status"] => {
+                    if o.json {
+                        json(&st);
+                    } else {
+                        println!("{}", st.summary());
+                        println!("rules: {}{}", nm::RULES, if st.rules_file { format!(" ({} rule(s))", st.config.rules.len()) } else { " (none yet: turning monitoring on writes the defaults)".into() });
+                        if !st.rules_problem.is_empty() {
+                            println!("{}", paint(&format!("note: {}", st.rules_problem), "33"));
+                        }
+                        for a in st.firing() {
+                            println!("{} {}{} since {}: {}", paint("ALERT", "31;1"), a.rule, if a.iface.is_empty() { String::new() } else { format!(" on {}", a.iface) }, util::fmt_local(a.since), a.value);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                ["on"] => change(nm::on_plan(&ctx, &st)),
+                ["off"] => change(nm::off_plan(&st)),
+                ["keep", n] => change(n.parse().map_err(|_| "keep DAYS: a number of days".to_string()).and_then(|n| nm::keep_plan(&ctx, n))),
+                _ => fail("usage: ctrlpanel net monitor [status] | on | off | keep DAYS".into()),
+            }
+        }
+        "alerts" => {
+            let st = nm::status(&ctx);
+            match words.as_slice() {
+                [] => {
+                    if o.json {
+                        json(&serde_json::json!({"rules": st.config.rules, "errors": st.config.errors, "alerts": st.alerts}));
+                        return ExitCode::SUCCESS;
+                    }
+                    println!("{}", st.summary());
+                    if st.config.rules.is_empty() && st.config.errors.is_empty() {
+                        println!("no rules ({}): ctrlpanel net alerts add RULE, or net monitor on for the defaults", nm::RULES);
+                    }
+                    for (i, r) in st.config.rules.iter().enumerate() {
+                        let mine: Vec<&nm::Alert> = st.alerts.iter().filter(|a| a.rule == r.text).collect();
+                        let firing: Vec<&str> = mine.iter().filter(|a| a.firing).map(|a| if a.iface.is_empty() { "now" } else { a.iface.as_str() }).collect();
+                        let state = if !firing.is_empty() { paint(&format!("ALERT {}", firing.join(", ")), "31;1") } else if mine.is_empty() { paint("not checked yet", "2") } else { paint("ok", "32") };
+                        println!("  {:>2}  {:<40} {}  ({})", i + 1, r.text, state, r.describe());
+                    }
+                    for (l, e) in &st.config.errors {
+                        println!("  {}", paint(&format!("line {l}: {e}"), "31"));
+                    }
+                    ExitCode::SUCCESS
+                }
+                ["log"] => {
+                    if o.json {
+                        json(&st.events);
+                    } else {
+                        if st.events.is_empty() {
+                            println!("no alerts yet");
+                        }
+                        for e in &st.events {
+                            println!("{}  {} {}", util::fmt_local(e.t), paint(if e.kind == "alert" { "ALERT" } else { "CLEAR" }, if e.kind == "alert" { "31;1" } else { "32" }), e.msg);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                ["add", rule @ ..] if !rule.is_empty() => change(nm::rule_plan(&ctx, None, Some(&rule.join(" ")))),
+                ["remove", n] => match n.parse::<usize>().ok().and_then(|n| st.config.rules.get(n.wrapping_sub(1))) {
+                    Some(r) => change(nm::rule_plan(&ctx, Some(r.line), None)),
+                    None => fail(format!("remove N: a rule's number, 1 to {} (ctrlpanel net alerts lists them)", st.config.rules.len())),
+                },
+                _ => fail("usage: ctrlpanel net alerts [log] | add RULE... | remove N".into()),
+            }
+        }
+        "usage" => {
+            let mut range = ("24 h", 86_400i64);
+            let mut iface: Option<&str> = None;
+            let mut i = 0;
+            while i < words.len() {
+                let w = words[i];
+                let r = if w == "range" {
+                    i += 1;
+                    words.get(i).copied()
+                } else if nm::range_secs(w).is_some() {
+                    Some(w)
+                } else {
+                    None
+                };
+                match r {
+                    Some(r) => match nm::range_secs(r) {
+                        Some(secs) => range = (nm::RANGES.iter().find(|x| x.1 == secs).map(|x| x.0).unwrap_or(r), secs),
+                        None => return fail(format!("{}: a range is 1h, 6h, 24h, 7d or 30d", util::sanitize(r))),
+                    },
+                    None if w == "range" => return fail("range needs a value: 1h, 6h, 24h, 7d or 30d".into()),
+                    None if iface.is_none() && nm::recordable(w) => iface = Some(w),
+                    None => return fail(format!("{}: give an interface and a range (1h, 6h, 24h, 7d, 30d)", util::sanitize(w))),
+                }
+                i += 1;
+            }
+            let all = nm::usage_from(std::path::Path::new(nm::DATA_DIR), now - range.1, now, 48);
+            let u: Vec<&nm::Usage> = all.iter().filter(|u| iface.is_none_or(|i| u.iface == i)).collect();
+            if o.json {
+                json(&u);
+                return ExitCode::SUCCESS;
+            }
+            if u.is_empty() {
+                let st = nm::status(&ctx);
+                return fail(if st.via.is_empty() && st.days == 0 {
+                    "no samples: monitoring is off (ctrlpanel net monitor on)".into()
+                } else {
+                    format!("no samples in the last {}{}", range.0, iface.map(|i| format!(" for {}", util::sanitize(i))).unwrap_or_default())
+                });
+            }
+            println!("{} (the last {}, per minute: peaks are the busiest minute)", paint("Network usage", "1"), range.0);
+            let h = ["IFACE", "↓ AVG", "↑ AVG", "↓ PEAK", "↑ PEAK", "↓ TOTAL", "↑ TOTAL", "ERRORS", "DROPS", "DOWN", "MB/S"];
+            println!("  {:<15} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>7} {:>7} {:>5}  {}", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10]);
+            for x in u {
+                let sum: Vec<f64> = x.rx_series.iter().zip(&x.tx_series).map(|(a, b)| if *a < 0.0 { -1.0 } else { a + b }).collect();
+                println!(
+                    "  {:<15} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>7} {:>7} {:>5}  {}",
+                    x.iface,
+                    nm::fmt_rate(x.rx_avg),
+                    nm::fmt_rate(x.tx_avg),
+                    nm::fmt_rate(x.rx_peak),
+                    nm::fmt_rate(x.tx_peak),
+                    util::fmt_bytes(x.rx),
+                    util::fmt_bytes(x.tx),
+                    x.errors,
+                    x.drops,
+                    if x.down_mins > 0 { format!("{}m", x.down_mins) } else { "-".into() },
+                    nm::spark(&sum)
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        _ => fail("usage: ctrlpanel net usage|alerts|monitor|sample".into()),
+    }
+}
+
 fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
     use sys::netdiag as nd;
     use sys::speedtest as sp;

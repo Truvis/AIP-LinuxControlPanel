@@ -114,6 +114,7 @@ pub mod modules;
 pub mod net;
 // Network › Diagnose: layered checks per interface, path, compare, TCP details, history
 pub mod netdiag;
+pub mod netmon;
 // Network › Diagnose › Speed test and LAN test (curl, iperf3)
 pub mod speedtest;
 // Package manager adapters for apt, dnf and pacman.

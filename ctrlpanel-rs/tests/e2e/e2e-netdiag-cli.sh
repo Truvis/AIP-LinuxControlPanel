@@ -3,7 +3,7 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# Network › Diagnose's commands in a plain container of any distribution, as root and as nobody:
+# Network › Diagnose's and the monitor's commands in a plain container of any distribution, as root and as nobody:
 # whatever tools the image lacks (curl, ping, mtr, iperf3, python), every command answers (JSON
 # that parses as far as grep can tell, all twelve layers, no panic), says what is missing
 # instead of failing, and refuses bad input. No data is sent beyond the checks' few requests.
@@ -63,6 +63,21 @@ for who in root nobody; do
     [ "$rc" = 1 ] && ok "a target starting with - is refused" || bad "bad target: exit $rc"
     run "$CP" net speed size huge > /dev/null 2> "$T/e.err"; rc=$?
     [ "$rc" = 1 ] && ok "an unknown size is refused" || bad "bad size: exit $rc"
+    # the monitor (Usage and Alerts): status, a dry-run sample, the refusals
+    run "$CP" net monitor --json > "$T/m.json" 2> "$T/m.err"; rc=$?
+    [ "$rc" = 0 ] && grep -q '"via"' "$T/m.json" && ok "net monitor --json" || bad "net monitor: exit $rc $(head -2 "$T/m.err")"
+    run "$CP" net sample --dry-run --json > "$T/s.json" 2> "$T/s.err"; rc=$?
+    [ "$rc" = 0 ] && grep -q '"read"' "$T/s.json" && ok "net sample --dry-run reads the interfaces, writes nothing" || bad "dry-run sample: exit $rc $(head -2 "$T/s.err")"
+    run "$CP" net alerts > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 0 ] && ok "net alerts" || bad "net alerts: exit $rc $(head -2 "$T/e.err")"
+    run "$CP" net alerts add rate eth0 sideways above 5 --dry-run > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && ok "a bad rule is refused: $(head -1 "$T/e.err")" || bad "bad rule: exit $rc"
+    run "$CP" net usage range 2h > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && grep -q "1h, 6h, 24h, 7d or 30d" "$T/e.err" && ok "an unknown range is refused" || bad "bad range: exit $rc $(cat "$T/e.err")"
+    if [ "$who" = nobody ]; then
+        run "$CP" net sample > /dev/null 2> "$T/e.err"; rc=$?
+        [ "$rc" = 1 ] && grep -q "needs root" "$T/e.err" && ok "a sample as nobody: refused" || bad "sample as nobody: exit $rc $(cat "$T/e.err")"
+    fi
 done
 
 echo
