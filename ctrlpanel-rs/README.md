@@ -821,7 +821,8 @@ Tested against a lab of network namespaces with each fault put in on purpose
 ## Network monitoring
 
 Network › Usage and Alerts keep each interface's traffic minute by minute and check alert rules
-at every minute, whether the panel is open or not.
+at every minute, whether the panel is open or not; Network › Egress keeps which programs connect
+out and to where. The numbers go to Prometheus if you want them there.
 
 **Turning it on** (`m` on either tab, or `ctrlpanel net monitor on`) writes a systemd timer that
 runs `ctrlpanel net sample` at second 0 of every minute (`OnCalendar=minutely`, with
@@ -869,8 +870,74 @@ Logs › Forwarding sends it on with the rest, and to
 and no one else can write to it: the sampler runs as root and the file decides what it probes.
 The probes that send traffic (gateway, dns, internet) run only where a rule asks for them.
 
+### Egress profiles
+
+Each sample also reads the connections going out (`ss -tuanp`: established TCP, connected UDP,
+to an address that isn't loopback, from a local port nothing here serves) and adds them to a
+profile per program: the program is its executable (`/proc/PID/exe`; for python (RHEL 8's
+platform-python too), perl, ruby, node, php, java and the shells, the script too:
+`/usr/bin/python3.11 /opt/app/sync.py`), with the
+systemd unit it runs in, each port (`tcp/443`) and each address and port it went to, with when
+it was first and last seen. Network › Egress lists the programs (Enter shows the destinations;
+a program running from a deleted file is red), and `ctrlpanel net egress [PROGRAM]` prints the
+same. The profile is in /var/lib/ctrlpanel-net/egress.json, mode 0600: who talks to whom is
+root's to read (others see the program names and counts, as `ps` and `ss` show them apart). Kept
+as long as the samples; at most 500 programs, 1,000 destinations each and 20,000 in all, the
+oldest seen going first (1.5 MB at that size; a sample then takes about 30 ms). To name another
+user's process the sampler's service keeps CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH besides
+CAP_NET_RAW (reading /proc/PID/exe and the sockets in /proc/PID/fd); `systemd-analyze security`
+rates it 3.1 for that, OK.
+
+The rules that use it:
+
+| rule | alerts when |
+|---|---|
+| `egress new-program [after DAYS]` | a program connects out that never has before |
+| `egress new-port PROGRAM\|* [after DAYS]` | a known program uses a port it never has (`*`: any program) |
+| `egress new-dest PROGRAM [after DAYS]` | a program connects to an address and port it never has |
+
+The first sample is the baseline: what already connects out is learned, not alerted.
+`after DAYS` (7 unless given) is the learning time: nothing alerts until the profile, or for the
+port and address rules the program, is that old. The default rule set has
+`egress new-program after 14`. These are the questions ATT&CK asks of network traffic for
+command and control and exfiltration ("processes utilizing the network that do not normally have
+network communication or have never been seen before are suspicious", T1071, T1571, T1041):
+Redis or a web server suddenly talking to a mining pool on 14433, a mail gateway's Perl running
+`openssl s_client` to port 8080. `new-dest` is only for a named program: services behind CDNs
+change addresses all the time, so watch the ones that shouldn't (a database, a web server)
+rather than all. A sample sees the connections open at that second: a connection that comes and
+goes between two samples isn't seen (Network › Connections and Security › Controls › auditd
+are for that). An interpreter's script is read from its command line, which the process can
+rewrite; the executable (`/proc/PID/exe`) it can't, so argv[0] or a changed process name (a
+miner calling itself `[kworker/0:1]`) doesn't hide a program. An egress alert is written once per new thing, five at most a sample.
+
+### Prometheus
+
+`ctrlpanel net metrics` prints the monitor's numbers in Prometheus's text format: per interface
+bytes, packets, errors, drops and carrier changes as counters, up and speed as gauges, each
+alert rule's state (`ctrlpanel_net_alert_active`), when the last sample ran, and the egress
+profile's programs, destinations and connections. Two ways to get them to Prometheus, neither a
+daemon:
+
+- **An endpoint** (`P` on the Usage, Alerts or Egress tab, or `ctrlpanel net monitor prometheus
+  on [listen ADDR:PORT] [allow ADDR|CIDR...]`): a systemd socket, ctrlpanel-metrics.socket,
+  listens on 127.0.0.1:19100 (Prometheus's list of exporter ports asks projects without a
+  published exporter not to take one from it, so this is outside it), and for each scrape
+  starts `ctrlpanel net metrics --http` with the connection as its input and output
+  (`Accept=yes`), as a dynamic user with no capabilities, a read-only file system and 15 seconds
+  to answer. `IPAddressDeny=any` with `IPAddressAllow=localhost` and the addresses given refuses
+  everyone else at the socket. That filter is systemd's, with eBPF, and systemd skips it without
+  a word where the kernel lacks cgroup BPF (systemd.resource-control(5)): an outside address is
+  refused where the unified cgroup hierarchy isn't mounted, and a firewall rule for the port is
+  the second lock. A port something already listens on is refused.
+- **A textfile** (`ctrlpanel net monitor textfile [DIR]`): each sample writes
+  DIR/ctrlpanel_net.prom (a new file renamed over the old) for node_exporter's textfile
+  collector; DIR is read from node_exporter's command line when left out.
+
 On the command line: `ctrlpanel net monitor [on|off|keep DAYS]`, `net usage [IFACE] [range
-1h|6h|24h|7d|30d]`, `net alerts [log|add RULE...|remove N]` and `net sample`, each with `--json`.
+1h|6h|24h|7d|30d]`, `net alerts [log|add RULE...|remove N]`, `net sample`, `net egress
+[PROGRAM]` (each with `--json`), `net metrics`, `net monitor prometheus on|off` and `net monitor
+textfile DIR|off`.
 
 Tested with real traffic and faults in network namespaces
 ([tests/e2e/e2e-netmon.sh](tests/e2e/e2e-netmon.sh)), with the timer and the journal on booted

@@ -627,7 +627,11 @@ impl Diag {
                 self.text.nav(k.code);
                 Act::None
             }
-            _ => Act::None,
+            // ↑ ↓ PgUp PgDn Home End move through the table
+            _ => {
+                self.table.nav(k.code);
+                Act::None
+            }
         }
     }
 

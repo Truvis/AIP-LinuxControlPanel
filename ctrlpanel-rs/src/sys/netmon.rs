@@ -33,6 +33,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{owned, Plan, Step};
+use crate::sys::netegress::{self, New, What};
 use crate::security::Ctx;
 use crate::util::sanitize;
 
@@ -74,6 +75,11 @@ pub const DEFAULT_RULES: &str = "# ctrlpanel network alerts: checked at every sa
 #   gateway loss above PCT [for MIN]              loss to the default gateway (3 pings a minute)
 #   dns NAME [for MIN]                            NAME doesn't resolve
 #   internet [for MIN]                            no TCP connection to 1.1.1.1 or 8.8.8.8 (port 443)
+#   egress new-program [after DAYS]               a program connects out for the first time
+#   egress new-port PROGRAM|* [after DAYS]        a program connects out on a port it never used
+#   egress new-dest PROGRAM [after DAYS]          a program connects to an address it never did
+#   (egress: once the profile has learned for DAYS, 7 when left out; PROGRAM: a path, a file
+#   name or a systemd unit)
 # MIN: for how many samples in a row (minutes) before it alerts; 1 when left out.
 # Alerts go to the journal (journalctl -t ctrlpanel-netmon) when they start and when they end.
 keep 30
@@ -82,6 +88,7 @@ down * for 1
 flap * above 3 in 60
 errors * above 10 for 3
 rate * any above 90% for 5
+egress new-program after 14
 ";
 
 // ------------------------------------------------------------------------------- counters
@@ -532,6 +539,10 @@ pub enum Kind {
     Dns(String),
     /// No TCP connection out.
     Internet,
+    /// Something new in the egress profile: a program connecting out for the first time, on a
+    /// new port, or to a new peer; `program` names which (`*` for any), once the profile has
+    /// learned for `after` days.
+    Egress { what: What, program: String, after: u32 },
 }
 
 impl Kind {
@@ -546,6 +557,7 @@ impl Kind {
             Kind::Gateway(_) => "gateway",
             Kind::Dns(_) => "dns",
             Kind::Internet => "internet",
+            Kind::Egress { .. } => "egress",
         }
     }
     /// Whether it is checked per interface (the others are one probe per sample).
@@ -590,6 +602,15 @@ impl Rule {
             Kind::Gateway(p) => format!("loss to the default gateway above {p}%{held}"),
             Kind::Dns(n) => format!("{n} doesn't resolve{held}"),
             Kind::Internet => format!("no TCP connection to 1.1.1.1 or 8.8.8.8{held}"),
+            Kind::Egress { what, program, after } => {
+                let who = if program == "*" { "any program".to_string() } else { program.clone() };
+                let learn = if *after > 0 { format!(" (once it has learned for {after} day{})", if *after == 1 { "" } else { "s" }) } else { String::new() };
+                match what {
+                    What::Program => format!("a program connects out for the first time{learn}"),
+                    What::Port => format!("{who} connects out on a port it never used{learn}"),
+                    What::Dest => format!("{who} connects to an address it never did{learn}"),
+                }
+            }
         }
     }
 }
@@ -601,11 +622,14 @@ pub struct Settings {
     pub keep: u32,
     /// Name patterns not recorded.
     pub ignore: Vec<String>,
+    /// A directory each sample also writes ctrlpanel_net.prom to (node_exporter's textfile
+    /// collector).
+    pub textfile: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { keep: DEFAULT_KEEP, ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect() }
+        Settings { keep: DEFAULT_KEEP, ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(), textfile: None }
     }
 }
 
@@ -633,6 +657,9 @@ fn iface_word(w: Option<&&str>) -> Result<String, String> {
 /// A rule's words (without the line number): its kind, interface and minutes.
 pub fn parse_rule(line: &str) -> Result<(Kind, String, u32), String> {
     let w: Vec<&str> = line.split_whitespace().collect();
+    if w.first() == Some(&"egress") {
+        return parse_egress(&w);
+    }
     // "... for MIN" at the end, for every kind but flap
     let (body, mins) = match w.len() {
         n if n >= 2 && w[n - 2] == "for" => (&w[..n - 2], num(w.last(), "for: minutes", 1.0, 1440.0)? as u32),
@@ -705,9 +732,50 @@ pub fn parse_rule(line: &str) -> Result<(Kind, String, u32), String> {
             end(1)?;
             Ok((Kind::Internet, String::new(), mins))
         }
-        Some(other) => Err(format!("{}: not a rule (rate, errors, drops, down, flap, gateway, dns, internet)", sanitize(other))),
+        Some(other) => Err(format!("{}: not a rule (rate, errors, drops, down, flap, gateway, dns, internet, egress)", sanitize(other))),
         None => Err("empty".into()),
     }
+}
+
+/// `egress new-program [after DAYS]`, `egress new-port PROGRAM|* [after DAYS]`,
+/// `egress new-dest PROGRAM [after DAYS]`.
+fn parse_egress(w: &[&str]) -> Result<(Kind, String, u32), String> {
+    let usage = "egress new-program [after DAYS], egress new-port PROGRAM|* [after DAYS], egress new-dest PROGRAM [after DAYS]";
+    let (what, rest) = match w.get(1).copied() {
+        Some("new-program") => (What::Program, &w[2..]),
+        Some("new-port") => (What::Port, &w[2..]),
+        Some("new-dest") => (What::Dest, &w[2..]),
+        _ => return Err(usage.into()),
+    };
+    let (program, rest) = match (&what, rest.first()) {
+        (What::Program, _) => ("*".to_string(), rest),
+        (_, Some(p)) if *p != "after" => {
+            if !valid_program(p) {
+                return Err("PROGRAM: a path, a file name or a unit, no spaces (* for any)".into());
+            }
+            (p.to_string(), &rest[1..])
+        }
+        _ => return Err(usage.into()),
+    };
+    if what == What::Dest && program == "*" {
+        return Err("new-dest needs a program: for every program it would alert on each new address of each CDN".into());
+    }
+    let after = match rest {
+        [] => 7,
+        ["after", d] => num(Some(d), "after: days of learning", 0.0, 365.0)? as u32,
+        _ => return Err(usage.into()),
+    };
+    Ok((Kind::Egress { what, program, after }, String::new(), 1))
+}
+
+/// A rule's PROGRAM: `*`, or one word of printable characters.
+fn valid_program(p: &str) -> bool {
+    p == "*" || (!p.is_empty() && p.len() <= 200 && !p.starts_with('-') && p.bytes().all(|b| b.is_ascii_graphic() && b != b'#' && b != b','))
+}
+
+/// A directory the sampler may write to: absolute, plain characters, no `..`.
+pub fn valid_dir(d: &str) -> bool {
+    d.starts_with('/') && d.len() > 1 && d.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._+-".contains(&b)) && !d.split('/').any(|c| c == "..")
 }
 
 /// Read the rules file.
@@ -723,6 +791,10 @@ pub fn parse_config(text: &str) -> Config {
             "keep" => match w.get(1).and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=3650).contains(n)) {
                 Some(n) if w.len() == 2 => c.settings.keep = n,
                 _ => c.errors.push((i + 1, "keep DAYS: a number from 1 to 3650".into())),
+            },
+            "textfile" => match w.get(1) {
+                Some(d) if w.len() == 2 && valid_dir(d) => c.settings.textfile = Some(d.to_string()),
+                _ => c.errors.push((i + 1, "textfile DIR: an absolute directory (node_exporter's --collector.textfile.directory)".into())),
             },
             "ignore" => {
                 if w[1..].iter().all(|p| p.bytes().all(|b| b.is_ascii_graphic() && b != b',')) {
@@ -790,7 +862,44 @@ pub struct State {
     pub alerts: BTreeMap<String, Alert>,
     /// Per interface, (when, carrier changes) for the last day: the flap rules.
     pub flaps: BTreeMap<String, Vec<(i64, u64)>>,
+    /// Alerts started and ended since monitoring began (the metrics' counters).
+    #[serde(default)]
+    pub started_total: u64,
+    #[serde(default)]
+    pub ended_total: u64,
+    /// The egress profile in numbers, for whoever may read this file (the profile itself is
+    /// root's: who talks to whom).
+    #[serde(default)]
+    pub egress: EgressSummary,
 }
+
+/// The egress profile without its destinations.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EgressSummary {
+    /// Since when it has learned.
+    pub started: i64,
+    /// Program to (unit, destinations known, connections out in the last sample).
+    pub programs: BTreeMap<String, (String, u32, u32)>,
+    /// Connections out in the last sample that had no process to name.
+    pub unnamed: u32,
+}
+
+impl EgressSummary {
+    /// The summary of a profile.
+    pub fn of(e: &netegress::Egress) -> EgressSummary {
+        EgressSummary { started: e.started, unnamed: e.unnamed, programs: e.programs.iter().map(|(k, p)| (k.clone(), (p.unit.clone(), p.dests.len() as u32, p.now))).collect() }
+    }
+}
+
+/// What a sample found new in the egress profile, for the egress rules.
+pub struct Egressed<'a> {
+    pub news: &'a [New],
+    /// When the profile started learning.
+    pub started: i64,
+}
+
+/// At most this many alerts per egress rule per sample (then one that counts the rest).
+const EGRESS_BURST: usize = 5;
 
 /// One per-interface check.
 fn check_row(k: &Kind, r: &Row, flaps_recent: u64) -> Cond {
@@ -850,10 +959,49 @@ pub fn fmt_rate(v: f64) -> String {
 
 /// Check every rule against this sample's rows; `probe` runs the probes (gateway, dns,
 /// internet). Returns the alerts that started or ended.
-pub fn evaluate(cfg: &Config, rows: &[Row], st: &mut State, now: i64, probe: &mut dyn FnMut(&Kind) -> Cond) -> Vec<Event> {
+pub fn evaluate(cfg: &Config, rows: &[Row], st: &mut State, now: i64, probe: &mut dyn FnMut(&Kind) -> Cond, eg: Option<&Egressed>) -> Vec<Event> {
     let mut events = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for rule in &cfg.rules {
+        if let Kind::Egress { what, program, after } = &rule.kind {
+            // one-off: each new thing alerts once, and the profile has learned it by the next sample
+            let key = format!("{}|", rule.text);
+            seen.push(key.clone());
+            let learned = i64::from(*after) * 86_400;
+            let hits: Vec<&New> = eg
+                .map(|g| {
+                    g.news
+                        .iter()
+                        .filter(|n| &n.what == what && netegress::matches(program, &n.program, &n.unit) && now - if *what == What::Program { g.started } else { n.program_first } >= learned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let a = st.alerts.entry(key).or_insert_with(|| Alert { rule: rule.text.clone(), ..Default::default() });
+            a.checked = now;
+            let learning = eg.map(|g| now - g.started < learned).unwrap_or(true);
+            if hits.is_empty() {
+                if a.value.is_empty() || a.value.starts_with("learning") {
+                    a.value = if learning { format!("learning until {}", crate::util::fmt_local(eg.map(|g| g.started).unwrap_or(now) + learned)) } else { "nothing new".into() };
+                }
+                continue;
+            }
+            for n in hits.iter().take(EGRESS_BURST) {
+                let unit = if n.unit.is_empty() { String::new() } else { format!(" ({})", n.unit) };
+                let says = match n.what {
+                    What::Program => "connects out for the first time",
+                    What::Port => "connects out on a new port",
+                    What::Dest => "connects to a new address",
+                };
+                events.push(Event { t: now, kind: "alert".into(), rule: rule.text.clone(), iface: String::new(), msg: format!("{}{unit} {says}: {}", n.program, n.dest) });
+            }
+            if hits.len() > EGRESS_BURST {
+                events.push(Event { t: now, kind: "alert".into(), rule: rule.text.clone(), iface: String::new(), msg: format!("and {} more new connection(s) out this minute ({})", hits.len() - EGRESS_BURST, rule.text) });
+            }
+            a.streak = a.streak.saturating_add(hits.len() as u32);
+            a.since = now;
+            a.value = events.last().map(|e| e.msg.clone()).unwrap_or_default();
+            continue;
+        }
         let mut checks: Vec<(String, Cond)> = Vec::new();
         if rule.kind.per_iface() {
             let mine: Vec<&Row> = rows.iter().filter(|r| rule.iface == "*" || r.iface == rule.iface).collect();
@@ -926,6 +1074,9 @@ pub struct Report {
     pub rules: usize,
     /// The interfaces read: name, link state and speed.
     pub read: Vec<(String, LinkState, Option<u64>)>,
+    /// Programs in the egress profile, and what was new in it this sample.
+    pub egress_programs: usize,
+    pub egress_new: usize,
     pub notes: Vec<String>,
     /// Day files removed (older than kept).
     pub pruned: Vec<String>,
@@ -936,12 +1087,16 @@ pub struct Paths {
     pub sys: PathBuf,
     pub data: PathBuf,
     pub rules: PathBuf,
+    /// /proc, to name the processes holding connections.
+    pub proc: PathBuf,
+    /// `ss -tuanpH`'s output to use instead of running it (the tests).
+    pub ss: Option<String>,
 }
 
 impl Paths {
     /// The system's.
     pub fn system() -> Paths {
-        Paths { sys: "/sys/class/net".into(), data: DATA_DIR.into(), rules: RULES.into() }
+        Paths { sys: "/sys/class/net".into(), data: DATA_DIR.into(), rules: RULES.into(), proc: "/proc".into(), ss: None }
     }
 }
 
@@ -964,11 +1119,34 @@ fn append(path: &Path, text: &str) -> Result<(), String> {
 
 /// Replace a file in the data directory (a new file renamed over it).
 fn replace(path: &Path, text: &str) -> Result<(), String> {
+    replace_mode(path, text, 0o644)
+}
+
+/// [`replace`] with the new file's mode.
+fn replace_mode(path: &Path, text: &str, mode: u32) -> Result<(), String> {
     let tmp = path.with_extension("new");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Write node_exporter's textfile: a new file in `dir` (never through a link), renamed over
+/// ctrlpanel_net.prom, so a scrape never reads half of one.
+pub fn write_textfile(dir: &Path, text: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(format!("{}: not a directory", dir.display())),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = dir.join(format!(".ctrlpanel_net.prom.{}.{nanos:x}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let r = f.write_all(text.as_bytes()).map_err(|e| e.to_string()).and_then(|_| std::fs::rename(&tmp, dir.join("ctrlpanel_net.prom")).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 /// The state kept between samples.
@@ -1085,7 +1263,25 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
         v.retain(|(t, _)| *t > now - 86_400);
     }
     st.flaps.retain(|k, v| st.last.contains_key(k) && !v.is_empty());
-    rep.events = evaluate(&cfg, &rep.rows, &mut st, now, probe);
+    // the egress profile: who connects out, from one `ss`
+    let mut eg = netegress::load(&p.data);
+    let ss_text = match &p.ss {
+        Some(t) => t.clone(),
+        None if crate::util::which("ss") => crate::util::run_timeout(&["ss", "-tuanpH"], Duration::from_secs(10)).out,
+        None => {
+            rep.notes.push("ss isn't installed (iproute2): no egress profile".into());
+            String::new()
+        }
+    };
+    let (conns, unnamed) = netegress::capture(&ss_text, &p.proc);
+    let news = netegress::observe(&mut eg, &conns, unnamed, now);
+    netegress::prune(&mut eg, now, cfg.settings.keep);
+    st.egress = EgressSummary::of(&eg);
+    rep.egress_programs = eg.programs.len();
+    rep.egress_new = news.len();
+    rep.events = evaluate(&cfg, &rep.rows, &mut st, now, probe, Some(&Egressed { news: &news, started: eg.started }));
+    st.started_total += rep.events.iter().filter(|e| e.kind == "alert").count() as u64;
+    st.ended_total += rep.events.iter().filter(|e| e.kind == "clear").count() as u64;
     if !write {
         return Ok(rep);
     }
@@ -1106,6 +1302,13 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
         }
     }
     replace(&p.data.join("state.json"), &serde_json::to_string(&st).map_err(|e| e.to_string())?)?;
+    // who talks to whom: root's alone
+    replace_mode(&p.data.join("egress.json"), &serde_json::to_string(&eg).map_err(|e| e.to_string())?, 0o600)?;
+    if let Some(dir) = &cfg.settings.textfile
+        && let Err(e) = write_textfile(Path::new(dir), &crate::sys::netmetrics::render(&p.sys, &p.data, &cfg.settings.ignore))
+    {
+        rep.notes.push(format!("textfile: {e}"));
+    }
     // days older than kept: by name, so a clock set back never removes today's
     let oldest = utc_date(now - i64::from(cfg.settings.keep) * 86_400);
     for (date, path, _) in day_files(&p.data) {
@@ -1166,6 +1369,10 @@ pub struct Status {
     pub events: Vec<Event>,
     /// Interfaces in the last sample.
     pub ifaces: Vec<String>,
+    /// The egress profile in numbers (from the shared state).
+    pub egress: EgressSummary,
+    /// The Prometheus endpoint.
+    pub endpoint: crate::sys::netmetrics::Endpoint,
 }
 
 impl Status {
@@ -1229,6 +1436,8 @@ pub fn status(ctx: &Ctx) -> Status {
     let state = load_state(&data);
     st.last = (state.t > 0).then_some(state.t);
     st.ifaces = state.last.keys().cloned().collect();
+    st.egress = state.egress.clone();
+    st.endpoint = crate::sys::netmetrics::endpoint(ctx);
     st.alerts = state.alerts.into_values().map(|mut a| {
         a.value = sanitize(&a.value);
         a
@@ -1270,11 +1479,15 @@ pub fn trusted_path(exe: &Path) -> Result<String, String> {
 }
 
 /// The service the timer starts: one sample, at low priority, with the file system read-only
-/// but for its own directory, and no more than it uses: root's ownership of that directory, the
-/// one capability ping needs (CAP_NET_RAW, the gateway rule), the sockets it opens (UNIX for the
-/// journal, INET and INET6 for the probes, NETLINK for getaddrinfo). Every directive is in
-/// systemd 239 (RHEL 8), the oldest systemd the panel is tested on.
-pub fn service_text(exe: &str) -> String {
+/// but for its own directory (and node_exporter's textfile directory, when set), and no more
+/// than it uses: root's ownership of that directory; CAP_NET_RAW for ping (the gateway rule);
+/// CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH for `ss -p` to name other users' processes (it reads
+/// their /proc/PID/fd), with ptrace itself refused by the syscall filter (@debug); the sockets
+/// it opens (UNIX for the journal, INET and INET6 for the probes, NETLINK for ss and
+/// getaddrinfo). Every directive is in systemd 239 (RHEL 8), the oldest systemd the panel is
+/// tested on.
+pub fn service_text(exe: &str, textfile: Option<&str>) -> String {
+    let rw = textfile.map(|d| format!("ReadWritePaths=-{d}\n")).unwrap_or_default();
     format!(
         "# written by ctrlpanel: a sample of every interface and the alert rules ({RULES})
 [Unit]
@@ -1304,8 +1517,8 @@ RemoveIPC=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
 SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
-CapabilityBoundingSet=CAP_NET_RAW
-"
+CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+{rw}"
     )
 }
 
@@ -1325,10 +1538,19 @@ WantedBy=timers.target
 /// Turn monitoring on: the rules file (if there is none), the data directory, and the timer (or
 /// the cron line).
 pub fn on_plan(ctx: &Ctx, st: &Status) -> Result<Plan, String> {
-    if !st.via.is_empty() && st.enabled && st.active {
-        return Err("monitoring is on already".into());
-    }
     let exe = trusted_exe()?;
+    if !st.via.is_empty() && st.enabled && st.active {
+        // on: only the service to bring up to date (a newer panel's sandbox, a textfile directory)
+        let want = service_text(&exe, st.config.settings.textfile.as_deref());
+        if st.via != "timer" || ctx.file(SERVICE).as_deref() == Some(want.as_str()) {
+            return Err("monitoring is on already".into());
+        }
+        let mut plan = Plan::new("Update the network monitor's service (this version's sandbox and paths)", "netmon");
+        plan.steps.push(Step::Write { path: SERVICE.into(), content: want, mode: 0o644 });
+        plan.after.push(owned(&["systemctl", "daemon-reload"]));
+        plan.notes.push("from the next sample".into());
+        return Ok(plan);
+    }
     let mut plan = Plan::new("Monitor the network: a sample of every interface each minute, and the alert rules", "netmon");
     if !ctx.exists("/etc/ctrlpanel") {
         plan.steps.push(Step::Mkdir { path: "/etc/ctrlpanel".into(), mode: 0o755 });
@@ -1340,7 +1562,7 @@ pub fn on_plan(ctx: &Ctx, st: &Status) -> Result<Plan, String> {
         plan.steps.push(Step::Mkdir { path: DATA_DIR.into(), mode: 0o755 });
     }
     if st.systemd {
-        plan.steps.push(Step::Write { path: SERVICE.into(), content: service_text(&exe), mode: 0o644 });
+        plan.steps.push(Step::Write { path: SERVICE.into(), content: service_text(&exe, st.config.settings.textfile.as_deref()), mode: 0o644 });
         plan.steps.push(Step::Write { path: TIMER.into(), content: TIMER_TEXT.into(), mode: 0o644 });
         plan.steps.push(Step::Run { argv: owned(&["systemctl", "daemon-reload"]), undo: None });
         plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", TIMER_UNIT], &["systemctl", "disable", "--now", TIMER_UNIT]));
@@ -1533,7 +1755,7 @@ mod tests {
         }
         let c = parse_config(DEFAULT_RULES);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
-        assert_eq!(c.rules.len(), 4);
+        assert_eq!(c.rules.len(), 5);
         assert_eq!(c.settings, Settings::default());
         let c = parse_config("keep 7\nignore lo docker*\nrate eth0 tx above 50 # note\nnonsense here\nkeep 0\n");
         assert_eq!((c.settings.keep, c.settings.ignore.clone(), c.rules.len()), (7, vec!["lo".to_string(), "docker*".into()], 1));
@@ -1551,38 +1773,78 @@ mod tests {
         let mut all = Vec::new();
         // 20 Mb/s for 2 minutes: not yet
         for t in [60, 120] {
-            all.extend(evaluate(&cfg, &[row(t, 20, LinkState::Up)], &mut st, t, &mut probe));
+            all.extend(evaluate(&cfg, &[row(t, 20, LinkState::Up)], &mut st, t, &mut probe, None));
         }
         assert!(all.is_empty());
         // the third: it fires, once
-        all.extend(evaluate(&cfg, &[row(180, 20, LinkState::Up)], &mut st, 180, &mut probe));
-        all.extend(evaluate(&cfg, &[row(240, 25, LinkState::Up)], &mut st, 240, &mut probe));
+        all.extend(evaluate(&cfg, &[row(180, 20, LinkState::Up)], &mut st, 180, &mut probe, None));
+        all.extend(evaluate(&cfg, &[row(240, 25, LinkState::Up)], &mut st, 240, &mut probe, None));
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!((all[0].kind.as_str(), all[0].iface.as_str()), ("alert", "eth0"));
         assert!(all[0].msg.contains("receiving 20.0 Mb/s (limit 10.0)"), "{}", all[0].msg);
         // a gap row doesn't clear it or count
         let mut gap = row(900, 1, LinkState::Up);
         gap.secs = 600;
-        assert!(evaluate(&cfg, &[gap], &mut st, 900, &mut probe).is_empty());
+        assert!(evaluate(&cfg, &[gap], &mut st, 900, &mut probe, None).is_empty());
         // back under: cleared, with how long
-        let ev = evaluate(&cfg, &[row(960, 1, LinkState::Up)], &mut st, 960, &mut probe);
+        let ev = evaluate(&cfg, &[row(960, 1, LinkState::Up)], &mut st, 960, &mut probe, None);
         assert_eq!(ev.len(), 1);
         assert!(ev[0].kind == "clear" && ev[0].msg.contains("after 13 min"), "{:?}", ev[0]);
         // no carrier: down fires at once; set down on purpose: it clears, no new alert
-        let ev = evaluate(&cfg, &[row(1020, 0, LinkState::NoCarrier)], &mut st, 1020, &mut probe);
+        let ev = evaluate(&cfg, &[row(1020, 0, LinkState::NoCarrier)], &mut st, 1020, &mut probe, None);
         assert_eq!(ev.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), vec!["alert"]);
-        let ev = evaluate(&cfg, &[row(1080, 0, LinkState::AdminDown)], &mut st, 1080, &mut probe);
+        let ev = evaluate(&cfg, &[row(1080, 0, LinkState::AdminDown)], &mut st, 1080, &mut probe, None);
         assert_eq!(ev.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), vec!["clear"]);
         // the internet probe: two failures in a row
         net = Cond::Yes("no TCP".into());
         let mut probe = |_: &Kind| net.clone();
-        assert!(evaluate(&cfg, &[row(1140, 0, LinkState::Up)], &mut st, 1140, &mut probe).is_empty());
-        let ev = evaluate(&cfg, &[row(1200, 0, LinkState::Up)], &mut st, 1200, &mut probe);
+        assert!(evaluate(&cfg, &[row(1140, 0, LinkState::Up)], &mut st, 1140, &mut probe, None).is_empty());
+        let ev = evaluate(&cfg, &[row(1200, 0, LinkState::Up)], &mut st, 1200, &mut probe, None);
         assert_eq!((ev.len(), ev[0].iface.as_str()), (1, ""));
         // the rule removed while firing: cleared, saying so
         let fewer = parse_config("rate eth0 rx above 10 for 3\n");
-        let ev = evaluate(&fewer, &[row(1260, 0, LinkState::Up)], &mut st, 1260, &mut probe);
+        let ev = evaluate(&fewer, &[row(1260, 0, LinkState::Up)], &mut st, 1260, &mut probe, None);
         assert!(ev.iter().any(|e| e.kind == "clear" && e.msg.contains("rule was removed")), "{ev:?}");
+    }
+
+    #[test]
+    fn egress_rules_learn_then_alert_once_per_new_thing() {
+        let cfg = parse_config("egress new-program after 7\negress new-port nginx after 0\negress new-dest /usr/sbin/nginx after 0\n");
+        assert!(cfg.errors.is_empty(), "{:?}", cfg.errors);
+        for bad in ["egress new-dest *", "egress new-port", "egress new-program after 400", "egress new-thing", "egress new-program nginx"] {
+            assert!(!parse_config(bad).errors.is_empty(), "{bad}");
+        }
+        let mut st = State::default();
+        let mut probe = |_: &Kind| Cond::Unknown(String::new());
+        let day = 86_400;
+        let new = |what: What, program: &str, unit: &str, dest: &str, first: i64| New { what, program: program.into(), unit: unit.into(), dest: dest.into(), program_first: first };
+        // a day into learning: a new program is quiet, and the rule says until when
+        let news = vec![new(What::Program, "/usr/bin/openssl", "", "tcp 192.0.2.9:8080", day)];
+        let ev = evaluate(&cfg, &[], &mut st, day, &mut probe, Some(&Egressed { news: &news, started: 0 }));
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(st.alerts["egress new-program after 7|"].value.starts_with("learning until"));
+        // nginx (by its unit's name) on a new port and to a new address: one alert per rule
+        let news = vec![new(What::Port, "/usr/sbin/nginx", "nginx.service", "tcp 198.51.100.7:14433", 2 * day), new(What::Dest, "/usr/sbin/nginx", "nginx.service", "tcp 198.51.100.7:14433", 2 * day)];
+        let ev = evaluate(&cfg, &[], &mut st, 3 * day, &mut probe, Some(&Egressed { news: &news, started: 0 }));
+        assert_eq!(ev.iter().map(|e| (e.rule.as_str(), e.msg.as_str())).collect::<Vec<_>>(), vec![
+            ("egress new-port nginx after 0", "/usr/sbin/nginx (nginx.service) connects out on a new port: tcp 198.51.100.7:14433"),
+            ("egress new-dest /usr/sbin/nginx after 0", "/usr/sbin/nginx (nginx.service) connects to a new address: tcp 198.51.100.7:14433"),
+        ]);
+        // learned: 7 new programs at once, 5 alerts and one that counts the rest; never a clear
+        let news: Vec<New> = (0..7).map(|i| new(What::Program, &format!("/tmp/p{i}"), "", "tcp 192.0.2.1:443", 8 * day)).collect();
+        let ev = evaluate(&cfg, &[], &mut st, 8 * day, &mut probe, Some(&Egressed { news: &news, started: 0 }));
+        assert_eq!(ev.len(), 6, "{ev:?}");
+        assert!(ev[5].msg.starts_with("and 2 more new connection(s) out"), "{}", ev[5].msg);
+        let a = &st.alerts["egress new-program after 7|"];
+        assert_eq!((a.streak, a.since, a.firing), (7, 8 * day, false));
+        // the next sample with nothing new: no events, the last one stays shown
+        let ev = evaluate(&cfg, &[], &mut st, 8 * day + 60, &mut probe, Some(&Egressed { news: &[], started: 0 }));
+        assert!(ev.is_empty() && st.alerts["egress new-program after 7|"].value.starts_with("and 2 more"));
+        // a rule removed: its entry goes without a clear event
+        let fewer = parse_config("egress new-port nginx after 0\n");
+        let ev = evaluate(&fewer, &[], &mut st, 9 * day, &mut probe, Some(&Egressed { news: &[], started: 0 }));
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(!st.alerts.contains_key("egress new-program after 7|"));
     }
 
     #[test]
@@ -1592,14 +1854,14 @@ mod tests {
         let mut probe = |_: &Kind| Cond::Unknown(String::new());
         let r = |t: i64, speed: Option<u64>, flaps: u64| Row { t, iface: "eth0".into(), secs: 60, d: Counters { tx: 600 * 1_000_000 / 8 * 60, flaps, ..Default::default() }, state: LinkState::Up, speed };
         // 600 Mb/s on a 1000 Mb/s link: above 50%
-        let ev = evaluate(&cfg, &[r(60, Some(1000), 0)], &mut st, 60, &mut probe);
+        let ev = evaluate(&cfg, &[r(60, Some(1000), 0)], &mut st, 60, &mut probe, None);
         assert_eq!(ev.len(), 1);
         // no speed known: not checked, still firing (unknown changes nothing)
-        assert!(evaluate(&cfg, &[r(120, None, 0)], &mut st, 120, &mut probe).is_empty());
+        assert!(evaluate(&cfg, &[r(120, None, 0)], &mut st, 120, &mut probe, None).is_empty());
         assert!(st.alerts.values().any(|a| a.firing && a.value.contains("not checked")));
         // flaps come from the state's ring, filled by the sampler
         st.flaps.insert("eth0".into(), vec![(150, 2), (170, 1)]);
-        let ev = evaluate(&cfg, &[r(180, Some(10_000), 1)], &mut st, 180, &mut probe);
+        let ev = evaluate(&cfg, &[r(180, Some(10_000), 1)], &mut st, 180, &mut probe, None);
         assert!(ev.iter().any(|e| e.kind == "alert" && e.msg.contains("3 changes in 10 min")), "{ev:?}");
     }
 
@@ -1615,7 +1877,7 @@ mod tests {
         iface(&sys, "lo", 5, 5, "0x9", None, 0, "-1");
         iface(&sys, "veth9", 5, 5, "0x1003", Some("1"), 0, "10000");
         iface(&sys, "eth1", 0, 0, "0x1002", None, 0, "-1");
-        let p = Paths { sys: sys.clone(), data: data.clone(), rules: rules.clone() };
+        let p = Paths { sys: sys.clone(), data: data.clone(), rules: rules.clone(), proc: root.join("proc"), ss: Some(String::new()) };
         let mut probe = |_: &Kind| Cond::Unknown(String::new());
         // an old day file to prune (keep 2)
         std::fs::create_dir_all(&data).unwrap();
@@ -1675,7 +1937,8 @@ mod tests {
         if crate::util::is_root() && Path::new("/usr/bin/env").exists() {
             assert!(trusted_path(&std::fs::canonicalize("/usr/bin/env").unwrap()).is_ok());
         }
-        assert!(service_text("/usr/bin/ctrlpanel").contains("ExecStart=/usr/bin/ctrlpanel net sample\n"));
+        assert!(service_text("/usr/bin/ctrlpanel", None).contains("ExecStart=/usr/bin/ctrlpanel net sample\n"));
+        assert!(service_text("/usr/bin/ctrlpanel", Some("/var/lib/node_exporter")).contains("\nReadWritePaths=-/var/lib/node_exporter\n"));
         assert!(TIMER_TEXT.contains("OnCalendar=minutely\nAccuracySec=1s\n"));
         let ctx = Ctx::fake(crate::fsys::Root(tmp("plans")), crate::distro::Family::Debian, &[]);
         let p = rule_plan(&ctx, None, Some("down   eth0  for 2")).unwrap();

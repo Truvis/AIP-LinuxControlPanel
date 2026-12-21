@@ -217,8 +217,12 @@ changes that aren't applied, ifupdown interfaces are locked.
 | `net history` | Past diagnoses, speed, path and LAN tests | `--json` | no |
 | `net monitor [status]`, `net monitor on\|off`, `net monitor keep DAYS` | Network monitoring: a systemd timer (or cron) runs `net sample` every minute, adding a row per interface to /var/lib/ctrlpanel-net and checking the alert rules in /etc/ctrlpanel/net-alerts.conf; off keeps the samples and rules; kept 30 days by default | `--json`, `--yes`, `--dry-run` | on, off and keep |
 | `net usage [IFACE] [range 1h\|6h\|24h\|7d\|30d]` | Traffic per interface from the samples: averages, the busiest minute, totals, errors, drops, minutes without carrier | `--json` | no |
-| `net alerts`, `net alerts log`, `net alerts add RULE...`, `net alerts remove N` | The alert rules and their state; the alerts as they started and ended (also in the journal as ctrlpanel-netmon); add or remove a rule (rate, errors, drops, down, flap, gateway loss, dns, internet) | `--json`, `--yes`, `--dry-run` | add and remove |
+| `net alerts`, `net alerts log`, `net alerts add RULE...`, `net alerts remove N` | The alert rules and their state; the alerts as they started and ended (also in the journal as ctrlpanel-netmon); add or remove a rule (rate, errors, drops, down, flap, gateway loss, dns, internet, egress new-program/new-port/new-dest) | `--json`, `--yes`, `--dry-run` | add and remove |
 | `net sample` | One sample now (what the timer runs) | `--json`, `--dry-run` | yes (but --dry-run) |
+| `net egress [PROGRAM]` | The egress profile: each program that connects out, its unit, ports and destinations with first and last seen | `--json` | for the destinations (others get counts) |
+| `net metrics [--http]` | The monitor's metrics in Prometheus's text format; `--http` answers one request on stdin/stdout (the socket's service) | | no |
+| `net monitor prometheus on [listen ADDR:PORT] [allow ADDR\|CIDR...]`, `net monitor prometheus off` | Serve the metrics at http://ADDR:PORT/metrics (127.0.0.1:19100 by default) through a systemd socket; a sandboxed `net metrics --http` per scrape, other addresses refused | `--yes`, `--dry-run` | yes |
+| `net monitor textfile [DIR\|off]` | Write DIR/ctrlpanel_net.prom at each sample for node_exporter's textfile collector | `--yes`, `--dry-run` | yes |
 
 ### Accounts, fstab, packages and firewall rules
 
