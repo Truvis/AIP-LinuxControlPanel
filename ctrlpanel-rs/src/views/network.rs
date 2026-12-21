@@ -22,7 +22,7 @@ use crate::ui::*;
 use crate::util::fmt_bytes;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 18] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding", "Diagnose", "Speed test", "Path", "Compare", "LAN test", "Live rates", "TCP health", "History"];
+const SUBS: [&str; 20] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding", "Diagnose", "Speed test", "Path", "Compare", "LAN test", "Live rates", "TCP health", "History", "Usage", "Alerts"];
 /// Traffic: which processes use the network and how much, with a drill-down to one's connections.
 const TRAFFIC: usize = 6;
 /// Tools: ping, the route, DNS, a TCP port.
@@ -31,8 +31,10 @@ const TOOLS: usize = 7;
 const PROCS: usize = 8;
 /// Forwarding: port forwards, masquerading and IP forwarding (see sys::nat).
 const FORWARDING: usize = 9;
-/// Diagnose and the pages under it (views::netdiag), from here to the end of SUBS.
+/// Diagnose and the pages under it (views::netdiag), from here to MON.
 const DIAG: usize = 10;
+/// Usage and Alerts, the network monitor (views::netmon), from here to the end of SUBS.
+const MON: usize = 18;
 
 /// Everything but interface ownership, loaded together in the background.
 struct Data {
@@ -113,6 +115,7 @@ pub struct Network {
     fw_managed: bool,
     /// Diagnose, Speed test, Path, Compare, LAN test, Live rates, TCP health, History.
     diag: crate::views::netdiag::Diag,
+    mon: crate::views::netmon::Mon,
 }
 
 /// The interfaces Rules has tabs for: every one a rule names, and the host's own, apart from
@@ -574,6 +577,7 @@ impl View for Network {
     /// Take in finished loads; rules that weren't loaded this time keep their previous value.
     fn poll(&mut self, _sh: &Shared) {
         self.diag.poll();
+        self.mon.poll();
         if let Some(t) = &mut self.ptree {
             t.poll();
         }
@@ -609,7 +613,9 @@ impl View for Network {
     /// 30 seconds on Interfaces.
     fn tick(&mut self, sh: &Shared) {
         self.ticks += 1;
-        if self.sub >= DIAG {
+        if self.sub >= MON {
+            self.mon.tick(sh);
+        } else if self.sub >= DIAG {
             self.diag.tick();
         }
         // Traffic samples every second while it is shown
@@ -635,6 +641,10 @@ impl View for Network {
     /// table or text.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
         let body = area;
+        if self.sub >= MON {
+            self.mon.draw(f, body);
+            return;
+        }
         if self.sub >= DIAG {
             self.diag.draw(f, body);
             return;
@@ -723,6 +733,9 @@ impl View for Network {
     /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.sub >= MON {
+            return self.mon.key(k, sh);
+        }
         if self.sub >= DIAG {
             return self.diag.key(k, sh);
         }
@@ -1012,6 +1025,9 @@ impl View for Network {
         if tag.starts_with("nd-") {
             return self.diag.form(tag, v);
         }
+        if tag.starts_with("nm-") {
+            return self.mon.form(tag, v, sh);
+        }
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
         if tag == "nat-forward" || tag == "nat-masq" {
             use crate::sys::nat;
@@ -1140,7 +1156,7 @@ impl View for Network {
 
     /// Diagnose's pages sit under it in the sidebar.
     fn tab_depth(&self, i: usize) -> u8 {
-        u8::from(i > DIAG)
+        u8::from(i > DIAG && i < MON)
     }
 
     /// The answer to Diagnose's target question.
@@ -1152,6 +1168,10 @@ impl View for Network {
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.sub = i;
         self.drill = None;
+        if i >= MON {
+            self.mon.set_page(i - MON, sh);
+            return Act::None;
+        }
         if i >= DIAG {
             self.diag.set_page(i - DIAG);
             return Act::None;
@@ -1179,6 +1199,9 @@ impl View for Network {
     /// Buttons: on Interfaces, what can be done to the selected one; on Routes & DNS, the files
     /// behind them.
     fn chips(&self) -> Vec<Chip> {
+        if self.sub >= MON {
+            return self.mon.chips();
+        }
         if self.sub >= DIAG {
             return self.diag.chips();
         }
@@ -1217,6 +1240,9 @@ impl View for Network {
 
     /// Why some of the tab's data or actions are missing.
     fn tab_note(&self, sh: &Shared) -> String {
+        if self.sub >= MON {
+            return self.mon.note(sh.is_root);
+        }
         if self.sub >= DIAG {
             return self.diag.note(sh.is_root);
         }
@@ -1232,6 +1258,9 @@ impl View for Network {
 
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.sub >= MON {
+            return self.mon.hints();
+        }
         if self.sub >= DIAG {
             return self.diag.hints();
         }
@@ -1268,6 +1297,9 @@ impl View for Network {
 
     /// The table, for the / filter, in the table sub-views.
     fn table(&mut self) -> Option<&mut TableView> {
+        if self.sub >= MON {
+            return self.mon.table();
+        }
         if self.sub >= DIAG {
             return self.diag.table();
         }
@@ -1279,6 +1311,9 @@ impl View for Network {
 
     /// The text pane's every line, where the tab shown isn't a table.
     fn page_text(&mut self) -> Option<String> {
+        if self.sub >= MON {
+            return None;
+        }
         if self.sub >= DIAG {
             return self.diag.page_text();
         }

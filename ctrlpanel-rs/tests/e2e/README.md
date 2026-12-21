@@ -1231,6 +1231,34 @@ Found and fixed on the way:
   ping agreed), so the lab's web server sends with CUBIC; IPv6 addresses were flushed by the link
   faults (`keep_addr_on_down`); a bare `wait` waited for the lab's servers.
 
+### Network monitoring
+
+`e2e-netmon.sh` drives Network › Usage and Alerts with real traffic and real faults in network
+namespaces, sample by sample (`ctrlpanel net sample` in the client namespace): a client (c0)
+behind a router shaped to 20 Mb/s with an iperf3 server, and a resolver address with no server
+behind it. It checks that the first sample only sets the baseline; that a 4-second download shows
+in the next row and fires the rate rule; that the next quiet sample ends it; that a dns rule `for 2`
+fires on the second failure and isn't repeated while it holds; the other end down (no carrier:
+down and gateway alerts), back up (both end, two link changes fire flap), ICMP dropped at the
+router (gateway); c0 made again (counters from 0: read as a reset, not a wrap); usage over the hour,
+as JSON and text; the rules and the log; today's file; a day older than kept removed; `--dry-run`
+writing nothing; a second sample while one runs refused; a rules file others can write to
+ignored; a data directory that is a link, or another user's, refused; reading as nobody, and
+sampling or turning monitoring on as nobody refused; and what a sample costs.
+
+```bash
+docker run --rm --privileged -v "$PWD/work:/work" IMAGE sh /work/e2e-netmon.sh
+```
+
+`e2e-netmon-systemd.sh` runs it for real, on a booted system (sweep.py runs it on each
+distribution) or where cron and no systemd run: `net monitor on` writes the default rules and the
+timer (`systemd-analyze verify` has nothing to say about the units) or the cron line; samples
+arrive on their own; an alert reaches the journal at priority warning and the panel's alert log;
+the gateway rule's ping works inside the hardened service; usage reads as nobody; `off` removes
+the timer or the line and keeps the data; and rolling `off` back brings the timer back.
+
+MONITOR_RESULTS
+
 ### fish
 
 In fish the commands are the same, except the `for` loops (`for d in noble stonking alma9 alma10;

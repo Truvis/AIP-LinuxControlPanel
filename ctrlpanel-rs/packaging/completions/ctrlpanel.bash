@@ -79,7 +79,7 @@ _ctrlpanel() {
             scan) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show || $sub == stats ]] && cand+=(--json) ;;
-            net) [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history ]] && cand+=(--json) ;;
+            net) [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history || $sub == usage || $sub == alerts || $sub == monitor || $sub == sample ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat || $sub == rules ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
@@ -532,7 +532,16 @@ _ctrlpanel() {
                 ;;
             net)
                 if ((n == 1)); then
-                    cand=(list show set add edit remove up down bridge bond diagnose speed path compare lan tcp history)
+                    cand=(list show set add edit remove up down bridge bond diagnose speed path compare lan tcp history usage alerts monitor sample)
+                elif ((n == 2)) && [[ $sub == monitor ]]; then
+                    cand=(status on off keep)
+                elif ((n == 2)) && [[ $sub == alerts ]]; then
+                    cand=(log add remove)
+                elif ((n == 3)) && [[ $sub == alerts && ${args[2]-} == add ]]; then
+                    cand=(rate errors drops down flap gateway dns internet)
+                elif ((n >= 2)) && [[ $sub == usage ]]; then
+                    cand=(/sys/class/net/*)
+                    cand=("${cand[@]##*/}" range 1h 6h 24h 7d 30d)
                 elif ((n >= 2)) && [[ $sub == diagnose || $sub == speed || $sub == path || $sub == lan || $sub == compare ]]; then
                     # an interface, then the keywords each takes (the value after a keyword is free)
                     cand=(/sys/class/net/*)

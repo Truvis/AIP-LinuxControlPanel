@@ -1133,7 +1133,7 @@ fn dns_check(iface: &str, target: &str, has_addr: bool) -> Check {
 }
 
 /// Resolve with a deadline: getaddrinfo can't be cancelled, so it runs on its own thread.
-trait ResolveTimeout {
+pub(crate) trait ResolveTimeout {
     fn to_socket_addrs_timeout(&self, t: Duration) -> Result<Vec<String>, String>;
 }
 impl ResolveTimeout for (&str, u16) {

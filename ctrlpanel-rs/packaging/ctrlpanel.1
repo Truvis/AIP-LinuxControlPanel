@@ -513,6 +513,40 @@ round\-trip time, retransmissions, congestion window.
 \fBnet history\fP [\fB\-\-json\fP]
 Past diagnoses, speed, path and LAN tests (kept in the panel's own settings folder,
 without this machine's addresses).
+.TP
+\fBnet monitor\fP [\fBstatus\fP|\fBon\fP|\fBoff\fP|\fBkeep\fP \fIDAYS\fP] [\fB\-\-json\fP]
+Network monitoring. On, a systemd timer (or a line in
+.IR /etc/cron.d
+where systemd isn't running) runs
+.B ctrlpanel net sample
+every minute: it adds a row per interface to
+.I /var/lib/ctrlpanel\-net
+(what was received and sent, errors, drops, the carrier) and checks the alert rules in
+.IR /etc/ctrlpanel/net\-alerts.conf .
+Off keeps the samples and the rules. Kept 30 days unless
+.B keep
+says otherwise.
+.TP
+\fBnet usage\fP [\fIIFACE\fP] [\fBrange\fP \fB1h\fP|\fB6h\fP|\fB24h\fP|\fB7d\fP|\fB30d\fP] [\fB\-\-json\fP]
+Traffic per interface from the samples: average rates, the busiest minute, totals, errors,
+drops and the minutes without carrier.
+.TP
+\fBnet alerts\fP [\fBlog\fP|\fBadd\fP \fIRULE\fP...|\fBremove\fP \fIN\fP] [\fB\-\-json\fP]
+The alert rules and whether each is alerting now; the log of alerts as they started and ended;
+add or remove a rule. A rule is one of
+\fBrate\fP \fIIFACE\fP \fBrx\fP|\fBtx\fP|\fBany\fP \fBabove\fP \fIMBPS\fP[\fB%\fP],
+\fBerrors\fP|\fBdrops\fP \fIIFACE\fP \fBabove\fP \fIN\fP,
+\fBdown\fP \fIIFACE\fP,
+\fBflap\fP \fIIFACE\fP \fBabove\fP \fIN\fP \fBin\fP \fIMIN\fP,
+\fBgateway loss above\fP \fIPCT\fP,
+\fBdns\fP \fINAME\fP or
+\fBinternet\fP, each but flap with an optional \fBfor\fP \fIMIN\fP (that many samples in a
+row); \fIIFACE\fP \fB*\fP checks each interface. An alert goes to the journal
+.RB ( "journalctl \-t ctrlpanel\-netmon" )
+once when it starts and once when it ends.
+.TP
+\fBnet sample\fP [\fB\-\-dry\-run\fP] [\fB\-\-json\fP]
+Take one sample now: what the timer runs. With \fB\-\-dry\-run\fP nothing is written.
 .SS Accounts, fstab, packages and firewall rules
 Accounts change through
 .BR useradd ,
