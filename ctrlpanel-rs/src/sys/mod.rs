@@ -112,6 +112,10 @@ pub mod tuning;
 pub mod modules;
 // Interfaces, addresses, routes, DNS and listening sockets.
 pub mod net;
+// Network › Diagnose: layered checks per interface, path, compare, TCP details, history
+pub mod netdiag;
+// Network › Diagnose › Speed test and LAN test (curl, iperf3)
+pub mod speedtest;
 // Package manager adapters for apt, dnf and pacman.
 pub mod packages;
 // What the dynamic linker loads besides a program's own libraries.

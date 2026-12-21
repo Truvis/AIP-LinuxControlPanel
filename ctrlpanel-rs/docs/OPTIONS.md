@@ -208,6 +208,13 @@ changes that aren't applied, ifupdown interfaces are locked.
 | `net bridge NAME [MEMBER...] dhcp\|static ADDR/PREFIX [gw IP] [dns IP]\|none` | Make a bridge of the members with the host's usual tool (NetworkManager profiles, a netplan `bridges` definition, a systemd-networkd .netdev and .network files, an interfaces stanza with bridge ports), STP off; the members lose their own addresses; `none`: no address of its own (a bridge for VMs and containers, with or without members) | `--yes`, `--dry-run` | yes |
 | `net bond NAME MEMBER... [mode MODE] dhcp\|static ...\|none` | Make a bond the same way, with MII link monitoring every 100 ms; MODE is active-backup (the default), balance-rr, balance-xor, broadcast, 802.3ad, balance-tlb or balance-alb | `--yes`, `--dry-run` | yes |
 | `net up IFACE`, `net down IFACE` | Bring it up or down the way its tool does | `--yes`, `--dry-run` | yes |
+| `net diagnose [IFACE] [target HOST]` | Check an interface layer by layer, out of that interface (the default route's when none is named): link, address, route, gateway, DNS (each server asked directly, and the system resolver), the internet over IPv4 and IPv6, the web (a captive portal or filter answers anything but 204), path MTU (black holes), clock, proxy, errors and drops. The first failure is the verdict; exit status 2 when a layer fails | `--json` | no (binding to an interface needs Linux 5.7 or later as a user) |
+| `net speed [IFACE] [server URL\|cloudflare] [size small\|normal\|large] [streams N]` | Speed test with curl against speed.cloudflare.com or your own LibreSpeed server: latency at rest, download and upload over N connections (default 4), latency under load (bufferbloat, round trips per minute), loss. Data: small up to 25 MB down and 10 up, normal 50 and 20, large 100 and 25 | `--json` | no |
+| `net path HOST [IFACE]` | Loss and latency per hop (mtr), else the hops and path MTU (tracepath) | `--json` | no |
+| `net compare [target HOST]` | The quick checks on every interface that is up, side by side | `--json` | no |
+| `net lan HOST [IFACE] [port N] [seconds N] [streams N] [reverse]`, `net lan serve [IFACE] [port N]` | iperf3 to another machine running `iperf3 -s`, or wait here for one test from another machine | `--json` | no |
+| `net tcp` | TCP health per established connection: RTT, retransmissions, congestion window (`ss -ti`) | `--json` | no (other users' connections need root) |
+| `net history` | Past diagnoses, speed, path and LAN tests | `--json` | no |
 
 ### Accounts, fstab, packages and firewall rules
 

@@ -1138,6 +1138,40 @@ by Ubuntu 24.04's rpmbuild (the release workflow's) installed and verified on rp
 (AlmaLinux 8) and rpm 6.0 (Fedora 44); `sign-release.sh` on Ubuntu 24.04 signed it and
 SHA256SUMS, checked there and on AlmaLinux 8.
 
+### Network diagnosis
+
+`e2e-netdiag.sh` puts each fault Network › Diagnose claims to find into a lab of network
+namespaces and checks that the right layer reports it, and that a healthy network has no
+failure: a client namespace, a router namespace and an "internet" namespace holding 1.1.1.1,
+8.8.8.8 (and their IPv6 where the kernel has IPv6), a DNS server and HTTP and HTTPS servers
+(`netlab_servers.py`) with a certificate for cloudflare.com from a lab CA the container trusts.
+The faults: the interface down, no carrier, a self-assigned address, no default route, a gateway
+that isn't there, a dead resolver, outbound TCP blocked, IPv6 broken past the router, a captive
+portal (a 302 to a sign-in page), the server's clock two hours off, an MTU black hole (a
+1400-byte hop with its "fragmentation needed" dropped) and the same hop reporting itself, 80%
+loss to the gateway (an iptables random drop, so no netem is needed), a proxy that isn't there,
+an interface without a default route. Then the speed test against a link shaped with tbf to 50
+Mb/s down and 20 up, first with a 400 ms queue (bufferbloat must show), then a 5 ms one (it
+mustn't), with the lab's web server sending with CUBIC as most servers do (this sandbox's kernel
+defaults to BBR, which paces at the bottleneck's rate and keeps the queue short: 27 to 46 ms
+measured on the 400 ms queue, and ping agreed, against 182 ms with CUBIC); the path (mtr, or tracepath); Compare with a second interface that has no default
+route; the LAN test through a 30 Mb/s link, a 20 s run on 8 connections (its report is more
+than a pipe holds), and as a one-test server; TCP health during a
+download; the history (no address of this machine kept); and the checks as nobody.
+
+```bash
+docker run --rm --privileged -v "$PWD/work:/work" IMAGE sh /work/e2e-netdiag.sh
+```
+
+with the binary, `e2e-netdiag.sh` and `netlab_servers.py` in `work/`, and an image that has
+iproute2, iputils-ping, iputils-tracepath, mtr-tiny, iperf3, curl, python3, openssl, iptables
+and ca-certificates (Debian 12 with those, for the results below).
+
+`e2e-netdiag-cli.sh` runs the commands in a plain container of any distribution, as root and as
+nobody, with whatever tools the image lacks: every command answers, all twelve layers are in the
+JSON, nothing panics, a missing tool is named, and bad input (an unknown interface, a server URL
+that isn't http(s), a host with a `;`, a target starting with `-`, an unknown size) is refused.
+
 ### fish
 
 In fish the commands are the same, except the `for` loops (`for d in noble stonking alma9 alma10;

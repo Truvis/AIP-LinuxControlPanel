@@ -22,7 +22,7 @@ use crate::ui::*;
 use crate::util::fmt_bytes;
 
 /// The sub-views, cycled with v.
-const SUBS: [&str; 10] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding"];
+const SUBS: [&str; 18] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding", "Diagnose", "Speed test", "Path", "Compare", "LAN test", "Live rates", "TCP health", "History"];
 /// Traffic: which processes use the network and how much, with a drill-down to one's connections.
 const TRAFFIC: usize = 6;
 /// Tools: ping, the route, DNS, a TCP port.
@@ -31,6 +31,8 @@ const TOOLS: usize = 7;
 const PROCS: usize = 8;
 /// Forwarding: port forwards, masquerading and IP forwarding (see sys::nat).
 const FORWARDING: usize = 9;
+/// Diagnose and the pages under it (views::netdiag), from here to the end of SUBS.
+const DIAG: usize = 10;
 
 /// Everything but interface ownership, loaded together in the background.
 struct Data {
@@ -109,6 +111,8 @@ pub struct Network {
     fw_tab: usize,
     fw_auto: bool,
     fw_managed: bool,
+    /// Diagnose, Speed test, Path, Compare, LAN test, Live rates, TCP health, History.
+    diag: crate::views::netdiag::Diag,
 }
 
 /// The interfaces Rules has tabs for: every one a rule names, and the host's own, apart from
@@ -539,7 +543,7 @@ impl View for Network {
         let fam: Family = sh.distro.family;
         // the firewall's state and rules come from ufw, firewall-cmd, nft and systemctl (firewall-cmd
         // is a Python program, slow to start): only for the tabs that show them, and once at first
-        let rules = self.sub >= 4 || self.ticks == 0;
+        let rules = (4..DIAG).contains(&self.sub) || self.ticks == 0;
         self.loader.start(move || {
             // one context, so the firewall's commands run once for the state, the rules and the view
             let c = Ctx::system(fam);
@@ -569,6 +573,7 @@ impl View for Network {
 
     /// Take in finished loads; rules that weren't loaded this time keep their previous value.
     fn poll(&mut self, _sh: &Shared) {
+        self.diag.poll();
         if let Some(t) = &mut self.ptree {
             t.poll();
         }
@@ -604,6 +609,9 @@ impl View for Network {
     /// 30 seconds on Interfaces.
     fn tick(&mut self, sh: &Shared) {
         self.ticks += 1;
+        if self.sub >= DIAG {
+            self.diag.tick();
+        }
         // Traffic samples every second while it is shown
         if self.sub == TRAFFIC {
             self.sample();
@@ -627,6 +635,10 @@ impl View for Network {
     /// table or text.
     fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
         let body = area;
+        if self.sub >= DIAG {
+            self.diag.draw(f, body);
+            return;
+        }
         if self.sub == PROCS {
             if let Some(t) = &mut self.ptree {
                 t.draw(f, body, "Processes on the network: what each listens on and talks to, under what started it");
@@ -711,6 +723,9 @@ impl View for Network {
     /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        if self.sub >= DIAG {
+            return self.diag.key(k, sh);
+        }
         if self.sub == PROCS {
             return self.ptree.as_mut().and_then(|t| t.key(k)).unwrap_or(Act::None);
         }
@@ -994,6 +1009,9 @@ impl View for Network {
     }
 
     fn form(&mut self, tag: &str, v: Vec<String>, sh: &Shared) -> Result<Act, String> {
+        if tag.starts_with("nd-") {
+            return self.diag.form(tag, v);
+        }
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
         if tag == "nat-forward" || tag == "nat-masq" {
             use crate::sys::nat;
@@ -1120,10 +1138,24 @@ impl View for Network {
         self.sub
     }
 
+    /// Diagnose's pages sit under it in the sidebar.
+    fn tab_depth(&self, i: usize) -> u8 {
+        u8::from(i > DIAG)
+    }
+
+    /// The answer to Diagnose's target question.
+    fn input(&mut self, tag: &str, value: String, _sh: &Shared) -> Act {
+        if tag.starts_with("nd-") { self.diag.input(tag, value) } else { Act::None }
+    }
+
     /// Show tab `i`.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.sub = i;
         self.drill = None;
+        if i >= DIAG {
+            self.diag.set_page(i - DIAG);
+            return Act::None;
+        }
         if self.sub == TRAFFIC {
             self.sample();
         }
@@ -1147,6 +1179,9 @@ impl View for Network {
     /// Buttons: on Interfaces, what can be done to the selected one; on Routes & DNS, the files
     /// behind them.
     fn chips(&self) -> Vec<Chip> {
+        if self.sub >= DIAG {
+            return self.diag.chips();
+        }
         match self.sub {
             0 => vec![
                 Chip::button("⚙ Settings… (Enter)", KeyCode::Enter),
@@ -1182,6 +1217,9 @@ impl View for Network {
 
     /// Why some of the tab's data or actions are missing.
     fn tab_note(&self, sh: &Shared) -> String {
+        if self.sub >= DIAG {
+            return self.diag.note(sh.is_root);
+        }
         match self.sub {
             0 if !self.net.pending.is_empty() => "changes are waiting in Proxmox VE: interfaces are locked",
             0 if !sh.is_root => "settings need root",
@@ -1194,6 +1232,9 @@ impl View for Network {
 
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.sub >= DIAG {
+            return self.diag.hints();
+        }
         match self.sub {
             0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down"), ("b", "new bridge or bond")],
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
@@ -1227,6 +1268,9 @@ impl View for Network {
 
     /// The table, for the / filter, in the table sub-views.
     fn table(&mut self) -> Option<&mut TableView> {
+        if self.sub >= DIAG {
+            return self.diag.table();
+        }
         if self.sub == PROCS {
             return self.ptree.as_mut().map(|t| &mut t.table);
         }
@@ -1235,6 +1279,9 @@ impl View for Network {
 
     /// The text pane's every line, where the tab shown isn't a table.
     fn page_text(&mut self) -> Option<String> {
+        if self.sub >= DIAG {
+            return self.diag.page_text();
+        }
         if self.table().is_some() {
             return None;
         }

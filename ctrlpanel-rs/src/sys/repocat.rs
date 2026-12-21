@@ -639,7 +639,7 @@ fn mode_of(ctx: &Ctx, path: &str) -> u32 {
 /// Download `url` over HTTPS (curl, else wget), at most 1 MiB: a vendor's signing key.
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let run = |argv: &[&str]| std::process::Command::new(argv[0]).args(&argv[1..]).output();
-    let o = match run(&["curl", "-fsSL", "--proto", "=https", "--max-time", "30", "--max-filesize", "1048576", url]) {
+    let o = match run(&["curl", "-q", "-fsSL", "--proto", "=https", "--max-time", "30", "--max-filesize", "1048576", url]) {
         Ok(o) => o,
         Err(_) => run(&["wget", "-q", "-O", "-", "--https-only", "--timeout=30", url]).map_err(|_| "neither curl nor wget is installed, so the signing key can't be downloaded".to_string())?,
     };

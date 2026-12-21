@@ -131,7 +131,7 @@ fn interfaces_sys() -> Vec<Iface> {
 }
 
 /// Every interface address as (interface, "address/prefix"), from getifaddrs(3).
-fn getifaddrs() -> Vec<(String, String)> {
+pub(crate) fn getifaddrs() -> Vec<(String, String)> {
     use std::net::{Ipv4Addr, Ipv6Addr};
     let mut out = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
