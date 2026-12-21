@@ -79,7 +79,7 @@ _ctrlpanel() {
             scan) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show || $sub == stats ]] && cand+=(--json) ;;
-            net) [[ -z $sub || $sub == list || $sub == show ]] && cand+=(--json) ;;
+            net) [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat || $sub == rules ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
@@ -532,7 +532,13 @@ _ctrlpanel() {
                 ;;
             net)
                 if ((n == 1)); then
-                    cand=(list show set add edit remove up down bridge bond)
+                    cand=(list show set add edit remove up down bridge bond diagnose speed path compare lan tcp history)
+                elif ((n >= 2)) && [[ $sub == diagnose || $sub == speed || $sub == path || $sub == lan || $sub == compare ]]; then
+                    # an interface, then the keywords each takes (the value after a keyword is free)
+                    cand=(/sys/class/net/*)
+                    cand=("${cand[@]##*/}" target)
+                    [[ $sub == speed ]] && cand+=(server size small normal large streams)
+                    [[ $sub == lan ]] && cand+=(serve port seconds streams reverse)
                 elif ((n == 2)) && [[ $sub == bridge || $sub == bond ]]; then
                     # the new device's name: free-form
                     cand=()

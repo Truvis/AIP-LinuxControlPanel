@@ -92,8 +92,11 @@ def inside(c):
     docker exec alone leaves the process outside the container's cgroups, where every path has
     /sw-NAME in front and systemd 257's logind can't place the caller ("Could not enable linger:
     Protocol driver not attached")."""
+    # the walkers' own settings (AUDIT_SECTIONS="5" walks Network alone) reach the suite
+    own = [f"--setenv={k}={os.environ[k]}" for k in ("AUDIT_SECTIONS", "AUDIT_KINDS", "AUDIT_SCAN", "TAB_LIMIT")
+           if os.environ.get(k)]
     return ["docker", "exec", c, "systemd-run", "--wait", "--pipe", "--quiet", "--collect",
-            "-p", "WorkingDirectory=/work", "--setenv=HOME=/root", "--setenv=LANG=C.UTF-8", "--"]
+            "-p", "WorkingDirectory=/work", "--setenv=HOME=/root", "--setenv=LANG=C.UTF-8", *own, "--"]
 
 
 def setup_services(c, fam):

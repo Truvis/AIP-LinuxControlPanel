@@ -472,6 +472,47 @@ balance\-alb.
 .TP
 .BI "net up" " IFACE\fR, \fPnet down" " IFACE"
 Bring it up or down the way its tool does.
+.TP
+\fBnet diagnose\fP [\fIIFACE\fP] [\fBtarget\fP \fIHOST\fP] [\fB\-\-json\fP]
+Check an interface layer by layer, out of that interface (the default route's when none is
+named): link (carrier, speed and duplex, Wi\-Fi signal), address (a 169.254 address means no
+DHCP answer), route, gateway (ping and the neighbour table), DNS (each server asked directly,
+and the system resolver), the internet over IPv4 and IPv6 (TCP to two operators' anycast
+addresses), the web (a page that must answer 204: anything else is a captive portal or a
+filter; then HTTPS), the path MTU (a black hole when large packets vanish without an ICMP
+answer), the clock against the web server's, a proxy, and errors or drops while it ran. The
+first failure is the verdict; the exit status is 2 when a layer fails.
+.TP
+\fBnet speed\fP [\fIIFACE\fP] [\fBserver\fP \fIURL\fP|\fBcloudflare\fP] [\fBsize small\fP|\fBnormal\fP|\fBlarge\fP] [\fBstreams\fP \fIN\fP] [\fB\-\-json\fP]
+A speed test with curl against speed.cloudflare.com or a LibreSpeed server of your own:
+latency at rest, download and upload over several connections at once, latency while each
+runs (bufferbloat, also as round trips per minute) and loss. small uses up to 25 MB down and
+10 MB up, normal 50 and 20, large 100 and 25.
+.TP
+\fBnet path\fP \fIHOST\fP [\fIIFACE\fP] [\fB\-\-json\fP]
+Loss and latency per hop with
+.BR mtr (8),
+else the hops and path MTU with
+.BR tracepath (8).
+.TP
+\fBnet compare\fP [\fBtarget\fP \fIHOST\fP] [\fB\-\-json\fP]
+The quick checks (link, gateway, DNS, IPv4, IPv6, web) on every interface that is up, side by side.
+.TP
+\fBnet lan\fP \fIHOST\fP [\fIIFACE\fP] [\fBport\fP \fIN\fP] [\fBseconds\fP \fIN\fP] [\fBstreams\fP \fIN\fP] [\fBreverse\fP], \fBnet lan serve\fP [\fIIFACE\fP] [\fBport\fP \fIN\fP]
+A LAN test with
+.BR iperf3 (1)
+to another machine running
+.BR "iperf3 \-s" ,
+or wait here for one test from another machine (serve).
+.TP
+\fBnet tcp\fP [\fB\-\-json\fP]
+TCP health per established connection from
+.BR "ss \-ti" :
+round\-trip time, retransmissions, congestion window.
+.TP
+\fBnet history\fP [\fB\-\-json\fP]
+Past diagnoses, speed, path and LAN tests (kept in the panel's own settings folder,
+without this machine's addresses).
 .SS Accounts, fstab, packages and firewall rules
 Accounts change through
 .BR useradd ,

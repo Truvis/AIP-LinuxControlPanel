@@ -19,6 +19,8 @@ mod logs;
 mod journal;
 // interfaces, listening sockets, connections, routes and DNS, the firewall and its rules
 mod network;
+// Network › Diagnose and its pages: layered checks, speed, path, compare, LAN, live rates, TCP
+mod netdiag;
 // updates (security ones flagged), installed packages, search, install and remove
 mod packages;
 // processes with their namespaces, cgroup, capabilities, seccomp and open files; signals

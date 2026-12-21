@@ -242,6 +242,23 @@ USAGE
                                               balance-rr, balance-xor, broadcast, 802.3ad,
                                               balance-tlb or balance-alb; link monitoring every 100 ms)
   ctrlpanel net up|down IFACE                 bring it up or down the way its tool does
+  ctrlpanel net diagnose [IFACE] [target HOST] [--json]
+                                              check an interface layer by layer (link, address, route,
+                                              gateway, DNS, IPv4, IPv6, web and captive portal, path MTU,
+                                              clock, proxy, errors); the first failure is the verdict
+                                              (exit 2 when a layer fails)
+  ctrlpanel net speed [IFACE] [server URL|cloudflare] [size small|normal|large] [streams N] [--json]
+                                              speed test: latency at rest, download and upload over
+                                              several connections, latency under load, loss (uses up
+                                              to 50 MB down and 20 MB up at the normal size)
+  ctrlpanel net path HOST [IFACE] [--json]    loss and latency per hop (mtr), else the hops (tracepath)
+  ctrlpanel net compare [target HOST] [--json] the quick checks on every interface, side by side
+  ctrlpanel net lan HOST [IFACE] [port N] [seconds N] [streams N] [reverse] [--json]
+                                              iperf3 to another machine running iperf3 -s
+  ctrlpanel net lan serve [IFACE] [port N] [--json]
+                                              wait for one iperf3 test from another machine
+  ctrlpanel net tcp [--json]                  TCP health per connection: RTT, retransmits, window
+  ctrlpanel net history [--json]              past diagnoses, speed, path and LAN tests
 
   ctrlpanel netdisk [--json]                  network block devices: NBD devices (nbd-client) and
                                               iSCSI targets (iscsiadm), their disks and mounts
@@ -2228,6 +2245,9 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         eprintln!("{e}");
         ExitCode::from(1)
     };
+    if let Some(v @ ("diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history")) = rest.first().map(String::as_str) {
+        return netdiag_cmd(v, &rest[1..], o);
+    }
     let ctx = Ctx::system(d.family);
     let links = sys::net::interfaces();
     let names: Vec<String> = links.iter().map(|i| i.name.clone()).collect();
@@ -3533,6 +3553,241 @@ fn temps_cmd(o: &Opts) -> ExitCode {
 
 /// SMART (sys::smart): every drive's health in a table, or everything about one; self-tests,
 /// aborting one, and turning SMART on.
+/// `net diagnose|speed|path|compare|lan|tcp|history`: Network › Diagnose on the command line.
+fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
+    use sys::netdiag as nd;
+    use sys::speedtest as sp;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let json = |v: &dyn erased_json::Ser| println!("{}", v.json());
+    // words: an interface name (one that exists), keyword VALUE pairs, flags
+    let links = nd::links();
+    let mut iface: Option<String> = None;
+    let mut kv: std::collections::HashMap<String, String> = Default::default();
+    let mut flags: Vec<String> = Vec::new();
+    let mut free: Vec<String> = Vec::new();
+    let keys = ["target", "server", "size", "streams", "port", "seconds"];
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        if keys.contains(&w) {
+            match rest.get(i + 1) {
+                Some(v) => kv.insert(w.to_string(), v.clone()),
+                None => return fail(format!("{w} needs a value")),
+            };
+            i += 2;
+            continue;
+        }
+        if matches!(w, "reverse" | "serve") {
+            flags.push(w.to_string());
+        } else if links.iter().any(|l| l.name == w) && iface.is_none() {
+            iface = Some(w.to_string());
+        } else {
+            free.push(w.to_string());
+        }
+        i += 1;
+    }
+    if let Some(n) = &iface
+        && !nd::valid_iface(n)
+    {
+        return fail(format!("{} isn't an interface name", util::sanitize(n)));
+    }
+    let num = |k: &str, d: u32, lo: u32, hi: u32| -> Result<u32, String> {
+        match kv.get(k) {
+            None => Ok(d),
+            Some(v) => v.parse::<u32>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| format!("{k} takes a number from {lo} to {hi}")),
+        }
+    };
+    let target = kv.get("target").cloned().unwrap_or_else(|| nd::DEFAULT_TARGET.to_string());
+    if !sys::diag::valid_host(&target) {
+        return fail("target takes a host name or address".into());
+    }
+    let mark = |s: nd::St| match s {
+        nd::St::Ok => paint(s.mark(), "32"),
+        nd::St::Warn => paint(s.mark(), "33"),
+        nd::St::Fail => paint(s.mark(), "31"),
+        nd::St::Info => paint(s.mark(), "36"),
+        nd::St::Skip => paint(s.mark(), "2"),
+    };
+    match verb {
+        "diagnose" => {
+            if let Some(w) = free.first() {
+                return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
+            }
+            let Some(name) = iface.or_else(|| nd::default_iface(&links)) else {
+                return fail("no interface has a default route: name one".into());
+            };
+            if !o.json {
+                println!("{} {} (target {target})", paint("Diagnose", "1"), name);
+            }
+            let quiet = o.json;
+            let checks = nd::diagnose(&nd::Opts { iface: name.clone(), target }, &mut |c| {
+                if !quiet {
+                    println!("  {} {:<16} {}{}", mark(c.st), c.layer, c.result, c.next.map(|n| paint(&format!("  → {}", n.label), "2")).unwrap_or_default());
+                }
+            });
+            let verdict = nd::verdict(&checks);
+            let _ = nd::record(&nd::Entry { when: util::now_epoch(), kind: "diagnose".into(), iface: name.clone(), summary: verdict.clone(), ..Default::default() });
+            if o.json {
+                json(&serde_json::json!({"interface": name, "verdict": verdict, "checks": checks}));
+            } else {
+                println!("{}", paint(&verdict, "1"));
+            }
+            if checks.iter().any(|c| c.st == nd::St::Fail) { ExitCode::from(2) } else { ExitCode::SUCCESS }
+        }
+        "speed" => {
+            if let Some(w) = free.first() {
+                return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
+            }
+            let server = match sp::Server::parse(kv.get("server").map(String::as_str).unwrap_or("")) {
+                Ok(s) => s,
+                Err(e) => return fail(e),
+            };
+            let Some(size) = sp::Size::parse(kv.get("size").map(String::as_str).unwrap_or("normal")) else { return fail("size takes small, normal or large".into()) };
+            let streams = match num("streams", 4, 1, 8) {
+                Ok(n) => n,
+                Err(e) => return fail(e),
+            };
+            if !o.json {
+                eprintln!("speed test against {}, out of {}: {}", server.label(), iface.clone().unwrap_or_else(|| "the default route".into()), size.note());
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let quiet = o.json;
+            let printer = std::thread::spawn(move || {
+                for e in rx {
+                    if let (sp::Event::Phase(p), false) = (e, quiet) {
+                        eprintln!("  {p}");
+                    }
+                }
+            });
+            let r = sp::run(&sp::Opts { iface: iface.clone(), server, size, streams, cancel: Default::default() }, Some(tx));
+            let _ = printer.join();
+            let _ = nd::record(&nd::Entry { when: r.when, kind: "speed".into(), iface: r.iface.clone(), summary: r.record_line(), down: r.down_mbps, up: r.up_mbps, idle_ms: r.idle.as_ref().map(|l| l.median), loaded_ms: [&r.loaded_down, &r.loaded_up].iter().filter_map(|l| l.as_ref().map(|l| l.median)).reduce(f64::max) });
+            if o.json {
+                json(&r);
+            } else {
+                println!("{}", paint(&r.summary(), "1"));
+                if let Some(b) = r.bloat() {
+                    println!("latency rose {b:.0} ms under load (bufferbloat)");
+                }
+                if !r.colo.is_empty() {
+                    println!("Cloudflare {} (AS{}, {})", r.colo, r.asn, r.country);
+                }
+                for n in &r.notes {
+                    println!("{}", paint(&format!("note: {n}"), "33"));
+                }
+            }
+            if r.down_mbps.is_some() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        "path" => {
+            let Some(host) = free.first().cloned().or_else(|| kv.get("target").cloned()) else { return fail("usage: ctrlpanel net path HOST [IFACE]".into()) };
+            if !sys::diag::valid_host(&host) {
+                return fail("a host name or address".into());
+            }
+            match nd::path(&host, iface.as_deref(), 10) {
+                Ok((tool, hops)) => {
+                    let worst = hops.iter().filter_map(|h| h.loss).fold(0.0, f64::max);
+                    let _ = nd::record(&nd::Entry { when: util::now_epoch(), kind: "path".into(), iface: iface.clone().unwrap_or_default(), summary: format!("{} hops to {host} ({tool}), worst loss {worst:.0}%", hops.len()), ..Default::default() });
+                    if o.json {
+                        json(&serde_json::json!({"tool": tool, "hops": hops}));
+                    } else {
+                        println!("{} {host} ({tool})", paint("Path to", "1"));
+                        let f = |x: Option<f64>| x.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+                        println!("  {:>3}  {:<40} {:>6} {:>8} {:>8} {:>8}", "HOP", "HOST", "LOSS", "AVG MS", "BEST", "WORST");
+                        for h in &hops {
+                            println!("  {:>3}  {:<40} {:>6} {:>8} {:>8} {:>8}{}", h.n, h.host, h.loss.map(|l| format!("{l:.0}%")).unwrap_or_else(|| "-".into()), f(h.avg_ms), f(h.best_ms), f(h.worst_ms), h.pmtu.map(|p| format!("  pmtu {p}")).unwrap_or_default());
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "compare" => {
+            let q = nd::compare(&target);
+            if o.json {
+                json(&q);
+            } else {
+                let h = ["IFACE", "GATEWAY", "DNS", "IPV4", "IPV6", "WEB", "RTT", "VERDICT"];
+                println!("  {:<12} {:<12} {:<16} {:<22} {:<12} {:<12} {:<14} {}", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+                for x in &q {
+                    println!("  {:<12} {:<12} {:<16} {:<22} {:<12} {:<12} {:<14} {}", x.iface, util::ellipsize(&x.gateway, 12), util::ellipsize(&x.dns, 16), util::ellipsize(&x.v4, 22), util::ellipsize(&x.v6, 12), util::ellipsize(&x.web, 12), x.rtt_ms.map(|r| format!("{r:.0} ms")).unwrap_or_else(|| "-".into()), x.verdict);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "lan" => {
+            let serve = flags.iter().any(|f| f == "serve");
+            let host = if serve { String::new() } else {
+                match free.first() {
+                    Some(h) if sp::valid_host(h) => h.clone(),
+                    _ => return fail("usage: ctrlpanel net lan HOST [IFACE] [port N] [seconds N] [streams N] [reverse], or net lan serve [IFACE] [port N]".into()),
+                }
+            };
+            let (port, secs, streams) = match (num("port", 5201, 1, 65535), num("seconds", 10, 1, 60), num("streams", 4, 1, 8)) {
+                (Ok(p), Ok(s), Ok(n)) => (p as u16, s, n),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return fail(e),
+            };
+            if serve && !o.json {
+                eprintln!("waiting for one iperf3 test on port {port} (ctrl-c stops): on the other machine run  iperf3 -c THIS-ADDRESS -p {port}");
+            }
+            match sp::lan(&sp::LanOpts { host, port, iface: iface.clone(), secs, streams, reverse: flags.iter().any(|f| f == "reverse"), cancel: Default::default() }) {
+                Ok(r) => {
+                    let _ = nd::record(&nd::Entry { when: r.when, kind: "lan".into(), iface: r.iface.clone(), summary: format!("{} {:.1} Mb/s received", r.host, r.received_mbps), down: Some(r.received_mbps), ..Default::default() });
+                    if o.json {
+                        json(&r);
+                    } else {
+                        println!("{} sent {:.1} Mb/s, received {:.1} Mb/s{} ({:.0} s, {} connections)", r.host, r.sent_mbps, r.received_mbps, r.retransmits.map(|x| format!(", {x} retransmits")).unwrap_or_default(), r.secs, r.streams);
+                        for n in &r.notes {
+                            println!("{}", paint(&format!("note: {n}"), "33"));
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "tcp" => {
+            let v = nd::tcp_info();
+            if o.json {
+                json(&v);
+            } else {
+                let h = ["PEER", "RTT MS", "RTTVAR", "RETRANS", "CWND", "CC", "DELIVERY"];
+                println!("  {:<40} {:>8} {:>8} {:>8} {:>6} {:<6} {}", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+                for t in &v {
+                    println!("  {:<40} {:>8} {:>8} {:>8} {:>6} {:<6} {}", t.peer, t.rtt_ms.map(|r| format!("{r:.1}")).unwrap_or_else(|| "-".into()), t.rttvar_ms.map(|r| format!("{r:.1}")).unwrap_or_else(|| "-".into()), t.retrans, t.cwnd.map(|c| c.to_string()).unwrap_or_else(|| "-".into()), t.cc, t.delivery);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        _ => {
+            let h = nd::history();
+            if o.json {
+                json(&h);
+            } else {
+                for e in &h {
+                    println!("{}  {:<9} {:<10} {}", util::fmt_local(e.when as i64), e.kind, e.iface, e.summary);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// Printing any serializable value as pretty JSON, through one function the commands share.
+mod erased_json {
+    pub trait Ser {
+        fn json(&self) -> String;
+    }
+    impl<T: serde::Serialize> Ser for T {
+        fn json(&self) -> String {
+            serde_json::to_string_pretty(self).unwrap_or_default()
+        }
+    }
+}
+
 fn smart_cmd(rest: &[String], o: &Opts) -> ExitCode {
     use sys::smart::{self, Level, Tone};
     let fail = |e: String| {
