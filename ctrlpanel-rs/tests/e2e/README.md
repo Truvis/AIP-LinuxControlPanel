@@ -1257,7 +1257,39 @@ arrive on their own; an alert reaches the journal at priority warning and the pa
 the gateway rule's ping works inside the hardened service; usage reads as nobody; `off` removes
 the timer or the line and keeps the data; and rolling `off` back brings the timer back.
 
-MONITOR_RESULTS
+Results (this branch's build for glibc 2.17):
+- `e2e-netmon.sh` in a privileged Debian 12 container: 32 passed, 0 failed. A sample without
+  probes takes 4 to 6 ms (`ip netns exec` included) and 5 ms of CPU.
+- `e2e-netmon-systemd.sh` on booted Debian 12 and 13, Ubuntu 22.04 and 24.04, Fedora 41 and 44,
+  AlmaLinux 8, 9 and 10 and Arch (systemd 239 to 262): 20 passed, 0 failed each; with cron and no
+  systemd (Debian 12): 15 passed. `systemd-analyze security` rates the service 2.2 (systemd 239)
+  to 2.6, OK; 7.7 to 7.9, EXPOSED, before its sandbox (below). The gateway rule pinged from inside
+  the sandboxed service on AlmaLinux 8 and 9; the other containers have no ping, which the rule
+  reports ("not checked: ping isn't installed").
+- The two tabs with real samples, driven with pyte in the lab container (traffic on lo, a rate
+  and a dns rule alerting): the table, Enter's details, the range, the alerts, a rule's details,
+  the log, the new rule form, monitoring on (here: why not): 10 passed.
+- Network's walk (`AUDIT_SECTIONS=6`: every screen, popup and key of its 20 tabs) and the latency
+  check, as root and as nobody: Debian 12 182 and 161 screens, Ubuntu 24.04 178 and 164,
+  AlmaLinux 8 187 and 160, Arch 181 and 164, Fedora 44 183 and 163 (one build earlier, the
+  same screens); 125 views each, none over 0.5 s, the slowest 0.25 s (Packages › Catalog).
+- The command line on all 15 sweep distributions, root and nobody (`e2e-netdiag-cli.sh`, now with
+  the monitor's commands): 47 passed, 0 failed each. Unit tests: 637 passed.
+
+Found and fixed on the way:
+- The service ran with everything root has: `systemd-analyze security` 7.9, EXPOSED. It now keeps
+  CAP_NET_RAW only (ping, for the gateway rule), the sockets it opens (UNIX, INET, INET6,
+  NETLINK), a syscall filter, private /dev and /tmp, no namespaces, no writable-executable memory,
+  the file system read-only but its StateDirectory: 2.2 to 2.6. Every directive is in systemd
+  239; `systemd-analyze verify` has nothing to say on 239 to 262, and the journal entry still
+  arrives through the private /dev.
+- Usage read every row of the range into memory, and the tab read it again every 20 seconds: a
+  month of 5 interfaces (216,000 rows) took 0.11 s and 39 MB each time. It now adds up while it
+  reads (0.07 s, 9 MB for any range, the same output) and reads again only after a new sample.
+- A first sample (or a dry run) said "0 interface(s)": it now lists what it read.
+- `systemd-analyze verify` follows Documentation=man:ctrlpanel(1) with man; a copied binary has
+  no man page, and each systemd words that its own way (239, 252 and 262 differ): the check leaves
+  those lines out.
 
 ### fish
 
