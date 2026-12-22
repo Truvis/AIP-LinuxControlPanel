@@ -1424,7 +1424,14 @@ Results (this branch's build for glibc 2.17):
 - Unit tests: 653 passed, among them the decoders, the filter, pcap and pcapng both ways; the
   fuzz test (mutated packets, damaged pcap and pcapng files, random filters) also at 200 times
   its usual size (140,000 cases): nothing panicked, looped or over-allocated.
-- Network's walk and latency on six distributions: WALK_RESULTS
+- Network's walk (`AUDIT_SECTIONS=6`: every screen, popup and key of its 22 tabs, forms sent as
+  they open) and the latency check, root and nobody, on the final build: Debian 12 205 and 190
+  screens, Ubuntu 24.04 204 and 187, AlmaLinux 8 213 and 193, Rocky 8 210 and 194, Arch 215 and
+  197, Fedora 44 203 and 186, all passed; 127 views each. With three walks sharing four cores,
+  Rocky 8 had three views over 0.5 s (Packages › Catalog 0.57 s, Security › Checks, Kernel ›
+  sysctl, none of them touched here); on its own it passed 127 of 127, root and nobody, the
+  slowest 0.41 s. One build earlier the walk had found the open form's empty-path message
+  (": No such file or directory"), fixed above.
 
 Found and fixed on the way:
 - Flags in the order Wireshark shows them (`[PSH, ACK]`); a host talking to itself counted once;
@@ -1433,6 +1440,8 @@ Found and fixed on the way:
   after a miss, by `ss`, by which time curl and dig had gone. A miss now looks up that one port
   at once (its inode in /proc/net/tcp or udp, then the process holding it, newest first), with a
   negative cache and a budget of 50 a second so forwarded traffic can't make it scan endlessly.
+- Opening a capture with no file named said ": No such file or directory": the form (and
+  `read` and `write` on the command line) now ask for the path instead.
 - The test's own Ctrl-C reached the shell around the capture, not the capture: jobs are started
   with `ip netns exec` directly so `$!` is the program.
 - A capture left no trace: it now writes its start and end to the system log (ctrlpanel-capture,
