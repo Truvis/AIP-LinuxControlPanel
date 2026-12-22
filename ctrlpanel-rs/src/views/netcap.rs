@@ -94,7 +94,7 @@ fn flush(sess: &Mutex<Session>, batch: &mut Vec<(Packet, nc::Decoded, String)>, 
         s.stats.add(&p, &d, &prog);
         s.n += 1;
         p.data.truncate(KEEP);
-        let iface = if file { if p.ifindex > 0 { format!("if{}", p.ifindex) } else { String::new() } } else { ifs.get(&p.ifindex).map(|x| x.0.clone()).unwrap_or_else(|| p.ifindex.to_string()) };
+        let iface = if file { if p.ifindex > 0 { format!("if{}", p.ifindex) } else { String::new() } } else { ifs.get(&p.ifindex).map(|x| crate::util::sanitize(&x.0)).unwrap_or_else(|| p.ifindex.to_string()) };
         let n = s.n;
         s.rows.push_back(Row { n, iface, proto: d.proto, src: d.src, dst: d.dst, info: d.info, program: prog, pkt: p });
         if s.rows.len() > ROWS_MAX {

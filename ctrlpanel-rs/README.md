@@ -961,7 +961,10 @@ saved (the form's "Save to a file", or `write FILE`) as a pcap with link type LI
 keeps the interface and the direction; Wireshark and `tcpdump -r` read it. The panel's own go to
 /var/lib/ctrlpanel-net/captures, a directory only root may enter, and every capture file is
 created 0600 and new (never over a file, never through a link): packets can hold passwords sent
-in the clear. 30 seconds unless told otherwise, 100 MB a file at most (`size`).
+in the clear. 30 seconds unless told otherwise, 100 MB a file at most (`size`). Every live capture writes a line to the system log
+(identifier ctrlpanel-capture, facility auth) when it starts and when it ends: the interface,
+the file, who ran it. Capturing is sniffing (ATT&CK T1040); one that wasn't meant should be
+there to be found.
 
 The decoders read bytes whoever sent them chose, in a process that may be root: they are safe
 Rust with every offset checked and every loop bounded, and every name is escaped before it is

@@ -1389,7 +1389,8 @@ with a DNS server (UDP and TCP, `capture-lab.py`), an HTTP server, TLS on 443 (A
 with a Host, two TLS ClientHellos, an SSH identification, a DHCPDISCOVER, a QUIC v1 Initial, an
 NTP request and pings, while `ctrlpanel net capture c0` and tcpdump both capture. Checked: a line
 for every one of those, the directions, the program behind the long TLS connection (and how many
-of the few-millisecond ones were named), the file 0600 and root's. Then Wireshark: tshark reads
+of the few-millisecond ones were named), the start and end of the capture in the system log
+(a /dev/log of the test's own), the file 0600 and root's. Then Wireshark: tshark reads
 our file (LINUX_SLL2) and gives the same DNS names, TLS server names, HTTP hosts, DHCP host
 names and packet count, the same QUIC version, SSH line, ALPN, NTP mode and ARP; we read
 tcpdump's Ethernet pcap and give the same names and the same lines as the live capture, and the
@@ -1411,8 +1412,8 @@ capture saved (0700 directory, 0600 file) and one stopped with s, clear, a file 
 nobody, capturing refused (with the panel's restart as root) and a file opened.
 
 Results (this branch's build for glibc 2.17):
-- `e2e-netcap.sh` in a privileged Debian 12 container with tshark 4.0.17 and tcpdump 4.99.3: 54
-  passed, 0 failed, three runs on the final build. Short-lived conversations named: 3 of 5 with a
+- `e2e-netcap.sh` in a privileged Debian 12 container with tshark 4.0.17 and tcpdump 4.99.3: 55
+  passed, 0 failed on the final build (54 of 54 in two runs before the system log check came). Short-lived conversations named: 3 of 5 with a
   sweep running on the same machine; curl and dig every time on a quiet one. A busy veth (iperf3,
   15 to 19 Gbit/s): 52,000 to 69,000 packets a second captured, about half of one core, the
   kernel dropping 0.02 to 0.4%.
@@ -1434,6 +1435,9 @@ Found and fixed on the way:
   negative cache and a budget of 50 a second so forwarded traffic can't make it scan endlessly.
 - The test's own Ctrl-C reached the shell around the capture, not the capture: jobs are started
   with `ip netns exec` directly so `$!` is the program.
+- A capture left no trace: it now writes its start and end to the system log (ctrlpanel-capture,
+  facility auth), with the interface, the file and the user (SUDO_USER under sudo). Interface
+  names, which Linux lets hold control characters, are escaped before they are shown.
 
 ### fish
 

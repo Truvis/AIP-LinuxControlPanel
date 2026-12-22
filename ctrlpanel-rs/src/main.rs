@@ -3988,7 +3988,7 @@ fn capture_cmd(rest: &[String], o: &Opts) -> ExitCode {
     let mut packets: Vec<serde_json::Value> = Vec::new();
     let mut each = |p: &nc::Packet, d: &nc::Decoded, prog: &str| {
         st.add(p, d, prog);
-        let iface = if read.is_some() { if p.ifindex > 0 { format!("if{}", p.ifindex) } else { String::new() } } else { iface_names.get(&p.ifindex).cloned().unwrap_or_else(|| p.ifindex.to_string()) };
+        let iface = if read.is_some() { if p.ifindex > 0 { format!("if{}", p.ifindex) } else { String::new() } } else { iface_names.get(&p.ifindex).map(|n| util::sanitize(n)).unwrap_or_else(|| p.ifindex.to_string()) };
         if o.json {
             if packets.len() < 100_000 {
                 packets.push(serde_json::json!({"t": p.sec as f64 + f64::from(p.nsec) / 1e9, "iface": iface, "dir": nc::dir(p.pkttype), "proto": d.proto, "src": d.src, "dst": d.dst, "len": p.len, "info": d.info, "names": d.names, "program": prog}));

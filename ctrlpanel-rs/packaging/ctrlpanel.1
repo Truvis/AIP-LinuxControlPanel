@@ -598,7 +598,8 @@ a new pcap file (link type LINUX_SLL2), mode 0600, 100 MB unless \fBsize\fP says
 \fBhost\fP \fIA\fP, \fBnet\fP \fIA\fP/\fIN\fP, \fBport\fP \fIN\fP, \fBportrange\fP \fIN\fP\-\fIM\fP, \fBsrc\fP and
 \fBdst\fP, the words tcp, udp, icmp, icmp6, arp, ip, ip6, dns, tls, http, dhcp, ssh, quic, ntp
 and mdns, joined by \fBand\fP (or nothing), \fBor\fP, \fBnot\fP and parentheses; addresses are
-numbers, nothing is looked up.
+numbers, nothing is looked up. Each capture is logged when it starts and ends (syslog
+identifier ctrlpanel\-capture, facility auth).
 .TP
 \fBnet capture read\fP \fIFILE\fP [\fBcount\fP \fIN\fP] [\fBquiet\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
 The same from a pcap (microseconds or nanoseconds, either byte order) or pcapng file, as any

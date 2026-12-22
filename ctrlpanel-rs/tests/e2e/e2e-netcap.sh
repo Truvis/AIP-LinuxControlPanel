@@ -49,6 +49,11 @@ bg r python3 -m http.server 80 --bind 10.9.0.1 --directory "$L"
 bg r openssl s_server -accept 443 -cert c.pem -key k.pem -quiet -alpn h2,http/1.1
 bg r openssl s_server -accept 8443 -cert c.pem -key k.pem -quiet
 bg r iperf3 -s -p 5201
+# a /dev/log of our own (no syslog daemon here): what the capture says to the system log
+rm -f /dev/log
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); s.bind("/dev/log"); f=open(sys.argv[1],"ab",0)
+while True: f.write(s.recv(4096)+b"\n")' "$L/syslog.txt" &
+PIDS="$PIDS $!"
 sleep 1
 
 # the traffic: every protocol, from the client (a background job is started with ip netns exec
@@ -99,6 +104,7 @@ J 'f=[c for c in d["summary"]["conversations"] if c["name"]=="api.lab.test"]; sy
 # connections of a few milliseconds (curl, dig, the SSH client): named when /proc is read
 # before the program exits, a race the README owns up to; counted, not required
 J 'short=[c for c in d["summary"]["conversations"] if c["proto"] in ("TCP HTTP","UDP DNS","TCP DNS","TCP SSH")]; named=[c for c in short if c["program"]]; print("  info  short-lived conversations named: %d of %d %s" % (len(named), len(short), sorted(set(c["program"].split()[0] for c in named))))'
+grep -q "ctrlpanel-capture.*started: packet capture on c0, saved to $L/live.pcap by uid 0" "$L/syslog.txt" && grep -q "ctrlpanel-capture.*ended after 14 s, $n packet(s) passed" "$L/syslog.txt" && ok "the system log has the capture's start and end (ATT&CK T1040: a capture is there to be found)" || bad "syslog: $(cat "$L/syslog.txt")"
 m=$(stat -c '%a %U' "$L/live.pcap")
 [ "$m" = "600 root" ] && ok "the file is root's, 0600" || bad "file mode: $m"
 

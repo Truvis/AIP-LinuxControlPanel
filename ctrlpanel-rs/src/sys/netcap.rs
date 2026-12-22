@@ -1762,6 +1762,22 @@ fn find_owner(l4: u8, _ip: IpAddr, port: u16) -> Option<String> {
 /// capturing fails. `tick` runs about once a second with the kernel's drop count so far.
 pub fn run_live(s: &Setup, stop: &std::sync::atomic::AtomicBool, each: &mut dyn FnMut(&Packet, &Decoded, &str), tick: &mut dyn FnMut(u64)) -> Result<Ended, String> {
     let mut live = Live::open(s.iface.as_deref(), s.promisc, s.snap)?;
+    // capturing is sniffing (ATT&CK T1040): the system log says when, where and by whom, so a
+    // capture that wasn't meant is there to be found
+    let what = format!(
+        "packet capture on {}{}{} by uid {}{}",
+        s.iface.as_deref().unwrap_or("every interface"),
+        if s.promisc { " (promiscuous)" } else { "" },
+        s.write.as_ref().map(|p| format!(", saved to {}", p.display())).unwrap_or_default(),
+        // SAFETY: getuid has no preconditions.
+        unsafe { libc::getuid() },
+        // SAFETY: as above.
+        match unsafe { libc::getuid() } {
+            0 => std::env::var("SUDO_USER").map(|u| format!(" (sudo from {})", crate::util::sanitize(&u))).unwrap_or_default(),
+            _ => String::new(),
+        }
+    );
+    syslog(&format!("started: {what}"));
     let mut file = match &s.write {
         Some(p) => Some((p.display().to_string(), crate::sys::pcapfile::Writer::create(p, s.snap as u32, s.size)?)),
         None => None,
@@ -1809,6 +1825,7 @@ pub fn run_live(s: &Setup, stop: &std::sync::atomic::AtomicBool, each: &mut dyn 
     live.update_stats();
     end.dropped = live.drops;
     end.secs = start.elapsed().as_secs_f64();
+    syslog(&format!("ended after {:.0} s, {} packet(s) passed: {what}", end.secs, end.passed));
     if let Some((path, mut w)) = file {
         w.flush().map_err(|e| format!("{path}: {e}"))?;
         end.file = Some((path, w.packets, w.full));
@@ -1853,6 +1870,17 @@ pub fn run_file(path: &std::path::Path, filter: Option<&Filter>, count: u64, sto
         _ => None,
     };
     Ok((end, note))
+}
+
+/// A line to the system log as ctrlpanel-capture (notice).
+fn syslog(msg: &str) {
+    let Ok(m) = std::ffi::CString::new(crate::util::sanitize(msg)) else { return };
+    // SAFETY: the identifier is a static C string, the format a static "%s" given one string.
+    unsafe {
+        libc::openlog(c"ctrlpanel-capture".as_ptr(), libc::LOG_PID, libc::LOG_AUTH);
+        libc::syslog(libc::LOG_NOTICE, c"%s".as_ptr(), m.as_ptr());
+        libc::closelog();
+    }
 }
 
 /// The time of day of a packet, here: 14:03:07.123456.
