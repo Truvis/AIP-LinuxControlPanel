@@ -301,6 +301,17 @@ USAGE
                                               tls http dhcp ssh quic ntp, and/or/not, ( )
   ctrlpanel net capture read FILE [count N] [quiet] [filter WORDS...] [--json]
                                               the same from a pcap or pcapng file (any user)
+  ctrlpanel net geoip [ADDRESS|NAME...] [--json]
+                                              where addresses are: country, AS number and its
+                                              holder, network, from GeoIP databases on this machine
+                                              (nothing is sent); with none named, the databases
+  ctrlpanel net geoip update|remove           download DB-IP's free Country and ASN Lite databases
+                                              (CC BY 4.0) into /var/lib/ctrlpanel-net/geoip, or
+                                              remove them (root)
+  ctrlpanel net whois ADDRESS|AS-NUMBER|DOMAIN [--json]
+                                              the registry's record over RDAP (HTTPS): holder,
+                                              network, abuse contact, dates; private, reserved and
+                                              documentation addresses are answered without asking
 
   ctrlpanel netdisk [--json]                  network block devices: NBD devices (nbd-client) and
                                               iSCSI targets (iscsiadm), their disks and mounts
@@ -2296,6 +2307,12 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     if rest.first().map(String::as_str) == Some("capture") {
         return capture_cmd(&rest[1..], o);
     }
+    if rest.first().map(String::as_str) == Some("geoip") {
+        return geoip_cmd(&rest[1..], o);
+    }
+    if rest.first().map(String::as_str) == Some("whois") {
+        return whois_cmd(&rest[1..], o);
+    }
     if let Some(v @ ("usage" | "alerts" | "monitor" | "sample" | "egress" | "metrics")) = rest.first().map(String::as_str) {
         return netmon_cmd(d, v, &rest[1..], o);
     }
@@ -3878,12 +3895,182 @@ fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 let mut d: Vec<(&String, &sys::netegress::Seen)> = p.dests.iter().collect();
                 d.sort_by(|a, b| b.1.last.cmp(&a.1.last).then(a.0.cmp(b.0)));
                 for (dest, s) in d {
-                    println!("  {:<46} {:<17} {:<17} {:>6}", dest, util::fmt_local(s.first), util::fmt_local(s.last), s.n);
+                    println!("  {:<46} {:<17} {:<17} {:>6}  {}", dest, util::fmt_local(s.first), util::fmt_local(s.last), s.n, sys::geo::label_of(dest));
                 }
             }
             ExitCode::SUCCESS
         }
         _ => fail("usage: ctrlpanel net usage|alerts|monitor|sample|egress|metrics".into()),
+    }
+}
+
+/// ctrlpanel net geoip [ADDRESS|NAME...] | update | remove: where addresses are, from the GeoIP
+/// databases on this machine.
+fn geoip_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    use sys::geo;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let json = |v: &dyn erased_json::Ser| println!("{}", v.json());
+    match rest.first().map(String::as_str) {
+        Some("update") if rest.len() == 1 => {
+            if o.dry {
+                println!("would download DB-IP's free Country and ASN Lite databases ({}/dbip-{{country,asn}}-lite-YYYY-MM.mmdb.gz, about 10 MB) into {} (IP geolocation by DB-IP, CC BY 4.0)", geo::DBIP_URL, geo::GEO_DIR);
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("downloading from download.db-ip.com...");
+            return match geo::update() {
+                Ok(m) => {
+                    println!("{m}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            };
+        }
+        Some("remove") if rest.len() == 1 => {
+            if o.dry {
+                println!("would remove {}/dbip-country-lite.mmdb and dbip-asn-lite.mmdb", geo::GEO_DIR);
+                return ExitCode::SUCCESS;
+            }
+            return match geo::remove() {
+                Ok(m) => {
+                    println!("{m}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            };
+        }
+        Some("update" | "remove") => return fail("usage: ctrlpanel net geoip update|remove".into()),
+        _ => {}
+    }
+    let g = geo::shared();
+    if rest.is_empty() {
+        let found = geo::find();
+        if o.json {
+            #[derive(serde::Serialize)]
+            struct S<'a> {
+                found: &'a [geo::Found],
+                country: Option<&'a str>,
+                asn: Option<&'a str>,
+                credit: Option<String>,
+            }
+            let used = g.used();
+            let pick = |w: &str| used.iter().find(|(k, _)| k.starts_with(w)).map(|(_, f)| f.path.as_str());
+            json(&S { found: &found, country: pick("country"), asn: pick("network"), credit: g.credit() });
+            return ExitCode::SUCCESS;
+        }
+        println!("{}", paint("GeoIP databases", "1"));
+        if found.is_empty() {
+            println!("  none in {}", geo::SEARCH.join(", "));
+            println!("  `ctrlpanel net geoip update` downloads DB-IP's free Country and ASN Lite databases (root); geoipupdate's GeoLite2 files work too");
+            return ExitCode::SUCCESS;
+        }
+        for f in &found {
+            let used = g.used().iter().any(|(_, u)| u.path == f.path);
+            println!("  {:<52} {:<40} built {}  {}{}", f.path, util::sanitize(&f.database_type), util::fmt_local(f.build_epoch as i64), util::fmt_bytes(f.size), if used { "  (in use)" } else { "" });
+        }
+        if let Some(c) = g.credit() {
+            println!("{c}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    // addresses, or names to resolve
+    let mut out: Vec<(String, std::net::IpAddr, geo::Place)> = vec![];
+    for w in rest {
+        let addrs: Vec<std::net::IpAddr> = match geo::addr_in(w) {
+            Some(ip) => vec![ip],
+            None => {
+                if !w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') || w.starts_with('-') {
+                    return fail(format!("{}: not an address or a host name", util::sanitize(w)));
+                }
+                match std::net::ToSocketAddrs::to_socket_addrs(&(w.as_str(), 0)) {
+                    Ok(it) => {
+                        let mut v: Vec<std::net::IpAddr> = it.map(|a| a.ip()).collect();
+                        v.sort();
+                        v.dedup();
+                        v
+                    }
+                    Err(e) => return fail(format!("{}: {e}", util::sanitize(w))),
+                }
+            }
+        };
+        for ip in addrs {
+            out.push((w.clone(), ip, g.lookup(ip)));
+        }
+    }
+    if o.json {
+        #[derive(serde::Serialize)]
+        struct R<'a> {
+            query: &'a str,
+            address: String,
+            #[serde(flatten)]
+            place: &'a geo::Place,
+        }
+        json(&out.iter().map(|(q, ip, p)| R { query: q, address: ip.to_string(), place: p }).collect::<Vec<_>>());
+        return ExitCode::SUCCESS;
+    }
+    if !g.any() && out.iter().any(|(_, _, p)| p.special.is_empty()) {
+        eprintln!("{}", paint("note: no GeoIP database here; `ctrlpanel net geoip update` downloads DB-IP's free ones (root)", "33"));
+    }
+    for (_, ip, p) in &out {
+        let what = if !p.special.is_empty() {
+            p.special.clone()
+        } else {
+            let mut v = vec![];
+            if !p.country.is_empty() {
+                v.push(if p.country_name.is_empty() { p.country.clone() } else { format!("{} ({})", p.country, p.country_name) });
+            }
+            if !p.city.is_empty() {
+                v.push(p.city.clone());
+            }
+            if let Some(a) = p.asn {
+                v.push(format!("AS{a}{}", if p.org.is_empty() { String::new() } else { format!(" {}", p.org) }));
+            }
+            if v.is_empty() { "not in the databases".into() } else { v.join("  ") }
+        };
+        println!("{:<40} {}{}", ip.to_string(), what, if p.network.is_empty() { String::new() } else { format!("  [{}]", p.network) });
+    }
+    if let Some(c) = g.credit()
+        && out.iter().any(|(_, _, p)| !p.country.is_empty() || p.asn.is_some())
+    {
+        println!("{}", paint(&c, "2"));
+    }
+    ExitCode::SUCCESS
+}
+
+/// ctrlpanel net whois ADDRESS|ASN|DOMAIN: the registry's record, over RDAP.
+fn whois_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    use sys::rdap;
+    let json = |v: &dyn erased_json::Ser| println!("{}", v.json());
+    let [q] = rest else {
+        eprintln!("usage: ctrlpanel net whois ADDRESS|AS-NUMBER|DOMAIN [--json]");
+        return ExitCode::from(2);
+    };
+    let q = match rdap::parse(q) {
+        Ok(q) => q,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    match rdap::lookup(&q) {
+        Ok(a) => {
+            if o.json {
+                json(&a);
+                return ExitCode::SUCCESS;
+            }
+            let rows = a.rows();
+            let w = rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(10).min(18);
+            for (k, v) in rows {
+                println!("{} {}", paint(&format!("{k:<w$}"), "1"), v);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -4066,7 +4253,9 @@ fn print_capture_summary(st: &sys::netcap::Stats, end: &sys::netcap::Ended, note
     if !flows.is_empty() {
         println!("{}", paint("Conversations, by bytes", "1"));
         for f in flows.iter().take(15) {
-            println!("  {:<10} {:<40} ↔ {:<40} {:>6} pkts {:>10}  {}{}", f.proto, f.a, f.b, f.packets_ab + f.packets_ba, util::fmt_bytes(f.bytes_ab + f.bytes_ba), f.name, if f.program.is_empty() { String::new() } else { format!("  [{}]", f.program) });
+            // where the far end is: the endpoint that isn't private or local
+            let far = [&f.b, &f.a].into_iter().map(|e| sys::geo::label_of(e)).find(|l| !l.is_empty() && !sys::geo::is_local_label(l)).unwrap_or_default();
+            println!("  {:<10} {:<40} ↔ {:<40} {:>6} pkts {:>10}  {}{}{}", f.proto, f.a, f.b, f.packets_ab + f.packets_ba, util::fmt_bytes(f.bytes_ab + f.bytes_ba), f.name, if f.program.is_empty() { String::new() } else { format!("  [{}]", f.program) }, if far.is_empty() { String::new() } else { format!("  {{{far}}}") });
         }
         if flows.len() > 15 {
             println!("  and {} more", flows.len() - 15);
@@ -4088,7 +4277,7 @@ fn print_capture_summary(st: &sys::netcap::Stats, end: &sys::netcap::Ended, note
     if !hosts.is_empty() {
         println!("{}", paint("Hosts, by bytes", "1"));
         for (k, h) in hosts.iter().take(10) {
-            println!("  {:<40} sent {:>10}  received {:>10}  {} packet(s)", k, util::fmt_bytes(h.sent), util::fmt_bytes(h.received), h.packets);
+            println!("  {:<40} sent {:>10}  received {:>10}  {:>6} packet(s)  {}", k, util::fmt_bytes(h.sent), util::fmt_bytes(h.received), h.packets, sys::geo::label_of(k));
         }
     }
     if st.untracked > 0 {

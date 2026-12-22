@@ -386,6 +386,8 @@ _ctrlpanel() {
             _alternative 'dirs:directory:_files -/' 'words:off:(off)' && ret=0
           elif (( CURRENT >= 5 )) && [[ $words[2] == monitor && $words[3] == prometheus ]]; then
             _values 'keyword' 'listen[ADDR:PORT to listen on]' 'allow[addresses that may scrape]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == geoip ]]; then
+            _values 'action' 'update[download DB-IP Lite]' 'remove[remove the panel copies]' && ret=0
           elif (( CURRENT >= 3 )) && [[ $words[2] == capture ]]; then
             if [[ $words[CURRENT-1] == (write|read) ]]; then
               _files && ret=0
@@ -422,7 +424,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == (set|add) ]]; then
             _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces" diagnose\:"check an interface layer by layer" speed\:"speed test" path\:"loss and latency per hop" compare\:"every interface side by side" lan\:"iperf3 test with another machine" tcp\:"TCP health per connection" history\:"past tests" usage\:"traffic per interface from the samples" alerts\:"alert rules and their state" monitor\:"network monitoring on or off" sample\:"take one sample now" egress\:"programs that connect out, and where to" metrics\:"the metrics for Prometheus" capture\:"capture packets, or read a capture file"))' && ret=0
+            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces" diagnose\:"check an interface layer by layer" speed\:"speed test" path\:"loss and latency per hop" compare\:"every interface side by side" lan\:"iperf3 test with another machine" tcp\:"TCP health per connection" history\:"past tests" usage\:"traffic per interface from the samples" alerts\:"alert rules and their state" monitor\:"network monitoring on or off" sample\:"take one sample now" egress\:"programs that connect out, and where to" metrics\:"the metrics for Prometheus" capture\:"capture packets, or read a capture file" geoip\:"where addresses are, from GeoIP databases" whois\:"the registry record of an address, AS or domain"))' && ret=0
           fi
           ;;
         controls)

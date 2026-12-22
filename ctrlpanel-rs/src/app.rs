@@ -133,6 +133,14 @@ pub enum Act {
         /// The work: a message for the status line, or why it failed.
         job: Box<dyn FnOnce() -> Result<String, String> + Send>,
     },
+    /// Read something slow (a registry's answer over the network) on a background thread with
+    /// a progress dialog, then show what it found as [`Act::Detail`] (or why not on the status line).
+    Lookup {
+        /// What is being read, shown while it is.
+        title: String,
+        /// The work: the popup's title and lines, or why it failed.
+        job: Box<dyn FnOnce() -> Result<(String, Vec<Line<'static>>), String> + Send>,
+    },
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
     Input {
         /// The question, shown before the answer.
@@ -554,6 +562,8 @@ enum Ready {
     Plan(Plan),
     /// Done; this goes to the status line.
     Done(String),
+    /// Found: shown as a popup.
+    Show(String, Vec<Line<'static>>),
 }
 
 /// The About heading and its lines (version, copyright, website, GitHub, issues), shared by the
@@ -1403,6 +1413,14 @@ impl App {
                 });
                 self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "reading the system; nothing changes" });
             }
+            Act::Lookup { title, job } => {
+                self.origin = self.cur;
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(job().map(|(t, l)| Ready::Show(t, l)));
+                });
+                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "asking over the network; nothing changes here" });
+            }
             // a refusal that says root is needed, in a panel without it: the offer to restart as root
             Act::Status(s, Level::Warn) if !self.sh.is_root && says_root_needed(&s) => self.need_root(&s),
             Act::Status(s, l) => self.set_status(s, l),
@@ -1542,6 +1560,7 @@ impl App {
                 match r {
                     Ok(Ready::Plan(p)) => self.handle(Act::Confirm(p)),
                     Ok(Ready::Done(m)) => self.set_status(m, Level::Ok),
+                    Ok(Ready::Show(t, l)) => self.handle(Act::Detail(t, l)),
                     Err(e) => self.handle(Act::plan(Err(e))),
                 }
             }

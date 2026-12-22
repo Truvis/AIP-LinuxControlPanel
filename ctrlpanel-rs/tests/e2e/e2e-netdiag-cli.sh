@@ -4,7 +4,7 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 # Network › Diagnose's and the monitor's commands (Usage, Alerts, Egress, the metrics for
-# Prometheus, packet capture) in a plain container of any distribution, as root and as nobody:
+# Prometheus, packet capture, GeoIP and WHOIS) in a plain container of any distribution, as root and as nobody:
 # whatever tools the image lacks (curl, ping, mtr, iperf3, python), every command answers (JSON
 # that parses as far as grep can tell, all twelve layers, no panic), says what is missing
 # instead of failing, and refuses bad input. No data is sent beyond the checks' few requests.
@@ -124,6 +124,41 @@ for who in root nobody; do
     [ "$rc" = 1 ] && grep -q "not a pcap" "$T/e.err" && ok "a file that isn't a capture: refused" || bad "not a capture: exit $rc $(cat "$T/e.err")"
     run "$CP" net capture read "$T/c.pcap" filter host example.org > /dev/null 2> "$T/e.err"; rc=$?
     [ "$rc" = 1 ] && ok "a host name in a filter: refused" || bad "filter name: exit $rc"
+    # GeoIP and WHOIS: no database first, then DB-IP's Lite files in /usr/share/GeoIP (where
+    # geoipupdate and the distributions put theirs, given in /work); WHOIS of private, reserved
+    # and documentation numbers is answered here, with no network
+    if [ "$who" = root ]; then
+        rm -rf /usr/share/GeoIP /var/lib/ctrlpanel-net/geoip
+        "$CP" net geoip > "$T/g.txt" 2>&1; rc=$?
+        [ "$rc" = 0 ] && grep -q "none in" "$T/g.txt" && ok "net geoip with no database: says where it looked" || bad "net geoip: exit $rc $(head -2 "$T/g.txt")"
+        "$CP" net geoip 8.8.8.8 10.0.0.1 > "$T/g.txt" 2> "$T/g.err"; rc=$?
+        [ "$rc" = 0 ] && grep -q "not in the databases" "$T/g.txt" && grep -q "private" "$T/g.txt" && grep -q "net geoip update" "$T/g.err" && ok "no database: 8.8.8.8 not placed, 10.0.0.1 private, how to get one" || bad "no database: exit $rc $(cat "$T/g.txt" "$T/g.err" | head -3)"
+        "$CP" net geoip remove > /dev/null 2> "$T/e.err"; rc=$?
+        [ "$rc" = 1 ] && grep -q "no databases of the panel's" "$T/e.err" && ok "net geoip remove with none: says so" || bad "remove with none: exit $rc $(cat "$T/e.err")"
+        mkdir -p /usr/share/GeoIP && cp /work/dbip-country-lite.mmdb /work/dbip-asn-lite.mmdb /usr/share/GeoIP/ && chmod 644 /usr/share/GeoIP/*.mmdb
+    fi
+    run "$CP" net geoip 8.8.8.8 2001:4860:4860::8888 193.0.6.139 fe80::1 > "$T/g.txt" 2> "$T/g.err"; rc=$?
+    [ "$rc" = 0 ] && grep -q "^8.8.8.8 *US (United States)  AS15169 Google LLC" "$T/g.txt" && grep -q "NL (The Netherlands)  AS3333" "$T/g.txt" && grep -q "^fe80::1 *link-local" "$T/g.txt" && ok "net geoip: $(head -1 "$T/g.txt" | tr -s ' ' | cut -c1-72)" || bad "net geoip: exit $rc $(cat "$T/g.txt" "$T/g.err" | head -4)"
+    run "$CP" net geoip --json 1.1.1.1 > "$T/g.json" 2> "$T/g.err"; rc=$?
+    [ "$rc" = 0 ] && grep -q '"asn": 13335' "$T/g.json" && grep -q '"country": "AU"' "$T/g.json" && ok "net geoip --json 1.1.1.1: AU, AS13335" || bad "geoip --json: exit $rc $(head -c 200 "$T/g.json") $(head -2 "$T/g.err")"
+    run "$CP" net geoip > "$T/g.txt" 2>&1
+    grep -q "/usr/share/GeoIP/dbip-country-lite.mmdb .*(in use)" "$T/g.txt" && grep -q "DB-IP" "$T/g.txt" && ok "the databases found in /usr/share/GeoIP, in use, credited" || bad "net geoip status: $(head -4 "$T/g.txt")"
+    run "$CP" net geoip 'a;b' > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && ok "net geoip 'a;b': refused" || bad "geoip a;b: exit $rc"
+    for q in 10.0.0.1 fd00::1 AS64512 2001:db8::1; do
+        run "$CP" net whois "$q" > "$T/w.txt" 2>&1; rc=$?
+        [ "$rc" = 0 ] && grep -q "not sent" "$T/w.txt" && ok "net whois $q: $(grep 'what it is' "$T/w.txt" | sed 's/.*what it is *//') (not sent)" || bad "whois $q: exit $rc $(head -3 "$T/w.txt")"
+    done
+    run "$CP" net whois --json 192.168.1.1 > "$T/w.json" 2>&1
+    grep -q '"local": "a private address"' "$T/w.json" && ok "net whois --json 192.168.1.1: answered here" || bad "whois --json: $(head -c 200 "$T/w.json")"
+    run "$CP" net whois > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 2 ] && grep -q usage "$T/e.err" && ok "net whois with nothing: the usage" || bad "whois with nothing: exit $rc"
+    run "$CP" net whois -- --x > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && ok "net whois --x: refused ($(head -1 "$T/e.err" | cut -c1-50))" || bad "whois --x: exit $rc"
+    if [ "$who" = nobody ]; then
+        run "$CP" net geoip update > /dev/null 2> "$T/e.err"; rc=$?
+        [ "$rc" = 1 ] && grep -q "needs root" "$T/e.err" && ok "net geoip update as nobody: needs root" || bad "update as nobody: exit $rc $(cat "$T/e.err")"
+    fi
 done
 
 echo

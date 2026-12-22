@@ -114,7 +114,10 @@ pub mod modules;
 pub mod net;
 // Network › Diagnose: layered checks per interface, path, compare, TCP details, history
 pub mod netdiag;
+pub mod geo;
+pub mod mmdb;
 pub mod netcap;
+pub mod rdap;
 pub mod netegress;
 pub mod netmetrics;
 pub mod pcapfile;

@@ -423,11 +423,15 @@ impl Mon {
                 }
                 lines.push(kv("Ports", p.ports.iter().map(|(k, s)| format!("{k} ({})", s.n)).collect::<Vec<_>>().join("  "), FG));
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(format!("  {:<46} {:<17} {:<17} {:>7}", "DESTINATION", "FIRST SEEN", "LAST SEEN", "SAMPLES"), fg(MUTED))));
+                lines.push(Line::from(Span::styled(format!("  {:<46} {:<17} {:<17} {:>7}  {}", "DESTINATION", "FIRST SEEN", "LAST SEEN", "SAMPLES", "WHERE"), fg(MUTED))));
                 let mut d: Vec<(&String, &crate::sys::netegress::Seen)> = p.dests.iter().collect();
                 d.sort_by(|a, b| b.1.last.cmp(&a.1.last).then(a.0.cmp(b.0)));
+                let mut labels = crate::sys::geo::Labels::default();
                 for (k, s) in d.iter().take(300) {
-                    lines.push(Line::from(Span::styled(format!("  {k:<46} {:<17} {:<17} {:>7}", fmt_local(s.first), fmt_local(s.last), s.n), fg(FG))));
+                    lines.push(Line::from(vec![Span::styled(format!("  {k:<46} {:<17} {:<17} {:>7}  ", fmt_local(s.first), fmt_local(s.last), s.n), fg(FG)), Span::styled(labels.of(k), fg(MUTED))]));
+                }
+                if !labels.any() {
+                    lines.push(Line::from(Span::styled("  (no GeoIP database for the WHERE column: G downloads DB-IP's free one)", fg(MUTED))));
                 }
                 if d.len() > 300 {
                     lines.push(Line::from(Span::styled(format!("  and {} more", d.len() - 300), fg(MUTED))));
@@ -563,7 +567,7 @@ impl Mon {
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.page {
             USAGE => vec![("[ ]", "range"), ("Enter", "details"), ("m", "monitoring on/off"), ("P", "Prometheus"), ("r", "read again")],
-            EGRESS => vec![("Enter", "destinations"), ("a", "alert on something new"), ("m", "monitoring on/off"), ("P", "Prometheus"), ("r", "read again")],
+            EGRESS => vec![("Enter", "destinations"), ("a", "alert on something new"), ("G", "GeoIP databases"), ("m", "monitoring on/off"), ("P", "Prometheus"), ("r", "read again")],
             _ => vec![("a", "add rule"), ("e", "change"), ("x", "remove"), ("Enter", "details"), ("l", "alert log"), ("E", "edit the rules file"), ("m", "monitoring on/off"), ("P", "Prometheus")],
         }
     }

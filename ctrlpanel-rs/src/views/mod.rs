@@ -67,7 +67,7 @@ use ratatui::text::{Line, Span};
 // app sections are made at run time, as discovery finds the apps
 pub use apps::AppView;
 
-use crate::app::{Shared, View};
+use crate::app::{Act, Field, Shared, View};
 use crate::ui::*;
 
 
@@ -121,6 +121,70 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(troubleshoot::Troubleshoot::default()),
         Box::new(settings::Settings::default()),
     ]
+}
+
+/// WHOIS for an address, an AS number or a domain name: the registry's record (sys::rdap),
+/// asked on a background thread and shown as a popup. The address's GeoIP place leads it.
+pub fn whois(q: &str) -> Act {
+    let q = match crate::sys::rdap::parse(q) {
+        Ok(q) => q,
+        Err(e) => return Act::warn(e),
+    };
+    let asking = match &q {
+        crate::sys::rdap::Query::Ip(ip) if crate::sys::geo::special(*ip).is_some() => format!("{q}"),
+        _ => format!("Asking the registry about {q} (RDAP over HTTPS)"),
+    };
+    Act::Lookup {
+        title: asking,
+        job: Box::new(move || {
+            let a = crate::sys::rdap::lookup(&q)?;
+            let mut rows = a.rows();
+            if let crate::sys::rdap::Query::Ip(ip) = &q {
+                let g = crate::sys::geo::shared();
+                let p = g.lookup(*ip);
+                if p.special.is_empty() && (!p.country.is_empty() || p.asn.is_some()) {
+                    let mut v = vec![p.label()];
+                    if !p.network.is_empty() {
+                        v.push(format!("[{}]", p.network));
+                    }
+                    if let Some(c) = g.credit() {
+                        v.push(format!("({c})"));
+                    }
+                    rows.insert(1, ("GeoIP".into(), v.join("  ")));
+                }
+            }
+            Ok((format!("WHOIS {q}"), kv_lines(&rows)))
+        }),
+    }
+}
+
+/// The GeoIP databases: which are used, and a download of DB-IP's free ones (root).
+pub fn geo_form(root: bool) -> Act {
+    use crate::sys::geo;
+    if !root {
+        return Act::warn("downloading GeoIP databases needs root");
+    }
+    let g = geo::shared();
+    let used: Vec<String> = g.used().iter().map(|(k, f)| format!("{k}: {} ({})", f.path, crate::util::sanitize(&f.database_type))).collect();
+    let mine = ["dbip-country-lite.mmdb", "dbip-asn-lite.mmdb"].iter().any(|f| std::path::Path::new(geo::GEO_DIR).join(f).exists());
+    let mut choices = vec!["download or update DB-IP Lite"];
+    if mine {
+        choices.push("remove the panel's DB-IP copies");
+    }
+    Act::Form {
+        title: " GeoIP databases ".into(),
+        tag: "geo-db",
+        fields: vec![Field::choice(
+            "Do",
+            choices[0],
+            &choices,
+            &format!(
+                "{}. DB-IP's free Country and ASN Lite databases come from download.db-ip.com (about 10 MB, monthly; CC BY 4.0, credited where shown) into {}; lookups then read them here, nothing is sent",
+                if used.is_empty() { "No database is in use".to_string() } else { format!("In use: {}", used.join("; ")) },
+                geo::GEO_DIR
+            ),
+        )],
+    }
 }
 
 /// Detail-dialog lines from key/value pairs.

@@ -991,12 +991,45 @@ On the command line: `ctrlpanel net monitor [on|off|keep DAYS]`, `net usage [IFA
 1h|6h|24h|7d|30d]`, `net alerts [log|add RULE...|remove N]`, `net sample`, `net egress
 [PROGRAM]` (each with `--json`), `net metrics`, `net monitor prometheus on|off`, `net monitor
 textfile DIR|off`, `net capture [IFACE|any] [seconds N] [count N] [write FILE] [promisc] [quiet]
-[filter WORDS...]` and `net capture read FILE` (both with `--json`).
+[filter WORDS...]` and `net capture read FILE` (both with `--json`), `net geoip [ADDRESS...]`,
+`net geoip update|remove` and `net whois QUERY` (with `--json`).
 
 Tested with real traffic and faults in network namespaces
 ([tests/e2e/e2e-netmon.sh](tests/e2e/e2e-netmon.sh)), with the timer and the journal on booted
 systems and with cron ([tests/e2e/e2e-netmon-systemd.sh](tests/e2e/e2e-netmon-systemd.sh)): see
 [Tests](#tests).
+
+### GeoIP and WHOIS
+
+Where the far end of a connection is, and who holds it. Network › Capture's conversations and
+hosts, Network › Connections and the Egress tab's destinations have a WHERE column: the country,
+the AS number and its holder (`US AS15169 Google LLC`), or what an address is instead of a place
+(`private`, `loopback`, `link-local`, `shared (CGNAT)`, `documentation`, `multicast`). A
+packet's and a conversation's details give both ends. The places come from MaxMind DB files on
+this machine and nothing is sent anywhere to find them: `G` (or `ctrlpanel net geoip update`,
+root) downloads DB-IP's free Country and ASN Lite databases (download.db-ip.com, about 10 MB,
+monthly, CC BY 4.0: credited wherever their data is shown) into /var/lib/ctrlpanel-net/geoip;
+GeoLite2 files that geoipupdate keeps in /usr/share/GeoIP or /var/lib/GeoIP, and IPinfo's Lite
+file, are read too, the newest of each kind. An IPv4 address written as IPv6 (`::ffff:8.8.8.8`,
+NAT64's `64:ff9b::808:808`) is placed as the IPv4 address. The reader is the panel's own (the
+MaxMind DB format 2.0: 24, 28 and 32-bit records, every data type); every offset in a file is
+checked, so a damaged or hostile database makes a lookup fail, never the panel. The databases
+are read whole and kept in memory while the panel uses them (18 MB for DB-IP's two): the first
+lookup costs about 20 ms, each after that a few microseconds.
+
+`w` on a row (or `ctrlpanel net whois ADDRESS|AS-NUMBER|DOMAIN`) asks the registry over RDAP,
+the JSON service that replaces port-43 WHOIS (RFC 9082 and 9083): the network's name and handle,
+its range and CIDRs, the country, the holder and the abuse contact, the other contacts with their
+addresses, the registration and last-changed dates, the status and the remarks; for a domain,
+the registrar, the name servers and the expiry date. The registry is found from IANA's bootstrap
+files (RFC 9224), kept a week in /var/lib/ctrlpanel-net/rdap (root) or ~/.cache/ctrlpanel; the
+regional registries redirect what another one holds. A WHOIS query goes out only when asked for,
+over HTTPS only (no plain-HTTP server and no redirect to one is followed), within 20 seconds and
+2 MB, and never for an address or AS number that is private, reserved or for documentation: those
+are answered here. Everything a registry sends is escaped before it is shown.
+
+On the command line: `ctrlpanel net geoip [ADDRESS|NAME...]` (with none, the databases found),
+`net geoip update|remove` and `net whois QUERY`, each with `--json`.
 
 ## Accounts, fstab, packages and firewall rules
 

@@ -427,3 +427,85 @@ fn packets_and_capture_files() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// GeoIP databases and registry answers: a MaxMind DB file and an RDAP answer both come from
+/// elsewhere (a download, a registry). A damaged or hostile one must make a lookup fail, never
+/// panic, loop or allocate what a size field claims; strings in an answer come out escaped.
+#[test]
+fn geoip_databases_and_rdap_answers() {
+    use crate::sys::mmdb::{Db, Value, writer};
+    use std::net::IpAddr;
+    let place = |iso: &str| Value::Map(vec![("country".into(), Value::Map(vec![("iso_code".into(), Value::Str(iso.into()))])), ("autonomous_system_number".into(), Value::Uint(64_500)), ("n".into(), Value::Array(vec![Value::Double(1.0), Value::Bool(true), Value::Int(-1), Value::Float(0.5), Value::Bytes(vec![1, 2])]))]);
+    let nets: Vec<(IpAddr, u8, Value)> = vec![("8.8.8.0".parse().unwrap(), 24, place("US")), ("1.0.0.0".parse().unwrap(), 8, place("AU")), ("2001:4860::".parse().unwrap(), 32, place("CA")), ("193.0.0.0".parse().unwrap(), 21, place("NL"))];
+    let bases: Vec<Vec<u8>> = [24u16, 28, 32].iter().flat_map(|rs| [writer::build(&nets, *rs, 6, "Fuzz-Country"), writer::build(&nets[..2], *rs, 4, "Fuzz-v4")]).collect();
+    let probes: Vec<IpAddr> = ["8.8.8.8", "1.2.3.4", "2001:4860::1", "193.0.6.139", "0.0.0.0", "255.255.255.255", "::", "ffff::1"].iter().map(|a| a.parse().unwrap()).collect();
+    let mut opened = 0;
+    for seed in 0..(300 * scale()) {
+        let mut r = Rng(seed * 2 + 7);
+        let mut b = bases[r.below(bases.len())].clone();
+        match r.below(5) {
+            0 => {
+                for _ in 0..1 + r.below(8) {
+                    let i = r.below(b.len());
+                    b[i] = r.next() as u8;
+                }
+            }
+            1 => b.truncate(r.below(b.len() + 1)),
+            // the metadata or the data section, where the sizes and pointers are
+            2 => {
+                let n = b.len();
+                for _ in 0..1 + r.below(4) {
+                    let i = n - 1 - r.below(n.min(200));
+                    b[i] = r.next() as u8;
+                }
+            }
+            3 => {
+                let at = r.below(b.len());
+                b.splice(at..at, (0..r.below(40)).map(|_| r.next() as u8));
+            }
+            _ => b = [(0..r.below(400)).map(|_| r.next() as u8).collect::<Vec<u8>>(), b"\xab\xcd\xefMaxMind.com".to_vec(), (0..r.below(80)).map(|_| r.next() as u8).collect()].concat(),
+        }
+        if let Ok(db) = Db::from_bytes(b) {
+            opened += 1;
+            for ip in &probes {
+                let _ = db.lookup(*ip);
+            }
+            let _ = db.lookup(IpAddr::from((r.next() as u128).to_be_bytes()));
+            let _ = db.lookup(IpAddr::from((r.next() as u32).to_be_bytes()));
+        }
+    }
+    // most damaged files still open: their lookups are what is tested
+    assert!(opened > 300 * scale() / 5, "only {opened} damaged files opened");
+    // RDAP answers: a real answer's shape with members swapped for other types, cut short or
+    // filled with control characters and deep nesting
+    let base = r#"{"objectClassName":"ip network","handle":"H","name":"N","startAddress":"8.8.8.0","endAddress":"8.8.8.255","cidr0_cidrs":[{"v4prefix":"8.8.8.0","length":24}],"events":[{"eventAction":"registration","eventDate":"2020"}],"notices":[{"title":"Terms of Use","links":[{"href":"https://x/"}]}],"remarks":[{"title":"t","description":["d"]}],"entities":[{"roles":["abuse"],"handle":"A","vcardArray":["vcard",[["fn",{},"text","F"],["email",{},"text","a@b"],["adr",{"label":"L1\nL2"},"text",["","","","","","",""]],["tel",{},"uri","tel:1"]]],"entities":[{"roles":["technical"]}]}],"nameservers":[{"ldhName":"ns"}],"startAutnum":1,"endAutnum":2}"#;
+    let junk = [r#"null"#, r#"1"#, r#""x\u001b[2J""#, r#"[]"#, r#"{}"#, r#"[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]"#, r#"{"roles":null}"#, r#"-1e400"#, r#"18446744073709551616"#];
+    for seed in 0..(300 * scale()) {
+        let mut r = Rng(seed * 2 + 11);
+        let mut v: serde_json::Value = serde_json::from_str(base).unwrap();
+        // replace a few values anywhere in the tree with junk
+        fn walk(v: &mut serde_json::Value, r: &mut Rng, junk: &[&str]) {
+            if r.below(6) == 0 {
+                *v = serde_json::from_str(junk[r.below(junk.len())]).unwrap_or(serde_json::Value::Null);
+                return;
+            }
+            match v {
+                serde_json::Value::Object(m) => m.values_mut().for_each(|x| walk(x, r, junk)),
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, r, junk)),
+                _ => {}
+            }
+        }
+        walk(&mut v, &mut r, &junk);
+        let a = crate::sys::rdap::read("q", "https://x/", &v);
+        for (k, val) in a.rows() {
+            assert!(!k.chars().chain(val.chars()).any(|c| c.is_control()), "control characters: {k} {val}");
+        }
+        // and as text cut short: answers of the registries' kind are refused, not trusted
+        let t = v.to_string();
+        let cut = &t[..t.char_indices().map(|(i, _)| i).nth(r.below(t.chars().count() + 1)).unwrap_or(t.len())];
+        let _ = crate::sys::rdap::parse(cut);
+        if let Ok(j) = serde_json::from_str::<serde_json::Value>(cut) {
+            let _ = crate::sys::rdap::read("q", "", &j);
+        }
+    }
+}
