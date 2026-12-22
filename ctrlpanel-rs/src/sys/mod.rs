@@ -114,8 +114,10 @@ pub mod modules;
 pub mod net;
 // Network › Diagnose: layered checks per interface, path, compare, TCP details, history
 pub mod netdiag;
+pub mod netcap;
 pub mod netegress;
 pub mod netmetrics;
+pub mod pcapfile;
 pub mod netmon;
 // Network › Diagnose › Speed test and LAN test (curl, iperf3)
 pub mod speedtest;

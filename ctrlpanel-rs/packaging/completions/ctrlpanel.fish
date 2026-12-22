@@ -318,6 +318,8 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a monitor -d 'Network monitorin
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a sample -d 'Take one sample now'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a egress -d 'Programs that connect out, and where to'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a metrics -d 'The metrics for Prometheus'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a capture -d 'Capture packets, or read a capture file'
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from capture' -a '(path basename /sys/class/net/*) any read seconds count snap size write promisc quiet filter'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 net monitor' -a 'status on off keep prometheus textfile'
 complete -c ctrlpanel -n '__ctrlpanel_at 3 net monitor prometheus' -a 'on off'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 net metrics' -a '--http'

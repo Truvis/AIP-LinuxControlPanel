@@ -21,6 +21,7 @@ mod journal;
 mod network;
 // Network › Diagnose and its pages: layered checks, speed, path, compare, LAN, live rates, TCP
 mod netdiag;
+mod netcap;
 mod netmon;
 // updates (security ones flagged), installed packages, search, install and remove
 mod packages;

@@ -822,7 +822,8 @@ Tested against a lab of network namespaces with each fault put in on purpose
 
 Network › Usage and Alerts keep each interface's traffic minute by minute and check alert rules
 at every minute, whether the panel is open or not; Network › Egress keeps which programs connect
-out and to where. The numbers go to Prometheus if you want them there.
+out and to where. The numbers go to Prometheus if you want them there. Network › Capture looks
+at the packets themselves.
 
 **Turning it on** (`m` on either tab, or `ctrlpanel net monitor on`) writes a systemd timer that
 runs `ctrlpanel net sample` at second 0 of every minute (`OnCalendar=minutely`, with
@@ -934,10 +935,63 @@ daemon:
   DIR/ctrlpanel_net.prom (a new file renamed over the old) for node_exporter's textfile
   collector; DIR is read from node_exporter's command line when left out.
 
+### Packet capture
+
+Network › Capture (`s`, or `ctrlpanel net capture`) captures packets on one interface or all of
+them and decodes each into a line: ARP, IPv4 and IPv6, TCP, UDP, ICMP and ICMPv6, and inside
+them DNS (with mDNS and LLMNR: the names asked and the answers), the TLS ClientHello's server
+name, ALPN and the versions offered, the ServerHello's version and cipher, HTTP/1 requests with
+their Host and the responses' status, DHCP (the message, the client, its host name), SSH's
+identification line, NTP and QUIC's version and packet type. Next to each, the local program
+that sent or received it. `[` and `]` show the same capture as conversations (both directions,
+with the name and the program), names (every DNS query, TLS server name, HTTP host and DHCP
+host name, how often and by whom), hosts and protocols; Enter opens a packet's layers and bytes.
+`o` (or `ctrlpanel net capture read FILE`) reads a pcap or pcapng file instead, Wireshark's,
+tcpdump's or the panel's own, as any user who may read it.
+
+A filter keeps what matters: `host A`, `net A/N`, `port N`, `portrange N-M`, `src` and `dst`,
+`tcp udp icmp icmp6 arp ip ip6`, and the protocols decoded, `dns tls http dhcp ssh quic ntp
+mdns`, joined with `and` (or nothing), `or`, `not` and parentheses: `tls or dns`, `src net
+10.0.0.0/8 and not port 22`. Addresses are numbers: nothing is looked up.
+
+How it captures: an AF_PACKET socket in cooked mode (packet(7)), so every kind of link
+(Ethernet, loopback, tun, WireGuard) arrives the same way; it needs root. Promiscuous mode is
+taken only when asked for (`promisc`, one interface) and goes with the socket. A capture can be
+saved (the form's "Save to a file", or `write FILE`) as a pcap with link type LINUX_SLL2, which
+keeps the interface and the direction; Wireshark and `tcpdump -r` read it. The panel's own go to
+/var/lib/ctrlpanel-net/captures, a directory only root may enter, and every capture file is
+created 0600 and new (never over a file, never through a link): packets can hold passwords sent
+in the clear. 30 seconds unless told otherwise, 100 MB a file at most (`size`). Every live capture writes a line to the system log
+(identifier ctrlpanel-capture, facility auth) when it starts and when it ends: the interface,
+the file, who ran it. Capturing is sniffing (ATT&CK T1040); one that wasn't meant should be
+there to be found.
+
+The decoders read bytes whoever sent them chose, in a process that may be root: they are safe
+Rust with every offset checked and every loop bounded, and every name is escaped before it is
+shown (an escape sequence in a DNS name shows as `\x1b`, it never reaches the terminal); they are
+fuzzed with damaged packets and files.
+
+What it doesn't see: the server name in a QUIC Initial is encrypted (the version and packet type
+are shown); TLS 1.3 hides the certificates and everything after the ServerHello; DNS over HTTPS
+or TLS is TLS; each TCP segment is read on its own, so a ClientHello split across two segments
+shows what the first holds. The program is read from /proc when the packet arrives, newest
+processes first: on a veth, a TLS client that stayed two seconds was named every time; of the
+conversations that last a few milliseconds (curl, dig, an SSH client's banner), all were named on
+a quiet machine and three of five with other work running: a program that is gone within a
+millisecond or two can be missed. On loopback every packet arrives
+once, and is put down to the receiving end. Filtering happens after a packet is copied out of the
+kernel (tcpdump's filters run in the kernel), so a narrow filter on a busy link still costs the
+copying: on a veth at 15 to 19 Gbit/s (iperf3, 64 KB segments) a capture took 52,000 to 69,000
+packets a second, about half of one core, and the kernel dropped 0.02 to 0.4% of them, 2% with
+other heavy work on the same machine (the summary always says how many).
+The tab keeps the newest 5,000 packets (the first 2 KB of each) for its list; the sums cover them
+all, up to 10,000 conversations and 5,000 hosts and names.
+
 On the command line: `ctrlpanel net monitor [on|off|keep DAYS]`, `net usage [IFACE] [range
 1h|6h|24h|7d|30d]`, `net alerts [log|add RULE...|remove N]`, `net sample`, `net egress
-[PROGRAM]` (each with `--json`), `net metrics`, `net monitor prometheus on|off` and `net monitor
-textfile DIR|off`.
+[PROGRAM]` (each with `--json`), `net metrics`, `net monitor prometheus on|off`, `net monitor
+textfile DIR|off`, `net capture [IFACE|any] [seconds N] [count N] [write FILE] [promisc] [quiet]
+[filter WORDS...]` and `net capture read FILE` (both with `--json`).
 
 Tested with real traffic and faults in network namespaces
 ([tests/e2e/e2e-netmon.sh](tests/e2e/e2e-netmon.sh)), with the timer and the journal on booted

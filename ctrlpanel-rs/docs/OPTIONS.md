@@ -223,6 +223,8 @@ changes that aren't applied, ifupdown interfaces are locked.
 | `net metrics [--http]` | The monitor's metrics in Prometheus's text format; `--http` answers one request on stdin/stdout (the socket's service) | | no |
 | `net monitor prometheus on [listen ADDR:PORT] [allow ADDR\|CIDR...]`, `net monitor prometheus off` | Serve the metrics at http://ADDR:PORT/metrics (127.0.0.1:19100 by default) through a systemd socket; a sandboxed `net metrics --http` per scrape, other addresses refused | `--yes`, `--dry-run` | yes |
 | `net monitor textfile [DIR\|off]` | Write DIR/ctrlpanel_net.prom at each sample for node_exporter's textfile collector | `--yes`, `--dry-run` | yes |
+| `net capture [IFACE\|any] [seconds N] [count N] [snap BYTES] [size MB] [write FILE] [promisc] [quiet] [filter WORDS...]` | Capture packets: a line each (DNS, TLS server name and ALPN, HTTP host, DHCP, ARP, ICMP, QUIC, SSH, NTP) with the local program, then conversations, names, hosts and protocols; `write` saves a pcap (LINUX_SLL2, 0600, 100 MB unless `size`); Ctrl-C stops | `--json` | yes (CAP_NET_RAW) |
+| `net capture read FILE [count N] [quiet] [filter WORDS...]` | The same from a pcap or pcapng file | `--json` | no |
 
 ### Accounts, fstab, packages and firewall rules
 

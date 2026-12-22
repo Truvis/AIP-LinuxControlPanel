@@ -4,7 +4,7 @@
 # https://truv.is
 # SPDX-License-Identifier: MIT
 # Network › Diagnose's and the monitor's commands (Usage, Alerts, Egress, the metrics for
-# Prometheus) in a plain container of any distribution, as root and as nobody:
+# Prometheus, packet capture) in a plain container of any distribution, as root and as nobody:
 # whatever tools the image lacks (curl, ping, mtr, iperf3, python), every command answers (JSON
 # that parses as far as grep can tell, all twelve layers, no panic), says what is missing
 # instead of failing, and refuses bad input. No data is sent beyond the checks' few requests.
@@ -98,6 +98,32 @@ for who in root nobody; do
     [ "$rc" = 1 ] && ok "prometheus on listen nonsense: refused" || bad "bad listen: exit $rc"
     run "$CP" net monitor textfile relative/dir --dry-run > /dev/null 2> "$T/e.err"; rc=$?
     [ "$rc" = 1 ] && ok "textfile relative/dir: refused" || bad "relative textfile dir: exit $rc"
+    # packet capture: root captures (a DNS lookup made meanwhile), nobody is refused and reads
+    if [ "$who" = root ]; then
+        rm -f "$T/c.pcap"
+        "$CP" net capture any seconds 3 write "$T/c.pcap" --json > "$T/c.json" 2> "$T/e.err" &
+        cp=$!
+        sleep 1
+        getent hosts example.com > /dev/null 2>&1 || getent hosts localhost > /dev/null 2>&1
+        wait "$cp"; rc=$?
+        [ "$rc" = 0 ] && grep -q '"summary"' "$T/c.json" && ok "net capture any: $(grep -o '"passed": [0-9]*' "$T/c.json" | head -1), $(grep -c '"proto": "DNS"' "$T/c.json") DNS" || bad "net capture: exit $rc $(head -2 "$T/e.err")"
+        m=$(stat -c %a "$T/c.pcap" 2>/dev/null)
+        [ "$m" = 600 ] && ok "the capture file is 0600" || bad "capture file mode: $m"
+        "$CP" net capture read "$T/c.pcap" quiet > "$T/r.txt" 2> "$T/e.err"; rc=$?
+        [ "$rc" = 0 ] && grep -q "Captured" "$T/r.txt" && ok "net capture read: $(head -1 "$T/r.txt" | cut -c1-70)" || bad "read: exit $rc $(head -2 "$T/e.err")"
+        "$CP" net capture lo seconds 1 write "$T/c.pcap" > /dev/null 2> "$T/e.err"; rc=$?
+        [ "$rc" = 1 ] && grep -q "exists already" "$T/e.err" && ok "an existing file isn't overwritten" || bad "overwrite: exit $rc"
+        chmod 644 "$T/c.pcap"
+    else
+        run "$CP" net capture any seconds 1 > /dev/null 2> "$T/e.err"; rc=$?
+        [ "$rc" = 1 ] && grep -q "needs root" "$T/e.err" && ok "net capture as nobody: refused" || bad "capture as nobody: exit $rc $(cat "$T/e.err")"
+        run "$CP" net capture read "$T/c.pcap" --json > "$T/r.json" 2> "$T/e.err"; rc=$?
+        [ "$rc" = 0 ] && grep -q '"summary"' "$T/r.json" && ok "net capture read as nobody (a file it may read)" || bad "read as nobody: exit $rc $(head -2 "$T/e.err")"
+    fi
+    run "$CP" net capture read /etc/hostname > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && grep -q "not a pcap" "$T/e.err" && ok "a file that isn't a capture: refused" || bad "not a capture: exit $rc $(cat "$T/e.err")"
+    run "$CP" net capture read "$T/c.pcap" filter host example.org > /dev/null 2> "$T/e.err"; rc=$?
+    [ "$rc" = 1 ] && ok "a host name in a filter: refused" || bad "filter name: exit $rc"
 done
 
 echo
