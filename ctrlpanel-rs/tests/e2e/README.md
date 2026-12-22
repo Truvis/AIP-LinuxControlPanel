@@ -1381,6 +1381,60 @@ Found and fixed on the way:
   written by root each minute. 20,000 destinations in all now (500 programs), the oldest seen
   going first: 1.5 MB, a sample 24 to 31 ms (20 ms of CPU, 12 MB at most).
 
+### Packet capture
+
+`e2e-netcap.sh` drives Network › Capture in the namespace lab: a client (c0) and a router (r0)
+with a DNS server (UDP and TCP, `capture-lab.py`), an HTTP server, TLS on 443 (ALPN h2) and on
+8443, an SSH banner, iperf3; the client sends DNS (an answer, an NXDOMAIN, one over TCP), HTTP
+with a Host, two TLS ClientHellos, an SSH identification, a DHCPDISCOVER, a QUIC v1 Initial, an
+NTP request and pings, while `ctrlpanel net capture c0` and tcpdump both capture. Checked: a line
+for every one of those, the directions, the program behind the long TLS connection (and how many
+of the few-millisecond ones were named), the file 0600 and root's. Then Wireshark: tshark reads
+our file (LINUX_SLL2) and gives the same DNS names, TLS server names, HTTP hosts, DHCP host
+names and packet count, the same QUIC version, SSH line, ALPN, NTP mode and ARP; we read
+tcpdump's Ethernet pcap and give the same names and the same lines as the live capture, and the
+same file turned into pcapng and nanosecond pcap by editcap reads identically, packet for packet.
+Then filters live and on a file, a name in a filter refused, an existing file and a link at the
+file's path refused (the link's target untouched), the size limit (the file stops whole), nobody
+refused a capture and root's file but reading a public one, promiscuous mode on one interface
+(the client's broadcast seen as bcast) and gone with the socket, a bad interface, a file that
+isn't a capture, a cut file, Ctrl-C (the summary printed, the file whole), an escape sequence in
+a DNS name shown escaped, and a busy link: its packet rate, drops and CPU.
+
+```bash
+docker run --rm --privileged -v "$PWD/work:/work" IMAGE sh /work/e2e-netcap.sh
+```
+
+`capture_ui.py` drives the tab through a terminal (pyte): the form with a filter and a time, the
+packets arriving, a packet's layers and bytes, conversations, names, hosts and protocols, a
+capture saved (0700 directory, 0600 file) and one stopped with s, clear, a file opened; as
+nobody, capturing refused (with the panel's restart as root) and a file opened.
+
+Results (this branch's build for glibc 2.17):
+- `e2e-netcap.sh` in a privileged Debian 12 container with tshark 4.0.17 and tcpdump 4.99.3: 54
+  passed, 0 failed, three runs on the final build. Short-lived conversations named: 3 of 5 with a
+  sweep running on the same machine; curl and dig every time on a quiet one. A busy veth (iperf3,
+  15 to 19 Gbit/s): 52,000 to 69,000 packets a second captured, about half of one core, the
+  kernel dropping 0.02 to 0.4%.
+- `capture_ui.py`: 23 passed, 0 failed.
+- The command line on all 15 sweep distributions, root and nobody (`e2e-netdiag-cli.sh`, now with
+  a capture while `getent` looks a name up: 4 DNS packets on each, the file 0600, read back,
+  nobody refused then reading it): 73 passed, 0 failed each.
+- Unit tests: 653 passed, among them the decoders, the filter, pcap and pcapng both ways; the
+  fuzz test (mutated packets, damaged pcap and pcapng files, random filters) also at 200 times
+  its usual size (140,000 cases): nothing panicked, looped or over-allocated.
+- Network's walk and latency on six distributions: WALK_RESULTS
+
+Found and fixed on the way:
+- Flags in the order Wireshark shows them (`[PSH, ACK]`); a host talking to itself counted once;
+  the duration is the capture's, not the first to last packet's.
+- The program behind a short connection was missed: the program list was read again only 500 ms
+  after a miss, by `ss`, by which time curl and dig had gone. A miss now looks up that one port
+  at once (its inode in /proc/net/tcp or udp, then the process holding it, newest first), with a
+  negative cache and a budget of 50 a second so forwarded traffic can't make it scan endlessly.
+- The test's own Ctrl-C reached the shell around the capture, not the capture: jobs are started
+  with `ip netns exec` directly so `$!` is the program.
+
 ### fish
 
 In fish the commands are the same, except the `for` loops (`for d in noble stonking alma9 alma10;

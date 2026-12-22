@@ -290,6 +290,17 @@ USAGE
   ctrlpanel net monitor textfile [DIR|off]    write DIR/ctrlpanel_net.prom at each sample for
                                               node_exporter's textfile collector (DIR found from its
                                               command line when left out)
+  ctrlpanel net capture [IFACE|any] [seconds N] [count N] [snap BYTES] [size MB] [write FILE]
+                        [promisc] [quiet] [filter WORDS...] [--json]
+                                              capture packets (root): a line each (DNS names, TLS
+                                              server names, HTTP hosts, DHCP, ARP, ICMP, QUIC, SSH)
+                                              with the local program, then the conversations, names
+                                              and hosts; write saves a pcap (0600); 30 s unless told
+                                              (seconds 0: until Ctrl-C); filter: host A, net A/N,
+                                              port N, portrange N-M, src/dst, tcp udp icmp arp dns
+                                              tls http dhcp ssh quic ntp, and/or/not, ( )
+  ctrlpanel net capture read FILE [count N] [quiet] [filter WORDS...] [--json]
+                                              the same from a pcap or pcapng file (any user)
 
   ctrlpanel netdisk [--json]                  network block devices: NBD devices (nbd-client) and
                                               iSCSI targets (iscsiadm), their disks and mounts
@@ -2282,6 +2293,9 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     if let Some(v @ ("diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history")) = rest.first().map(String::as_str) {
         return netdiag_cmd(v, &rest[1..], o);
     }
+    if rest.first().map(String::as_str) == Some("capture") {
+        return capture_cmd(&rest[1..], o);
+    }
     if let Some(v @ ("usage" | "alerts" | "monitor" | "sample" | "egress" | "metrics")) = rest.first().map(String::as_str) {
         return netmon_cmd(d, v, &rest[1..], o);
     }
@@ -3870,6 +3884,218 @@ fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => fail("usage: ctrlpanel net usage|alerts|monitor|sample|egress|metrics".into()),
+    }
+}
+
+/// Set by Ctrl-C while a capture runs: it stops and prints what it saw.
+static CAPTURE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn capture_sigint(_: libc::c_int) {
+    CAPTURE_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// ctrlpanel net capture [IFACE|any] [seconds N] [count N] [snap N] [size MB] [write FILE]
+/// [promisc] [quiet] [filter WORDS...] | net capture read FILE [count N] [quiet] [filter WORDS...]
+fn capture_cmd(rest: &[String], o: &Opts) -> ExitCode {
+    use sys::netcap as nc;
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::from(1)
+    };
+    let usage = "usage: ctrlpanel net capture [IFACE|any] [seconds N] [count N] [snap BYTES] [size MB] [write FILE] [promisc] [quiet] [filter WORDS...]\n       ctrlpanel net capture read FILE [count N] [quiet] [filter WORDS...]";
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let ifs = nc::interfaces();
+    let mut s = nc::Setup::default();
+    let (mut read, mut quiet, mut seconds_given, mut count_given) = (None::<String>, false, false, false);
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        let num = |i: usize, lo: u64, hi: u64| -> Result<u64, String> {
+            let v = words.get(i + 1).ok_or_else(|| format!("{w} needs a number"))?;
+            v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| format!("{w} {}: a number from {lo} to {hi}", util::sanitize(v)))
+        };
+        let r = match w {
+            "read" if i == 0 => match words.get(1) {
+                Some(f) => {
+                    read = Some(f.to_string());
+                    i += 2;
+                    continue;
+                }
+                None => Err("read needs a file".to_string()),
+            },
+            "seconds" => num(i, 0, 86_400).map(|n| {
+                s.seconds = n;
+                seconds_given = true;
+            }),
+            "count" => num(i, 1, 10_000_000).map(|n| {
+                s.count = n;
+                count_given = true;
+            }),
+            "snap" => num(i, 64, nc::SNAP_MAX as u64).map(|n| s.snap = n as usize),
+            "size" => num(i, 1, 10_240).map(|n| s.size = n << 20),
+            "write" => match words.get(i + 1) {
+                Some(f) => {
+                    s.write = Some(std::path::PathBuf::from(f));
+                    Ok(())
+                }
+                None => Err("write needs a file".to_string()),
+            },
+            "promisc" | "quiet" => {
+                if w == "promisc" {
+                    s.promisc = true;
+                } else {
+                    quiet = true;
+                }
+                i += 1;
+                continue;
+            }
+            "filter" => {
+                match nc::parse_filter(&words[i + 1..].join(" ")) {
+                    Ok(f) => s.filter = f,
+                    Err(e) => return fail(format!("filter: {e}")),
+                }
+                break;
+            }
+            "any" if i == 0 => {
+                i += 1;
+                continue;
+            }
+            name if i == 0 && ifs.values().any(|(n, _)| n == name) => {
+                s.iface = Some(name.to_string());
+                i += 1;
+                continue;
+            }
+            other => Err(format!("{}: {}", util::sanitize(other), if i == 0 { "not an interface here, nor a word this takes" } else { "not a word this takes" })),
+        };
+        if let Err(e) = r {
+            return fail(format!("{e}\n{usage}"));
+        }
+        i += 2;
+    }
+    if read.is_some() && (s.write.is_some() || s.promisc || s.iface.is_some() || seconds_given) {
+        return fail("read takes count, quiet and filter only".into());
+    }
+    if count_given && !seconds_given {
+        s.seconds = 0;
+    }
+    if read.is_none() && !util::is_root() {
+        return fail("capturing packets needs root (CAP_NET_RAW); `ctrlpanel net capture read FILE` reads a capture file as anyone".into());
+    }
+    // SAFETY: setting a signal disposition to a handler that only stores to an atomic.
+    unsafe { libc::signal(libc::SIGINT, capture_sigint as *const () as libc::sighandler_t) };
+    let iface_names: std::collections::BTreeMap<i32, String> = ifs.iter().map(|(i, (n, _))| (*i, n.clone())).collect();
+    let mut st = nc::Stats::default();
+    let mut packets: Vec<serde_json::Value> = Vec::new();
+    let mut each = |p: &nc::Packet, d: &nc::Decoded, prog: &str| {
+        st.add(p, d, prog);
+        let iface = if read.is_some() { if p.ifindex > 0 { format!("if{}", p.ifindex) } else { String::new() } } else { iface_names.get(&p.ifindex).cloned().unwrap_or_else(|| p.ifindex.to_string()) };
+        if o.json {
+            if packets.len() < 100_000 {
+                packets.push(serde_json::json!({"t": p.sec as f64 + f64::from(p.nsec) / 1e9, "iface": iface, "dir": nc::dir(p.pkttype), "proto": d.proto, "src": d.src, "dst": d.dst, "len": p.len, "info": d.info, "names": d.names, "program": prog}));
+            }
+        } else if !quiet {
+            let arrow = if d.dst.is_empty() { String::new() } else { format!(" → {}", d.dst) };
+            println!("{} {:<8} {:<5} {:<6} {}{arrow}  {}{}", nc::clock(p.sec, p.nsec), iface, nc::dir(p.pkttype), d.proto, d.src, d.info, if prog.is_empty() { String::new() } else { format!("  [{prog}]") });
+        }
+    };
+    let (end, note) = match &read {
+        Some(f) => match nc::run_file(std::path::Path::new(f), s.filter.as_ref(), s.count, &CAPTURE_STOP, &mut each) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        },
+        None => {
+            if !o.json && !quiet {
+                eprintln!(
+                    "capturing on {}{}{} (Ctrl-C stops)",
+                    s.iface.as_deref().unwrap_or("every interface"),
+                    if s.seconds > 0 { format!(" for {} s", s.seconds) } else { String::new() },
+                    if s.count > 0 { format!(", {} packets at most", s.count) } else { String::new() }
+                );
+            }
+            match nc::run_live(&s, &CAPTURE_STOP, &mut each, &mut |_| {}) {
+                Ok(e) => (e, None),
+                Err(e) => return fail(e),
+            }
+        }
+    };
+    if o.json {
+        let mut flows: Vec<&nc::Flow> = st.flows.values().collect();
+        flows.sort_by_key(|f| std::cmp::Reverse(f.bytes_ab + f.bytes_ba));
+        let mut names: Vec<&nc::Name> = st.names.values().collect();
+        names.sort_by(|a, b| b.count.cmp(&a.count).then(a.name.cmp(&b.name)));
+        let mut hosts: Vec<(&String, &nc::Host)> = st.hosts.iter().collect();
+        hosts.sort_by_key(|h| std::cmp::Reverse(h.1.sent + h.1.received));
+        let out = serde_json::json!({
+            "packets": packets,
+            "summary": {"read": end.read, "passed": end.passed, "dropped": end.dropped, "bytes": st.bytes, "seconds": end.secs, "why": end.why, "note": note, "file": end.file,
+                "protocols": st.protos, "conversations": flows.iter().take(200).collect::<Vec<_>>(), "names": names.iter().take(500).collect::<Vec<_>>(),
+                "hosts": hosts.iter().take(200).map(|(k, h)| serde_json::json!({"host": k, "sent": h.sent, "received": h.received, "packets": h.packets})).collect::<Vec<_>>(), "untracked": st.untracked}
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    print_capture_summary(&st, &end, note.as_deref());
+    ExitCode::SUCCESS
+}
+
+/// What a capture saw, after its packets.
+fn print_capture_summary(st: &sys::netcap::Stats, end: &sys::netcap::Ended, note: Option<&str>) {
+    use sys::netcap as nc;
+    println!();
+    println!(
+        "{} {} packet(s), {} in {:.1} s ({}){}{}",
+        paint("Captured", "1"),
+        end.passed,
+        util::fmt_bytes(st.bytes),
+        end.secs,
+        end.why,
+        if end.read != end.passed { format!("; {} read in all, the rest left out by the filter", end.read) } else { String::new() },
+        if end.dropped > 0 { paint(&format!("; the kernel dropped {} (its buffer was full)", end.dropped), "33") } else { String::new() }
+    );
+    if let Some(n) = note {
+        println!("{}", paint(&format!("note: {n}"), "33"));
+    }
+    if st.packets == 0 {
+        return;
+    }
+    let mut protos: Vec<(&String, &(u64, u64))> = st.protos.iter().collect();
+    protos.sort_by_key(|p| std::cmp::Reverse(p.1.1));
+    println!("Protocols: {}", protos.iter().take(12).map(|(k, (n, b))| format!("{k} {n} ({})", util::fmt_bytes(*b))).collect::<Vec<_>>().join(", "));
+    let mut flows: Vec<&nc::Flow> = st.flows.values().collect();
+    flows.sort_by_key(|f| std::cmp::Reverse(f.bytes_ab + f.bytes_ba));
+    if !flows.is_empty() {
+        println!("{}", paint("Conversations, by bytes", "1"));
+        for f in flows.iter().take(15) {
+            println!("  {:<10} {:<40} ↔ {:<40} {:>6} pkts {:>10}  {}{}", f.proto, f.a, f.b, f.packets_ab + f.packets_ba, util::fmt_bytes(f.bytes_ab + f.bytes_ba), f.name, if f.program.is_empty() { String::new() } else { format!("  [{}]", f.program) });
+        }
+        if flows.len() > 15 {
+            println!("  and {} more", flows.len() - 15);
+        }
+    }
+    let mut names: Vec<&nc::Name> = st.names.values().collect();
+    names.sort_by(|a, b| b.count.cmp(&a.count).then(a.name.cmp(&b.name)));
+    if !names.is_empty() {
+        println!("{}", paint("Names", "1"));
+        for n in names.iter().take(25) {
+            println!("  {:<5} {:<50} ×{:<5} {}{}", n.kind, n.name, n.count, if n.client.is_empty() { String::new() } else { format!("from {}", n.client) }, if n.program.is_empty() { String::new() } else { format!(" [{}]", n.program) });
+        }
+        if names.len() > 25 {
+            println!("  and {} more", names.len() - 25);
+        }
+    }
+    let mut hosts: Vec<(&String, &nc::Host)> = st.hosts.iter().collect();
+    hosts.sort_by_key(|h| std::cmp::Reverse(h.1.sent + h.1.received));
+    if !hosts.is_empty() {
+        println!("{}", paint("Hosts, by bytes", "1"));
+        for (k, h) in hosts.iter().take(10) {
+            println!("  {:<40} sent {:>10}  received {:>10}  {} packet(s)", k, util::fmt_bytes(h.sent), util::fmt_bytes(h.received), h.packets);
+        }
+    }
+    if st.untracked > 0 {
+        println!("{}", paint(&format!("note: {} conversation(s), host(s) or name(s) past the limits weren't kept", st.untracked), "33"));
+    }
+    if let Some((path, n, full)) = &end.file {
+        println!("Saved {n} packet(s) to {path} (pcap, link type LINUX_SLL2: Wireshark and tcpdump -r read it){}", if *full { paint("; it reached its size limit, the rest wasn't written", "33") } else { String::new() });
     }
 }
 

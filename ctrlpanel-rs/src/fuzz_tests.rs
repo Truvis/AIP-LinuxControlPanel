@@ -306,3 +306,124 @@ fn readers_and_plans_never_panic_on_random_trees() {
         let _ = std::fs::remove_dir_all(&root.0);
     }
 }
+
+/// Packets: the capture decoders, the link layers of capture files, the filter parser and the
+/// pcap and pcapng readers get valid packets with bytes flipped, cut short or grown, and plain
+/// noise. Bytes from the network are chosen by whoever sent them, and the panel may read them as
+/// root: nothing may panic, loop or allocate what a length field claims.
+#[test]
+fn packets_and_capture_files() {
+    use crate::sys::netcap::{self as nc, Packet};
+    let ip = |proto: u8, l4: Vec<u8>| -> Vec<u8> {
+        let t = (20 + l4.len()) as u16;
+        [vec![0x45, 0, (t >> 8) as u8, t as u8, 0, 1, 0x40, 0, 64, proto, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1], l4].concat()
+    };
+    let udp = |sp: u16, dp: u16, p: &[u8]| [sp.to_be_bytes().to_vec(), dp.to_be_bytes().to_vec(), ((8 + p.len()) as u16).to_be_bytes().to_vec(), vec![0, 0], p.to_vec()].concat();
+    let tcp = |sp: u16, dp: u16, p: &[u8]| [sp.to_be_bytes().to_vec(), dp.to_be_bytes().to_vec(), vec![0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0], p.to_vec()].concat();
+    let dns = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0, 3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1, 0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 16, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4];
+    let mut bootp = vec![0u8; 240];
+    bootp[0] = 1;
+    bootp[2] = 6;
+    bootp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
+    bootp.extend_from_slice(&[53, 1, 1, 12, 3, b'a', b'b', b'c', 255]);
+    let hello = {
+        let sni = [vec![0, 0, 12, 0, 10, 0, 0, 7], b"x.local".to_vec()].concat();
+        let exts = [sni, vec![0, 16, 0, 5, 0, 3, 2, b'h', b'2'], vec![0, 43, 0, 3, 2, 3, 4]].concat();
+        let body = [vec![3, 3], vec![1; 32], vec![0, 0, 2, 0x13, 1, 1, 0], (exts.len() as u16).to_be_bytes().to_vec(), exts].concat();
+        let hs = [vec![1, 0], (body.len() as u16).to_be_bytes().to_vec(), body].concat();
+        [vec![22, 3, 1], (hs.len() as u16).to_be_bytes().to_vec(), hs].concat()
+    };
+    let seeds: Vec<(u16, Vec<u8>)> = vec![
+        (0x0800, ip(17, udp(53, 4000, &dns))),
+        (0x0800, ip(6, tcp(53, 4000, &[(dns.len() >> 8) as u8, dns.len() as u8].iter().copied().chain(dns.iter().copied()).collect::<Vec<u8>>()))),
+        (0x0800, ip(17, udp(68, 67, &bootp))),
+        (0x0800, ip(6, tcp(5000, 443, &hello))),
+        (0x0800, ip(6, tcp(5000, 80, b"GET / HTTP/1.1\r\nHost: a\r\nUser-Agent: b\r\n\r\n"))),
+        (0x0800, ip(6, tcp(22, 5000, b"SSH-2.0-x\r\n"))),
+        (0x0800, ip(17, udp(5000, 443, &[0xc0, 0, 0, 0, 1, 8, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]))),
+        (0x0800, ip(17, udp(123, 123, &[0x24; 48]))),
+        (0x0800, ip(1, vec![3, 3, 0, 0, 0, 0, 0, 0, 0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 1, 0, 53])),
+        (0x0806, vec![0, 1, 8, 0, 6, 4, 0, 1, 1, 2, 3, 4, 5, 6, 10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1]),
+        (0x86dd, [vec![0x60, 0, 0, 0, 0, 16, 0, 64], vec![0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], vec![0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], vec![58, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 1, 0, 1]].concat()),
+        (0x8100, vec![0, 5, 8, 0, 0x45, 0, 0, 20, 0, 0, 0, 0, 1, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]),
+    ];
+    let filters = ["tcp port 443", "not (dns or http) and host 10.0.0.1", "src net 10.0.0.0/8 || dst port 53", "udp portrange 1-1024", "arp or icmp or icmp6 or quic or dhcp or tls or ssh or ntp or mdns or ip6"];
+    let parsed: Vec<nc::Filter> = filters.iter().map(|f| nc::parse_filter(f).unwrap().unwrap()).collect();
+    for seed in 0..(400 * scale()) {
+        let mut r = Rng(seed * 2 + 1);
+        let (proto, base) = &seeds[r.below(seeds.len())];
+        let mut b = base.clone();
+        // flip, cut, grow, or noise
+        match r.below(4) {
+            0 => {
+                for _ in 0..1 + r.below(6) {
+                    let i = r.below(b.len());
+                    b[i] = r.next() as u8;
+                }
+            }
+            1 => b.truncate(r.below(b.len() + 1)),
+            2 => b.extend((0..r.below(64)).map(|_| r.next() as u8)),
+            _ => b = (0..r.below(300)).map(|_| r.next() as u8).collect(),
+        }
+        let proto = if r.below(8) == 0 { r.next() as u16 } else { *proto };
+        let p = Packet { proto, len: b.len() as u32, data: b.clone(), pkttype: r.below(6) as u8, ..Default::default() };
+        let d = nc::decode(&p);
+        for f in &parsed {
+            let _ = nc::matches(f, &d);
+        }
+        let mut st = nc::Stats::default();
+        st.add(&p, &d, "x");
+        let _ = nc::hexdump(&b, 512);
+        for link in [0, 1, 101, 108, 113, 228, 229, 276, r.next() as u32] {
+            let _ = nc::decode(&nc::from_link(link, &b, b.len() as u32));
+        }
+        // filters made of the words a filter knows, in any order
+        let words = ["host", "src", "dst", "net", "port", "portrange", "and", "or", "not", "(", ")", "tcp", "dns", "10.0.0.1", "10.0.0.0/8", "::1", "53", "1-9", "&&", "!", "||", "x"];
+        let f: Vec<&str> = (0..r.below(12)).map(|_| r.pick(&words)).collect();
+        if let Ok(Some(f)) = nc::parse_filter(&f.join(" ")) {
+            let _ = nc::matches(&f, &d);
+        }
+    }
+    // capture files: one written, then damaged, read back to its end
+    let dir = std::env::temp_dir().join(format!("ctrlpanel-fuzz-pcap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = dir.join("good.pcap");
+    let mut w = crate::sys::pcapfile::Writer::create(&good, 65535, 1 << 20).unwrap();
+    for (proto, data) in &seeds {
+        w.write(&Packet { proto: *proto, len: data.len() as u32, data: data.clone(), ..Default::default() }).unwrap();
+    }
+    w.flush().unwrap();
+    let good = std::fs::read(&good).unwrap();
+    let le32 = |v: u32| v.to_le_bytes().to_vec();
+    let mut ng = [le32(0x0a0d_0d0a), le32(28), le32(0x1a2b_3c4d), vec![1, 0, 0, 0], vec![0xff; 8], le32(28), le32(1), le32(20), vec![1, 0, 0, 0], le32(0), le32(20)].concat();
+    for (_, data) in &seeds {
+        let frame = [vec![0xff; 6], vec![2; 6], vec![8, 0], data.clone()].concat();
+        let pad = (4 - frame.len() % 4) % 4;
+        let l = (32 + frame.len() + pad) as u32;
+        ng.extend([le32(6), le32(l), le32(0), le32(0), le32(1), le32(frame.len() as u32), le32(frame.len() as u32), frame, vec![0; pad], le32(l)].concat());
+    }
+    for seed in 0..(300 * scale()) {
+        let mut r = Rng(seed * 2 + 1);
+        let mut f = if seed % 2 == 0 { good.clone() } else { ng.clone() };
+        for _ in 0..1 + r.below(8) {
+            let i = r.below(f.len());
+            f[i] = r.next() as u8;
+        }
+        if r.below(3) == 0 {
+            f.truncate(r.below(f.len() + 1));
+        }
+        let path = dir.join(format!("f{seed}"));
+        std::fs::write(&path, &f).unwrap();
+        if let Ok(mut rd) = crate::sys::pcapfile::Reader::open(&path) {
+            let mut n = 0;
+            while let Some(p) = rd.next_packet() {
+                let _ = nc::decode(&p);
+                n += 1;
+                assert!(n < 10_000, "seed {seed}: reading doesn't end");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

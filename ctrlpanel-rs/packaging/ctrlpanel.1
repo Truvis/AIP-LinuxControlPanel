@@ -586,6 +586,23 @@ mode 0600); other users get the counts.
 \fBnet metrics\fP [\fB\-\-http\fP]
 The monitor's metrics in Prometheus's text format; with \fB\-\-http\fP, answer one HTTP
 request on standard input and output (what the socket's service runs).
+.TP
+\fBnet capture\fP [\fIIFACE\fP|\fBany\fP] [\fBseconds\fP \fIN\fP] [\fBcount\fP \fIN\fP] [\fBsnap\fP \fIBYTES\fP] [\fBsize\fP \fIMB\fP] [\fBwrite\fP \fIFILE\fP] [\fBpromisc\fP] [\fBquiet\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
+Capture packets (root: an AF_PACKET socket in cooked mode) and print a line for each: ARP,
+IPv4, IPv6, TCP, UDP, ICMP, DNS names and answers, the TLS ClientHello's server name and ALPN,
+HTTP requests and their Host, DHCP, SSH identification lines, NTP and QUIC's version, with the
+local program behind the packet; then the conversations, names, hosts and protocols. 30 seconds
+unless told (\fBseconds 0\fP: until Ctrl-C). \fBwrite\fP saves the packets that pass the filter to
+a new pcap file (link type LINUX_SLL2), mode 0600, 100 MB unless \fBsize\fP says otherwise.
+\fBpromisc\fP puts one interface in promiscuous mode while the capture runs. A filter uses
+\fBhost\fP \fIA\fP, \fBnet\fP \fIA\fP/\fIN\fP, \fBport\fP \fIN\fP, \fBportrange\fP \fIN\fP\-\fIM\fP, \fBsrc\fP and
+\fBdst\fP, the words tcp, udp, icmp, icmp6, arp, ip, ip6, dns, tls, http, dhcp, ssh, quic, ntp
+and mdns, joined by \fBand\fP (or nothing), \fBor\fP, \fBnot\fP and parentheses; addresses are
+numbers, nothing is looked up.
+.TP
+\fBnet capture read\fP \fIFILE\fP [\fBcount\fP \fIN\fP] [\fBquiet\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
+The same from a pcap (microseconds or nanoseconds, either byte order) or pcapng file, as any
+user who may read it.
 .SS Accounts, fstab, packages and firewall rules
 Accounts change through
 .BR useradd ,
