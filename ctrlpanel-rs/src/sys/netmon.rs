@@ -1100,6 +1100,18 @@ impl Paths {
     }
 }
 
+/// A directory of the panel's in DATA_DIR (captures, GeoIP databases, the RDAP cache), made with
+/// `mode` when missing, DATA_DIR itself 0755 first: made in one go, the parent would take the
+/// child's mode, and a 0700 DATA_DIR keeps everyone else from the monitor's history.
+pub fn state_subdir(name: &str, mode: u32) -> Result<std::path::PathBuf, String> {
+    ensure_dir(Path::new(DATA_DIR))?;
+    let d = Path::new(DATA_DIR).join(name);
+    if std::fs::symlink_metadata(&d).is_err() {
+        std::fs::DirBuilder::new().mode(mode).create(&d).map_err(|e| format!("can't make {}: {e}", d.display()))?;
+    }
+    Ok(d)
+}
+
 /// The data directory as it must be to write into it as root: a real directory (not a link),
 /// root's, writable by no one else. Made (0755) when missing.
 fn ensure_dir(dir: &Path) -> Result<(), String> {

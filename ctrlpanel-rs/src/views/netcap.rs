@@ -76,11 +76,13 @@ pub struct Cap {
     source: String,
     /// The last start form's values, offered again.
     last: Vec<String>,
+    /// GeoIP labels for the conversations and hosts.
+    labels: crate::sys::geo::Labels,
 }
 
 impl Default for Cap {
     fn default() -> Cap {
-        Cap { page: 0, table: TableView::default(), sess: Arc::default(), stop: Arc::new(AtomicBool::new(false)), seen: u64::MAX, source: String::new(), last: vec!["any".into(), String::new(), "60".into(), "no".into(), "no".into()] }
+        Cap { page: 0, table: TableView::default(), sess: Arc::default(), stop: Arc::new(AtomicBool::new(false)), seen: u64::MAX, source: String::new(), last: vec!["any".into(), String::new(), "60".into(), "no".into(), "no".into()], labels: Default::default() }
     }
 }
 
@@ -253,9 +255,10 @@ impl Cap {
             FLOWS => {
                 let mut v: Vec<(&String, &nc::Flow)> = s.stats.flows.iter().collect();
                 v.sort_by_key(|f| std::cmp::Reverse(f.1.bytes_ab + f.1.bytes_ba));
+                let labels = &mut self.labels;
                 v.into_iter()
                     .map(|(k, f)| {
-                        TRow::new(k.clone(), vec![f.proto.clone(), f.a.clone(), f.b.clone(), (f.packets_ab + f.packets_ba).to_string(), fmt_bytes(f.bytes_ab), fmt_bytes(f.bytes_ba), format!("{:.1}", f.last - f.first), f.name.clone(), f.program.clone()]).color(7, CYAN).color(8, MUTED)
+                        TRow::new(k.clone(), vec![f.proto.clone(), f.a.clone(), f.b.clone(), labels.far(&[&f.b, &f.a]), (f.packets_ab + f.packets_ba).to_string(), fmt_bytes(f.bytes_ab), fmt_bytes(f.bytes_ba), format!("{:.1}", f.last - f.first), f.name.clone(), f.program.clone()]).color(3, MUTED).color(8, CYAN).color(9, MUTED)
                     })
                     .collect()
             }
@@ -267,7 +270,8 @@ impl Cap {
             HOSTS => {
                 let mut v: Vec<(&String, &nc::Host)> = s.stats.hosts.iter().collect();
                 v.sort_by_key(|h| std::cmp::Reverse(h.1.sent + h.1.received));
-                v.into_iter().map(|(k, h)| TRow::new(k.clone(), vec![k.clone(), fmt_bytes(h.sent), fmt_bytes(h.received), h.packets.to_string()])).collect()
+                let labels = &mut self.labels;
+                v.into_iter().map(|(k, h)| TRow::new(k.clone(), vec![k.clone(), labels.of(k), fmt_bytes(h.sent), fmt_bytes(h.received), h.packets.to_string()]).color(1, MUTED)).collect()
             }
             _ => {
                 let total = s.stats.bytes.max(1) as f64;
@@ -323,9 +327,9 @@ impl Cap {
         let title = format!("{} · {} · {n} packet(s){} · {state}{}  ([ ]: {})", PAGES[self.page], self.source, if n as usize > ROWS_MAX && self.page == PACKETS { format!(", the last {ROWS_MAX} listed") } else { String::new() }, if extra.is_empty() { String::new() } else { format!(" · {extra}") }, PAGES.iter().enumerate().filter(|(i, _)| *i != self.page).map(|x| *x.1).collect::<Vec<_>>().join(", "));
         match self.page {
             PACKETS => self.table.render(f, area, &title, &["NO.", "TIME", "IFACE", "DIR", "PROTO", "SOURCE", "DESTINATION", "LEN", "INFO", "PROGRAM"], &[Constraint::Length(7), Constraint::Length(9), Constraint::Length(9), Constraint::Length(5), Constraint::Length(7), Constraint::Length(24), Constraint::Length(24), Constraint::Length(6), Constraint::Min(30), Constraint::Length(24)], true),
-            FLOWS => self.table.render(f, area, &title, &["PROTO", "A", "B", "PACKETS", "A → B", "B → A", "SECONDS", "NAME", "PROGRAM"], &[Constraint::Length(10), Constraint::Length(26), Constraint::Length(26), Constraint::Length(8), Constraint::Length(10), Constraint::Length(10), Constraint::Length(8), Constraint::Min(20), Constraint::Length(24)], true),
+            FLOWS => self.table.render(f, area, &title, &["PROTO", "A", "B", "WHERE", "PACKETS", "A → B", "B → A", "SECONDS", "NAME", "PROGRAM"], &[Constraint::Length(10), Constraint::Length(26), Constraint::Length(26), Constraint::Length(24), Constraint::Length(8), Constraint::Length(10), Constraint::Length(10), Constraint::Length(8), Constraint::Min(20), Constraint::Length(24)], true),
             NAMES => self.table.render(f, area, &title, &["KIND", "NAME", "TIMES", "ASKED BY", "PROGRAM", "FIRST"], &[Constraint::Length(5), Constraint::Min(30), Constraint::Length(6), Constraint::Length(26), Constraint::Length(24), Constraint::Length(9)], true),
-            HOSTS => self.table.render(f, area, &title, &["HOST", "SENT", "RECEIVED", "PACKETS"], &[Constraint::Min(30), Constraint::Length(12), Constraint::Length(12), Constraint::Length(10)], true),
+            HOSTS => self.table.render(f, area, &title, &["HOST", "WHERE", "SENT", "RECEIVED", "PACKETS"], &[Constraint::Length(40), Constraint::Min(30), Constraint::Length(12), Constraint::Length(12), Constraint::Length(10)], true),
             _ => self.table.render(f, area, &title, &["PROTOCOL", "PACKETS", "BYTES", "SHARE"], &[Constraint::Min(16), Constraint::Length(10), Constraint::Length(12), Constraint::Length(8)], true),
         }
     }
@@ -367,7 +371,7 @@ impl Cap {
                 fields: vec![Field::new("File", "", "a pcap or pcapng file (Wireshark's, tcpdump's, this panel's)"), Field::new("Filter", "", "empty for all")],
             },
             KeyCode::Char('c') if !self.running() => {
-                *self = Cap { last: std::mem::take(&mut self.last), page: self.page, ..Default::default() };
+                *self = Cap { last: std::mem::take(&mut self.last), page: self.page, labels: std::mem::take(&mut self.labels), ..Default::default() };
                 Act::None
             }
             KeyCode::Char('[') | KeyCode::Char(']') => {
@@ -376,7 +380,30 @@ impl Cap {
                 Act::None
             }
             KeyCode::Enter => self.detail(),
+            KeyCode::Char('w') => self.whois(),
             _ => Act::None,
+        }
+    }
+
+    /// WHOIS for the selected row: a conversation's far end, a host, a packet's far end, a name.
+    fn whois(&self) -> Act {
+        let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("select a row first") };
+        let Ok(s) = self.sess.lock() else { return Act::None };
+        let far = |ends: &[&str]| -> Option<String> {
+            let ips: Vec<std::net::IpAddr> = ends.iter().filter_map(|e| crate::sys::geo::addr_in(e)).collect();
+            ips.iter().find(|ip| crate::sys::geo::special(**ip).is_none()).or(ips.first()).map(|ip| ip.to_string())
+        };
+        let q = match self.page {
+            PACKETS => s.rows.iter().find(|r| r.n.to_string() == key).and_then(|r| far(&[&r.dst, &r.src])),
+            FLOWS => s.stats.flows.get(&key).and_then(|f| far(&[&f.b, &f.a])),
+            NAMES => s.stats.names.get(&key).map(|n| n.name.clone()),
+            HOSTS => Some(key),
+            _ => None,
+        };
+        drop(s);
+        match q {
+            Some(q) => crate::views::whois(&q),
+            None => Act::info("this row has no address or name to look up"),
         }
     }
 
@@ -396,6 +423,13 @@ impl Cap {
                 ];
                 if !r.program.is_empty() {
                     lines.push(kv("Program", r.program.clone(), CYAN));
+                }
+                if let Some((a, b)) = d.ip {
+                    let g = crate::sys::geo::shared();
+                    let (pa, pb) = (g.lookup(a).label(), g.lookup(b).label());
+                    if !pa.is_empty() || !pb.is_empty() {
+                        lines.push(kv("Where", format!("{a}: {}  ·  {b}: {}", if pa.is_empty() { "?" } else { &pa }, if pb.is_empty() { "?" } else { &pb }), FG));
+                    }
                 }
                 for l in &d.layers {
                     lines.push(Line::from(""));
@@ -422,6 +456,8 @@ impl Cap {
                     kv("Between", format!("{} and {} ({:.1} s)", nc::clock(f.first as i64, ((f.first.fract()) * 1e9) as u32), nc::clock(f.last as i64, ((f.last.fract()) * 1e9) as u32), f.last - f.first), FG),
                     kv("Name", f.name.clone(), CYAN),
                     kv("Program", f.program.clone(), CYAN),
+                    kv("Where", format!("{}: {}  ·  {}: {}", f.a, or_q(crate::sys::geo::label_of(&f.a)), f.b, or_q(crate::sys::geo::label_of(&f.b))), FG),
+                    kv("WHOIS", "w asks the registry about the far end", MUTED),
                 ];
                 Act::Detail("Conversation".into(), lines)
             }
@@ -463,12 +499,14 @@ impl Cap {
             Chip::button(format!("Showing: {}", PAGES[self.page]), KeyCode::Char(']')),
             Chip::button("(]) ▶", KeyCode::Char(']')),
             Chip::button("ⓘ Details (Enter)", KeyCode::Enter),
+            Chip::button("🔎 WHOIS (w)", KeyCode::Char('w')),
+            Chip::button("🌐 GeoIP… (G)", KeyCode::Char('G')),
             Chip::button("✕ Clear (c)", KeyCode::Char('c')),
         ]
     }
 
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("s", "capture / stop"), ("o", "open a file"), ("[ ]", "packets, conversations, names, hosts, protocols"), ("Enter", "details"), ("c", "clear")]
+        vec![("s", "capture / stop"), ("o", "open a file"), ("[ ]", "packets, conversations, names, hosts, protocols"), ("Enter", "details"), ("w", "WHOIS"), ("G", "GeoIP databases"), ("c", "clear")]
     }
 
     pub fn note(&self, root: bool) -> String {
@@ -481,11 +519,16 @@ impl Cap {
 }
 
 /// A new file name for a capture in CAPTURE_DIR, the directory made root's and 0700 first.
+/// A label, or "?" when there is none.
+fn or_q(l: String) -> String {
+    if l.is_empty() { "?".into() } else { l }
+}
+
 fn capture_file(iface: &str) -> Result<std::path::PathBuf, String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = std::path::Path::new(CAPTURE_DIR);
     if !dir.exists() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{CAPTURE_DIR}: {e}"))?;
+        crate::sys::netmon::state_subdir("captures", 0o700)?;
     }
     let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{CAPTURE_DIR}: {e}"))?;
     if !m.is_dir() || m.uid() != 0 {

@@ -119,6 +119,8 @@ pub struct Network {
     diag: crate::views::netdiag::Diag,
     mon: crate::views::netmon::Mon,
     cap: crate::views::netcap::Cap,
+    /// GeoIP labels for the Connections table's remote ends.
+    labels: crate::sys::geo::Labels,
 }
 
 /// The interfaces Rules has tabs for: every one a rule names, and the host's own, apart from
@@ -312,6 +314,7 @@ impl Network {
             ),
             1 | 2 => {
                 let list = if self.sub == 1 { &d.listening } else { &d.conns };
+                let mut labels = std::mem::take(&mut self.labels);
                 self.table.set_rows(
                     list.iter()
                         .map(|l| {
@@ -319,13 +322,14 @@ impl Network {
                             let cells = if self.sub == 1 {
                                 vec![l.proto.clone(), l.local.clone(), exposed.into(), l.process.clone()]
                             } else {
-                                vec![l.proto.clone(), l.local.clone(), l.remote.clone(), l.state.clone(), l.process.clone()]
+                                vec![l.proto.clone(), l.local.clone(), l.remote.clone(), labels.of(&l.remote), l.state.clone(), l.process.clone()]
                             };
                             let r = TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), cells);
-                            if self.sub == 1 { r.color(2, if l.exposed { YELLOW } else { GREEN }) } else { r.color(3, if l.state == "ESTAB" { GREEN } else { DIM }) }
+                            if self.sub == 1 { r.color(2, if l.exposed { YELLOW } else { GREEN }) } else { r.color(3, MUTED).color(4, if l.state == "ESTAB" { GREEN } else { DIM }) }
                         })
                         .collect(),
-                )
+                );
+                self.labels = labels;
             }
             FORWARDING => {
                 let n = &d.nat;
@@ -689,7 +693,7 @@ impl View for Network {
                 )
             }
             1 => self.table.render(f, body, &title, &["PROTO", "ADDRESS", "REACHABLE FROM", "PROCESS"], &[Constraint::Length(6), Constraint::Length(30), Constraint::Length(15), Constraint::Min(20)], true),
-            2 => self.table.render(f, body, &title, &["PROTO", "LOCAL", "REMOTE", "STATE", "PROCESS"], &[Constraint::Length(6), Constraint::Length(28), Constraint::Length(28), Constraint::Length(11), Constraint::Min(16)], true),
+            2 => self.table.render(f, body, &title, &["PROTO", "LOCAL", "REMOTE", "WHERE", "STATE", "PROCESS"], &[Constraint::Length(6), Constraint::Length(28), Constraint::Length(28), Constraint::Length(28), Constraint::Length(11), Constraint::Min(16)], true),
             TRAFFIC => {
                 let wait = if self.traffic.rated() { String::new() } else { format!(" {} measuring…", spinner()) };
                 match &self.drill {
@@ -743,6 +747,17 @@ impl View for Network {
     /// v switches sub-view. On Interfaces: Enter details, s set addresses, a add a
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
+        // the GeoIP databases, from the sub-views that show places
+        if k.code == KeyCode::Char('G') && (self.sub == 2 || self.sub >= CAP || self.sub == MON + 2) {
+            return crate::views::geo_form(sh.is_root);
+        }
+        if self.sub == 2 && k.code == KeyCode::Char('w') {
+            let Some(remote) = self.table.selected().and_then(|r| r.cells.get(2).cloned()) else { return Act::info("no connection is selected") };
+            return match crate::sys::geo::addr_in(&remote) {
+                Some(ip) => crate::views::whois(&ip.to_string()),
+                None => Act::info("this connection's remote end has no address to look up"),
+            };
+        }
         if self.sub >= CAP {
             return self.cap.key(k, sh);
         }
@@ -1044,6 +1059,16 @@ impl View for Network {
         if tag.starts_with("cap-") {
             return self.cap.form(tag, v);
         }
+        if tag == "geo-db" {
+            let remove = v.first().is_some_and(|x| x.starts_with("remove"));
+            if sh.dry_run {
+                return Ok(Act::info(if remove { "dry run: the panel's GeoIP databases would be removed" } else { "dry run: DB-IP's Country and ASN Lite databases would be downloaded into /var/lib/ctrlpanel-net/geoip" }));
+            }
+            return Ok(Act::Background {
+                title: if remove { "Removing the panel's GeoIP databases".into() } else { "Downloading DB-IP Lite from download.db-ip.com".into() },
+                job: Box::new(move || if remove { crate::sys::geo::remove() } else { crate::sys::geo::update() }),
+            });
+        }
         let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
         if tag == "nat-forward" || tag == "nat-masq" {
             use crate::sys::nat;
@@ -1257,6 +1282,7 @@ impl View for Network {
             FORWARDING => vec![Chip::button("+ Port forward… (n)", KeyCode::Char('n')), Chip::button("⇄ Masquerade… (m)", KeyCode::Char('m')), Chip::button("✕ Take away (x)", KeyCode::Char('x')), Chip::button("↻ IP forwarding (f)", KeyCode::Char('f'))],
             TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
             TRAFFIC => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
+            2 => vec![Chip::button("🔎 WHOIS (w)", KeyCode::Char('w')), Chip::button("🌐 GeoIP databases… (G)", KeyCode::Char('G'))],
             _ => Vec::new(),
         }
     }
@@ -1295,6 +1321,7 @@ impl View for Network {
         }
         match self.sub {
             0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down"), ("b", "new bridge or bond")],
+            2 => vec![("w", "WHOIS of the remote end"), ("G", "GeoIP databases")],
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             4 => {
                 let mut h = Vec::new();

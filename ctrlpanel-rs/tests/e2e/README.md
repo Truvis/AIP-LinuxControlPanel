@@ -1448,6 +1448,64 @@ Found and fixed on the way:
   facility auth), with the interface, the file and the user (SUDO_USER under sudo). Interface
   names, which Linux lets hold control characters, are escaped before they are shown.
 
+### GeoIP and WHOIS
+
+`mmdb-diff.py` holds the panel's MaxMind DB reader against MaxMind's own (python3-maxminddb):
+the ignored unit test `sys::mmdb::tests::conformance_files` looks every address of a list up in
+every file of MaxMind's conformance set (github.com/maxmind/MaxMind-DB, test-data: 24, 28 and
+32-bit records in IPv4, IPv6 and mixed trees, the decoder file with every type, nested and pointer
+files, broken pointers and a broken search tree, the GeoIP2 City and Country and GeoLite2 ASN test
+databases), and the script compares each answer, value and network length, with MaxMind's.
+
+```bash
+python3 tests/e2e/mmdb-diff.py ips /tmp/ips.txt
+CTRLPANEL_MMDB_DIR=test-data CTRLPANEL_MMDB_IPS=/tmp/ips.txt CTRLPANEL_MMDB_OUT=/tmp/ours.jsonl cargo test --release conformance_files -- --ignored
+python3 tests/e2e/mmdb-diff.py compare test-data /tmp/ours.jsonl
+```
+
+`whois-live.sh BINARY` asks the live registries (root, HTTPS to them): addresses and AS numbers of
+each of the five RIRs and of a national registry behind LACNIC, and domains under four
+registries; each answer is checked against the same registry's raw RDAP JSON, fetched again with
+curl and read with jq (name, handle, country, registration date, abuse contacts). Then, under
+strace, private, shared, loopback, link-local, documentation, multicast and unique local
+addresses and private, documentation and reserved AS numbers start no curl and open no
+connection; the bootstrap cache is 0700 and a second lookup doesn't fetch IANA's files again; and
+bad queries (`-x`, `--output=...`, a URL) are refused.
+
+`geo_ui.py BINARY` drives the panel through a terminal (pyte): a capture file with public,
+private and documentation addresses opened in Network › Capture; the WHERE columns of the
+conversations and hosts and a packet's places; `w` on a public host (ARIN's record, with its
+GeoIP place and the DB-IP credit), on a private one (answered here: strace counts no curl), on a
+name (the domain's record); `G`, the form and its download (both files replaced, 0644, nothing
+left behind); Network › Connections; then with no database, and as nobody.
+
+Results (this branch's build):
+- MaxMind's own reader against the panel's on DB-IP's Country and ASN Lite databases of December
+  2026: 28,563 addresses (19,592 IPv4 and 8,971 IPv6, random and the edges of the networks they
+  fell in) gave the same country, AS number, organisation and network length every time; the C
+  library (mmdblookup) agreed with the Python reader on a sample of 300.
+- MaxMind's conformance files: 45,771 lookups (19 files, 2,409 addresses each), 45,771 the same,
+  3,630 of them with data; the broken files' damaged answers refused by both.
+- `whois-live.sh`: 50 passed, 0 failed (ARIN, RIPE NCC, APNIC, LACNIC and registro.br, AFRINIC;
+  Verisign for .com and .net, Nominet, Public Interest Registry). Port 43 is closed in the test
+  machine's network, so whois(1) itself couldn't be the reference: the registries' JSON was.
+- `geo_ui.py`: 32 passed, 0 failed.
+- The command line on all 15 sweep distributions, root and nobody (`e2e-netdiag-cli.sh`, now with
+  no database, then DB-IP's files in /usr/share/GeoIP, WHOIS of private and reserved numbers with
+  no network, bad input, `net geoip update` refused to nobody): 99 passed, 0 failed each.
+- Unit tests: 662 passed, among them every record size and type and the pointer forms through a
+  test writer, damaged files, the special ranges, the bootstrap's longest match, and answers of
+  each registry's shape with escape sequences in them. The fuzz test (damaged databases and
+  registry answers) at 200 times its usual size: 60,000 files, 16,379 of them still opening and
+  probed, and 60,000 answers: nothing panicked, looped or over-allocated.
+- Lookups: one address 19 ms from start to end (reading the two databases, 18 MB), 2,000 in
+  25 ms, 20,000 in 137 ms; 39 MB resident at most.
+- The walk (`AUDIT_SECTIONS=6`, every screen, popup and key of Network's tabs, forms sent as they
+  open, in --dry-run: `G`'s download answered "dry run: ... would be downloaded") and the latency
+  check, root and nobody, on the final build: Debian 12 213 and 192 screens, Ubuntu 24.04 214 and
+  192, AlmaLinux 8 219 and 197, Rocky 8 219 and 196, Arch 225 and 205, Fedora 44 210 and 189, all
+  passed; 127 views each, none over 0.5 s (the slowest 0.48 s, AlmaLinux 8's Settings › About).
+
 ### fish
 
 In fish the commands are the same, except the `for` loops (`for d in noble stonking alma9 alma10;

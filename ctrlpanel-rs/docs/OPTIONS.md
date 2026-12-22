@@ -225,6 +225,9 @@ changes that aren't applied, ifupdown interfaces are locked.
 | `net monitor textfile [DIR\|off]` | Write DIR/ctrlpanel_net.prom at each sample for node_exporter's textfile collector | `--yes`, `--dry-run` | yes |
 | `net capture [IFACE\|any] [seconds N] [count N] [snap BYTES] [size MB] [write FILE] [promisc] [quiet] [filter WORDS...]` | Capture packets: a line each (DNS, TLS server name and ALPN, HTTP host, DHCP, ARP, ICMP, QUIC, SSH, NTP) with the local program, then conversations, names, hosts and protocols; `write` saves a pcap (LINUX_SLL2, 0600, 100 MB unless `size`); Ctrl-C stops | `--json` | yes (CAP_NET_RAW) |
 | `net capture read FILE [count N] [quiet] [filter WORDS...]` | The same from a pcap or pcapng file | `--json` | no |
+| `net geoip [ADDRESS\|NAME...]` | Where addresses are (country, AS number and holder, network) from MaxMind DB files on this machine; nothing is sent; with none named, the databases found | `--json` | no |
+| `net geoip update\|remove` | Download DB-IP's free Country and ASN Lite databases (CC BY 4.0) into /var/lib/ctrlpanel-net/geoip, or remove them | `--dry-run` | yes |
+| `net whois ADDRESS\|AS-NUMBER\|DOMAIN` | The registry's record over RDAP (HTTPS): holder, network, abuse contact, contacts, dates; private, reserved and documentation numbers answered without asking | `--json` | no |
 
 ### Accounts, fstab, packages and firewall rules
 
