@@ -1416,7 +1416,7 @@ Results (this branch's build for glibc 2.17):
   passed, 0 failed on the final build (54 of 54 in two runs before the system log check came). Short-lived conversations named: 3 of 5 with a
   sweep running on the same machine; curl and dig every time on a quiet one. A busy veth (iperf3,
   15 to 19 Gbit/s): 52,000 to 69,000 packets a second captured, about half of one core, the
-  kernel dropping 0.02 to 0.4%.
+  kernel dropping 0.02 to 0.4%, and 2.2% once with three sweep containers busy beside it.
 - `capture_ui.py`: 23 passed, 0 failed.
 - The command line on all 15 sweep distributions, root and nobody (`e2e-netdiag-cli.sh`, now with
   a capture while `getent` looks a name up: 4 DNS packets on each, the file 0600, read back,

@@ -982,8 +982,8 @@ millisecond or two can be missed. On loopback every packet arrives
 once, and is put down to the receiving end. Filtering happens after a packet is copied out of the
 kernel (tcpdump's filters run in the kernel), so a narrow filter on a busy link still costs the
 copying: on a veth at 15 to 19 Gbit/s (iperf3, 64 KB segments) a capture took 52,000 to 69,000
-packets a second, about half of one core, and the kernel dropped 0.02 to 0.4% of them (the
-summary says how many).
+packets a second, about half of one core, and the kernel dropped 0.02 to 0.4% of them, 2% with
+other heavy work on the same machine (the summary always says how many).
 The tab keeps the newest 5,000 packets (the first 2 KB of each) for its list; the sums cover them
 all, up to 10,000 conversations and 5,000 hosts and names.
 

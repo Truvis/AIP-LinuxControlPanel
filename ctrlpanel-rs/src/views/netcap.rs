@@ -184,6 +184,9 @@ impl Cap {
 
     /// Read a capture file.
     fn open(&mut self, path: &str, filter: &str) -> Result<Act, String> {
+        if path.trim().is_empty() {
+            return Err("File: the path of a pcap or pcapng file".into());
+        }
         let f = nc::parse_filter(filter)?;
         let path = std::path::PathBuf::from(path.trim());
         // opened here first, so a wrong path is said at once

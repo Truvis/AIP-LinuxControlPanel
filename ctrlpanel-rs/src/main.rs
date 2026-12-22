@@ -3915,7 +3915,7 @@ fn capture_cmd(rest: &[String], o: &Opts) -> ExitCode {
             v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| format!("{w} {}: a number from {lo} to {hi}", util::sanitize(v)))
         };
         let r = match w {
-            "read" if i == 0 => match words.get(1) {
+            "read" if i == 0 => match words.get(1).filter(|f| !f.is_empty()) {
                 Some(f) => {
                     read = Some(f.to_string());
                     i += 2;
@@ -3933,7 +3933,7 @@ fn capture_cmd(rest: &[String], o: &Opts) -> ExitCode {
             }),
             "snap" => num(i, 64, nc::SNAP_MAX as u64).map(|n| s.snap = n as usize),
             "size" => num(i, 1, 10_240).map(|n| s.size = n << 20),
-            "write" => match words.get(i + 1) {
+            "write" => match words.get(i + 1).filter(|f| !f.is_empty()) {
                 Some(f) => {
                     s.write = Some(std::path::PathBuf::from(f));
                     Ok(())
