@@ -139,7 +139,7 @@ pub enum Act {
         /// What is being read, shown while it is.
         title: String,
         /// The work: the popup's title and lines, or why it failed.
-        job: Box<dyn FnOnce() -> Result<(String, Vec<Line<'static>>), String> + Send>,
+        job: LookupJob,
     },
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
     Input {
@@ -557,6 +557,9 @@ const PROFILE_EXPORT_TAG: &str = "profile-export";
 const PROFILE_LOAD_TAG: &str = "profile-load";
 
 /// What background work brings back: a plan to preview, or a message.
+/// What [`Act::Lookup`] runs: the popup's title and lines, or why there are none.
+pub type LookupJob = Box<dyn FnOnce() -> Result<(String, Vec<Line<'static>>), String> + Send>;
+
 enum Ready {
     /// A plan, previewed next.
     Plan(Plan),

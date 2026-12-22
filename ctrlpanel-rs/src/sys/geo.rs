@@ -545,7 +545,8 @@ mod tests {
         let f = |t: &str| Found { path: String::new(), database_type: t.into(), build_epoch: 1, size: 0, kind: kind_of(t) };
         let g = Geo { country: Some((country, f("DBIP-Country-Lite"))), asn: Some((asn, f("DBIP-ASN-Lite (compat=GeoLite2-ASN)"))) };
         let p = g.lookup("8.8.8.8".parse().unwrap());
-        assert_eq!((p.country.as_str(), p.country_name.as_str(), p.asn, p.network.as_str()), ("US", "United States", Some(15169), "8.8.8.0/24"));
+        // the network shown is the AS's (where the routing changes), not the country's
+        assert_eq!((p.country.as_str(), p.country_name.as_str(), p.asn, p.network.as_str()), ("US", "United States", Some(15169), "8.8.0.0/16"));
         // text from a database is shown escaped
         assert!(!p.org.contains('\u{1b}'), "{}", p.org);
         assert!(p.label().starts_with("US AS15169 Google LLC"));

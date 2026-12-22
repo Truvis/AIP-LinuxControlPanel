@@ -14,8 +14,8 @@
 //!   data section at (record - node_count - 16), the section starting 16 zero bytes after the tree;
 //! - IPv4 addresses in an IPv6 tree are under ::/96 (96 zero bits first);
 //! - each field starts with a control byte: type in its top 3 bits (0: extended, the next byte
-//!   + 7), size in its low 5 (29, 30, 31: 29, 285, 65821 plus the next 1, 2, 3 bytes); pointers
-//!   (type 1) carry 11, 19 (+2048), 27 (+526336) or 32 bits, and may not point at pointers.
+//!   plus 7), size in its low 5 (29, 30, 31: 29, 285, 65821 plus the next 1, 2, 3 bytes);
+//!   pointers (type 1) carry 11, 19 (+2048), 27 (+526336) or 32 bits, never to a pointer.
 //!
 //! The file is read whole and every offset is checked: a damaged or hostile file makes a lookup
 //! fail, never the panel. Decoding stops at 64 levels of nesting and 65,536 values a lookup.
