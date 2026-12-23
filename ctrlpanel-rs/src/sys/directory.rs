@@ -559,6 +559,20 @@ fn start(plan: &mut Plan, unit: &str, now: systemd::Now) -> String {
     back
 }
 
+/// Turns a PAM profile ($1) off again. Not with --disable: it came with pam 1.5.2-6 (Debian 12), and Ubuntu
+/// 22.04's pam-auth-update skips an option it doesn't know and says it went well. --remove is older;
+/// it forgets that the profile was seen, which would turn one on by default (sss) back on at the next
+/// run, so that is noted as --disable does.
+const PAM_OFF: &str = "pam-auth-update --package --remove \"$1\" && { grep -qxF -- \"$1\" /var/lib/pam/seen || echo \"$1\" >> /var/lib/pam/seen; }";
+
+/// Turn a PAM profile on (pam-auth-update): the step, and the command the keep timer undoes it with.
+fn pam_on(plan: &mut Plan, profile: &str) -> String {
+    let undo = crate::engine::owned(&["sh", "-c", PAM_OFF, "sh", profile]);
+    let back = keep::line(&undo);
+    plan.steps.push(Step::Run { argv: crate::engine::owned(&["pam-auth-update", "--enable", profile]), undo: Some(undo) });
+    back
+}
+
 /// Join an LDAP directory through SSSD: packages, sssd.conf, NSS and PAM, sssd started. The
 /// change waits to be kept (a new login should work first); the keep timer puts the files back,
 /// restores authselect's backup or turns pam_mkhomedir off again, and stops or restarts sssd.
@@ -632,12 +646,10 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
                 plan.steps.push(Step::Write { path: NSSWITCH.into(), content: new, mode: 0o644 });
             }
             if missing.is_empty() && !st.pam_sss {
-                plan.steps.push(Step::run_undo(&["pam-auth-update", "--enable", "sss"], &["pam-auth-update", "--disable", "sss"]));
-                revert.push("pam-auth-update --disable sss".into());
+                revert.push(pam_on(&mut plan, "sss"));
             }
             if j.mkhomedir && !st.mkhomedir {
-                plan.steps.push(Step::run_undo(&["pam-auth-update", "--enable", "mkhomedir"], &["pam-auth-update", "--disable", "mkhomedir"]));
-                revert.push("pam-auth-update --disable mkhomedir".into());
+                revert.push(pam_on(&mut plan, "mkhomedir"));
             }
         }
     }
@@ -881,6 +893,23 @@ mod tests {
             let runs = p.steps.iter().filter(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == "systemctl restart sssd")).count();
             assert_eq!(runs, 1, "and once when it is applied");
         }
+        let _ = std::fs::remove_dir_all(&ctx.root.0);
+    }
+
+    /// PAM's part of a join undone in a way every pam-auth-update knows: --disable came with pam 1.5.2-6
+    /// (Debian 12), and Ubuntu 22.04's 1.4.0 ignores it and says it went well.
+    #[test]
+    fn pam_is_undone_on_every_release() {
+        let (ctx, st) = joined("pam", TWO, &[], &[("dpkg-query -W -f ${db:Status-Abbrev} sssd-ldap", 0, "ii "), ("dpkg-query -W -f ${db:Status-Abbrev} sssd-tools", 0, "ii ")]);
+        let j = join(&st, "h", "dc=new,dc=test", "", "", "", o(true, false)).unwrap();
+        let p = join_plan(&ctx, &st, &j, true).unwrap();
+        for profile in ["sss", "mkhomedir"] {
+            let undo = p.steps.iter().find_map(|s| match s { Step::Run { argv, undo } if argv.join(" ") == format!("pam-auth-update --enable {profile}") => undo.clone(), _ => None }).unwrap_or_else(|| panic!("{profile}"));
+            assert_eq!(undo, crate::engine::owned(&["sh", "-c", PAM_OFF, "sh", profile]));
+            let guard = p.steps.iter().find_map(|s| if let Step::Guard { argv } = s { argv.last() } else { None }).unwrap();
+            assert!(guard.contains(&keep::line(&undo)) && !guard.contains("--disable"), "{guard}");
+        }
+        assert!(PAM_OFF.contains("--package --remove") && !PAM_OFF.contains("${"), "systemd would fill ${{}} in itself");
         let _ = std::fs::remove_dir_all(&ctx.root.0);
     }
 
