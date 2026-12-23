@@ -950,21 +950,21 @@ impl Engine {
             }
             // The same backup as a write, but nothing is written here: a later command rewrites the
             // file. `sha256_after` stays empty, as that command's result can't be known in advance.
-            Step::Snapshot { path } => match self.root.stat(path) {
-                Some(meta) => {
+            Step::Snapshot { path } => match (self.behind(path)?, self.root.stat(path)) {
+                (path, Some(meta)) => {
                     let name = format!("{i}.orig");
-                    write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: false });
+                    write_private(&dir.join(&name), &self.root.read(&path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::File { path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: false });
                 }
-                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: false }),
+                (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: false }),
             },
-            Step::SnapshotExact { path } => match self.root.stat(path) {
-                Some(meta) => {
+            Step::SnapshotExact { path } => match (self.behind(path)?, self.root.stat(path)) {
+                (path, Some(meta)) => {
                     let name = format!("{i}.orig");
-                    write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: true });
+                    write_private(&dir.join(&name), &self.root.read(&path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::File { path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: true });
                 }
-                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true }),
+                (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true }),
             },
             Step::Remove { path } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
@@ -1122,6 +1122,27 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The file a path to be saved really is: a symbolic link there is followed, so that the rollback
+    /// writes to the file behind it, as the command did, and the link stays (on RHEL 8 with UEFI,
+    /// /boot/grub2/grubenv leads to the grubenv that GRUB reads). As in [`Root::at`], not a link that
+    /// another account could have put there: it may lead to any file.
+    fn behind(&self, path: &str) -> Result<String, String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut p = path.to_string();
+        for _ in 0..40 {
+            let real = self.root.p(&p);
+            let Some(m) = fs::symlink_metadata(&real).ok().filter(|m| m.file_type().is_symlink()) else { return Ok(p) };
+            let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+            let owners = [Some(m.uid()), self.root.stat(&format!("{dir}/")).map(|d| d.uid)];
+            if let Some(uid) = owners.into_iter().flatten().find(|u| *u != 0 && *u != crate::util::euid()) {
+                return Err(format!("{path} is a symbolic link that the account with uid {uid} controls: not followed, as it could point at any file on the system"));
+            }
+            let to = fs::read_link(&real).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+            p = if to.starts_with('/') { to } else { format!("{dir}/{to}") };
+        }
+        Err(format!("{path} is a symbolic link that leads in a circle"))
     }
 
     /// Undo in reverse order; returns what was and wasn't rolled back, for the error message.
@@ -2176,6 +2197,49 @@ mod tests {
         let failing = Plan::new("remove b, then fail", "t").step(Step::SnapshotExact { path: "/e/1.conf".into() }).step(Step::run_undo(&["sh", "-c", &fwd], &["sh", "-c", &back])).step(Step::check(&["false"]));
         assert!(e.apply(&failing).is_err());
         assert_eq!(root.read_string("/e/1.conf").unwrap(), "options a b c\n");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A saved file that is a link (/boot/grub2/grubenv leads to the EFI partition on RHEL 8): the
+    /// file behind it is saved and put back, and the link stays, dangling or not. Another account's
+    /// link is refused before anything runs: it could lead to any file.
+    #[test]
+    fn a_saved_link_stays_and_the_file_behind_it_is_restored() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("behind");
+        let d = root.0.display().to_string();
+        root.write_atomic("/boot/efi/EFI/alma/grubenv", b"kernelopts=ro quiet\n", 0o600, None).unwrap();
+        fs::create_dir_all(root.p("/boot/grub2")).unwrap();
+        symlink("../efi/EFI/alma/grubenv", root.p("/boot/grub2/grubenv")).unwrap();
+        symlink("grubenv", root.p("/boot/grub2/twice")).unwrap();
+        symlink("made", root.p("/boot/grub2/dangling")).unwrap();
+        let e = Engine::new(root.clone(), false);
+        for save in [Step::SnapshotExact { path: "/boot/grub2/twice".into() }, Step::Snapshot { path: "/boot/grub2/grubenv".into() }] {
+            let plan = Plan::new("add a parameter", "t")
+                .step(save)
+                .step(Step::SnapshotExact { path: "/boot/grub2/dangling".into() })
+                .step(Step::run_undo(&["sh", "-c", &format!("echo changed > {d}/boot/grub2/grubenv; echo x > {d}/boot/grub2/dangling")], &["true"]));
+            let rec = e.apply(&plan).unwrap();
+            assert_eq!(root.read_string("/boot/efi/EFI/alma/grubenv").unwrap(), "changed\n");
+            e.rollback(&rec.id).unwrap();
+            assert_eq!(fs::read_link(root.p("/boot/grub2/grubenv")).unwrap(), Path::new("../efi/EFI/alma/grubenv"));
+            assert_eq!(root.read_string("/boot/efi/EFI/alma/grubenv").unwrap(), "kernelopts=ro quiet\n");
+            assert!(fs::read_link(root.p("/boot/grub2/dangling")).is_ok() && !root.exists("/boot/grub2/made"));
+        }
+        // a link in a circle, and (as root) one that another account put there
+        symlink("round", root.p("/boot/round")).unwrap();
+        let mut bad = vec!["/boot/round"];
+        if crate::util::euid() == 0 {
+            symlink("../efi/EFI/alma/grubenv", root.p("/boot/grub2/theirs")).unwrap();
+            std::os::unix::fs::lchown(root.p("/boot/grub2/theirs"), Some(4242), Some(4242)).unwrap();
+            bad.push("/boot/grub2/theirs");
+        }
+        for path in bad {
+            let plan = Plan::new("t", "t").step(Step::Snapshot { path: path.into() }).step(Step::run(&["touch", &format!("{d}/ran")]));
+            let err = e.apply(&plan).unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert!(!root.exists("/ran"));
+        }
         let _ = fs::remove_dir_all(&root.0);
     }
 
