@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::{is_enabled, unit_states, Check, Ctx, Finding, Status};
+use super::{is_enabled, sudoers, unit_states, Check, Ctx, Finding, Status};
 use crate::distro::Family;
 use crate::engine::{owned, Keep, Plan, Step};
 use crate::sys::packages;
@@ -416,7 +416,7 @@ pub(crate) fn sudoers_includes_dir(main: &str) -> bool {
 /// Options from the global `Defaults` lines sudo reads, in order (see [`super::sudoers`]).
 /// `Defaults:user` and the like don't count.
 pub(crate) fn sudo_defaults(ctx: &Ctx) -> Option<Vec<String>> {
-    super::sudoers::Sudoers::of(ctx).map(|s| s.options())
+    sudoers::Sudoers::of(ctx).map(|s| s.options())
 }
 
 /// sudo's version from the first line of `sudo -V` ("Sudo version 1.9.15p5" is 1.9.15).
@@ -430,10 +430,10 @@ fn sudo_version(ctx: &Ctx) -> Option<(u32, u32, u32)> {
 /// use_pty set explicitly passes, !use_pty fails. Unset is a warning from sudo 1.9.14 on,
 /// where it is on by default, and a failure before.
 pub fn sudo_pty_detect(ctx: &Ctx, _: &Check) -> Finding {
-    if !ctx.exists("/etc/sudoers") {
+    if !sudoers::installed(ctx) {
         return Finding::na("sudo is not installed");
     }
-    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read the sudoers file (needs root)") };
     if d.iter().any(|o| o == "!use_pty") {
         return Finding::fail("Defaults !use_pty turns the pseudo-terminal off");
     }
@@ -448,10 +448,10 @@ pub fn sudo_pty_detect(ctx: &Ctx, _: &Check) -> Finding {
 
 /// A logfile= option in a global Defaults line.
 pub fn sudo_log_detect(ctx: &Ctx, _: &Check) -> Finding {
-    if !ctx.exists("/etc/sudoers") {
+    if !sudoers::installed(ctx) {
         return Finding::na("sudo is not installed");
     }
-    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read the sudoers file (needs root)") };
     match d.iter().find_map(|o| o.strip_prefix("logfile=")) {
         Some(f) => Finding::pass(format!("sudo logs to {}", f.trim_matches('"'))),
         None => Finding::fail("no sudo log file: commands are only in the general system log"),
@@ -462,9 +462,10 @@ pub fn sudo_log_detect(ctx: &Ctx, _: &Check) -> Finding {
 /// before the change stays: one syntax error and sudo refuses to run at all. Mode 0440, as sudo
 /// expects.
 pub(crate) fn sudo_fix(ctx: &Ctx, line: &str) -> Result<Plan, String> {
-    let main = ctx.file("/etc/sudoers").ok_or("can't read /etc/sudoers")?;
+    let path = sudoers::main_file(ctx);
+    let main = ctx.file(path).ok_or_else(|| format!("can't read {path}"))?;
     if !sudoers_includes_dir(&main) {
-        return Err("/etc/sudoers doesn't read /etc/sudoers.d; add `@includedir /etc/sudoers.d` with visudo first".into());
+        return Err(format!("{path} doesn't read /etc/sudoers.d; add `@includedir /etc/sudoers.d` with visudo first"));
     }
     let mut lines: Vec<String> = ctx.file(SUDOERS_DROPIN).unwrap_or_default().lines().filter(|l| l.starts_with("Defaults")).map(str::to_string).collect();
     if !lines.iter().any(|l| l == line) {
@@ -1797,11 +1798,11 @@ pub fn preload_running_detect(ctx: &Ctx, _: &Check) -> Finding {
 
 /// sudo must not let callers pass loader variables to the commands it runs.
 pub fn sudo_env_detect(ctx: &Ctx, _: &Check) -> Finding {
-    if !ctx.exists("/etc/sudoers") {
+    if !sudoers::installed(ctx) {
         return Finding::na("sudo isn't installed");
     }
-    if ctx.file("/etc/sudoers").is_none() {
-        return Finding::error("can't read /etc/sudoers (needs root)");
+    if sudoers::Sudoers::of_both(ctx).is_none() {
+        return Finding::error("can't read the sudoers file (needs root)");
     }
     let hits = preload::sudo(&ctx.root);
     let refs: Vec<&Hit> = hits.iter().collect();

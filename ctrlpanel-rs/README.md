@@ -1725,8 +1725,8 @@ Details that matter:
 | `acct-umask` | Default umask 027 | medium | auto | 5.4.3.3 | UBTU-24-300030 | 5.4.3.3 | 5.4.3.3 | RHEL-09-412065 |  |
 | `acct-faillock` | Failed logins lock the account (pam_faillock) | high | auto, single | 5.3.2.2, 5.3.3.1.1-5.3.3.1.3 | UBTU-24-200610 |  |  | RHEL-09-411075, RHEL-09-411080, RHEL-09-411085, RHEL-09-411090 |  |
 | `acct-pwquality` | Password quality, history, no empty passwords | high | auto | 5.3.3.2.x, 5.3.3.3.x, 5.3.3.4.1 |  |  |  | RHEL-09-611010-RHEL-09-611130 |  |
-| `sudo-auth-required` | sudo always asks for a password | high | guidance | 5.2.4, 5.2.5 | UBTU-24-300020, UBTU-24-300021 | 5.2.4, 5.2.5 | 5.2.4, 5.2.5 | RHEL-09-611085 |  |
-| `sudo-timeout` | sudo asks again after 15 minutes | low | auto | 5.2.6 |  | 5.2.6 | 5.2.6 |  |  |
+| `sudo-auth-required` | sudo always asks for a password | high | guidance | 5.2.4, 5.2.5 | UBTU-24-300020, UBTU-24-300021 | 5.2.4, 5.2.5 | 5.2.4, 5.2.5 | RHEL-09-611085 | ATT&CK T1548.003; sudoers(5); sudo-rs reads /etc/sudoers-rs instead when it exists |
+| `sudo-timeout` | sudo asks again after 15 minutes | low | auto | 5.2.6 |  | 5.2.6 | 5.2.6 |  | ATT&CK T1548.003 |
 | `su-restricted` | su only for root (pam_wheel and an empty group) | medium | auto, single | 5.2.7 |  |  |  |  |  |
 | `acct-tmout` | Idle shells time out after 15 minutes | medium | auto, single | 5.4.3.2 | UBTU-24-200060 | 5.4.3.2 | 5.4.3.2 | RHEL-09-412035 |  |
 | `acct-system-shells` | System accounts can't log in | medium | auto, single | 5.4.2.7 |  | 5.4.2.7 | 5.4.2.7 | RHEL-09-411035 |  |

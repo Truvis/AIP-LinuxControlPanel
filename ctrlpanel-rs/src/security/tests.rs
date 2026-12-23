@@ -1134,6 +1134,61 @@ fn sudo_rules_wherever_sudo_reads_them() {
     }
 }
 
+/// sudo-rs (Ubuntu's sudo from 25.10 on) starts from /etc/sudoers-rs when there is one and doesn't
+/// read /etc/sudoers then: a rule planted there is found, whichever sudo is in use, and the
+/// settings are those of the file the sudo here reads.
+#[test]
+fn the_file_sudo_rs_reads() {
+    const RS: (&str, i32, &str) = ("sudo -V", 0, "sudo-rs 0.2.13-0ubuntu1.3\n");
+    const SUDO: (&str, i32, &str) = ("sudo -V", 0, "Sudo version 1.9.17p2\n");
+    let run = |tag: &str, files: &[(&str, &str)], sudo: (&str, i32, &str), id: &str| {
+        let root = tree(tag, files);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[sudo]);
+        let (f, plan) = (evaluate(&ctx, &check(id)), plan_fix(&ctx, &[&check(id)]));
+        let _ = std::fs::remove_dir_all(&root.0);
+        (f, plan)
+    };
+    let main = ("/etc/sudoers", "Defaults use_pty\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n");
+    let planted = ("/etc/sudoers-rs", "root ALL=(ALL:ALL) ALL\nu1 ALL=(ALL:ALL) NOPASSWD: ALL\n");
+    for (i, sudo) in [RS, SUDO].into_iter().enumerate() {
+        let (f, _) = run(&format!("rs-planted-{i}"), &[main, planted], sudo, "sudo-auth-required");
+        assert!(f.status == Status::Fail && f.items[0].starts_with("/etc/sudoers-rs:2:"), "{f:?}");
+        let (f, _) = run(&format!("rs-env-{i}"), &[main, ("/etc/sudoers-rs", "Defaults env_keep += \"LD_PRELOAD\"\n")], sudo, "sudo-ld-env");
+        assert_eq!(f.status, Status::Fail, "{f:?}");
+        assert_eq!(run(&format!("rs-none-{i}"), &[main], sudo, "sudo-auth-required").0.status, Status::Pass);
+    }
+    // the file alone, without /etc/sudoers
+    assert_eq!(run("rs-alone", &[planted], RS, "sudo-auth-required").0.status, Status::Fail);
+    // use_pty in the file sudo-rs doesn't read isn't set; nor would the fix's drop-in be read
+    assert_eq!(run("rs-pty-ws", &[main, planted], SUDO, "acct-sudo-pty").0.status, Status::Pass);
+    let (f, plan) = run("rs-pty", &[main, planted], RS, "acct-sudo-pty");
+    assert_eq!(f.status, Status::Fail, "{f:?}");
+    assert!(plan.unwrap_err().contains("/etc/sudoers-rs doesn't read /etc/sudoers.d"));
+}
+
+/// A sudo that never asks again for one user is found like one for everybody; the fix, which
+/// sets the default, says where to change it instead.
+#[test]
+fn sudo_timeouts_for_some() {
+    let root = tree("sudo-timeout", &[("/etc/sudoers", "x")]);
+    let run = |text: &str| {
+        root.write_atomic("/etc/sudoers", format!("{text}\n@includedir /etc/sudoers.d\n").as_bytes(), 0o440, None).unwrap();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        (evaluate(&ctx, &check("sudo-timeout")), plan_fix(&ctx, &[&check("sudo-timeout")]))
+    };
+    let (f, plan) = run("Defaults:nagios, bob timestamp_timeout=-1");
+    assert!(f.status == Status::Fail && f.items.iter().any(|i| i.starts_with("/etc/sudoers:1:")), "{f:?}");
+    assert!(plan.unwrap_err().contains("/etc/sudoers:1"), "the default wouldn't change nagios's");
+    let (f, plan) = run("Defaults timestamp_timeout=5\nDefaults:bob timestamp_timeout=60");
+    assert!(f.status == Status::Fail && plan.is_err(), "{f:?}");
+    for t in ["Defaults:bob timestamp_timeout=0", "Defaults timestamp_timeout=60\nDefaults timestamp_timeout=15", "Defaults:bob !lecture"] {
+        assert_eq!(run(t).0.status, Status::Pass, "{t}");
+    }
+    let (f, plan) = run("Defaults timestamp_timeout=60");
+    assert!(f.status == Status::Fail && plan.is_ok(), "{f:?}");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// A check that couldn't read what it judges is unknown: a pass becomes an error that names what
 /// was refused, what was found stays, and a rootkit check with nothing to look at never passes.
 #[test]

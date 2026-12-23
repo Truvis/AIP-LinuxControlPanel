@@ -13,7 +13,7 @@
 //! the same shape as the rest: a plan of reversible steps, previewed before it runs.
 
 use super::checks::{mount_opts, sudo_defaults, sudo_fix};
-use super::sudoers::{exempts, Sudoers};
+use super::sudoers::{self, exempts, Sudoers};
 use super::{group_name, is_enabled, unit_states, Check, Ctx, Finding, Status};
 use crate::distro::Family;
 use crate::engine::{owned, Plan, Step};
@@ -833,13 +833,13 @@ pub fn ssh_banner_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String>
 // ------------------------------------------------------------------------------- sudo and su
 
 /// No rule lets a user run sudo without a password: no NOPASSWD tag, no !authenticate, no group
-/// exempted (exempt_group), in any file sudo reads. Report only: automation accounts depend on
-/// these, so the person decides.
+/// exempted (exempt_group), in any file sudo or sudo-rs reads. Report only: automation accounts
+/// depend on these, so the person decides.
 pub fn sudo_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
-    if !ctx.exists("/etc/sudoers") {
+    if !sudoers::installed(ctx) {
         return Finding::na("sudo is not installed");
     }
-    let Some(s) = Sudoers::of(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    let Some(s) = Sudoers::of_both(ctx) else { return Finding::error("can't read the sudoers file (needs root)") };
     let mut hits = Vec::new();
     for l in &s.lines {
         let skips = match l.defaults() {
@@ -859,13 +859,25 @@ pub fn sudo_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
 }
 
-/// timestamp_timeout at most 15 minutes and not negative (a negative value never expires). sudo
-/// defaults to 15 (sudoers(5)).
+/// The Defaults lines that give some users, hosts, commands or targets a timestamp_timeout over
+/// 15 minutes, or one that never ends, as FILE:LINE: TEXT.
+fn long_timeouts_for_some(ctx: &Ctx) -> Vec<String> {
+    let long = |o: &String| o.strip_prefix("timestamp_timeout=").and_then(|v| v.trim_matches('"').parse::<f64>().ok()).is_some_and(|n| !(0.0..=15.0).contains(&n));
+    let lines = Sudoers::of(ctx).unwrap_or_default().lines;
+    lines.iter().filter(|l| l.defaults().is_some_and(|(global, o)| !global && o.iter().any(long))).map(|l| format!("{}: {}", l.place(), l.text)).collect()
+}
+
+/// timestamp_timeout at most 15 minutes and not negative (a negative value never expires), for
+/// everyone and for each user or command it is set for. sudo defaults to 15 (sudoers(5)).
 pub fn sudo_timeout_detect(ctx: &Ctx, _: &Check) -> Finding {
-    if !ctx.exists("/etc/sudoers") {
+    if !sudoers::installed(ctx) {
         return Finding::na("sudo is not installed");
     }
-    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read the sudoers file (needs root)") };
+    let some = long_timeouts_for_some(ctx);
+    if !some.is_empty() {
+        return Finding::fail("some users' or commands' sudo timestamp lasts longer than 15 minutes, or never ends").items(some);
+    }
     match d.iter().rev().find_map(|o| o.strip_prefix("timestamp_timeout=")) {
         None => Finding::pass("timestamp_timeout is not set: sudo's default of 15 minutes applies"),
         Some(v) => match v.trim_matches('"').parse::<f64>() {
@@ -877,8 +889,12 @@ pub fn sudo_timeout_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
 }
 
-/// Defaults timestamp_timeout=15.
+/// Defaults timestamp_timeout=15. It is for everyone: a longer one of someone's own still wins, so
+/// that has to be changed where it is.
 pub fn sudo_timeout_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    if let Some(l) = long_timeouts_for_some(ctx).first() {
+        return Err(format!("{l}: change it there (visudo)"));
+    }
     sudo_fix(ctx, "Defaults timestamp_timeout=15")
 }
 

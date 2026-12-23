@@ -19,6 +19,23 @@
 use super::Ctx;
 use crate::fsys::Root;
 
+/// The file sudo starts from.
+pub const MAIN: &str = "/etc/sudoers";
+/// The one sudo-rs (Ubuntu's sudo from 25.10 on) starts from instead when it exists
+/// (<https://github.com/trifectatechfoundation/sudo-rs/blob/main/README.md>): what
+/// /etc/sudoers says doesn't count then.
+pub const RS: &str = "/etc/sudoers-rs";
+
+/// The file the sudo installed here starts from ([`MAIN`] or [`RS`]).
+pub fn main_file(ctx: &Ctx) -> &'static str {
+    if ctx.exists(RS) && ctx.cmd(&["sudo", "-V"]).out.starts_with("sudo-rs") { RS } else { MAIN }
+}
+
+/// Whether there is a sudoers file of either sudo.
+pub fn installed(ctx: &Ctx) -> bool {
+    ctx.exists(MAIN) || ctx.exists(RS)
+}
+
 /// Files read at most, and levels of includes followed: sudo stops at 128 levels, and a file
 /// that includes itself must not keep the audit busy.
 const MAX_FILES: usize = 512;
@@ -90,30 +107,40 @@ impl Line {
 pub struct Sudoers {
     /// Every line that isn't blank, a comment or an include, in the order sudo reads them.
     pub lines: Vec<Line>,
-    /// The files read, /etc/sudoers first.
+    /// The files read, the one sudo starts from first.
     pub files: Vec<String>,
     /// Files an include names that couldn't be read: what they grant isn't known.
     pub unread: Vec<String>,
 }
 
 impl Sudoers {
-    /// Read /etc/sudoers and all it includes; None when it can't be read (no sudo, or not root).
-    /// `file` reads a file, `list` names a directory's entries.
-    pub fn read(file: &dyn Fn(&str) -> Option<String>, list: &dyn Fn(&str) -> Vec<String>) -> Option<Sudoers> {
+    /// Read the files `mains` that are there and all they include; None when none of them can be
+    /// read (no sudo, or not root). `file` reads a file, `list` names a directory's entries.
+    pub fn read(mains: &[&str], file: &dyn Fn(&str) -> Option<String>, list: &dyn Fn(&str) -> Vec<String>) -> Option<Sudoers> {
         let mut s = Sudoers::default();
-        let text = file("/etc/sudoers")?;
-        s.walk("/etc/sudoers", &text, 0, file, list);
-        Some(s)
+        for m in mains {
+            if let Some(text) = file(m) {
+                s.walk(m, &text, 0, file, list);
+            }
+        }
+        (!s.files.is_empty()).then_some(s)
     }
 
-    /// As the fixes planned so far would leave it.
+    /// What the sudo here goes by, as the fixes planned so far would leave it.
     pub fn of(ctx: &Ctx) -> Option<Sudoers> {
-        Sudoers::read(&|p| ctx.file(p), &|d| ctx.list(d))
+        Sudoers::read(&[main_file(ctx)], &|p| ctx.file(p), &|d| ctx.list(d))
     }
 
-    /// From the files under `root`.
+    /// What sudo and sudo-rs read, whichever is in use: both may be installed (`sudo-rs` is a
+    /// command of its own on Debian), and a rule in the file of the one that isn't yet is as
+    /// much a way in.
+    pub fn of_both(ctx: &Ctx) -> Option<Sudoers> {
+        Sudoers::read(&[MAIN, RS], &|p| ctx.file(p), &|d| ctx.list(d))
+    }
+
+    /// The same from the files under `root`.
     pub fn of_root(root: &Root) -> Option<Sudoers> {
-        Sudoers::read(&|p| root.read_string(p), &|d| root.list(d))
+        Sudoers::read(&[MAIN, RS], &|p| root.read_string(p), &|d| root.list(d))
     }
 
     /// One file's lines, and those of the files it includes where it includes them.
@@ -287,7 +314,7 @@ mod tests {
             v.sort();
             v
         };
-        Sudoers::read(&|p| m.get(p).cloned(), &list)
+        Sudoers::read(&[MAIN], &|p| m.get(p).cloned(), &list)
     }
 
     /// The lines' texts.

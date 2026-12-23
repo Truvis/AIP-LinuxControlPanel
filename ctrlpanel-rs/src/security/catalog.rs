@@ -565,11 +565,11 @@ pub fn all() -> Vec<Check> {
         Check::new("sudo-auth-required", "sudo always asks for a password", C::Accounts, High,
             Custom { detect: crate::security::pro::sudo_auth_detect, fix: None },
             "A NOPASSWD rule makes the account's session as good as root: malware running as that user escalates with no prompt.")
-            .refs(r("sudo_require_authentication (CIS Ubuntu, Debian), sudo_remove_nopasswd (CIS RHEL 9), sudo_remove_no_authenticate", "5.2.4, 5.2.5", "UBTU-24-300020, UBTU-24-300021", "5.2.4, 5.2.5", "5.2.4, 5.2.5", "RHEL-09-611085")),
+            .refs(r("sudo_require_authentication (CIS Ubuntu, Debian), sudo_remove_nopasswd (CIS RHEL 9), sudo_remove_no_authenticate", "5.2.4, 5.2.5", "UBTU-24-300020, UBTU-24-300021", "5.2.4, 5.2.5", "5.2.4, 5.2.5", "RHEL-09-611085").also("ATT&CK T1548.003; sudoers(5); sudo-rs reads /etc/sudoers-rs instead when it exists")),
         Check::new("sudo-timeout", "sudo asks again after 15 minutes", C::Accounts, Low,
             Custom { detect: crate::security::pro::sudo_timeout_detect, fix: Some(crate::security::pro::sudo_timeout_fix) },
             "A long or endless sudo timestamp lets anything that reaches the terminal later run commands as root without a password.")
-            .refs(r("sudo_require_reauthentication", "5.2.6", "", "5.2.6", "5.2.6", "")),
+            .refs(r("sudo_require_reauthentication", "5.2.6", "", "5.2.6", "5.2.6", "").also("ATT&CK T1548.003")),
         Check::new("su-restricted", "su only for root (pam_wheel and an empty group)", C::Accounts, Medium,
             Custom { detect: crate::security::pro::su_detect, fix: Some(crate::security::pro::su_fix) },
             "su with someone else's password leaves no record of who did what; limited to an empty group, people use sudo, which logs each command.")
