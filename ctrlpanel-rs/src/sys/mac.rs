@@ -80,7 +80,7 @@ fn has_port(list: &str, port: &str) -> bool {
 
 /// The plan that labels `port` (N or N-M) for `proto` with port type `ty`: `-a` for a port the
 /// policy doesn't label, `-m` for one it labels otherwise; either is undone by `-d`, which puts
-/// the policy's label back. Removing (`add` false) a local label is undone by adding it again.
+/// the policy's label back, but a port with a local label already gets that one back. Removing (`add` false) a local label is undone by adding it again.
 pub fn port_plan(labels: &[PortLabel], ty: &str, proto: &str, port: &str, add: bool) -> Result<Plan, String> {
     let ty = ty.trim();
     let port = port.trim();
@@ -103,11 +103,15 @@ pub fn port_plan(labels: &[PortLabel], ty: &str, proto: &str, port: &str, add: b
     if labels.iter().any(|l| l.ty == ty && l.proto == proto && has_port(&l.ports, port)) {
         return Err(format!("{proto} {port} is {ty} already"));
     }
-    let other = labels.iter().find(|l| l.proto == proto && has_port(&l.ports, port)).map(|l| l.ty.clone());
+    let other = labels.iter().find(|l| l.proto == proto && has_port(&l.ports, port));
+    let local = labels.iter().find(|l| l.proto == proto && has_port(&l.local, port));
     let flag = if other.is_some() { "-m" } else { "-a" };
-    let mut p = Plan::new(format!("Label {proto} port {port} as {ty}"), "security").step(Step::run_undo(&["semanage", "port", flag, "-t", ty, "-p", proto, port], &["semanage", "port", "-d", "-t", ty, "-p", proto, port]));
-    if let Some(o) = other {
-        p.notes.push(format!("the policy labels it {o} now: services confined to {o} lose it"));
+    let (back, was) = local.map_or(("-d", ty), |l| ("-m", l.ty.as_str()));
+    let mut p = Plan::new(format!("Label {proto} port {port} as {ty}"), "security").step(Step::run_undo(&["semanage", "port", flag, "-t", ty, "-p", proto, port], &["semanage", "port", back, "-t", was, "-p", proto, port]));
+    if let Some(l) = local {
+        p.notes.push(format!("it has the local label {0} now: services confined to {0} lose it, and a rollback gives it back", l.ty));
+    } else if let Some(o) = other {
+        p.notes.push(format!("the policy labels it {0} now: services confined to {0} lose it", o.ty));
     }
     p.notes.push("services confined to the type can bind the port once it is labelled (a service on a non-standard port needs this, e.g. sshd on 2222 needs ssh_port_t)".into());
     Ok(p)
@@ -932,6 +936,10 @@ mod tests {
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage port -a -t http_port_t -p tcp 8888" && u.join(" ") == "semanage port -d -t http_port_t -p tcp 8888"));
         let m = port_plan(&l, "http_port_t", "tcp", "3128", true).unwrap();
         assert!(matches!(&m.steps[0], Step::Run { argv, .. } if argv[2] == "-m") && m.notes[0].contains("http_cache_port_t"));
+        // 2222 has a label of the administrator's: -d would leave it with none, and sshd off its port
+        let p = port_plan(&l, "http_port_t", "tcp", "2222", true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage port -m -t http_port_t -p tcp 2222" && u.join(" ") == "semanage port -m -t ssh_port_t -p tcp 2222"), "{:?}", p.steps[0]);
+        assert!(p.notes[0].contains("local label ssh_port_t"), "{:?}", p.notes);
         assert!(port_plan(&l, "http_port_t", "tcp", "80", true).unwrap_err().contains("already"));
         assert!(port_plan(&l, "ssh_port_t", "tcp", "2222", false).is_ok());
         assert!(port_plan(&l, "ssh_port_t", "tcp", "22", false).unwrap_err().contains("isn't a local label"));
