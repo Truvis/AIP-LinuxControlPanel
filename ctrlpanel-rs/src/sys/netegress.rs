@@ -205,7 +205,7 @@ pub fn identify(proc: &Path, pid: u32) -> Option<Who> {
             }
         }
     }
-    let cg = std::fs::read_to_string(d.join("cgroup")).unwrap_or_default();
+    let cg = crate::sys::proc::text(d.join("cgroup")).unwrap_or_default();
     let unit = cg
         .lines()
         .filter_map(|l| l.rsplit_once(':').map(|x| x.1))

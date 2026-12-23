@@ -620,7 +620,7 @@ impl Drop for Signals {
 /// It is field 22 (starttime) of /proc/PID/stat, see proc_pid_stat(5). A PID is reused once
 /// its process is gone, so a PID together with its start time is what identifies a process.
 fn process_start(pid: u64) -> Option<u64> {
-    fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| s.6)
+    crate::sys::proc::stat(pid).map(|s| s.6)
 }
 
 /// Applies, records and rolls back plans against a [`Root`].
@@ -1099,7 +1099,7 @@ impl Engine {
                 // The PID may have been reused since the plan was made: signal it only while it still has
                 // the start time seen then.
                 if *start != 0 {
-                    let now = fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| s.6);
+                    let now = crate::sys::proc::stat(pid).map(|s| s.6);
                     if now != Some(*start) {
                         return Err(format!("process {pid} has exited; the signal was not sent"));
                     }

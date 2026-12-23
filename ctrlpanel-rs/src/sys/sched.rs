@@ -89,7 +89,7 @@ pub fn parse_nofile(limits: &str) -> String {
 
 /// Read a process's settings, or why not (it ended, or isn't readable).
 pub fn read(pid: i32) -> Result<Sched, String> {
-    let rd = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).map_err(|e| format!("process {pid}: {e}"));
+    let rd = |f: &str| crate::sys::proc::text(format!("/proc/{pid}/{f}")).map_err(|e| format!("process {pid}: {e}"));
     let stat = rd("stat")?;
     let f = stat_fields(&stat);
     // field N is f[N - 3]

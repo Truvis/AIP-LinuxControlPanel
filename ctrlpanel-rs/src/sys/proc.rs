@@ -7,7 +7,10 @@
 //! internals (namespaces, cgroup, capabilities, seccomp, open files, sockets).
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs;
+use std::io;
+use std::path::Path;
 
 use crate::util::{read, read_trim, sanitize};
 
@@ -201,6 +204,14 @@ pub fn user_names() -> HashMap<u32, String> {
         .collect()
 }
 
+/// A process's file under /proc as text (stat, status, comm, cgroup...). A process names itself,
+/// with any bytes it likes (prctl(2) PR_SET_NAME), and the kernel cuts a name at 15 bytes, inside
+/// a letter too: read strictly as UTF-8 (`read_to_string`), such a process would be missing from
+/// every list. The bytes that aren't UTF-8 become U+FFFD.
+pub fn text(path: impl AsRef<Path>) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+}
+
 /// The pids of every process: the /proc entries whose names are numbers.
 pub fn pids() -> Vec<i32> {
     fs::read_dir("/proc")
@@ -228,6 +239,11 @@ pub fn parse_stat(text: &str) -> Option<StatFields> {
     Some((comm, state, ppid, ticks, nice, num(17), num(19), num(21))) // threads, starttime, rss pages
 }
 
+/// [`parse_stat`] for a process now; None once it is gone.
+pub fn stat(pid: impl Display) -> Option<StatFields> {
+    parse_stat(&text(format!("/proc/{pid}/stat")).ok()?)
+}
+
 /// A snapshot of every process that can be read now; one that exits during the scan is
 /// skipped.
 pub fn processes(names: &HashMap<u32, String>) -> Vec<Proc> {
@@ -237,9 +253,8 @@ pub fn processes(names: &HashMap<u32, String>) -> Vec<Proc> {
     let mut v: Vec<Proc> = pids()
         .into_iter()
         .filter_map(|pid| {
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let (comm, state, _ppid, ticks, _nice, threads, start, rss) = parse_stat(&stat)?;
-            let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let (comm, state, _ppid, ticks, _nice, threads, start, rss) = stat(pid)?;
+            let status = text(format!("/proc/{pid}/status")).unwrap_or_default();
             // The real uid: the first of the four numbers on the Uid: line (proc_pid_status(5)).
             let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
             // The arguments, separated by NUL bytes; empty for a kernel thread.
@@ -333,7 +348,7 @@ fn link(path: &str) -> String {
 /// `socket_descriptions`). For other users' processes most of this needs root.
 pub fn detail(pid: i32, sockets: &HashMap<u64, String>) -> Detail {
     let base = format!("/proc/{pid}");
-    let Ok(status) = fs::read_to_string(format!("{base}/status")) else {
+    let Ok(status) = text(format!("{base}/status")) else {
         return Detail { error: Some("process has exited".into()), ..Default::default() };
     };
     let kv: Vec<(String, String)> = status
@@ -399,7 +414,7 @@ pub fn detail(pid: i32, sockets: &HashMap<u64, String>) -> Detail {
         cmdline: fs::read(format!("{base}/cmdline"))
             .map(|b| b.split(|c| *c == 0).filter(|s| !s.is_empty()).map(|s| sanitize(&String::from_utf8_lossy(s))).collect())
             .unwrap_or_default(),
-        cgroup: sanitize(read(&format!("{base}/cgroup")).lines().last().unwrap_or("")),
+        cgroup: sanitize(text(format!("{base}/cgroup")).unwrap_or_default().lines().last().unwrap_or("")),
         namespaces,
         caps_full: caps.len() >= 40,
         caps_eff: caps,
@@ -521,7 +536,7 @@ pub fn socket_owners() -> HashMap<u64, String> {
     let mut map = HashMap::new();
     for pid in pids() {
         let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-        let comm = read_trim(&format!("/proc/{pid}/comm"));
+        let comm = text(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
         for e in rd.flatten() {
             if let Ok(t) = fs::read_link(e.path())
                 && let Some(inode) = t.to_str().and_then(|s| s.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok())
@@ -568,6 +583,56 @@ pub fn unix_sockets(text: &str) -> HashMap<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell that has named itself `name` (printf's escapes) and waits: any program can (prctl(2)
+    /// PR_SET_NAME), with any bytes. Killed when dropped.
+    struct Named(std::process::Child);
+    impl Named {
+        fn new(name: &str) -> Named {
+            use std::io::Read;
+            let mut c = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf '{name}' > /proc/$$/comm; echo; read x")])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // the newline comes once it has its name
+            c.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+            Named(c)
+        }
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+    }
+    impl Drop for Named {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A process whose name isn't UTF-8 (one it chose, or a long one the kernel cut inside a
+    /// letter) is listed, shown and signalled like any other: it was in none of them.
+    #[test]
+    fn a_name_that_is_not_utf8_hides_nothing() {
+        let c = Named::new("mal\\377");
+        let pid = c.pid();
+        let all = processes(&HashMap::new());
+        let p = all.iter().find(|p| p.pid == pid).expect("in the process list");
+        assert_eq!(p.comm, "mal\u{FFFD}");
+        let d = detail(pid, &HashMap::new());
+        assert!(d.error.is_none() && d.status.iter().any(|(k, v)| k == "Name" && v == "mal\u{FFFD}"), "{:?} {:?}", d.error, d.status);
+        let s = crate::sys::proctree::sample(&[pid].into_iter().collect());
+        assert_eq!(s.first().map(|s| (s.comm.as_str(), s.start)), Some(("mal\u{FFFD}", p.start_ticks)), "in the tree");
+        assert!(crate::sys::proctree::raw(pid).iter().all(|(_, l)| !l.iter().any(|x| x.starts_with("can't read"))));
+        assert!(crate::sys::sched::read(pid).is_ok(), "its priority");
+        // and a signal reaches it: the check that the PID is still that process reads the same file
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-named-{}", std::process::id())));
+        let eng = crate::engine::Engine { root: root.clone(), dry_run: false };
+        let r = eng.apply(&signal_plan(pid, &p.comm, p.start_ticks, libc::SIGTERM, "SIGTERM").unwrap());
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert!(r.is_ok(), "{r:?}");
+    }
 
     /// A command name with spaces and parentheses doesn't shift the numbered fields.
     #[test]

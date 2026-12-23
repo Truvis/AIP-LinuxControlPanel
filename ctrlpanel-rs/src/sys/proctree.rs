@@ -54,9 +54,8 @@ pub fn sample_opts(pids: &BTreeSet<i32>, fds: bool) -> Vec<Sample> {
     let page = crate::sys::proc::page_size();
     pids.iter()
         .filter_map(|&pid| {
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let (comm, state, ppid, ticks, _nice, threads, start, rss) = crate::sys::proc::parse_stat(&stat)?;
-            let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let (comm, state, ppid, ticks, _nice, threads, start, rss) = crate::sys::proc::stat(pid)?;
+            let status = crate::sys::proc::text(format!("/proc/{pid}/status")).unwrap_or_default();
             let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
             let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
             let cmd = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>().join(" ");
@@ -220,7 +219,7 @@ pub fn net_by_pid() -> HashMap<i32, NetUse> {
 /// (stat), wchan, the memory map summarised (regions, and the files mapped), the environment's
 /// names. Files it can't read say why.
 pub fn raw(pid: i32) -> Vec<(String, Vec<String>)> {
-    let read = |f: &str| fs::read_to_string(format!("/proc/{pid}/{f}")).map_err(|e| e.to_string());
+    let read = |f: &str| crate::sys::proc::text(format!("/proc/{pid}/{f}")).map_err(|e| e.to_string());
     let lines = |r: Result<String, String>| match r {
         Ok(t) => t.lines().map(sanitize).collect(),
         Err(e) => vec![format!("can't read: {e}")],

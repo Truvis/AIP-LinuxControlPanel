@@ -99,12 +99,12 @@ pub fn needs(fam: crate::distro::Family) -> Needs {
     let mut by_unit: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { continue };
+        let Ok(maps) = crate::sys::proc::text(format!("/proc/{pid}/maps")) else { continue };
         let files = deleted_maps(&maps);
         if files.is_empty() {
             continue;
         }
-        match unit_of(&std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default()) {
+        match unit_of(&crate::sys::proc::text(format!("/proc/{pid}/cgroup")).unwrap_or_default()) {
             Some(u) => {
                 let v = by_unit.entry(u).or_default();
                 v.extend(files);

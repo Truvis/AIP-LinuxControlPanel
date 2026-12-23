@@ -871,7 +871,7 @@ pub fn wait_for_apt(limit: std::time::Duration) -> Result<(), String> {
             if pid == std::process::id() {
                 return None;
             }
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+            let comm = crate::sys::proc::text(format!("/proc/{pid}/comm")).ok()?;
             let comm = comm.trim();
             matches!(comm, "apt" | "apt-get" | "aptitude" | "dpkg" | "unattended-upgr" | "apt.systemd.dai").then(|| format!("{comm} (pid {pid})"))
         })
