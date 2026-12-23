@@ -186,7 +186,7 @@ pub fn estimate(t: &Task, f: Family) -> Estimate {
     }
 }
 
-/// The package cache: apt's .deb files, dnf's cache, or what paccache would remove (its dry
+/// The package cache: apt's .deb files, dnf's .rpm files, or what paccache would remove (its dry
 /// run prints the space it would save).
 fn est_pkg_cache(f: Family) -> Estimate {
     match f {
@@ -199,8 +199,8 @@ fn est_pkg_cache(f: Family) -> Estimate {
             if debs.is_empty() { Estimate::nothing("no cached .deb files") } else { Estimate::some(Some(bytes), format!("{} cached .deb files (apt-get clean)", debs.len()), vec![]) }
         }
         Family::Rhel => {
-            let bytes = dir_size("/var/cache/dnf");
-            if bytes < 1024 * 1024 { Estimate::nothing("dnf cache is nearly empty") } else { Estimate::some(None, format!("dnf cache uses {} (dnf clean packages removes the package files)", fmt_bytes(bytes)), vec![]) }
+            let (n, bytes) = cached_rpms(&Root::default());
+            if n == 0 { Estimate::nothing("no cached package files") } else { Estimate::some(Some(bytes), format!("{n} cached package files (dnf clean packages)"), vec![]) }
         }
         Family::Arch => {
             let bytes = dir_size("/var/cache/pacman/pkg");
@@ -219,6 +219,19 @@ fn est_pkg_cache(f: Family) -> Estimate {
         }
         Family::Other => Estimate::unavailable("unsupported family"),
     }
+}
+
+/// The package files dnf keeps, how many and their size: dnf 4 in /var/cache/dnf, dnf5 in
+/// /var/cache/libdnf5 (dnf5.conf(5), system_cachedir), each repository's in its packages folder. The
+/// metadata beside them stays: `dnf clean packages` doesn't remove it.
+fn cached_rpms(root: &Root) -> (usize, u64) {
+    let mut files = Vec::new();
+    let mut budget = 200_000;
+    for d in ["/var/cache/dnf", "/var/cache/libdnf5"] {
+        files_in(&root.p(d).to_string_lossy(), 2, &mut files, &mut budget);
+    }
+    files.retain(|p| p.extension().is_some_and(|e| e == "rpm"));
+    (files.len(), files.iter().map(|p| size_on_disk(p)).sum())
 }
 
 /// What `apt-get autoremove` would remove, from its simulation's `Remv PACKAGE` lines.
@@ -606,17 +619,40 @@ fn container_tool() -> Option<&'static str> {
     ["docker", "podman"].into_iter().find(|t| which(t) && run(&[t, "info"]).ok())
 }
 
-/// What `system prune` would reclaim, from `system df`; volumes don't count, prune keeps them.
+/// What `system prune` would reclaim; volumes don't count, prune keeps them.
 fn est_containers() -> Estimate {
     let Some(tool) = container_tool() else { return Estimate::unavailable("no running docker or podman") };
     let o = run(&[tool, "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"]);
     if !o.ok() {
         return Estimate::unavailable(o.reason());
     }
+    // Docker's -v says what each image holds alone; Podman takes no --format with -v, and gives the
+    // images' whole sizes, layers they share with others included
+    let alone = run(&[tool, "system", "df", "-v", "--format", "{{json .Images}}"]);
+    let dangling = dangling_bytes(&alone.out).unwrap_or_else(|| run(&[tool, "images", "-f", "dangling=true", "--format", "{{.Size}}"]).out.lines().filter_map(parse_size).sum());
+    containers_estimate(tool, &o.out, dangling)
+}
+
+/// What the dangling images (no name, no container) hold that no other image does, from the images
+/// of `docker system df -v` as JSON; None when it isn't that.
+fn dangling_bytes(json: &str) -> Option<u64> {
+    let v: Vec<serde_json::Value> = serde_json::from_str(json.trim()).ok()?;
+    let is = |i: &serde_json::Value, k: &str, x: &str| i.get(k).and_then(|s| s.as_str()) == Some(x);
+    Some(v.iter().filter(|i| is(i, "Repository", "<none>") && is(i, "Containers", "0")).filter_map(|i| parse_size(i.get("UniqueSize")?.as_str()?)).sum())
+}
+
+/// The estimate from `system df`'s rows (type, reclaimable) and the size of the dangling images: df
+/// calls every image without a container reclaimable, but prune keeps the ones with a name.
+fn containers_estimate(tool: &str, df: &str, dangling: u64) -> Estimate {
     let mut items = Vec::new();
     let mut total = 0u64;
-    for l in o.out.lines() {
+    for l in df.lines() {
         if let Some((ty, rec)) = l.split_once('\t') {
+            if ty.eq_ignore_ascii_case("images") {
+                total += dangling;
+                items.push(format!("Images: {} in dangling ones (of {} in images no container uses; those with a name are kept)", fmt_bytes(dangling), sanitize(rec)));
+                continue;
+            }
             let b = parse_size(rec).unwrap_or(0);
             // volumes aren't pruned without --volumes
             if !ty.eq_ignore_ascii_case("local volumes") && !ty.eq_ignore_ascii_case("volumes") {
@@ -903,6 +939,31 @@ mod tests {
         let e = list_estimate((Vec::new(), 2), "crash dump");
         assert!(!e.ready && e.detail.contains("left alone"), "{}", e.detail);
         let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// The package files of dnf 4 and dnf5 (/var/cache/libdnf5, dnf5.conf(5) cachedir), not the
+    /// metadata beside them, which `dnf clean packages` leaves.
+    #[test]
+    fn dnf_package_caches() {
+        let root = tree("dnf", &[("/var/cache/dnf/baseos-1f2e/packages/a.rpm", "x"), ("/var/cache/dnf/baseos-1f2e/repodata/repomd.xml", "x"), ("/var/cache/libdnf5/fedora-9c1a/packages/b.rpm", "x"), ("/var/cache/libdnf5/updates-77aa/packages/c.rpm", "x"), ("/var/cache/libdnf5/fedora-9c1a/solv/fedora.solv", "x")]);
+        let (n, bytes) = cached_rpms(&root);
+        assert_eq!(n, 3);
+        assert!(bytes >= 3 * 512, "{bytes}");
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// `system df` counts every image without a container as reclaimable, `system prune` removes the
+    /// dangling ones only: what those hold alone is what is freed (Docker 29's -v output, shortened).
+    #[test]
+    fn prune_frees_dangling_images_only() {
+        let json = r#"[{"Containers":"0","ID":"sha256:981f","Repository":"nginx","SharedSize":"275.9MB","Size":"731MB","Tag":"latest","UniqueSize":"454.7MB"},{"Containers":"0","ID":"sha256:7190","Repository":"<none>","SharedSize":"283.1MB","Size":"287MB","Tag":"<none>","UniqueSize":"4.024MB"},{"Containers":"1","ID":"sha256:fddf","Repository":"<none>","SharedSize":"0B","Size":"182MB","Tag":"<none>","UniqueSize":"182MB"}]"#;
+        assert_eq!(dangling_bytes(json), Some(4_024_000));
+        assert_eq!(dangling_bytes("Images space usage:\n"), None);
+        let df = "Images\t3.126GB (34%)\nContainers\t1.5kB (0%)\nLocal Volumes\t2GB\nBuild Cache\t0B\n";
+        let e = containers_estimate("docker", df, 4_024_000);
+        assert_eq!(e.bytes, Some(4_025_500));
+        assert!(e.items.iter().any(|i| i.starts_with("Images: ") && i.contains("dangling")), "{:?}", e.items);
+        assert!(!containers_estimate("docker", "Images\t3.126GB (34%)\nContainers\t0B\nBuild Cache\t0B\n", 0).ready, "tagged images are kept: nothing to free");
     }
 
     /// Ages from tmpfiles.d lines; the last rule for a path wins, and - means no age.
