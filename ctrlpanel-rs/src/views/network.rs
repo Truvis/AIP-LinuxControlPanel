@@ -602,7 +602,6 @@ impl View for Network {
     fn poll(&mut self, _sh: &Shared) {
         self.diag.poll();
         self.mon.poll();
-        self.cap.poll();
         if let Some(t) = &mut self.ptree {
             t.poll();
         }
@@ -640,7 +639,7 @@ impl View for Network {
     fn tick(&mut self, sh: &Shared) {
         self.ticks += 1;
         if self.sub >= CAP {
-            self.cap.poll();
+            // takes in its packets as it draws
         } else if self.sub >= MON {
             self.mon.tick(sh);
         } else if self.sub >= DIAG {

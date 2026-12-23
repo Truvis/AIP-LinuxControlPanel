@@ -224,8 +224,9 @@ impl Cap {
         Ok(if capturing { Act::info("the capture is stopped, to read the file") } else { Act::None })
     }
 
-    /// Take in what the capture added.
-    pub fn poll(&mut self) {
+    /// Take in what the capture added. Asked as the tab is drawn, not on every pass of the panel's
+    /// loop: rebuilding thousands of rows a dozen times a second cost as much with the tab hidden.
+    fn poll(&mut self) {
         let seq = self.sess.lock().map(|s| s.seq).unwrap_or(0);
         if seq != self.seen {
             self.seen = seq;
@@ -292,6 +293,7 @@ impl Cap {
     }
 
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
+        self.poll();
         let (running, n, end, note, dropped, untracked) = match self.sess.lock() {
             Ok(s) => (s.running, s.n, s.end.clone(), s.note.clone(), s.dropped, s.stats.untracked),
             Err(_) => return,
