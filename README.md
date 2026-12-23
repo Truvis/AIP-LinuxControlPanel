@@ -6,14 +6,14 @@
 place and runs every change through a single engine that previews it, validates it, records it
 and can roll it back.
 
-![The Security section: 174 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
+![The Security section: 191 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
 
 | At a glance | |
 |---|---|
-| **Version** | 0.6.0 |
+| **Version** | 0.6.1 |
 | **Language** | Rust 2024 edition, Rust 1.88 or newer, [ratatui](https://ratatui.rs) on a patched crossterm |
 | **Runs on** | Linux with systemd, tested on every release it supports: Debian 12 and 13; Ubuntu 22.04, 24.04 and 26.04; AlmaLinux 8, 9 and 10; Rocky 8; CentOS Stream 9 and 10; Fedora 41 and 44; Amazon Linux 2023; Arch. The command line also runs in containers without systemd (19 images, CentOS 7 and Debian 11 among them); on the end-of-life CentOS 7 and Stream 8 the repository catalog points the dead mirrors at vault.centos.org |
-| **Footprint** | one binary of about 3 MB; no daemon, no agent, no listening port |
+| **Footprint** | one binary of about 17 MB; no daemon, no agent, no listening port (unless you turn on the network monitor, a systemd timer that takes one sample a minute, or its Prometheus endpoint, a systemd socket on 127.0.0.1 unless told otherwise) |
 | **Privilege model** | read-only without root; changes need `sudo` |
 | **License** | MIT |
 
@@ -263,10 +263,10 @@ toggles, the hint bar's keys and every dialog button.
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space; Disk health: each drive's SMART data (its own verdict, temperature, bad sectors, wear, self-tests, every attribute and log); Shares: what is served over NFS and SMB and what is mounted from other machines | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it); start or abort a drive's self-test, turn SMART on, load drivetemp for live SATA temperatures; the same from the shell with `ctrlpanel disk`, `smart`, `pv`, `vg`, `lv` |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, key pairs (each account's private keys: fingerprint, passphrase or not, permissions, where they log in here; the host keys), recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; make a key pair (ssh-keygen asks for the passphrase, so the panel never sees it), import one by paste, copy the public key, export a copy of the private key, set its passphrase, delete it; unban an address; edit or add a limits or profile.d file |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key, a catalog of each distribution's own and common third-party repositories (CentOS Stream and CentOS 7 too, with EPEL) | refresh, upgrade (the metadata refreshed and what it will do shown first: held, phased and kept-back packages named), security-only upgrade, full upgrade (dist-upgrade, distro-sync: removals listed first), fix an interrupted install, install, remove, hold a package at its version, turn a repository on or off, add or remove a catalog entry with its pinned key, point an end-of-life CentOS at the vault |
-| 0 | Security | 174 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; AppArmor and SELinux under Controls: an overview of the one in force in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, with its state, and under it a sub-section each for auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
+| 0 | Security | 191 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; AppArmor and SELinux under Controls: an overview of the one in force in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, with its state, and under it a sub-section each for auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices); for each module, what uses it (a reference, a module that needs it, a device it drives, a mounted file system) and an Idle group of modules nothing uses | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
-| + | Tuning | 84 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
+| + | Tuning | 82 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | ! | Troubleshoot | what is wrong right now, worst first (errors, then saturation, then utilization), each with why it matters and where to look next; the USE grid from 3 s of sampling; History: what sysstat (sar) recorded, day by day (CPU, memory, load, the busiest disk, the network, charted over the day and listed, with the times the machine started) | go to the view that narrows a finding down; step through the days; turn recording on or off, set how often it samples and how many days it keeps |
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 22 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`); Activity: what each app is doing, from its own interfaces (requests and status codes, queries and sessions, servers, the mail queue, cache hits), what that means against its limits with whose threshold each is, its CPU, memory, I/O and connections | edit a file (checked, reloaded, undone on failure), toggle sites and modules; stop a query, end a session, drain a server, hold or delete a message, lift a ban; turn on a status page as one checked, reversible change |
@@ -639,7 +639,7 @@ The changes that can cut off your own session get extra guards:
 
 ### The hardening audit
 
-The audit comes first; fixing is a separate, explicit step. Each of the 174 checks reports PASS,
+The audit comes first; fixing is a separate, explicit step. Each of the 191 checks reports PASS,
 FAIL, WARN (correct now but not pinned for the next boot, or the reverse), INFO, N/A (with the
 reason) or ERROR (couldn't tell, usually needs root). The score weights high, medium and low
 severity 3:2:1, and a warning counts half.
@@ -810,7 +810,7 @@ account.
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/17e-kernel-sysctl.png" alt="sysctl"><br><b>Kernel, sysctl.</b> Now, the default, at boot, who set it, and what it does.</td>
 <td><img src="ctrlpanel-rs/screenshots/24-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> 15 tasks, each measured before anything runs.</td>
-<td><img src="ctrlpanel-rs/screenshots/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit: 174 checks.</td>
+<td><img src="ctrlpanel-rs/screenshots/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit: 191 checks.</td>
 </tr>
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/15d-users-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
@@ -1068,14 +1068,17 @@ than about version 240, some views have less detail.
 
 ### Tests
 
-- `cargo test`: 567 unit tests (565 run by default; `sys::modules::real_tree` needs
-  `CTRLPANEL_KROOT` pointing at a real module tree, and `sys::repocat::tests::vendor_urls` lists
-  the vendors' URLs for `repo_urls.py`). Whole plans run inside a temporary root directory with
+- `cargo test`: the unit tests (three run only when asked: `sys::modules::real_tree` needs
+  `CTRLPANEL_KROOT` pointing at a real module tree, `sys::mmdb`'s `conformance_files` needs GeoIP
+  test files, and `sys::repocat::tests::vendor_urls` lists the vendors' URLs for `repo_urls.py`).
+  Whole plans run inside a temporary root directory with
   scripted command output, so apply and rollback are tested without touching the build machine.
-  Verified on this commit with Rust 1.97: 523 passed, 0 failed, 2 ignored.
+  The [test workflow](.github/workflows/test.yml) runs them on every pull request and every commit
+  to `main`.
 - `src/fuzz_tests.rs`: randomized parser, reader and plan tests.
 - `src/doc_tests.rs`: the man page, completions, `OPTIONS.md` and package versions checked
-  against `--help` and `Cargo.toml`.
+  against `--help` and `Cargo.toml`, and the panel's sections and the counts in the READMEs
+  against the code.
 - [`tests/e2e/`](ctrlpanel-rs/tests/e2e/): real changes on real systems, each checked with the
   system's own tools and rolled back: every management suite in containers booted with systemd
   on 15 distributions (`sweep.py`), the kernel suites in QEMU (`sweep_vm.py`), the command-line
@@ -1123,7 +1126,7 @@ The short version; the full list is in
     │   ├── app.rs, ui.rs      TUI shell, dialogs, keep-or-revert, theme, tables
     │   ├── views/             one file per section
     │   ├── engine.rs          plans, preview and diff, apply with backups, rollback, audit log, lock
-    │   ├── security/          the 174 checks, their fixes, and tests
+    │   ├── security/          the 191 checks, their fixes, and tests
     │   ├── sys/               read-only collectors and plan builders (startup/, apps, preload, modules ...)
     │   ├── cleanup.rs, editor.rs, distro.rs, fsys.rs, util.rs
     │   └── doc_tests.rs, fuzz_tests.rs

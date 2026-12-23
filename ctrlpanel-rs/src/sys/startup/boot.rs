@@ -79,7 +79,7 @@ const LOADER_INFO: &str = "/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41
 /// of attributes; the value is a NUL-terminated UTF-16LE string such as "systemd-boot 257".
 pub fn loader_info(root: &Root) -> Option<String> {
     let b = root.read(LOADER_INFO).ok()?;
-    let units: Vec<u16> = b.get(4..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    let units: Vec<u16> = b.get(4..)?.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&c| c != 0).collect();
     let s = sanitize(&String::from_utf16_lossy(&units));
     (!s.is_empty()).then_some(s)
 }
@@ -728,7 +728,7 @@ pub fn parse_pbt_kernels(text: &str) -> (Vec<String>, Option<String>) {
 /// A UTF-16 string variable of the boot loader interface (the vendor UUID LoaderInfo uses).
 fn utf16_efivar(root: &Root, name: &str) -> Option<String> {
     let b = root.read(&format!("/sys/firmware/efi/efivars/{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")).ok()?;
-    let units: Vec<u16> = b.get(4..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    let units: Vec<u16> = b.get(4..)?.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&c| c != 0).collect();
     let s = String::from_utf16_lossy(&units);
     (!s.is_empty()).then_some(sanitize(&s))
 }

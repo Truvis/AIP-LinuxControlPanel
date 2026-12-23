@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 use crate::distro::Family;
 use crate::engine::{Plan, Step};
 use crate::security::Ctx;
-use crate::sys::keep;
 
 /// `&[&str]` to owned strings.
 fn owned(v: &[&str]) -> Vec<String> {
@@ -779,7 +778,7 @@ pub struct Rule {
 }
 
 /// `ufw show added` prints each rule as the command that added it.
-/// Deleting one is the same command with `delete` after `ufw` (ufw(8)).
+/// Deleting one is the same command with `delete` after `ufw`, or after `ufw route` (ufw(8)).
 pub fn ufw_rules(out: &str) -> Vec<Rule> {
     out.lines()
         .filter_map(|l| l.trim().strip_prefix("ufw "))
@@ -787,12 +786,17 @@ pub fn ufw_rules(out: &str) -> Vec<Rule> {
             // a comment comes quoted ('web test'): one word, without its quotes
             let words: Vec<String> = crate::sys::firewall::shell_words(r);
             let mut add = vec!["ufw".to_string()];
-            add.extend(words.iter().cloned());
-            let mut del = vec!["ufw".to_string(), "delete".to_string()];
-            del.extend(words);
-            Rule { text: r.to_string(), add: vec![add], del: vec![del] }
+            add.extend(words);
+            Rule { text: r.to_string(), del: vec![ufw_delete(&add)], add: vec![add] }
         })
         .collect()
+}
+
+/// The command that deletes the rule `add` adds.
+pub(crate) fn ufw_delete(add: &[String]) -> Vec<String> {
+    let mut del = add.to_vec();
+    del.insert(if add.get(1).is_some_and(|w| w == "route") { 2 } else { 1 }, "delete".into());
+    del
 }
 
 /// firewalld's ports, services and rich rules in the default zone, each as a runtime and a
@@ -832,10 +836,8 @@ pub fn fw_raw_rule(tool: &str, text: &str) -> Result<Rule, String> {
                 return Err("write the rule itself; its place in the list stays as it was".into());
             }
             let mut add = vec!["ufw".to_string()];
-            add.extend(words.iter().cloned());
-            let mut del = vec!["ufw".to_string(), "delete".to_string()];
-            del.extend(words);
-            Ok(Rule { text: text.to_string(), add: vec![add], del: vec![del] })
+            add.extend(words);
+            Ok(Rule { text: text.to_string(), del: vec![ufw_delete(&add)], add: vec![add] })
         }
         "firewalld" => {
             let both = |flag: &str, v: &str| -> Vec<Vec<String>> { vec![vec!["firewall-cmd".into(), format!("{flag}={v}")], vec!["firewall-cmd".into(), "--permanent".into(), format!("{flag}={v}")]] };
@@ -972,20 +974,6 @@ pub fn fw_rule(tool: &str, action: &str, port: &str, proto: &str, from: &str) ->
     }
 }
 
-/// Add or delete a rule, with the keep timer: a rule can cut off the session.
-pub fn fw_plan(rule: &Rule, add: bool, systemd: bool) -> Plan {
-    let (go, back) = if add { (&rule.add, &rule.del) } else { (&rule.del, &rule.add) };
-    let mut plan = Plan::new(format!("{} the firewall rule {}", if add { "Add" } else { "Delete" }, rule.text), "firewall");
-    // The keep timer runs the opposite commands as shell lines.
-    let revert: Vec<String> = back.iter().map(|a| keep::line(a)).collect();
-    keep::commands(&mut plan, "firewall", &revert, &format!("the firewall rule change ({})", rule.text), systemd);
-    // Each command with its opposite as the undo (for firewalld: runtime and permanent).
-    for (g, b) in go.iter().zip(back) {
-        plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
-    }
-    plan
-}
-
 /// A rule's form fields (action, port, protocol, from), read back from how the tool shows it:
 /// ufw's `ACTION PORT[/PROTO]` and `ACTION from ADDR to any port PORT [proto P]`, firewalld's
 /// `port P/PROTO`, `service S` and the rich rules [`fw_rule`] writes. None for anything else
@@ -1050,21 +1038,6 @@ pub fn fw_iface_check(iface: &str) -> Result<String, String> {
         return Err(format!("{i:?} isn't an interface name (eth0, wg0, or eth+ for every eth)"));
     }
     Ok(i.to_string())
-}
-
-/// Change a rule: delete the old one and add the new one, as one change with one keep timer
-/// (which deletes the new rule and puts the old one back if the change isn't kept).
-pub fn fw_replace_plan(old: &Rule, new: &Rule, systemd: bool) -> Plan {
-    let mut plan = Plan::new(format!("Change the firewall rule {} to {}", old.text, new.text), "firewall");
-    let revert: Vec<String> = new.del.iter().chain(&old.add).map(|a| keep::line(a)).collect();
-    keep::commands(&mut plan, "firewall", &revert, &format!("the firewall rule change ({} → {})", old.text, new.text), systemd);
-    for (g, b) in old.del.iter().zip(&old.add) {
-        plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
-    }
-    for (g, b) in new.add.iter().zip(&new.del) {
-        plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
-    }
-    plan
 }
 
 /// Account, fstab, package and firewall plans against temporary trees and scripted output.
@@ -1308,15 +1281,14 @@ mod tests {
         assert_eq!(deny.add.iter().map(|a| a.join(" ")).collect::<Vec<_>>(), [r#"firewall-cmd --add-rich-rule=rule port port="7070" protocol="tcp" drop"#, r#"firewall-cmd --permanent --add-rich-rule=rule port port="7070" protocol="tcp" drop"#, r#"firewall-cmd --add-rich-rule=rule port port="7070" protocol="udp" drop"#, r#"firewall-cmd --permanent --add-rich-rule=rule port port="7070" protocol="udp" drop"#]);
         assert_eq!(fw_fields(&deny.text), Some(("deny".into(), "7070".into(), "any".into(), "any".into())));
         assert_eq!(fw_fields(r#"rule port port="53" protocol="udp" reject"#), Some(("reject".into(), "53".into(), "udp".into(), "any".into())));
-        let plan = fw_plan(&r[0], false, true);
-        assert!(plan.keep.is_some());
-        assert!(matches!(plan.steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv.join(" ") == "ufw delete allow 22/tcp" && u.join(" ") == "ufw allow 22/tcp"));
+        // a route rule's delete goes after `route`: ufw refuses `ufw delete route ...`
+        let route = ufw_rules("ufw route allow in on eth0 to 10.0.0.5 port 80 proto tcp\n").remove(0);
+        assert_eq!(route.del[0].join(" "), "ufw route delete allow in on eth0 to 10.0.0.5 port 80 proto tcp");
     }
 
-    /// Rules read back into form fields, in each tool's own shape; and a change made of the
-    /// old rule's delete and the new one's add, each with its opposite as undo.
+    /// Rules read back into form fields, in each tool's own shape.
     #[test]
-    fn firewall_rules_back_into_fields_and_changed() {
+    fn firewall_rules_back_into_fields() {
         let f = |t: &str| fw_fields(t).map(|(a, p, pr, fr)| format!("{a} {p} {pr} {fr}"));
         assert_eq!(f("allow 22/tcp").as_deref(), Some("allow 22 tcp any"));
         assert_eq!(f("limit 22").as_deref(), Some("limit 22 any any"));
@@ -1333,12 +1305,6 @@ mod tests {
             let r = fw_rule(tool, "deny", "8080", "tcp", "198.51.100.7").unwrap();
             assert_eq!(f(&r.text).as_deref(), Some("deny 8080 tcp 198.51.100.7"), "{tool}: {}", r.text);
         }
-        let old = fw_rule("ufw", "allow", "22", "tcp", "any").unwrap();
-        let new = fw_rule("ufw", "allow", "2222", "tcp", "any").unwrap();
-        let p = fw_replace_plan(&old, &new, false);
-        let runs: Vec<String> = p.steps.iter().filter_map(|s| if let Step::Run { argv, undo } = s { Some(format!("{} / {}", argv.join(" "), undo.as_ref().map(|u| u.join(" ")).unwrap_or_default())) } else { None }).collect();
-        assert_eq!(runs, ["ufw delete allow 22/tcp / ufw allow 22/tcp", "ufw allow 2222/tcp / ufw delete allow 2222/tcp"]);
-        assert!(p.keep.is_some(), "the change waits to be kept");
     }
 
     /// dnf's dry run, as dnf 4 (AlmaLinux 9.9) and dnf5 (Fedora 41) print it: the packages in

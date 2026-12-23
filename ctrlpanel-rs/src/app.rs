@@ -133,11 +133,14 @@ pub enum Act {
         /// The work: a message for the status line, or why it failed.
         job: Box<dyn FnOnce() -> Result<String, String> + Send>,
     },
-    /// Read something slow (a registry's answer over the network) on a background thread with
-    /// a progress dialog, then show what it found as [`Act::Detail`] (or why not on the status line).
+    /// Read something that can be slow (a registry's answer over the network, a unit's entries in
+    /// a big journal) on a background thread with a progress dialog, then show what it found as
+    /// [`Act::Detail`] (or why not on the status line). [`Act::read`] makes one for this machine.
     Lookup {
         /// What is being read, shown while it is.
         title: String,
+        /// Where from, and that nothing changes, under the title.
+        note: &'static str,
         /// The work: the popup's title and lines, or why it failed.
         job: LookupJob,
     },
@@ -336,6 +339,12 @@ impl Act {
     pub fn warn(s: impl Into<String>) -> Act {
         Act::Status(s.into(), Level::Warn)
     }
+    /// Run commands or read files on a background thread, then show the popup they make: for a key
+    /// whose answer can take seconds (journalctl on a big journal, one command per jail), which
+    /// would hold up the screen.
+    pub fn read(title: impl Into<String>, job: impl FnOnce() -> Result<(String, Vec<Line<'static>>), String> + Send + 'static) -> Act {
+        Act::Lookup { title: title.into(), note: "reading the system; nothing changes", job: Box::new(job) }
+    }
     /// Preview a plan, or say why there is none (the builder's error).
     pub fn plan(r: Result<Plan, String>) -> Act {
         match r {
@@ -345,15 +354,23 @@ impl Act {
     }
 }
 
+thread_local! {
+    /// How many changes to the system have finished. A [`Loader`] notes it when it starts: what it
+    /// read before a change may already be wrong.
+    static CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Runs a closure on a thread; poll() hands over the result once.
 pub struct Loader<T> {
     /// The channel the result arrives on; None when idle or once the result was taken.
     rx: Option<Receiver<T>>,
+    /// CHANGES when it started.
+    since: u64,
 }
 
 impl<T> Default for Loader<T> {
     fn default() -> Self {
-        Loader { rx: None }
+        Loader { rx: None, since: 0 }
     }
 }
 
@@ -366,11 +383,19 @@ impl<T: Send + 'static> Loader<T> {
             let _ = tx.send(f());
         });
         self.rx = Some(rx);
+        self.since = CHANGES.get();
     }
 
     /// Whether a result is still to come.
     pub fn busy(&self) -> bool {
         self.rx.is_some()
+    }
+
+    /// Whether a result is still to come that was asked for after the last change. The question
+    /// before loading again: one from before it (an audit still running when a fix was applied)
+    /// would show the old state as the new one, so that run is dropped and another started.
+    pub fn fresh(&self) -> bool {
+        self.busy() && self.since == CHANGES.get()
     }
 
     /// The result, the first time it is there. None while the closure runs, and for good after
@@ -389,6 +414,11 @@ impl<T: Send + 'static> Loader<T> {
             }
         }
     }
+}
+
+/// A change to the system finished: what is being read now doesn't count as [`Loader::fresh`].
+pub(crate) fn note_change() {
+    CHANGES.set(CHANGES.get() + 1);
 }
 
 /// A section of the panel. The shell calls `activate` on the first visit (and on R), `poll`
@@ -1072,15 +1102,20 @@ impl App {
                 dirty = true;
             }
             // the terminal panel's shell wrote something
-            if let Some(t) = &mut self.term
-                && t.pump()
-            {
-                if t.exited {
+            let mut behind = false;
+            if let Some(t) = &mut self.term {
+                let was = t.exited;
+                if t.pump() {
+                    dirty = self.term_open || dirty;
+                }
+                if t.exited && !was {
                     crate::term::journal("terminal panel: the shell ended");
                 }
-                dirty = self.term_open || dirty;
+                behind = t.behind;
             }
-            if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
+            // while its output comes faster than it can be shown, 30 frames a second are plenty: the
+            // time goes to taking it in
+            if (dirty && !(behind && last_draw.elapsed() < Duration::from_millis(33))) || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
                 t.draw(|f| {
                     self.draw(f);
                     crate::glyphs::apply(f.buffer_mut());
@@ -1089,8 +1124,9 @@ impl App {
                 dirty = false;
             }
             // Wait at most 80 ms for input, so spinners and countdowns keep moving; 16 ms while
-            // something slides or fades, so it moves smoothly and arrives quickly.
-            if event::poll(Duration::from_millis(if moving() { 16 } else { 80 }))? {
+            // something slides or fades, so it moves smoothly and arrives quickly; not at all while
+            // the terminal panel has more output waiting.
+            if event::poll(Duration::from_millis(if behind { 0 } else if moving() { 16 } else { 80 }))? {
                 dirty = true;
                 match event::read()? {
                     // Presses only: a terminal with keyboard enhancement turned on also reports releases and
@@ -1400,30 +1436,9 @@ impl App {
                 },
             },
             Act::Copy(text) => self.copy(text),
-            Act::Prepare { title, job } => {
-                self.origin = self.cur;
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(job().map(Ready::Plan));
-                });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "working out the preview; nothing changes until you confirm it" });
-            }
-            Act::Background { title, job } => {
-                self.origin = self.cur;
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(job().map(Ready::Done));
-                });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "reading the system; nothing changes" });
-            }
-            Act::Lookup { title, job } => {
-                self.origin = self.cur;
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(job().map(|(t, l)| Ready::Show(t, l)));
-                });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "asking over the network; nothing changes here" });
-            }
+            Act::Prepare { title, job } => self.wait_for(title, "working out the preview; nothing changes until you confirm it", move || job().map(Ready::Plan)),
+            Act::Background { title, job } => self.wait_for(title, "reading the system; nothing changes", move || job().map(Ready::Done)),
+            Act::Lookup { title, note, job } => self.wait_for(title, note, move || job().map(|(t, l)| Ready::Show(t, l))),
             // a refusal that says root is needed, in a panel without it: the offer to restart as root
             Act::Status(s, Level::Warn) if !self.sh.is_root && says_root_needed(&s) => self.need_root(&s),
             Act::Status(s, l) => self.set_status(s, l),
@@ -1517,6 +1532,31 @@ impl App {
         }
     }
 
+    /// Run `job` on a background thread, with a progress box up until its answer is there. Most
+    /// answer at once: those are waited for a moment, so that no box flashes by first.
+    fn wait_for(&mut self, title: String, note: &'static str, job: impl FnOnce() -> Result<Ready, String> + Send + 'static) {
+        self.origin = self.cur;
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(r) => self.ready(r),
+            // still at it, or gone: poll_dialog says so
+            Err(_) => self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note }),
+        }
+    }
+
+    /// What background work brought back: a preview, a popup or a message.
+    fn ready(&mut self, r: Result<Ready, String>) {
+        match r {
+            Ok(Ready::Plan(p)) => self.handle(Act::Confirm(p)),
+            Ok(Ready::Done(m)) => self.set_status(m, Level::Ok),
+            Ok(Ready::Show(t, l)) => self.handle(Act::Detail(t, l)),
+            Err(e) => self.handle(Act::plan(Err(e))),
+        }
+    }
+
     /// Apply a plan on a background thread, with the Busy dialog up until it reports back.
     fn start_apply(&mut self, plan: Plan) {
         let (tx, rx) = channel();
@@ -1560,12 +1600,10 @@ impl App {
             };
             if let Some(r) = got {
                 self.dialog = None;
-                match r {
-                    Ok(Ready::Plan(p)) => self.handle(Act::Confirm(p)),
-                    Ok(Ready::Done(m)) => self.set_status(m, Level::Ok),
-                    Ok(Ready::Show(t, l)) => self.handle(Act::Detail(t, l)),
-                    Err(e) => self.handle(Act::plan(Err(e))),
-                }
+                // asked for from a box: what opens goes on top of that one, as it does at once
+                self.nesting = matches!(r, Ok(Ready::Plan(_) | Ready::Show(..))) && !self.back.is_empty();
+                self.ready(r);
+                self.nesting = false;
             }
             return;
         }
@@ -1657,6 +1695,7 @@ impl App {
     /// now; every other view reloads the next time it is shown, because the change can show there
     /// too: the firewall fix on Network's Firewall tab, a fix that disables a unit in Services.
     fn changed(&mut self) {
+        note_change();
         self.views[self.origin].applied(&self.sh);
         for (i, seen) in self.activated.iter_mut().enumerate() {
             if i != self.origin {
@@ -2369,7 +2408,8 @@ impl App {
         for (k, d) in [
             ("1-9 0 - = + * ! ,", "jump to a section (or click it)"),
             ("Tab / Shift-Tab", "next / previous section"),
-            ("Left Right", "previous / next tab of the section (or click a tab)"),
+            ("v", "next tab of the section (or click it in the sidebar)"),
+            ("Left Right", "Left: back to the sidebar, Right: into the section; in an app's section, its tabs"),
             ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
             ("Enter", "open the selected row (or double-click it): its details and a button for each action"),
             ("e (where offered)", "edit the file in the panel: Ctrl-S saves to a preview, F2 opens $EDITOR, Esc closes"),
@@ -4861,6 +4901,26 @@ mod tests {
         assert_eq!(Config::default().start_index(), 0);
     }
 
+    /// A read started before a change doesn't stand in for the one after it: the view asks again,
+    /// and only the new answer arrives.
+    #[test]
+    fn a_change_makes_a_running_read_stale() {
+        let mut l: Loader<&str> = Loader::default();
+        assert!(!l.fresh());
+        l.start(|| {
+            thread::sleep(Duration::from_millis(300));
+            "before"
+        });
+        assert!(l.busy() && l.fresh());
+        note_change();
+        assert!(l.busy() && !l.fresh());
+        l.start(|| "after");
+        assert!(l.fresh());
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(l.poll(), Some("after"));
+        assert_eq!(l.poll(), None);
+    }
+
     #[test]
     fn start_sections_match_the_section_list() {
         let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
@@ -4944,7 +5004,7 @@ mod tests {
         assert!(name.is_none());
         assert_eq!(t.len(), 6);
         assert_eq!(t.last().map(String::as_str), Some("close"));
-        assert!(rows.iter().all(|r| 1 + r.iter().map(BarItem::width).sum::<usize>() <= 56 || r.len() == 1));
+        assert!(rows.iter().all(|r| r.iter().map(BarItem::width).sum::<usize>() < 56 || r.len() == 1));
     }
 
     #[test]

@@ -738,8 +738,10 @@ impl TableView {
         let key = self.selected().map(|r| r.key.clone());
         self.rows = rows;
         // a mark on a row that is gone goes with it
-        let keys: std::collections::BTreeSet<&String> = self.rows.iter().map(|r| &r.key).collect();
-        self.marked.retain(|k| keys.contains(k));
+        if !self.marked.is_empty() {
+            let keys: std::collections::BTreeSet<&String> = self.rows.iter().map(|r| &r.key).collect();
+            self.marked.retain(|k| keys.contains(k));
+        }
         self.refilter();
         let idx = key.and_then(|k| self.visible.iter().position(|&i| self.rows[i].key == k));
         // Nothing visible: no selection. The same key is visible: select it again. Its row is gone:
@@ -759,7 +761,9 @@ impl TableView {
         // of a word there: "active" then leaves out "inactive". A word that starts no word in any
         // row matches anywhere instead, so "ctl" still finds "systemctl".
         let words: Vec<String> = self.filter.to_lowercase().split_whitespace().map(str::to_string).collect();
-        let texts: Vec<Vec<String>> = self.rows.iter().map(|r| r.cells.iter().chain(std::iter::once(&r.search)).map(|c| c.to_lowercase()).collect()).collect();
+        // (without a filter nothing looks at the text: a table refreshed every second can hold tens of
+        // thousands of cells)
+        let texts: Vec<Vec<String>> = self.rows.iter().filter(|_| !words.is_empty()).map(|r| r.cells.iter().chain(std::iter::once(&r.search)).map(|c| c.to_lowercase()).collect()).collect();
         let at_start = |hay: &str, w: &str| {
             hay.match_indices(w).any(|(i, _)| hay[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()))
         };

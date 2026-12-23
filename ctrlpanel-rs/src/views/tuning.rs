@@ -187,7 +187,7 @@ impl Tuning {
         lines.push(Line::from(""));
         lines.push(Line::from(format!("{}.", k.about)));
         let now = row.value.clone().unwrap_or_default();
-        let listed = value_list(&row, &now);
+        let listed = value_list(row, &now);
         if listed.is_empty() {
             if !row.choices.is_empty() {
                 lines.push(kv("Takes", row.choices.join(", "), FG));

@@ -35,6 +35,7 @@ use crate::engine::{owned, Plan, Step};
 use crate::security::Ctx;
 use crate::sys::firewall::{self, Manager};
 use crate::sys::keep;
+use crate::sys::manage::{Rule, ufw_rules};
 
 /// A NAT entry ctrlpanel manages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -323,18 +324,14 @@ pub fn nft_nat_text(entries: &[Nat]) -> String {
     s
 }
 
-/// `ufw route allow` for a forward to another machine (the words after `ufw route`).
-fn ufw_route(n: &Nat) -> Option<Vec<String>> {
+/// The `ufw route allow` rule for a forward to another machine, as `ufw show added` prints it.
+fn ufw_route(n: &Nat) -> Option<Rule> {
     let Nat::Forward { proto, iface, to_addr, to_port, .. } = n else { return None };
     if to_addr.is_empty() {
         return None;
     }
-    let mut w = owned(&["allow"]);
-    if !iface.is_empty() {
-        w.extend(owned(&["in", "on", iface]));
-    }
-    w.extend(owned(&["to", to_addr, "port", &to_port.to_string(), "proto", proto]));
-    Some(w)
+    let on = if iface.is_empty() { String::new() } else { format!(" in on {iface}") };
+    ufw_rules(&format!("ufw route allow{on} to {to_addr} port {to_port} proto {proto}")).pop()
 }
 
 /// ufw's sysctl.conf with net/ipv4/ip_forward set (a commented line uncommented, or added).
@@ -480,32 +477,33 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
                 Some(_) => p.notes.push(format!("not saved for the next boot: saving would also make the rules of {} permanent", foreign.join(", "))),
                 None => p.notes.push("nothing saves iptables rules here (iptables-persistent or iptables-services does): it lasts until the next reboot".into()),
             }
-            keep::commands(&mut p, "nat", &revert, &label, systemd);
+            // the sysctl file, when forwarding is turned on with it
+            let touched = firewall::touched(ctx, &p.steps);
+            keep::files(&mut p, "nat", &touched, &revert, &label, systemd);
         }
         "ufw" => {
             let active = ctx.cmd(&["ufw", "status"]).out.contains("Status: active");
             let init = ufw_after_init(new);
-            let mut touched = vec![keep::Touched { path: UFW_AFTER_INIT.into(), new: Some(init.clone()), existed: ctx.exists(UFW_AFTER_INIT) }];
-            // the routes through ufw: deleted for the forwards taken away, added for the new
-            let mut revert: Vec<String> = Vec::new();
-            for (n, add) in gone.iter().map(|n| (*n, false)).chain(added.iter().map(|n| (*n, true))) {
-                if let Some(w) = ufw_route(n) {
-                    let mut a = owned(&["ufw", "route"]);
-                    a.extend(w.iter().cloned());
-                    let mut d = owned(&["ufw", "route", "delete"]);
-                    d.extend(w);
-                    let (go, back) = if add { (a, d) } else { (d, a) };
-                    revert.push(keep::line(&back));
-                    p.steps.push(Step::Run { argv: go, undo: Some(back) });
-                }
-            }
+            // the routes through ufw: deleted for the forwards taken away, added for the new (one
+            // the administrator added already is left alone, by a rollback too)
+            let rules = |v: &[&Nat]| v.iter().filter_map(|n| ufw_route(n)).collect::<Vec<Rule>>();
+            let have = ufw_rules(&ctx.cmd(&["ufw", "show", "added"]).out);
+            let routes = firewall::ufw_change(ctx, &have, &rules(&gone), &rules(&added), false)?;
+            let mut revert: Vec<String> = routes.cmds.iter().rev().map(|(_, back)| keep::line(back)).collect();
+            p.steps.extend(routes.cmds.into_iter().map(|(go, back)| Step::Run { argv: go, undo: Some(back) }));
+            p.notes.extend(routes.notes);
             p.steps.push(Step::Write { path: UFW_AFTER_INIT.into(), content: init, mode: 0o750 });
             // ufw ships the stub without the execute bit (ufw-init runs it only when executable),
             // and a rewrite keeps a file's mode
             p.steps.push(Step::Chmod { path: UFW_AFTER_INIT.into(), mode: 0o750 });
+            // undone before the file goes back: the script takes its own chains away. ufw never
+            // touches the nat table, and the stub it gets back isn't executable, so `ufw reload`
+            // would leave the forward in place
+            let stop = [UFW_AFTER_INIT, "stop"];
+            p.steps.push(Step::Run { argv: owned(&["true"]), undo: Some([owned(&["sh"]), owned(&stop)].concat()) });
             if forwarding {
-                touched.push(keep::Touched { path: UFW_SYSCTL.into(), new: Some(ufw_sysctl(&ctx.file(UFW_SYSCTL).unwrap_or_default(), true)), existed: ctx.exists(UFW_SYSCTL) });
                 ip_forward_steps(ctx, st, true, &mut p);
+                revert.push("sysctl -w net.ipv4.ip_forward=0".into());
             }
             p.steps.push(Step::check(&["sh", "-n", UFW_AFTER_INIT]));
             if active {
@@ -514,13 +512,13 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
             } else {
                 p.notes.push("ufw is off: the rules load when it is turned on".into());
             }
-            keep::files(&mut p, "nat", &touched, &revert, &label, systemd);
+            let touched = firewall::touched(ctx, &p.steps);
+            keep::files_with(&mut p, "nat", &touched, &[format!("sh {}", stop.join(" "))], &revert, &label, systemd);
         }
         "nftables" => {
             let main = firewall::nft_main_conf(ctx.family);
             let conf = ctx.file(main).ok_or_else(|| format!("{main} doesn't exist: the ruleset was loaded some other way, so a NAT table of the panel's wouldn't last"))?;
             let text = nft_nat_text(new);
-            let touched = vec![keep::Touched { path: NFT_NAT.into(), new: Some(text.clone()), existed: ctx.exists(NFT_NAT) }];
             p.steps.push(Step::Mkdir { path: "/etc/nftables.d".into(), mode: 0o755 });
             p.steps.push(Step::Write { path: NFT_NAT.into(), content: text, mode: 0o600 });
             let line = format!("include \"{NFT_NAT}\"");
@@ -542,6 +540,9 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
                 ip_forward_steps(ctx, st, true, &mut p);
                 revert.push("sysctl -w net.ipv4.ip_forward=0".into());
             }
+            // the main configuration too: an include line left for a file that is gone makes nft refuse
+            // the whole ruleset at the next boot
+            let touched = firewall::touched(ctx, &p.steps);
             keep::files(&mut p, "nat", &touched, &revert, &label, systemd);
             let drops = fw.ruleset.as_ref().is_some_and(|r| r.chains.iter().any(|c| c.hook.as_deref() == Some("forward") && c.policy.as_deref() == Some("drop") && c.owner() == firewall::Owner::Own));
             if drops && added.iter().any(|n| matches!(n, Nat::Forward { to_addr, .. } if !to_addr.is_empty())) {
@@ -667,6 +668,19 @@ mod tests {
         assert!(p.steps.iter().any(|s| matches!(s, Step::Run { argv, undo: Some(u) } if argv.join(" ") == "ufw route allow to 10.0.0.5 port 80 proto tcp" && u.join(" ") == "ufw route delete allow to 10.0.0.5 port 80 proto tcp")));
         assert!(p.steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == UFW_SYSCTL && content == "net/ipv4/ip_forward=1\n")));
         assert_eq!(p.after, [owned(&["ufw", "reload"])]);
+        // the first forward: the stub that comes back isn't executable, so the script takes its own
+        // chains away before it goes (undone before the chmod and the write), and the timer does so too
+        let undo_at = |f: &dyn Fn(&Step) -> bool| p.steps.iter().position(f).unwrap();
+        let stop = undo_at(&|s| matches!(s, Step::Run { undo: Some(u), .. } if u.join(" ") == "sh /etc/ufw/after.init stop"));
+        assert!(stop > undo_at(&|s| matches!(s, Step::Chmod { .. })));
+        let timer = |p: &Plan| p.steps.iter().find_map(|s| if let Step::Guard { argv } = s { argv.last().cloned() } else { None }).unwrap();
+        let t = timer(&p);
+        assert!(t.find("sh /etc/ufw/after.init stop") < t.find("rm -f -- '/etc/ufw/after.init'") && t.contains("rm -f -- '/etc/ufw/after.init'"), "{t}");
+        assert!(t.contains("sysctl -w net.ipv4.ip_forward=0") && t.contains("/etc/ufw/sysctl.conf"), "{t}");
+        // a route rule the administrator has already isn't added, so a rollback leaves it
+        let c2 = ctx(Family::Debian, &[(UFW_SYSCTL, "")], &[("ufw status", 0, "Status: active\n"), ("ufw show added", 0, "ufw route allow to 10.0.0.5 port 80 proto tcp\n"), ("systemd-run", 0, "")]);
+        let p2 = plan(&c2, &fw, &ust, &[fwd("tcp", 8081, "", "10.0.0.5", 80)], true).unwrap();
+        assert!(!p2.steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv[0] == "ufw")), "{:?}", p2.steps);
         assert!(plan(&c, &fw, &ust, &[Nat::Masquerade { iface: String::new() }], true).unwrap_err().contains("interface"));
         let mine = ctx(Family::Debian, &[(UFW_AFTER_INIT, "#!/bin/sh\niptables -t nat -A POSTROUTING -o eth1 -j MASQUERADE\n")], &[]);
         let st2 = read(&mine, &fw);
@@ -680,6 +694,13 @@ mod tests {
         assert!(p.steps.iter().any(|s| matches!(s, Step::Check { argv } if argv.join(" ") == "nft -c -f /etc/nftables.conf")));
         assert!(p.after[0][2].starts_with("if [ -e '/etc/nftables.d/ctrlpanel-nat.nft' ]; then nft -f"));
         assert!(!p.steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv[0] == "sysctl")), "forwarding on already; a local redirect doesn't need it");
+        // the timer puts back every file the change writes: an include line left for a file that is
+        // gone, and nft loads nothing at the next boot
+        let p = plan(&c, &fw, &State { ip_forward: false, ..nst.clone() }, &[fwd("tcp", 8080, "", "10.0.0.5", 80)], true).unwrap();
+        let t = timer(&p);
+        for f in ["/etc/nftables.conf", NFT_NAT, SYSCTL_FILE] {
+            assert!(p.steps.iter().any(|s| matches!(s, Step::Write { path, .. } if path == f)) && t.contains(&format!("sha256sum < '{f}'")), "{f}: {t}");
+        }
         // nothing in charge
         let none = read(&c, &firewall::State::default());
         assert!(plan(&c, &firewall::State::default(), &none, &[fwd("tcp", 8080, "", "", 8000)], true).unwrap_err().contains("no firewall"));

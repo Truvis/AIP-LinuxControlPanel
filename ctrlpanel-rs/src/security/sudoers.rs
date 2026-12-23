@@ -1,0 +1,338 @@
+// Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
+// SPDX-License-Identifier: MIT
+
+//! The one reader of sudoers behind every sudo check: what sudo itself would read, as whole
+//! lines with the file and line each came from.
+//!
+//! The rules are those of sudo's own lexer
+//! (<https://github.com/sudo-project/sudo/blob/main/plugins/sudoers/toke.l>) and sudoers(5):
+//!
+//! | In the file | Means |
+//! |---|---|
+//! | `@include FILE`, `#include FILE` | another file, read in place; the # is not a comment here |
+//! | `@includedir DIR`, `#includedir DIR` | its files in name order, those with a dot in the name or a trailing ~ left out |
+//! | `#1000 ALL=(ALL) ALL` | a rule for user ID 1000: # and a digit is an ID, # and anything else a comment |
+//! | a trailing backslash | the next line goes on with this one (never inside a comment) |
+
+use super::Ctx;
+use crate::fsys::Root;
+
+/// Files read at most, and levels of includes followed: sudo stops at 128 levels, and a file
+/// that includes itself must not keep the audit busy.
+const MAX_FILES: usize = 512;
+/// See [`MAX_FILES`].
+const MAX_DEPTH: usize = 16;
+
+/// One whole line of sudoers: continuation lines joined, comments gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    /// The file it is in.
+    pub file: String,
+    /// The number of its first line there, from 1.
+    pub no: usize,
+    /// The text.
+    pub text: String,
+}
+
+impl Line {
+    /// FILE:LINE, as the findings name it.
+    pub fn place(&self) -> String {
+        format!("{}:{}", self.file, self.no)
+    }
+
+    /// A Defaults line's options, and whether it is for everyone (not for one user, host,
+    /// command or target: `Defaults:bob`). None for any other line. Options are split at the
+    /// commas outside quotes, and spaces around their operator are dropped (`env_keep += "A B"`
+    /// reads `env_keep+="A B"`).
+    pub fn defaults(&self) -> Option<(bool, Vec<String>)> {
+        let rest = self.text.strip_prefix("Defaults")?;
+        let (global, rest) = match rest.chars().next()? {
+            c if c.is_whitespace() => (true, rest),
+            // the binding may have spaces and a quoted name before the options
+            ':' | '@' | '>' | '!' => {
+                let r = rest[1..].trim_start();
+                let end = if let Some(q) = r.strip_prefix('"') { q.find('"').map_or(r.len(), |i| i + 2) } else { r.find(char::is_whitespace).unwrap_or(r.len()) };
+                (false, &r[end..])
+            }
+            _ => return None,
+        };
+        let mut out = vec![String::new()];
+        let (mut quoted, mut escaped) = (false, false);
+        for c in rest.chars() {
+            match c {
+                ',' if !quoted && !escaped => out.push(String::new()),
+                c if c.is_whitespace() && !quoted => {}
+                c => {
+                    if c == '"' && !escaped {
+                        quoted = !quoted;
+                    }
+                    if let Some(o) = out.last_mut() {
+                        o.push(c);
+                    }
+                }
+            }
+            escaped = c == '\\' && !escaped;
+        }
+        out.retain(|o| !o.is_empty());
+        Some((global, out))
+    }
+
+    /// Whether a rule carries this tag (`NOPASSWD:`, a space before the colon allowed), rather
+    /// than a word that only contains it (an alias named NOPASSWD_USERS).
+    pub fn tag(&self, tag: &str) -> bool {
+        self.text.match_indices(tag).any(|(i, _)| {
+            let before = self.text[..i].chars().next_back();
+            before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_') && self.text[i + tag.len()..].trim_start().starts_with(':')
+        })
+    }
+}
+
+/// What sudo would read.
+#[derive(Clone, Debug, Default)]
+pub struct Sudoers {
+    /// Every line that isn't blank, a comment or an include, in the order sudo reads them.
+    pub lines: Vec<Line>,
+    /// The files read, /etc/sudoers first.
+    pub files: Vec<String>,
+    /// Files an include names that couldn't be read: what they grant isn't known.
+    pub unread: Vec<String>,
+}
+
+impl Sudoers {
+    /// Read /etc/sudoers and all it includes; None when it can't be read (no sudo, or not root).
+    /// `file` reads a file, `list` names a directory's entries.
+    pub fn read(file: &dyn Fn(&str) -> Option<String>, list: &dyn Fn(&str) -> Vec<String>) -> Option<Sudoers> {
+        let mut s = Sudoers::default();
+        let text = file("/etc/sudoers")?;
+        s.walk("/etc/sudoers", &text, 0, file, list);
+        Some(s)
+    }
+
+    /// As the fixes planned so far would leave it.
+    pub fn of(ctx: &Ctx) -> Option<Sudoers> {
+        Sudoers::read(&|p| ctx.file(p), &|d| ctx.list(d))
+    }
+
+    /// From the files under `root`.
+    pub fn of_root(root: &Root) -> Option<Sudoers> {
+        Sudoers::read(&|p| root.read_string(p), &|d| root.list(d))
+    }
+
+    /// One file's lines, and those of the files it includes where it includes them.
+    fn walk(&mut self, path: &str, text: &str, depth: usize, file: &dyn Fn(&str) -> Option<String>, list: &dyn Fn(&str) -> Vec<String>) {
+        self.files.push(path.to_string());
+        for (no, l) in logical_lines(text) {
+            let Some((dir, target)) = include(&l) else {
+                self.lines.push(Line { file: path.to_string(), no, text: l });
+                continue;
+            };
+            // %h is this host's short name; a relative path is next to the file that names it
+            let host = if target.contains("%h") { file("/proc/sys/kernel/hostname").unwrap_or_default() } else { String::new() };
+            let target = target.replace("%h", host.trim().split('.').next().unwrap_or(""));
+            let target = if target.starts_with('/') { target } else { format!("{}/{target}", path.rsplit_once('/').map_or("", |(d, _)| d)) };
+            let next: Vec<String> = if dir {
+                let d = target.trim_end_matches('/');
+                list(d).into_iter().filter(|n| !n.contains('.') && !n.ends_with('~')).map(|n| format!("{d}/{n}")).collect()
+            } else {
+                vec![target]
+            };
+            for f in next {
+                if depth >= MAX_DEPTH || self.files.len() >= MAX_FILES {
+                    self.unread.push(f);
+                    break;
+                }
+                match file(&f) {
+                    Some(t) => self.walk(&f, &t, depth + 1, file, list),
+                    None => self.unread.push(f),
+                }
+            }
+        }
+    }
+
+    /// Every global Defaults line's options, in order.
+    pub fn options(&self) -> Vec<String> {
+        self.lines.iter().filter_map(Line::defaults).filter(|(global, _)| *global).flat_map(|(_, o)| o).collect()
+    }
+}
+
+/// `l` without its comment, and whether it had one. A # starts a comment unless a number follows
+/// (a user or group ID) or it is quoted or escaped.
+fn uncomment(l: &str) -> (&str, bool) {
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in l.char_indices() {
+        if c == '#' && !quoted && !escaped {
+            let after = l[i + 1..].strip_prefix('-').unwrap_or(&l[i + 1..]);
+            if !after.starts_with(|c: char| c.is_ascii_digit()) {
+                return (&l[..i], true);
+            }
+        }
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    (l, false)
+}
+
+/// The lines as sudo takes them: continued ones joined, comments off, blank ones left out, each
+/// with the number of its first line. `#include` and `#includedir` stay.
+fn logical_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let (mut cur, mut start) = (String::new(), 0);
+    for (i, raw) in text.lines().enumerate() {
+        if cur.is_empty() {
+            start = i + 1;
+            if raw.strip_prefix("#include").is_some_and(|r| r.strip_prefix("dir").unwrap_or(r).starts_with([' ', '\t'])) {
+                out.push((start, raw.trim_end().to_string()));
+                continue;
+            }
+        }
+        cur.push_str(raw);
+        let (t, comment) = uncomment(&cur);
+        // a comment runs to the end of its line, a backslash there included
+        let more = if comment { None } else { t.trim_end().strip_suffix('\\') };
+        if let Some(m) = more {
+            cur = format!("{m} ");
+            continue;
+        }
+        let t = t.trim();
+        if !t.is_empty() {
+            out.push((start, t.to_string()));
+        }
+        cur.clear();
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push((start, t.to_string()));
+    }
+    out
+}
+
+/// An include line: whether it names a directory, and the path (quotes and escapes off).
+fn include(l: &str) -> Option<(bool, String)> {
+    let r = l.strip_prefix(['@', '#'])?.strip_prefix("include")?;
+    let (dir, r) = match r.strip_prefix("dir") {
+        Some(r) => (true, r),
+        None => (false, r),
+    };
+    let r = r.strip_prefix(|c: char| c.is_whitespace() || c == '"' || c == '/').map(|_| r.trim())?;
+    let p = r.strip_prefix('"').and_then(|q| q.strip_suffix('"')).map_or_else(|| r.replace("\\ ", " "), str::to_string);
+    (!p.is_empty()).then_some((dir, p))
+}
+
+/// Whether an option gives members of a group sudo without a password: `exempt_group=NAME`
+/// ("Users in this group are exempt from password and PATH requirements", sudoers(5)).
+pub fn exempts(option: &str) -> Option<&str> {
+    option.strip_prefix("exempt_group=").map(|g| g.trim_matches('"')).filter(|g| !g.is_empty())
+}
+
+/// The loader variable an `env_keep=` or `env_keep+=` option keeps, if any. A `*` in a name
+/// matches anything, so "*" and "L*" keep LD_PRELOAD too
+/// (<https://github.com/sudo-project/sudo/blob/main/plugins/sudoers/env_pattern.c>).
+pub fn keeps_loader(option: &str) -> Option<&'static str> {
+    let v = option.strip_prefix("env_keep")?;
+    let v = v.strip_prefix("+=").or_else(|| v.strip_prefix('='))?;
+    let names: Vec<&str> = v.trim_matches('"').split_whitespace().map(|n| n.split('=').next().unwrap_or(n)).collect();
+    ["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"].into_iter().find(|var| names.iter().any(|n| super::glob_match(n, var))).or_else(|| names.iter().any(|n| n.starts_with("LD_")).then_some("LD_*"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Read a tree of files given as (path, text).
+    fn read(files: &[(&str, &str)]) -> Option<Sudoers> {
+        let m: HashMap<String, String> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
+        let list = |d: &str| {
+            let mut v: Vec<String> = m.keys().filter_map(|k| k.strip_prefix(&format!("{d}/"))).filter(|n| !n.contains('/')).map(str::to_string).collect();
+            v.sort();
+            v
+        };
+        Sudoers::read(&|p| m.get(p).cloned(), &list)
+    }
+
+    /// The lines' texts.
+    fn texts(files: &[(&str, &str)]) -> Vec<String> {
+        read(files).unwrap().lines.into_iter().map(|l| l.text).collect()
+    }
+
+    /// Comments go, IDs stay, continued lines are one; a backslash in a comment continues
+    /// nothing, and a # in quotes or after a backslash is text.
+    #[test]
+    fn lines_as_sudo_reads_them() {
+        let t = "# %wheel ALL=(ALL) ALL\n\n  root ALL=(ALL:ALL) ALL # everyone's boss\n#1000 ALL=(ALL) NOPASSWD: ALL\n#-1 ALL=ALL\nbob ALL=(ALL) \\\n   NOPASSWD: \\  \n ALL\n# a note \\\neve ALL=ALL\nDefaults badpass_message=\"no #hash here\"\nann ALL=/bin/x \\# y\n#includes are fine\n# include /etc/x\n";
+        let got: Vec<String> = texts(&[("/etc/sudoers", t)]).iter().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(got, [
+            "root ALL=(ALL:ALL) ALL",
+            "#1000 ALL=(ALL) NOPASSWD: ALL",
+            "#-1 ALL=ALL",
+            "bob ALL=(ALL) NOPASSWD: ALL",
+            "eve ALL=ALL",
+            "Defaults badpass_message=\"no #hash here\"",
+            "ann ALL=/bin/x \\# y",
+        ]);
+        let s = read(&[("/etc/sudoers", t)]).unwrap();
+        assert_eq!((s.lines[3].place(), s.lines[4].no), ("/etc/sudoers:6".to_string(), 10));
+        assert!(read(&[]).is_none(), "no sudoers");
+    }
+
+    /// Every spelling of an include is followed, in place; names sudo skips are skipped; a file
+    /// that can't be read is named, and a file that includes itself ends.
+    #[test]
+    fn includes() {
+        let got = texts(&[
+            ("/etc/sudoers", "Defaults a\n#include /etc/sudoers.local\n@include rel\n@include \"/etc/with space\"\n@include /etc/with\\ space\n@include /etc/sudoers-%h\n#includedir /etc/sudoers.d\n@includedir\t/etc/more/\nDefaults z\n"),
+            ("/etc/sudoers.local", "Defaults local"),
+            ("/etc/rel", "Defaults rel"),
+            ("/etc/with space", "Defaults space"),
+            ("/proc/sys/kernel/hostname", "web1.example.com\n"),
+            ("/etc/sudoers-web1", "Defaults host"),
+            ("/etc/sudoers.d/b", "Defaults b"),
+            ("/etc/sudoers.d/a", "Defaults a1"),
+            ("/etc/sudoers.d/README.txt", "Defaults no"),
+            ("/etc/sudoers.d/a~", "Defaults no"),
+            ("/etc/more/m", "Defaults m"),
+        ]);
+        assert_eq!(got, ["Defaults a", "Defaults local", "Defaults rel", "Defaults space", "Defaults space", "Defaults host", "Defaults a1", "Defaults b", "Defaults m", "Defaults z"]);
+        let s = read(&[("/etc/sudoers", "@include /etc/gone\nDefaults x\n")]).unwrap();
+        assert_eq!((s.unread, s.lines.len()), (vec!["/etc/gone".to_string()], 1));
+        let s = read(&[("/etc/sudoers", "Defaults x\n@include /etc/sudoers\n@include /etc/sudoers\n")]).unwrap();
+        assert!(s.files.len() <= MAX_FILES && !s.unread.is_empty());
+    }
+
+    /// Defaults: options split at commas outside quotes, for everyone or not; tags told from
+    /// words that contain them.
+    #[test]
+    fn defaults_and_tags() {
+        let l = |t: &str| Line { file: "f".into(), no: 1, text: t.into() };
+        assert_eq!(l("Defaults\tuse_pty, passprompt=\"a, b\" , env_keep += \"A B\"").defaults(), Some((true, vec!["use_pty".into(), "passprompt=\"a, b\"".into(), "env_keep+=\"A B\"".into()])));
+        for t in ["Defaults:bob !authenticate", "Defaults: bob !authenticate", "Defaults@host !authenticate", "Defaults>root !authenticate", "Defaults!/bin/x !authenticate", "Defaults:\"a b\" !authenticate"] {
+            assert_eq!(l(t).defaults(), Some((false, vec!["!authenticate".into()])), "{t}");
+        }
+        assert_eq!(l("root ALL=ALL").defaults(), None);
+        for t in ["a ALL=NOPASSWD:ALL", "a ALL=(ALL) NOPASSWD : ALL", "a ALL=(ALL)NOPASSWD: ALL", "a ALL=SETENV:NOPASSWD:ALL"] {
+            assert!(l(t).tag("NOPASSWD"), "{t}");
+        }
+        for t in ["User_Alias NOPASSWD_USERS = a", "a ALL = PASSWD: ALL", "a ALL=(ALL) ALL"] {
+            assert!(!l(t).tag("NOPASSWD"), "{t}");
+        }
+    }
+
+    /// The options that skip the password or keep loader variables, and those that don't.
+    #[test]
+    fn options_that_matter() {
+        assert_eq!(exempts("exempt_group=adm"), Some("adm"));
+        assert_eq!(exempts("exempt_group=\"\""), None);
+        assert_eq!(exempts("!exempt_group"), None);
+        for o in ["env_keep+=\"LD_PRELOAD\"", "env_keep=\"COLORS LD_LIBRARY_PATH\"", "env_keep+=LD_*", "env_keep+=\"*\"", "env_keep+=\"L*\"", "env_keep+=\"LD_PRELOAD=*\"", "env_keep+=LD_DEBUG"] {
+            assert!(keeps_loader(o).is_some(), "{o}");
+        }
+        // Fedora's and Debian's own, a removal, and the locale variables
+        for o in ["env_keep=\"COLORS DISPLAY HOSTNAME HISTSIZE KDEDIR LS_COLORS\"", "env_keep+=\"LC_*\"", "env_keep-=\"LD_PRELOAD\"", "env_delete+=\"LD_PRELOAD\"", "env_keep+=\"XMODIFIERS GTK_IM_MODULE\"", "env_reset"] {
+            assert_eq!(keeps_loader(o), None, "{o}");
+        }
+    }
+}

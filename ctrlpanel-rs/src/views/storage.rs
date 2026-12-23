@@ -70,8 +70,8 @@ pub struct Storage {
     /// thread), and when it last finished.
     share_check: Loader<Vec<crate::sys::shares::Health>>,
     checked_at: Option<(u64, String)>,
-    /// Measures the entries of `dir` in the background (name, bytes, is a directory).
-    scan: Loader<Vec<(String, u64, bool)>>,
+    /// Measures the entries of `dir` in the background.
+    scan: Loader<Vec<storage::Scanned>>,
     /// Mounted file systems with usage.
     mounts: Vec<Mount>,
     /// Block devices as a tree, or why they can't be listed.
@@ -79,7 +79,7 @@ pub struct Storage {
     /// The directory the disk usage browser shows.
     dir: String,
     /// Its entries, largest first.
-    entries: Vec<(String, u64, bool)>,
+    entries: Vec<storage::Scanned>,
     /// /etc/fstab's entries, with whether each is mounted.
     fstab: Vec<Entry>,
     /// Volume groups, logical volumes and swap areas, read when shown.
@@ -179,7 +179,8 @@ impl Storage {
                     // a network file system that didn't answer has no numbers: what happened instead
                     let quiet = m.answer.as_ref().filter(|a| **a != crate::sys::storage::Answer::Yes);
                     let use_cell = match quiet {
-                        Some(a) => format!("{}  (M reconnects)", a.label()),
+                        Some(a) if storage::is_network(&m.fstype) => format!("{}  (M reconnects)", a.label()),
+                        Some(a) => a.label(),
                         None => format!("{} {p:>3.0}%", bar(p / 100.0, 10)),
                     };
                     TRow::new(m.target.clone(), vec![m.target.clone(), m.source.clone(), m.fstype.clone(), fmt_bytes(m.size), fmt_bytes(m.avail), use_cell, format!("{ip:.0}%"), m.options.clone()])
@@ -209,7 +210,7 @@ impl Storage {
                 })
                 .collect(),
             _ => {
-                let max = self.entries.iter().map(|e| e.1).max().unwrap_or(1).max(1);
+                let max = self.entries.iter().filter_map(|e| e.1.as_ref().ok().copied()).max().unwrap_or(1).max(1);
                 // the mode and owner of each, as ls -l shows them (lstat: a link is a link)
                 let users = crate::sys::proc::user_names();
                 let groups: std::collections::HashMap<u32, String> = crate::util::read("/etc/group").lines().filter_map(|l| {
@@ -220,7 +221,11 @@ impl Storage {
                     .iter()
                     .map(|(n, s, d)| {
                         use std::os::unix::fs::MetadataExt;
-                        let m = std::fs::symlink_metadata(format!("{}/{n}", self.dir.trim_end_matches('/')));
+                        // a network share isn't asked from here: its server may not answer
+                        let m = match s {
+                            Err(t) if storage::is_network(t) => Err(std::io::ErrorKind::Other.into()),
+                            _ => std::fs::symlink_metadata(format!("{}/{n}", self.dir.trim_end_matches('/'))),
+                        };
                         let (mode, owner, odd) = match &m {
                             Ok(m) => {
                                 let bits = m.mode() & 0o7777;
@@ -233,7 +238,11 @@ impl Storage {
                             }
                             Err(_) => (String::new(), String::new(), false),
                         };
-                        TRow::new(n.clone(), vec![format!("{n}{}", if *d { "/" } else { "" }), fmt_bytes(*s), mode, owner, bar(*s as f64 / max as f64, 20)])
+                        let (size, share) = match s {
+                            Ok(b) => (fmt_bytes(*b), bar(*b as f64 / max as f64, 20)),
+                            Err(t) => ("-".into(), format!("not counted ({t})")),
+                        };
+                        TRow::new(n.clone(), vec![format!("{n}{}", if *d { "/" } else { "" }), size, mode, owner, share])
                             .color(0, if *d { ACCENT } else { FG })
                             .color(2, if odd { YELLOW } else { MUTED })
                             .color(3, MUTED)
@@ -1632,7 +1641,7 @@ impl View for Storage {
                     if get(0).trim() != lv.name {
                         return Err(format!("type {} exactly to confirm", lv.name));
                     }
-                    volumes::lv_remove_plan(lv)
+                    volumes::lv_remove_plan(lv, lvs)
                 }
                 _ => return Ok(Act::None),
             }

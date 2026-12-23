@@ -152,7 +152,7 @@ for who in root nobody; do
     run "$CP" net whois --json 192.168.1.1 > "$T/w.json" 2>&1
     grep -q '"local": "a private address"' "$T/w.json" && ok "net whois --json 192.168.1.1: answered here" || bad "whois --json: $(head -c 200 "$T/w.json")"
     run "$CP" net whois > /dev/null 2> "$T/e.err"; rc=$?
-    [ "$rc" = 2 ] && grep -q usage "$T/e.err" && ok "net whois with nothing: the usage" || bad "whois with nothing: exit $rc"
+    [ "$rc" = 1 ] && grep -q usage "$T/e.err" && ok "net whois with nothing: the usage" || bad "whois with nothing: exit $rc"
     run "$CP" net whois -- --x > /dev/null 2> "$T/e.err"; rc=$?
     [ "$rc" = 1 ] && ok "net whois --x: refused ($(head -1 "$T/e.err" | cut -c1-50))" || bad "whois --x: exit $rc"
     if [ "$who" = nobody ]; then

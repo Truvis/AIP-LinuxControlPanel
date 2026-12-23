@@ -54,8 +54,7 @@ struct Data {
     fw: crate::sys::firewall::State,
     /// The firewall manager's own view (a heading and its lines).
     fw_detail: (String, Vec<String>),
-    /// The tool (ufw or firewalld) and the rules added to it. Err("") means not loaded this time:
-    /// the previous rules are kept.
+    /// The tool (ufw or firewalld) and the rules added to it, or why there are none.
     rules: Result<(String, Vec<Rule>), String>,
     /// Port forwards, masquerading and IP forwarding.
     nat: crate::sys::nat::State,
@@ -70,6 +69,16 @@ impl Default for Data {
     }
 }
 
+/// Which parts of [`Data`] a load read. The costly ones are read only for the tabs that show them;
+/// a load without them leaves them as they were.
+#[derive(Clone, Copy)]
+struct Got {
+    /// Sockets and who holds them (every process's open files): `listening` and `conns`.
+    sockets: bool,
+    /// The firewall: `fw`, `fw_detail`, `rules`, `nat` and `snap`.
+    firewall: bool,
+}
+
 /// The Network section.
 #[derive(Default)]
 pub struct Network {
@@ -79,8 +88,8 @@ pub struct Network {
     table: TableView,
     /// The text of Routes & DNS and Firewall.
     text: TextPane,
-    /// Loads `Data` in the background.
-    loader: Loader<Data>,
+    /// Loads `Data` in the background, and says which parts of it.
+    loader: Loader<(Data, Got)>,
     /// What was loaded last.
     data: Data,
     /// Works out who configures each interface (netplan, NetworkManager, ...), in the background.
@@ -390,9 +399,40 @@ impl Network {
         }
     }
 
+    /// Load interfaces, sockets, routes, DNS and the firewall in the background, in place of a load
+    /// under way. The sockets and the firewall only where the tab needs them (see [`Got`]).
+    fn load(&mut self, sh: &Shared) {
+        let fam: Family = sh.distro.family;
+        // the firewall's state and rules come from ufw, firewall-cmd, nft and systemctl (firewall-cmd
+        // is a Python program, slow to start): only for the tabs that show them, and once at first
+        let rules = (4..DIAG).contains(&self.sub) || self.ticks == 0;
+        // Interfaces, read again every 5 seconds, shows no sockets
+        let sockets = self.sub > 0 || self.ticks == 0;
+        self.loader.start(move || {
+            // one context, so the firewall's commands run once for the state, the rules and the view
+            let c = Ctx::system(fam);
+            let fw = if rules { crate::sys::firewall::state(&c) } else { Default::default() };
+            // listening and connected from one walk of every process's descriptors
+            let both = if sockets { net::sockets_both() } else { Default::default() };
+            let d = Data {
+                ifaces: net::interfaces(),
+                listening: both.0,
+                conns: both.1,
+                routes: net::routes(),
+                dns: net::dns(),
+                fw_detail: if rules { crate::sys::firewall::detail(&c, &fw) } else { Default::default() },
+                rules: if rules { crate::sys::firewall::rules(&c, &fw) } else { Ok(Default::default()) },
+                nat: if rules { crate::sys::nat::read(&c, &fw) } else { Default::default() },
+                snap: if rules { crate::sys::fwrules::read(&c) } else { Default::default() },
+                fw,
+            };
+            (d, Got { sockets, firewall: rules })
+        });
+    }
+
     /// Work out interface ownership in the background, unless that's already running.
     fn discover(&mut self, sh: &Shared) {
-        if self.disc.busy() {
+        if self.disc.fresh() {
             return;
         }
         let fam = sh.distro.family;
@@ -545,34 +585,11 @@ impl View for Network {
         "Network"
     }
 
-    /// Load interfaces, sockets, routes, DNS and the firewall in the background.
+    /// Load what the tab shows in the background, unless that is under way.
     fn activate(&mut self, sh: &Shared) {
-        if self.loader.busy() {
-            return;
+        if !self.loader.fresh() {
+            self.load(sh);
         }
-        let fam: Family = sh.distro.family;
-        // the firewall's state and rules come from ufw, firewall-cmd, nft and systemctl (firewall-cmd
-        // is a Python program, slow to start): only for the tabs that show them, and once at first
-        let rules = (4..DIAG).contains(&self.sub) || self.ticks == 0;
-        self.loader.start(move || {
-            // one context, so the firewall's commands run once for the state, the rules and the view
-            let c = Ctx::system(fam);
-            let fw = if rules { crate::sys::firewall::state(&c) } else { Default::default() };
-            // listening and connected from one walk of every process's descriptors
-            let both = net::sockets_both();
-            Data {
-                ifaces: net::interfaces(),
-                listening: both.0,
-                conns: both.1,
-                routes: net::routes(),
-                dns: net::dns(),
-                fw_detail: if rules { crate::sys::firewall::detail(&c, &fw) } else { Default::default() },
-                rules: if rules { crate::sys::firewall::rules(&c, &fw) } else { Err(String::new()) },
-                nat: if rules { crate::sys::nat::read(&c, &fw) } else { Default::default() },
-                snap: if rules { crate::sys::fwrules::read(&c) } else { Default::default() },
-                fw,
-            }
-        });
     }
 
     /// After a change: reload everything, ownership included.
@@ -581,11 +598,10 @@ impl View for Network {
         self.discover(sh);
     }
 
-    /// Take in finished loads; rules that weren't loaded this time keep their previous value.
+    /// Take in finished loads; what wasn't read this time keeps its previous value.
     fn poll(&mut self, _sh: &Shared) {
         self.diag.poll();
         self.mon.poll();
-        self.cap.poll();
         if let Some(t) = &mut self.ptree {
             t.poll();
         }
@@ -595,12 +611,13 @@ impl View for Network {
                 self.text.set(crate::views::plain(&self.tool_out, FG));
             }
         }
-        if let Some(mut d) = self.loader.poll() {
-            // a refresh that skipped the firewall keeps what was read last
-            if d.rules.as_ref().is_err_and(|e| e.is_empty()) {
-                d.rules = std::mem::replace(&mut self.data.rules, Ok(Default::default()));
-                d.fw = std::mem::take(&mut self.data.fw);
-                d.fw_detail = std::mem::take(&mut self.data.fw_detail);
+        if let Some((mut d, got)) = self.loader.poll() {
+            let old = std::mem::take(&mut self.data);
+            if !got.sockets {
+                (d.listening, d.conns) = (old.listening, old.conns);
+            }
+            if !got.firewall {
+                (d.fw, d.fw_detail, d.rules, d.nat, d.snap) = (old.fw, old.fw_detail, old.rules, old.nat, old.snap);
             }
             self.data = d;
             self.rebuild();
@@ -622,7 +639,7 @@ impl View for Network {
     fn tick(&mut self, sh: &Shared) {
         self.ticks += 1;
         if self.sub >= CAP {
-            self.cap.poll();
+            // takes in its packets as it draws
         } else if self.sub >= MON {
             self.mon.tick(sh);
         } else if self.sub >= DIAG {
@@ -1224,8 +1241,10 @@ impl View for Network {
         if self.sub == TRAFFIC {
             self.sample();
         }
-        if self.sub == 5 {
-            self.activate(sh);
+        // the sockets and the firewall may not have been read for a while: what was read last shows
+        // until the new answer is in (a load under way may be one without them)
+        if matches!(i, 1 | 2 | 4 | 5 | FORWARDING) {
+            self.load(sh);
         }
         self.table = TableView::default();
         self.text = TextPane::default();
@@ -1444,5 +1463,45 @@ impl Network {
             }
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refresh of Interfaces, which reads neither the sockets nor the firewall, leaves both as
+    /// they were: it used to turn Forwarding to "IPv4 forwarding off" on a machine that forwards.
+    #[test]
+    fn a_light_refresh_keeps_what_it_didnt_read() {
+        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
+        let mut n = Network::default();
+        let sock = Listener { proto: "tcp".into(), local: "0.0.0.0:22".into(), remote: String::new(), state: "LISTEN".into(), process: "1/sshd".into(), port: 22, exposed: true };
+        let load = |n: &mut Network, d: Data, sockets: bool, firewall: bool| {
+            n.loader.start(move || (d, Got { sockets, firewall }));
+            while n.loader.busy() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                n.poll(&sh);
+            }
+        };
+        let full = Data {
+            listening: vec![sock.clone()],
+            conns: vec![sock],
+            nat: crate::sys::nat::State { ip_forward: true, tool: "ufw".into(), ..Default::default() },
+            snap: crate::sys::fwrules::Snapshot { tabs: vec!["eth0".into()], ..Default::default() },
+            rules: Err("why".into()),
+            ..Default::default()
+        };
+        load(&mut n, full, true, true);
+        load(&mut n, Data { routes: vec!["default via 10.0.0.1".into()], ..Default::default() }, false, false);
+        assert_eq!((n.data.routes.len(), n.data.listening.len(), n.data.conns.len()), (1, 1, 1));
+        assert!(n.data.nat.ip_forward && n.data.nat.tool == "ufw" && n.data.snap.tabs == ["eth0"]);
+        assert_eq!(n.data.rules.as_ref().err().map(String::as_str), Some("why"));
+        n.sub = FORWARDING;
+        n.rebuild();
+        assert_eq!(n.table.rows[0].cells[1], "on");
+        // one that did read them replaces them
+        load(&mut n, Data::default(), true, true);
+        assert!(n.data.listening.is_empty() && !n.data.nat.ip_forward && n.data.rules.is_ok());
     }
 }

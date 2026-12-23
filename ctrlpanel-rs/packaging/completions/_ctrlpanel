@@ -200,6 +200,11 @@ _ctrlpanel() {
     argument)
       # a context per command (...:ctrlpanel-audit:), so zstyle settings can target one command
       curcontext=${curcontext%:*:*}:ctrlpanel-$words[1]:
+      # an option, wherever it is typed, for the commands whose words are completed by position below
+      if [[ $PREFIX == -* && $words[1] == (net|logs|shares|sshkey|mac|tune|fw|pkg|netdisk|controls|autostart|troubleshoot) && $words[2] != metrics ]]; then
+        _arguments $common '--json[JSON output]' '*:argument: '
+        return
+      fi
       case $words[1] in
         audit) _arguments $common '--json[JSON output]' '--fail-only[only failing checks]' && ret=0 ;;
         fix) _arguments $common '--failed[every failing check that is safe in bulk]' '*:check:_ctrlpanel_checks' && ret=0 ;;
@@ -221,7 +226,7 @@ _ctrlpanel() {
         vg) _arguments $common '--json[JSON output]' '1:subcommand:(add extend remove)' '*:name or device:_files -W /dev' && ret=0 ;;
         pv) _arguments $common '--json[JSON output]' '1:subcommand:(add remove)' '2:device:_files -W /dev' && ret=0 ;;
         disk)
-          case $words[3] in
+          case $words[2] in
             table) _arguments $common '1:subcommand:' '2:disk:_files -W /dev' '3:table:(gpt dos)' && ret=0 ;;
             part) _arguments $common '1:subcommand:' '2:disk:_files -W /dev' '3:size (or all): ' '4:kind:(linux swap efi)' && ret=0 ;;
             format) _arguments $common '1:subcommand:' '2:partition:_files -W /dev' '3:file system:(ext4 xfs btrfs vfat swap)' '4:label: ' && ret=0 ;;
@@ -334,13 +339,13 @@ _ctrlpanel() {
           ;;
         raid) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"md arrays and their members" check\:"start a check of an array" repair\:"start a repair of an array" idle\:"stop a check or repair" remove\:"take a member out" add\:"add a disk" conf\:"record the arrays in mdadm.conf" monitor\:"start mdadm'"'"'s monitor" schedule\:"check the arrays on a schedule"))' '2:array:_files -W /dev -g "md*"' '3:device:_files -W /dev' && ret=0 ;;
         netdisk)
-          if (( CURRENT == 4 )) && [[ $words[2] == nbd ]]; then
+          if (( CURRENT == 3 )) && [[ $words[2] == nbd ]]; then
             _values 'action' 'connect[connect an NBD export]' 'disconnect[disconnect a device]' && ret=0
-          elif (( CURRENT == 4 )) && [[ $words[2] == iscsi ]]; then
+          elif (( CURRENT == 3 )) && [[ $words[2] == iscsi ]]; then
             _values 'action' 'discover[list the targets of a portal]' 'login[log in to a target]' 'logout[log out of a target]' && ret=0
-          elif (( CURRENT == 5 )) && [[ $words[2] == boot ]]; then
+          elif (( CURRENT == 4 )) && [[ $words[2] == boot ]]; then
             _values 'state' on off && ret=0
-          elif (( CURRENT > 6 )); then
+          elif (( CURRENT >= 6 )); then
             _values 'option' 'port[the NBD port]' 'device[the nbdN device]' 'noboot[not at boot]' && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"NBD devices and iSCSI targets" nbd\:"connect or disconnect an NBD export" iscsi\:"discover, log in, log out" boot\:"at boot on or off" up\:"connect or log in now, as configured" down\:"disconnect or log out for now"))' && ret=0
@@ -356,22 +361,33 @@ _ctrlpanel() {
         backups) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"backup jobs, last success, schedule, destination" run\:"run a job now" enable\:"turn its timer on" disable\:"turn its timer off"))' '2:job:' && ret=0 ;;
         btrfs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"btrfs file systems, space, errors, scrub, snapshots" scrub\:"start a scrub" scrub-cancel\:"cancel the scrub running" balance\:"relocate partly used data chunks" snapshot\:"a read-only snapshot" delete\:"delete a snapshot" reset\:"reset the device error counters"))' '2:mount point:_files -/' '3:name or usage:' && ret=0 ;;
         flatpak) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"remotes, apps and runtimes" available\:"the apps a remote offers" remote-add\:"add a remote" remote-delete\:"delete a remote" install\:"install an app" remove\:"remove an app or runtime" update\:"update every app and runtime" unused\:"remove runtimes no app uses"))' && ret=0 ;;
-        pkg) _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" repos\:"the distribution'"'"'s repositories and common third-party ones" repo\:"turn a repository on or off" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, the security updates, or in full" repair\:"finish an interrupted install"))' '2:kind:(security full)' && ret=0 ;;
+        pkg)
+          if (( CURRENT == 3 )) && [[ $words[2] == upgrade ]]; then
+            _values 'what' 'security[security updates only]' 'full[may remove packages]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == repo ]]; then
+            _values 'action' 'on[turn it on, or add it]' 'off[turn it off, or remove it]' 'refresh[fetch its key again]' && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == recommended ]]; then
+            _values 'action' 'install[install the missing ones]' && ret=0
+          else
+            _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" repos\:"the distribution'"'"'s repositories and common third-party ones" repo\:"turn a repository on or off" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, the security updates, or in full" repair\:"finish an interrupted install"))' '2:kind:(security full)' && ret=0
+          fi
+          ;;
         fw)
-          # A new rule. CURRENT 4 is the word after the action (words[1] is fw), so the actions come one
-          # word late: at the action itself only the options are offered. From 5 on, a protocol or the
-          # from keyword.
-          if (( CURRENT == 4 )) && [[ $words[2] == (forward|masquerade) ]]; then
+          # words[1] is fw: CURRENT 3 is the word after the subcommand (a rule's action), 4 its port,
+          # and from 5 on a protocol or a keyword
+          if (( CURRENT == 3 )) && [[ $words[2] == (forward|masquerade) ]]; then
             _values 'what' add remove && ret=0
-          elif (( CURRENT == 4 )) && [[ $words[2] == ipforward ]]; then
+          elif (( CURRENT == 3 )) && [[ $words[2] == ipforward ]]; then
             _values 'IPv4 forwarding' on off && ret=0
-          elif (( CURRENT == 5 )) && [[ $words[2] == forward ]]; then
+          elif (( CURRENT == 4 )) && [[ $words[2] == forward ]]; then
             _values 'protocol' tcp udp && ret=0
-          elif (( CURRENT == 4 )) && [[ $words[2] == add ]]; then
+          elif (( CURRENT == 3 )) && [[ $words[2] == add ]]; then
             _values 'action' allow deny reject limit && ret=0
           elif (( CURRENT > 4 )) && [[ $words[2] == add ]]; then
             _values 'option' tcp udp any from on && ret=0
-          elif (( CURRENT == 4 )) && [[ $words[2] == rules ]]; then
+          elif (( CURRENT == 3 )) && [[ $words[2] == preset ]]; then
+            _values 'rule set' listening ssh web mail dns ntp dhcp files postgres mysql redis mongodb desktop && ret=0
+          elif (( CURRENT == 3 )) && [[ $words[2] == rules ]]; then
             _values 'interface' all ${(f)"$(ls /sys/class/net 2>/dev/null)"} && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" rules\:"every rule by interface" add\:"add a rule" edit\:"change a rule in place" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
@@ -393,7 +409,7 @@ _ctrlpanel() {
               _files && ret=0
             else
               local -a ifs=(/sys/class/net/*(N:t) any)
-              _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:(read seconds count snap size write promisc quiet filter)' '--json[JSON output]' && ret=0
+              _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:(read seconds count snap size write promisc quiet filter)' && ret=0
             fi
           elif (( CURRENT == 3 )) && [[ $words[2] == metrics ]]; then
             _values 'option' '--http[answer one scrape on standard input and output]' && ret=0
@@ -403,13 +419,13 @@ _ctrlpanel() {
             _values 'rule' rate errors drops down flap gateway dns internet egress && ret=0
           elif (( CURRENT >= 3 )) && [[ $words[2] == usage ]]; then
             local -a ifs=(/sys/class/net/*(N:t))
-            _alternative 'interfaces:interface:compadd -a ifs' 'words:range:(range 1h 6h 24h 7d 30d)' '--json[JSON output]' && ret=0
+            _alternative 'interfaces:interface:compadd -a ifs' 'words:range:(range 1h 6h 24h 7d 30d)' && ret=0
           elif (( CURRENT >= 3 )) && [[ $words[2] == (diagnose|speed|path|lan|compare) ]]; then
             # an interface, then the keywords (the value after a keyword is free)
             local -a ifs=(/sys/class/net/*(N:t)) kw=(target)
             [[ $words[2] == speed ]] && kw+=(server size small normal large streams)
             [[ $words[2] == lan ]] && kw+=(serve port seconds streams reverse)
-            _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:compadd -a kw' '--json[JSON output]' && ret=0
+            _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:compadd -a kw' && ret=0
           elif (( CURRENT == 3 )) && [[ $words[2] == (show|set|add|edit|remove|up|down) ]]; then
             # interface names: the entries of /sys/class/net; (N) makes no match an empty list, and :t
             # keeps the last part of each path
@@ -428,32 +444,35 @@ _ctrlpanel() {
           fi
           ;;
         controls)
-          if (( CURRENT == 4 )); then
-            case $words[3] in
+          # words[1] is controls: CURRENT 3 is the word after the control
+          if (( CURRENT == 3 )) && [[ $words[2] == (install|auditd|fail2ban|aide) ]]; then
+            case $words[2] in
               install) _values 'control' auditd apparmor fail2ban aide && ret=0 ;;
               auditd) _values 'auditd' 'summary[auditd in words, rules by purpose]' 'rules[every loaded rule]' 'privileged[rules for the privileged programs]' 'syscalls-on[turn system-call recording back on]' 'files[the files in rules.d]' 'samples[the sample rule sets]' 'get-samples[bring the samples back where dpkg leaves them out]' 'add[add sample rule files]' 'mine[your own rules, in the default file]' 'pick[copy rules from a sample set into the default file]' 'watch[record access to a file or folder]' 'rule[add or remove one rule]' 'stig[add the STIG set]' 'remove[remove a rules.d file]' && ret=0 ;;
               fail2ban) _values 'fail2ban' 'jails[the jails]' 'on[turn a jail on]' 'off[turn a jail off]' 'unban[let an address in again]' && ret=0 ;;
               aide) _values 'aide' 'rules[what it watches]' 'check[check now]' 'update[accept as the new baseline]' && ret=0 ;;
             esac
+          elif (( CURRENT == 4 )) && [[ $words[2] == auditd && $words[3] == rule ]]; then
+            _values 'rule' 'add[one rule as written, after --]' 'remove[by key or text]' && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((list\:"every control and its state" install\:"install a control" auditd\:"audit rules and sample rule sets" fail2ban\:"jails and banned addresses" aide\:"file integrity database"))' && ret=0
           fi
           ;;
         autostart)
-          if (( CURRENT == 4 )) && [[ $words[3] == me ]]; then
+          if (( CURRENT == 3 )) && [[ $words[2] == me ]]; then
             _values 'me' 'on[the panel opens for you again]' 'off[opt yourself out]' && ret=0
-          elif (( CURRENT >= 4 )) && [[ $words[3] == on ]]; then
+          elif (( CURRENT >= 3 )) && [[ $words[2] == on ]]; then
             _alternative 'users:user:_users' 'all:all:(all)' && ret=0
-          elif (( CURRENT == 4 )) && [[ $words[3] == allowed ]]; then
+          elif (( CURRENT == 3 )) && [[ $words[2] == allowed ]]; then
             _users && ret=0
           else
             _arguments $common '--json[JSON output]' '1:subcommand:((status\:"whether it is on, and for whom" on\:"open it on SSH logins" off\:"stop opening it" me\:"opt yourself out or back in" allowed\:"does it open for a user"))' && ret=0
           fi
           ;;
         troubleshoot)
-          if (( CURRENT == 4 )) && [[ $words[2] == history ]]; then
+          if (( CURRENT == 3 )) && [[ $words[2] == history ]]; then
             _values 'history' 'days[the days recorded]' 'on[start recording]' 'off[stop recording]' 'every[a sample every N minutes]' 'keep[keep N days]' 'today' 'yesterday' && ret=0
-          elif (( CURRENT == 5 )) && [[ $words[3] == every ]]; then
+          elif (( CURRENT == 4 )) && [[ $words[3] == every ]]; then
             _values 'minutes' 1 2 5 10 15 20 30 60 && ret=0
           else
             _arguments $common '--json[JSON output]' '1:seconds to sample, or history:(history)' && ret=0

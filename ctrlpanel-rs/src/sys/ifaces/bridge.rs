@@ -687,6 +687,13 @@ fn nm_remove(ctx: &Ctx, net: &Net, i: &Iface, plan: &mut Plan) -> Result<(), Str
         ports.push(u.clone());
     }
     let netplan_backed = files.iter().any(|f| f.starts_with("/etc/netplan/"));
+    // the whole file goes, so it may define nothing but the group and its ports
+    for f in files.iter().filter(|f| f.starts_with("/etc/netplan/")) {
+        let other: Vec<String> = netplan_names(&ctx.file(f).unwrap_or_default()).into_iter().filter(|n| *n != i.name && !i.ports.contains(n)).collect();
+        if !other.is_empty() {
+            return Err(format!("{f} defines {} too: edit it (e)", other.join(", ")));
+        }
+    }
     let reload = if netplan_backed { "netplan generate; nmcli connection reload" } else { "nmcli connection reload" };
     // after the files go (or come back): reload, and activate the ports (or the group) again if
     // the profiles exist and the group was active
@@ -708,6 +715,13 @@ fn nm_remove(ctx: &Ctx, net: &Net, i: &Iface, plan: &mut Plan) -> Result<(), Str
     }
     plan.after.push(vec!["sh".into(), "-c".into(), script]);
     Ok(())
+}
+
+/// The interfaces a netplan file defines.
+fn netplan_names(text: &str) -> Vec<String> {
+    let y = super::yaml(text);
+    let net = y.get("network");
+    super::NETPLAN_SECTIONS.iter().filter_map(|s| net?.get(s)).flat_map(|m| if let Y::M(v) = m { v.iter().map(|(k, _)| k.clone()).collect() } else { Vec::new() }).collect()
 }
 
 /// The [Section] of each line of a systemd unit-style file.
@@ -922,6 +936,24 @@ mod tests {
         let n2 = net(Owner::NetworkManager, vec![iface("eth1", Owner::Ifupdown)]);
         let g = new_group(&n2, "bridge", "br0", "eth1", "", Cfg::default()).unwrap();
         assert!(add_plan(&ctx, &n2, &g, None).unwrap_err().contains("ifupdown"));
+    }
+
+    /// NetworkManager with netplan behind it (Ubuntu): removing a bridge removes the file it is in, so
+    /// one that defines other interfaces too is refused.
+    #[test]
+    fn nm_remove_keeps_shared_netplan_files() {
+        let own = "network:\n  version: 2\n  renderer: NetworkManager\n  ethernets:\n    eth1:\n      dhcp4: false\n  bridges:\n    br0:\n      interfaces: [eth1]\n";
+        let shared = own.replace("    eth1:\n", "    eth0:\n      dhcp4: true\n    eth1:\n");
+        for (tag, text, ok) in [("nm-own", own.to_string(), true), ("nm-shared", shared, false)] {
+            let ctx = Ctx::fake(root(tag, &[("/etc/netplan/01-net.yaml", &text)]), Family::Debian, &[]);
+            let mut br = iface("br0", Owner::NetworkManager);
+            (br.id, br.file, br.group, br.ports) = ("bbbb".into(), "/etc/netplan/01-net.yaml".into(), "bridge".into(), vec!["eth1".into()]);
+            let p = remove_plan(&ctx, &net(Owner::NetworkManager, vec![br.clone()]), &br, None);
+            assert_eq!(p.is_ok(), ok, "{tag}: {p:?}");
+            if let Err(e) = p {
+                assert!(e.contains("defines eth0 too"), "{e}");
+            }
+        }
     }
 
     /// systemd-networkd: the .netdev, the group's .network, a member file that sorts first;

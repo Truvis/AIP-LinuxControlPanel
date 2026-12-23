@@ -107,8 +107,9 @@ metadata_expire=6h
 skip_if_unavailable=1
 EOF
     chmod 0644 "$rpm_repo"
-    # read the new repository now, so a missing or unsigned one fails here
-    $pm -q -y makecache --disablerepo='*' --enablerepo=ctrlpanel >/dev/null || die "$pm couldn't read the repository at $base/rpm"
+    # read the new repository now, so a missing or unsigned one fails here (skip_if_unavailable off
+    # for this one call: with it, dnf ignores the broken repository and says all is well)
+    $pm -q -y makecache --disablerepo='*' --enablerepo=ctrlpanel --setopt=ctrlpanel.skip_if_unavailable=0 >/dev/null || die "$pm couldn't read the repository at $base/rpm"
 }
 rpm_install() { $pm install -y -q ctrlpanel; }
 rpm_remove() {
@@ -215,8 +216,15 @@ main() {
         install)
             "${fam}_add"
             "${fam}_install"
-            command -v ctrlpanel >/dev/null 2>&1 || die "the package manager finished, but ctrlpanel isn't on PATH"
-            say "installed $(ctrlpanel --version); updates come with the system's (apt upgrade, dnf upgrade, pacman -Syu)"
+            [ -x /usr/bin/ctrlpanel ] || die "the package manager finished, but /usr/bin/ctrlpanel isn't there"
+            say "installed $(/usr/bin/ctrlpanel --version); updates come with the system's (apt upgrade, dnf upgrade, pacman -Syu)"
+            # an earlier install (bootstrap.sh, install.sh) in /usr/local/bin comes first on PATH, and
+            # the packages' updates would never show
+            first=$(command -v ctrlpanel 2>/dev/null || true)
+            case $first in
+                "" | /usr/bin/ctrlpanel | /bin/ctrlpanel) ;;
+                *) say "note: $first comes first on PATH, so plain 'ctrlpanel' still runs that one: remove it (packaging/install.sh --uninstall, or rm $first)" ;;
+            esac
             say "start it with: sudo ctrlpanel"
             ;;
     esac

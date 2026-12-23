@@ -155,6 +155,26 @@ on each tool's own systems when written (the five network tools' `e2e-net.sh`, `
 servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its directory, the apps labs,
 `e2e-repos.sh`'s third-party mirrors).
 
+### Results (2026-12-23, security and performance review)
+
+`sweep.py` with the release binary (`release.sh`) and with the one from before the review, in the
+same containers without a network, so what needs a mirror fails in both. No suite's count differs.
+
+| Distribution | systemd | Suites | Checks passed | Failed, with either binary |
+|---|---|---|---|---|
+| Ubuntu 24.04 | systemd 255 | 25 | 983 | 1: installing a package (no mirror) |
+| Debian 12 | systemd 252 | 25 (11 with the old binary) | 983 | 1: the same |
+| AlmaLinux 9 | systemd 252 | 26 | 908 | 13: the same, and 12 of `e2e-rhel-checks.sh` that need installed kernels |
+
+The command-line matrix (300 cases as root, 299 as nobody) passed on all three. Not run: the popup
+audits, the other distributions, the QEMU suites.
+
+On one machine, without a container: `ui_click_test.py` 1,389 actions, each with a reaction (it had
+been trying 18 since the key bar got its box); `popup_test.py` 51; `status_links_ui.py` 10;
+`tui_fuzz.py` 6 sessions as root and 6 as nobody; the fuzz tests at twenty times their usual number of
+cases. The terminal panel (F12) with `yes` running for 8 seconds: 47 MiB, Ctrl-C answered in 0.09 s;
+before, 528 MiB and growing, Ctrl-C and q never answered.
+
 ### Results (2026-12-23)
 
 `sweep.py` on main as of #137, every suite: both popup audits (as root and as nobody) and the

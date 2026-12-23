@@ -1,0 +1,87 @@
+# Copyright (c) 2026 TRUValue Information Security
+# SPDX-License-Identifier: MIT
+#
+# Tests every pull request and every commit on main: the unit tests (debug build, so an integer
+# overflow panics), clippy, the oldest Rust the crate says it builds with, the shell and Python
+# scripts' syntax, and every command-line form as root and as nobody (cli_matrix.py: nothing may
+# panic, hang or record a change). It publishes nothing and has no secrets: release.yml does that.
+# Third-party actions are pinned to full commit SHAs, as there.
+
+name: test
+
+on:
+  # not pull_request_target: a fork's code must never run with this repository's token or secrets
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# a newer push to the same branch makes the run before it pointless
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: ctrlpanel-rs
+
+jobs:
+  test:
+    name: Unit tests, command line
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # the completion tests skip a shell that isn't there
+      - run: sudo apt-get update -q && sudo apt-get install -y -q zsh fish
+      - run: cargo test --locked
+      - name: Every command-line form, as root and as nobody
+        run: |
+          cargo build --locked
+          # a copy where nobody can run it (the runner's home is private)
+          sudo install -m 0755 target/debug/ctrlpanel /usr/local/bin/ctrlpanel
+          sudo python3 tests/e2e/cli_matrix.py root /usr/local/bin/ctrlpanel -- env
+          sudo python3 tests/e2e/cli_matrix.py nobody /usr/local/bin/ctrlpanel 65534 -- env
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # One Rust, not the runner's newest: each release adds lints, and with warnings as errors one
+      # would fail every open pull request on the day it comes out. Raise it when convenient.
+      CLIPPY_RUST: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install "$CLIPPY_RUST" --profile minimal -c clippy
+          cargo "+$CLIPPY_RUST" clippy --locked --all-targets --no-deps -- -D warnings
+
+  msrv:
+    name: The oldest Rust it says it needs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          msrv=$(awk -F'"' '/^rust-version = / { print $2; exit }' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --locked
+
+  scripts:
+    name: Scripts parse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh packaging/check-scripts.sh

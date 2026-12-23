@@ -1789,11 +1789,15 @@ mod tests {
     /// query to a fake server here, and a refused port.
     #[test]
     fn probes_against_loopback() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let a = l.local_addr().unwrap();
-        assert!(tcp_probe(a, None, Duration::from_secs(2)).is_ok());
-        drop(l);
-        assert!(tcp_probe(a, None, Duration::from_secs(2)).unwrap_err().contains("refused"));
+        // a port nobody listens on any more: another test may be given it at once, so a few are tried
+        let refused = (0..20).any(|_| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            assert!(tcp_probe(a, None, Duration::from_secs(2)).is_ok());
+            drop(l);
+            tcp_probe(a, None, Duration::from_secs(2)).is_err_and(|e| e.contains("refused"))
+        });
+        assert!(refused);
         // a one-shot DNS server on 127.0.0.1:53 needs root; answer on another port instead by
         // checking the parser end to end with a reply built from the query
         let q = build_query(7, "example.org", 1).unwrap();

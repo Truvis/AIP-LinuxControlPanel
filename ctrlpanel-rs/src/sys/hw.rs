@@ -333,19 +333,26 @@ fn zone_read(z: &Zone) -> Vec<(&'static str, f64, String)> {
 }
 
 /// Every temperature hwmon and the thermal zones offer, CPU first, then drives, then the rest.
-/// [`temps`] of this machine, read at most once every 2 seconds: the top bar's meter and the
-/// Dashboard both want it every 5, and each read walks every hwmon device and thermal zone.
-pub fn temps_now() -> Vec<Temp> {
-    static LAST: std::sync::Mutex<Option<(std::time::Instant, Vec<Temp>)>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, t)) = last.as_ref()
-        && at.elapsed() < std::time::Duration::from_secs(2)
-    {
-        return t.clone();
+/// [`temps`] of this machine as last read; None until the first reading is in. When that one is 5
+/// seconds old, a new one starts on a thread of its own: each walks every hwmon device and thermal
+/// zone, and a sensor can take its time (a drive's is a command to the drive), while the top bar's
+/// meter and the Dashboard ask from the screen's own thread.
+pub fn temps_now() -> Option<Vec<Temp>> {
+    /// When the newest reading started, whether it is still going, and the last one's result.
+    static LAST: std::sync::Mutex<(Option<std::time::Instant>, bool, Option<Vec<Temp>>)> = std::sync::Mutex::new((None, false, None));
+    let lock = || LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = lock();
+    if !last.1 && last.0.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5)) {
+        last.0 = Some(std::time::Instant::now());
+        last.1 = true;
+        std::thread::spawn(move || {
+            let t = temps(&Root::default());
+            let mut last = lock();
+            last.1 = false;
+            last.2 = Some(t);
+        });
     }
-    let t = temps(&Root::default());
-    *last = Some((std::time::Instant::now(), t.clone()));
-    t
+    last.2.clone()
 }
 
 pub fn temps(root: &Root) -> Vec<Temp> {

@@ -505,6 +505,9 @@ pub fn audit_immutable_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.have("auditctl") {
         return Finding::na("auditd isn't installed");
     }
+    if !ctx.blocked(["/etc/audit/rules.d", "/etc/audit/audit.rules"]).is_empty() {
+        return Finding::error("can't read the audit rules (needs root)");
+    }
     // what the next boot loads: augenrules (auditd.service on audit 3, audit-rules.service on
     // audit 4) rebuilds audit.rules from rules.d at every boot, in name order; while the rules
     // are locked it refuses to rebuild, so audit.rules can lag behind until then

@@ -16,7 +16,8 @@
 //!   The disk appears as /dev/sdX.
 //!
 //! A file system on either goes in fstab with _netdev (systemd.mount(5)), so it is mounted after
-//! the network is up. A device that is mounted isn't disconnected from here.
+//! the network is up. A device that is in use (mounted, or under LVM, LUKS or RAID) isn't
+//! disconnected from here.
 
 use std::collections::BTreeMap;
 
@@ -50,8 +51,10 @@ pub struct Nbd {
     pub size: u64,
     /// nbd@nbdN.service is enabled.
     pub boot: bool,
-    /// Where it (or a partition of it) is mounted.
+    /// Where it (or a partition of it, or a volume on it) is mounted.
     pub mounted: Vec<String>,
+    /// What else uses it: LVM volumes, LUKS devices and RAID arrays on it, swap.
+    pub held: Vec<String>,
 }
 
 /// One iSCSI target: a node record, logged in or not.
@@ -67,8 +70,10 @@ pub struct Iscsi {
     pub disks: Vec<String>,
     /// node.startup automatic.
     pub boot: bool,
-    /// Where its disks (or their partitions) are mounted.
+    /// Where its disks (or their partitions, or volumes on them) are mounted.
     pub mounted: Vec<String>,
+    /// What else uses them: LVM volumes, LUKS devices and RAID arrays on them, swap.
+    pub held: Vec<String>,
 }
 
 /// Network block devices.
@@ -118,6 +123,58 @@ fn mounted_on(mounts: &str, dev: &str) -> Vec<String> {
             (name == dev || is_part).then(|| at.to_string())
         })
         .collect()
+}
+
+/// The block devices made of `dev`, by the kernel's names, itself first: its partitions, and what
+/// LVM, LUKS, RAID or multipath built on any of them (sysfs holders).
+fn stacked(ctx: &Ctx, dev: &str) -> Vec<String> {
+    let mut v = vec![dev.to_string()];
+    let mut i = 0;
+    while i < v.len() && v.len() < 256 {
+        let dir = format!("/sys/class/block/{}", v[i]);
+        let parts = ctx.list(&dir).into_iter().filter(|n| n.starts_with(&v[i]) && ctx.exists(&format!("{dir}/{n}/partition")));
+        let more: Vec<String> = parts.chain(ctx.list(&format!("{dir}/holders"))).filter(|n| !v.contains(n)).collect();
+        v.extend(more);
+        i += 1;
+    }
+    v
+}
+
+/// What uses `dev`: where it and everything made of it is mounted (`mounts`: /proc/self/mounts),
+/// and the names of the volumes, LUKS devices and arrays on it, with swap areas (`swaps`:
+/// /proc/swaps). A mounted LVM volume is /dev/mapper/VG-LV there, which says nothing of the disk
+/// under it.
+fn uses(ctx: &Ctx, mounts: &str, swaps: &str, dev: &str) -> (Vec<String>, Vec<String>) {
+    let (mut mounted, mut held) = (mounted_on(mounts, dev), Vec::new());
+    for n in stacked(ctx, dev) {
+        let dm = ctx.file(&format!("/sys/class/block/{n}/dm/name")).map(|t| t.trim().to_string()).unwrap_or_default();
+        let nodes = [format!("/dev/{n}"), format!("/dev/mapper/{dm}")];
+        let on = |text: &str| -> Vec<Vec<String>> { text.lines().map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|w| w.first().is_some_and(|s| nodes.contains(s))).collect() };
+        for at in on(mounts).into_iter().filter_map(|w| w.get(1).cloned()) {
+            if !mounted.contains(&at) {
+                mounted.push(at);
+            }
+        }
+        if n != dev && !ctx.exists(&format!("/sys/class/block/{n}/partition")) {
+            held.push(if dm.is_empty() { n.clone() } else { dm.clone() });
+        }
+        if !on(swaps).is_empty() {
+            held.push(format!("swap on {n}"));
+        }
+    }
+    (mounted, held)
+}
+
+/// Err when `what` is in use: disconnecting it would break what is mounted from it, or what runs on
+/// a volume made of it (a virtual machine's disk).
+fn refuse_used(what: &str, mounted: &[String], held: &[String]) -> Result<(), String> {
+    if !mounted.is_empty() {
+        return Err(format!("{what} is mounted on {}: unmount it first", mounted.join(", ")));
+    }
+    if !held.is_empty() {
+        return Err(format!("{what} is in use by {}: stop that first (vgchange -an, cryptsetup close, mdadm --stop, swapoff)", held.join(", ")));
+    }
+    Ok(())
 }
 
 /// `iscsiadm -m session -P 3`: (target, portal, disks) per session.
@@ -246,6 +303,7 @@ fn nbd_enabled(ctx: &Ctx, dev: &str) -> bool {
 pub fn read(ctx: &Ctx) -> State {
     let mut st = State { nbd_client: ctx.have("nbd-client"), nbd_module: ctx.exists("/sys/module/nbd"), udevadm: ctx.have("udevadm"), iscsiadm: ctx.have("iscsiadm"), ..Default::default() };
     let mounts = ctx.file("/proc/self/mounts").unwrap_or_default();
+    let swaps = ctx.file("/proc/swaps").unwrap_or_default();
     let mut by_dev: BTreeMap<String, Nbd> = BTreeMap::new();
     for (dev, host, export, opts) in nbdtab(&ctx.file(NBDTAB).unwrap_or_default()) {
         by_dev.insert(dev.clone(), Nbd { dev, host, export, opts, ..Default::default() });
@@ -261,7 +319,7 @@ pub fn read(ctx: &Ctx) -> State {
     }
     for n in by_dev.values_mut() {
         n.boot = nbd_wanted(ctx, &n.dev) || nbd_enabled(ctx, &n.dev);
-        n.mounted = mounted_on(&mounts, &n.dev);
+        (n.mounted, n.held) = uses(ctx, &mounts, &swaps, &n.dev);
     }
     st.nbd = by_dev.into_values().collect();
     if st.iscsiadm {
@@ -283,7 +341,14 @@ pub fn read(ctx: &Ctx) -> State {
             }
         }
         for i in list.iter_mut() {
-            i.mounted = i.disks.iter().flat_map(|d| mounted_on(&mounts, d)).collect();
+            for d in &i.disks {
+                let (m, h) = uses(ctx, &mounts, &swaps, d);
+                i.mounted.extend(m);
+                i.held.extend(h);
+            }
+            // an array over two of its disks is one thing in the way
+            i.held.sort();
+            i.held.dedup();
         }
         st.iscsi = list;
     }
@@ -385,9 +450,7 @@ pub fn nbd_connect_plan(ctx: &Ctx, st: &State, host: &str, export: &str, port: &
 pub fn nbd_disconnect_plan(ctx: &Ctx, st: &State, dev: &str) -> Result<Plan, String> {
     let dev = dev.trim().trim_start_matches("/dev/");
     let n = st.nbd.iter().find(|n| n.dev == dev).ok_or_else(|| format!("no NBD device {}", crate::util::sanitize(dev)))?;
-    if !n.mounted.is_empty() {
-        return Err(format!("/dev/{dev} is mounted on {}: unmount it first", n.mounted.join(", ")));
-    }
+    refuse_used(&format!("/dev/{dev}"), &n.mounted, &n.held)?;
     let mut plan = Plan::new(format!("Disconnect /dev/{dev}{}", if n.host.is_empty() { String::new() } else { format!(" ({} on {})", n.export, n.host) }), "netdisk");
     if n.connected {
         let undo = if n.host.is_empty() { vec!["true".to_string()] } else { vec!["nbd-client".to_string(), dev.to_string()] };
@@ -571,16 +634,14 @@ pub fn up_plan(st: &State, what: &str) -> Result<Plan, String> {
 }
 
 /// Disconnect or log out now, keeping the configuration (nbdtab, the node record, boot), so `up`
-/// brings it back. Refused while its disk is mounted.
+/// brings it back. Refused while its disk is in use.
 pub fn down_plan(st: &State, what: &str) -> Result<Plan, String> {
     let w = what.trim().trim_start_matches("/dev/");
     if let Some(n) = st.nbd.iter().find(|n| n.dev == w) {
         if !n.connected {
             return Err(format!("/dev/{w} isn't connected"));
         }
-        if !n.mounted.is_empty() {
-            return Err(format!("/dev/{w} is mounted on {}: unmount it first", n.mounted.join(", ")));
-        }
+        refuse_used(&format!("/dev/{w}"), &n.mounted, &n.held)?;
         if n.host.is_empty() {
             return Err(format!("/dev/{w} isn't in {NBDTAB}, so it couldn't be brought back: disconnect it with x"));
         }
@@ -591,9 +652,7 @@ pub fn down_plan(st: &State, what: &str) -> Result<Plan, String> {
         if !i.logged_in {
             return Err(format!("{} isn't logged in", i.target));
         }
-        if !i.mounted.is_empty() {
-            return Err(format!("its disk is mounted on {}: unmount it first", i.mounted.join(", ")));
-        }
+        refuse_used("its disk", &i.mounted, &i.held)?;
         let node = |op: &str| -> Vec<String> { ["iscsiadm", "-m", "node", "-T", &i.target, "-p", &i.portal, op].iter().map(|s| s.to_string()).collect() };
         return Ok(Plan::new(format!("Log out of the iSCSI target {} for now (its node record stays)", i.target), "netdisk").step(Step::Run { argv: node("--logout"), undo: Some(node("--login")) }));
     }
@@ -603,9 +662,7 @@ pub fn down_plan(st: &State, what: &str) -> Result<Plan, String> {
 /// Log out of an iSCSI target and forget it (its node record).
 pub fn iscsi_logout_plan(st: &State, target: &str) -> Result<Plan, String> {
     let i = st.iscsi.iter().find(|i| i.target == target).ok_or_else(|| format!("no iSCSI target {}", crate::util::sanitize(target)))?;
-    if !i.mounted.is_empty() {
-        return Err(format!("its disk is mounted on {}: unmount it first", i.mounted.join(", ")));
-    }
+    refuse_used("its disk", &i.mounted, &i.held)?;
     let node = |op: &[&str]| -> Vec<String> {
         let mut v: Vec<String> = ["iscsiadm", "-m", "node", "-T", &i.target, "-p", &i.portal].iter().map(|s| s.to_string()).collect();
         v.extend(op.iter().map(|s| s.to_string()));
@@ -616,7 +673,10 @@ pub fn iscsi_logout_plan(st: &State, target: &str) -> Result<Plan, String> {
         plan.steps.push(Step::Run { argv: node(&["--logout"]), undo: Some(node(&["--login"])) });
     }
     let startup = if i.boot { "automatic" } else { "manual" };
-    plan.steps.push(Step::Run { argv: node(&["-o", "delete"]), undo: Some(vec!["sh".into(), "-c".into(), format!("iscsiadm -m node -o new -T '{}' -p '{}' && iscsiadm -m node -T '{}' -p '{}' -o update -n node.startup -v {startup}", i.target, i.portal, i.target, i.portal)]) });
+    // the names are the script's arguments, never part of its text: the target's comes from the
+    // server's discovery answer, and iscsiadm checks no more than its length
+    let back = "iscsiadm -m node -o new -T \"$1\" -p \"$2\" && iscsiadm -m node -T \"$1\" -p \"$2\" -o update -n node.startup -v \"$3\"";
+    plan.steps.push(Step::Run { argv: node(&["-o", "delete"]), undo: Some(crate::engine::owned(&["sh", "-c", back, "sh", &i.target, &i.portal, startup])) });
     Ok(plan)
 }
 
@@ -819,5 +879,38 @@ mod tests {
         assert_eq!(portal("[fd00::5]").unwrap(), "[fd00::5]:3260");
         assert!(portal("a;b").is_err());
         assert!(valid_export("data") && !valid_export("two words") && !valid_export("a#b"));
+    }
+
+    /// A disk under LVM is in use though no line of the mounts names it: what is built on it is
+    /// followed through sysfs holders, and logging out or disconnecting is refused.
+    #[test]
+    fn used_through_lvm() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-netdisk-lvm-{}", std::process::id())));
+        for (p, t) in [("sdb/sdb1/partition", "1\n"), ("sdb1/partition", "1\n"), ("sdb/size", "1\n"), ("sdb1/holders/dm-3/x", ""), ("dm-3/dm/name", "vg-data\n"), ("dm-3/holders/md0/x", ""), ("nbd0/holders/dm-4/x", ""), ("dm-4/dm/name", "vg-idle\n"), ("sdc/size", "1\n")] {
+            root.write_atomic(&format!("/sys/class/block/{p}"), t.as_bytes(), 0o644, None).unwrap();
+        }
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        assert_eq!(uses(&ctx, "/dev/mapper/vg-data /srv xfs rw 0 0\n", "", "sdb"), (vec!["/srv".to_string()], vec!["vg-data".to_string(), "md0".into()]));
+        assert_eq!(uses(&ctx, "/dev/sda1 / ext4 rw 0 0\n", "Filename Type Size Used Priority\n/dev/sdc partition 1 0 -2\n", "sdc"), (vec![], vec!["swap on sdc".to_string()]));
+        let held = uses(&ctx, "", "", "nbd0").1;
+        let st = State { nbd: vec![Nbd { dev: "nbd0".into(), host: "h".into(), connected: true, held, ..Default::default() }], iscsi: vec![Iscsi { target: "iqn.2026-12.test:d1".into(), logged_in: true, mounted: vec!["/srv".into()], ..Default::default() }], ..Default::default() };
+        assert!(down_plan(&st, "nbd0").unwrap_err().contains("in use by vg-idle"));
+        assert!(nbd_disconnect_plan(&ctx, &st, "nbd0").unwrap_err().contains("in use by vg-idle"));
+        assert!(iscsi_logout_plan(&st, "iqn.2026-12.test:d1").unwrap_err().contains("mounted on /srv"));
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// The names in the undo of a logout are arguments: a server can answer discovery with any name, and
+    /// one with a quote ran as root when the logout was rolled back.
+    #[test]
+    fn iscsi_names_are_not_shell() {
+        let target = "iqn.2026-12.test:a';touch${IFS}pwned;'";
+        let st = State { iscsi: vec![Iscsi { target: target.into(), portal: "10.0.0.5:3260".into(), ..Default::default() }], ..Default::default() };
+        let p = iscsi_logout_plan(&st, target).unwrap();
+        let Some(Step::Run { undo: Some(u), .. }) = p.steps.last() else { panic!() };
+        assert!(u[..2] == ["sh", "-c"] && !u[2].contains("touch") && u[3..] == ["sh", target, "10.0.0.5:3260", "manual"], "{u:?}");
+        // run by sh, with iscsiadm printing what it was given
+        let o = std::process::Command::new("sh").args(["-c", &format!("iscsiadm() {{ printf '%s|' \"$@\"; }}; {}", u[2])]).args(&u[3..]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), format!("-m|node|-o|new|-T|{target}|-p|10.0.0.5:3260|-m|node|-T|{target}|-p|10.0.0.5:3260|-o|update|-n|node.startup|-v|manual|"));
     }
 }

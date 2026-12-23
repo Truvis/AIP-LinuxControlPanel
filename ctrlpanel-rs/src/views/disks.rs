@@ -65,7 +65,7 @@ fn fs_color(fs: &str) -> Color {
 impl Disks {
     /// Read the disks again, in the background.
     pub fn activate(&mut self) {
-        if self.loader.busy() {
+        if self.loader.fresh() {
             return;
         }
         self.loader.start(disks::snapshot);
@@ -259,7 +259,8 @@ impl Disks {
                 match p.mounts.first() {
                     // its options as mounted now (a local file system: no network wait)
                     Some(t) => {
-                        let opts = crate::sys::storage::mounts_within(false, std::time::Duration::from_millis(300)).into_iter().find(|m| m.target == *t).map(|m| m.options).unwrap_or_default();
+                        let mounts = crate::sys::storage::parse_mountinfo(&crate::util::read("/proc/self/mountinfo"), false);
+                        let opts = mounts.into_iter().find(|m| m.target == *t).map(|m| m.options).unwrap_or_default();
                         Act::plan(crate::sys::manage::remount_plan(t, &p.fstype, &opts, &crate::sys::manage::fstab_now()))
                     }
                     None => Act::info("it isn't mounted: m mounts it"),
@@ -313,5 +314,28 @@ impl Disks {
             Some(Item::Part(..)) => vec![("f", "format"), ("m", "mount"), ("M", "remount"), ("u", "unmount"), ("d", "delete"), ("r", "read again")],
             None => vec![("r", "read again")],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read under way when a partition is made (or any change applied) is read again: its answer
+    /// showed the disks as they were before.
+    #[test]
+    fn a_change_during_a_read_reads_again() {
+        let mut d = Disks::default();
+        d.loader.start(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Snapshot { sfdisk: true, devs: vec![disks::Dev { name: "before".into(), ..Default::default() }], tables: vec![None], busy: vec![vec![]] }
+        });
+        crate::app::note_change();
+        d.activate();
+        while d.loader.busy() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            d.poll();
+        }
+        assert!(!d.snap.devs.iter().any(|x| x.name == "before"));
     }
 }

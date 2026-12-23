@@ -153,6 +153,59 @@ fn norm(rule: &str) -> String {
     rule.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What the kernel would compare of a rule (audit_compare_rule in kernel/auditfilter.c): two
+/// that are the same here are one to it, however they are written. `-w P -p wa -k K` is `-a
+/// always,exit -F path=P -F perm=wa -F key=K` (dir= for a folder: auditctl looks); list and
+/// action, -S a,b and -S b -S a, and the ways to write an unset auid have no order or spelling.
+fn same(rule: &str) -> String {
+    let w: Vec<&str> = rule.split_whitespace().collect();
+    let sorted = |s: &str| {
+        let mut c: Vec<char> = s.chars().collect();
+        c.sort_unstable();
+        c.into_iter().collect::<String>()
+    };
+    let path = |p: &str| if p.len() > 1 { p.trim_end_matches('/').to_string() } else { p.to_string() };
+    let (mut head, mut calls, mut fields, mut keys) = (String::new(), rule_calls(rule), Vec::new(), Vec::new());
+    let mut watch: Option<(String, String)> = None;
+    for (i, t) in w.iter().enumerate() {
+        let Some(v) = w.get(i + 1) else { break };
+        match *t {
+            "-w" => watch = Some((path(v), "arwx".into())),
+            "-p" => watch = watch.map(|(p, _)| (p, sorted(v))),
+            "-a" | "-A" => {
+                let mut l: Vec<&str> = v.split(',').collect();
+                l.sort_unstable();
+                head = l.join(",");
+            }
+            "-k" => keys.push(v.to_string()),
+            "-C" => fields.push(format!("C {v}")),
+            "-F" => match v.split_once('=') {
+                Some(("key", k)) => keys.push(k.to_string()),
+                Some(("perm", p)) => fields.push(format!("perm={}", sorted(p))),
+                Some((k @ ("path" | "dir"), p)) => fields.push(format!("{k}={}", path(p))),
+                Some((k, "-1" | "4294967295")) if k.starts_with("auid") => fields.push(format!("{k}=unset")),
+                _ => fields.push(v.to_string()),
+            },
+            _ => {}
+        }
+    }
+    calls.sort();
+    calls.dedup();
+    // a watch in the longer form: a path and what is done to it, no calls, no architecture
+    if let [f, p] = fields.as_slice()
+        && head == "always,exit"
+        && calls.is_empty()
+        && let (Some(f), Some(p)) = (f.strip_prefix("path=").or(f.strip_prefix("dir=")), p.strip_prefix("perm="))
+    {
+        watch = Some((f.to_string(), p.to_string()));
+    }
+    match watch {
+        Some((p, perms)) => format!("watch {p} {perms} key={}", keys.join(",")),
+        None if head.is_empty() => norm(rule),
+        None => format!("{head} {} {} key={}", calls.join(","), fields.join(" "), keys.join(",")),
+    }
+}
+
 /// The system calls a rule names (-S a,b -S c).
 pub fn rule_calls(rule: &str) -> Vec<String> {
     let w: Vec<&str> = rule.split_whitespace().collect();
@@ -292,11 +345,11 @@ pub fn fit(text: &str, m: &Machine) -> (String, Vec<(String, String)>) {
     for l in text.lines() {
         if is_rule(l) && (l.trim_start().starts_with("-a") || l.trim_start().starts_with("-w")) {
             match fit_rule(l, m) {
-                Ok(r) if seen.contains(&norm(&r)) => {
+                Ok(r) if seen.contains(&same(&r)) => {
                     out.push_str(&format!("## left out by ctrlpanel: the same as a rule above on this machine\n# {}\n", l.trim()));
                 }
                 Ok(r) => {
-                    seen.push(norm(&r));
+                    seen.push(same(&r));
                     out.push_str(&r);
                     out.push('\n');
                 }
@@ -484,17 +537,40 @@ fn can_change(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-/// The rules in the other files of rules.d (all but `except`), normalised, with their file: the
-/// kernel refuses a rule it already has ("File exists"), and the whole load fails with it.
+/// The rules in the other files of rules.d (all but `except`), as [`same`] writes them, with
+/// their file: the kernel refuses a rule it already has ("Rule exists"), and the whole load fails
+/// with it.
 fn rules_elsewhere(ctx: &Ctx, except: &str) -> Vec<(String, String)> {
     let dir = crate::sys::controls::RULES_D;
     let mut out = Vec::new();
     for n in ctx.list(dir).into_iter().filter(|n| n.ends_with(".rules") && *n != except) {
         for l in ctx.file(&format!("{dir}/{n}")).unwrap_or_default().lines().filter(|l| is_rule(l)) {
-            out.push((n.clone(), norm(l)));
+            out.push((n.clone(), same(l)));
         }
     }
     out
+}
+
+/// `text` for the file `name` of rules.d, with each rule another file there loads already, or a
+/// line above has, commented out with where it is; and how many were.
+pub(crate) fn without_loaded(ctx: &Ctx, name: &str, text: &str) -> (String, usize) {
+    let mut have = rules_elsewhere(ctx, name);
+    let mut twice = 0;
+    let text = text
+        .lines()
+        .map(|l| {
+            if !is_rule(l) {
+                return format!("{l}\n");
+            }
+            if let Some((f, _)) = have.iter().find(|(_, x)| *x == same(l)) {
+                twice += 1;
+                return format!("## left out by ctrlpanel: already in {f}\n# {l}\n");
+            }
+            have.push((name.to_string(), same(l)));
+            format!("{l}\n")
+        })
+        .collect();
+    (text, twice)
 }
 
 /// The plan that appends rules to the default file and loads the rules: each with its comment
@@ -503,11 +579,11 @@ fn rules_elsewhere(ctx: &Ctx, except: &str) -> Vec<(String, String)> {
 pub fn add_rules_plan(ctx: &Ctx, existing: Option<&str>, rules: &[SampleRule], source: &str) -> Result<Plan, String> {
     can_change(ctx)?;
     let mut text = existing.map(str::to_string).unwrap_or_else(|| CUSTOM_HEADER.to_string());
-    let have: Vec<String> = text.lines().filter(|l| is_rule(l)).map(norm).collect();
+    let have: Vec<String> = text.lines().filter(|l| is_rule(l)).map(same).collect();
     let custom_name = CUSTOM.rsplit('/').next().unwrap_or(CUSTOM);
     let elsewhere = rules_elsewhere(ctx, custom_name);
-    let from = |r: &SampleRule| elsewhere.iter().find(|(_, x)| *x == norm(&r.rule)).map(|(f, _)| f.clone());
-    let new: Vec<&SampleRule> = rules.iter().filter(|r| !have.contains(&norm(&r.rule)) && from(r).is_none()).collect();
+    let from = |r: &SampleRule| elsewhere.iter().find(|(_, x)| *x == same(&r.rule)).map(|(f, _)| f.clone());
+    let new: Vec<&SampleRule> = rules.iter().filter(|r| !have.contains(&same(&r.rule)) && from(r).is_none()).collect();
     let loaded: Vec<String> = rules.iter().filter_map(from).collect();
     if new.is_empty() {
         if let Some(f) = loaded.first() {
@@ -609,18 +685,7 @@ pub fn add_set_plan(ctx: &Ctx, set: &Set, files: &[String], m: &Machine, homes: 
     let (text, dropped) = prepared(set, m, homes);
     // a rule another file already loads (picked into the default file, say) is commented out:
     // the kernel refuses a rule twice, and the whole load fails with it
-    let elsewhere = rules_elsewhere(ctx, set.file);
-    let mut twice = 0;
-    let text: String = text
-        .lines()
-        .map(|l| match elsewhere.iter().find(|(_, x)| is_rule(l) && *x == norm(l)) {
-            Some((f, _)) => {
-                twice += 1;
-                format!("## left out by ctrlpanel: already in {f}\n# {l}\n")
-            }
-            None => format!("{l}\n"),
-        })
-        .collect();
+    let (text, twice) = without_loaded(ctx, set.file, &text);
     let mut plan = Plan::new(format!("Add the {} audit rules ({})", set.title, set.file), "controls").step(Step::Write { path: format!("{}/{}", crate::sys::controls::RULES_D, set.file), content: text, mode: 0o640 });
     load_steps(&mut plan);
     plan.notes.push(format!("{}: {}", set.title, set.noise));
@@ -738,6 +803,57 @@ mod tests {
         assert!(b(Watch::Path, "/etc/x", "w", "", Who::Anyone, "bad key").is_err());
         assert_eq!(key_for("/etc/ssh/sshd_config"), "watch_etc_ssh_sshd_config");
         assert_eq!(rule_key("-w /etc/x -p wa -k abc"), "abc");
+    }
+
+    /// What the kernel takes for one rule is one here, in each spelling the benchmarks and the
+    /// tools use; a different key, permission, call, field or list is another rule.
+    #[test]
+    fn same_rules() {
+        for (a, b) in [
+            ("-w /etc/passwd -p wa -k identity", "-a always,exit -F path=/etc/passwd -F perm=wa -F key=identity"),
+            ("-w /etc/sudoers.d/ -p aw -k scope", "-a exit,always -F dir=/etc/sudoers.d -F perm=wa -k scope"),
+            ("-w /etc/hosts -k h", "-w /etc/hosts -p rwxa -k h"),
+            ("-a always,exit -F arch=b64 -S unlink,rename -F auid>=1000 -F auid!=unset -k delete", "-a  exit,always -F arch=b64 -S rename -S unlink -F auid>=1000 -F auid!=4294967295 -F key=delete"),
+            ("-a always,exit -F arch=b64 -S mount -F auid!=-1 -k m", "-a always,exit -F arch=b64 -S mount -F auid!=unset -k m"),
+        ] {
+            assert_eq!(same(a), same(b), "{a} | {b}");
+        }
+        let base = "-a always,exit -F arch=b64 -S unlink -F auid>=1000 -k delete";
+        for o in ["-a never,exit -F arch=b64 -S unlink -F auid>=1000 -k delete", "-a always,exit -F arch=b32 -S unlink -F auid>=1000 -k delete", "-a always,exit -F arch=b64 -S unlinkat -F auid>=1000 -k delete", "-a always,exit -F arch=b64 -S unlink -F auid>=500 -k delete", "-a always,exit -F arch=b64 -S unlink -F auid>=1000 -k rm"] {
+            assert_ne!(same(base), same(o), "{o}");
+        }
+        assert_ne!(same("-w /etc/passwd -p wa -k identity"), same("-w /etc/passwd -p w -k identity"));
+        assert_ne!(same("-w /etc/passwd -p wa -k identity"), same("-a always,exit -F arch=b64 -F path=/etc/passwd -F perm=wa -F key=identity"), "an ABI is a field of its own");
+        assert_ne!(same("-D"), same("-b 8192"));
+        // no rule of the shipped sets is taken for another
+        for s in SETS {
+            let rules = parse_rules(s.text);
+            let mut seen: Vec<(String, &str)> = Vec::new();
+            for r in &rules {
+                assert!(!seen.iter().any(|(x, _)| *x == same(&r.rule)), "{}: {}", s.file, r.rule);
+                seen.push((same(&r.rule), &r.rule));
+            }
+        }
+    }
+
+    /// bash writes root's history at the end of each session with an append, a chown and, once
+    /// the file is full, a rename over it (strace of 5.2.21): the carve-out covers each call, as
+    /// glibc makes it on both architectures, and stands before the rule it is for.
+    #[test]
+    fn bash_keeping_its_history_is_quiet() {
+        let rules = parse_rules(set("impair").unwrap().text);
+        let watch = rules.iter().position(|r| r.rule.contains("path=/root/.bash_history") && r.rule.contains("perm=wa")).unwrap();
+        let never: Vec<&SampleRule> = rules[..watch].iter().filter(|r| r.rule.starts_with("-a never,exit") && r.rule.contains("dir=/root ") && r.rule.contains("exe=/usr/bin/bash")).collect();
+        let calls: Vec<String> = never.iter().flat_map(|r| rule_calls(&r.rule)).collect();
+        for c in ["openat", "rename", "renameat", "renameat2", "chown", "fchownat"] {
+            assert!(calls.iter().any(|x| x == c), "{c} isn't carved out");
+        }
+        // on aarch64, without rename and chown, the rest still loads
+        let arm = Machine { arch: "aarch64".into(), audit: (4, 0, 4), kernel: (6, 18), has_call: Box::new(|_, c| !["rename", "chown"].contains(&c)), real: Box::new(|p| Some(p.into())) };
+        assert_eq!(never.iter().filter(|r| fit_rule(&r.rule, &arm).is_ok()).count(), never.len() - 1);
+        // each home gets the same
+        let out = for_homes("35-ctrlpanel-impair.rules", set("impair").unwrap().text, &["/home/ann".into()]);
+        assert_eq!(out.matches("-F dir=/home/ann -F exe=/usr/bin/bash").count(), never.len());
     }
 
     /// A machine for the tests: aarch64-like calls, a few paths, links resolved.

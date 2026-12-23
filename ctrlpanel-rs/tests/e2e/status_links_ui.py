@@ -3,7 +3,7 @@
 # truvis.thornton@truv.is
 # https://truv.is
 # SPDX-License-Identifier: MIT
-# The status line's file links (no container needed; pyte): the header's Report writes a
+# The status line's file links (no container needed; pyte): Settings › Report writes a
 # report and names it in the status line; a click on the path opens it, formatted (headings
 # without their #, tables drawn with │, the raw Markdown not shown); a click elsewhere copies the
 # message (OSC 52 goes to the terminal) and leaves it there, its path still a link.
@@ -81,9 +81,12 @@ def wait_for(pred, t=60):
 
 try:
     pump(8)
-    at = find("Report")
-    check("the header's Report button", at is not None)
-    click(*at, 2)
+    key(",", 2)
+    key("v", 2)
+    check("Settings › Report offers the full report", "Full report" in text())
+    # into the section, onto its first row, and open it
+    key("\x1b[C", 0.5)
+    key("\r", 2)
     check("its form", wait_for(lambda: "Save in" in text(), 10))
     # the folder field: a fresh directory, so the path is this run's
     key("\t", 0.3)

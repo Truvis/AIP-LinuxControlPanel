@@ -1,5 +1,54 @@
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/crossterm-0.29.0/src/event/sys/unix/parse.rs	2006-07-23 21:21:28.000000000 -0400
-+++ vendor/crossterm-0.29.0/src/event/sys/unix/parse.rs	2026-11-23 03:33:48.931550360 -0500
+ctrlpanel's changes to crossterm 0.29.0 from crates.io (the .crate's sha256 is the index's). Line
+ends aside (most of upstream's files have CRLF), the vendored sources are upstream's with this
+applied. To check that:
+
+  find crossterm-0.29.0 -name '*.rs' -exec sed -i 's/\r$//' {} +
+  patch -d crossterm-0.29.0 -p1 < crossterm-0.29.0.ctrlpanel.patch
+  diff -r --strip-trailing-cr crossterm-0.29.0/src VENDORED/src
+
+diff -ru a/src/event/source/unix/mio.rs b/src/event/source/unix/mio.rs
+--- a/src/event/source/unix/mio.rs
++++ b/src/event/source/unix/mio.rs
+@@ -214,6 +214,16 @@
+                     // Event can't be parsed (not enough parameters, parameter is not a number, ...).
+                     // Clear the buffer and continue with another sequence.
+                     self.buffer.clear();
++                    // ctrlpanel patch: an ESC that cut the bad sequence short starts the next one.
++                    // Dropping it too would turn the rest of that sequence into key presses
++                    // (a broken UTF-8 character before "ESC [ M q..." typed a q).
++                    if *byte == b'\x1B' {
++                        self.buffer.push(*byte);
++                        if let Ok(Some(ie)) = parse_event(&self.buffer, more) {
++                            self.internal_events.push_back(ie);
++                            self.buffer.clear();
++                        }
++                    }
+                 }
+             }
+         }
+diff -ru a/src/event/source/unix/tty.rs b/src/event/source/unix/tty.rs
+--- a/src/event/source/unix/tty.rs
++++ b/src/event/source/unix/tty.rs
+@@ -263,6 +263,16 @@
+                     // Event can't be parsed (not enough parameters, parameter is not a number, ...).
+                     // Clear the buffer and continue with another sequence.
+                     self.buffer.clear();
++                    // ctrlpanel patch: an ESC that cut the bad sequence short starts the next one.
++                    // Dropping it too would turn the rest of that sequence into key presses
++                    // (a broken UTF-8 character before "ESC [ M q..." typed a q).
++                    if *byte == b'\x1B' {
++                        self.buffer.push(*byte);
++                        if let Ok(Some(ie)) = parse_event(&self.buffer, more) {
++                            self.internal_events.push_back(ie);
++                            self.buffer.clear();
++                        }
++                    }
+                 }
+             }
+         }
+diff -ru a/src/event/sys/unix/parse.rs b/src/event/sys/unix/parse.rs
+--- a/src/event/sys/unix/parse.rs
++++ b/src/event/sys/unix/parse.rs
 @@ -134,6 +134,14 @@
      KeyEvent::new(code, modifiers)
  }

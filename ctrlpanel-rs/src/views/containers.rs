@@ -116,12 +116,12 @@ impl View for Containers {
             KeyCode::Char('x') => Act::plan(containers::action_plan(&i, "stop")),
             KeyCode::Char('r') => Act::plan(containers::action_plan(&i, "restart")),
             KeyCode::Char('D') => Act::plan(containers::remove_plan(&i)),
-            KeyCode::Char('l') => Act::Detail(format!("{}: newest log lines", i.name), crate::views::plain(&containers::logs(&i), FG)),
-            KeyCode::Enter => {
+            KeyCode::Char('l') => Act::read(format!("Reading {}'s log", i.name), move || Ok((format!("{}: newest log lines", i.name), crate::views::plain(&containers::logs(&i), FG)))),
+            KeyCode::Enter => Act::read(format!("Reading {}'s settings", i.name), move || {
                 let pairs = containers::inspect(&i);
                 let w = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(8) + 2;
-                Act::Detail(format!("{} ({})", i.name, i.engine), pairs.into_iter().map(|(k, v)| kvw(&k, v, w, FG)).collect())
-            }
+                Ok((format!("{} ({})", i.name, i.engine), pairs.into_iter().map(|(k, v)| kvw(&k, v, w, FG)).collect()))
+            }),
             KeyCode::Char('p') if i.engine == "docker" => {
                 let cur = if i.restart.is_empty() { "no".to_string() } else { i.restart.clone() };
                 self.target = Some(i);

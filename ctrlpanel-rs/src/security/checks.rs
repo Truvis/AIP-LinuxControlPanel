@@ -330,8 +330,14 @@ pub fn audit_rules_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String
     if ctx.cmd(&["auditctl", "-s"]).out.lines().any(|l| l.trim() == "enabled 2") {
         return Err("audit rules are locked until reboot (immutable mode, -e 2): add the rules file and reboot".into());
     }
-    let mut plan = Plan::default().step(Step::Write { path: AUDIT_RULES.into(), content: audit_rules_content(ctx), mode: 0o640 });
+    // a machine with part of the CIS rules in files of its own: those stay where they are, as
+    // the kernel refuses a rule twice and the whole load fails with it
+    let (content, twice) = crate::sys::auditrules::without_loaded(ctx, AUDIT_RULES.rsplit('/').next().unwrap_or(AUDIT_RULES), &audit_rules_content(ctx));
+    let mut plan = Plan::default().step(Step::Write { path: AUDIT_RULES.into(), content, mode: 0o640 });
     plan.after.push(owned(&["augenrules", "--load"]));
+    if twice > 0 {
+        plan.notes.push(format!("{twice} rule{} already loaded by another file in rules.d: commented out here", if twice == 1 { "" } else { "s" }));
+    }
     plan.notes.push("rules on busy paths add audit log volume; the auditd.conf rotation settings decide how much is kept".into());
     Ok(plan)
 }
@@ -407,29 +413,10 @@ pub(crate) fn sudoers_includes_dir(main: &str) -> bool {
     })
 }
 
-/// Options from global `Defaults` lines in /etc/sudoers and the files sudo reads from
-/// /etc/sudoers.d (it skips names containing a dot or ending in ~).
+/// Options from the global `Defaults` lines sudo reads, in order (see [`super::sudoers`]).
+/// `Defaults:user` and the like don't count.
 pub(crate) fn sudo_defaults(ctx: &Ctx) -> Option<Vec<String>> {
-    let main = ctx.file("/etc/sudoers")?;
-    let mut texts = vec![main.clone()];
-    if sudoers_includes_dir(&main) {
-        for n in ctx.list("/etc/sudoers.d").into_iter().filter(|n| !n.contains('.') && !n.ends_with('~')) {
-            texts.push(ctx.file(&format!("/etc/sudoers.d/{n}")).unwrap_or_default());
-        }
-    }
-    let mut out = Vec::new();
-    // Each global Defaults line's options, split at commas, with spaces removed (so
-    // `env_keep += X` reads as `env_keep+=X`). `Defaults:user` and the like don't count.
-    for t in texts {
-        for l in t.lines().map(str::trim) {
-            if let Some(rest) = l.strip_prefix("Defaults")
-                && rest.starts_with([' ', '\t'])
-            {
-                out.extend(rest.split(',').map(|o| o.trim().replace(' ', "")).filter(|o| !o.is_empty()));
-            }
-        }
-    }
-    Some(out)
+    super::sudoers::Sudoers::of(ctx).map(|s| s.options())
 }
 
 /// sudo's version from the first line of `sudo -V` ("Sudo version 1.9.15p5" is 1.9.15).
@@ -813,6 +800,23 @@ pub fn mac_detect(ctx: &Ctx, _: &Check) -> Finding {
     }])
 }
 
+/// Whether a GRUB configuration sets a superuser and a password for it. The RHEL family's
+/// 01_users writes both into every grub.cfg, behind a test for ${GRUB2_PASSWORD}
+/// (<https://github.com/rhboot/grub2/blob/fedora-42/util/grub.d/01_users.in>): that password is
+/// in user.cfg, which grub2-setpassword writes (`user_cfg`), and without it nothing is set.
+fn grub_password_set(cfg: &str, user_cfg: &str) -> bool {
+    let lines = || cfg.lines().map(str::trim).filter(|l| !l.starts_with('#'));
+    let superuser = lines().filter_map(|l| l.strip_prefix("set ")).filter_map(|l| l.trim_start().strip_prefix("superusers=")).any(|v| !v.trim_matches(['"', '\'', ' ']).is_empty());
+    let hash = lines().filter_map(|l| l.strip_prefix("password_pbkdf2 ")).filter_map(|l| l.split_whitespace().nth(1)).any(|h| {
+        if h.contains("GRUB2_PASSWORD") {
+            user_cfg.lines().any(|l| l.trim().strip_prefix("GRUB2_PASSWORD=").is_some_and(|v| v.trim_matches(['"', '\'']).starts_with("grub.pbkdf2.")))
+        } else {
+            h.starts_with("grub.pbkdf2.")
+        }
+    });
+    superuser && hash
+}
+
 /// grub.cfg must define a superuser with a PBKDF2 password; without one, anyone at the console
 /// can edit the boot entry. Guidance only: a password can stop unattended boots.
 pub fn grub_pw_detect(ctx: &Ctx, _: &Check) -> Finding {
@@ -820,11 +824,16 @@ pub fn grub_pw_detect(ctx: &Ctx, _: &Check) -> Finding {
         return Finding::na("no GRUB configuration (another boot loader, or a container)");
     };
     let Some(text) = ctx.file(cfg) else { return Finding::error(format!("can't read {cfg} (needs root)")) };
-    if text.contains("password_pbkdf2") && text.contains("superusers") {
+    // ${prefix} is grub.cfg's own directory, or the EFI system partition's (RHEL 8)
+    let mut dirs = vec![cfg.trim_end_matches("/grub.cfg").to_string()];
+    dirs.extend(ctx.list("/boot/efi/EFI").into_iter().map(|d| format!("/boot/efi/EFI/{d}")));
+    let user_cfg: String = dirs.iter().filter_map(|d| ctx.file(&format!("{d}/user.cfg"))).collect::<Vec<_>>().join("\n");
+    if grub_password_set(&text, &user_cfg) {
         Finding::pass(format!("{cfg} sets a boot loader superuser and password"))
     } else {
         Finding::fail("no boot loader password: anyone at the console can edit the kernel command line (init=/bin/sh)").items(vec![
-            "Create a hash with grub-mkpasswd-pbkdf2 (grub2-mkpasswd-pbkdf2 on RHEL), add `set superusers=\"admin\"` and `password_pbkdf2 admin <hash>` to /etc/grub.d/40_custom, then regenerate grub.cfg (update-grub, grub2-mkconfig, grub-mkconfig).".into(),
+            "RHEL family: grub2-setpassword sets one (in /boot/grub2/user.cfg) for the user root.".into(),
+            "Elsewhere: create a hash with grub-mkpasswd-pbkdf2, add `set superusers=\"admin\"` and `password_pbkdf2 admin <hash>` to /etc/grub.d/40_custom, then regenerate grub.cfg (update-grub, grub-mkconfig).".into(),
             "Add --unrestricted to the default menu entries if unattended boots must keep working.".into(),
         ])
     }
@@ -1089,7 +1098,32 @@ fn apt_periodic(ctx: &Ctx, key: &str) -> Option<String> {
     o.out.lines().find_map(|l| l.strip_prefix(&format!("APT::Periodic::{key} "))).map(|v| v.trim().trim_end_matches(';').trim_matches('"').to_string())
 }
 
-/// Debian: unattended-upgrades installed and APT::Periodic::Unattended-Upgrade not 0. RHEL: an
+/// The timer that runs unattended-upgrades: (LoadState, UnitFileState, ActiveState); None where
+/// systemd can't say (then cron.daily's apt-compat runs it).
+fn apt_upgrade_timer(ctx: &Ctx) -> Option<(String, String, String)> {
+    let o = ctx.cmd(&["systemctl", "show", "--property=LoadState,UnitFileState,ActiveState", APT_TIMER]);
+    let get = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").to_string();
+    let t = (get("LoadState="), get("UnitFileState="), get("ActiveState="));
+    (o.ok() && matches!(t.0.as_str(), "loaded" | "masked")).then_some(t)
+}
+
+/// apt's own timer for it (apt.systemd.daily install).
+const APT_TIMER: &str = "apt-daily-upgrade.timer";
+
+/// Why unattended-upgrades never runs although it is switched on: APT::Periodic::Enable 0 turns
+/// off everything periodic (apt.systemd.daily,
+/// <https://salsa.debian.org/apt-team/apt/-/blob/main/debian/apt.systemd.daily>), and nothing
+/// starts it with its timer masked, or disabled and stopped.
+fn apt_periodic_stopped(ctx: &Ctx) -> Option<String> {
+    if apt_periodic(ctx, "Enable").as_deref() == Some("0") {
+        return Some("APT::Periodic::Enable is 0, which turns off every periodic apt job".into());
+    }
+    let (load, file, active) = apt_upgrade_timer(ctx)?;
+    (load == "masked" || !(is_enabled(&file) || active == "active")).then(|| format!("{APT_TIMER}, which runs it, is {}", if load == "masked" { "masked".to_string() } else { format!("{file} and {active}") }))
+}
+
+/// Debian: unattended-upgrades installed, APT::Periodic::Unattended-Upgrade not 0, and nothing
+/// keeping it from running; a warning when the package lists aren't refreshed. RHEL: an
 /// enabled dnf-automatic timer that installs (dnf-automatic-install.timer, or any of them with
 /// apply_updates = yes). Arch: information only.
 pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
@@ -1099,6 +1133,10 @@ pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
                 return Finding::fail("unattended-upgrades is not installed: security fixes wait for someone to run apt");
             }
             match apt_periodic(ctx, "Unattended-Upgrade") {
+                Some(v) if v != "0" && !v.is_empty() && apt_periodic_stopped(ctx).is_some() => Finding::fail(format!("unattended-upgrades is on but never runs: {}", apt_periodic_stopped(ctx).unwrap_or_default())),
+                Some(v) if v != "0" && !v.is_empty() && apt_periodic(ctx, "Update-Package-Lists").is_none_or(|l| l == "0" || l.is_empty()) => {
+                    Finding::warn("unattended-upgrades runs, but nothing refreshes the package lists (APT::Periodic::Update-Package-Lists is 0 or unset): it sees new updates only after an apt update by hand")
+                }
                 Some(v) if v != "0" && !v.is_empty() => Finding::pass(format!("unattended-upgrades runs (APT::Periodic::Unattended-Upgrade \"{v}\")")),
                 _ => Finding::fail("unattended-upgrades is installed but switched off (APT::Periodic::Unattended-Upgrade is 0 or unset)"),
             }
@@ -1133,8 +1171,16 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
                 plan.steps.push(Step::run_undo(&["apt-get", "-y", "install", "unattended-upgrades"], &["apt-get", "-y", "remove", "unattended-upgrades"]));
             }
             let content = "// Managed by ctrlpanel: refresh package lists and install security updates daily.\n\
-                           APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
+                           APT::Periodic::Enable \"1\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
             plan.steps.push(Step::Write { path: AUTO_UPGRADES_FILE.into(), content: content.into(), mode: 0o644 });
+            if let Some((load, file, active)) = apt_upgrade_timer(ctx) {
+                if load == "masked" {
+                    plan.steps.push(Step::run_undo(&["systemctl", "unmask", APT_TIMER], &["systemctl", "mask", APT_TIMER]));
+                }
+                if !(is_enabled(&file) && active == "active") {
+                    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", APT_TIMER], &["systemctl", "disable", "--now", APT_TIMER]));
+                }
+            }
             plan.notes.push("unattended-upgrades installs from the security pocket by default (Allowed-Origins in 50unattended-upgrades); reboots stay manual unless Automatic-Reboot is set".into());
         }
         Family::Rhel => {
@@ -1621,7 +1667,7 @@ pub fn preload_env_detect(ctx: &Ctx, _: &Check) -> Finding {
     let hits: Vec<&Hit> = all.iter().filter(|h| h.kind == "setting" && !h.what.contains("LD_LIBRARY_PATH")).collect();
     let owned: Vec<Hit> = hits.iter().map(|h| (*h).clone()).collect();
     match worst(&hits) {
-        None => Finding::pass("no login, shell, systemd or user setting sets LD_PRELOAD or LD_AUDIT"),
+        None => Finding::pass("no login, shell, systemd or user setting sets LD_PRELOAD or LD_AUDIT").unless_blocked(ctx.blocked(preload::homes(&ctx.root).iter().map(|h| format!("{h}/.bashrc")).chain(["/etc/sudoers".to_string()]))),
         Some(HitLevel::Alert) => Finding::fail(format!("{} setting(s) preload a library another user could have planted", hits.iter().filter(|h| h.level == HitLevel::Alert).count())).items(hit_items(&owned)),
         Some(_) => Finding::warn(format!("{} setting(s) preload a library: memory allocators and profilers do this; anything else, find out who put it there", hits.len())).items(hit_items(&owned)),
     }
@@ -1636,7 +1682,7 @@ pub fn preload_running_detect(ctx: &Ctx, _: &Check) -> Finding {
     let owned: Vec<Hit> = hits.iter().map(|h| (*h).clone()).collect();
     let partial = if s.unreadable > 0 { format!(" ({} of {} processes couldn't be read; run as root to see them all)", s.unreadable, s.processes) } else { String::new() };
     match worst(&hits) {
-        None => Finding::pass(format!("no running program was started with LD_PRELOAD or LD_AUDIT, or runs code from a temporary directory{partial}")),
+        None => Finding::pass(format!("no running program was started with LD_PRELOAD or LD_AUDIT, or runs code from a temporary directory{partial}")).unless_blocked(ctx.blocked_processes()),
         Some(HitLevel::Alert) => Finding::fail(format!("running programs load code from places another user can write{partial}")).items(hit_items(&owned)),
         Some(_) => Finding::info(format!("{} group(s) of programs were started with a preload library{partial}", hits.len())).items(hit_items(&owned)),
     }
@@ -1646,6 +1692,9 @@ pub fn preload_running_detect(ctx: &Ctx, _: &Check) -> Finding {
 pub fn sudo_env_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.exists("/etc/sudoers") {
         return Finding::na("sudo isn't installed");
+    }
+    if ctx.file("/etc/sudoers").is_none() {
+        return Finding::error("can't read /etc/sudoers (needs root)");
     }
     let hits = preload::sudo(&ctx.root);
     let refs: Vec<&Hit> = hits.iter().collect();
@@ -1684,7 +1733,8 @@ pub fn hidden_procs_detect(ctx: &Ctx, _: &Check) -> Finding {
 
 /// A rootkit-scan check's finding from its hits: an alert fails; a review warns (`warn`) or is
 /// listed as information (inventories such as eBPF programs, which security agents load too).
-fn rk_finding(hits: &[Hit], pass: &str, warn: bool) -> Finding {
+/// Nothing found because nothing could be looked at (`summary` says why) is unknown, not a pass.
+fn rk_finding(hits: &[Hit], summary: &str, pass: &str, warn: bool) -> Finding {
     let alerts: Vec<&Hit> = hits.iter().filter(|h| h.level == HitLevel::Alert).collect();
     if let Some(a) = alerts.first() {
         return Finding::fail(format!("{}: {} ({} alert{})", a.place, a.what, alerts.len(), if alerts.len() == 1 { "" } else { "s" })).items(hit_items(hits));
@@ -1694,7 +1744,7 @@ fn rk_finding(hits: &[Hit], pass: &str, warn: bool) -> Finding {
         let msg = format!("{reviews} item(s) to review; nothing that only a rootkit explains");
         return if warn { Finding::warn(msg) } else { Finding::info(msg) }.items(hit_items(hits));
     }
-    Finding::pass(pass)
+    if summary.starts_with(crate::sys::rootscan::UNCHECKED) { Finding::error(summary) } else { Finding::pass(pass) }
 }
 
 /// The kernel-wide checks belong to the host when this runs in a container, and need root.
@@ -1710,8 +1760,8 @@ fn rk_kernel_na(ctx: &Ctx) -> Option<Finding> {
 
 /// Mounts over /proc/PID.
 pub fn rk_proc_mounts_detect(ctx: &Ctx, _: &Check) -> Finding {
-    let (hits, _) = crate::sys::rootscan::proc_mount_hits(ctx);
-    rk_finding(&hits, "nothing is mounted over a process's /proc directory", true)
+    let (hits, summary) = crate::sys::rootscan::proc_mount_hits(ctx);
+    rk_finding(&hits, &summary, "nothing is mounted over a process's /proc directory", true)
 }
 
 /// Sockets netlink reports and /proc/net doesn't.
@@ -1719,8 +1769,8 @@ pub fn rk_sockets_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.have("ss") {
         return Finding::na("ss (iproute2) isn't installed");
     }
-    let (hits, _) = crate::sys::rootscan::hidden_sockets(ctx);
-    rk_finding(&hits, "/proc/net and netlink list the same TCP and UDP sockets", true)
+    let (hits, summary) = crate::sys::rootscan::hidden_sockets(ctx);
+    rk_finding(&hits, &summary, "/proc/net and netlink list the same TCP and UDP sockets", true)
 }
 
 /// Packet sockets with BPFDoor's filter constants, or filters held by unusual programs.
@@ -1729,7 +1779,7 @@ pub fn rk_packet_filters_detect(ctx: &Ctx, _: &Check) -> Finding {
         return Finding::na("ss (iproute2) isn't installed");
     }
     let (hits, summary) = crate::sys::rootscan::packet_filters(ctx);
-    rk_finding(&hits, &format!("no packet filter carries BPFDoor's constants ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("no packet filter carries BPFDoor's constants ({summary})"), true)
 }
 
 /// eBPF programs hidden from the kernel's list, LinkPro's maps, bpf_probe_write_user.
@@ -1739,7 +1789,7 @@ pub fn rk_ebpf_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
     let log = crate::sys::hiding::kernel_log(ctx).text();
     let (hits, summary) = crate::sys::rootscan::ebpf(ctx, &log);
-    rk_finding(&hits, &format!("no hidden eBPF program or rootkit map ({summary})"), false)
+    rk_finding(&hits, &summary, &format!("no hidden eBPF program or rootkit map ({summary})"), false)
 }
 
 /// ftrace callbacks that can redirect sensitive kernel functions.
@@ -1748,14 +1798,14 @@ pub fn rk_ftrace_detect(ctx: &Ctx, _: &Check) -> Finding {
         return f;
     }
     let (hits, summary) = crate::sys::rootscan::ftrace(ctx);
-    rk_finding(&hits, &format!("no ftrace hook on a system call, directory or /proc function ({summary})"), false)
+    rk_finding(&hits, &summary, &format!("no ftrace hook on a system call, directory or /proc function ({summary})"), false)
 }
 
 /// Known rootkit files, and directories whose link count says their listing hides something.
 pub fn rk_files_detect(ctx: &Ctx, _: &Check) -> Finding {
-    let (mut hits, _) = crate::sys::rootscan::known_files(ctx);
+    let (mut hits, summary) = crate::sys::rootscan::known_files(ctx);
     hits.extend(crate::sys::rootscan::dir_links(ctx).0);
-    rk_finding(&hits, "no file from the public reports, and every directory's link count matches its listing", true)
+    rk_finding(&hits, &summary, "no file from the public reports, and every directory's link count matches its listing", true).unless_blocked(ctx.blocked(["/root"]))
 }
 
 /// Force-loaded modules, and modules a taint message named that are gone or hiding.
@@ -1765,7 +1815,7 @@ pub fn rk_taint_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
     let log = crate::sys::hiding::kernel_log(ctx).text();
     let (hits, summary) = crate::sys::rootscan::taint(ctx, &log);
-    rk_finding(&hits, &summary, true)
+    rk_finding(&hits, &summary, &summary, true)
 }
 
 /// The kernel log cleared since boot, worse when what was cleared says a module tainted it.
@@ -1774,7 +1824,7 @@ pub fn rk_kernel_log_detect(ctx: &Ctx, _: &Check) -> Finding {
         return f;
     }
     let (hits, summary) = crate::sys::hiding::log_cleared(&crate::sys::hiding::kernel_log(ctx));
-    rk_finding(&hits, &summary, true)
+    rk_finding(&hits, &summary, &summary, true)
 }
 
 /// eBPF programs that call bpf_probe_write_user, bpf_override_return or bpf_send_signal.
@@ -1783,7 +1833,7 @@ pub fn rk_ebpf_helpers_detect(ctx: &Ctx, _: &Check) -> Finding {
         return f;
     }
     let (hits, summary) = crate::sys::hiding::ebpf_helpers(ctx);
-    rk_finding(&hits, &format!("no eBPF program can write into a process's memory ({summary})"), false)
+    rk_finding(&hits, &summary, &format!("no eBPF program can write into a process's memory ({summary})"), false)
 }
 
 /// Kprobes on system calls, listing and /proc functions, or on the symbol lookup.
@@ -1792,7 +1842,7 @@ pub fn rk_kprobes_detect(ctx: &Ctx, _: &Check) -> Finding {
         return f;
     }
     let (hits, summary) = crate::sys::hiding::kprobes(ctx);
-    rk_finding(&hits, &format!("no kprobe on a system call, listing or /proc function ({summary})"), false)
+    rk_finding(&hits, &summary, &format!("no kprobe on a system call, listing or /proc function ({summary})"), false)
 }
 
 /// Modules ftrace knows that /proc/modules doesn't list.
@@ -1804,19 +1854,19 @@ pub fn rk_hidden_modules_detect(ctx: &Ctx, _: &Check) -> Finding {
         return f;
     }
     let (hits, summary) = crate::sys::hiding::hidden_modules(ctx);
-    rk_finding(&hits, &format!("every module with code in ftrace's list is in /proc/modules ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("every module with code in ftrace's list is in /proc/modules ({summary})"), true)
 }
 
 /// Mounts over /proc/PID and files mounted over programs, in every mount namespace.
 pub fn rk_mount_ns_detect(ctx: &Ctx, _: &Check) -> Finding {
     let (hits, summary) = crate::sys::hiding::mount_namespaces(ctx);
-    rk_finding(&hits, &format!("no mount hides a process or replaces a program ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("no mount hides a process or replaces a program ({summary})"), true).unless_blocked(ctx.blocked_processes())
 }
 
 /// The dynamic loader still names /etc/ld.so.preload, and the core programs share it.
 pub fn rk_loader_detect(ctx: &Ctx, _: &Check) -> Finding {
     let (hits, summary) = crate::sys::hiding::loader(ctx);
-    rk_finding(&hits, &format!("the loader names /etc/ld.so.preload and the core programs use it ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("the loader names /etc/ld.so.preload and the core programs use it ({summary})"), true)
 }
 
 /// wtmp, btmp and lastlog: no blanked or cut records, no logins in the future.
@@ -1825,13 +1875,13 @@ pub fn rk_login_records_detect(ctx: &Ctx, _: &Check) -> Finding {
     if summary.starts_with("no wtmp") || summary.starts_with("logins are kept in wtmpdb") {
         return Finding::na(summary);
     }
-    rk_finding(&hits, &format!("the login records are whole ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("the login records are whole ({summary})"), true)
 }
 
 /// Sockets hidden from /proc/net inside other network namespaces.
 pub fn rk_netns_sockets_detect(ctx: &Ctx, _: &Check) -> Finding {
     let (hits, summary) = crate::sys::footholds::netns_sockets(ctx);
-    rk_finding(&hits, &summary, true)
+    rk_finding(&hits, &summary, &summary, true).unless_blocked(ctx.blocked_processes())
 }
 
 /// Netfilter hooks owned by a module /proc/modules doesn't list.
@@ -1843,13 +1893,13 @@ pub fn rk_nf_hooks_detect(ctx: &Ctx, _: &Check) -> Finding {
         return Finding::na("nft isn't installed");
     }
     let (hits, summary) = crate::sys::footholds::nft_hooks(ctx);
-    rk_finding(&hits, &format!("every netfilter hook's module is in /proc/modules ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("every netfilter hook's module is in /proc/modules ({summary})"), true)
 }
 
 /// Programs using io_uring that no package installed.
 pub fn rk_io_uring_detect(ctx: &Ctx, _: &Check) -> Finding {
     let (hits, summary) = crate::sys::footholds::io_uring(ctx);
-    rk_finding(&hits, &summary, false)
+    rk_finding(&hits, &summary, &summary, false).unless_blocked(ctx.blocked_processes())
 }
 
 /// NSS modules no package installed.
@@ -1858,19 +1908,20 @@ pub fn rk_nss_detect(ctx: &Ctx, _: &Check) -> Finding {
     if summary.contains("no package database") {
         return Finding::na(summary);
     }
-    rk_finding(&hits, &format!("every NSS module is a package's ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("every NSS module is a package's ({summary})"), true)
 }
 
 /// polkit rules that grant without a password.
 pub fn rk_polkit_detect(ctx: &Ctx, _: &Check) -> Finding {
     let (hits, summary) = crate::sys::footholds::polkit(ctx);
-    rk_finding(&hits, &format!("no polkit rule grants everyone, and none that grants some is unpackaged ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("no polkit rule grants everyone, and none that grants some is unpackaged ({summary})"), true)
+        .unless_blocked(ctx.blocked(["/etc/polkit-1/rules.d", "/etc/polkit-1/localauthority", "/var/lib/polkit-1/localauthority"]))
 }
 
 /// D-Bus system services no package installed, or run from odd places.
 pub fn rk_dbus_detect(ctx: &Ctx, _: &Check) -> Finding {
     let (hits, summary) = crate::sys::footholds::dbus(ctx);
-    rk_finding(&hits, &format!("every D-Bus system service is a package's ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("every D-Bus system service is a package's ({summary})"), true)
 }
 
 /// init= and rdinit=, and the boot files no package installed.
@@ -1879,7 +1930,7 @@ pub fn rk_boot_chain_detect(ctx: &Ctx, _: &Check) -> Finding {
         return Finding::na("the boot chain belongs to the container host");
     }
     let (hits, summary) = crate::sys::footholds::boot_chain(ctx);
-    rk_finding(&hits, &format!("the kernel starts the usual first program, and every boot hook is a package's ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("the kernel starts the usual first program, and every boot hook is a package's ({summary})"), true).unless_blocked(ctx.blocked(["/etc/grub.d", "/etc/default/grub"]))
 }
 
 /// Programs in the system's program directories that no package installed.
@@ -1888,7 +1939,16 @@ pub fn rk_unpackaged_detect(ctx: &Ctx, _: &Check) -> Finding {
     if summary.starts_with("no package database") {
         return Finding::na(summary);
     }
-    rk_finding(&hits, &format!("every program in the system's directories is a package's ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("every program in the system's directories is a package's ({summary})"), true)
+}
+
+/// Hooks of the package managers, logrotate, sleep, Python and sudo that no package brought.
+pub fn rk_hooks_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::hooks(ctx);
+    if summary.starts_with("no package database") {
+        return Finding::na(summary);
+    }
+    rk_finding(&hits, &summary, &format!("every hook that runs code on its own is a package's ({summary})"), true)
 }
 
 /// Processes that disguise what they run.
@@ -1897,13 +1957,13 @@ pub fn rk_masquerade_detect(ctx: &Ctx, _: &Check) -> Finding {
         return Finding::na("needs root to read every process");
     }
     let (hits, summary) = crate::sys::rootscan::process_signs(ctx);
-    rk_finding(&hits, &format!("no process disguises what it runs ({summary})"), true)
+    rk_finding(&hits, &summary, &format!("no process disguises what it runs ({summary})"), true)
 }
 
 /// Immutable or append-only persistence files.
 pub fn rk_immutable_detect(ctx: &Ctx, _: &Check) -> Finding {
     let (hits, summary) = crate::sys::rootscan::immutable(ctx);
-    rk_finding(&hits, &format!("none of the {summary} is locked with chattr"), true)
+    rk_finding(&hits, &summary, &format!("none of the {summary} is locked with chattr"), true).unless_blocked(ctx.blocked(crate::sys::rootscan::persistence_files(ctx).iter().chain(&["/var/spool/cron".to_string()])))
 }
 
 /// N/A for the module checks: in a container, or on a kernel without loadable modules.

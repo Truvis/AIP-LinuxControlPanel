@@ -23,7 +23,8 @@ dist=${2:-$here/../../dist}
 cd "$dist"
 command -v gpg >/dev/null 2>&1 || die "needs gpg"
 gpg_setup "$keydir"
-trap 'rm -rf "$GNUPGHOME"' EXIT
+# the gpg-agent that holds the key goes too, not only its folder
+trap 'gpgconf --kill all 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
 
 # __gpg: Debian's and Ubuntu's rpm look for gpg2, which they no longer ship
 for f in ./*.rpm; do

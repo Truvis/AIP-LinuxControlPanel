@@ -76,7 +76,8 @@ pub fn parse(text: &str) -> Page {
         }
         let (head, rest) = match l.find('{') {
             Some(i) => {
-                let Some(j) = l.rfind('}') else { continue };
+                // the last one after it: a line that closes before it opens has no labels
+                let Some(j) = l[i..].rfind('}').map(|j| i + j) else { continue };
                 (&l[..i], (labels(&l[i + 1..j]), l[j + 1..].trim()))
             }
             None => match l.split_once(char::is_whitespace) {
@@ -193,7 +194,7 @@ mod tests {
 
     #[test]
     fn page() {
-        let t = "# HELP http_requests_total Total.\n# TYPE http_requests_total counter\nhttp_requests_total{code=\"200\",method=\"get\"} 1027 1395066363000\nhttp_requests_total{code=\"500\",path=\"/a\\\"b\"} 3\n# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 12.5\nhttp_request_duration_seconds_bucket{le=\"+Inf\"} 1030\nbad line\n# EOF\n";
+        let t = "# HELP http_requests_total Total.\n# TYPE http_requests_total counter\nhttp_requests_total{code=\"200\",method=\"get\"} 1027 1395066363000\nhttp_requests_total{code=\"500\",path=\"/a\\\"b\"} 3\n# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 12.5\nhttp_request_duration_seconds_bucket{le=\"+Inf\"} 1030\nbad line\nbad} 1 {\n# EOF\n";
         let p = parse(t);
         assert_eq!(p.samples.len(), 4);
         assert_eq!(p.samples[1].labels, vec![("code".to_string(), "500".to_string()), ("path".to_string(), "/a\"b".to_string())]);

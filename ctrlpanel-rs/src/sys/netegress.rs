@@ -62,6 +62,46 @@ pub fn split_addr(s: &str) -> Option<(String, u16)> {
     Some((h.to_string(), port))
 }
 
+/// Who holds a socket, from an `ss -p` line's users:(("NAME",pid=N,fd=M),...): the first holder's
+/// name and PID.
+///
+/// ss prints a process's name as it is, and a process picks its own (prctl PR_SET_NAME, 15 bytes):
+/// one called `x",pid=1,` would pass for PID 1 to a reader that takes the first pid= it meets. So
+/// the list is only read from its start when every entry in it is well formed up to the last
+/// `",pid=N,fd=M)`, which no name can come after. Otherwise that last one is taken: whatever the
+/// name before it holds, ss wrote it.
+pub fn holder(line: &str) -> Option<(String, u32)> {
+    let list = &line[line.find("users:((\"")? + 8..];
+    const PID: &str = "\",pid=";
+    // `",pid=N,fd=M)` at the start of `s`: the PID, and how long it is
+    let entry = |s: &str| -> Option<(u32, usize)> {
+        let r = s.strip_prefix(PID)?;
+        let (pid, r) = r.split_once(",fd=")?;
+        let (fd, r) = r.split_once(')')?;
+        fd.parse::<u32>().ok()?;
+        Some((pid.parse().ok()?, s.len() - r.len()))
+    };
+    // with -e the socket's cgroup comes after the list, and its path is a user's to choose too: it
+    // ends there. Looked for after a whole entry, where no name has room left for the word
+    let whole = list.match_indices(PID).find_map(|(i, _)| entry(&list[i..]).map(|(_, n)| i + n))?;
+    let list = &list[..list[whole..].find(" cgroup:").map_or(list.len(), |i| whole + i)];
+    let (last, pid) = list.match_indices(PID).filter_map(|(i, _)| entry(&list[i..]).map(|(p, _)| (i, p))).last()?;
+    let mut first: Option<(String, u32)> = None;
+    let mut at = 0;
+    while list[at..].starts_with('"') {
+        let Some(q) = list[at + 1..].find('"').map(|i| at + 1 + i) else { break };
+        let Some((p, n)) = entry(&list[q..]) else { break };
+        let holder = first.get_or_insert_with(|| (list[at + 1..q].to_string(), p));
+        if q == last {
+            return Some(holder.clone());
+        }
+        let Some(next) = list[q + n..].strip_prefix(",(") else { break };
+        at = list.len() - next.len();
+    }
+    let name = list[..last].rfind("(\"").map_or(1, |i| i + 2);
+    Some((list.get(name..last).unwrap_or("").to_string(), pid))
+}
+
 /// Parse `ss -tuanpH`: Netid, State, Recv-Q, Send-Q, Local, Peer, then the process.
 pub fn parse_ss(text: &str) -> Vec<Sock> {
     text.lines()
@@ -71,12 +111,8 @@ pub fn parse_ss(text: &str) -> Vec<Sock> {
                 return None;
             }
             let mut s = Sock { proto: t[0].into(), state: t[1].into(), local: split_addr(t[4])?, peer: split_addr(t[5])?, ..Default::default() };
-            if let Some(u) = line.find("users:((\"") {
-                let rest = &line[u + 9..];
-                if let Some(q) = rest.find('"') {
-                    s.name = rest[..q].to_string();
-                    s.pid = rest[q..].split(['=', ',', ')']).skip_while(|x| *x != "pid").nth(1).and_then(|p| p.parse().ok());
-                }
+            if let Some((name, pid)) = holder(line) {
+                (s.name, s.pid) = (name, Some(pid));
             }
             Some(s)
         })
@@ -253,10 +289,14 @@ pub fn observe(e: &mut Egress, conns: &[(Who, Out)], unnamed: usize, now: i64) -
     if baseline {
         e.started = now;
     }
+    // learned since a time that hasn't come (the clock was ahead then, and is set back): since now,
+    // or the rules would wait for that time and then for their days of learning
+    e.started = e.started.min(now);
     e.t = now;
     e.unnamed = unnamed as u32;
     for p in e.programs.values_mut() {
         p.now = 0;
+        p.seen.first = p.seen.first.min(now);
     }
     let mut news = Vec::new();
     // programs first seen in this sample: one Program item each, nothing more
@@ -404,6 +444,37 @@ tcp   SYN-SENT 0    1      192.0.2.2:41003   203.0.113.60:22 users:((\"ssh\",pid
         assert_eq!(split_addr("[::ffff:zz]:1"), Some(("::ffff:zz".into(), 1)));
     }
 
+    /// The PID is the one ss wrote, whatever a process calls itself; a socket several processes
+    /// hold is its first holder's.
+    #[test]
+    fn holders_of_a_socket() {
+        let h = |users: &str| holder(&format!("tcp ESTAB 0 0 10.0.0.2:50974 203.0.113.9:443 {users}"));
+        let some = |n: &str, p: u32| Some((n.to_string(), p));
+        assert_eq!(h(r#"users:(("curl",pid=30,fd=5))"#), some("curl", 30));
+        assert_eq!(h(r#"users:(("sshd",pid=11,fd=4),("systemd",pid=1,fd=50))"#), some("sshd", 11));
+        assert_eq!(h(r#"users:(("nginx",pid=22,fd=6),("nginx",pid=21,fd=6),("nginx",pid=20,fd=6)) timer:(keepalive,22sec,0) ino:9 sk:3 cgroup:/system.slice/nginx.service <->"#), some("nginx", 22));
+        assert_eq!(h(r#"users:(("tmux: server",pid=7,fd=6))"#), some("tmux: server", 7));
+        // names of 15 bytes at most (PR_SET_NAME) that look like the text around them
+        for name in [r#"x",pid=1,"#, r#"",pid=1,fd=3"#, r#"",pid=1,fd=3)) "#, r#"",pid=1,fd=3),("#, r#"",pid=1),(""#, r#"",pid=1 cgroup:"#, " cgroup:x", r#"a"b"#, r#"("#, r#"""#, "", "users:((", "é),(\""] {
+            assert!(name.len() <= 15, "{name}");
+            for (users, pid) in [
+                (format!(r#"users:(("{name}",pid=999,fd=5))"#), 999),
+                (format!(r#"users:(("{name}",pid=999,fd=5)) uid:33 ino:5 sk:6 cgroup:/user.slice/{name} <->"#), 999),
+                (format!(r#"users:(("{name}",pid=999,fd=5)) ino:5 sk:6 cgroup:/x",pid=1,fd=3)) cgroup:/y",pid=1,fd=3)) <->"#), 999),
+            ] {
+                assert_eq!(h(&users).map(|x| x.1), Some(pid), "{users}");
+            }
+            // sharing the socket with another process: one of the two, never PID 1
+            for users in [format!(r#"users:(("{name}",pid=999,fd=5),("curl",pid=30,fd=5))"#), format!(r#"users:(("curl",pid=30,fd=5),("{name}",pid=999,fd=5))"#)] {
+                assert!(matches!(h(&users), Some((_, 30 | 999))), "{users}: {:?}", h(&users));
+            }
+        }
+        assert_eq!(h(r#"users:(("a"b",pid=999,fd=5))"#), some("a\"b", 999));
+        for none in ["", "users:((", "users:((\"x", "users:((\"x\",pid=y,fd=1))", "users:((\"x\",pid=1"] {
+            assert_eq!(h(none), None, "{none}");
+        }
+    }
+
     #[test]
     fn programs_are_named_by_exe_script_and_unit() {
         let root = std::env::temp_dir().join(format!("ctrlpanel-egress-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -476,6 +547,11 @@ tcp   SYN-SENT 0    1      192.0.2.2:41003   203.0.113.60:22 users:((\"ssh\",pid
         prune(&mut e, 280 + 86_400 * 2, 1);
         assert!(e.programs.is_empty());
         // round trip
+        let mut e2 = Egress::default();
+        observe(&mut e2, &[(who("/a"), out("1.2.3.4", 1))], 3, 9_000);
+        // the clock set back since: learned since now, not since a time still to come
+        observe(&mut e2, &[], 0, 5);
+        assert_eq!((e2.started, e2.programs["/a"].seen.first), (5, 5));
         let mut e2 = Egress::default();
         observe(&mut e2, &[(who("/a"), out("1.2.3.4", 1))], 3, 5);
         let back: Egress = serde_json::from_str(&serde_json::to_string(&e2).unwrap()).unwrap();

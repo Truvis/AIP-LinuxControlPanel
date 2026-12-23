@@ -943,8 +943,7 @@ mod tests {
     #[test]
     fn early_module_popup_has_the_trees() {
         // before the scan of every module's file and package: the row /proc/modules gives
-        let mut k = Kernel::default();
-        k.sub = LOADED;
+        let mut k = Kernel { sub: LOADED, ..Default::default() };
         let cells = ["udp_tunnel", "checking…", "", "", "", "", "", "", "40.0 KiB", "2", "vxlan, wireguard"];
         k.table.set_rows(vec![TRow::new("udp_tunnel", cells.iter().map(|c| c.to_string()).collect::<Vec<String>>())]);
         let Act::Detail(title, lines) = k.module_detail() else { panic!("no popup before the scan") };

@@ -41,9 +41,9 @@ pub const PAM_DIRS: [&str; 8] = ["/usr/lib/x86_64-linux-gnu/security", "/lib/x86
 /// bracketed list (`[success=1 default=ignore]`); `@include` lines and comments are skipped.
 pub fn pam_modules(text: &str) -> Vec<String> {
     let mut v = Vec::new();
-    for l in text.lines() {
-        let l = l.split('#').next().unwrap_or("").trim();
-        if l.is_empty() || l.starts_with('@') {
+    // continued lines joined: a module's path on a line of its own is a rule's all the same
+    for l in crate::security::persist::pam_text(text) {
+        if l.trim_start().starts_with('@') {
             continue;
         }
         let mut w = l.split_whitespace();

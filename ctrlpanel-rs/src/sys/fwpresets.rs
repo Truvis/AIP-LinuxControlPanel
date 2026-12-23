@@ -153,15 +153,17 @@ fn port_range(ctx: &Ctx, port: &str, proto: &str) -> Option<(u16, u16)> {
 }
 
 /// What a rule allows, as (low, high, protocols, from); None for a rule that isn't an allow or
-/// that can't be read (left alone).
+/// that can't be read (left alone). ufw's limit allows too, only not too often.
 fn allows(ctx: &Ctx, r: &Rule) -> Option<(u16, u16, Vec<&'static str>, String)> {
     // ufw's, firewalld's, and ctrlpanel's own nftables and iptables rules all read back here; ufw's
-    // `allow NAME` (a service from /etc/services, or an app profile) too
-    let (action, port, proto, from) = crate::sys::manage::fw_fields(&r.text).or_else(|| match r.text.split_whitespace().collect::<Vec<_>>().as_slice() {
+    // `allow NAME` (a service from /etc/services, or an app profile) too, and without the comment one may
+    // end in (comment 'SSH')
+    let text = r.text.split(" comment ").next().unwrap_or("");
+    let (action, port, proto, from) = crate::sys::manage::fw_fields(text).or_else(|| match text.split_whitespace().collect::<Vec<_>>().as_slice() {
         [a, name] if !name.starts_with(|c: char| c.is_ascii_digit()) => Some((a.to_string(), name.to_string(), "any".into(), "any".into())),
         _ => None,
     })?;
-    if action != "allow" {
+    if !matches!(action.as_str(), "allow" | "limit") {
         return None;
     }
     let protos: Vec<&'static str> = match proto.as_str() {
@@ -174,6 +176,20 @@ fn allows(ctx: &Ctx, r: &Rule) -> Option<(u16, u16, Vec<&'static str>, String)> 
     Some((lo, hi, protos, if from == "any" { String::new() } else { from }))
 }
 
+/// Whether a rule lets incoming traffic in though [`allows`] can't tell which (a ufw app profile,
+/// a firewalld service that isn't in /etc/services, a rich rule without a port): with "only these"
+/// it stays, so the preview names it.
+fn unread(ctx: &Ctx, r: &Rule) -> bool {
+    let w: Vec<&str> = r.text.split_whitespace().collect();
+    let opens = match w.as_slice() {
+        ["allow" | "limit", "out", ..] => false,
+        ["allow" | "limit" | "service" | "port", ..] => true,
+        ["rule", .., last] => *last == "accept",
+        _ => false,
+    };
+    opens && allows(ctx, r).is_none()
+}
+
 /// The change that makes the firewall allow `wants` (the chosen ones), from `from` (empty: from
 /// anywhere; SSH is always from anywhere), and with `only`, removes the other allow rules too
 /// (the DHCP client ports and SSH stay). One change, behind the keep timer.
@@ -181,8 +197,9 @@ pub fn plan(ctx: &Ctx, st: &State, title: &str, wants: &[Want], from: &str, only
     let (tool, existing) = firewall::rules(ctx, st)?;
     let chosen: Vec<&Want> = wants.iter().filter(|w| w.on || w.ssh).collect();
     let from = from.trim();
+    // a rule on one interface doesn't allow the port on the others
     let covered = |w: &Want, rules: &[Rule]| {
-        rules.iter().filter_map(|r| allows(ctx, r)).any(|(lo, hi, protos, f)| (lo..=hi).contains(&w.port) && protos.contains(&w.proto.as_str()) && (f.is_empty() || (!w.ssh && f == from)))
+        rules.iter().filter(|r| crate::sys::manage::fw_iface(&r.text).is_none()).filter_map(|r| allows(ctx, r)).any(|(lo, hi, protos, f)| (lo..=hi).contains(&w.port) && protos.contains(&w.proto.as_str()) && (f.is_empty() || (!w.ssh && f == from)))
     };
     let mut new: Vec<Rule> = Vec::new();
     for w in &chosen {
@@ -212,7 +229,11 @@ pub fn plan(ctx: &Ctx, st: &State, title: &str, wants: &[Want], from: &str, only
     let ports = |v: &[&Want]| v.iter().map(|w| format!("{}/{}", w.port, w.proto)).collect::<Vec<_>>().join(", ");
     p.notes.insert(0, format!("allowed afterwards: {}{}", ports(&chosen), if from.is_empty() { String::new() } else { format!(" (SSH from anywhere; the rest from {from})") }));
     if only {
-        p.notes.push("everything else incoming is denied by the firewall's default policy; the DHCP client ports (68/udp, 546/udp) stay open so the machine keeps its address".into());
+        p.notes.push("the other allow rules go, and what no rule allows is left to the firewall's default policy; the DHCP client ports (68/udp, 546/udp) stay open so the machine keeps its address".into());
+        let left: Vec<&str> = existing.iter().filter(|r| unread(ctx, r)).map(|r| r.text.as_str()).collect();
+        if !left.is_empty() {
+            p.notes.push(format!("still open: {} (the panel can't tell the ports; delete the ones you don't need)", left.join(", ")));
+        }
     }
     if !st.v4 && !st.v6 {
         p.notes.push("incoming traffic isn't filtered yet: until the firewall is on (Network > Firewall: s), these rules change nothing".into());
@@ -285,6 +306,16 @@ mod tests {
         assert!(runs.contains(&"ufw delete allow 3306/tcp".to_string()), "{runs:?}");
         assert!(!runs.iter().any(|r| r.contains("delete allow 22/tcp") || r.contains("delete allow 68/udp") || r.contains("delete deny")), "SSH, the DHCP client and deny rules stay: {runs:?}");
         assert!(!runs.iter().any(|r| r.contains("delete allow 6000:6007")), "the range covers a chosen port: {runs:?}");
+        assert!(!only.notes.iter().any(|n| n.contains("still open")), "{:?}", only.notes);
+        // ufw's limit lets SSH in (it was replaced by an allow), a rule's comment isn't part of what it
+        // allows, a port allowed on one interface isn't open on the others, and what can't be read is
+        // said to stay open
+        let added = "ufw limit 22/tcp comment 'SSH'\nufw allow 'Nginx Full'\nufw allow out 25\nufw allow in on wg0 to any port 443 proto tcp\nufw allow 3306/tcp comment 'db'\n";
+        let ctx = Ctx::fake(ctx.root.clone(), Family::Debian, &[("ufw show added", 0, added)]);
+        let only = plan(&ctx, &st, "web", &from_preset(PRESETS.iter().find(|p| p.id == "web").unwrap(), &[22].into()), "", true, false).unwrap();
+        let runs: Vec<String> = only.steps.iter().filter_map(|s| if let crate::engine::Step::Run { argv, .. } = s { Some(argv.join(" ")) } else { None }).collect();
+        assert_eq!(runs, ["ufw delete allow 3306/tcp comment db", "ufw allow 80/tcp", "ufw allow 443/tcp", "ufw allow 443/udp"]);
+        assert!(only.notes.iter().any(|n| n.starts_with("still open: allow 'Nginx Full' (")), "{:?}", only.notes);
         // a preset with a source: SSH stays from anywhere
         let db = from_preset(PRESETS.iter().find(|p| p.id == "postgres").unwrap(), &[2222].into());
         let p = plan(&ctx, &st, "PostgreSQL", &db, "192.0.2.0/24", false, false).unwrap();

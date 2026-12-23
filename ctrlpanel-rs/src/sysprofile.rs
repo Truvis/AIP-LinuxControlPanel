@@ -309,11 +309,11 @@ pub fn load_plan(ctx: &Ctx, family: Family, p: &SysProfile) -> Result<Plan, Stri
     if !p.firewall.is_empty() {
         plan.notes.push(format!("{} firewall rules load as a change of their own (it waits to be kept): ctrlpanel profile load FILE firewall, or Load profile with Firewall rules", p.firewall.len()));
     }
+    if plan.steps.is_empty() {
+        return Err(if skipped.is_empty() { "this machine already matches the profile (firewall rules aside)".into() } else { format!("nothing to change (firewall rules aside); skipped: {}", skipped.join("; ")) });
+    }
     for s in skipped {
         plan.notes.push(format!("skipped: {s}"));
-    }
-    if plan.steps.is_empty() {
-        return Err("this machine already matches the profile (firewall rules aside)".into());
     }
     Ok(security::coalesce(plan))
 }
@@ -374,6 +374,18 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(trusted(f.to_str().unwrap()).unwrap_err().contains("owned by uid 65534"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A unit's limits from a profile whose unit name would write settings of its own into another
+    /// unit's drop-in: skipped, and said, though nothing else is left to do.
+    #[test]
+    fn a_profile_unit_name_is_checked() {
+        let limit = |unit: &str| SysProfile { ctrlpanel_profile: 1, name: "web".into(), limits: [(unit.to_string(), [("memory".to_string(), "2G".to_string())].into())].into(), ..SysProfile::default() };
+        let ctx = Ctx::fake(crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-prof-unit-{}", std::process::id()))), Family::Debian, &[]);
+        let e = load_plan(&ctx, Family::Debian, &limit("x\n[Service]\nExecStartPre=+/tmp/payload\n#/../../../ssh.service")).unwrap_err();
+        assert!(e.contains("skipped: limits of") && e.contains("isn't a unit name"), "{e}");
+        let p = load_plan(&ctx, Family::Debian, &limit("nginx.service")).unwrap();
+        assert!(format!("{:?}", p.steps).contains("/etc/systemd/system/nginx.service.d/50-ctrlpanel-limits.conf"), "{:?}", p.steps);
     }
 
     /// A profile round-trips through JSON; empty areas are left out of the file; names are checked.

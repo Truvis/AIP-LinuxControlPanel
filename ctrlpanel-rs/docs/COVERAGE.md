@@ -47,8 +47,8 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 
 | Objective | Where | Status |
 |---|---|---|
-| GPT partitions: list, create, delete | Storage › Disks: `t` table, `n` partition, `d` delete (the old table saved for rollback) | panel |
-| Physical volumes, volume groups, logical volumes: create and delete | Storage › Volumes and swap: `P`, `g`, `a`, `l`, `x` | panel |
+| GPT partitions: list, create, delete | Storage › Disks: `t` table, `n` partition, `d` delete (the old table saved for rollback); `ctrlpanel disk` | panel, cli |
+| Physical volumes, volume groups, logical volumes: create and delete | Storage › Volumes and swap: `P`, `g`, `a`, `l`, `x`; `ctrlpanel pv`, `vg`, `lv` | panel, cli |
 | Extend a logical volume | Volumes and swap `e`, `ctrlpanel lv grow` | panel, cli |
 | Mount at boot by UUID or label | Storage › fstab `n` (UUID=, LABEL=), checked with findmnt --verify | panel, cli |
 | Swap: add without disturbing the system | Volumes and swap `n` (a swap file), `ctrlpanel swap add` | panel, cli |

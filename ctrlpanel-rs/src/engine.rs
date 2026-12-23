@@ -230,36 +230,6 @@ impl Step {
     }
 }
 
-/// rename(2) that fails instead of replacing an existing `to` (renameat2 RENAME_NOREPLACE,
-/// called through syscall(2) so the binary still loads on glibc older than 2.28). File systems
-/// without the flag get a check-then-rename fallback.
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let f = CString::new(from.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-    let t = CString::new(to.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-    // The flag's value from <linux/fs.h>; see rename(2).
-    const RENAME_NOREPLACE: libc::c_uint = 1;
-    // SAFETY: both paths are valid NUL-terminated strings that live across the call.
-    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), RENAME_NOREPLACE) };
-    if r == 0 {
-        return Ok(());
-    }
-    let e = std::io::Error::last_os_error();
-    // EINVAL: the file system doesn't support the flag. ENOSYS: the kernel has no renameat2
-    // (it arrived in Linux 3.15). Either way, check and then rename: a small race, acceptable
-    // for the root-owned configuration directories this is used on.
-    match e.raw_os_error() {
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-            if fs::symlink_metadata(to).is_ok() {
-                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-            }
-            fs::rename(from, to)
-        }
-        _ => Err(e),
-    }
-}
-
 /// Turn a borrowed argument list into the owned form that steps store.
 pub fn owned(argv: &[&str]) -> Vec<String> {
     argv.iter().map(|s| s.to_string()).collect()
@@ -1101,37 +1071,27 @@ impl Engine {
                 if self.root.exists(path) {
                     return Err(format!("{path} already exists"));
                 }
-                let p = self.root.p(path);
-                if let Some(dir) = p.parent() {
-                    // Missing parent directories are created; a rollback doesn't remove them again.
-                    fs::create_dir_all(dir).map_err(io)?;
-                }
-                std::os::unix::fs::symlink(target, &p).map_err(io)?;
+                // Missing parent directories are created; a rollback doesn't remove them again.
+                self.root.symlink(path, target).map_err(io)?;
                 undo.push(Undo::Unsymlink { path: path.clone(), target: target.clone() });
             }
             Step::Unlink { path } => {
-                let p = self.root.p(path);
-                if !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                let Some(target) = self.root.unlink_symlink(path, None).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("{path} is not a symbolic link") } else { io(e) })? else {
                     return Err(format!("{path} is not a symbolic link"));
-                }
-                let target = fs::read_link(&p).map_err(io)?.to_string_lossy().into_owned();
-                fs::remove_file(&p).map_err(io)?;
+                };
                 undo.push(Undo::Resymlink { path: path.clone(), target });
             }
             Step::Rename { from, to } => {
                 if fs::symlink_metadata(self.root.p(from)).is_err() {
                     return Err(format!("{from} isn't there"));
                 }
-                rename_noreplace(&self.root.p(from), &self.root.p(to)).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{to} already exists") } else { io(e) })?;
+                self.root.rename_noreplace(from, to).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{to} already exists") } else { io(e) })?;
                 // Reversed: a rollback moves it from `to` back to `from`.
                 undo.push(Undo::Rename { from: to.clone(), to: from.clone() });
             }
             // Only a directory this step creates gets an undo entry; an existing one is left alone.
             Step::Mkdir { path, mode } => {
-                if !self.root.exists(path) {
-                    let p = self.root.p(path);
-                    fs::create_dir_all(&p).map_err(io)?;
-                    fs::set_permissions(&p, fs::Permissions::from_mode(*mode)).map_err(io)?;
+                if !self.root.exists(path) && self.root.mkdir(path, *mode).map_err(io)? {
                     undo.push(Undo::Rmdir { path: path.clone() });
                 }
             }
@@ -1212,32 +1172,34 @@ impl Engine {
             }
             // Remove the link only while it still points where this change left it; gone is fine.
             Undo::Unsymlink { path, target } => {
-                let p = self.root.p(path);
-                match fs::read_link(&p) {
-                    Ok(t) if t.to_string_lossy() == target.as_str() => fs::remove_file(&p).map_err(|e| format!("{path}: {e}")),
+                match fs::read_link(self.root.p(path)) {
+                    Ok(t) if t.to_string_lossy() == target.as_str() => match self.root.unlink_symlink(path, Some(target)) {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => Err(format!("{path} now points somewhere else; left alone")),
+                        Err(e) => Err(format!("{path}: {e}")),
+                    },
                     Ok(_) => Err(format!("{path} now points somewhere else; left alone")),
                     Err(_) => Ok(()),
                 }
             }
             // Recreate the link unless something has taken its place.
             Undo::Resymlink { path, target } => {
-                let p = self.root.p(path);
-                if fs::symlink_metadata(&p).is_ok() {
+                if self.root.exists(path) {
                     return Err(format!("{path} exists again; left alone"));
                 }
-                std::os::unix::fs::symlink(target, &p).map_err(|e| format!("{path}: {e}"))
+                self.root.symlink(path, target).map_err(|e| format!("{path}: {e}"))
             }
             Undo::Rename { from, to } => {
                 if fs::symlink_metadata(self.root.p(from)).is_err() {
                     return Err(format!("{from} is gone; nothing to move back"));
                 }
-                rename_noreplace(&self.root.p(from), &self.root.p(to)).map_err(|e| {
+                self.root.rename_noreplace(from, to).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{to} exists again; {from} left alone") } else { format!("{from}: {e}") }
                 })
             }
             Undo::Rmdir { path } => {
                 // Only an empty directory we created is removed; anything else is left alone.
-                let _ = fs::remove_dir(self.root.p(path));
+                let _ = self.root.rmdir(path);
                 Ok(())
             }
             Undo::Irreversible { .. } => Ok(()),

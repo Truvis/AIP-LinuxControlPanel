@@ -63,6 +63,8 @@ pub struct Lv {
     pub path: String,
     /// The volume it is a snapshot of, if any.
     pub origin: String,
+    /// The thin pool it is in, if any.
+    pub pool: String,
     /// Something has it open (mounted, swap, a process): lv_attr's sixth letter is o.
     pub open: bool,
 }
@@ -103,9 +105,9 @@ pub fn parse_vgs(out: &str) -> Vec<Vg> {
     report(out, "vg").iter().map(|v| Vg { name: text(v, "vg_name"), size: num(v, "vg_size"), free: num(v, "vg_free"), lvs: num(v, "lv_count") }).collect()
 }
 
-/// `lvs --reportformat json --units b --nosuffix -o lv_name,vg_name,lv_size,lv_path,origin`.
+/// `lvs --reportformat json --units b --nosuffix -o lv_name,vg_name,lv_size,lv_path,origin,lv_attr,pool_lv`.
 pub fn parse_lvs(out: &str) -> Vec<Lv> {
-    report(out, "lv").iter().map(|v| Lv { name: text(v, "lv_name"), vg: text(v, "vg_name"), size: num(v, "lv_size"), path: text(v, "lv_path"), origin: text(v, "origin"), open: text(v, "lv_attr").chars().nth(5) == Some('o') }).collect()
+    report(out, "lv").iter().map(|v| Lv { name: text(v, "lv_name"), vg: text(v, "vg_name"), size: num(v, "lv_size"), path: text(v, "lv_path"), origin: text(v, "origin"), pool: text(v, "pool_lv"), open: text(v, "lv_attr").chars().nth(5) == Some('o') }).collect()
 }
 
 /// `pvs --reportformat json --units b --nosuffix -o pv_name,vg_name,pv_size`.
@@ -130,7 +132,7 @@ pub fn read() -> (Vec<Vg>, Vec<Lv>, Vec<Swap>, Vec<Pv>) {
     let (mut vgs, mut lvs, mut pvs) = (Vec::new(), Vec::new(), Vec::new());
     if crate::util::which("lvs") {
         vgs = parse_vgs(&crate::util::run(&["vgs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "vg_name,vg_size,vg_free,lv_count"]).out);
-        lvs = parse_lvs(&crate::util::run(&["lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "lv_name,vg_name,lv_size,lv_path,origin,lv_attr"]).out);
+        lvs = parse_lvs(&crate::util::run(&["lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "lv_name,vg_name,lv_size,lv_path,origin,lv_attr,pool_lv"]).out);
         pvs = parse_pvs(&crate::util::run(&["pvs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "pv_name,vg_name,pv_size"]).out);
     }
     (vgs, lvs, parse_swaps(&crate::util::read("/proc/swaps")), pvs)
@@ -262,10 +264,17 @@ pub fn lv_create_plan(vg: &Vg, name: &str, size: Option<u64>, lvs: &[Lv]) -> Res
     Ok(p)
 }
 
-/// The plan that removes a logical volume nothing has open: one-way, its data is gone.
-pub fn lv_remove_plan(lv: &Lv) -> Result<Plan, String> {
+/// The plan that removes a logical volume nothing has open: one-way, its data is gone. `lvs`: all
+/// of them. `lvremove -y` answers yes too when it asks about removing what depends on the volume
+/// (a thin pool's volumes, a volume's snapshots), so those are refused here; a snapshot of a thin
+/// volume stands on its own.
+pub fn lv_remove_plan(lv: &Lv, lvs: &[Lv]) -> Result<Plan, String> {
     if lv.open {
         return Err(format!("{}/{} is in use (mounted, swap, or open): unmount it and take it out of fstab first", lv.vg, lv.name));
+    }
+    let on: Vec<&str> = lvs.iter().filter(|l| l.vg == lv.vg && (l.pool == lv.name || l.origin == lv.name && (l.pool.is_empty() || lv.pool.is_empty()))).map(|l| l.name.as_str()).collect();
+    if !on.is_empty() {
+        return Err(format!("{} would go with {}/{} (its thin volumes or snapshots): remove them first", on.join(", "), lv.vg, lv.name));
     }
     let target = format!("{}/{}", lv.vg, lv.name);
     let mut p = Plan::new(format!("Remove logical volume {target} ({})", crate::util::fmt_bytes(lv.size)), "storage").step(Step::Run { argv: vec!["lvremove".into(), "-y".into(), target], undo: None });
@@ -417,8 +426,18 @@ mod tests {
         assert!(matches!(&l.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "lvcreate -y -n logs -L 2048m data" && u.join(" ") == "lvremove -y data/logs"));
         assert!(lv_create_plan(&vgs[0], "logs", Some(5 << 30), &lvs).unwrap_err().contains("free"));
         assert!(lv_create_plan(&vgs[0], "web", None, &lvs).unwrap_err().contains("exists"));
-        assert!(lv_remove_plan(&lvs[0]).unwrap_err().contains("in use"));
-        assert!(lv_remove_plan(&Lv { open: false, ..lvs[0].clone() }).unwrap().notes[0].contains("one-way"));
+        assert!(lv_remove_plan(&lvs[0], &lvs).unwrap_err().contains("in use"));
+        assert!(lv_remove_plan(&Lv { open: false, ..lvs[0].clone() }, &lvs).unwrap().notes[0].contains("one-way"));
+        // `lvremove -y` takes what depends on a volume with it, without a word: a pool's thin volumes, a
+        // volume's snapshots; a thin snapshot stands alone, and other groups have pools of that name
+        let lv = |vg: &str, name: &str, origin: &str, pool: &str| Lv { name: name.into(), vg: vg.into(), origin: origin.into(), pool: pool.into(), ..Lv::default() };
+        let all = [lv("pve", "data", "", ""), lv("pve", "vm-1", "", "data"), lv("pve", "snap-vm-1", "vm-1", "data"), lv("pve", "root", "", ""), lv("pve", "root-old", "root", ""), lv("other", "data", "", "")];
+        assert!(lv_remove_plan(&all[0], &all).unwrap_err().starts_with("vm-1, snap-vm-1 would go with pve/data"));
+        assert!(lv_remove_plan(&all[3], &all).unwrap_err().starts_with("root-old would go with pve/root"));
+        for i in [1, 2, 4, 5] {
+            assert!(lv_remove_plan(&all[i], &all).is_ok(), "{}", all[i].name);
+        }
+        assert_eq!(parse_lvs(r#"{"report":[{"lv":[{"lv_name":"vm-1","vg_name":"pve","lv_size":"1","lv_path":"/dev/pve/vm-1","origin":"","lv_attr":"Vwi---tz--","pool_lv":"data"}]}]}"#)[0].pool, "data");
         assert!(vg_remove_plan(&vgs[0], &pvs).unwrap_err().contains("still holds"));
         let empty = Vg { lvs: 0, ..vgs[0].clone() };
         assert!(matches!(&vg_remove_plan(&empty, &pvs).unwrap().steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "vgcreate -- data /dev/sdc"));

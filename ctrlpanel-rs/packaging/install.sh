@@ -145,9 +145,31 @@ drop() {
     fi
 }
 
+# The network monitor (ctrlpanel net monitor on) and the metrics endpoint are units ctrlpanel
+# wrote, running this binary: stopped and disabled before it goes, or the timer would fail every
+# minute and the socket go on listening. Their files stay, as other settings do; --purge deletes
+# them with the samples.
+monitor_off() {
+    [ "$user" = 0 ] && [ -z "$destdir" ] || return 0
+    units=/etc/systemd/system
+    for u in ctrlpanel-netmon.timer:ctrlpanel-netmon.service ctrlpanel-metrics.socket:ctrlpanel-metrics@.service; do
+        # only when the unit runs the copy being removed
+        grep -qs "^ExecStart=$bindir/ctrlpanel " "$units/${u#*:}" || continue
+        if [ "$dry" = 1 ]; then say "would stop and disable ${u%:*}"; continue; fi
+        if [ -d /run/systemd/system ]; then systemctl disable --now "${u%:*}" >/dev/null 2>&1 || true; fi
+        say "stopped ${u%:*}"
+        if [ "$action" = purge ]; then rm -f "$units/${u%:*}" "$units/${u#*:}"; fi
+    done
+    if grep -qs "$bindir/ctrlpanel net sample" /etc/cron.d/ctrlpanel-netmon; then
+        if [ "$dry" = 1 ]; then say "would remove /etc/cron.d/ctrlpanel-netmon"; else rm -f /etc/cron.d/ctrlpanel-netmon; say "removed /etc/cron.d/ctrlpanel-netmon"; fi
+    fi
+    if [ "$dry" = 0 ] && [ "$action" = purge ] && [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+}
+
 case $action in
     uninstall | purge)
         need_root
+        monitor_off
         removed=0
         if [ -f "$destdir$manifest" ]; then
             while IFS= read -r f; do
@@ -179,6 +201,11 @@ case $action in
                 case $answer in y | Y | yes) ;; *) say "kept $state"; exit 0 ;; esac
             fi
             if [ "$dry" = 1 ]; then say "would delete $state"; else rm -rf "$destdir$state"; say "deleted $state"; fi
+            # the network monitor's samples
+            net=$destdir/var/lib/ctrlpanel-net
+            if [ -d "$net" ]; then
+                if [ "$dry" = 1 ]; then say "would delete $net"; else rm -rf "$net"; say "deleted $net"; fi
+            fi
         fi
         exit 0
         ;;
@@ -209,6 +236,13 @@ if [ -f "$sums" ]; then
     fi
 else
     say "note: no SHA256SUMS next to $name, so it wasn't checked"
+fi
+
+# A file downloaded with a browser or curl isn't executable: use a copy that is.
+if [ ! -x "$bin" ]; then
+    cp "$bin" "$tmp/ctrlpanel"
+    chmod 0755 "$tmp/ctrlpanel"
+    bin=$tmp/ctrlpanel
 fi
 
 runs=0

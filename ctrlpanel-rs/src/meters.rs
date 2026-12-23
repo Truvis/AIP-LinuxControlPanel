@@ -27,8 +27,6 @@ pub struct Meters {
     cpu_prev: Option<proc::CpuTimes>,
     disk_prev: Option<HashMap<String, (u64, u64)>>,
     net_prev: Option<HashMap<String, (u64, u64)>>,
-    /// Samples taken, for the slower temperature reading.
-    n: u64,
     /// CPU busy, percent of all cores.
     pub cpu: Option<f64>,
     /// Memory in use (total less available), percent.
@@ -106,11 +104,8 @@ impl Meters {
             self.net = Some(rate(&nets, p, dt));
         }
         self.net_prev = Some(nets);
-        // sensors are slower to read: every fifth second
-        if self.n.is_multiple_of(5) {
-            self.temp = hw::temps_now().into_iter().max_by(|a, b| a.celsius.total_cmp(&b.celsius)).map(|t| (t.label.clone(), t.celsius, t.level()));
-        }
-        self.n += 1;
+        // sensors are slower to read: every fifth second, on a thread (see temps_now)
+        self.temp = hw::temps_now().into_iter().flatten().max_by(|a, b| a.celsius.total_cmp(&b.celsius)).map(|t| (t.label.clone(), t.celsius, t.level()));
         self.at = Some(now);
         true
     }

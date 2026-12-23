@@ -16,9 +16,19 @@
 //! atomic, the two fsyncs make the data and the new directory entry durable before the call
 //! returns, and the temp file is private (0600) until it has its final mode, so a secret is
 //! never briefly world-readable.
+//!
+//! Why open directories instead of paths: root also changes files where other people can write
+//! (~/.ssh/authorized_keys, a file in /tmp). A path is looked up again at each call, so its owner
+//! can answer the second lookup differently from the first: a symbolic link in place of ~/.ssh or
+//! of the temp file sends root's write, chmod or chown to another file (CWE-59, CWE-367). Every
+//! change here walks to the directory once ([`Root::at`]), refuses the links that lead out of
+//! somebody's reach, and then works on the open directory and the open file alone.
 
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -66,9 +76,9 @@ impl Root {
         self.0.join(abs.trim_start_matches('/'))
     }
 
-    /// The raw bytes of a file under the root.
+    /// The raw bytes of a file under the root (see [`read_file`]: a regular file, not too large).
     pub fn read(&self, abs: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.p(abs))
+        read_file(&self.p(abs))
     }
 
     /// A file as text (invalid UTF-8 becomes U+FFFD), or None when it can't be read.
@@ -103,106 +113,370 @@ impl Root {
         names
     }
 
+    /// Walk to the directory `abs` is in and hold it open, so what follows can't be sent
+    /// elsewhere. `make` creates the directories that are missing (0755).
+    ///
+    /// Symbolic links are followed only when nobody but root (or the person running this) could
+    /// have put them there: /lib to usr/lib, /home to /var/home. Another account's link (one it
+    /// owns, or in a directory it owns) is followed only if it ends in a directory of that same
+    /// account: ~/.ssh kept in ~/dotfiles works, ~/.ssh pointing at /root/.ssh is refused. There
+    /// the account could make the change itself, so root adds nothing to what it can do. The
+    /// owner is read from the directory held open, so it can't change afterwards.
+    fn at(&self, abs: &str, make: bool) -> io::Result<At> {
+        let mut todo: VecDeque<String> = abs.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect();
+        let name = todo.pop_back().unwrap_or_else(|| ".".into());
+        if name == ".." {
+            return Err(io::Error::other(format!("{abs}: a path that ends in .. names no file")));
+        }
+        if make {
+            fs::create_dir_all(&self.0)?;
+        }
+        let walk = libc::O_PATH | libc::O_NOFOLLOW;
+        let mut cur = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(&self.0)?;
+        // The account whose link was followed: where the walk ends must be its own.
+        let mut whose: Option<u32> = None;
+        let mut links = 0;
+        let refuse = |uid: u32| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{abs} leads through a symbolic link that the account with uid {uid} controls, to a directory that isn't its own: not followed, as it could point at any file on the system"),
+            )
+        };
+        while let Some(c) = todo.pop_front() {
+            let cname = CString::new(c.as_str())?;
+            let next = match openat(&cur, &cname, walk, 0) {
+                Err(e) if make && e.kind() == io::ErrorKind::NotFound => {
+                    // SAFETY: an open directory and a NUL-terminated name.
+                    if unsafe { libc::mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o777) } != 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(e);
+                        }
+                    }
+                    openat(&cur, &cname, walk, 0)?
+                }
+                r => r?,
+            };
+            let m = next.metadata()?;
+            if m.file_type().is_symlink() {
+                links += 1;
+                if links > 40 {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                let dir_uid = cur.metadata()?.uid();
+                if let Some(uid) = [m.uid(), dir_uid].into_iter().find(|u| !trusted(*u)) {
+                    if whose.is_some_and(|w| w != uid) {
+                        return Err(refuse(uid));
+                    }
+                    whose = Some(uid);
+                }
+                let target = link_target(&next, c"")?;
+                if target.starts_with('/') {
+                    cur = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open("/")?;
+                }
+                for part in target.split('/').filter(|p| !p.is_empty() && *p != ".").rev() {
+                    todo.push_front(part.to_string());
+                }
+            } else if m.is_dir() {
+                cur = next;
+            } else {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+        }
+        if let Some(uid) = whose
+            && cur.metadata()?.uid() != uid
+        {
+            return Err(refuse(uid));
+        }
+        Ok(At { dir: cur, name: CString::new(name)? })
+    }
+
     /// Atomically replace `abs` with `data`, creating parent directories (0755) if needed.
     pub fn write_atomic(&self, abs: &str, data: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
         // The temp file goes in the target's own directory: rename(2) is only atomic within one
         // filesystem, and /tmp is often a different one (tmpfs).
-        let target = self.p(abs);
-        let dir = target.parent().ok_or_else(|| io::Error::other("no parent directory"))?;
-        fs::create_dir_all(dir)?;
-        let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let at = self.at(abs, true)?;
         // A dot-name, so globs like /etc/cron.d/* and conf.d/*.conf don't pick it up mid-write,
         // with our PID in it, so two ctrlpanel processes can't collide on the same temp file.
-        let tmp = dir.join(format!(".{name}.ctrlpanel-{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&tmp); // left by a killed process that had this PID
+        let tmp = CString::new([b".", at.name.as_bytes(), format!(".ctrlpanel-{}.tmp", std::process::id()).as_bytes()].concat())?;
+        let _ = at.unlink(&tmp, 0); // left by a killed process that had this PID
         // The steps that can fail, in a closure so one `?` anywhere lands in the cleanup below.
         let result = (|| {
-            // create_new refuses to follow or reuse anything already at the temp path (a symlink
+            // O_EXCL refuses to follow or reuse anything already at the temp path (a symlink
             // planted there would otherwise redirect the write). 0600 until the final mode is set below,
             // so a file that ends up 0600 (shadow, a keyfile) is never readable by others meanwhile.
-            let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            let mut f = openat(&at.dir, &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600)?;
             f.write_all(data)?;
-            // Flush the data to disk before the rename makes it visible, so a crash can't leave the new
+            // Owner, mode and labels on the open file, never by name: in a directory someone else
+            // can write to, the name may be a link to /etc/shadow by now. The owner first, as
+            // chown(2) clears the setuid and setgid bits of the mode.
+            if let Some((uid, gid)) = owner {
+                std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+            }
+            // set after creation: the mode given to open() would be reduced by the umask.
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            // Keep the replaced file's SELinux label and ACL (see copy_labels for why).
+            if let Ok(old) = openat(&at.dir, &at.name, LOOK, 0) {
+                copy_labels(&old, &f);
+            }
+            // Flush it to disk before the rename makes it visible, so a crash can't leave the new
             // name pointing at empty or partial data.
             f.sync_all()?;
-            drop(f);
-            // set_permissions after creation: the mode given to open() would be reduced by the umask.
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-            if let Some((uid, gid)) = owner {
-                chown_path(&tmp, uid, gid)?;
-            }
-            // Keep the replaced file's SELinux label and ACL (see copy_labels for why).
-            copy_labels(&target, &tmp);
             // The atomic step: readers see the old file or the new one, never a mix.
-            fs::rename(&tmp, &target)?;
+            // SAFETY: an open directory and NUL-terminated names.
+            cvt(unsafe { libc::renameat(at.dir.as_raw_fd(), tmp.as_ptr(), at.dir.as_raw_fd(), at.name.as_ptr()) })?;
             // fsync the directory too, so the rename itself survives a crash.
-            File::open(dir)?.sync_all()
+            openat(&at.dir, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?.sync_all()
         })();
         // Don't leave a stray temp file behind when anything failed.
         if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = at.unlink(&tmp, 0);
         }
         result
     }
 
-    /// Remove a file, or a whole directory tree. A symlink is removed itself, never followed
-    /// (symlink_metadata), so removing a link to a directory can't delete what it points to.
+    /// Remove a file, or a whole directory tree. A symlink is removed itself, never followed,
+    /// so removing a link to a directory can't delete what it points to.
     pub fn remove(&self, abs: &str) -> io::Result<()> {
-        let p = self.p(abs);
-        if fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
-            fs::remove_dir_all(p)
+        let at = self.at(abs, false)?;
+        if openat(&at.dir, &at.name, libc::O_PATH | libc::O_NOFOLLOW, 0)?.metadata()?.is_dir() {
+            // the directory held open, by its name in /proc: remove_dir_all walks down from there
+            // on open directories itself (CVE-2022-21658 was that std once didn't)
+            let held = PathBuf::from(format!("/proc/self/fd/{}", at.dir.as_raw_fd()));
+            let base = if held.exists() { held } else { self.p(abs).parent().map(Path::to_path_buf).unwrap_or_default() };
+            fs::remove_dir_all(base.join(at.name.to_string_lossy().as_ref()))
         } else {
-            fs::remove_file(p)
+            at.unlink(&at.name, 0)
         }
     }
 
     /// Set a path's permission bits.
     pub fn chmod(&self, abs: &str, mode: u32) -> io::Result<()> {
-        open_nofollow(&self.p(abs))?.set_permissions(fs::Permissions::from_mode(mode))
+        self.open_to_change(abs)?.set_permissions(fs::Permissions::from_mode(mode))
     }
 
     /// Set a path's owner and group. Like [`Root::chmod`], never through a symbolic link.
     pub fn chown(&self, abs: &str, uid: u32, gid: u32) -> io::Result<()> {
-        std::os::unix::fs::fchown(open_nofollow(&self.p(abs))?, Some(uid), Some(gid))
+        std::os::unix::fs::fchown(self.open_to_change(abs)?, Some(uid), Some(gid))
     }
+
+    /// Open a path to change its mode or owner through the open file (fchmod, fchown), refusing a
+    /// symbolic link (O_NOFOLLOW: ELOOP). chmod(2) and chown(2) follow links, so a link swapped in
+    /// where a user can write (their home directory, /tmp) between the check and the change would
+    /// make root change the link's target instead: /etc/shadow, say (CWE-59). A hard link would do
+    /// the same where the kernel lets users link files they don't own (fs.protected_hardlinks=0):
+    /// a file with other names, in the directory of an account that doesn't own it, is refused.
+    fn open_to_change(&self, abs: &str) -> io::Result<File> {
+        let at = self.at(abs, false)?;
+        let f = openat(&at.dir, &at.name, LOOK, 0)?;
+        let (m, dir) = (f.metadata()?, at.dir.metadata()?.uid());
+        if !m.is_dir() && m.nlink() > 1 && !trusted(dir) && m.uid() != dir {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{abs} is a hard link to a file of another account (uid {}), in a directory of uid {dir}: not changed, as the file has other names", m.uid())));
+        }
+        Ok(f)
+    }
+
+    /// Make a directory with this mode, its parents too (0755). False when the name is taken.
+    pub fn mkdir(&self, abs: &str, mode: u32) -> io::Result<bool> {
+        let at = self.at(abs, true)?;
+        // SAFETY: an open directory and a NUL-terminated name. 0700 until it has its own mode.
+        if unsafe { libc::mkdirat(at.dir.as_raw_fd(), at.name.as_ptr(), 0o700) } != 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::AlreadyExists { Ok(false) } else { Err(e) };
+        }
+        // through the open directory: the mode given to mkdir is reduced by the umask
+        openat(&at.dir, &at.name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0)?.set_permissions(fs::Permissions::from_mode(mode))?;
+        Ok(true)
+    }
+
+    /// Remove an empty directory.
+    pub fn rmdir(&self, abs: &str) -> io::Result<()> {
+        let at = self.at(abs, false)?;
+        at.unlink(&at.name, libc::AT_REMOVEDIR)
+    }
+
+    /// Make a symbolic link at `abs` to `target`, with the directories above it; fails when the
+    /// name is taken.
+    pub fn symlink(&self, abs: &str, target: &str) -> io::Result<()> {
+        let at = self.at(abs, true)?;
+        let t = CString::new(target)?;
+        // SAFETY: an open directory and NUL-terminated names.
+        cvt(unsafe { libc::symlinkat(t.as_ptr(), at.dir.as_raw_fd(), at.name.as_ptr()) }).map(drop)
+    }
+
+    /// Remove the symbolic link at `abs`, if it is one and (with `only`) still points there:
+    /// what it pointed to, or None when something else is there now.
+    pub fn unlink_symlink(&self, abs: &str, only: Option<&str>) -> io::Result<Option<String>> {
+        let at = self.at(abs, false)?;
+        if !openat(&at.dir, &at.name, libc::O_PATH | libc::O_NOFOLLOW, 0)?.metadata()?.file_type().is_symlink() {
+            return Ok(None);
+        }
+        let target = link_target(&at.dir, &at.name)?;
+        if only.is_some_and(|o| o != target) {
+            return Ok(None);
+        }
+        at.unlink(&at.name, 0)?;
+        Ok(Some(target))
+    }
+
+    /// rename(2) that fails instead of replacing an existing `to` (renameat2 RENAME_NOREPLACE,
+    /// called through syscall(2) so the binary still loads on glibc older than 2.28). File systems
+    /// without the flag get a check-then-rename fallback.
+    pub fn rename_noreplace(&self, from: &str, to: &str) -> io::Result<()> {
+        let (f, t) = (self.at(from, false)?, self.at(to, false)?);
+        // The flag's value from <linux/fs.h>; see rename(2).
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        // SAFETY: open directories and NUL-terminated names that live across the call.
+        let r = unsafe { libc::syscall(libc::SYS_renameat2, f.dir.as_raw_fd(), f.name.as_ptr(), t.dir.as_raw_fd(), t.name.as_ptr(), RENAME_NOREPLACE) };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // EINVAL: the file system doesn't support the flag. ENOSYS: the kernel has no renameat2
+        // (it arrived in Linux 3.15). Either way, check and then rename: a small race, acceptable
+        // for the root-owned configuration directories this is used on.
+        match e.raw_os_error() {
+            Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+                if openat(&t.dir, &t.name, libc::O_PATH | libc::O_NOFOLLOW, 0).is_ok() {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                // SAFETY: as above.
+                cvt(unsafe { libc::renameat(f.dir.as_raw_fd(), f.name.as_ptr(), t.dir.as_raw_fd(), t.name.as_ptr()) }).map(drop)
+            }
+            _ => Err(e),
+        }
+    }
+}
+
+/// A name in a directory held open: what [`Root::at`] walks to.
+struct At {
+    /// The directory (O_PATH: only a place to work from).
+    dir: File,
+    /// The last component of the path.
+    name: CString,
+}
+
+impl At {
+    /// unlinkat(2) of a name in the directory.
+    fn unlink(&self, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        // SAFETY: an open directory and a NUL-terminated name.
+        cvt(unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
+    }
+}
+
+/// How a file is opened to look at it or to change its mode, owner or labels: never through a
+/// link; O_NONBLOCK keeps a FIFO from blocking the open; O_NOCTTY keeps a terminal from becoming
+/// the controlling one.
+const LOOK: libc::c_int = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+
+/// Whether links of this account are followed: root's, and those of whoever runs this.
+fn trusted(uid: u32) -> bool {
+    uid == 0 || uid == crate::util::euid()
+}
+
+/// A system call's -1 as the error it left in errno.
+fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
+}
+
+/// openat(2), close-on-exec; tried again when a signal interrupts it.
+fn openat(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+    loop {
+        // SAFETY: an open directory and a NUL-terminated name; mode is passed as the unsigned int
+        // a variadic call promotes it to.
+        match cvt(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC, mode as libc::c_uint) }) {
+            // SAFETY: a descriptor openat just returned, owned by nobody else.
+            Ok(fd) => return Ok(unsafe { File::from_raw_fd(fd) }),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// readlinkat(2); an empty name reads the link `dir` itself is open on (O_PATH).
+fn link_target(dir: &File, name: &CStr) -> io::Result<String> {
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: an open descriptor, a NUL-terminated name and a buffer as long as the length passed.
+    let n = unsafe { libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).map_err(|_| io::Error::other("a symbolic link whose target isn't UTF-8"))
+}
+
+/// A directory only this process can enter, removed with everything in it when this is dropped.
+/// mkdtemp(3) makes it new, mode 0700, with a random name: a name worked out from the PID and the
+/// time could be made first by somebody else, who would then own what root puts in it (CWE-377).
+pub struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    /// In $TMPDIR when that is a directory, else in /tmp; `tag` says whose it is (letters).
+    pub fn new(tag: &str) -> io::Result<PrivateDir> {
+        let base = std::env::var("TMPDIR").ok().filter(|d| Path::new(d).is_dir()).unwrap_or_else(|| "/tmp".into());
+        let mut buf = CString::new(format!("{base}/ctrlpanel-{tag}-XXXXXX"))?.into_bytes_with_nul();
+        // SAFETY: a writable, NUL-terminated template ending in XXXXXX, which it fills in place.
+        if unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) }.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        buf.pop();
+        Ok(PrivateDir(PathBuf::from(String::from_utf8_lossy(&buf).into_owned())))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The most [`read_file`] reads.
+const READ_MAX: u64 = 256 << 20;
+
+/// A regular file's bytes. A FIFO in a home directory would block a plain open or read until
+/// somebody writes to it, a device could have side effects or never end, and a file of any size
+/// would be read into memory: O_NONBLOCK, the type and [`READ_MAX`] stop all three, so an account
+/// can't hang or kill a scan that root runs over its files. /proc and /sys files are regular ones.
+pub fn read_file(p: &Path) -> io::Result<Vec<u8>> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(p)?;
+    let m = f.metadata()?;
+    if m.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    if !m.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    // /proc and /sys files say 0 (or 4096): the size is a hint, the limit is on what is read
+    let mut v = Vec::with_capacity(m.len().min(1 << 20) as usize);
+    f.take(READ_MAX + 1).read_to_end(&mut v)?;
+    if v.len() as u64 > READ_MAX {
+        return Err(io::Error::other(format!("larger than {} MiB", READ_MAX >> 20)));
+    }
+    Ok(v)
 }
 
 /// The SELinux label and POSIX ACL of a file being replaced, copied to its replacement. A file
 /// renamed into place otherwise gets its directory's defaults, and some files need their own:
 /// /etc/crontab is system_cron_spool_t in an etc_t directory, and cron refuses to run its jobs
 /// when it is labeled etc_t. Nothing happens where the file is new or has neither.
-fn copy_labels(from: &Path, to: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-    // The xattr calls take C strings; a path with a NUL byte can't exist, so just skip.
-    let (Ok(src), Ok(dst)) = (std::ffi::CString::new(from.as_os_str().as_bytes()), std::ffi::CString::new(to.as_os_str().as_bytes())) else { return };
+fn copy_labels(from: &File, to: &File) {
     // The two attributes that decide access: the SELinux context and the POSIX access ACL. 8 KiB
     // is far more than either needs (labels are tens of bytes, ACLs a few entries); a longer
-    // value fails to read (ERANGE) and is simply not copied. The l* variants act on a symlink
-    // itself, not its target. Errors are ignored on purpose: on a system without SELinux or
-    // ACLs there is nothing to copy, and the write must not fail for that.
+    // value fails to read (ERANGE) and is simply not copied. Errors are ignored on purpose: on a
+    // system without SELinux or ACLs there is nothing to copy, and the write must not fail for that.
     for name in [c"security.selinux", c"system.posix_acl_access"] {
         let mut buf = vec![0u8; 8192];
-        // SAFETY: NUL-terminated paths and name; the buffer is as long as the length passed.
-        let n = unsafe { libc::lgetxattr(src.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        // SAFETY: an open file and a NUL-terminated name; the buffer is as long as the length passed.
+        let n = unsafe { libc::fgetxattr(from.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
-            // SAFETY: as above, with the n bytes lgetxattr filled in.
-            unsafe { libc::lsetxattr(dst.as_ptr(), name.as_ptr(), buf.as_ptr().cast(), n as usize, 0) };
+            // SAFETY: as above, with the n bytes fgetxattr filled in.
+            unsafe { libc::fsetxattr(to.as_raw_fd(), name.as_ptr(), buf.as_ptr().cast(), n as usize, 0) };
         }
     }
-}
-
-/// chown(2) with both IDs, following symlinks.
-fn chown_path(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    std::os::unix::fs::chown(p, Some(uid), Some(gid))
-}
-
-/// Open a path to change its mode or owner through the open file (fchmod, fchown), refusing a
-/// symbolic link (O_NOFOLLOW: ELOOP). chmod(2) and chown(2) follow links, so a link swapped in
-/// where a user can write (their home directory, /tmp) between the check and the change would
-/// make root change the link's target instead: /etc/shadow, say (CWE-59). O_NONBLOCK keeps a
-/// FIFO from blocking the open; O_NOCTTY keeps a terminal from becoming the controlling one.
-fn open_nofollow(p: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC).open(p)
 }
 
 /// Look up a user or group id by name in the managed system's passwd/group files.
@@ -253,6 +527,149 @@ mod tests {
         let (uid, gid) = (fs::metadata(dir.join("secret")).unwrap().uid(), fs::metadata(dir.join("secret")).unwrap().gid());
         assert!(root.chown("/link", uid, gid).is_err());
         root.chown("/secret", uid, gid).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A tree of its own for a test, empty.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-fsys-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Links on the way to a file: root's own are followed (and the directories behind them are
+    /// where the change lands); another account's only to a directory of that same account.
+    #[test]
+    fn a_users_link_never_leads_root_out_of_their_files() {
+        use std::os::unix::fs::{chown, lchown, symlink};
+        let dir = scratch("walk");
+        let root = Root(dir.clone());
+        // a link of our own, absolute and relative
+        fs::create_dir_all(dir.join("usr/lib")).unwrap();
+        symlink("usr/lib", dir.join("lib")).unwrap();
+        symlink(dir.join("usr"), dir.join("abs")).unwrap();
+        root.write_atomic("/lib/a.conf", b"1", 0o644, None).unwrap();
+        root.write_atomic("/abs/lib/b.conf", b"2", 0o644, None).unwrap();
+        assert_eq!((fs::read(dir.join("usr/lib/a.conf")).unwrap(), fs::read(dir.join("usr/lib/b.conf")).unwrap()), (b"1".to_vec(), b"2".to_vec()));
+        symlink("loop", dir.join("loop")).unwrap();
+        assert!(root.write_atomic("/loop/x", b"", 0o644, None).is_err());
+        if !crate::util::is_root() {
+            let _ = fs::remove_dir_all(dir);
+            return; // the rest gives files to other accounts
+        }
+        let (ann, bob) = (4242, 4243);
+        for (d, uid) in [("root/.ssh", 0), ("home/ann/dotfiles/ssh", ann), ("home/bob/.ssh", bob)] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+            fs::write(dir.join(d).join("authorized_keys"), "old\n").unwrap();
+            chown(dir.join(d).join("authorized_keys"), Some(uid), Some(uid)).unwrap();
+            chown(dir.join(d), Some(uid), Some(uid)).unwrap();
+        }
+        chown(dir.join("home/ann"), Some(ann), Some(ann)).unwrap();
+        let link = dir.join("home/ann/.ssh");
+        let keys = "/home/ann/.ssh/authorized_keys";
+        // pointing at root's or bob's directory, whoever owns the link itself: nothing is changed there
+        for (to, victim, link_uid) in [("root/.ssh", 0, ann), ("root/.ssh", 0, 0), ("home/bob/.ssh", bob, ann)] {
+            let _ = fs::remove_file(&link);
+            symlink(dir.join(to), &link).unwrap();
+            lchown(&link, Some(link_uid), Some(link_uid)).unwrap();
+            for e in [
+                root.write_atomic(keys, b"evil", 0o600, None).unwrap_err(),
+                root.chown(keys, ann, ann).unwrap_err(),
+                root.chmod(keys, 0o666).unwrap_err(),
+                root.remove(keys).unwrap_err(),
+                root.mkdir("/home/ann/.ssh/d", 0o777).unwrap_err(),
+                root.symlink("/home/ann/.ssh/l", "/x").unwrap_err(),
+                root.rename_noreplace(keys, "/home/ann/k").unwrap_err(),
+            ] {
+                assert!(e.to_string().contains("symbolic link that the account with uid 4242 controls"), "{to}: {e}");
+            }
+            let m = fs::metadata(dir.join(to).join("authorized_keys")).unwrap();
+            assert_eq!((m.uid(), m.mode() & 0o777, fs::read(dir.join(to).join("authorized_keys")).unwrap()), (victim, 0o644, b"old\n".to_vec()));
+            assert_eq!(fs::read_dir(dir.join(to)).unwrap().count(), 1, "nothing new in {to}");
+        }
+        // their own directory, kept elsewhere: followed
+        fs::remove_file(&link).unwrap();
+        symlink("dotfiles/ssh", &link).unwrap();
+        lchown(&link, Some(ann), Some(ann)).unwrap();
+        root.write_atomic(keys, b"new\n", 0o600, Some((ann, ann))).unwrap();
+        let m = fs::metadata(dir.join("home/ann/dotfiles/ssh/authorized_keys")).unwrap();
+        assert_eq!((m.uid(), m.mode() & 0o777), (ann, 0o600));
+        // a hard link to someone else's file in their directory (fs.protected_hardlinks=0)
+        fs::hard_link(dir.join("root/.ssh/authorized_keys"), dir.join("home/ann/hard")).unwrap();
+        assert!(root.chown("/home/ann/hard", ann, ann).unwrap_err().to_string().contains("hard link"));
+        assert_eq!(fs::metadata(dir.join("root/.ssh/authorized_keys")).unwrap().uid(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The race itself: while root writes a file in someone's directory again and again, they keep
+    /// putting a link to a file of root's in place of the temp file. Whatever they win, that file
+    /// keeps its owner, mode and content. (With chmod and chown by name it lost its owner within a
+    /// few hundred tries.)
+    #[test]
+    fn a_temp_file_swapped_for_a_link_changes_nothing_else() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if !crate::util::is_root() {
+            return;
+        }
+        let dir = scratch("race");
+        let home = dir.join("ann");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(dir.join("shadow"), "secret").unwrap();
+        fs::set_permissions(dir.join("shadow"), fs::Permissions::from_mode(0o600)).unwrap();
+        let (stop, tmp) = (AtomicBool::new(false), home.join(format!(".f.ctrlpanel-{}.tmp", std::process::id())));
+        let root = Root(dir.clone());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    if fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file()) && fs::remove_file(&tmp).is_ok() {
+                        let _ = std::os::unix::fs::symlink(dir.join("shadow"), &tmp);
+                    }
+                }
+            });
+            for _ in 0..400 {
+                let _ = root.write_atomic("/ann/f", b"x", 0o644, Some((4242, 4242)));
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let m = fs::metadata(dir.join("shadow")).unwrap();
+        assert_eq!((m.uid(), m.mode() & 0o777, fs::read(dir.join("shadow")).unwrap()), (0, 0o600, b"secret".to_vec()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A FIFO, a device and a directory are refused at once, not waited for; /proc files, whose
+    /// size reads 0, are read whole.
+    #[test]
+    fn only_regular_files_are_read() {
+        let dir = scratch("read");
+        let c = CString::new(dir.join("fifo").to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        fs::File::create(dir.join("huge")).unwrap().set_len(READ_MAX + 1).unwrap();
+        let root = Root(dir.clone());
+        assert!(root.read("/fifo").unwrap_err().to_string().contains("not a regular file"));
+        assert!(root.read("/huge").unwrap_err().to_string().contains("larger than"));
+        assert!(root.read("/").is_err() && read_file(Path::new("/dev/zero")).is_err());
+        assert!(String::from_utf8(read_file(Path::new("/proc/self/status")).unwrap()).unwrap().contains("Pid:"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The setuid bit survives a write that also sets the owner (chown clears it).
+    #[test]
+    fn a_rewritten_file_keeps_its_special_bits() {
+        let dir = scratch("suid");
+        let root = Root(dir.clone());
+        let me = fs::metadata(&dir).unwrap();
+        root.write_atomic("/tool", b"x", 0o4755, Some((me.uid(), me.gid()))).unwrap();
+        assert_eq!(root.stat("/tool").unwrap().mode, 0o4755);
+        assert!(root.mkdir("/a/b", 0o750).unwrap() && !root.mkdir("/a/b", 0o700).unwrap());
+        assert_eq!(root.stat("/a/b").unwrap().mode, 0o750);
+        root.symlink("/a/l", "b").unwrap();
+        assert_eq!((root.unlink_symlink("/a/l", Some("c")).unwrap(), root.unlink_symlink("/a/l", Some("b")).unwrap()), (None, Some("b".into())));
+        root.rmdir("/a/b").unwrap();
+        root.write_atomic("/a/d/e", b"", 0o600, None).unwrap();
+        root.remove("/a").unwrap();
+        assert!(!root.exists("/a"));
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -3,7 +3,7 @@
 # it builds with.
 [package]
 name = "ctrlpanel"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Linux control panel: system internals, management, hardening and clean-up, in the terminal (Ratatui)"
@@ -28,6 +28,11 @@ libc = "0.2"
 sha1 = "0.10"
 sha2 = "0.10"
 vt100 = "0.18.1"
+
+# The test workflow runs clippy with every warning an error. A tuple a few lines use once reads
+# better in place than behind a type alias, so this one lint is off.
+[lints.clippy]
+type_complexity = "allow"
 
 # Release builds: link-time optimisation across every crate and one codegen unit (a smaller,
 # faster binary for a longer build), with symbols stripped.

@@ -164,6 +164,10 @@ USAGE
                                               /usr/share/doc out (minimized images)
   ctrlpanel controls auditd stig              add the STIG set: 10-base-config, 30-stig, 31-privileged,
                                               99-finalize
+  ctrlpanel controls auditd privileged        rules for this machine's setuid, setgid and file-capability
+                                              programs (31-privileged.rules)
+  ctrlpanel controls auditd syscalls-on       turn system-call recording back on where rules.d has
+                                              `-a task,never` (Fedora's default)
   ctrlpanel controls auditd remove FILE       take a file out of rules.d and load the rest
   ctrlpanel controls fail2ban [jails]         the jails, what each bans, and the ones that are off
   ctrlpanel controls fail2ban on|off JAIL     turn a jail on or off (jail.d/60-ctrlpanel-JAIL.local)
@@ -456,6 +460,7 @@ USAGE
                                               and kept in a root-only credentials file) or as guest; files
                                               owned by OWNER here
   ctrlpanel shares unmount DIR                unmount a share and forget it (its fstab line and credentials)
+  ctrlpanel shares remount DIR                reconnect a share that stopped answering (unmount, mount again)
   ctrlpanel fw status [--json]                is there a firewall: whether incoming IPv4 and IPv6 are
                                               dropped by default, judged from the loaded rules, who is
                                               in charge (ufw, firewalld, nftables, iptables, nothing),
@@ -551,6 +556,7 @@ USAGE
   ctrlpanel disk mount PART DIR [OPTIONS] [--boot]
                                               mount it now; --boot adds an /etc/fstab line by UUID too
   ctrlpanel disk umount PART|DIR              unmount it (the system's own mount points are refused)
+  ctrlpanel disk remount DIR                  mount it again in place with its /etc/fstab options
   ctrlpanel pv [--json] | pv add DEV | pv remove DEV
                                               LVM physical volumes: list, make one of an empty device, stop
   ctrlpanel vg [--json] | vg add NAME DEV... | vg extend VG DEV | vg remove VG
@@ -612,7 +618,14 @@ OPTIONS
   --              end of options: what follows is an argument even if it starts with -
 
 EXIT STATUS
-  0 done; 1 refused, failed, cancelled or rolled back; 2 the audit found failing checks
+  0 done; 1 refused, failed, cancelled, rolled back or a usage error; 2 something was found:
+  audit                       a failing check
+  preload, scan, modules      an alert
+  troubleshoot, apps stats    a critical finding
+  smart                       a failing drive
+  net diagnose                a layer that fails
+  shares                      a risk, or a mounted share that doesn't answer
+  controls aide check         a file added, removed or changed
 
 Changes are recorded in /var/lib/ctrlpanel/changes and the journal (journalctl -t ctrlpanel).
 One change runs at a time. A change cut off part-way (killed, power lost) is listed as interrupted
@@ -4045,7 +4058,7 @@ fn whois_cmd(rest: &[String], o: &Opts) -> ExitCode {
     let json = |v: &dyn erased_json::Ser| println!("{}", v.json());
     let [q] = rest else {
         eprintln!("usage: ctrlpanel net whois ADDRESS|AS-NUMBER|DOMAIN [--json]");
-        return ExitCode::from(2);
+        return ExitCode::from(1);
     };
     let q = match rdap::parse(q) {
         Ok(q) => q,
@@ -5246,13 +5259,13 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let user = arg(1);
             let line = rest.get(2..).unwrap_or(&[]).join(" ");
             sys::sshkeys::owner(&user).ok_or_else(|| format!("no account named {}", util::sanitize(&user))).and_then(|(uid, gid, home)| {
-                let existing = std::fs::read_to_string(sys::sshkeys::path_for(&home)).ok();
+                let existing = util::read_text(&sys::sshkeys::path_for(&home)).ok();
                 sys::sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), line.trim())
             })
         }
         ("sshkey", Some("remove")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).and_then(|(_, _, home)| {
             let path = sys::sshkeys::path_for(&home);
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            let text = util::read_text(&path).map_err(|e| format!("{path}: {e}"))?;
             sys::sshkeys::remove_plan(&arg(1), &path, &text, &arg(2), sys::sshkeys::session_key().as_deref())
         }),
         ("sshkey", Some("fix")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).map(|(uid, gid, home)| {
@@ -5304,7 +5317,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);
-            let keys = sys::sshkeys::keys(&std::fs::read_to_string(&path).unwrap_or_default());
+            let keys = sys::sshkeys::keys(&util::read(&path));
             if o.json {
                 let v: Vec<serde_json::Value> = keys.iter().map(|k| serde_json::json!({"kind": k.kind, "fingerprint": k.fingerprint, "comment": k.comment, "options": k.options})).collect();
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -5649,7 +5662,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let want = arg(1);
             return match lvs.iter().find(|l| format!("{}/{}", l.vg, l.name) == want) {
                 // one-way: the panel's typed confirmation, unless --yes
-                Some(lv) => match sys::volumes::lv_remove_plan(lv) {
+                Some(lv) => match sys::volumes::lv_remove_plan(lv, &lvs) {
                     Ok(p) => apply_typed(&Engine::new(fsys::Root::default(), o.dry), &p, o, &lv.name),
                     Err(e) => fail(e),
                 },

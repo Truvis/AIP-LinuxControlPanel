@@ -1170,11 +1170,13 @@ pub fn install_times(root: &Root, family: crate::distro::Family, pkgs: &[String]
     }
     match family {
         Family::Debian => {
+            // thousands of files: listed once, not for each package
+            let info = root.list("/var/lib/dpkg/info");
             for p in pkgs {
                 // the file list is NAME.list, or NAME:ARCH.list for a multi-arch package
                 let base = p.split(':').next().unwrap_or(p);
                 let mut cands = vec![format!("/var/lib/dpkg/info/{p}.list"), format!("/var/lib/dpkg/info/{base}.list")];
-                cands.extend(root.list("/var/lib/dpkg/info").into_iter().filter(|f| f.starts_with(&format!("{base}:")) && f.ends_with(".list")).map(|f| format!("/var/lib/dpkg/info/{f}")));
+                cands.extend(info.iter().filter(|f| f.starts_with(&format!("{base}:")) && f.ends_with(".list")).map(|f| format!("/var/lib/dpkg/info/{f}")));
                 if let Some(t) = cands.iter().find_map(|c| std::fs::metadata(root.p(c)).ok()).map(|md| md.mtime()) {
                     m.insert(p.clone(), t);
                 }

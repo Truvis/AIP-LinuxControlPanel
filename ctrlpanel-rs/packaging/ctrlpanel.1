@@ -1,5 +1,5 @@
 .\" ctrlpanel(1): keep in step with `ctrlpanel --help` (a unit test checks the commands and options)
-.TH CTRLPANEL 1 2026-11-24 "ctrlpanel 0.6.0" "User Commands"
+.TH CTRLPANEL 1 2026-12-23 "ctrlpanel 0.6.1" "User Commands"
 .SH NAME
 ctrlpanel \- a Linux control panel for the terminal
 .SH SYNOPSIS
@@ -1819,14 +1819,37 @@ With
 or
 .BR disable :
 also start or stop the unit now.
+With
+.BR "modules add" :
+load the module now.
+With
+.BR "fstab add" :
+mount it now.
+.TP
+.B \-\-boot
+With
+.BR "modules add" :
+load the module at every boot.
+With
+.BR "disk mount" :
+also add an /etc/fstab line.
 .TP
 .B \-\-all
 With
 .BR startup :
 list every unit file.
+With
+.BR modules :
+list every module.
+.TP
+.B \-\-wake
+With
+.BR smart :
+read a spun\-down drive too (it spins up).
 .TP
 .B \-\-json
-Machine\-readable output (audit, history, cleanup, startup, startup boot, startup guests).
+Machine\-readable output, from audit, history and the commands that list or show something (above,
+by command).
 .TP
 .B \-\-fail\-only
 With
@@ -1884,7 +1907,11 @@ Clean\-up,
 .B +
 Tuning,
 .B *
-Containers.
+Containers,
+.B !
+Troubleshoot,
+.B ,
+Settings, then a section for each app found on the machine.
 .PP
 Everywhere: the section keys or a click jump to a section,
 .B Tab
@@ -1901,10 +1928,10 @@ shows the keys of the section,
 (or a click on the mark at the top left) shows Settings \(fc About,
 .B q
 or Ctrl\-C quits.
-Sections with several tabs step through them with the Left and Right arrows
-(or a click on a tab;
+Sections with several tabs list them in the sidebar: a click opens one, and
 .B v
-also steps).
+steps to the next.
+An app's section has them on top, and the Left and Right arrows step through them too.
 Above every table a toolbar holds the filter box (a click or
 .B /
 starts typing), the section's toggles, and the sort: a click on a column header sorts by
@@ -2066,78 +2093,16 @@ In Network,
 shows which processes use the network, live, from the kernel's per\-connection TCP byte
 counters (read with
 .BR ss (8);
-no packet capture);
-.B Enter
-lists one process's connections.
+no packet capture).
 In Kernel,
 .B "Could load"
-lists module settings, modprobe.d lines and every module of the running kernel
-.RB ( b
-blocks the selected module,
-.B u
-unblocks it), and
-.B Preload
-lists what
+lists module settings, modprobe.d lines and every module of the running kernel, and
+.B "Rootkit scan"
+what
+.B "ctrlpanel scan"
+and
 .B "ctrlpanel preload"
-finds
-.RB ( o
-turns
-.I /etc/ld.so.preload
-off); Enter shows the details of a row.
-In Network, Interfaces shows who configures each interface;
-.B s
-sets its IPv4 settings in a form,
-.B e
-edits the file behind it,
-.B a
-configures an unconfigured interface,
-.B x
-removes its configuration,
-.BR u " and " d
-bring it up and down, and Enter shows the details; Rules lists the firewall rules,
-.B n
-adds one,
-.B e
-edits the selected one in the same form, and
-.B x
-deletes one.
-In Users,
-.B n
-adds an account (or, in Groups, a group),
-.B x
-deletes it,
-.B g
-sets its groups and
-.B s
-its shell.
-In Storage, fstab lists
-.IR /etc/fstab :
-.B n
-adds an entry,
-.B x
-removes one,
-.B e
-edits the file and
-.B m
-mounts or unmounts.
-In Packages,
-.B f
-searches, and
-.BR i " and " x
-install and remove.
-An app section has Overview, Config, Effective and Logs views; in Config, Enter shows a file,
-.B e
-edits it,
-.B n
-adds a file in the same directory,
-.B x
-removes a local file,
-.B t
-turns a site, conf or module in a *\-available directory on or off,
-.B c
-runs the check and
-.B r
-reloads.
+find.
 Ctrl or Alt with a letter does nothing, so a habitual Ctrl\-D or Ctrl\-Y can't act as
 .B d
 or
@@ -2163,6 +2128,352 @@ The panel needs a terminal on standard input and output, and a
 .B TERM
 other than
 .BR dumb .
+.SS Sections, their tabs and keys
+Each section with the key that opens it, its tabs, and the keys it has besides the ones above.
+.B ?
+lists the ones for the tab shown.
+.TP
+.BR Dashboard " (" 1 )
+\fBh\fP host name, \fBt\fP time zone, \fBn\fP NTP on/off, \fBl\fP language and keyboard layout,
+\fBd\fP (or a click on the Disk I/O panel) which processes use the disks, \fBs\fP time
+synchronization (sources and offset), \fBc\fP every temperature with its limits, \fBb\fP reboot or
+power off (now or scheduled), \fBr\fP restart what needs it; a click on Failed units, Hardening,
+Updates or SSH failures, or on a recent change, opens that section.
+.TP
+.BR Processes " (" 2 )
+Tabs: List, Tree, Disk I/O.
+.br
+Enter (or a double click) the process popup, the same window wherever a process is opened (here,
+Network \(fc Traffic and Processes, an app's Processes): its signs with their techniques, network
+use, the chain of parents, storage I/O, internals, scheduling and limits, the raw /proc files; its
+buttons, also keys on any process row: \fBE\fP export everything to a Markdown file in the reports
+folder (see \fBreport process\fP), \fBp\fP priority, CPUs and limits, \fBx\fP TERM, \fBK\fP KILL,
+\fBH\fP HUP, \fBz\fP/\fBc\fP freeze and resume, \fBs\fP any signal; \fBf\fP suspicious only; Tree:
+\fBspace\fP fold, \fB[\fP/\fB]\fP fold or unfold all, \fBt\fP kernel threads; Disk I/O: processes
+reading or writing storage now with their rates (from /proc/PID/io), \fBa\fP totals since each
+started.
+.TP
+.BR Services " (" 3 )
+Tabs: Services, Timers, Sockets.
+.br
+\fBs\fP start, \fBx\fP stop, \fBr\fP restart, \fBe\fP enable, \fBd\fP disable, \fBl\fP the unit's
+newest journal entries, \fBu\fP edit the unit file, \fBo\fP an override drop-in, \fBL\fP resource
+limits (memory, CPU quota, tasks, nice, open files, as a drop-in), \fBf\fP failed only, Enter
+details.
+.TP
+.BR Startup " (" 4 )
+Tabs: At boot, Apps & scripts, Scheduled, VMs & containers, Boot.
+.RS
+.TP
+.B "At boot"
+\fBe\fP/\fBd\fP start at boot or not, \fBE\fP/\fBD\fP the same and start/stop now, \fBm\fP/\fBM\fP
+mask/unmask, \fBa\fP every unit file, \fBl\fP logs, Enter details.
+.TP
+.B "Apps & scripts"
+\fBe\fP/\fBd\fP on/off, \fBspace\fP toggles, Enter shows the file, F2 edits it.
+.TP
+.B Scheduled
+\fBe\fP/\fBd\fP on/off, \fBspace\fP toggles, \fBl\fP logs, Enter details, F2 edits the file, \fBn\fP
+a new job: a systemd timer or cron entry, hourly to monthly or custom, or once at a date and time (a
+timer; with cron chosen, at).
+.TP
+.B "VMs & containers"
+\fBe\fP/\fBd\fP/\fBspace\fP start at boot or not, \fBo\fP startup order, Enter details.
+.TP
+.B Boot
+\fBt\fP default target, \fBw\fP menu timeout, \fBp\fP/\fBx\fP add/remove a kernel parameter, \fBb\fP
+default entry.
+.RE
+.TP
+.BR Logs " (" 5 )
+Tabs: Overview, Files, Rules, Sources, Journal, Crashes, Forwarding.
+.br
+Enter details; Journal: \fBf\fP filters, \fBe\fP errors this boot, \fBp\fP errors in the previous
+boot, \fBK\fP kernel, \fBa\fP everything, \fBr\fP ask again; Crashes: Enter runs \fBcoredumpctl
+info\fP; Forwarding: \fBa\fP send a copy of every message to a collector with rsyslog (TCP, TLS or
+UDP), \fBu\fP upload the journal (systemd-journal-upload), \fBx\fP remove a forward the panel set
+up, \fBe\fP edit its file, \fBt\fP log a test message to look for on the collector; Overview:
+\fBj\fP, \fBs\fP, \fBa\fP, \fBr\fP edit journald.conf, the syslog configuration, auditd.conf,
+logrotate.conf; Files and Rules: \fBe\fP edits the file behind the row (each edit is checked with
+the program's own checker, then the program reloads).
+.TP
+.BR Network " (" 6 )
+Tabs: Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules, Traffic, Tools, Processes, Forwarding, Diagnose, Speed test, Path, Compare, LAN test, Live rates, TCP health, History, Usage, Alerts, Egress, Capture.
+.br
+\fBG\fP on Connections, Egress and Capture: the GeoIP databases that say where an address is, to
+download or remove.
+.RS
+.TP
+.B Interfaces
+Enter (or a double click, \fBs\fP or \fBa\fP) opens the settings window for any interface (one
+nothing configures yet opens filled in from what it has now, saved with the system's tool; with no
+network tool at all the window says so), \fBi\fP the details, \fBe\fP edit the file behind it,
+\fBx\fP remove its configuration, \fBu\fP/\fBd\fP up/down, \fBb\fP a new bridge or bond; also as
+buttons.
+.TP
+.B Listening
+None of its own: Enter opens the selected socket.
+.TP
+.B Connections
+\fBw\fP WHOIS of the remote end.
+.TP
+.B "Routes & DNS"
+\fBe\fP edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf),
+\fBh\fP /etc/hosts, \fBr\fP the file of the default route's interface.
+.TP
+.B Firewall
+\fBs\fP set one up where none is in charge, \fBe\fP edit the ruleset file (nftables, iptables),
+\fBr\fP the rules, to add, edit or delete.
+.TP
+.B Rules
+By interface (OPNsense's layout): the interface chips (click, or \fBi\fP/\fBI\fP) show the rules
+that name no interface, then each interface's, per direction in the order checked, with who made
+each rule and its hits; \fBa\fP shows ufw's and firewalld's housekeeping rules, \fBm\fP the list of
+rules the tool in charge manages, and back; \fBn\fP adds a rule for the interface shown; \fBe\fP
+edit the selected rule (the same form, filled in; deleting the old rule and adding the new one is
+one change with one keep timer), \fBx\fP delete it (on a rule ctrlpanel didn't add they say where it
+comes from); \fBp\fP a rule set, by task or what listens now; also as buttons.
+.TP
+.B Traffic
+Enter (or a double click) the process popup (as in Processes, with its keys on the row), \fBo\fP its
+connections (Esc back).
+.TP
+.B Tools
+\fBf\fP runs ping, a route lookup, a DNS lookup or a TCP port test.
+.TP
+.B Processes
+The process tree of processes with sockets (keys and popup as in Processes).
+.TP
+.B Forwarding
+\fBn\fP a new port forward, \fBm\fP masquerade out of an interface, \fBx\fP take the selected one
+away, \fBf\fP IPv4 forwarding on or off, \fBi\fP or Enter the NAT rules that aren't ctrlpanel's
+(left alone).
+.TP
+.B Diagnose
+\fBr\fP run the checks, Enter the selected check's evidence, \fBg\fP go to where it is fixed,
+\fBi\fP which interface, \fBt\fP the name to look up and host to reach.
+.TP
+.B "Speed test"
+\fBr\fP run it (a form first says how much is sent, and to whom), \fBx\fP stop, \fBi\fP which
+interface, \fBp\fP hide this machine's public address.
+.TP
+.B Path
+\fBr\fP trace, \fBt\fP the host to reach, \fBi\fP which interface.
+.TP
+.B Compare
+\fBr\fP check every interface, Enter pick the selected one for the other tests.
+.TP
+.B "LAN test"
+\fBr\fP run iperf3 (a form first: to another machine, or wait here for one), \fBx\fP stop, \fBi\fP
+which interface.
+.TP
+.B "Live rates"
+None of its own: every interface, each second.
+.TP
+.B "TCP health"
+\fBr\fP read again.
+.TP
+.B History
+Enter a past run.
+.TP
+.B Usage
+\fB[\fP \fB]\fP a shorter or longer range (1 hour to 30 days), Enter details, \fBm\fP monitoring on
+or off, \fBP\fP metrics for Prometheus, \fBr\fP read again.
+.TP
+.B Alerts
+\fBa\fP add a rule, \fBe\fP change it, \fBx\fP remove it, Enter its state and history, \fBl\fP the
+alert log, \fBE\fP edit the rules file, \fBm\fP monitoring on or off, \fBP\fP metrics for
+Prometheus, \fBr\fP read again.
+.TP
+.B Egress
+Enter a program's ports and destinations, \fBa\fP an alert when it does something new, \fBm\fP
+monitoring on or off, \fBP\fP metrics for Prometheus, \fBr\fP read again.
+.TP
+.B Capture
+\fBs\fP capture (a form first) or stop, \fBo\fP open a pcap or pcapng file, \fB[\fP \fB]\fP packets,
+conversations, names, hosts and protocols, Enter details, \fBw\fP WHOIS, \fBc\fP clear.
+.RE
+.TP
+.BR Storage " (" 7 )
+Tabs: Mounts, Block devices, Disk usage, fstab, Volumes and swap, Disks, Disk health, Automount, RAID, Btrfs, Backups, Network disks, Shares.
+.RS
+.TP
+.B Mounts
+Enter what uses the space (Disk usage), \fBM\fP mount it again in place (a network share
+reconnects).
+.TP
+.B "Block devices"
+None of its own: Enter opens the selected device.
+.TP
+.B "Disk usage"
+Enter opens a directory, Backspace goes up, each entry with its mode and owner (world-writable and
+setuid ones marked), \fBi\fP its details (mode, owner, ACL, SELinux context, capabilities, what to
+watch), \fBp\fP permissions (octal), \fBo\fP owner and group, \fBr\fP restore its SELinux context
+(restorecon; the rollback sets the old one), never through a symbolic link.
+.TP
+.B fstab
+\fBn\fP add an entry, \fBx\fP remove one, \fBe\fP edit the file, \fBm\fP mount or unmount.
+.TP
+.B "Volumes and swap"
+\fBP\fP a physical volume from an empty device, \fBg\fP a volume group from unused physical volumes,
+\fBa\fP add one to the selected group, \fBl\fP a logical volume (a size, or all the free space),
+\fBe\fP extend a logical volume, \fBx\fP remove the selected logical volume (not one in use; type
+its name: one-way), empty volume group or unused physical volume, \fBn\fP a new swap file.
+.TP
+.B Disks
+\fBt\fP new partition table (GPT or MBR), \fBn\fP new partition, \fBf\fP format, \fBm\fP mount,
+\fBM\fP mount it again in place, \fBu\fP unmount, \fBd\fP delete, \fBr\fP read again (destructive
+steps ask for the device name; the old partition table is saved, so a rollback restores it;
+formatting is one-way).
+.TP
+.B "Disk health"
+Enter everything SMART says about the drive, \fBs\fP a short self-test, \fBL\fP a long one, \fBx\fP
+stop the test, \fBe\fP turn SMART on, \fBw\fP wake a sleeping drive and read it, \fBd\fP load
+drivetemp when it is what's missing, \fBr\fP read again.
+.TP
+.B Automount
+\fBn\fP a new automount directory, \fBa\fP a share in the selected one, \fBd\fP a direct mount,
+\fBx\fP remove the selected share or mount point, \fBe\fP edit its file, \fBs\fP start autofs, now
+and at boot.
+.TP
+.B RAID
+\fBc\fP check the selected array, \fBp\fP repair, \fBs\fP stop that, \fBx\fP take the selected
+member out, \fBa\fP add a disk, \fBw\fP record the arrays in mdadm.conf, \fBm\fP start the monitor,
+\fBS\fP check on a schedule, \fBe\fP edit mdadm.conf, \fBi\fP or Enter details.
+.TP
+.B Btrfs
+\fBc\fP scrub, \fBs\fP stop the scrub, \fBb\fP balance, \fBn\fP a new snapshot, \fBx\fP delete the
+selected snapshot, \fBz\fP reset the error counters, \fBi\fP or Enter details.
+.TP
+.B Backups
+\fBr\fP run the job now, \fBt\fP its timer on or off, \fBl\fP its log, \fBe\fP edit its file,
+\fBi\fP or Enter details.
+.TP
+.B "Network disks"
+\fBn\fP connect an NBD export, \fBs\fP log in to an iSCSI target, \fBc\fP connect or log in now,
+\fBd\fP disconnect or log out for now, \fBx\fP disconnect or log out and forget it, \fBb\fP at boot
+or not.
+.TP
+.B Shares
+\fBn\fP export a directory over NFS, \fBs\fP share one with Samba, \fBm\fP mount another machine's
+share, \fBM\fP reconnect one, \fBp\fP set a Samba password, \fBx\fP remove what the panel made,
+\fBe\fP edit the file behind the row, Enter details.
+.RE
+.TP
+.BR Users " (" 8 )
+Tabs: Accounts, Groups, sudo rules, SSH keys, Key pairs, Recent logins, Failed logins, Login environment, Directory.
+.br
+sudo rules: \fBe\fP edits /etc/sudoers (checked with \fBvisudo \-c\fP); \fBa\fP all or people,
+\fBL\fP lock, \fBU\fP unlock, \fBn\fP new user (Groups: new group), \fBx\fP delete, \fBg\fP groups,
+\fBs\fP shell, \fBp\fP password, \fBe\fP aging and expiry, \fBF\fP reset failed logins; SSH keys:
+\fBn\fP add, \fBx\fP remove, \fBf\fP fix permissions; Key pairs (each account's ~/.ssh and the host
+keys): Enter details (the public key, where it logs in here, ssh-copy-id; for a host key its
+known_hosts line and SSHFP record), \fBn\fP new (ssh-keygen asks for the passphrase in the
+terminal), \fBi\fP import by paste (the key is never shown), \fBc\fP copy the public key (OSC 52),
+\fBa\fP let it log in here, \fBE\fP export a copy of the private key (ticked confirmation), \fBp\fP
+set the passphrase, \fBx\fP delete (type its name), \fBf\fP fix permissions; Failed logins: \fBb\fP
+fail2ban's bans, \fBu\fP unban the selected address; Directory: \fBj\fP join an LDAP directory,
+\fBx\fP leave the selected domain, \fBl\fP look a user up, \fBc\fP clear SSSD's cache; Login
+environment: Enter show, \fBe\fP edit, \fBn\fP a new limits.d or profile.d file.
+.TP
+.BR Packages " (" 9 )
+Tabs: Updates, Installed, Search, Sources, Catalog, Recommended, Flatpak.
+.br
+Installed: \fBh\fP hold the package at its version, or let it update again; Sources: \fBt\fP a
+repository on or off, \fBe\fP edit its file; Catalog: \fBt\fP turn a repository on or off (a
+third-party one is added with its key, or removed), \fBV\fP its release series, \fBi\fP or Enter
+about it, \fBK\fP fetch its signing key again; Recommended: Enter installs the selected tool,
+\fBa\fP every missing one; Flatpak: \fBn\fP add a remote, Enter what a remote offers (there \fBi\fP
+or Enter installs, \fBb\fP goes back), \fBi\fP install an app by its ID, \fBx\fP remove the selected
+remote, app or runtime, \fBu\fP update all, \fBc\fP remove the runtimes no app uses; \fBr\fP
+refresh, \fBU\fP upgrade (the lists refreshed and the upgrade worked out first), \fBS\fP security
+updates only, \fBD\fP full upgrade (may remove packages; listed first), \fBF\fP fix an interrupted
+install, \fBf\fP find packages, \fBi\fP install, \fBx\fP remove, \fBl\fP install a package file
+(.deb, .rpm, .pkg.tar.zst: a full path; the rollback removes it by the name inside it).
+.TP
+.BR Security " (" 0 )
+Tabs: Checks, Change history, Certificates, Controls, auditd, AppArmor, SELinux, fail2ban, AIDE.
+.br
+Controls: one row per control (auditd, AppArmor, SELinux, fail2ban, AIDE), Enter opens its
+sub-section or offers its installation, \fBi\fP install,
+\fBO\fP/\fBD\fP/\fBP\fP/\fBX\fP/\fBF\fP/\fBI\fP jump to Controls, auditd, AppArmor, SELinux,
+fail2ban and AIDE; auditd: \fBl\fP/\fBL\fP/\fBm\fP/\fBf\fP/\fBs\fP rules by purpose, every rule,
+your own rules (the default file 50-ctrlpanel-custom.rules), rules.d files, sample sets
+(ctrlpanel's, one per kind of attack, then the distribution's), \fBn\fP a new rule (a file or folder
+watched, a program run, system calls; who; a key) into the default file, My rules: \fBx\fP remove a
+rule with its comment, \fBE\fP edit the file; Samples: \fBa\fP add a set as its own file (fitted to
+the machine: paths and calls it lacks commented out with why, one copy per home of the /root rules),
+\fBr\fP pick rules from it (space picks, \fBa\fP adds them to the default file), \fBS\fP the STIG
+set, \fBg\fP get the samples back; Files: \fBx\fP remove a file; \fBp\fP privileged-program rules,
+\fBe\fP turn system-call recording back on; AppArmor or SELinux (the one the kernel enforces; the
+other says so): \fBO\fP overview (Enter why something was refused and what fixes it; SELinux:
+\fBl\fP label the port or files, \fBf\fP turn on the boolean; AppArmor: \fBo\fP the profile's local
+overrides, \fBE\fP edit it, \fBc\fP complain mode), \fBL\fP the LSM order (Enter set it, \fBx\fP
+back to the built-in one; with neither in force: \fBi\fP installs AppArmor); SELinux: \fBB\fP
+booleans (Enter or \fBspace\fP flips one, \fBc\fP changed ones only, \fBm\fP SELinux mode), \fBP\fP
+the port labels (\fBn\fP label a port: a new one, or a relabel of one the policy labels; \fBx\fP
+remove a local label), \fBF\fP file contexts (\fBn\fP add a rule, \fBe\fP change its type, \fBx\fP
+remove it), \fBD\fP permissive domains (\fBn\fP make one permissive, \fBx\fP enforce it again),
+\fBM\fP policy modules (Enter enable or disable, \fBi\fP install, \fBx\fP remove a local one);
+AppArmor: \fBP\fP profiles (\fBc\fP/\fBe\fP complain or enforce, \fBd\fP disable or enable, \fBE\fP
+edit, \fBo\fP local overrides, \fBn\fP new, \fBx\fP remove one the panel made); fail2ban: Enter a
+jail on or off, \fBu\fP unban, \fBb\fP banned list; AIDE: \fBw\fP/\fBl\fP what it watches, the last
+check, \fBc\fP check now, \fBu\fP update the database; Certificates: Enter details, \fBn\fP trust a
+CA, \fBx\fP stop trusting one, \fBr\fP look again; Checks: \fBf\fP fix, \fBspace\fP select, \fBa\fP
+select low-risk, \fBF\fP fix selected, \fBc\fP clear, \fBo\fP problems only, \fBz\fP the other tab,
+\fBu\fP undo last, \fBJ\fP/\fBK\fP scroll details; Change history: Enter rolls back.
+.TP
+.BR Kernel " (" \- )
+Tabs: Overview, Modules, Could load, Rootkit scan, sysctl, cgroups, Boot, Hardware.
+.br
+Modules: Enter why the verdict and what uses it, \fBa\fP \fBn\fP \fBt\fP \fBk\fP \fBi\fP the groups
+(All, Check, Third-party, With Linux, Idle), \fBf\fP the next group, \fBb\fP/\fBu\fP block or
+unblock, \fBx\fP unload now; Modules and Could load: \fBspace\fP marks several for \fBb\fP, \fBu\fP,
+\fBx\fP and \fBl\fP, \fBm\fP add a module (with parameters, now, at boot); Could load: \fBl\fP loads
+now; sysctl: Enter or \fBe\fP changes a value (now, and with Keep after reboot in
+/etc/sysctl.d/99-zzz-ctrlpanel-custom.conf); Could load: \fBb\fP block module, \fBu\fP unblock,
+Enter details (with modinfo); Rootkit scan: \fBS\fP the deep scan (every PID and port, the
+packages), \fBc\fP what was checked, \fBo\fP turn \fB/etc/ld.so.preload\fP off, Enter details.
+.TP
+.BR Clean\-up " (" = )
+Enter or \fBx\fP preview and run, \fBJ\fP/\fBK\fP scroll details.
+.TP
+.BR Tuning " (" + )
+Tabs: Settings, Suggestions, Profiles.
+.br
+Settings: Enter or \fBe\fP change (a disk setting per disk; Keep after reboot writes sysctl.d,
+tmpfiles.d or a udev rule), \fBi\fP details, \fBc\fP changed only, \fBb\fP TCP buffers for a link;
+Suggestions: Enter preview, \fBa\fP apply all, \fBi\fP why; Profiles: Enter apply, \fBn\fP save
+current, \fBe\fP edit, \fBx\fP delete, \fBi\fP values.
+.TP
+.BR Containers " (" * )
+Enter settings, \fBs\fP start, \fBx\fP stop, \fBr\fP restart, \fBl\fP logs, \fBp\fP restart policy,
+\fBD\fP delete a stopped one.
+.TP
+.BR Troubleshoot " (" ! )
+Tabs: Health, Right now (USE), History.
+.br
+Enter go to the view that narrows it down, \fBi\fP why, \fBr\fP check again; History: \fB[\fP
+\fB]\fP older and newer day, Enter a sample, \fBe\fP recording on or off, \fBn\fP every N minutes,
+\fBd\fP days kept, \fBr\fP read again, \fBi\fP install sysstat when it is missing.
+.TP
+.BR Settings " (" , )
+Tabs: Settings, Report, About.
+.br
+Settings: Enter changes the selected one; Report: Enter writes a report, or opens one written
+before.
+.TP
+.BR "An app found on the machine" " (below the others)"
+Tabs: Overview, Activity, Config, Effective, Logs, Processes.
+.br
+Activity: \fBl\fP/\fBL\fP the next or previous list, Enter the row in full, \fBs\fP set up what is
+offered (a status page, a control socket), \fBp\fP log in (MariaDB, PostgreSQL, Redis), and the
+actions of \fBapps act\fP for the app, listed in the key bar and by \fB?\fP (\fBx\fP stops a query,
+\fBd\fP drains a server, \fBu\fP lifts a ban); Config: Enter view, \fBe\fP edit, \fBn\fP new file,
+\fBx\fP remove a local file, \fBt\fP turn a \fB*\-available\fP file on or off; Processes: the app's
+process tree, Enter the process popup (as in Processes; \fBc\fP stays check here, so resume is the
+popup's button); Overview, Activity, Effective and Logs: \fBe\fP edit the main configuration file;
+everywhere: \fBc\fP check, \fBr\fP reload.
 .SH FILES
 .TP
 .I ~/.config/ctrlpanel/config
@@ -2192,6 +2503,58 @@ ctrlpanel waits up to 15 seconds, then refuses.
 .I ctrlpanel\-fw\-revert\-*.timer, ctrlpanel\-startup\-revert\-*.timer
 Transient systemd timers that undo a firewall change, or a stopped SSH server or network
 service, unless it is confirmed within 180 seconds.
+.TP
+.I /var/lib/ctrlpanel\-net/
+The network monitor's samples (a file per day), its alert log and egress profile;
+.I geoip/
+holds the GeoIP databases
+.B net geoip update
+downloads,
+.I rdap/
+WHOIS answers kept for a while, and
+.I captures/
+what the Capture tab saves (mode 0700).
+.TP
+.I /etc/ctrlpanel/net\-alerts.conf
+The network monitor's alert rules and settings.
+.TP
+.I /etc/systemd/system/ctrlpanel\-netmon.timer, ctrlpanel\-netmon.service
+Written by
+.BR "net monitor on" :
+one sample a minute.
+Where there is no systemd,
+.I /etc/cron.d/ctrlpanel\-netmon
+does it.
+.TP
+.I /etc/systemd/system/ctrlpanel\-metrics.socket, ctrlpanel\-metrics@.service
+Written by
+.BR "net monitor prometheus on" :
+a socket that answers each scrape.
+.TP
+.I /etc/ctrlpanel/autostart.conf
+Written by
+.BR "autostart on" :
+who gets the panel on an SSH login.
+The hooks that read it are
+.IR /etc/profile.d/zz\-ctrlpanel\-autostart.sh ,
+.I /etc/fish/conf.d/zz\-ctrlpanel\-autostart.fish
+and, on Debian and Ubuntu, a marked block in
+.IR /etc/zsh/zprofile .
+.PP
+Removing ctrlpanel stops and disables the monitor's timer and the metrics socket, and deletes the
+cron line.
+.B install.sh \-\-purge
+and
+.B apt purge
+also delete their unit files,
+.I /var/lib/ctrlpanel
+and
+.IR /var/lib/ctrlpanel\-net .
+What is in
+.I /etc/ctrlpanel
+stays, as do the login hooks, which do nothing while ctrlpanel isn't installed
+.RB ( "autostart off"
+removes them).
 .SH ENVIRONMENT
 .TP
 .B CTRLPANEL_MOTION
@@ -2252,6 +2615,11 @@ does; without them it runs as root.
 .TP
 .B PATH
 Used to find the tools ctrlpanel calls; the sbin directories are searched too.
+As root it is not used: ctrlpanel sets its own
+.RI ( /usr/local/sbin:\:/usr/local/bin:\:/usr/sbin:\:/usr/bin:\:/sbin:\:/bin )
+and drops the variables that make programs load code from elsewhere
+.RB ( LD_PRELOAD ", " PYTHONPATH ", " BASH_ENV
+and the like).
 .PP
 The commands ctrlpanel runs get
 .BR LC_ALL=C.UTF\-8 ,
@@ -2266,16 +2634,27 @@ so their output can be parsed.
 Done.
 .TP
 .B 1
-Refused, failed, cancelled or rolled back, or a question the system can't answer (such as
+Refused, failed, cancelled or rolled back, a usage error, or a question the system can't answer
+(such as
 .B startup target
 without systemctl).
 .TP
 .B 2
-The audit found failing checks, or
-.B preload
-or
-.B modules
-found an alert.
+The command worked and found something:
+.B audit
+a failing check;
+.BR preload ", " scan " or " modules
+an alert;
+.BR troubleshoot " or " "apps stats"
+a critical finding;
+.B smart
+a failing drive;
+.B net diagnose
+a layer that fails;
+.B shares
+a risk, or a mounted share that doesn't answer;
+.B controls aide check
+a file added, removed or changed.
 .SH SIGNALS
 While a change is applied or rolled back, a hang\-up (the SSH session dropping) or SIGTERM
 lets it finish and be recorded, then ends the program; Ctrl\-C (SIGINT) stops it before the

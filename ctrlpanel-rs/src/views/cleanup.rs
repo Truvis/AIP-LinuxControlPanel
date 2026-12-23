@@ -94,7 +94,7 @@ impl View for Cleanup {
     fn activate(&mut self, sh: &Shared) {
         let f = sh.distro.family;
         self.family = Some(f);
-        if !self.loader.busy() {
+        if !self.loader.fresh() {
             self.est.clear();
             self.loader.start(move || TASKS.iter().map(|t| cleanup::estimate(t, f)).collect());
         }
@@ -143,7 +143,9 @@ impl View for Cleanup {
                     None => return Act::info("still measuring"),
                     _ => {}
                 }
-                Act::plan(cleanup::plan(t, sh.distro.family))
+                // some work the list out again (apt-get -s autoremove, the files in /var/crash)
+                let family = sh.distro.family;
+                Act::Prepare { title: format!("Preparing: {}", t.title), job: Box::new(move || cleanup::plan(t, family)) }
             }
             _ => Act::None,
         }

@@ -944,6 +944,10 @@ pub fn all() -> Vec<Check> {
             Custom { detect: rk_unpackaged_detect, fix: None },
             "Regular files in /usr/bin, /usr/sbin, /bin and /sbin that no package installed are for review; one that is set-user-ID, or whose modification time was set back before it was created (statx birth time), is an alert.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1036.005, T1070.006, T1548.001; statx(2)")),
+        Check::new("rk-hooks", "Hooks that run on their own are packages'", C::Integrity, Medium,
+            Custom { detect: rk_hooks_detect, fix: None },
+            "Package managers, logrotate, sleep and shutdown, every start of Python (.pth import lines, sitecustomize) and sudo's plugins run code as root without a cron job or a unit. A command there with the shape of an intruder's, or one that runs a program no package installed from a package directory, is an alert; a hook no package or pip brought is for review.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1546.016, T1546.018, T1556; apt.conf(5), dpkg(1), alpm-hooks(5), logrotate(8), sudo.conf(5)")),
         Check::new("rk-masquerade", "No process disguises what it runs", C::Integrity, High,
             Custom { detect: rk_masquerade_detect, fix: None },
             "A process named like a kernel thread, one of BPFDoor's ten disguises, an argv[0] that names another file than the one running, a program run from memory, a temporary or dotted directory or a deleted file, or started through the loader directly.")

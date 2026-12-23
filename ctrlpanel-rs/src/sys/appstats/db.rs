@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | MariaDB / MySQL | the client as root with no options; `--defaults-extra-file=/etc/mysql/debian.cnf`; a login given in the panel | MariaDB 10.4+ creates root@localhost with unix_socket (Debian 9+, Ubuntu 15.10+, RHEL's packages), the client reads root's ~/.my.cnf itself; debian.cnf exists on hosts upgraded from older Debian releases |
 //! | PostgreSQL | `runuser -u postgres -- psql` (peer); psql as root to localhost as postgres with root's ~/.pgpass; a login given in the panel | Debian's pg_createcluster and RHEL's postgresql-setup both write `local all all peer` |
-//! | Redis | the unix socket or bind address and port from redis.conf (the unit's own file), with `requirepass` (or a `user ... >password` line) from it | the password goes over the socket only, and lives in memory for this session |
+//! | Redis | the unix socket or bind address and port from redis.conf (the unit's own file), with `requirepass` (or a `user ... >password` line) from it | the password goes over the socket only, to one of Redis's own processes only, and lives in memory for this session |
 //!
 //! A login given in the panel is kept in memory; MariaDB and psql get it through a 0600 file
 //! in /run/ctrlpanel (0700) that is removed as soon as the client exits, never on a command
@@ -520,6 +520,24 @@ pub fn parse_info(t: &str) -> BTreeMap<String, String> {
     t.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+/// Whether what answers at `target` is one of the app's own processes. Any user can listen on
+/// Redis's port, or at its socket's path in a directory like /tmp, while Redis is down: the
+/// password must not go there. Asked once connected, so what is looked at is what answered.
+fn answers_itself(app: &App, c: &super::net::Redis, target: &str) -> bool {
+    if target.starts_with('/') {
+        return c.peer_pid().is_some_and(|p| crate::sys::apps::app_pids(app).contains(&p));
+    }
+    serves(&crate::sys::apps::ports(app), target)
+}
+
+/// Whether one of an app's listening sockets ("tcp 127.0.0.1:6379") takes connections to `target`:
+/// that address, or every address of its family (Redis's IPv6 sockets take no IPv4).
+fn serves(ports: &[String], target: &str) -> bool {
+    use std::net::SocketAddr;
+    let Ok(t) = target.parse::<SocketAddr>() else { return false };
+    ports.iter().filter(|p| p.starts_with("tcp")).filter_map(|p| p.split_whitespace().nth(1)?.parse::<SocketAddr>().ok()).any(|a| a.port() == t.port() && (a.ip() == t.ip() || (a.ip().is_unspecified() && a.is_ipv4() == t.is_ipv4())))
+}
+
 pub fn redis(app: &App, s: &mut Session, x: &mut Sample) {
     use super::net::{Redis, Resp};
     let path = redis_conf_path(app);
@@ -539,13 +557,25 @@ pub fn redis(app: &App, s: &mut Session, x: &mut Sample) {
         (None, Some(p)) => (None, Some(p.clone()), format!("the password in {path} (sent over the socket only)")),
         _ => (None, None, "no password".into()),
     };
-    let mut c = match Redis::connect(&target, user.as_deref(), pass.as_deref()) {
+    let mut c = match Redis::connect(&target) {
         Ok(c) => c,
         Err(e) => {
             x.errors.push(format!("Redis at {target}: {e}"));
             return;
         }
     };
+    if let Some(p) = &pass {
+        // without root another user's processes can't be looked into: only a password typed in
+        // the panel is sent then
+        if (crate::util::is_root() || s.login.is_none()) && !answers_itself(app, &c, &target) {
+            x.errors.push(format!("Redis at {target}: what answers there isn't one of Redis's own processes, so the password wasn't sent"));
+            return;
+        }
+        if let Err(e) = c.auth(user.as_deref(), p) {
+            x.errors.push(format!("Redis at {target}: {e}"));
+            return;
+        }
+    }
     let info = match c.cmd(&["INFO"]) {
         Ok(Resp::Bulk(Some(t))) => parse_info(&t),
         Ok(Resp::Error(e)) if e.starts_with("NOAUTH") => {
@@ -710,6 +740,33 @@ mod tests {
         let p = pg_action("cancel", "77").unwrap();
         assert!(matches!(&p.steps[0], Step::Verify { argv, expect } if argv.last().unwrap() == "SELECT pg_cancel_backend(77)" && expect == "t"));
         assert!(pg_action("terminate", "-1 or 1=1").is_err());
+    }
+
+    /// The password in redis.conf goes to Redis's own processes only: a listener that isn't one
+    /// (another user's, on the port while Redis is down) gets the connection and nothing on it.
+    #[test]
+    fn redis_password_only_to_redis() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = l.accept().unwrap().0.read_to_end(&mut b);
+            b
+        });
+        let conf = std::env::temp_dir().join(format!("cp-redis-{}.conf", std::process::id()));
+        std::fs::write(&conf, format!("bind 127.0.0.1\nport {port}\nrequirepass s3cret\n")).unwrap();
+        let unit = crate::sys::apps::Unit { argv: format!("/usr/bin/redis-server {}", conf.display()), ..Default::default() };
+        let app = App { id: "redis".into(), title: "Redis".into(), package: String::new(), version: String::new(), units: vec![unit], profile: None, confs: vec![], dirs: vec![] };
+        let mut x = Sample::default();
+        redis(&app, &mut Session::default(), &mut x);
+        let _ = std::fs::remove_file(&conf);
+        assert!(x.errors.iter().any(|e| e.contains("the password wasn't sent")), "{:?}", x.errors);
+        assert_eq!(got.join().unwrap(), b"", "nothing sent");
+        let ports: Vec<String> = ["tcp 127.0.0.1:6379", "tcp6 [::]:6380", "udp 0.0.0.0:7000", "0.0.0.0:7001 (Stream) (systemd, x.socket)", "tcp 0.0.0.0:7002"].iter().map(|s| s.to_string()).collect();
+        for (t, want) in [("127.0.0.1:6379", true), ("[::1]:6380", true), ("127.0.0.1:7002", true), ("127.0.0.1:6380", false), ("127.0.0.2:6379", false), ("127.0.0.1:7000", false), ("127.0.0.1:7001", false), ("[::1]:7002", false), ("redis:6379", false)] {
+            assert_eq!(serves(&ports, t), want, "{t}");
+        }
     }
 
     #[test]

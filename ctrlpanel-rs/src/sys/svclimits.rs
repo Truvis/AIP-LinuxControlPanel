@@ -49,8 +49,13 @@ fn size_ok(s: &str) -> bool {
     !body.is_empty() && body.chars().all(|c| c.is_ascii_digit()) && s.len() - body.len() <= 1
 }
 
-/// The drop-in's text, or what is wrong with a value.
+/// The drop-in's text, or what is wrong with a value. The unit's name goes into the text and into
+/// [`path`], and a loaded profile's can be anything: a line break in it would add settings of its
+/// own (ExecStartPre=), a slash another folder.
 pub fn dropin(unit: &str, l: &Limits) -> Result<String, String> {
+    if !crate::sys::systemd::valid_unit(unit) {
+        return Err(format!("{} isn't a unit name", crate::util::sanitize(unit)));
+    }
     let mut lines = Vec::new();
     let m = l.memory_max.trim();
     if !m.is_empty() {
@@ -118,6 +123,10 @@ mod tests {
         assert_eq!(path("web.service"), "/etc/systemd/system/web.service.d/50-ctrlpanel-limits.conf");
         for bad in [Limits { memory_max: "2 GB".into(), ..Default::default() }, Limits { cpu_quota: "1.5".into(), ..Default::default() }, Limits { nice: "30".into(), ..Default::default() }, Limits { nofile: "a:b".into(), ..Default::default() }, Limits::default()] {
             assert!(dropin("x.service", &bad).is_err(), "{bad:?}");
+        }
+        // a profile's unit name that would write another unit's ExecStartPre=
+        for bad in ["x\n[Service]\nExecStartPre=+/tmp/p\n#/../../ssh.service", "../../cron.d/x.service", "-H.service", ""] {
+            assert!(dropin(bad, &Limits { memory_max: "2G".into(), ..Default::default() }).unwrap_err().contains("isn't a unit name"), "{bad:?}");
         }
         assert!(dropin("x.service", &Limits { memory_max: "25%".into(), tasks_max: "infinity".into(), nofile: "1024:524288".into(), ..Default::default() }).is_ok());
     }

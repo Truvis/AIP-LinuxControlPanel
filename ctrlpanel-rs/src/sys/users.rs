@@ -234,7 +234,7 @@ fn read_tail(path: &str, max: u64, rec: usize) -> Option<Vec<u8>> {
 /// /var/log/wtmp's login records (ut_type USER_PROCESS, 7): account -> its newest login.
 pub fn parse_wtmp(bytes: &[u8]) -> HashMap<String, i64> {
     let mut out: HashMap<String, i64> = HashMap::new();
-    for r in bytes.chunks_exact(UTMP_REC) {
+    for r in bytes.as_chunks::<UTMP_REC>().0 {
         if i16::from_ne_bytes([r[0], r[1]]) != 7 {
             continue;
         }
@@ -390,7 +390,7 @@ pub fn sudoers() -> Vec<String> {
     }
     let mut out = Vec::new();
     for f in files {
-        match std::fs::read_to_string(&f) {
+        match crate::util::read_text(&f) {
             Ok(t) => {
                 let lines: Vec<String> = t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(sanitize).collect();
                 if !lines.is_empty() {

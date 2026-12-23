@@ -397,6 +397,12 @@ fn months(now: i64) -> [String; 2] {
     [format!("{y:04}-{m:02}"), format!("{py:04}-{pm:02}")]
 }
 
+/// curl's arguments to download `url` to `to`. -q first: no ~/.curlrc (one in a HOME sudo kept
+/// could change what root's curl trusts or where it writes).
+fn curl_argv<'a>(url: &'a str, to: &'a str) -> [&'a str; 14] {
+    ["curl", "-q", "-fsS", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "200000000", "--max-time", "300", "-o", to, url]
+}
+
 /// Download DB-IP's free Country and ASN Lite databases into GEO_DIR (this month's, or last
 /// month's early in a month), each checked by opening it before it replaces the one there. Root.
 pub fn update() -> Result<String, String> {
@@ -428,7 +434,7 @@ pub fn update() -> Result<String, String> {
             let _ = std::fs::remove_file(&gz);
             let _ = std::fs::remove_file(&raw);
             let gz_s = gz.display().to_string();
-            let out = crate::util::run_timeout(&["curl", "-fsS", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "200000000", "--max-time", "300", "-o", &gz_s, &url], std::time::Duration::from_secs(320));
+            let out = crate::util::run_timeout(&curl_argv(&url, &gz_s), std::time::Duration::from_secs(320));
             if out.code != 0 {
                 last_err = format!("{url}: {}", out.err.trim().lines().last().unwrap_or("download failed"));
                 let _ = std::fs::remove_file(&gz);
@@ -559,6 +565,7 @@ mod tests {
         assert_eq!(g.lookup("192.168.0.1".parse().unwrap()).label(), "private");
         assert_eq!(g.credit().as_deref(), Some("IP geolocation by DB-IP (db-ip.com, CC BY 4.0)"));
         assert_eq!((kind_of("GeoLite2-City"), kind_of("GeoLite2-ASN"), kind_of("ipinfo lite.mmdb"), kind_of("Foo")), ("city", "asn", "both", ""));
+        assert_eq!(curl_argv("https://x/a.gz", "/d/a.gz")[..2], ["curl", "-q"], "curl reads -q only as its first argument");
         assert_eq!(months(1_766_000_000), ["2025-12".to_string(), "2025-11".to_string()]);
         assert_eq!(months(1_767_225_600)[1], "2025-12");
     }

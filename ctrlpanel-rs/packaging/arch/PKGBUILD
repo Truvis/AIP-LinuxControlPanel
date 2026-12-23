@@ -4,7 +4,7 @@
 # The package: its name, version and release (pkgrel goes up when the same version is rebuilt).
 # doc_tests checks that pkgver matches Cargo.toml.
 pkgname=ctrlpanel
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc='Linux control panel for the terminal: system views, startup control, hardening audit and clean-up'
 url='https://github.com/Truvis/AIP-LinuxControlPanel'
@@ -15,6 +15,8 @@ depends=('glibc' 'gcc-libs')
 # cargo builds it; python writes THIRD-PARTY-LICENSES.txt
 makedepends=('cargo' 'python')
 optdepends=('sudo: run changes as root')
+# stops the network monitor before the package is removed
+install=ctrlpanel.install
 # The source tarball next to this file, no URL: make-source-tarball.sh writes it and puts its
 # sum in sha256sums.
 source=("ctrlpanel-rs-$pkgver.tar.gz")

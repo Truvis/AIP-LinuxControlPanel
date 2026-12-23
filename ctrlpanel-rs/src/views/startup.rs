@@ -352,12 +352,15 @@ impl Startup {
             return Act::Detail(g.name.clone(), lines);
         }
         if let Some(name) = key.strip_prefix("unit:") {
-            let mut lines = vec![heading("State")];
-            lines.extend(crate::views::unit_state(name));
-            lines.push(Line::from(""));
-            lines.push(heading("Unit file and drop-ins"));
-            lines.extend(crate::views::plain(&systemd::cat(name), FG));
-            return Act::Detail(name.to_string(), lines);
+            let name = name.to_string();
+            return Act::read(format!("Reading {name}"), move || {
+                let mut lines = vec![heading("State")];
+                lines.extend(crate::views::unit_state(&name));
+                lines.push(Line::from(""));
+                lines.push(heading("Unit file and drop-ins"));
+                lines.extend(crate::views::plain(&systemd::cat(&name), FG));
+                Ok((name, lines))
+            });
         }
         let Some(it) = self.item(&key) else { return Act::None };
         let mut lines = vec![
@@ -402,7 +405,7 @@ impl View for Startup {
     fn activate(&mut self, sh: &Shared) {
         let fam = sh.distro.family;
         self.family = Some(fam);
-        if self.loader.busy() {
+        if self.loader.fresh() {
             return;
         }
         self.loader.start(move || {

@@ -38,6 +38,25 @@ need_major=1 need_minor=88
 if [ -t 1 ]; then b=$(printf '\033[1m') n=$(printf '\033[0m'); else b="" n=""; fi
 say() { printf '%s==>%s %s\n' "$b" "$n" "$*"; }
 die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
+# the options, printed from here: piped into sh, there is no script file to read them from
+usage() {
+    cat <<'EOF'
+Build and install ctrlpanel from source: the build tools and Rust if they are missing, the
+repository, the binary, the man page and the completions.
+
+  curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh | sh
+  ... | sh -s -- --user       options go after "sh -s --"
+
+Options:
+  --user          install under ~/.local instead of /usr/local
+  --dir DIR       where the clone goes (default ~/AIP-LinuxControlPanel)
+  --ref REF       the branch or tag to build (default main)
+  --no-deps       don't install packages; fail if something is missing
+  --dry-run       say what would be done, do nothing
+  -h, --help      this text
+Environment: CTRLPANEL_REPO, CTRLPANEL_DIR, CTRLPANEL_REF
+EOF
+}
 run() { if [ $dry = 1 ]; then printf '    would run: %s\n' "$*"; else "$@"; fi; }
 
 while [ $# -gt 0 ]; do
@@ -49,7 +68,7 @@ while [ $# -gt 0 ]; do
         --ref=*) ref=${1#--ref=} ;;
         --no-deps) deps=0 ;;
         --dry-run | -n) dry=1 ;;
-        -h | --help) sed -n '6,27p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true; exit 0 ;;
+        -h | --help) usage; exit 0 ;;
         *) die "unknown option $1 (see --help)" ;;
     esac
     shift
@@ -200,9 +219,10 @@ fi
 src=$dir/ctrlpanel-rs
 say "building (a few minutes; the release build optimises across every crate)"
 if [ $dry = 1 ]; then
-    printf '    would run: cargo build --release --locked (in %s)\n' "$src"
+    printf '    would run: cargo build --release --locked --target-dir target (in %s)\n' "$src"
 else
-    (cd "$src" && cargo build --release --locked)
+    # --target-dir: here, whatever CARGO_TARGET_DIR or a cargo config of the user's says
+    (cd "$src" && cargo build --release --locked --target-dir target)
 fi
 
 if [ $user = 1 ]; then

@@ -110,7 +110,12 @@ jobs:
         env:
           # the .deb's Maintainer field ("Name <mail>"), from a repository variable if one is set
           MAINTAINER: ${{ vars.CTRLPANEL_MAINTAINER }}
-        run: sh packaging/release.sh
+        run: |
+          sh packaging/release.sh
+          # release.sh goes on without a tool it doesn't find; a published release has every file
+          for f in dist/*.deb dist/*.rpm dist/*.cdx.json dist/ctrlpanel-*-x86_64-linux-gnu.tar.gz; do
+            [ -s "$f" ] || { echo "::error::release.sh made no $f"; exit 1; }
+          done
 
       - name: Sign the .rpm and SHA256SUMS
         env:
@@ -163,6 +168,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      # configure-pages reads the site's settings (its address)
+      pages: read
     env:
       GH_REPO: ${{ github.repository }}
     steps:
@@ -183,7 +190,7 @@ jobs:
             exit 1
           fi
           for t in $tags; do
-            gh release download "$t" -D "$RUNNER_TEMP/releases/$t" -p '*.deb' -p '*.rpm' -p 'ctrlpanel-*-x86_64-linux-gnu.tar.gz'
+            gh release download "$t" -D "$RUNNER_TEMP/releases/$t" -p '*.deb' -p '*.rpm' -p 'ctrlpanel-*-x86_64-linux-gnu.tar.gz' -p SHA256SUMS -p SHA256SUMS.asc
           done
           ls -R "$RUNNER_TEMP/releases"
 
@@ -200,7 +207,8 @@ jobs:
           k="$RUNNER_TEMP/key"
           (umask 077 && mkdir -p "$k" && printf '%s\n' "$SIGNING_KEY" > "$k/signing-key.asc" &&
             if [ -n "$SIGNING_PASSPHRASE" ]; then printf '%s\n' "$SIGNING_PASSPHRASE" > "$k/passphrase"; fi)
-          sh ctrlpanel-rs/packaging/repo/build-repos.sh -o "$RUNNER_TEMP/site" -u "$BASE_URL" "$k" "$RUNNER_TEMP"/releases/*
+          # -s: every package checked against its release's signed SHA256SUMS before it is signed here
+          sh ctrlpanel-rs/packaging/repo/build-repos.sh -s -o "$RUNNER_TEMP/site" -u "$BASE_URL" "$k" "$RUNNER_TEMP"/releases/*
           rm -rf "$k"
 
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

@@ -136,6 +136,7 @@ pub fn whois(q: &str) -> Act {
     };
     Act::Lookup {
         title: asking,
+        note: "asking over the network; nothing changes here",
         job: Box::new(move || {
             let a = crate::sys::rdap::lookup(&q)?;
             let mut rows = a.rows();
@@ -207,11 +208,17 @@ pub fn plain(lines: &[String], color: ratatui::style::Color) -> Vec<Line<'static
     lines.iter().map(|l| Line::from(Span::styled(l.clone(), fg(color)))).collect()
 }
 
-/// A unit's newest 200 journal entries, for the l key of Services and Startup.
-pub fn unit_log(unit: &str) -> crate::app::Act {
+/// A unit's newest 200 journal entries, for the l key of Services and Startup: read in the
+/// background, as finding a quiet unit's entries in a journal of gigabytes takes seconds.
+pub fn unit_log(unit: &str) -> Act {
+    let unit = unit.to_string();
+    Act::read(format!("Reading {unit}'s journal"), move || Ok((format!("{unit}: newest journal entries (End jumps to the newest)"), unit_log_lines(&unit))))
+}
+
+fn unit_log_lines(unit: &str) -> Vec<Line<'static>> {
     use crate::sys::systemd::{self, JournalQuery};
     let q = JournalQuery { lines: 200, priority: None, unit: Some(unit.to_string()), kernel: false, since: None, boot: false, ..Default::default() };
-    let lines = match systemd::journal(&q) {
+    match systemd::journal(&q) {
         Ok(v) if v.is_empty() => vec![Line::from(Span::styled("no journal entries for this unit", fg(MUTED)))],
         Ok(v) => v
             .iter()
@@ -225,6 +232,5 @@ pub fn unit_log(unit: &str) -> crate::app::Act {
             })
             .collect(),
         Err(e) => vec![Line::from(Span::styled(e, fg(RED)))],
-    };
-    crate::app::Act::Detail(format!("{unit}: newest journal entries (End jumps to the newest)"), lines)
+    }
 }

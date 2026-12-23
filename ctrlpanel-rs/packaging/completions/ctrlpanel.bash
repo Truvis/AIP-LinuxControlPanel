@@ -68,7 +68,9 @@ _ctrlpanel() {
             fix) cand+=(--failed) ;;
             history | cleanup) cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == check || $sub == profiles ]] && cand+=(--json) ;;
-            mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
+            mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(summary|port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
+            disk) [[ -z $sub ]] && cand+=(--json); [[ $sub == mount ]] && cand+=(--boot) ;;
+            pv | vg | lv) [[ -z $sub ]] && cand+=(--json) ;;
             sshkey) [[ $sub != add && $sub != remove && $sub != fix && $sub != new && $sub != import && $sub != export && $sub != passphrase && $sub != delete ]] && cand+=(--json) ;;
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             temps) cand+=(--json) ;;
@@ -82,7 +84,7 @@ _ctrlpanel() {
             net) [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history || $sub == usage || $sub == alerts || $sub == monitor || $sub == sample || $sub == egress || $sub == capture || $sub == geoip || $sub == whois ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat || $sub == rules ]] && cand+=(--json) ;;
-            pkg) [[ $sub == search || $sub == recommended ]] && cand+=(--json) ;;
+            pkg) [[ $sub == search || $sub == repos || $sub == recommended ]] && cand+=(--json) ;;
             flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
             autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             raid) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
@@ -360,6 +362,8 @@ _ctrlpanel() {
                         fail2ban) cand=(jails on off unban) ;;
                         aide) cand=(rules check update) ;;
                     esac
+                elif ((n == 3)) && [[ $sub == auditd && ${args[2]-} == rule ]]; then
+                    cand=(add remove)
                 elif ((n == 3)) && [[ $sub == auditd && ${args[2]-} == add ]]; then
                     mapfile -t cand < <(for d in /usr/share/audit-rules /usr/share/audit/sample-rules /usr/share/doc/auditd/examples/rules; do [[ -d $d ]] && ls "$d"; done 2>/dev/null)
                 fi
@@ -498,6 +502,8 @@ _ctrlpanel() {
                     cand=(search install remove hold unhold repos repo recommended refresh upgrade repair)
                 elif ((n == 2)) && [[ $sub == upgrade ]]; then
                     cand=(security full)
+                elif ((n == 2)) && [[ $sub == recommended ]]; then
+                    cand=(install)
                 elif ((n == 2)) && [[ $sub == repo ]]; then
                     cand=(on off refresh)
                 elif ((n == 3)) && [[ $sub == repo ]]; then

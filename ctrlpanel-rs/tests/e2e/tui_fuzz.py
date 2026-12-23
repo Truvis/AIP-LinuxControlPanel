@@ -243,10 +243,12 @@ def session(n):
     # Quitting: up to three rounds of Esc Esc Esc q (the Escs close any dialog and clear a filter),
     # each with 5 s to exit, and only exit status 0 counts. The while's else runs when the 5 s ran
     # out, and goes on to the next round.
+    # Ctrl-] first: a random F12 opened the terminal panel (without --dry-run), whose shell gets every
+    # other key.
     quit_ok = False
     if alive()[0]:
         for _ in range(3):
-            for k in (b"\x1b", b"\x1b", b"\x1b", b"q"):
+            for k in (b"\x1d", b"\x1b", b"\x1b", b"\x1b", b"q"):
                 try:
                     os.write(fd, k)
                 except OSError:
@@ -263,7 +265,7 @@ def session(n):
                 continue
             break
         if not quit_ok and problem is None:
-            problem = "doesn't quit on Esc Esc Esc q"
+            problem = "doesn't quit on Ctrl-] Esc Esc Esc q"
             if alive()[0]:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)

@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 //! The man page, the shell completions and docs/OPTIONS.md must keep up with `--help`: every
-//! command, subcommand, option and clean-up task named there appears in each of them.
+//! command, subcommand, option and clean-up task named there appears in each of them. The man
+//! page and docs/OPTIONS.md must list the panel's sections and their tabs, and the READMEs the
+//! number of checks, settings and tasks there are.
 
 // The documents are compiled in (include_str!), so a test sees exactly what is in the tree:
 // a renamed or moved file stops the tests from compiling rather than passing quietly.
@@ -78,7 +80,7 @@ fn has_word(text: &str, w: &str) -> bool {
 #[test]
 fn help_lists_what_the_tests_expect() {
     let (words, opts) = from_help();
-    for w in ["audit", "fix", "rollback", "history", "cleanup", "run", "checks", "startup", "boot", "enable", "disable", "mask", "unmask", "on", "off", "target", "graphical", "multi-user", "timeout", "param", "add", "remove", "entries", "default", "guests", "guest", "order", "completions", "bash", "zsh", "fish", "manpage"] {
+    for w in ["audit", "fix", "rollback", "history", "cleanup", "run", "checks", "startup", "boot", "enable", "disable", "mask", "unmask", "on", "off", "target", "graphical", "multi-user", "timeout", "param", "add", "remove", "entries", "default", "guests", "guest", "order", "completions", "bash", "zsh", "fish", "manpage", "remount", "privileged", "syscalls-on"] {
         assert!(words.contains(&w.to_string()), "{w} missing from what --help parses to: {words:?}");
     }
     for o in ["--dry-run", "--yes", "--json", "--fail-only", "--failed", "--markdown", "--now", "--all", "--help", "--version"] {
@@ -114,6 +116,51 @@ fn man_page_completions_and_options_doc_cover_every_command_and_option() {
         }
     }
     assert!(missing.is_empty(), "not documented or completed:\n  {}", missing.join("\n  "));
+}
+
+/// The man page and docs/OPTIONS.md list every section of the panel with its tabs, in order, as
+/// the section itself names them; docs/OPTIONS.md has a row per tab where a section's keys are in a
+/// table of their own.
+#[test]
+fn man_page_and_options_doc_list_every_section_and_tab() {
+    let sh = crate::app::Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
+    let mut sections: Vec<(String, &[&str])> = crate::views::all(&sh).iter().map(|v| (v.name().to_string(), v.tabs())).collect();
+    let app = crate::sys::apps::App { id: "x".into(), title: "x".into(), package: String::new(), version: String::new(), units: vec![], profile: None, confs: vec![], dirs: vec![] };
+    sections.push(("each discovered app".into(), crate::app::View::tabs(&crate::views::AppView::new(app))));
+    let man = MAN.replace("\\-", "-");
+    let mut missing = Vec::new();
+    for (name, tabs) in &sections {
+        let list = tabs.join(", ");
+        let Some(row) = OPTIONS.lines().find(|l| l.contains(&format!("| {name} | {list}"))) else {
+            missing.push(format!("docs/OPTIONS.md: | {name} | {list} |"));
+            continue;
+        };
+        if row.ends_with("| see below |") {
+            missing.extend(tabs.iter().filter(|t| !OPTIONS.contains(&format!("\n| {t} | "))).map(|t| format!("docs/OPTIONS.md: {name}, a row for {t}")));
+        }
+        if !tabs.is_empty() && !man.contains(&format!("\nTabs: {list}.\n")) {
+            missing.push(format!("man page: {name}, Tabs: {list}."));
+        }
+    }
+    assert!(missing.is_empty(), "sections or tabs not documented:\n  {}", missing.join("\n  "));
+}
+
+/// The numbers the READMEs give for the checks, the kernel settings and the clean-up tasks are the
+/// ones there are. The repository's own README is read when it is there: the source tarball
+/// doesn't have it.
+#[test]
+fn readmes_count_what_there_is() {
+    let checks = crate::security::catalog::all().len();
+    let settings = crate::sys::tuning::KNOBS.len();
+    let tasks = crate::cleanup::TASKS.len();
+    let both = [format!("| 0 | Security | {checks} hardening checks"), format!("| + | Tuning | {settings} kernel settings"), format!("run any of {tasks} tasks")];
+    let mut missing: Vec<String> = both.iter().chain(&[format!("\n{checks} checks.\n")]).filter(|p| !README.contains(p.as_str())).map(|p| format!("ctrlpanel-rs/README.md: {p}")).collect();
+    let top = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap_or_default();
+    if top.contains("\n# AIP Linux Control Panel\n") {
+        let own = [format!("The Security section: {checks} hardening checks"), format!("Each of the {checks} checks"), format!("The hardening audit: {checks} checks"), format!("the {checks} checks, their fixes")];
+        missing.extend(both.iter().chain(&own).filter(|p| !top.contains(p.as_str())).map(|p| format!("README.md: {p}")));
+    }
+    assert!(missing.is_empty(), "the counts have changed; these are missing:\n  {}", missing.join("\n  "));
 }
 
 /// The man page's .TH line names this version.

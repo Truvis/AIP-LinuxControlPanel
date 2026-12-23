@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.6.0
+Version:        0.6.1
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -52,6 +52,17 @@ install -Dpm 0644 %{SOURCE4} %{buildroot}%{_datadir}/fish/vendor_completions.d/c
 install -dm 0700 %{buildroot}/var/lib/ctrlpanel
 cp -p %{SOURCE5} %{SOURCE6} %{SOURCE7} .
 
+%preun
+# Removed, not upgraded (0 versions left): stop the network monitor and the metrics endpoint, if
+# ctrlpanel was told to run them (units it wrote, running this binary).
+if [ "$1" = 0 ]; then
+    for u in ctrlpanel-netmon.timer:ctrlpanel-netmon.service ctrlpanel-metrics.socket:ctrlpanel-metrics@.service; do
+        grep -qs '^ExecStart=/usr/bin/ctrlpanel ' "/etc/systemd/system/${u#*:}" || continue
+        if [ -d /run/systemd/system ]; then systemctl disable --now "${u%%:*}" >/dev/null 2>&1 || true; fi
+    done
+    if grep -qs '/usr/bin/ctrlpanel net sample' /etc/cron.d/ctrlpanel-netmon; then rm -f /etc/cron.d/ctrlpanel-netmon; fi
+fi
+
 %files
 # What the package owns: the files installed above.
 %license LICENSE THIRD-PARTY-LICENSES.txt
@@ -67,6 +78,21 @@ cp -p %{SOURCE5} %{SOURCE6} %{SOURCE7} .
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Wed Dec 23 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.1-1
+- Release 0.6.1, with security fixes: update from any earlier version. Files root changes
+  in a user's home can't be sent elsewhere by a symbolic link there; copies on their way
+  through /tmp are in private directories; a repository's signing key is written as it was
+  checked; a file in a home directory can't hang a scan that root runs.
+- Firewall changes: a rollback, or a change that isn't kept, gives back the rule it
+  replaced, in its place. Removing volumes others depend on is refused.
+- The audit finds rules that are reworded or continued on another line, and reports what
+  it couldn't read as unknown; new check for hooks no package brought.
+- The terminal panel, slow network mounts and commands that leave a process behind no
+  longer freeze the panel.
+- Network: Diagnose, Speed test, Path, Usage and Alerts, Egress, Prometheus metrics,
+  Capture, GeoIP places and WHOIS.
+- Removing the package stops the network monitor and the metrics socket.
+
 * Tue Nov 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.0-1
 - Release 0.6.0: network interfaces are traced to the tool that configures them
   (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) and changed through

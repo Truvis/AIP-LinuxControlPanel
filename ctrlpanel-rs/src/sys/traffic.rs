@@ -66,14 +66,8 @@ pub fn parse_ss(out: &str) -> Vec<Conn> {
         }
         kept = true;
         let mut c = Conn { state: t[0].to_string(), local: t[3].to_string(), remote: t[4].to_string(), pid: None, name: String::new(), tx: 0, rx: 0, ino: 0 };
-        // users:(("name",pid=N,fd=M),...): the first holder
-        if let Some(u) = line.find("users:((\"") {
-            // 9 is the length of `users:(("`
-            let rest = &line[u + 9..];
-            if let Some(q) = rest.find('"') {
-                c.name = rest[..q].to_string();
-                c.pid = rest[q..].split(['=', ',', ')']).skip_while(|s| *s != "pid").nth(1).and_then(|p| p.parse().ok());
-            }
+        if let Some((name, pid)) = crate::sys::netegress::holder(line) {
+            (c.name, c.pid) = (name, Some(pid));
         }
         c.ino = t.iter().find_map(|x| x.strip_prefix("ino:")).and_then(|n| n.parse().ok()).unwrap_or(0);
         v.push(c);
@@ -253,6 +247,9 @@ mod tests {
         assert_eq!((v[1].pid, v[1].name.as_str(), v[1].tx, v[1].rx), (Some(126), "environment-man", 187057, 31035));
         // no process shown (another user's, without root) and no counters yet
         assert_eq!((v[2].pid, v[2].tx, v[2].rx, host(&v[2].remote)), (None, 0, 0, "[2001:db8::2]".to_string()));
+        // a name and a cgroup that claim another PID: the one ss wrote
+        let v = parse_ss("ESTAB 0 0 192.0.2.2:33386 160.79.104.10:443 users:((\"x\",pid=1,\",pid=134,fd=25)) ino:73414 sk:1 cgroup:/user.slice/x\",pid=1,fd=3)) <->\n\t bytes_received:5\n");
+        assert_eq!((v[0].pid, v[0].ino, v[0].rx), (Some(134), 73414, 5));
     }
 
     #[test]

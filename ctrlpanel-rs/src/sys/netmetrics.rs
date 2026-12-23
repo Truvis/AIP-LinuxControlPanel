@@ -221,6 +221,7 @@ pub fn service_text(exe: &str) -> String {
 [Unit]
 Description=ctrlpanel network metrics, one scrape
 Documentation=man:ctrlpanel(1)
+ConditionFileIsExecutable={exe}
 
 [Service]
 ExecStart={exe} net metrics --http

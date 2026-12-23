@@ -100,46 +100,79 @@ fn off(v: &str) -> bool {
 }
 
 /// dnf: [main] gpgcheck (pkg_gpgcheck in dnf5) and localpkg_gpgcheck off, or an enabled
-/// repository with gpgcheck off.
-pub fn dnf_unsigned(dnf_conf: &str, repos: &[(String, String)]) -> Vec<String> {
+/// repository whose packages aren't checked: gpgcheck off there, or set nowhere, as dnf's own
+/// default is off (dnf.conf(5): "The default is False", dnf 4 and 5 alike; the distributions turn
+/// it on in dnf.conf or, on dnf 5, in /usr/share/dnf5/libdnf.conf.d). `main`: the [main] files
+/// in the order dnf reads them, the last value winning; `overrides`: dnf 5's repos.override.d,
+/// whose sections name repositories by pattern; `enforced`: rpm refuses unsigned packages by
+/// itself (%_pkgverify_level all or signature, rpm 6's default), so unset is no hole.
+/// <https://dnf.readthedocs.io/en/latest/conf_ref.html>,
+/// <https://dnf5.readthedocs.io/en/latest/dnf5.conf.5.html>
+pub fn dnf_unsigned(main: &[(String, String)], repos: &[(String, String)], overrides: &[(String, String)], enforced: bool) -> Vec<String> {
     let mut bad = Vec::new();
-    for (sec, kv) in ini(dnf_conf) {
-        if sec == "main" {
-            for (k, v) in &kv {
-                if matches!(k.as_str(), "gpgcheck" | "pkg_gpgcheck" | "localpkg_gpgcheck") && off(v) {
-                    bad.push(format!("/etc/dnf/dnf.conf: {k}={v}"));
-                }
+    // the last gpgcheck of one section's settings, either spelling
+    let check = |kv: &[(String, String)]| kv.iter().rev().find(|(k, _)| k == "gpgcheck" || k == "pkg_gpgcheck").map(|(_, v)| !off(v));
+    let mut on = None;
+    for (file, text) in main {
+        for (_, kv) in ini(text).iter().filter(|(sec, _)| sec == "main") {
+            for (k, v) in kv.iter().filter(|(k, v)| matches!(k.as_str(), "gpgcheck" | "pkg_gpgcheck" | "localpkg_gpgcheck") && off(v)) {
+                bad.push(format!("{file}: {k}={v}"));
             }
+            on = check(kv).or(on);
         }
     }
     for (file, text) in repos {
-        for (sec, kv) in ini(text) {
-            let get = |k: &str| kv.iter().rev().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
-            let enabled = get("enabled").is_none_or(|v| !off(v));
-            if enabled && (get("gpgcheck").is_some_and(off) || get("pkg_gpgcheck").is_some_and(off)) {
-                bad.push(format!("{file} [{sec}]: gpgcheck=0"));
+        for (sec, kv) in ini(text).iter().filter(|(sec, _)| sec != "main") {
+            let mut enabled = kv.iter().rev().find(|(k, _)| k == "enabled").is_none_or(|(_, v)| !off(v));
+            let mut own = check(kv).map(|on| (on, file));
+            for (f, t) in overrides {
+                for (_, o) in ini(t).iter().filter(|(pat, _)| super::glob_match(pat, sec)) {
+                    enabled = o.iter().rev().find(|(k, _)| k == "enabled").map_or(enabled, |(_, v)| !off(v));
+                    own = check(o).map(|on| (on, f)).or(own);
+                }
+            }
+            match own {
+                _ if !enabled => {}
+                Some((false, f)) => bad.push(format!("{f} [{sec}]: gpgcheck=0")),
+                None if on.is_none() && !enforced => bad.push(format!("{file} [{sec}]: gpgcheck is set neither here nor in dnf.conf's [main], and dnf's default is off")),
+                _ => {}
             }
         }
     }
     bad
 }
 
+/// apt's true: 1, yes, true, with, on, enable (StringToBool in
+/// <https://salsa.debian.org/apt-team/apt/-/blob/main/apt-pkg/contrib/strutl.cc>).
+fn apt_true(v: &str) -> bool {
+    matches!(v.trim_matches(['"', ';', ' ']).to_lowercase().as_str(), "1" | "yes" | "true" | "with" | "on" | "enable")
+}
+
 /// apt: `apt-config dump` options that accept unsigned or insecure repositories, and sources
-/// marked trusted (one-line [trusted=yes] or deb822 Trusted: yes) or allow-insecure.
+/// marked trusted (one-line [trusted=yes] or deb822 Trusted: yes) or allow-insecure, in any of
+/// apt's words for yes.
 pub fn apt_unsigned(dump: &str, sources: &[(String, String)]) -> Vec<String> {
     let mut bad: Vec<String> = dump
         .lines()
-        .filter(|l| ["APT::Get::AllowUnauthenticated ", "Acquire::AllowInsecureRepositories ", "Acquire::AllowDowngradeToInsecureRepositories "].iter().any(|k| l.starts_with(k)))
-        .filter(|l| l.contains("\"true\"") || l.contains("\"1\"") || l.contains("\"yes\""))
+        .filter(|l| ["APT::Get::AllowUnauthenticated ", "Acquire::AllowInsecureRepositories ", "Acquire::AllowDowngradeToInsecureRepositories "].iter().any(|k| l.strip_prefix(k).is_some_and(apt_true)))
         .map(|l| format!("apt-config: {}", l.trim_end_matches(';')))
         .collect();
     for (file, text) in sources {
-        for l in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
-            let low = l.to_lowercase();
-            let one_line = low.starts_with("deb") && (low.contains("trusted=yes") || low.contains("allow-insecure=yes"));
-            let deb822 = (low.starts_with("trusted:") || low.starts_with("allow-insecure:")) && low.ends_with("yes");
-            if one_line || deb822 {
-                bad.push(format!("{file}: {}", crate::util::sanitize(l)));
+        // a deb822 value may stand on an indented line of its own after the field
+        let mut field = String::new();
+        for l in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            let low = l.trim().to_lowercase();
+            let options = low.strip_prefix("deb").and_then(|r| r.split_once('[')).and_then(|(_, r)| r.split_once(']')).map_or("", |(o, _)| o);
+            let one_line = options.split_whitespace().filter_map(|o| o.split_once('=')).any(|(k, v)| matches!(k, "trusted" | "allow-insecure") && apt_true(v));
+            let value = if l.starts_with([' ', '\t']) {
+                low.as_str()
+            } else {
+                let (k, v) = low.split_once(':').unwrap_or(("", ""));
+                field = k.trim().to_string();
+                v
+            };
+            if one_line || (matches!(field.as_str(), "trusted" | "allow-insecure") && apt_true(value)) {
+                bad.push(format!("{file}: {}", crate::util::sanitize(l.trim())));
             }
         }
     }
@@ -175,8 +208,22 @@ pub fn pkg_signatures_detect(ctx: &Ctx, _: &Check) -> Finding {
     let files = |dir: &str, ext: &str| -> Vec<(String, String)> { ctx.list(dir).into_iter().filter(|n| n.ends_with(ext)).filter_map(|n| ctx.file(&format!("{dir}/{n}")).map(|t| (format!("{dir}/{n}"), t))).collect() };
     let (bad, warn) = match ctx.family {
         Family::Rhel => {
-            let conf = ctx.file("/etc/dnf/dnf.conf").or_else(|| ctx.file("/etc/yum.conf")).unwrap_or_default();
-            (dnf_unsigned(&conf, &files("/etc/yum.repos.d", ".repo")), Vec::new())
+            // dnf 5: its drop-ins in name order (one in /etc hides the distribution's of the same
+            // name), then dnf.conf; dnf 4 reads dnf.conf alone
+            let mut main = Vec::new();
+            let mut overrides = Vec::new();
+            if ctx.have("dnf5") {
+                let named = |etc: &str, usr: &str, ext: &str| {
+                    let mut v: std::collections::BTreeMap<String, (String, String)> = files(usr, ext).into_iter().map(|(p, t)| (p.rsplit('/').next().unwrap_or("").to_string(), (p, t))).collect();
+                    v.extend(files(etc, ext).into_iter().map(|(p, t)| (p.rsplit('/').next().unwrap_or("").to_string(), (p, t))));
+                    v.into_values().collect::<Vec<_>>()
+                };
+                main = named("/etc/dnf/libdnf5.conf.d", "/usr/share/dnf5/libdnf.conf.d", ".conf");
+                overrides = named("/etc/dnf/repos.override.d", "/usr/share/dnf5/repos.override.d", ".repo");
+            }
+            main.extend(["/etc/dnf/dnf.conf", "/etc/yum.conf"].into_iter().find_map(|p| ctx.file(p).map(|t| (p.to_string(), t))));
+            let level = ctx.cmd(&["rpm", "--eval", "%{?_pkgverify_level}"]).out;
+            (dnf_unsigned(&main, &files("/etc/yum.repos.d", ".repo"), &overrides, matches!(level.trim(), "all" | "signature")), Vec::new())
         }
         Family::Debian => {
             let dump = if ctx.have("apt-config") { ctx.cmd(&["apt-config", "dump"]).out } else { String::new() };
@@ -865,9 +912,15 @@ pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
     let t = if ctx.have("sshd") { ctx.cmd(&["sshd", "-T"]).out } else { String::new() };
     let opt = |k: &str| t.lines().find_map(|l| l.strip_prefix(&format!("{k} "))).map(str::to_string);
-    let akf = opt("authorizedkeysfile").unwrap_or_else(|| ".ssh/authorized_keys .ssh/authorized_keys2".into());
-    let uid_min: u32 = ctx.file("/etc/login.defs").unwrap_or_default().lines().find_map(|l| l.trim().strip_prefix("UID_MIN")).and_then(|v| v.trim().parse().ok()).unwrap_or(1000);
+    let matched = super::sshd_matched(ctx);
+    let mut akf = opt("authorizedkeysfile").unwrap_or_else(|| ".ssh/authorized_keys .ssh/authorized_keys2".into());
+    // sshd -T leaves out what a Match block names for some accounts
+    for m in matched.iter().filter(|m| m.key == "authorizedkeysfile") {
+        akf.push_str(&format!(" {}", m.value));
+    }
+    let uid_min = ctx.uid_min();
     let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    let mut looked: Vec<String> = Vec::new();
     let accounts = crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default());
     let can_login = |shell: &str| !(shell.ends_with("nologin") || shell.ends_with("/false"));
     for (user, uid, _, _, home, shell) in &accounts {
@@ -888,6 +941,7 @@ pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
             continue;
         }
         for f in key_files(&akf, user, home) {
+            looked.push(f.clone());
             let Some(text) = ctx.file(&f) else { continue };
             let keys: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
             if keys.is_empty() {
@@ -904,13 +958,13 @@ pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
         }
     }
-    if let Some(cmd) = opt("authorizedkeyscommand").filter(|c| c != "none") {
+    for cmd in opt("authorizedkeyscommand").into_iter().chain(matched.iter().filter(|m| m.key == "authorizedkeyscommand").map(|m| m.value.clone())).filter(|c| c != "none") {
         let prog = cmd.split_whitespace().next().unwrap_or("").to_string();
         if let Err(e) = root_safe(ctx, &prog) {
             bad.push(format!("AuthorizedKeysCommand {prog}: {e}"));
         }
     }
-    verdict(bad, warn, "SSH keys let someone in where nobody should log in", "SSH key files worth a look", "no keys on system or no-login accounts; key files as expected")
+    verdict(bad, warn, "SSH keys let someone in where nobody should log in", "SSH key files worth a look", "no keys on system or no-login accounts; key files as expected").unless_blocked(ctx.blocked(looked))
 }
 
 // ------------------------------------------------------------------------------- accounts
@@ -954,10 +1008,8 @@ pub fn root_path_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
         }
     }
-    if paths.is_empty() {
-        return Finding::pass("no PATH set for root outside the shell's defaults");
-    }
-    verdict(bad, Vec::new(), "root's PATH has a directory others can write, or the current directory", "", &format!("{} PATH setting(s) for root, every directory root's own", paths.len()))
+    let ok = if paths.is_empty() { "no PATH set for root outside the shell's defaults".to_string() } else { format!("{} PATH setting(s) for root, every directory root's own", paths.len()) };
+    verdict(bad, Vec::new(), "root's PATH has a directory others can write, or the current directory", "", &ok).unless_blocked(ctx.blocked(["/etc/sudoers", "/root/.bashrc"]))
 }
 
 /// Hashes: none left in /etc/passwd; none in the weak old formats (DES, MD5); new passwords
@@ -1030,7 +1082,7 @@ pub fn trust_files_detect(ctx: &Ctx, _: &Check) -> Finding {
             bad.push(format!("{h}/.forward runs a program on every mail"));
         }
     }
-    verdict(bad, warn, "files that trust hosts or run programs without a password", "credential files", "no .rhosts, .shosts, hosts.equiv or piped .forward")
+    verdict(bad, warn, "files that trust hosts or run programs without a password", "credential files", "no .rhosts, .shosts, hosts.equiv or piped .forward").unless_blocked(ctx.blocked(homes.iter().map(|h| format!("{h}/.rhosts"))))
 }
 
 /// Each UID, GID, user name and group name used once; GID 0 only root's.
@@ -1857,8 +1909,35 @@ mod tests {
     fn dnf_signatures() {
         let conf = "[main]\ngpgcheck=False\ninstallonly_limit=3\n";
         let repos = vec![("/etc/yum.repos.d/x.repo".to_string(), "[good]\nbaseurl=x\ngpgcheck=1\n[bad]\nenabled=1\ngpgcheck=0\n[off]\nenabled=0\ngpgcheck=0\n".to_string())];
-        assert_eq!(dnf_unsigned(conf, &repos), vec!["/etc/dnf/dnf.conf: gpgcheck=False", "/etc/yum.repos.d/x.repo [bad]: gpgcheck=0"]);
-        assert!(dnf_unsigned("[main]\ngpgcheck=1\n", &[]).is_empty());
+        let main = |t: &str| vec![("/etc/dnf/dnf.conf".to_string(), t.to_string())];
+        assert_eq!(dnf_unsigned(&main(conf), &repos, &[], false), vec!["/etc/dnf/dnf.conf: gpgcheck=False", "/etc/yum.repos.d/x.repo [bad]: gpgcheck=0"]);
+        assert!(dnf_unsigned(&main("[main]\ngpgcheck=1\n"), &[], &[], false).is_empty());
+        // set nowhere: dnf's default is off, unless rpm itself insists
+        let silent = vec![("/etc/yum.repos.d/y.repo".to_string(), "[y]\nbaseurl=x\n[z]\nbaseurl=x\nenabled=0\n".to_string())];
+        assert_eq!(dnf_unsigned(&main("[main]\nbest=True\n"), &silent, &[], false).len(), 1);
+        assert!(dnf_unsigned(&main("[main]\nbest=True\n"), &silent, &[], true).is_empty());
+        assert!(dnf_unsigned(&main("[main]\ngpgcheck=True\n"), &silent, &[], false).is_empty());
+        // Fedora 43: dnf.conf says nothing, the distribution's drop-in turns it on
+        let fedora = vec![("/usr/share/dnf5/libdnf.conf.d/20-fedora-defaults.conf".to_string(), "[main]\nbest=False\npkg_gpgcheck=True\nskip_if_unavailable=True\n".to_string()), ("/etc/dnf/dnf.conf".to_string(), "# see `man dnf.conf`\n\n[main]\n".to_string())];
+        assert!(dnf_unsigned(&fedora, &silent, &[], false).is_empty());
+        // `dnf config-manager setopt y.gpgcheck=0` writes an override
+        let over = vec![("/etc/dnf/repos.override.d/99-config_manager.repo".to_string(), "[y*]\ngpgcheck=0\n".to_string())];
+        assert_eq!(dnf_unsigned(&fedora, &silent, &over, true), vec!["/etc/dnf/repos.override.d/99-config_manager.repo [y]: gpgcheck=0"]);
+    }
+
+    /// The files dnf 5 and dnf 4 read, from the tree.
+    #[test]
+    fn dnf_files_by_version() {
+        use crate::security::{evaluate, Status};
+        let check = crate::security::catalog::all().into_iter().find(|c| c.id == "upd-pkg-signatures").unwrap();
+        let files = [("/etc/dnf/dnf.conf", "[main]\n"), ("/usr/share/dnf5/libdnf.conf.d/20-fedora-defaults.conf", "[main]\npkg_gpgcheck=True\n"), ("/etc/yum.repos.d/y.repo", "[y]\nbaseurl=x\n")];
+        let root = crate::sys::startup::testutil::tree("dnf-files", &files);
+        let run = |cmds: &[(&str, i32, &str)]| evaluate(&Ctx::fake(root.clone(), Family::Rhel, cmds), &check).status;
+        assert_eq!(run(&[("dnf5 --version", 0, "")]), Status::Pass);
+        assert_eq!(run(&[("dnf --version", 0, "")]), Status::Fail, "dnf 4 doesn't read dnf 5's drop-ins");
+        root.write_atomic("/etc/dnf/libdnf5.conf.d/20-fedora-defaults.conf", b"[main]\nbest=True\n", 0o644, None).unwrap();
+        assert_eq!(run(&[("dnf5 --version", 0, "")]), Status::Fail, "/etc's file hides the distribution's");
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// apt: options and both source formats.
@@ -1872,6 +1951,17 @@ mod tests {
         let v = apt_unsigned(dump, &src);
         assert_eq!(v.len(), 3, "{v:?}");
         assert!(apt_unsigned("Acquire::AllowInsecureRepositories \"false\";\n", &[]).is_empty());
+        let one = |f: &str, t: &str| apt_unsigned("", &[(f.to_string(), t.to_string())]).len();
+        for v in ["yes", "true", "1", "on", "with", "enable", "TRUE"] {
+            assert_eq!(one("a.list", &format!("deb [arch=amd64 Trusted={v} signed-by=/k] http://x/ s main # y\n")), 1, "{v}");
+            assert_eq!(one("a.sources", &format!("Types: deb\nTRUSTED:  {v}\n")), 1, "{v}");
+            assert_eq!(apt_unsigned(&format!("Acquire::AllowInsecureRepositories \"{v}\";\n"), &[]).len(), 1, "{v}");
+        }
+        assert_eq!(one("a.sources", "Types: deb\nAllow-Insecure:\n yes\nSuites: s\n"), 1);
+        for t in ["deb [trusted=no] http://x/ s main\n", "deb http://trusted=yes.example/ s main\n", "# deb [trusted=yes] http://x/ s main\n", "deb [arch=amd64] http://x/ s main # trusted=yes\n"] {
+            assert_eq!(one("a.list", t), 0, "{t}");
+        }
+        assert_eq!(one("a.sources", "Types: deb\nTrusted: no\nSuites: s\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n yes\n"), 0);
     }
 
     /// pacman: Arch's own default passes; Never and Optional fail; TrustAll warns.

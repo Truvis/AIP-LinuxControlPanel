@@ -324,7 +324,7 @@ impl View for Users {
             for a in accounts.iter().filter(|a| a.human || a.uid == 0) {
                 for name in ["authorized_keys", "authorized_keys2"] {
                     let path = format!("{}/.ssh/{name}", a.home.trim_end_matches('/'));
-                    match std::fs::read_to_string(&path) {
+                    match crate::util::read_text(&path) {
                         Ok(t) => ssh.push((a.name.clone(), path, Ok(t))),
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => ssh.push((a.name.clone(), path, Err("can't be read: root needed".to_string()))),
                         Err(_) => {}
@@ -473,7 +473,7 @@ impl View for Users {
                 let p = self.pair.clone().ok_or("the key pair is no longer selected")?;
                 let user = get(0).trim().to_string();
                 let (uid, gid, home) = sshkeys::owner(&user).ok_or_else(|| format!("no account named {user:?}"))?;
-                let existing = std::fs::read_to_string(sshkeys::path_for(&home)).ok();
+                let existing = crate::util::read_text(&sshkeys::path_for(&home)).ok();
                 sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), &p.public_line)
             }
             "pair-export" => {
@@ -496,7 +496,7 @@ impl View for Users {
                 use crate::sys::sshkeys;
                 let user = get(0).trim().to_string();
                 let (uid, gid, home) = sshkeys::owner(&user).ok_or_else(|| format!("no account named {user:?}"))?;
-                let existing = std::fs::read_to_string(sshkeys::path_for(&home)).ok();
+                let existing = crate::util::read_text(&sshkeys::path_for(&home)).ok();
                 sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), get(1).trim())
             }
             _ => return Ok(Act::None),
@@ -559,7 +559,7 @@ impl View for Users {
                 let Some(r) = self.table.selected() else { return Act::None };
                 let Some((path, fp)) = r.key.split_once('\t').filter(|(p, _)| *p != "err") else { return Act::None };
                 let user = r.cells[0].clone();
-                let text = match std::fs::read_to_string(path) {
+                let text = match crate::util::read_text(path) {
                     Ok(t) => t,
                     Err(e) => return Act::warn(format!("{path}: {e}")),
                 };
@@ -569,39 +569,45 @@ impl View for Users {
                 if !crate::util::which("fail2ban-client") {
                     return Act::info("fail2ban isn't installed: nothing bans addresses after failed logins here");
                 }
-                let mut lines = Vec::new();
-                for (jail, ips) in crate::sys::diag::bans() {
-                    lines.push(heading(&format!("{jail}: {} banned", ips.len())));
-                    lines.extend(ips.iter().map(|ip| ratatui::text::Line::from(format!("  {ip}"))));
-                }
-                if lines.is_empty() {
-                    lines.push(ratatui::text::Line::from("fail2ban answers no jails (is it running? systemctl status fail2ban)"));
-                }
-                Act::Detail("fail2ban bans".into(), lines)
+                // one command per jail, each a Python program
+                Act::read("Asking fail2ban for its bans", || {
+                    let mut lines = Vec::new();
+                    for (jail, ips) in crate::sys::diag::bans() {
+                        lines.push(heading(&format!("{jail}: {} banned", ips.len())));
+                        lines.extend(ips.iter().map(|ip| ratatui::text::Line::from(format!("  {ip}"))));
+                    }
+                    if lines.is_empty() {
+                        lines.push(ratatui::text::Line::from("fail2ban answers no jails (is it running? systemctl status fail2ban)"));
+                    }
+                    Ok(("fail2ban bans".into(), lines))
+                })
             }
             KeyCode::Char('u') if self.sub == FAILED => {
                 let Some(ip) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
-                let jails: Vec<String> = crate::sys::diag::bans().into_iter().filter(|(_, b)| b.contains(&ip)).map(|(j, _)| j).collect();
-                if jails.is_empty() {
-                    return Act::info(format!("{ip} isn't banned by fail2ban"));
+                Act::Prepare {
+                    title: format!("Looking for the jails that ban {ip}"),
+                    job: Box::new(move || {
+                        let jails: Vec<String> = crate::sys::diag::bans().into_iter().filter(|(_, b)| b.contains(&ip)).map(|(j, _)| j).collect();
+                        if jails.is_empty() {
+                            return Err(format!("{ip} isn't banned by fail2ban"));
+                        }
+                        let mut plan: Option<crate::engine::Plan> = None;
+                        for j in &jails {
+                            let p = crate::sys::diag::unban_plan(j, &ip)?;
+                            match &mut plan {
+                                Some(all) => all.steps.extend(p.steps),
+                                None => plan = Some(p),
+                            }
+                        }
+                        let mut p = plan.unwrap_or_default();
+                        p.title = format!("Unban {ip} ({})", jails.join(", "));
+                        Ok(p)
+                    }),
                 }
-                let mut plan: Option<crate::engine::Plan> = None;
-                for j in &jails {
-                    match crate::sys::diag::unban_plan(j, &ip) {
-                        Ok(p) => match &mut plan {
-                            Some(all) => all.steps.extend(p.steps),
-                            None => plan = Some(p),
-                        },
-                        Err(e) => return Act::warn(e),
-                    }
-                }
-                let mut p = plan.unwrap_or_default();
-                p.title = format!("Unban {ip} ({})", jails.join(", "));
-                Act::Confirm(p)
             }
             KeyCode::Enter if self.sub == LOGIN => {
                 let Some(p) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
-                match std::fs::read_to_string(&p) {
+                match crate::util::read_text(&p) {
                     Ok(t) => Act::Detail(p, crate::views::plain(&t.lines().map(crate::util::sanitize).collect::<Vec<_>>(), FG)),
                     Err(e) => Act::info(format!("{p}: {e} (e creates it)")),
                 }

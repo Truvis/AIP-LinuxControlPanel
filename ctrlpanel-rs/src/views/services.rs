@@ -296,17 +296,19 @@ impl View for Services {
             }
             KeyCode::Enter => {
                 let Some(u) = self.selected_unit() else { return Act::None };
-                let mut lines = vec![heading("State")];
-                lines.extend(crate::views::unit_state(&u));
-                if u.ends_with(".service") {
+                Act::read(format!("Reading {u}"), move || {
+                    let mut lines = vec![heading("State")];
+                    lines.extend(crate::views::unit_state(&u));
+                    if u.ends_with(".service") {
+                        lines.push(Line::from(""));
+                        lines.push(heading("Sandboxing (systemd-analyze security, worst items first)"));
+                        lines.extend(crate::views::plain(&systemd::exposure_detail(&u), YELLOW));
+                    }
                     lines.push(Line::from(""));
-                    lines.push(heading("Sandboxing (systemd-analyze security, worst items first)"));
-                    lines.extend(crate::views::plain(&systemd::exposure_detail(&u), YELLOW));
-                }
-                lines.push(Line::from(""));
-                lines.push(heading("Unit file and drop-ins"));
-                lines.extend(crate::views::plain(&systemd::cat(&u), FG));
-                Act::Detail(u, lines)
+                    lines.push(heading("Unit file and drop-ins"));
+                    lines.extend(crate::views::plain(&systemd::cat(&u), FG));
+                    Ok((u, lines))
+                })
             }
             _ => Act::None,
         }

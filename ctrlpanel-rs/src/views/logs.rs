@@ -542,9 +542,11 @@ impl View for Logs {
             if k.code == KeyCode::Enter
                 && let Some(pid) = self.table.selected().map(|r| r.key.clone()).filter(|p| p.chars().all(|c| c.is_ascii_digit()))
             {
-                let o = crate::util::run(&["coredumpctl", "info", "--no-pager", &pid]);
-                let lines: Vec<String> = o.out.lines().map(crate::util::sanitize).collect();
-                return Act::Detail(format!("Crash of process {pid}"), crate::views::plain(&lines, FG));
+                return Act::read(format!("Reading the crash of process {pid}"), move || {
+                    let o = crate::util::run(&["coredumpctl", "info", "--no-pager", &pid]);
+                    let lines: Vec<String> = o.out.lines().map(crate::util::sanitize).collect();
+                    Ok((format!("Crash of process {pid}"), crate::views::plain(&lines, FG)))
+                });
             }
             return Act::None;
         }

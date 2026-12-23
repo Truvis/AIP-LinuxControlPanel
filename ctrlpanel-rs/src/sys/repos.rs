@@ -105,7 +105,9 @@ pub fn parse_list(file: &str, text: &str) -> Vec<Repo> {
         let mut rest = l[kind.len()..].trim();
         let mut key = "any trusted key".to_string();
         if rest.starts_with('[') {
-            let end = rest.find(']').unwrap_or(rest.len() - 1);
+            // options that never close: a comment that only looks like an entry, or a line apt
+            // refuses
+            let Some(end) = rest.find(']') else { continue };
             for o in rest[1..end].split_whitespace() {
                 if let Some(v) = o.strip_prefix("signed-by=") {
                     key = v.to_string();
@@ -245,7 +247,8 @@ pub fn toggled(text: &str, r: &Repo, on: bool) -> Result<String, String> {
                 }
                 sec = id.to_string();
             }
-            if sec == r.at && t.starts_with("enabled") && t.contains('=') {
+            // the key itself: enabled_metadata=1 (Fedora's third-party files) is another setting
+            if sec == r.at && t.split_once('=').is_some_and(|(k, _)| k.trim() == "enabled") {
                 out.push_str(&format!("enabled={}\n", u8::from(on)));
                 done = true;
                 continue;
@@ -426,6 +429,10 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].key.as_str(), l[0].suites.as_str(), l[0].components.as_str(), l[0].enabled), ("/etc/apt/keyrings/docker.asc", "noble", "stable", true));
         assert!(!l[1].enabled);
+        // options that never close, some cut inside a character: no entry, and no panic
+        for l in ["deb [", "# deb [", "deb-src [arch=amd64 signed-by=…", "# deb [arch=é"] {
+            assert!(parse_list("/d.list", &format!("{l}\ndeb http://a/ noble main\n")).iter().map(|r| r.at.as_str()).eq(["1"]), "{l}");
+        }
         let d = parse_repo("/e.repo", "[epel]\nname=Extra Packages\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=epel-9\nenabled=0\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-9\n");
         assert_eq!((d[0].at.as_str(), d[0].enabled, d[0].key.as_str()), ("epel", false, "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-9"));
         let p = parse_pacman("[options]\nSigLevel = Required\n[core]\nInclude = /etc/pacman.d/mirrorlist\n");
@@ -451,6 +458,9 @@ mod tests {
         let rr = parse_repo("/r.repo", repo);
         assert_eq!(toggled(repo, &rr[0], false).unwrap(), "[a]\nname=A\nenabled=0\n[b]\nname=B\n");
         assert_eq!(toggled(repo, &rr[1], false).unwrap(), "[a]\nname=A\nenabled=1\n[b]\nname=B\nenabled=0\n");
+        // enabled_metadata (Fedora's third-party files) is another setting, and stays
+        let repo = "[steam]\nenabled = 0\nenabled_metadata=1\n";
+        assert_eq!(toggled(repo, &parse_repo("/r.repo", repo)[0], true).unwrap(), "[steam]\nenabled=1\nenabled_metadata=1\n");
     }
 
     /// IgnorePkg: a hold goes under pacman's commented template, a second one onto that line,

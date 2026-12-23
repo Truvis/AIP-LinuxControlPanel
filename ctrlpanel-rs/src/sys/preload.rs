@@ -467,28 +467,22 @@ pub fn settings(root: &Root, manager_env: Option<&str>) -> Vec<Hit> {
 /// LD_* by default (env_reset, and its built-in env_delete list); `env_keep` naming them
 /// keeps them, and `setenv` or a SETENV: tag let the caller set any variable (sudoers(5)).
 pub fn sudo(root: &Root) -> Vec<Hit> {
-    let mut files = vec!["/etc/sudoers".to_string()];
-    files.extend(root.list("/etc/sudoers.d").into_iter().filter(|n| !n.contains('.') && !n.ends_with('~')).map(|n| format!("/etc/sudoers.d/{n}")));
     let mut v = Vec::new();
-    for f in files {
-        let Some(text) = root.read_string(&f) else { continue };
-        for (i, l) in text.lines().enumerate() {
-            let t = l.trim();
-            // #include and #includedir are directives, not comments.
-            if t.is_empty() || (t.starts_with('#') && !t.starts_with("#include")) {
-                continue;
-            }
-            let place = format!("{f}:{}", i + 1);
-            // A Defaults line, global or with a qualifier (Defaults:user, Defaults>runas,
-            // Defaults!command, Defaults@host).
-            let defaults = t.starts_with("Defaults") && t[8..].starts_with([' ', '\t', ':', '>', '!', '@']);
-            if defaults && t.contains("env_keep") && t.contains("LD_") {
+    for l in crate::security::sudoers::Sudoers::of_root(root).unwrap_or_default().lines {
+        let (place, t) = (l.place(), l.text.as_str());
+        // Defaults lines count global or with a qualifier (Defaults:user, Defaults>runas,
+        // Defaults!command, Defaults@host).
+        match l.defaults() {
+            Some((_, o)) if o.iter().any(|o| crate::security::sudoers::keeps_loader(o).is_some()) => {
                 v.push(Hit::new(Level::Alert, "sudo", &place, t, "sudo keeps the caller's loader variables for the command it runs: anyone allowed to run any command through sudo can run their own code as the target user, usually root."));
-            } else if defaults && t.split([' ', '\t', ',']).any(|w| w == "setenv") {
+            }
+            Some((_, o)) if o.iter().any(|o| o == "setenv") => {
                 v.push(Hit::new(Level::Alert, "sudo", &place, t, "With setenv, sudo users may set any variable, LD_PRELOAD included, for the commands they run: that is code execution as the target user."));
-            } else if !defaults && t.contains("SETENV:") {
+            }
+            None if l.tag("SETENV") => {
                 v.push(Hit::new(Level::Review, "sudo", &place, t, "SETENV lets these users set any variable, LD_PRELOAD included, for these commands. Harmless when they may run any command anyway; a way to root when the rule allows only certain commands."));
             }
+            _ => {}
         }
     }
     v
