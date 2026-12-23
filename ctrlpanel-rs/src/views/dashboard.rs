@@ -265,7 +265,7 @@ impl Dashboard {
             raid: if std::fs::read_to_string("/proc/mdstat").is_ok_and(|m| m.lines().any(|l| l.starts_with("md"))) { crate::sys::mdraid::read(&crate::security::Ctx::system(fam)).arrays.into_iter().map(|a| (a.name.clone(), a.level.clone(), a.health(), a.trouble())).collect() } else { Vec::new() },
             heavy,
         });
-        if (self.needs.is_none() || self.secs.is_multiple_of(300)) && !self.needs_loader.busy() {
+        if (self.needs.is_none() || self.secs.is_multiple_of(300)) && !self.needs_loader.fresh() {
             self.needs_loader.start(move || crate::sys::power::needs(fam));
         }
     }

@@ -63,7 +63,7 @@ fn read(wake: Option<String>) -> Snapshot {
 impl DiskHealth {
     /// Read the drives again, in the background.
     pub fn activate(&mut self) {
-        if !self.loader.busy() && crate::util::is_root() && crate::util::which("smartctl") {
+        if !self.loader.fresh() && crate::util::is_root() && crate::util::which("smartctl") {
             self.loader.start(|| read(None));
         }
     }

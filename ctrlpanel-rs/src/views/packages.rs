@@ -686,7 +686,7 @@ impl View for Packages {
         }
         self.activate(sh);
         let f = sh.distro.family;
-        if !self.installed.busy() {
+        if !self.installed.fresh() {
             self.installed.start(move || packages::installed(f));
         }
     }

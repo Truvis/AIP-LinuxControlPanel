@@ -31,7 +31,7 @@ pub struct Certs {
 impl Certs {
     /// Look again, in the background.
     pub fn activate(&mut self, sh: &Shared) {
-        if self.loader.busy() {
+        if self.loader.fresh() {
             return;
         }
         let fam = sh.distro.family;

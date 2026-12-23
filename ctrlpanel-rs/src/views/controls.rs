@@ -318,7 +318,7 @@ impl ControlsView {
     /// Read the overview again, and the page shown.
     pub fn activate(&mut self) {
         let fam = self.family();
-        if !self.loader.busy() {
+        if !self.loader.fresh() {
             self.loader.start(move || controls::overview(&Ctx::system(fam)));
         }
         if self.page != Page::Overview {

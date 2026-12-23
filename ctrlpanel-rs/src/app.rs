@@ -354,15 +354,23 @@ impl Act {
     }
 }
 
+thread_local! {
+    /// How many changes to the system have finished. A [`Loader`] notes it when it starts: what it
+    /// read before a change may already be wrong.
+    static CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Runs a closure on a thread; poll() hands over the result once.
 pub struct Loader<T> {
     /// The channel the result arrives on; None when idle or once the result was taken.
     rx: Option<Receiver<T>>,
+    /// CHANGES when it started.
+    since: u64,
 }
 
 impl<T> Default for Loader<T> {
     fn default() -> Self {
-        Loader { rx: None }
+        Loader { rx: None, since: 0 }
     }
 }
 
@@ -375,11 +383,19 @@ impl<T: Send + 'static> Loader<T> {
             let _ = tx.send(f());
         });
         self.rx = Some(rx);
+        self.since = CHANGES.get();
     }
 
     /// Whether a result is still to come.
     pub fn busy(&self) -> bool {
         self.rx.is_some()
+    }
+
+    /// Whether a result is still to come that was asked for after the last change. The question
+    /// before loading again: one from before it (an audit still running when a fix was applied)
+    /// would show the old state as the new one, so that run is dropped and another started.
+    pub fn fresh(&self) -> bool {
+        self.busy() && self.since == CHANGES.get()
     }
 
     /// The result, the first time it is there. None while the closure runs, and for good after
@@ -398,6 +414,11 @@ impl<T: Send + 'static> Loader<T> {
             }
         }
     }
+}
+
+/// A change to the system finished: what is being read now doesn't count as [`Loader::fresh`].
+pub(crate) fn note_change() {
+    CHANGES.set(CHANGES.get() + 1);
 }
 
 /// A section of the panel. The shell calls `activate` on the first visit (and on R), `poll`
@@ -1674,6 +1695,7 @@ impl App {
     /// now; every other view reloads the next time it is shown, because the change can show there
     /// too: the firewall fix on Network's Firewall tab, a fix that disables a unit in Services.
     fn changed(&mut self) {
+        note_change();
         self.views[self.origin].applied(&self.sh);
         for (i, seen) in self.activated.iter_mut().enumerate() {
             if i != self.origin {
@@ -4876,6 +4898,26 @@ mod tests {
         // bad values keep the defaults
         assert_eq!(Config::parse("theme=Plaid\nmotion=maybe\nstart=Nowhere"), Config::default());
         assert_eq!(Config::default().start_index(), 0);
+    }
+
+    /// A read started before a change doesn't stand in for the one after it: the view asks again,
+    /// and only the new answer arrives.
+    #[test]
+    fn a_change_makes_a_running_read_stale() {
+        let mut l: Loader<&str> = Loader::default();
+        assert!(!l.fresh());
+        l.start(|| {
+            thread::sleep(Duration::from_millis(300));
+            "before"
+        });
+        assert!(l.busy() && l.fresh());
+        note_change();
+        assert!(l.busy() && !l.fresh());
+        l.start(|| "after");
+        assert!(l.fresh());
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(l.poll(), Some("after"));
+        assert_eq!(l.poll(), None);
     }
 
     #[test]

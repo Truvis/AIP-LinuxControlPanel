@@ -94,7 +94,7 @@ impl View for Cleanup {
     fn activate(&mut self, sh: &Shared) {
         let f = sh.distro.family;
         self.family = Some(f);
-        if !self.loader.busy() {
+        if !self.loader.fresh() {
             self.est.clear();
             self.loader.start(move || TASKS.iter().map(|t| cleanup::estimate(t, f)).collect());
         }

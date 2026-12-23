@@ -392,7 +392,7 @@ impl Network {
 
     /// Work out interface ownership in the background, unless that's already running.
     fn discover(&mut self, sh: &Shared) {
-        if self.disc.busy() {
+        if self.disc.fresh() {
             return;
         }
         let fam = sh.distro.family;

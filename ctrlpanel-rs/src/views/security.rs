@@ -277,7 +277,7 @@ impl View for Security {
     /// Run the audit in the background, and load the change history.
     fn activate(&mut self, sh: &Shared) {
         let fam = self.family;
-        if !self.loader.busy() {
+        if !self.loader.fresh() {
             self.loader.start(move || {
                 let ctx = Ctx::system(fam);
                 security::audit(&ctx, &catalog::all())

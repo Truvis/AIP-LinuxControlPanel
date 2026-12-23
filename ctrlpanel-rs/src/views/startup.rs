@@ -405,7 +405,7 @@ impl View for Startup {
     fn activate(&mut self, sh: &Shared) {
         let fam = sh.distro.family;
         self.family = Some(fam);
-        if self.loader.busy() {
+        if self.loader.fresh() {
             return;
         }
         self.loader.start(move || {

@@ -141,11 +141,11 @@ impl MacView {
 
     /// Read again: the mode and booleans or profiles, and the page shown.
     pub fn activate(&mut self) {
-        if !self.loader.busy() {
+        if !self.loader.fresh() {
             self.loader.start(mac::read);
         }
         if let Some(m) = self.mac.clone()
-            && !self.summary_loader.busy()
+            && !self.summary_loader.fresh()
         {
             self.summary_loader.start(move || macsum::read(&m));
         }

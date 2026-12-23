@@ -186,7 +186,7 @@ impl Troubleshoot {
 
     /// Run the checks again.
     fn run(&mut self, sh: &Shared) {
-        if !self.loader.busy() {
+        if !self.loader.fresh() {
             let family = sh.distro.family;
             self.loader.start(move || troubleshoot::run(&Ctx::system(family), SAMPLE));
         }
@@ -194,7 +194,7 @@ impl Troubleshoot {
 
     /// Read sysstat's state and the day asked for.
     fn load_history(&mut self, sh: &Shared) {
-        if self.hist_loader.busy() {
+        if self.hist_loader.fresh() {
             return;
         }
         let family = sh.distro.family;
