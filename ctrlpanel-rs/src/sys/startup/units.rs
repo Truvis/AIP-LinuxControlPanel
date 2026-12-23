@@ -177,6 +177,39 @@ pub fn expected_links(unit: &str, keys: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+/// Every link `systemctl enable UNIT` makes, with the unit it is for: UNIT's own (WantedBy= and the
+/// like, and Alias=), then those of the units its Also= names, and theirs. None when a name in it
+/// holds a specifier (%i), which only systemd can fill in.
+fn enable_links(root: &Root, unit: &str) -> Option<Vec<(String, String)>> {
+    let mut units = vec![unit.to_string()];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(u) = units.get(i).cloned() {
+        i += 1;
+        let keys = fragment(root, &u).and_then(|f| root.read_string(&f)).map(|t| install_keys(&t)).unwrap_or_default();
+        if keys.iter().any(|(_, v)| v.contains('%')) {
+            return None;
+        }
+        out.extend(expected_links(&u, &keys).into_iter().map(|l| (u.clone(), l)));
+        out.extend(keys.iter().filter(|(k, v)| k == "Alias" && valid_unit(v)).map(|(_, v)| (u.clone(), format!("/etc/systemd/system/{v}"))));
+        for (_, v) in keys.iter().filter(|(k, v)| k == "Also" && valid_unit(v)) {
+            if !units.contains(v) {
+                units.push(v.clone());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The file of a unit that is linked into /etc/systemd/system from outside systemd's directories
+/// (`systemctl link`, or `systemctl enable /PATH`). None for any other unit: one with its file in
+/// one of those directories is still there when the links to it are gone.
+fn linked_from(root: &Root, unit: &str) -> Option<String> {
+    let p = format!("/etc/systemd/system/{unit}");
+    let real = resolve(root, &p);
+    (is_symlink(root, &p) && real != "/dev/null" && !UNIT_DIRS.iter().any(|d| real.starts_with(&format!("{d}/")))).then_some(real)
+}
+
 /// Fill in links, by-hand wiring, drop-ins and SysV origin from the file system.
 pub fn annotate(root: &Root, u: &mut UnitFile, links: &[(String, String)]) {
     // the boot links that name this unit
@@ -540,6 +573,13 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
         return Err(format!("refusing: {n} is a core system unit; without it logging, logins or devices stop working"));
     }
     let run2 = |a: &[&str], b: &[&str]| Step::run_undo(a, b);
+    // `systemctl enable` and `disable` aren't each other's opposite where the unit's file is linked
+    // in from elsewhere (disable takes that link away as well), or where they also change the units
+    // its Also= names (they may have been on, or off, on their own): the links are undone then
+    let linked = linked_from(root, n);
+    let wiring = if u.sysv { Vec::new() } else { enable_links(root, n).unwrap_or_default() };
+    let also = |there: bool| wiring.iter().any(|(x, l)| x != n && root.exists(l) == there);
+    let mut exact = false;
     let mut plan = match action {
         UnitAction::Enable | UnitAction::EnableNow => {
             if u.masked() {
@@ -597,7 +637,14 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
             // Enable last: rollback then disables first, so an [Install] RequiredBy= link (ssh.socket
             // has one for ssh.service) can't pull the socket back in when the service restarts.
             if !u.at_boot() {
-                p.steps.push(run2(&["systemctl", "enable", n], &["systemctl", "disable", n]));
+                let mut undo: Vec<&str> = vec!["systemctl", "disable", n];
+                let new: Vec<&str> = wiring.iter().map(|(_, l)| l.as_str()).filter(|l| !root.exists(l)).collect();
+                if (linked.is_some() || also(true)) && !new.is_empty() {
+                    undo = [&["rm", "-f", "--"], new.as_slice()].concat();
+                    p.after.push(vec!["systemctl".into(), "daemon-reload".into()]);
+                    exact = true;
+                }
+                p.steps.push(run2(&["systemctl", "enable", n], &undo));
             }
             if !now {
                 p.notes.push("takes effect at the next boot; it isn't started now".into());
@@ -632,7 +679,27 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
                 p.steps.push(revert_guard(&t, &back, &u.triggers_active));
                 p.keep = Some(Keep { secs: 180, unit: format!("{t}.timer") });
             }
-            if u.at_boot() && u.by_hand && !u.links.is_empty() {
+            let mut links = u.links.clone();
+            links.extend(wiring.iter().map(|(_, l)| l).filter(|l| !u.links.contains(l) && is_symlink(root, l)).cloned());
+            if u.at_boot() && (linked.is_some() || !u.by_hand && also(false)) && !links.is_empty() {
+                for path in links {
+                    p.steps.push(Step::Unlink { path });
+                }
+                p.after.push(vec!["systemctl".into(), "daemon-reload".into()]);
+                exact = true;
+                let mut with: Vec<&str> = Vec::new();
+                for (x, l) in &wiring {
+                    if x != n && root.exists(l) && !with.contains(&x.as_str()) {
+                        with.push(x);
+                    }
+                }
+                if !with.is_empty() {
+                    p.notes.push(format!("{n} is enabled and disabled together with others (Also= in its [Install] section): {} no longer start at boot either", with.join(", ")));
+                }
+                if let Some(file) = &linked {
+                    p.notes.push(format!("{n} is linked in from {file}: systemctl disable would remove the unit itself, so only the links that start it are removed"));
+                }
+            } else if u.at_boot() && u.by_hand && !u.links.is_empty() {
                 // `systemctl enable` can't recreate links its [Install] section doesn't name, so
                 // remove (and on rollback restore) exactly the links that exist.
                 for l in &u.links {
@@ -691,7 +758,7 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
     if blocks && let Some((_, r)) = boot_risk(n) {
         plan.notes.insert(0, r.into());
     }
-    if matches!(action, UnitAction::Enable | UnitAction::Disable) && !u.by_hand {
+    if matches!(action, UnitAction::Enable | UnitAction::Disable) && !u.by_hand && !exact {
         plan.notes.push("rollback runs the opposite systemctl command, which recreates links from the unit's [Install] section".into());
     }
     if u.sysv && matches!(action, UnitAction::Enable | UnitAction::Disable | UnitAction::EnableNow | UnitAction::DisableNow) {
@@ -833,6 +900,77 @@ mod tests {
         let p = unit_plan(&root, &hand, UnitAction::Disable).unwrap();
         assert_eq!(p.steps, vec![Step::Unlink { path: "/etc/systemd/system/multi-user.target.wants/hand.service".into() }]);
         assert_eq!(p.after, vec![vec!["systemctl".to_string(), "daemon-reload".to_string()]]);
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A unit whose file is elsewhere (`systemctl enable /opt/app/app.service` links it into /etc):
+    /// `systemctl disable` takes that link away too, and with it the unit, so nothing could enable it
+    /// again. Only the links that start it go, its Alias= among them, and a rollback of enabling it
+    /// removes only what enabling made.
+    #[test]
+    fn a_linked_unit_keeps_its_link() {
+        let root = tree("linked", &[("/opt/app/app.service", "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\nAlias=application.service\n"), ("/usr/lib/systemd/system/own.service", "[Install]\nWantedBy=multi-user.target\n")]);
+        let (unit, wants, alias) = ("/etc/systemd/system/app.service", "/etc/systemd/system/multi-user.target.wants/app.service", "/etc/systemd/system/application.service");
+        for l in [unit, wants, alias] {
+            root.symlink(l, "/opt/app/app.service").unwrap();
+        }
+        let on = |state: &str| {
+            let mut u = uf("app.service", state, "inactive");
+            annotate(&root, &mut u, &boot_links(&root));
+            u
+        };
+        let p = unit_plan(&root, &on("enabled"), UnitAction::Disable).unwrap();
+        assert_eq!(p.steps, [Step::Unlink { path: wants.into() }, Step::Unlink { path: alias.into() }]);
+        assert_eq!(p.after, [["systemctl", "daemon-reload"]]);
+        assert!(p.notes.iter().any(|n| n.contains("/opt/app/app.service")) && !p.notes.iter().any(|n| n.contains("opposite systemctl command")), "{:?}", p.notes);
+        for l in [wants, alias] {
+            root.remove(l).unwrap();
+        }
+        let p = unit_plan(&root, &on("linked"), UnitAction::Enable).unwrap();
+        assert_eq!(p.steps, [Step::run_undo(&["systemctl", "enable", "app.service"], &["rm", "-f", "--", wants, alias])]);
+        assert_eq!(p.after, [["systemctl", "daemon-reload"]]);
+        // a unit of the distribution's: systemctl both ways, as before
+        root.symlink("/etc/systemd/system/multi-user.target.wants/own.service", "/usr/lib/systemd/system/own.service").unwrap();
+        let mut own = uf("own.service", "enabled", "inactive");
+        annotate(&root, &mut own, &boot_links(&root));
+        assert_eq!(unit_plan(&root, &own, UnitAction::Disable).unwrap().steps, [Step::run_undo(&["systemctl", "disable", "own.service"], &["systemctl", "enable", "own.service"])]);
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Also= (systemd.unit(5)): enabling or disabling one unit does the same to others. Where those
+    /// weren't all as it leaves them, the opposite command changes more than it should: libvirtd's
+    /// sockets were on before libvirtd.service was enabled, and off after its rollback.
+    #[test]
+    fn units_named_in_also_are_left_as_they_were() {
+        let root = tree("also", &[
+            ("/usr/lib/systemd/system/pr.service", "[Install]\nWantedBy=multi-user.target\nAlso=pr.socket pr.path\n"),
+            ("/usr/lib/systemd/system/pr.socket", "[Install]\nWantedBy=sockets.target\nAlso=pr.service pr-admin.socket\n"),
+            ("/usr/lib/systemd/system/pr-admin.socket", "[Install]\nWantedBy=sockets.target\n"),
+            ("/usr/lib/systemd/system/pr.path", "[Install]\nWantedBy=multi-user.target\n"),
+        ]);
+        let link = |t: &str, u: &str| format!("/etc/systemd/system/{t}.target.wants/{u}");
+        let (svc, sock, admin, path) = (link("multi-user", "pr.service"), link("sockets", "pr.socket"), link("sockets", "pr-admin.socket"), link("multi-user", "pr.path"));
+        let make = |l: &str| root.symlink(l, &format!("/usr/lib/systemd/system/{}", l.rsplit('/').next().unwrap())).unwrap();
+        let on = |state: &str| {
+            let mut u = uf("pr.service", state, "inactive");
+            annotate(&root, &mut u, &boot_links(&root));
+            u
+        };
+        let systemctl = |a: &str, b: &str| Step::run_undo(&["systemctl", a, "pr.service"], &["systemctl", b, "pr.service"]);
+        // nothing on: the opposite command is exact
+        assert_eq!(unit_plan(&root, &on("disabled"), UnitAction::Enable).unwrap().steps, [systemctl("enable", "disable")]);
+        make(&sock);
+        let p = unit_plan(&root, &on("disabled"), UnitAction::Enable).unwrap();
+        assert_eq!(p.steps, [Step::run_undo(&["systemctl", "enable", "pr.service"], &["rm", "-f", "--", &svc, &path, &admin])]);
+        // the service on, with one socket off: off again after a rollback
+        make(&svc);
+        make(&path);
+        let p = unit_plan(&root, &on("enabled"), UnitAction::Disable).unwrap();
+        assert_eq!(p.steps, [svc.clone(), sock.clone(), path.clone()].map(|path| Step::Unlink { path }));
+        assert!(p.notes.iter().any(|n| n.contains("pr.socket, pr.path") && n.contains("Also=")), "{:?}", p.notes);
+        // all of them on
+        make(&admin);
+        assert_eq!(unit_plan(&root, &on("enabled"), UnitAction::Disable).unwrap().steps, [systemctl("disable", "enable")]);
         let _ = fs::remove_dir_all(&root.0);
     }
 
