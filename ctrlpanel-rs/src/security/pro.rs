@@ -12,7 +12,8 @@
 //! The control numbers each check follows are in its catalog entry (catalog.rs). Each fix keeps
 //! the same shape as the rest: a plan of reversible steps, previewed before it runs.
 
-use super::checks::{mount_opts, sudo_defaults, sudo_fix, sudoers_includes_dir};
+use super::checks::{mount_opts, sudo_defaults, sudo_fix};
+use super::sudoers::{exempts, Sudoers};
 use super::{group_name, is_enabled, unit_states, Check, Ctx, Finding, Status};
 use crate::distro::Family;
 use crate::engine::{owned, Plan, Step};
@@ -85,11 +86,12 @@ pub struct PamLine {
     pub args: Vec<String>,
 }
 
-/// The lines of a PAM configuration file (pam.conf(5)): comments skipped, `[...]` controls kept
-/// whole even when they hold spaces.
+/// The lines of a PAM configuration file (pam.conf(5)): comments skipped, continued lines
+/// joined, `[...]` controls kept whole even when they hold spaces; types and controls in lower
+/// case, as libpam compares them ignoring case.
 pub fn pam_lines(text: &str) -> Vec<PamLine> {
     let mut out = Vec::new();
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    for l in super::persist::pam_text(text) {
         let mut words: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut depth = 0;
@@ -118,8 +120,8 @@ pub fn pam_lines(text: &str) -> Vec<PamLine> {
             continue;
         }
         out.push(PamLine {
-            typ: words[0].trim_start_matches('-').to_string(),
-            control: words[1].clone(),
+            typ: words[0].trim_start_matches('-').to_ascii_lowercase(),
+            control: words[1].to_ascii_lowercase(),
             module: words[2].rsplit('/').next().unwrap_or("").to_string(),
             args: words[3..].to_vec(),
         });
@@ -469,7 +471,9 @@ pub fn auditd_conf_detect(ctx: &Ctx, _: &Check) -> Finding {
     if ctx.in_container {
         return Finding::na("the kernel audit system belongs to the container host");
     }
-    let Some(text) = ctx.file(AUDITD_CONF) else { return Finding::na("auditd is not installed (see log-auditd)") };
+    let Some(text) = ctx.file(AUDITD_CONF) else {
+        return if ctx.blocked([AUDITD_CONF]).is_empty() { Finding::na("auditd is not installed (see log-auditd)") } else { Finding::error("can't read auditd.conf (needs root)") };
+    };
     let v = conf_values(&text);
     let val = |k: &str| get(&v, k).unwrap_or("").to_ascii_lowercase();
     let mut problems = Vec::new();
@@ -800,40 +804,27 @@ pub fn ssh_banner_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String>
 
 // ------------------------------------------------------------------------------- sudo and su
 
-/// The sudoers files sudo reads: /etc/sudoers and, when it includes the directory, the files
-/// there without a dot or trailing ~ in their name (sudoers(5)).
-fn sudoers_files(ctx: &Ctx) -> Vec<String> {
-    let Some(main) = ctx.file("/etc/sudoers") else { return vec![] };
-    let mut v = vec!["/etc/sudoers".to_string()];
-    if sudoers_includes_dir(&main) {
-        v.extend(ctx.list("/etc/sudoers.d").into_iter().filter(|n| !n.contains('.') && !n.ends_with('~')).map(|n| format!("/etc/sudoers.d/{n}")));
-    }
-    v
-}
-
-/// No rule lets a user run sudo without a password: no NOPASSWD tag and no !authenticate.
-/// Report only: automation accounts depend on these, so the person decides.
+/// No rule lets a user run sudo without a password: no NOPASSWD tag, no !authenticate, no group
+/// exempted (exempt_group), in any file sudo reads. Report only: automation accounts depend on
+/// these, so the person decides.
 pub fn sudo_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.exists("/etc/sudoers") {
         return Finding::na("sudo is not installed");
     }
-    if ctx.file("/etc/sudoers").is_none() {
-        return Finding::error("can't read /etc/sudoers (needs root)");
-    }
+    let Some(s) = Sudoers::of(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
     let mut hits = Vec::new();
-    for f in sudoers_files(ctx) {
-        for (i, l) in ctx.file(&f).unwrap_or_default().lines().enumerate() {
-            let t = l.trim();
-            // `#include` is a directive, any other # starts a comment
-            if t.starts_with('#') {
-                continue;
-            }
-            if t.contains("NOPASSWD") || t.replace(' ', "").contains("!authenticate") {
-                hits.push(format!("{f}:{}: {t}", i + 1));
-            }
+    for l in &s.lines {
+        let skips = match l.defaults() {
+            Some((_, o)) => o.iter().any(|o| o == "!authenticate" || exempts(o).is_some()),
+            None => l.tag("NOPASSWD"),
+        };
+        if skips {
+            hits.push(format!("{}: {}", l.place(), l.text));
         }
     }
-    if hits.is_empty() {
+    if hits.is_empty() && !s.unread.is_empty() {
+        Finding::error(format!("sudoers includes {}, which can't be read: what it grants isn't known", s.unread.join(", ")))
+    } else if hits.is_empty() {
         Finding::pass("every sudo rule asks for a password")
     } else {
         Finding::fail(format!("{} sudo rule{} run without a password: whoever gets that account's session is root", hits.len(), if hits.len() == 1 { "" } else { "s" })).items(hits)

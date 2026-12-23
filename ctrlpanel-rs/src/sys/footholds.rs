@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::security::Ctx;
 use crate::sys::preload::{raw, Hit, Level};
+use crate::sys::rootscan::unchecked;
 
 /// A file read with a direct system call, as text.
 fn read(ctx: &Ctx, path: &str) -> Option<String> {
@@ -81,7 +82,7 @@ pub fn netns_sockets(ctx: &Ctx) -> (Vec<Hit>, String) {
         return (Vec::new(), "no network namespace besides the scan's own".into());
     }
     if !ctx.have("nsenter") || !ctx.have("ss") {
-        return (Vec::new(), format!("{} other network namespaces; nsenter or ss isn't installed: not compared", spaces.len()));
+        return unchecked(format!("{} other network namespaces; nsenter or ss isn't installed", spaces.len()));
     }
     let mut hits = Vec::new();
     let mut looked = 0;
@@ -103,6 +104,9 @@ pub fn netns_sockets(ctx: &Ctx) -> (Vec<Hit>, String) {
         for (proto, port) in a.into_iter().filter(|x| b.contains(x)) {
             hits.push(Hit::new(Level::Alert, "hidden socket", format!("{proto} port {port}"), format!("in the network namespace of PID {pid} {who} ({ns}): netlink reports it, that namespace's /proc/net doesn't"), "A hook on the /proc/net seq_show functions hides it from netstat and /proc inside the namespace (ATT&CK T1014). nsenter -t PID -n ss -tuanp names the program."));
         }
+    }
+    if looked == 0 {
+        return unchecked(format!("{} other network namespaces, and none could be entered", spaces.len()));
     }
     let more = if spaces.len() > MAX_NETNS { format!(" (the first {MAX_NETNS} of {})", spaces.len()) } else { String::new() };
     (hits, format!("{looked} other network namespaces compared{more}: /proc/PID/net vs ss inside each, twice"))
@@ -151,11 +155,11 @@ pub fn parse_nft_hooks(text: &str) -> Vec<NfHook> {
 /// from the list and still sees every packet at that hook.
 pub fn nft_hooks(ctx: &Ctx) -> (Vec<Hit>, String) {
     if !ctx.have("nft") {
-        return (Vec::new(), "nft isn't installed: hooks not listed".into());
+        return unchecked("nft isn't installed");
     }
     let o = ctx.cmd(&["nft", "list", "hooks"]);
     if !o.ok() {
-        return (Vec::new(), format!("nft list hooks failed (nftables 1.0.1 or later and root needed): {}", o.err.lines().next().unwrap_or("").trim()));
+        return unchecked(format!("nft list hooks failed (nftables 1.0.1 or later and root needed): {}", o.err.lines().next().unwrap_or("").trim()));
     }
     let hooks = parse_nft_hooks(&o.out);
     let listed: BTreeSet<String> = read(ctx, "/proc/modules").unwrap_or_default().lines().filter_map(|l| l.split_whitespace().next().map(str::to_string)).collect();

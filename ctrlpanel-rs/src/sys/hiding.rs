@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::security::Ctx;
 use crate::sys::preload::{raw, Hit, Level};
+use crate::sys::rootscan::{tracefs, unchecked};
 
 /// A file read with a direct system call, as text.
 fn read(ctx: &Ctx, path: &str) -> Option<String> {
@@ -161,6 +162,9 @@ fn telling(msg: &str) -> bool {
 /// dmesg starts, the records stay in the ring buffer until it wraps. Cleared records that say
 /// a module tainted the kernel make it an alert.
 pub fn log_cleared(log: &KernelLog) -> (Vec<Hit>, String) {
+    if log.records.is_empty() {
+        return unchecked("the kernel log can't be read");
+    }
     let Some(from) = log.dmesg_from else {
         return (Vec::new(), format!("{} records from {}; not cleared since the oldest", log.records.len(), log.source));
     };
@@ -285,8 +289,9 @@ pub fn ebpf_helpers(ctx: &Ctx) -> (Vec<Hit>, String) {
     }
     let ids = match bpf::ids(bpf::PROG_GET_NEXT_ID) {
         Ok(v) => v,
-        Err(e) if e == libc::EPERM as i64 => return (Vec::new(), "needs root".into()),
-        Err(e) => return (Vec::new(), format!("the bpf system call failed (errno {e})")),
+        Err(e) if e == libc::EPERM as i64 => return unchecked("listing eBPF programs needs root"),
+        Err(e) if e == libc::ENOSYS as i64 => return (Vec::new(), "this kernel has no bpf system call".into()),
+        Err(e) => return unchecked(format!("the bpf system call failed (errno {e})")),
     };
     if ids.is_empty() {
         return (Vec::new(), "no eBPF programs".into());
@@ -295,7 +300,7 @@ pub fn ebpf_helpers(ctx: &Ctx) -> (Vec<Hit>, String) {
     want.push("__bpf_call_base");
     let syms = kallsyms_addrs(&read(ctx, "/proc/kallsyms").unwrap_or_default(), &want);
     let Some(&base) = syms.get("__bpf_call_base") else {
-        return (Vec::new(), format!("{} programs; /proc/kallsyms gives no addresses (kptr_restrict): their helpers can't be named", ids.len()));
+        return unchecked(format!("{} programs; /proc/kallsyms gives no addresses (kptr_restrict): their helpers can't be named", ids.len()));
     };
     let by_addr: BTreeMap<u64, usize> = RISKY_HELPERS.iter().enumerate().filter_map(|(i, h)| syms.get(h.0).map(|a| (*a, i))).collect();
     let held = crate::sys::rootscan::held_progs(ctx);
@@ -359,7 +364,11 @@ const LOOKUP: [&str; 2] = ["kallsyms_lookup_name", "kallsyms_on_each_symbol"];
 pub fn kprobes(ctx: &Ctx) -> (Vec<Hit>, String) {
     let list = "/sys/kernel/debug/kprobes/list";
     let Some(text) = read(ctx, list) else {
-        return (Vec::new(), "debugfs isn't mounted at /sys/kernel/debug (or not readable): kprobes not listed".into());
+        // debugfs with other entries and no kprobes/: a kernel built without them
+        if !ctx.list("/sys/kernel/debug").is_empty() && !ctx.exists("/sys/kernel/debug/kprobes") {
+            return (Vec::new(), "this kernel has no kprobes".into());
+        }
+        return unchecked("debugfs isn't mounted at /sys/kernel/debug (or not readable)");
     };
     let probes = parse_kprobes(&text);
     let mut hits = Vec::new();
@@ -396,9 +405,11 @@ fn listed_modules(ctx: &Ctx) -> BTreeSet<String> {
 /// Modules whose functions ftrace still knows and /proc/modules doesn't list: list_del on the
 /// module list (Diamorphine, Reptile) leaves ftrace's records of the module's code.
 pub fn hidden_modules(ctx: &Ctx) -> (Vec<Hit>, String) {
-    let base = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"].into_iter().find(|b| ctx.root.p(&format!("{b}/available_filter_functions")).exists());
-    let Some(base) = base else { return (Vec::new(), "tracefs isn't mounted (or not readable): not checked".into()) };
-    let Some(text) = read(ctx, &format!("{base}/available_filter_functions")) else { return (Vec::new(), "available_filter_functions isn't readable (needs root)".into()) };
+    let (base, text) = match tracefs(ctx, "available_filter_functions") {
+        Ok(t) => t,
+        Err(Some(why)) => return unchecked(why),
+        Err(None) => return (Vec::new(), "this kernel has no function tracing".into()),
+    };
     let traced = ftrace_modules(&text);
     let listed = listed_modules(ctx);
     let mut cand: Vec<String> = traced.iter().filter(|m| !listed.contains(*m)).cloned().collect();

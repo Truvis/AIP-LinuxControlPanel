@@ -65,6 +65,27 @@ impl Report {
     }
 }
 
+/// How the summary of a check that couldn't look starts (no ss, no tracefs, not root): it found
+/// nothing because it saw nothing, so the audit reports it as unknown, never as a pass.
+pub const UNCHECKED: &str = "not checked: ";
+
+/// Nothing found, and why nothing was looked at.
+pub(crate) fn unchecked(why: impl std::fmt::Display) -> (Vec<Hit>, String) {
+    (Vec::new(), format!("{UNCHECKED}{why}"))
+}
+
+/// Where tracefs has `file`: its own mount or the one in debugfs. Err: why it can't be read, or
+/// None when tracefs is there without the file, which a kernel built without function tracing
+/// doesn't have (and then nothing can hook through it).
+pub(crate) fn tracefs(ctx: &Ctx, file: &str) -> Result<(&'static str, String), Option<String>> {
+    let bases = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"];
+    let Some(b) = bases.into_iter().find(|b| ctx.root.p(&format!("{b}/{file}")).exists()) else {
+        let mounted = bases.iter().any(|b| ctx.root.p(&format!("{b}/current_tracer")).exists());
+        return Err((!mounted).then(|| "tracefs isn't mounted at /sys/kernel/tracing".into()));
+    };
+    read(ctx, &format!("{b}/{file}")).map(|t| (b, t)).ok_or_else(|| Some(format!("{b}/{file} can't be read")))
+}
+
 /// A file read with a direct system call (a preloaded library can't filter it), as text.
 fn read(ctx: &Ctx, path: &str) -> Option<String> {
     raw::read_file(&ctx.root.p(path)).map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -137,11 +158,11 @@ fn answers(pid: u32) -> (bool, bool) {
 /// disagree on, which only a hooked call explains. About a second on a server.
 pub fn hidden_processes(ctx: &Ctx) -> (Vec<Hit>, String) {
     if !ctx.root.is_real() {
-        return (Vec::new(), "not the running system".into());
+        return unchecked("not the running system");
     }
     let max: u32 = read(ctx, "/proc/sys/kernel/pid_max").and_then(|s| s.trim().parse().ok()).unwrap_or(32768).min(4_194_304);
     let list = || raw::list_dir(&ctx.root.p("/proc")).map(numbers);
-    let Some(listed) = list() else { return (Vec::new(), "/proc couldn't be listed".into()) };
+    let Some(listed) = list() else { return unchecked("/proc couldn't be listed") };
     let (mut answered, mut disagree) = (BTreeSet::new(), Vec::new());
     for pid in 1..=max {
         let (k, g) = answers(pid);
@@ -189,7 +210,7 @@ pub fn proc_mounts(mountinfo: &str) -> Vec<String> {
 /// A mount over /proc/PID hides that process from ps and top: they find an empty or other
 /// directory there.
 pub fn proc_mount_hits(ctx: &Ctx) -> (Vec<Hit>, String) {
-    let Some(mi) = read(ctx, "/proc/self/mountinfo") else { return (Vec::new(), "mountinfo couldn't be read".into()) };
+    let Some(mi) = read(ctx, "/proc/self/mountinfo") else { return unchecked("mountinfo couldn't be read") };
     let hits = proc_mounts(&mi)
         .into_iter()
         .map(|m| Hit::new(Level::Alert, "proc mount", &m, "something is mounted over this process's /proc directory", format!("Tools that read {m} see what was mounted there, not the process: a known way to hide one (ATT&CK T1564.013). `umount {m}` shows it again.")))
@@ -242,7 +263,7 @@ fn proc_all_ports(ctx: &Ctx) -> Option<BTreeSet<(&'static str, u16)>> {
 /// went between the reads isn't counted.
 pub fn hidden_sockets(ctx: &Ctx) -> (Vec<Hit>, String) {
     if !ctx.have("ss") {
-        return (Vec::new(), "ss isn't installed (iproute2)".into());
+        return unchecked("ss isn't installed (iproute2)");
     }
     let round = || -> Option<Vec<(&'static str, u16)>> {
         let proc = proc_all_ports(ctx)?;
@@ -250,7 +271,7 @@ pub fn hidden_sockets(ctx: &Ctx) -> (Vec<Hit>, String) {
         let ss = ss_ports(&o.out);
         Some(ss.difference(&proc).copied().collect())
     };
-    let (Some(a), Some(b)) = (round(), round()) else { return (Vec::new(), "/proc/net couldn't be read".into()) };
+    let (Some(a), Some(b)) = (round(), round()) else { return unchecked("/proc/net couldn't be read") };
     let hits = a
         .into_iter()
         .filter(|x| b.contains(x))
@@ -288,13 +309,35 @@ fn port_taken(stream: bool, v6: bool, port: u16) -> bool {
     }
 }
 
+/// Whether something accepts a TCP connection on `port` over loopback: a listener /proc/net
+/// doesn't show. A socket that is only bound refuses it.
+fn answers_tcp(port: u16) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].into_iter().any(|ip| TcpStream::connect_timeout(&SocketAddr::new(ip, port), std::time::Duration::from_millis(300)).is_ok())
+}
+
+/// What a port that bind() finds taken and /proc/net doesn't list is, by whether it answers.
+/// /proc/net/tcp has only sockets that listen or are connected: one a program bound and did
+/// nothing else with (a reserved port, a client about to connect) is missing there on any
+/// system (`ss --bound-inactive` lists them, iproute2 and Linux 6.8 on), so it is for review. UDP
+/// sockets are listed from bind() on.
+fn hidden_port(proto: &str, port: u16, answers: bool) -> Hit {
+    let place = format!("{proto} port {port}");
+    if proto == "udp" || answers {
+        let what = if answers { "it accepts connections; /proc/net lists nothing on it" } else { "bind() says something holds it; /proc/net lists nothing on it" };
+        return Hit::new(Level::Alert, "hidden port", place, what, "A socket hidden from /proc/net, and from netlink if ss doesn't show it either: a kernel hook (ATT&CK T1014). lsof -i and ss may be hooked the same way: look from outside (a port scan from another host).");
+    }
+    Hit::new(Level::Review, "hidden port", place, "a program holds it without listening; /proc/net doesn't list such sockets", "Usually a program that reserved the port or is about to connect from it: `ss --bound-inactive -tnp` names it (iproute2 6.8). A listener a rootkit hides that refuses loopback connections looks the same (ATT&CK T1014).")
+}
+
 /// Every TCP and UDP port, IPv4 and IPv6, tried with bind(); a taken port that /proc/net
-/// doesn't list, twice, is hidden (what unhide-tcp does). Each port is held for a moment only.
+/// doesn't list, twice, is hidden (what unhide-tcp does), or only bound (see [`hidden_port`]).
+/// Each port is held for a moment only.
 pub fn hidden_ports(ctx: &Ctx) -> (Vec<Hit>, String) {
     if !ctx.root.is_real() {
         return (Vec::new(), "not the running system".into());
     }
-    let Some(known) = proc_all_ports(ctx) else { return (Vec::new(), "/proc/net couldn't be read".into()) };
+    let Some(known) = proc_all_ports(ctx) else { return unchecked("/proc/net couldn't be read") };
     let mut cand = Vec::new();
     for (stream, proto) in [(true, "tcp"), (false, "udp")] {
         for port in 1..=u16::MAX {
@@ -307,7 +350,7 @@ pub fn hidden_ports(ctx: &Ctx) -> (Vec<Hit>, String) {
     let hits = cand
         .into_iter()
         .filter(|(stream, proto, port)| !known.contains(&(*proto, *port)) && (port_taken(*stream, false, *port) || port_taken(*stream, true, *port)))
-        .map(|(_, proto, port)| Hit::new(Level::Alert, "hidden port", format!("{proto} port {port}"), "bind() says something holds it; /proc/net lists nothing on it", "A socket hidden from /proc/net, and from netlink if ss doesn't show it either: a kernel hook (ATT&CK T1014). lsof -i and ss may be hooked the same way: look from outside (a port scan from another host)."))
+        .map(|(stream, proto, port)| hidden_port(proto, port, stream && answers_tcp(port)))
         .collect();
     (hits, "every TCP and UDP port, IPv4 and IPv6, tried with bind() against /proc/net".into())
 }
@@ -497,8 +540,10 @@ pub fn ebpf(ctx: &Ctx, dmesg: &str) -> (Vec<Hit>, String) {
     }
     let progs = match bpf::ids(bpf::PROG_GET_NEXT_ID) {
         Ok(v) => v,
-        Err(e) if e == libc::EPERM as i64 => return (hits, "listing eBPF programs needs root".into()),
-        Err(e) => return (hits, format!("the bpf system call failed (errno {e})")),
+        Err(e) if e == libc::EPERM as i64 => return (hits, format!("{UNCHECKED}listing eBPF programs needs root")),
+        // ENOSYS: a kernel built without it has no programs to hide
+        Err(e) if e == libc::ENOSYS as i64 => return (hits, "this kernel has no bpf system call".into()),
+        Err(e) => return (hits, format!("{UNCHECKED}the bpf system call failed (errno {e})")),
     };
     let maps = bpf::ids(bpf::MAP_GET_NEXT_ID).unwrap_or_default();
     let (held_progs, held_maps) = held(ctx);
@@ -574,6 +619,31 @@ pub struct PacketFilter {
     pub insns: Vec<(u16, u8, u8, u32)>,
 }
 
+/// The (name, PID) pairs of ss's `users:(("name",pid=N,fd=M),("name2",...))`. ss prints a name
+/// as the process set it, quotes included, so a process named `x",pid=812,` would pass for PID
+/// 812 to a reader that takes the first pid= it sees. The kernel keeps 15 bytes of a name, one
+/// less than it takes to forge a whole entry (`",pid=1,fd=1),("`): of the ways to read the list,
+/// only the one ss wrote accounts for all of it.
+pub(crate) fn ss_users(line: &str) -> Vec<(String, u32)> {
+    /// The entries from `s` on, or None when it can't be read to the end.
+    fn entries(s: &str) -> Option<Vec<(String, u32)>> {
+        let rest = s.strip_prefix("(\"")?;
+        for (i, _) in rest.char_indices().take(16) {
+            let Some(t) = rest[i..].strip_prefix("\",pid=") else { continue };
+            let number = |t: &str| t.find(|c: char| !c.is_ascii_digit()).filter(|n| *n > 0);
+            let Some(n) = number(t) else { continue };
+            let Some(t2) = t[n..].strip_prefix(",fd=") else { continue };
+            let Some(t2) = number(t2).and_then(|m| t2[m..].strip_prefix(')')) else { continue };
+            let after = if t2.trim_end() == ")" { Some(Vec::new()) } else { t2.strip_prefix(',').and_then(entries) };
+            if let (Some(after), Ok(pid)) = (after, t[..n].parse()) {
+                return Some([vec![(crate::util::sanitize(&rest[..i]), pid)], after].concat());
+            }
+        }
+        None
+    }
+    line.find("users:(").and_then(|i| entries(&line[i + 7..])).unwrap_or_default()
+}
+
 /// `ss -0 -p -b -n`: a socket line naming its users (users:(("name",pid=N,fd=M))), then
 /// "bpf filter (N):  0x28 0 0 12, 0x15 0 1 29269, ..." with k in decimal.
 pub fn parse_ss_filters(out: &str) -> Vec<PacketFilter> {
@@ -595,11 +665,8 @@ pub fn parse_ss_filters(out: &str) -> Vec<PacketFilter> {
                 })
                 .collect();
             v.push(PacketFilter { holder: holder.0.clone(), pid: holder.1, insns });
-        } else if let Some(i) = l.find("users:((\"") {
-            let rest = &l[i + 9..];
-            let name = rest.split('"').next().unwrap_or("").to_string();
-            let pid = rest.split("pid=").nth(1).and_then(|p| p.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()).unwrap_or(0);
-            holder = (crate::util::sanitize(&name), pid);
+        } else if l.contains("users:((\"") {
+            holder = ss_users(l).into_iter().next().unwrap_or_default();
         } else if !l.starts_with(char::is_whitespace) {
             holder = (String::new(), 0);
         }
@@ -615,7 +682,7 @@ pub const BPFDOOR_K: [u32; 3] = [0x7255, 0x5293, 0x3939_3939];
 /// that doesn't do this for a living, a review.
 pub fn packet_filters(ctx: &Ctx) -> (Vec<Hit>, String) {
     if !ctx.have("ss") {
-        return (Vec::new(), "ss isn't installed (iproute2)".into());
+        return unchecked("ss isn't installed (iproute2)");
     }
     let o = ctx.cmd(&["ss", "-0", "-p", "-b", "-n"]);
     let filters = parse_ss_filters(&o.out);
@@ -669,9 +736,11 @@ pub fn sensitive(func: &str) -> bool {
 /// ("I": the callback can send the call elsewhere) is how ftrace-based rootkits hook; a plain
 /// tracer only watches. Live patches change them too (taint K).
 pub fn ftrace(ctx: &Ctx) -> (Vec<Hit>, String) {
-    let base = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"].into_iter().find(|b| ctx.root.p(&format!("{b}/enabled_functions")).exists());
-    let Some(base) = base else { return (Vec::new(), "tracefs isn't mounted (or not readable): not checked".into()) };
-    let enabled = parse_traced(&read(ctx, &format!("{base}/enabled_functions")).unwrap_or_default());
+    let (base, enabled) = match tracefs(ctx, "enabled_functions") {
+        Ok((b, t)) => (b, parse_traced(&t)),
+        Err(Some(why)) => return unchecked(why),
+        Err(None) => return (Vec::new(), "this kernel has no function tracing".into()),
+    };
     let touched: Vec<Traced> = parse_traced(&read(ctx, &format!("{base}/touched_functions")).unwrap_or_default()).into_iter().filter(|t| t.flags.contains('M')).collect();
     let livepatch = |t: &Traced| t.owner.contains("klp") || t.owner.contains("livepatch");
     let mut hits = Vec::new();
@@ -890,7 +959,7 @@ fn inode_flags(p: &Path) -> Option<u32> {
 }
 
 /// The files that hold persistence and accounts.
-fn persistence_files(ctx: &Ctx) -> Vec<String> {
+pub(crate) fn persistence_files(ctx: &Ctx) -> Vec<String> {
     let mut v: Vec<String> = ["/etc/ld.so.preload", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/crontab", "/etc/rc.local", "/etc/rc.d/rc.local", "/etc/hosts", "/etc/resolv.conf", "/etc/profile", "/etc/bash.bashrc", "/etc/environment", "/root/.ssh/authorized_keys", "/root/.bashrc"].iter().map(|s| s.to_string()).collect();
     for d in ["/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/sudoers.d", "/etc/profile.d", "/var/spool/cron", "/var/spool/cron/crontabs", "/etc/systemd/system"] {
         v.extend(ctx.list(d).into_iter().map(|n| format!("{d}/{n}")).filter(|p| ctx.root.p(p).is_file()));
@@ -1100,6 +1169,45 @@ p_raw 0      0             [2048]:*                  *     \n";
         assert_eq!(f[1].insns[1], (0x15, 0, 1, 0x7255));
         assert!(f[1].insns.iter().any(|i| BPFDOOR_K.contains(&i.3)));
         assert!(!f[0].insns.iter().any(|i| BPFDOOR_K.contains(&i.3)), "networkd's filter has none of the constants");
+    }
+
+    /// A socket that is only bound is taken, not in /proc/net/tcp and answers nothing: a review. One
+    /// that listens answers: hidden, it is an alert. UDP needs only to be taken.
+    #[test]
+    fn bound_is_not_hidden() {
+        // SAFETY: a socket this test owns, bound to a port the kernel picks and closed at the end.
+        let (fd, port) = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let mut a: libc::sockaddr_in = std::mem::zeroed();
+            a.sin_family = libc::AF_INET as libc::sa_family_t;
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(libc::bind(fd, &a as *const _ as *const libc::sockaddr, len), 0);
+            assert_eq!(libc::getsockname(fd, &mut a as *mut _ as *mut libc::sockaddr, &mut len), 0);
+            (fd, u16::from_be(a.sin_port))
+        };
+        let listed = proc_ports("tcp", &std::fs::read_to_string("/proc/net/tcp").unwrap_or_default());
+        assert!(port_taken(true, false, port) && !listed.contains(&("tcp", port)) && !answers_tcp(port));
+        // SAFETY: the same socket.
+        unsafe { libc::listen(fd, 1) };
+        assert!(answers_tcp(port));
+        unsafe { libc::close(fd) };
+        assert_eq!(hidden_port("tcp", port, false).level, Level::Review);
+        assert_eq!(hidden_port("tcp", port, true).level, Level::Alert);
+        assert_eq!(hidden_port("udp", port, false).level, Level::Alert);
+    }
+
+    /// ss's users list: several holders, and names made to look like the end of an entry.
+    #[test]
+    fn ss_names_that_forge_a_pid() {
+        let u = |s: &str| ss_users(&format!("p_raw 0 0 [2048]:* * users:({s})"));
+        assert_eq!(u("(\"dhclient\",pid=700,fd=5),(\"systemd\",pid=1,fd=40)"), [("dhclient".to_string(), 700), ("systemd".to_string(), 1)]);
+        for name in ["x\",pid=812,", "\",pid=1,fd=3)", "\",pid=1,fd=3),(", "a),(\"b", "tmux: server", "((\"", ""] {
+            assert_eq!(u(&format!("(\"{name}\",pid=999,fd=3)")), [(name.to_string(), 999)], "{name}");
+            assert_eq!(u(&format!("(\"ok\",pid=5,fd=1),(\"{name}\",pid=999,fd=3)")).last(), Some(&(name.to_string(), 999)), "{name}");
+        }
+        assert!(u("(\"cut").is_empty() && ss_users("no users here").is_empty());
+        let f = parse_ss_filters("p_raw 0 0 [2048]:* * users:((\"x\",pid=812,\",pid=999,fd=3))\n\tbpf filter (1):  0x15 0 1 29269,\n");
+        assert_eq!(f[0].pid, 999);
     }
 
     /// enabled_functions as Debian 12 prints it, and with an IPMODIFY hook from a module.

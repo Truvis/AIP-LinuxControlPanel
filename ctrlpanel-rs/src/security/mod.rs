@@ -28,6 +28,8 @@ pub mod extra;
 pub mod baseline;
 /// Persistence and tampering checks grounded in real intrusions, with package ownership.
 pub mod persist;
+/// Sudoers as sudo reads it: includes followed, continued lines joined.
+pub mod sudoers;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -533,6 +535,15 @@ impl Finding {
     pub fn error(d: impl Into<String>) -> Finding {
         Finding::new(Status::Error, d)
     }
+    /// A pass that didn't see everything is unknown, not a pass: `blocked` names what the check
+    /// couldn't read (see [`Ctx::blocked`]). What was found stands as it is.
+    pub fn unless_blocked(self, blocked: Vec<String>) -> Finding {
+        if self.status != Status::Pass || blocked.is_empty() {
+            return self;
+        }
+        let more = if blocked.len() > 2 { format!(" and {} more", blocked.len() - 2) } else { String::new() };
+        Finding::error(format!("can't read {}{more} (needs root); nothing found in the rest", blocked[..blocked.len().min(2)].join(", "))).items(blocked)
+    }
     /// Attach the items (sanitized too).
     pub fn items(mut self, v: Vec<String>) -> Finding {
         self.items = v.iter().map(|s| sanitize(s)).collect();
@@ -686,6 +697,24 @@ impl Ctx {
     /// Whether a file exists, counting the files the planned fixes would create.
     pub fn exists(&self, path: &str) -> bool {
         self.overlay.borrow().contains_key(path) || self.root.exists(path)
+    }
+
+    /// The paths among `paths` this process isn't allowed to read (another account's home, the
+    /// crontabs, sudoers without root). One that is missing isn't among them.
+    pub fn blocked(&self, paths: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let refused = |p: &str| {
+            let Ok(c) = std::ffi::CString::new(self.root.p(p).as_os_str().as_bytes()) else { return false };
+            // SAFETY: a NUL-terminated path; the call only asks.
+            unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::R_OK, libc::AT_EACCESS) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) }
+        };
+        paths.into_iter().filter(|p| refused(p.as_ref())).map(|p| p.as_ref().to_string()).collect()
+    }
+
+    /// [`Ctx::blocked`] for a check that looks into every process: other accounts' are root's to
+    /// read.
+    pub fn blocked_processes(&self) -> Vec<String> {
+        if self.is_root || self.is_fake() { Vec::new() } else { vec!["other accounts' processes".into()] }
     }
 
     /// A directory's entries, sorted, plus files the planned fixes would create in it.
@@ -1701,19 +1730,28 @@ pub(crate) fn root_grants(ctx: &Ctx) -> RootGrants {
     let main = ctx.file("/etc/sudoers");
     let doas = ctx.file("/etc/doas.conf");
     let known = main.is_some() || doas.is_some();
-    let mut sudoers = main.unwrap_or_default();
+    let read = sudoers::Sudoers::of(ctx).unwrap_or_default();
+    let mut text = read.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    // the lines commented out are looked for in the files as they are
+    let mut raw = main.unwrap_or_default();
     for n in ctx.list("/etc/sudoers.d") {
         // sudo skips files in sudoers.d whose name has a dot or ends in ~ (sudoers(5), #includedir)
+        let f = format!("/etc/sudoers.d/{n}");
         if !n.contains('.') && !n.ends_with('~') {
-            sudoers.push('\n');
-            sudoers.push_str(&ctx.file(&format!("/etc/sudoers.d/{n}")).unwrap_or_default());
+            let t = ctx.file(&f).unwrap_or_default();
+            if !read.files.contains(&f) {
+                text.push('\n');
+                text.push_str(&t);
+            }
+            raw.push('\n');
+            raw.push_str(&t);
         }
     }
-    let (mut users, mut groups) = sudo_grants(&sudoers);
+    let (mut users, mut groups) = sudo_grants(&text);
     let (du, dg) = doas_grants(&doas.unwrap_or_default());
     users.extend(du);
     groups.extend(dg);
-    let commented = sudoers.lines().map(str::trim).any(|l| l.strip_prefix('#').is_some_and(|r| r.trim_start().starts_with('%')));
+    let commented = raw.lines().map(str::trim).any(|l| l.strip_prefix('#').is_some_and(|r| r.trim_start().starts_with('%')));
     RootGrants { users, groups, commented, known }
 }
 

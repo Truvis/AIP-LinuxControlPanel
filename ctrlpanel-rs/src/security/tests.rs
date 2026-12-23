@@ -1031,3 +1031,81 @@ fn references_list_the_systems_own_benchmarks_first() {
     assert_eq!(names("ID=arch\n"), all);
     assert_eq!(names("ID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n"), all);
 }
+
+/// sudoers in the spellings that used to hide a rule: every one is found, with the place it is
+/// in; the distributions' own files pass.
+#[test]
+fn sudo_rules_wherever_sudo_reads_them() {
+    let run = |tag: &str, files: &[(&str, &str)]| {
+        let mut all = vec![("/etc/sudoers.d/README", "# nothing\n")];
+        all.extend(files);
+        let root = tree(tag, &all);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let f = (evaluate(&ctx, &check("sudo-auth-required")), evaluate(&ctx, &check("sudo-ld-env")));
+        let _ = std::fs::remove_dir_all(&root.0);
+        f
+    };
+    for (i, (main, local, place)) in [
+        ("#include /etc/sudoers.local\n", "alice ALL=(ALL) NOPASSWD: ALL\n", "/etc/sudoers.local:1"),
+        ("@include sudoers.local\n", "alice ALL=(ALL)NOPASSWD:ALL\n", "/etc/sudoers.local:1"),
+        ("#1000 ALL=(ALL) NOPASSWD: ALL\n", "", "/etc/sudoers:1"),
+        ("Defaults exempt_group=staff\n", "", "/etc/sudoers:1"),
+        ("\nalice ALL=(ALL) \\\n  NOPASSWD: ALL\n", "", "/etc/sudoers:2"),
+        ("Defaults:alice \\\n !authenticate\n", "", "/etc/sudoers:1"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (f, _) = run(&format!("sudo-hide-{i}"), &[("/etc/sudoers", main), ("/etc/sudoers.local", local)]);
+        assert!(f.status == Status::Fail && f.items[0].starts_with(place), "{main}: {f:?}");
+    }
+    let (_, f) = run("sudo-env", &[("/etc/sudoers", "#include /etc/sudoers.local\n"), ("/etc/sudoers.local", "Defaults setenv\n")]);
+    assert_eq!(f.status, Status::Fail, "{f:?}");
+    let (_, f) = run("sudo-star", &[("/etc/sudoers", "Defaults env_keep += \"*\"\n")]);
+    assert_eq!(f.status, Status::Fail, "{f:?}");
+    let (f, _) = run("sudo-gone", &[("/etc/sudoers", "@include /etc/sudoers.gone\n")]);
+    assert!(f.status == Status::Error && f.detail.contains("/etc/sudoers.gone"), "{f:?}");
+    for (name, main) in [
+        // Ubuntu 24.04, Fedora 43 and Arch, their long comments shortened
+        ("ubuntu", "Defaults\tenv_reset\nDefaults\tmail_badpass\nDefaults\tsecure_path=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin\"\nDefaults\tuse_pty\n#Defaults:%sudo env_keep += \"http_proxy https_proxy\"\n#Defaults:%sudo env_keep += \"LD_PRELOAD\"\nroot\tALL=(ALL:ALL) ALL\n%admin ALL=(ALL) ALL\n%sudo\tALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n"),
+        ("fedora", "Defaults   !visiblepw\nDefaults    always_set_home\nDefaults    match_group_by_gid\nDefaults    env_reset\nDefaults    env_keep =  \"COLORS DISPLAY HOSTNAME HISTSIZE KDEDIR LS_COLORS\"\nDefaults    env_keep += \"LC_TIME LC_ALL LANGUAGE LINGUAS _XKB_CHARSET XAUTHORITY\"\nDefaults    secure_path = /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\nroot\tALL=(ALL) \tALL\n%wheel\tALL=(ALL)\tALL\n# %wheel\tALL=(ALL)\tNOPASSWD: ALL\n#includedir /etc/sudoers.d\n"),
+        ("arch", "## Defaults !authenticate\nroot ALL=(ALL:ALL) ALL\n# %wheel ALL=(ALL:ALL) NOPASSWD: ALL\n# Defaults targetpw\n@includedir /etc/sudoers.d\n"),
+    ] {
+        let (a, e) = run(&format!("sudo-stock-{name}"), &[("/etc/sudoers", main)]);
+        assert_eq!((a.status, e.status), (Status::Pass, Status::Pass), "{name}: {a:?} {e:?}");
+    }
+}
+
+/// A check that couldn't read what it judges is unknown: a pass becomes an error that names what
+/// was refused, what was found stays, and a rootkit check with nothing to look at never passes.
+#[test]
+fn unread_is_not_a_pass() {
+    assert_eq!(Finding::pass("ok").unless_blocked(vec![]).status, Status::Pass);
+    let f = Finding::pass("ok").unless_blocked(vec!["/root".into(), "/etc/sudoers".into(), "/x".into()]);
+    assert!(f.status == Status::Error && f.detail.contains("/root, /etc/sudoers and 1 more") && f.items.len() == 3, "{f:?}");
+    assert_eq!(Finding::fail("bad").unless_blocked(vec!["/root".into()]).status, Status::Fail);
+
+    let root = tree("blocked", &[("/etc/open", "x"), ("/etc/shut", "x")]);
+    root.chmod("/etc/shut", 0).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let refused = ctx.blocked(["/etc/open", "/etc/shut", "/etc/missing"]);
+    // root reads whatever its mode
+    assert_eq!(refused, if crate::util::is_root() { vec![] } else { vec!["/etc/shut".to_string()] });
+
+    // no tracefs, no debugfs: unknown; there without the file: a kernel without tracing
+    for id in ["rk-ftrace", "rk-kprobes"] {
+        let f = evaluate(&ctx, &check(id));
+        assert!(f.status == Status::Error && f.detail.starts_with("not checked: "), "{id}: {f:?}");
+    }
+    root.write_atomic("/sys/kernel/tracing/current_tracer", b"nop\n", 0o644, None).unwrap();
+    root.write_atomic("/sys/kernel/debug/sleep_time", b"0\n", 0o644, None).unwrap();
+    for id in ["rk-ftrace", "rk-kprobes"] {
+        assert_eq!(evaluate(&ctx, &check(id)).status, Status::Pass, "{id}: nothing to hook with");
+    }
+    root.write_atomic("/sys/kernel/tracing/enabled_functions", b"", 0o644, None).unwrap();
+    root.write_atomic("/sys/kernel/debug/kprobes/list", b"", 0o644, None).unwrap();
+    for id in ["rk-ftrace", "rk-kprobes"] {
+        assert_eq!(evaluate(&ctx, &check(id)).status, Status::Pass, "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&root.0);
+}

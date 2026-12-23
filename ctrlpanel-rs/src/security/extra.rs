@@ -868,6 +868,7 @@ pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
     let akf = opt("authorizedkeysfile").unwrap_or_else(|| ".ssh/authorized_keys .ssh/authorized_keys2".into());
     let uid_min: u32 = ctx.file("/etc/login.defs").unwrap_or_default().lines().find_map(|l| l.trim().strip_prefix("UID_MIN")).and_then(|v| v.trim().parse().ok()).unwrap_or(1000);
     let (mut bad, mut warn) = (Vec::new(), Vec::new());
+    let mut looked: Vec<String> = Vec::new();
     let accounts = crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default());
     let can_login = |shell: &str| !(shell.ends_with("nologin") || shell.ends_with("/false"));
     for (user, uid, _, _, home, shell) in &accounts {
@@ -888,6 +889,7 @@ pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
             continue;
         }
         for f in key_files(&akf, user, home) {
+            looked.push(f.clone());
             let Some(text) = ctx.file(&f) else { continue };
             let keys: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
             if keys.is_empty() {
@@ -910,7 +912,7 @@ pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
             bad.push(format!("AuthorizedKeysCommand {prog}: {e}"));
         }
     }
-    verdict(bad, warn, "SSH keys let someone in where nobody should log in", "SSH key files worth a look", "no keys on system or no-login accounts; key files as expected")
+    verdict(bad, warn, "SSH keys let someone in where nobody should log in", "SSH key files worth a look", "no keys on system or no-login accounts; key files as expected").unless_blocked(ctx.blocked(looked))
 }
 
 // ------------------------------------------------------------------------------- accounts
@@ -954,10 +956,8 @@ pub fn root_path_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
         }
     }
-    if paths.is_empty() {
-        return Finding::pass("no PATH set for root outside the shell's defaults");
-    }
-    verdict(bad, Vec::new(), "root's PATH has a directory others can write, or the current directory", "", &format!("{} PATH setting(s) for root, every directory root's own", paths.len()))
+    let ok = if paths.is_empty() { "no PATH set for root outside the shell's defaults".to_string() } else { format!("{} PATH setting(s) for root, every directory root's own", paths.len()) };
+    verdict(bad, Vec::new(), "root's PATH has a directory others can write, or the current directory", "", &ok).unless_blocked(ctx.blocked(["/etc/sudoers", "/root/.bashrc"]))
 }
 
 /// Hashes: none left in /etc/passwd; none in the weak old formats (DES, MD5); new passwords
@@ -1030,7 +1030,7 @@ pub fn trust_files_detect(ctx: &Ctx, _: &Check) -> Finding {
             bad.push(format!("{h}/.forward runs a program on every mail"));
         }
     }
-    verdict(bad, warn, "files that trust hosts or run programs without a password", "credential files", "no .rhosts, .shosts, hosts.equiv or piped .forward")
+    verdict(bad, warn, "files that trust hosts or run programs without a password", "credential files", "no .rhosts, .shosts, hosts.equiv or piped .forward").unless_blocked(ctx.blocked(homes.iter().map(|h| format!("{h}/.rhosts"))))
 }
 
 /// Each UID, GID, user name and group name used once; GID 0 only root's.
