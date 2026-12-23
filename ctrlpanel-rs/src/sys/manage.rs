@@ -452,10 +452,40 @@ pub fn remount_plan(target: &str, fstype: &str, options_now: &str, fstab: &[Entr
 }
 
 pub fn fstab_now() -> Vec<Entry> {
+    fstab_of(&crate::fsys::Root::default())
+}
+
+/// [`fstab_now`] of the system under `root`.
+fn fstab_of(root: &crate::fsys::Root) -> Vec<Entry> {
     // What is mounted (/proc/self/mounts) and which swap areas are on (/proc/swaps).
-    let mut m: BTreeSet<String> = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(1)).map(|t| t.replace("\\040", " ")).collect();
-    m.extend(std::fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1).filter_map(|l| l.split_whitespace().next()).map(str::to_string));
-    fstab(&std::fs::read_to_string("/etc/fstab").unwrap_or_default(), &m)
+    let mut m: BTreeSet<String> = root.read_string("/proc/self/mounts").unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(1)).map(|t| t.replace("\\040", " ")).collect();
+    let swaps: Vec<String> = root.read_string("/proc/swaps").unwrap_or_default().lines().skip(1).filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect();
+    m.extend(swaps.iter().cloned());
+    let text = root.read_string("/etc/fstab").unwrap_or_default();
+    // /proc/swaps has the kernel's name (/dev/dm-1), fstab usually another (UUID=, /dev/mapper/vg-swap):
+    // the same when they lead to one device
+    let node = |spec: &str| std::fs::canonicalize(root.p(&device_link(spec))).ok();
+    let on: Vec<_> = swaps.iter().filter_map(|s| node(s)).collect();
+    for e in fstab(&text, &m).into_iter().filter(|e| e.fstype == "swap" && !e.mounted) {
+        if node(&e.spec).is_some_and(|n| on.contains(&n)) {
+            m.insert(e.spec);
+        }
+    }
+    fstab(&text, &m)
+}
+
+/// The path of the device a first field of fstab names: udev's link for UUID=, LABEL=, PARTUUID= and
+/// PARTLABEL= (fstab(5), the value quoted or not), a path as it is.
+fn device_link(spec: &str) -> String {
+    let (tag, value) = spec.split_once('=').unwrap_or((spec, ""));
+    let value = value.trim_matches('"');
+    match tag {
+        "UUID" => format!("/dev/disk/by-uuid/{value}"),
+        "LABEL" => format!("/dev/disk/by-label/{value}"),
+        "PARTUUID" => format!("/dev/disk/by-partuuid/{value}"),
+        "PARTLABEL" => format!("/dev/disk/by-partlabel/{value}"),
+        _ => spec.to_string(),
+    }
 }
 
 /// Mount points that hold the running system: never removed or unmounted from here.
@@ -1619,6 +1649,23 @@ mod tests {
         assert_eq!(fstab_errors("findmnt: x\n\n1 parse error, 3 errors, 3 warnings\n"), Some(4));
         assert_eq!(fstab_errors("\n0 parse errors, 0 errors, 0 warnings\n"), Some(0));
         assert!(mount_toggle(&e[1]).unwrap().title.starts_with("Turn off swap"));
+    }
+
+    /// Swap that is on counts as on however fstab names it: by UUID or label, as every installer writes it, or
+    /// by a volume's name, where /proc/swaps has the kernel's /dev/dm-1.
+    #[test]
+    fn swap_is_known_by_every_name() {
+        let root = tree("swap", &[
+            ("/etc/fstab", "UUID=1-2 none swap sw 0 0\nLABEL=sw none swap sw 0 0\n/dev/mapper/vg-swap none swap sw 0 0\n/swap.img none swap sw 0 0\nUUID=9-9 none swap sw 0 0\nPARTUUID=\"p-1\" none swap sw 0 0\n"),
+            ("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n/dev/dm-1 partition 1 0 -2\n/swap.img file 1 0 -3\n"),
+            ("/proc/self/mounts", ""), ("/dev/dm-1", ""), ("/dev/sdb1", ""), ("/swap.img", ""),
+        ]);
+        for (l, t) in [("/dev/disk/by-uuid/1-2", "../../dm-1"), ("/dev/disk/by-label/sw", "../../dm-1"), ("/dev/mapper/vg-swap", "../dm-1"), ("/dev/disk/by-uuid/9-9", "../../sdb1"), ("/dev/disk/by-partuuid/p-1", "../../dm-1")] {
+            root.symlink(l, t).unwrap();
+        }
+        let on: Vec<(String, bool)> = fstab_of(&root).into_iter().map(|e| (e.spec, e.mounted)).collect();
+        assert_eq!(on, [("UUID=1-2".to_string(), true), ("LABEL=sw".into(), true), ("/dev/mapper/vg-swap".into(), true), ("/swap.img".into(), true), ("UUID=9-9".into(), false), ("PARTUUID=\"p-1\"".into(), true)]);
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// Search, install with what comes with it, removal with what depends on it, and package name
