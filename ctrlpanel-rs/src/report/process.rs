@@ -54,15 +54,139 @@ fn code(s: &str) -> String {
     sanitize(s).replace("```", "'''")
 }
 
-/// `value` with any user:password@ in a URL taken out (proxy variables carry them).
+/// `value` with any user:password@ in a URL taken out (proxy variables carry them, with or without
+/// the http:// before it).
 fn without_userinfo(value: &str) -> String {
-    match value.split_once("://") {
-        Some((scheme, rest)) => match rest.split_once('@').filter(|(u, _)| !u.contains('/')) {
-            Some((_, host)) => format!("{scheme}://(credentials removed)@{host}"),
-            None => value.to_string(),
-        },
+    let (scheme, rest) = value.split_once("://").map_or(("", value), |(s, r)| (&value[..s.len() + 3], r));
+    match rest.split_once('@').filter(|(u, _)| !u.contains(['/', ' ']) && (!scheme.is_empty() || u.contains(':'))) {
+        Some((_, host)) => format!("{scheme}(credentials removed)@{host}"),
         None => value.to_string(),
     }
+}
+
+/// What stands in the file for a password or a token.
+const LEFT_OUT: &str = "(left out)";
+
+/// Whether an option or variable is named for a secret it holds: --password, --auth-token,
+/// PGPASSWORD, DB_PASS, trustStorePassword; not --password-file, which names a file.
+fn secret_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let parts: Vec<&str> = n.split(['-', '_', '.', ':']).filter(|p| !p.is_empty()).collect();
+    if parts.last().is_none_or(|l| ["file", "path", "fd", "stdin", "command", "env"].contains(l)) {
+        return false;
+    }
+    let says = |p: &&str| matches!(*p, "pass" | "pwd" | "credentials") || ["password", "passwd", "passphrase", "secret", "token", "apikey"].iter().any(|s| p.ends_with(s));
+    parts.iter().any(says) || parts.windows(2).any(|w| matches!(w, ["api" | "access" | "account", "key"]))
+}
+
+/// Options that take a secret under a name that doesn't say so: the program's name starts with the
+/// first, the option is the second; whether its value may be the next word (mysql's -p asks for the
+/// password then).
+const SECRET_OPTIONS: [(&str, &str, bool); 7] = [("mysql", "-p", false), ("mariadb", "-p", false), ("sshpass", "-p", true), ("curl", "-u", true), ("redis-cli", "-a", true), ("ldapsearch", "-w", true), ("ldapmodify", "-w", true)];
+
+/// A walk over the words of a command line that leaves its secrets out.
+#[derive(Default)]
+struct Mask {
+    /// The option the program named last takes a secret with, until it is met.
+    option: Option<(&'static str, bool)>,
+    /// What the next word is.
+    next: Next,
+}
+
+/// See [`Mask::next`].
+#[derive(Default)]
+enum Next {
+    #[default]
+    Plain,
+    /// A password or a token.
+    Secret,
+    /// USER:PASSWORD.
+    Login,
+    /// The value of an Authorization header: a scheme and what goes with it.
+    Header,
+}
+
+impl Mask {
+    /// One argument, word by word (`sh -c` takes a whole command as one).
+    fn arg(&mut self, a: &str) -> String {
+        a.split(' ').filter_map(|w| self.word(w)).collect::<Vec<_>>().join(" ")
+    }
+
+    /// One word; None for one that goes with the one left out after it.
+    fn word(&mut self, w: &str) -> Option<String> {
+        if w.is_empty() {
+            return Some(String::new());
+        }
+        match std::mem::take(&mut self.next) {
+            // (an option after --password: the program asks for it)
+            Next::Secret if !w.starts_with('-') => return Some(LEFT_OUT.into()),
+            Next::Login if !w.starts_with('-') => return Some(login(w)),
+            Next::Header if matches!(w.to_ascii_lowercase().as_str(), "bearer" | "basic" | "digest" | "token") => {
+                self.next = Next::Header;
+                return None;
+            }
+            Next::Header => return Some(LEFT_OUT.into()),
+            _ => {}
+        }
+        let program = w.rsplit('/').next().unwrap_or(w);
+        if let Some((_, o, apart)) = SECRET_OPTIONS.iter().find(|(p, _, _)| program.starts_with(p)) {
+            self.option = Some((o, *apart));
+        }
+        if let Some((o, apart)) = self.option
+            && let Some(v) = w.strip_prefix(o)
+        {
+            self.option = None;
+            return Some(match (o, v) {
+                (_, "") if !apart => w.into(),
+                (_, "") => {
+                    self.next = if o == "-u" { Next::Login } else { Next::Secret };
+                    w.into()
+                }
+                ("-u", v) => format!("-u{}", login(v)),
+                _ => format!("{o}{LEFT_OUT}"),
+            });
+        }
+        // a header's name, and an option whose value comes next
+        if w.eq_ignore_ascii_case("authorization:") {
+            self.next = Next::Header;
+        } else if (w.ends_with(':') || w.starts_with("--")) && !w.contains('=') && secret_name(w) {
+            self.next = Next::Secret;
+        }
+        if w.starts_with("pass:") {
+            return Some(format!("pass:{LEFT_OUT}")); // openssl's -passin
+        }
+        // NAME=value and --name=value, in an address (?a=1&token=x) or a list (user=u,password=x) too
+        Some(without_userinfo(w).split_inclusive(['?', '&', ';', ',']).map(assignment).collect())
+    }
+}
+
+/// USER:PASSWORD without the password.
+fn login(w: &str) -> String {
+    w.split_once(':').map_or_else(|| w.to_string(), |(u, _)| format!("{u}:{LEFT_OUT}"))
+}
+
+/// NAME=value without the value when the name says it is a secret; the value can be another one
+/// (--env=DB_PASSWORD=x).
+fn assignment(w: &str) -> String {
+    let Some((name, v)) = w.split_once('=') else { return w.to_string() };
+    let (value, end) = v.strip_suffix(['?', '&', ';', ',']).map_or((v, ""), |x| (x, &v[x.len()..]));
+    // PWD=/srv is a directory
+    if !secret_name(name) || value.is_empty() || name.eq_ignore_ascii_case("pwd") && value.starts_with('/') {
+        return format!("{name}={}", assignment(v));
+    }
+    format!("{name}={LEFT_OUT}{end}")
+}
+
+/// A process's arguments with the passwords and tokens in them left out, where an option, a name or
+/// the program says that is what they are. Command lines are evidence, so the rest stays as it ran.
+fn without_secrets(args: &[String]) -> Vec<String> {
+    let mut m = Mask::default();
+    args.iter().map(|a| m.arg(a)).collect()
+}
+
+/// [`without_secrets`] for a command line in one string.
+fn line_without_secrets(line: &str) -> String {
+    Mask::default().arg(line)
 }
 
 /// The environment as (name, value shown or None), from /proc/PID/environ's NUL-separated
@@ -85,7 +209,7 @@ fn environment(raw: &[u8]) -> (Vec<(String, Option<String>)>, usize) {
                 bad += 1;
                 return None;
             }
-            let shown = ENV_SHOWN.contains(&name).then(|| sanitize(&without_userinfo(value)));
+            let shown = ENV_SHOWN.contains(&name).then(|| sanitize(&line_without_secrets(value)));
             Some((sanitize(name), shown))
         })
         .collect();
@@ -283,7 +407,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     let mut rows = vec![
         vec!["PID".into(), pid.to_string()],
         vec!["Name".into(), me.comm.clone()],
-        vec!["Command".into(), me.cmd.clone()],
+        vec!["Command".into(), line_without_secrets(&me.cmd)],
         vec!["Executable".into(), detail.exe.clone()],
         vec!["Working directory".into(), detail.cwd.clone()],
         vec!["User".into(), format!("{} (uid {})", user(me.uid), me.uid)],
@@ -303,8 +427,8 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     }
     s.push_str(&table(&["", ""], &rows));
     if !detail.cmdline.is_empty() {
-        s.push_str("\nIts arguments, one per line (argv[0] first):\n\n```\n");
-        for (i, a) in detail.cmdline.iter().enumerate() {
+        s.push_str("\nIts arguments, one per line (argv[0] first). Here and below, command lines are as they ran, apart from what an option, a name or the program says is a password or a token: that is left out. One given in any other way is still there.\n\n```\n");
+        for (i, a) in without_secrets(&detail.cmdline).iter().enumerate() {
             let _ = writeln!(s, "[{i}] {}", code(a));
         }
         s.push_str("```\n");
@@ -376,7 +500,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
         at = p.ppid;
     }
     chain.reverse();
-    let rows: Vec<Vec<String>> = chain.iter().chain(std::iter::once(&me)).map(|p| vec![p.pid.to_string(), user(p.uid), p.comm.clone(), started(p.start, tck, boot), p.cmd.clone()]).collect();
+    let rows: Vec<Vec<String>> = chain.iter().chain(std::iter::once(&me)).map(|p| vec![p.pid.to_string(), user(p.uid), p.comm.clone(), started(p.start, tck, boot), line_without_secrets(&p.cmd)]).collect();
     s.push_str(&table(&["PID", "User", "Name", "Started", "Command"], &rows));
     s.push('\n');
 
@@ -393,10 +517,10 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
         let _ = writeln!(s, "{} {}", pid, code(&me.comm));
         for (depth, k) in &kids {
             let flag = signs.get(&k.pid).map(|v| format!("  [{} sign{}]", v.len(), if v.len() == 1 { "" } else { "s" })).unwrap_or_default();
-            let _ = writeln!(s, "{}└ {} {} ({}){}  {}", "  ".repeat(*depth - 1), k.pid, code(&k.comm), code(&user(k.uid)), flag, code(&crate::util::ellipsize(&k.cmd, 120)));
+            let _ = writeln!(s, "{}└ {} {} ({}){}  {}", "  ".repeat(*depth - 1), k.pid, code(&k.comm), code(&user(k.uid)), flag, code(&crate::util::ellipsize(&line_without_secrets(&k.cmd), 120)));
         }
         s.push_str("```\n\nEach with its full command:\n\n");
-        let rows: Vec<Vec<String>> = kids.iter().map(|(_, k)| vec![k.pid.to_string(), k.ppid.to_string(), user(k.uid), started(k.start, tck, boot), k.cmd.clone()]).collect();
+        let rows: Vec<Vec<String>> = kids.iter().map(|(_, k)| vec![k.pid.to_string(), k.ppid.to_string(), user(k.uid), started(k.start, tck, boot), line_without_secrets(&k.cmd)]).collect();
         s.push_str(&table(&["PID", "Parent", "User", "Started", "Command"], &rows));
     }
     s.push('\n');
@@ -545,6 +669,39 @@ mod tests {
         assert_eq!(env[3].1.as_deref(), Some("/tmp/x.so"));
         assert_eq!(env.len(), 4);
         assert_eq!(without_userinfo("http://proxy:3128/a@b"), "http://proxy:3128/a@b", "an @ in the path is not userinfo");
+    }
+
+    /// Passwords and tokens on command lines are left out where an option, a name or the program says
+    /// that is what they are; everything else stays as it ran.
+    #[test]
+    fn secrets_on_command_lines() {
+        for (args, shown) in [
+            (&["mysql", "-uroot", "-phunter2", "shop"][..], "mysql -uroot -p(left out) shop"),
+            (&["/usr/bin/mysqldump", "--password=hunter2", "--all-databases"], "/usr/bin/mysqldump --password=(left out) --all-databases"),
+            (&["app", "--password", "hunter2", "--port", "80"], "app --password (left out) --port 80"),
+            (&["app", "--password", "--port", "80"], "app --password --port 80"),
+            (&["app", "--db-password-file=/etc/app/pw", "--auth-token", "t0k"], "app --db-password-file=/etc/app/pw --auth-token (left out)"),
+            (&["sh", "-c", "PGPASSWORD=hunter2 pg_dump -h db; sshpass -p hunter2 ssh x"], "sh -c PGPASSWORD=(left out) pg_dump -h db; sshpass -p (left out) ssh x"),
+            (&["docker", "run", "-e", "DB_PASS=hunter2", "-e", "API_KEY=abc", "-e", "PWD=/srv", "nginx"], "docker run -e DB_PASS=(left out) -e API_KEY=(left out) -e PWD=/srv nginx"),
+            (&["curl", "-u", "bob:hunter2", "-H", "Authorization: Bearer abc.def", "https://bob:hunter2@h/x?token=abc"], "curl -u bob:(left out) -H Authorization: (left out) https://(credentials removed)@h/x?token=(left out)"),
+            (&["java", "-Djavax.net.ssl.trustStorePassword=changeit", "-Xmx1g", "-jar", "x.jar"], "java -Djavax.net.ssl.trustStorePassword=(left out) -Xmx1g -jar x.jar"),
+            (&["redis-cli", "-a", "hunter2", "ping"], "redis-cli -a (left out) ping"),
+            (&["nginx:", "master", "process", "/usr/sbin/nginx", "-g", "daemon on;", "-p", "/etc/nginx"], "nginx: master process /usr/sbin/nginx -g daemon on; -p /etc/nginx"),
+            (&["ssh", "-p", "2222", "host", "--tokenizer=x", "passenger", "keyboard"], "ssh -p 2222 host --tokenizer=x passenger keyboard"),
+            (&["mount.cifs", "//nas/x", "/mnt", "-o", "username=u,password=hunter2,vers=3.0"], "mount.cifs //nas/x /mnt -o username=u,password=(left out),vers=3.0"),
+            (&["app", "--env=DB_PASSWORD=x=y", "https://h/?token=abc&page=1", "-H", "X-Api-Key: abc"], "app --env=DB_PASSWORD=(left out) https://h/?token=(left out)&page=1 -H X-Api-Key: (left out)"),
+            (&["sshpass", "-phunter2", "ssh", "-p", "2222", "h"], "sshpass -p(left out) ssh -p 2222 h"),
+            (&["openssl", "rsa", "-passin", "pass:hunter2"], "openssl rsa -passin pass:(left out)"),
+            (&["tar", "-cf", "a  b.tar"], "tar -cf a  b.tar"),
+        ] {
+            let v: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(without_secrets(&v).join(" "), shown);
+            assert_eq!(line_without_secrets(&v.join(" ")), shown);
+        }
+        // proxy variables may leave the scheme out (curl takes that); sudo keeps the whole command
+        let (env, _) = environment(b"https_proxy=bob:s3cret@proxy:3128\0no_proxy=localhost,.corp\0SUDO_COMMAND=/usr/bin/mysql -pTOPSECRET shop\0JAVA_TOOL_OPTIONS=-Dx.password=abc -javaagent:/x.jar\0PWD=/srv/a@b\0");
+        let v: Vec<&str> = env.iter().filter_map(|(_, v)| v.as_deref()).collect();
+        assert_eq!(v, ["(credentials removed)@proxy:3128", "localhost,.corp", "/usr/bin/mysql -p(left out) shop", "-Dx.password=(left out) -javaagent:/x.jar", "/srv/a@b"]);
     }
 
     /// Paths with spaces, deleted files, and anonymous executable regions.
