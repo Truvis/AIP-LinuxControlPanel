@@ -114,7 +114,9 @@ impl Root {
     }
 
     /// Walk to the directory `abs` is in and hold it open, so what follows can't be sent
-    /// elsewhere. `make` creates the directories that are missing (0755).
+    /// elsewhere. `make` creates the directories that are missing (0755), but none beyond another
+    /// account's link: whether that leads somewhere it may is only known at the end, and by then
+    /// /etc/nologin (which keeps everyone out) would be there.
     ///
     /// Symbolic links are followed only when nobody but root (or the person running this) could
     /// have put them there: /lib to usr/lib, /home to /var/home. Another account's link (one it
@@ -146,6 +148,9 @@ impl Root {
             let cname = CString::new(c.as_str())?;
             let next = match openat(&cur, &cname, walk, 0) {
                 Err(e) if make && e.kind() == io::ErrorKind::NotFound => {
+                    if let Some(uid) = whose {
+                        return Err(io::Error::new(e.kind(), format!("{abs} leads through a symbolic link that the account with uid {uid} controls, to a directory that isn't there: make it first, as that account")));
+                    }
                     // SAFETY: an open directory and a NUL-terminated name.
                     if unsafe { libc::mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o777) } != 0 {
                         let e = io::Error::last_os_error();
@@ -587,6 +592,18 @@ mod tests {
             let m = fs::metadata(dir.join(to).join("authorized_keys")).unwrap();
             assert_eq!((m.uid(), m.mode() & 0o777, fs::read(dir.join(to).join("authorized_keys")).unwrap()), (victim, 0o644, b"old\n".to_vec()));
             assert_eq!(fs::read_dir(dir.join(to)).unwrap().count(), 1, "nothing new in {to}");
+        }
+        // a link to a place that isn't there makes nothing, wherever it points: /etc/nologin, even
+        // as an empty directory, keeps everyone out
+        for to in [dir.join("etc/nologin"), dir.join("home/ann/not/made/yet")] {
+            fs::create_dir_all(dir.join("etc")).unwrap();
+            fs::remove_file(&link).unwrap();
+            symlink(&to, &link).unwrap();
+            lchown(&link, Some(ann), Some(ann)).unwrap();
+            for e in [root.write_atomic(keys, b"evil", 0o600, None).unwrap_err(), root.mkdir("/home/ann/.ssh/d", 0o755).unwrap_err()] {
+                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+            }
+            assert!(!to.exists() && !dir.join("home/ann/not").exists(), "{}", to.display());
         }
         // their own directory, kept elsewhere: followed
         fs::remove_file(&link).unwrap();
