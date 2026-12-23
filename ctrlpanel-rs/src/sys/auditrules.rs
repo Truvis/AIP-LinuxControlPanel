@@ -836,24 +836,31 @@ mod tests {
         }
     }
 
-    /// bash writes root's history at the end of each session with an append, a chown and, once
-    /// the file is full, a rename over it (strace of 5.2.21): the carve-out covers each call, as
-    /// glibc makes it on both architectures, and stands before the rule it is for.
+    /// bash adds to root's history at the end of each session with an open for appending (without
+    /// O_CREAT) and a chown (strace of bash 4.4 to 5.3 on nine distributions): the carve-out is for
+    /// these two only and stands before the rule it is for. What bash renames over the history
+    /// may be a trimmed copy or an empty one (`history -c; history -w`), and is recorded.
     #[test]
     fn bash_keeping_its_history_is_quiet() {
         let rules = parse_rules(set("impair").unwrap().text);
         let watch = rules.iter().position(|r| r.rule.contains("path=/root/.bash_history") && r.rule.contains("perm=wa")).unwrap();
-        let never: Vec<&SampleRule> = rules[..watch].iter().filter(|r| r.rule.starts_with("-a never,exit") && r.rule.contains("dir=/root ") && r.rule.contains("exe=/usr/bin/bash")).collect();
-        let calls: Vec<String> = never.iter().flat_map(|r| rule_calls(&r.rule)).collect();
-        for c in ["openat", "rename", "renameat", "renameat2", "chown", "fchownat"] {
-            assert!(calls.iter().any(|x| x == c), "{c} isn't carved out");
+        let by_bash = |action: &str| rules[..watch].iter().enumerate().filter(|(_, r)| r.rule.starts_with(action) && r.rule.contains("dir=/root ") && r.rule.contains("exe=/usr/bin/bash")).collect::<Vec<_>>();
+        let (never, always) = (by_bash("-a never,exit"), by_bash("-a always,exit"));
+        let calls = |v: &[(usize, &SampleRule)]| v.iter().flat_map(|(_, r)| rule_calls(&r.rule)).collect::<Vec<String>>();
+        assert_eq!(calls(&never), ["openat", "fchownat", "chown"]);
+        assert!(never.iter().filter(|(_, r)| rule_calls(&r.rule).contains(&"openat".into())).all(|(_, r)| r.rule.contains("-F a2=02001 ")), "only the append: `>> file` opens with O_CREAT");
+        for c in ["rename", "renameat", "renameat2"] {
+            assert!(calls(&always).iter().any(|x| x == c), "{c} isn't recorded");
         }
+        assert!(always.iter().all(|(_, r)| r.rule.ends_with("-F key=cp_impair_history_rewrite")));
         // on aarch64, without rename and chown, the rest still loads
         let arm = Machine { arch: "aarch64".into(), audit: (4, 0, 4), kernel: (6, 18), has_call: Box::new(|_, c| !["rename", "chown"].contains(&c)), real: Box::new(|p| Some(p.into())) };
-        assert_eq!(never.iter().filter(|r| fit_rule(&r.rule, &arm).is_ok()).count(), never.len() - 1);
+        for v in [&never, &always] {
+            assert_eq!(v.iter().filter(|(_, r)| fit_rule(&r.rule, &arm).is_ok()).count(), v.len() - 1);
+        }
         // each home gets the same
         let out = for_homes("35-ctrlpanel-impair.rules", set("impair").unwrap().text, &["/home/ann".into()]);
-        assert_eq!(out.matches("-F dir=/home/ann -F exe=/usr/bin/bash").count(), never.len());
+        assert_eq!(out.matches("-F dir=/home/ann -F exe=/usr/bin/bash").count(), never.len() + always.len());
     }
 
     /// A machine for the tests: aarch64-like calls, a few paths, links resolved.
