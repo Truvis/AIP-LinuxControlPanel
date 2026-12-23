@@ -45,28 +45,32 @@ fn is_delimiter(row: &str) -> bool {
 /// HTML tags out; an image keeps its alt text, a line break becomes a space.
 fn strip_html(s: &str) -> String {
     let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('<') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i..];
-        match after.find('>') {
-            Some(j) if after[1..j].chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '/') => {
-                let tag = &after[1..j];
+    let mut at = 0;
+    // the next >, looked for again only once it is behind: not to the end of the line for every <
+    let mut end = s.find('>');
+    while let Some(i) = s[at..].find('<').map(|i| at + i) {
+        out.push_str(&s[at..i]);
+        if end.is_some_and(|j| j < i) {
+            end = s[i..].find('>').map(|j| i + j);
+        }
+        match end {
+            Some(j) if s[i + 1..j].chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '/') => {
+                let tag = &s[i + 1..j];
                 if tag.starts_with("img") {
                     let alt = tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next()).unwrap_or("image");
                     out.push_str(&format!("[{alt}]"));
                 } else if tag.starts_with("br") {
                     out.push(' ');
                 }
-                rest = &after[j + 1..];
+                at = j + 1;
             }
             _ => {
                 out.push('<');
-                rest = &after[1..];
+                at = i + 1;
             }
         }
     }
-    out.push_str(rest);
+    out.push_str(&s[at..]);
     out
 }
 
@@ -94,6 +98,26 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
         }
     };
     let word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
+    // Where each mark can close, found once for the line: a report can hold a process's argument
+    // of any length, and one of nothing but [ would be read to its end for each of them.
+    let next = |c: char| {
+        let mut v = vec![usize::MAX; chars.len() + 1];
+        for i in (0..chars.len()).rev() {
+            v[i] = if chars[i] == c { i } else { v[i + 1] };
+        }
+        v
+    };
+    let (bracket, paren) = (next(']'), next(')'));
+    let underscore = chars.iter().rposition(|&c| c == '_').unwrap_or(0);
+    // how many ` in a row from each place on, and where the runs of each length start
+    let mut run = vec![0usize; chars.len() + 1];
+    for i in (0..chars.len()).rev() {
+        run[i] = if chars[i] == '`' { run[i + 1] + 1 } else { 0 };
+    }
+    let mut runs: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    for i in (0..chars.len()).filter(|&i| run[i] > 0 && (i == 0 || run[i - 1] == 0)) {
+        runs.entry(run[i]).or_default().push(i);
+    }
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -103,26 +127,28 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
             i += 2;
             continue;
         }
-        // `code`: as written, in its own colour
+        // `code`: as written, in its own colour; a run of ` with no other as long is text
         if c == '`' {
-            let ticks = chars[i..].iter().take_while(|&&x| x == '`').count();
-            let close = (i + ticks..chars.len()).find(|&j| chars[j..].iter().take_while(|&&x| x == '`').count() == ticks && chars.get(j.wrapping_sub(1)) != Some(&'`'));
-            if let Some(j) = close {
+            let ticks = run[i];
+            let close = runs.get(&ticks).and_then(|v| v.get(v.partition_point(|&j| j < i + ticks)));
+            if let Some(&j) = close {
                 flush(&mut buf, &mut spans, bold, italic);
                 let code: String = chars[i + ticks..j].iter().collect();
                 spans.push(Span::styled(code.trim().to_string(), Style::new().fg(CYAN)));
                 i = j + ticks;
                 continue;
             }
+            buf.extend(&chars[i..i + ticks]);
+            i += ticks;
+            continue;
         }
         // ![alt](src) and [text](url)
         let image = c == '!' && chars.get(i + 1) == Some(&'[');
         if c == '[' || image {
             let open = if image { i + 1 } else { i };
-            if let Some(close) = chars[open..].iter().position(|&x| x == ']').map(|p| open + p)
-                && chars.get(close + 1) == Some(&'(')
-                && let Some(end) = chars[close + 2..].iter().position(|&x| x == ')').map(|p| close + 2 + p)
-            {
+            let close = bracket[open];
+            if close != usize::MAX && chars.get(close + 1) == Some(&'(') && paren[close + 2] != usize::MAX {
+                let end = paren[close + 2];
                 flush(&mut buf, &mut spans, bold, italic);
                 let label: String = chars[open + 1..close].iter().collect();
                 let url: String = chars[close + 2..end].iter().collect();
@@ -153,7 +179,7 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
             let after = chars.get(i + 1);
             let opens = !italic && after.is_some_and(|a| !a.is_whitespace()) && (c == '*' || !word(before));
             let closes = italic && before.is_some_and(|b| !b.is_whitespace()) && (c == '*' || !word(after));
-            if (opens || closes) && (c == '*' || chars[i + 1..].contains(&'_') || closes) {
+            if (opens || closes) && (c == '*' || underscore > i || closes) {
                 flush(&mut buf, &mut spans, bold, italic);
                 italic = !italic;
                 i += 1;
@@ -366,6 +392,22 @@ mod tests {
         assert!(out[1].starts_with("  ──────────────") && out[1].contains("─┼─"));
         assert_eq!(out[2], "  ssh-root-login │ fail  ");
         assert_eq!(out[3], "  a | b          │ ok    ", "an escaped pipe stays in its cell");
+    }
+
+    /// A long line of openers that never close (a process's argument in an exported report) takes
+    /// no longer than any other: each looked for its end to the end of the line.
+    #[test]
+    fn unclosed_marks_in_a_long_line_are_quick() {
+        for s in ["[", "![", "[a](", "[ ] ", "`a``b", "`", "<", "<a ", "_a ", "*a "] {
+            let line = format!("x {}", s.repeat(60_000 / s.len()));
+            let t = std::time::Instant::now();
+            let out = text(&render(&line));
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{s:?}: {:?}", t.elapsed());
+            assert!(!out.is_empty());
+        }
+        // what an unclosed mark leaves is its own text
+        assert_eq!(text(&render("a [b `c ``d` <e f ``g` h")), ["a [b c ``d <e f ``g` h"]);
+        assert_eq!(text(&render("[a] (b) [c](d `e` ``f`g``")), ["[a] (b) [c](d e f`g"]);
     }
 
     /// An escape sequence in the file reaches no terminal.
