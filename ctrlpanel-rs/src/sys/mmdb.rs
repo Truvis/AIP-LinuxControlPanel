@@ -220,7 +220,9 @@ impl Db {
         let mut p = at + 1;
         let mut kind = ctrl >> 5;
         if kind == 0 {
-            kind = 7 + self.byte(p)?;
+            // an extended type: its number less 7 is the next byte. The format defines none past
+            // 15, so a byte that doesn't fit is damage, not type 249 wrapped round to type 0
+            kind = self.byte(p)?.checked_add(7).ok_or_else(|| bad("an extended type that doesn't exist"))?;
             p += 1;
         }
         if kind == 1 {
@@ -729,6 +731,17 @@ mod tests {
             o.push('\n');
         }
         std::fs::write(out, o).unwrap();
+    }
+
+    /// An extended type is 7 plus the next byte: a byte too large to add to is damage, and must
+    /// not wrap round to a type that exists.
+    #[test]
+    fn an_extended_type_that_does_not_exist_is_refused() {
+        for b in [9u8, 248, 249, 250, 255] {
+            let file = [MARKER, &[0x01, b, 0, 0, 0, 0]].concat();
+            let e = Db::from_bytes(file).err().unwrap();
+            assert!(e.contains(if b > 248 { "extended type" } else { "a field of type" }), "{b}: {e}");
+        }
     }
 
     #[test]
