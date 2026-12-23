@@ -24,7 +24,7 @@ use crate::sys::suspect::{programs, startup_signs};
 /// directory weak (toolchains live in ~/.cargo, ~/.bun, ~/.nvm); `rm -f /tmp/x` or a hidden file
 /// as an argument is neither. The shapes of a download run at once, base64 decoded to run, or a
 /// reverse shell are judged on the whole line, and are strong.
-fn exec_signs(cmd: &str) -> (Vec<String>, Vec<String>) {
+pub(crate) fn exec_signs(cmd: &str) -> (Vec<String>, Vec<String>) {
     let mut strong: Vec<String> = startup_signs(cmd).into_iter().filter(|s| !s.starts_with("uses a hidden") && !s.starts_with("runs something from a temporary")).collect();
     let mut weak = Vec::new();
     for t in programs(cmd) {
@@ -57,7 +57,7 @@ fn plain(p: &str) -> String {
 /// The first of the programs `cmd` runs that sits in a package directory although no package
 /// installed it. A shell or interpreter from a package is no answer by itself: what it is given
 /// to run counts as well (`/bin/sh /usr/lib/x`).
-fn unowned_program(ctx: &Ctx, cmd: &str) -> Option<String> {
+pub(crate) fn unowned_program(ctx: &Ctx, cmd: &str) -> Option<String> {
     programs(cmd).iter().map(|p| plain(p)).find(|p| package_tree(p) && ctx.root.p(p).is_file() && ctx.owner(p) == Some(None))
 }
 

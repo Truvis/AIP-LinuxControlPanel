@@ -1942,6 +1942,15 @@ pub fn rk_unpackaged_detect(ctx: &Ctx, _: &Check) -> Finding {
     rk_finding(&hits, &summary, &format!("every program in the system's directories is a package's ({summary})"), true)
 }
 
+/// Hooks of the package managers, logrotate, sleep, Python and sudo that no package brought.
+pub fn rk_hooks_detect(ctx: &Ctx, _: &Check) -> Finding {
+    let (hits, summary) = crate::sys::footholds::hooks(ctx);
+    if summary.starts_with("no package database") {
+        return Finding::na(summary);
+    }
+    rk_finding(&hits, &summary, &format!("every hook that runs code on its own is a package's ({summary})"), true)
+}
+
 /// Processes that disguise what they run.
 pub fn rk_masquerade_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.is_root && !ctx.is_fake() {

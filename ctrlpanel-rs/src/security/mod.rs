@@ -1618,7 +1618,7 @@ impl Matched {
     fn everyone(&self) -> bool {
         let c = self.criteria.to_ascii_lowercase().replace('=', " ");
         let w: Vec<&str> = c.split_whitespace().collect();
-        w == ["all"] || (!w.is_empty() && w.len() % 2 == 0 && w.chunks(2).all(|p| !p[1].contains('!') && p[1].split(',').any(|v| matches!(v, "*" | "0.0.0.0/0" | "*.*.*.*"))))
+        w == ["all"] || (!w.is_empty() && w.len().is_multiple_of(2) && w.chunks(2).all(|p| !p[1].contains('!') && p[1].split(',').any(|v| matches!(v, "*" | "0.0.0.0/0" | "*.*.*.*"))))
     }
 }
 

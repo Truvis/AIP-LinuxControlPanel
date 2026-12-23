@@ -1072,6 +1072,7 @@ pub fn quick(ctx: &Ctx) -> Report {
         r.add("Boot chain", footholds::boot_chain(ctx));
     }
     r.add("Unpackaged programs", footholds::unpackaged(ctx));
+    r.add("Hooks", footholds::hooks(ctx));
     r.add("Hidden sockets", hidden_sockets(ctx));
     r.add("Packet filters", packet_filters(ctx));
     r.add("Known files", known_files(ctx));
