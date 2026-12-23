@@ -446,10 +446,12 @@ pub fn upload_off_plan(st: &State) -> Result<Plan, String> {
         Some((u, f)) if f != UPLOAD_DROPIN => return Err(format!("{f} sets the upload to {u}, not the panel: change it there")),
         _ => {}
     }
-    let mut plan = Plan::new("Stop uploading the journal (systemd-journal-upload)", "logfwd").step(Step::Remove { path: UPLOAD_DROPIN.into() });
+    let mut plan = Plan::new("Stop uploading the journal (systemd-journal-upload)", "logfwd");
+    // before its URL goes, so that a rollback, which runs backwards, starts it with the URL back
     if st.upload_active {
-        plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", UPLOAD_UNIT], &["systemctl", "enable", "--now", UPLOAD_UNIT]));
+        plan.steps.push(systemd::stop_step(UPLOAD_UNIT, Now { enabled: st.upload_enabled, active: true }));
     }
+    plan.steps.push(Step::Remove { path: UPLOAD_DROPIN.into() });
     Ok(plan)
 }
 
@@ -627,9 +629,11 @@ mod tests {
         let other = State { upload_url: Some(("http://x:19532".into(), "/etc/systemd/journal-upload.conf".into())), ..s.clone() };
         assert!(upload_plan(&ctx, &other, "http://collector:19532", "", "", "").unwrap_err().contains("change it there"));
         assert!(upload_off_plan(&other).unwrap_err().contains("not the panel"));
-        let ours = State { upload_url: Some(("http://collector:19532".into(), UPLOAD_DROPIN.into())), upload_active: true, ..s.clone() };
+        let ours = State { upload_url: Some(("http://collector:19532".into(), UPLOAD_DROPIN.into())), upload_active: true, upload_enabled: true, ..s.clone() };
         let off = upload_off_plan(&ours).unwrap();
-        assert!(matches!(&off.steps[..], [Step::Remove { .. }, Step::Run { argv, .. }] if argv.join(" ") == "systemctl disable --now systemd-journal-upload.service"));
+        // stopped before its URL goes, so that a rollback starts it with the URL back: without one it fails
+        assert!(matches!(&off.steps[..], [Step::Run { argv, .. }, Step::Remove { .. }] if argv.join(" ") == "systemctl disable --now systemd-journal-upload.service"), "{:?}", off.steps);
+        assert!(matches!(&off.steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "systemctl enable --now systemd-journal-upload.service"));
         assert!(upload_plan(&ctx, &s, "ftp://x", "", "", "").is_err());
         let _ = std::fs::remove_dir_all(&r.0);
     }

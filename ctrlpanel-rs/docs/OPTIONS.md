@@ -317,7 +317,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `netdisk down DEVICE\|TARGET` | Disconnect or log out for now (not while mounted); nbdtab, the node record and boot settings stay, so `up` brings it back | `--yes`, `--dry-run` | yes |
 | `ldap` (`ldap show`) | Where accounts come from (nsswitch.conf), SSSD's domains with their server, base, TLS and certificate checking, the PAM wiring (authselect, pam_sss, home directories), nslcd; a domain without verified TLS is flagged | `--json` | for sssd.conf (root's only) |
 | `ldap join SERVER BASE [tls starttls\|ldaps\|none] [ca FILE] [name NAME] [nohome] [nocache]` | Join an LDAP directory through SSSD: packages, the domain in sssd.conf (0600), sssctl config-check, NSS and PAM (authselect on RHEL with a backup, pam-auth-update on Debian and Ubuntu), home directories at first login, sssd started; waits to be kept after a directory user logs in | `--yes`, `--dry-run` | yes |
-| `ldap leave NAME` | Remove an SSSD domain; with none left, sssd stops and the file goes | `--yes`, `--dry-run` | yes |
+| `ldap leave NAME` | Remove an SSSD domain; with none turned on any more sssd stops, and with none left the file goes | `--yes`, `--dry-run` | yes |
 | `ldap lookup USER` | Look a user up as logins do (getent passwd, id): local or from the directory | | no |
 | `ldap flush` | Clear SSSD's cache (sss_cache -E) | `--yes`, `--dry-run` | yes |
 | `raid schedule` | Check the arrays on a schedule: checkarray (AUTOCHECK=true) or the mdcheck timers on Debian, raid-check.timer on the RHEL family | `--yes`, `--dry-run` | yes |
