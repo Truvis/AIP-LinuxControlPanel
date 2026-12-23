@@ -150,12 +150,14 @@ pub fn parse_exim_bp(t: &str) -> Vec<EximMsg> {
         }
         let f: Vec<&str> = l.split_whitespace().collect();
         let age = f.first().and_then(|a| {
-            let (n, u) = a.split_at(a.len().saturating_sub(1));
-            let n: f64 = n.parse().ok()?;
+            // the last character, not the last byte: on a recipient's line this is an address,
+            // which can end in any character
+            let u = a.chars().next_back()?;
+            let n: f64 = a.strip_suffix(u)?.parse().ok()?;
             Some(n * match u {
-                "m" => 60.0,
-                "h" => 3600.0,
-                "d" => 86_400.0,
+                'm' => 60.0,
+                'h' => 3600.0,
+                'd' => 86_400.0,
                 _ => return None,
             })
         });
@@ -444,6 +446,8 @@ mod tests {
         let q = parse_exim_bp("25h  2.1K 1xcZW2-0003eW-0C <> *** frozen ***\n          a@b.example\n\n 3d   512 1xcZWM-000000003g9-2727 <x@y.example>\n        D c@d.example\n          e@f.example\n\n");
         assert_eq!((q[0].age, q[0].sender.as_str(), q[0].frozen, q[0].size.as_str()), (90_000.0, "", true, "2.1K"));
         assert_eq!((q[1].age, q[1].frozen, q[1].to.clone()), (259_200.0, false, vec!["e@f.example".to_string()]));
+        // a recipient that ends in a letter of more than one byte (SMTPUTF8)
+        assert_eq!(parse_exim_bp("12m   428 1xcZW2-0003eW-0C <root@host>\n          josé@exampleé\n")[0].to, ["josé@exampleé"]);
         assert!(exim_id(&q[1].id) && !exim_id("-Mrm") && !exim_id("1xcZW2 -0003eW-0C"));
         assert!(exim_action("delete", "-qff").is_err() && exim_action("freeze", "1xcZW2-0003eW-0C").is_ok());
         // freeze and thaw undo each other
