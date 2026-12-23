@@ -16,7 +16,7 @@
 //! | SELinux file contexts | `semanage fcontext -l -C` (the local rules) | `semanage fcontext -a`/`-m`/`-d`, then `restorecon -RF` on the path (the opposite, relabelled after) | semanage-fcontext(8), restorecon(8) |
 //! | SELinux permissive domains | `semanage permissive -l` | `semanage permissive -a`/`-d` (the other) | semanage-permissive(8) |
 //! | SELinux policy modules | `semodule --list-modules=full` | `semodule -e`/`-d` (the other); a local one (priority 400) `-X 400 -i FILE` / `-X 400 -r` (saved first with `-X 400 --cil -E`, which rollback installs again) | semodule(8) |
-//! | AppArmor profiles | /sys/kernel/security/apparmor/profiles, /etc/apparmor.d/disable | `aa-complain`/`aa-enforce`/`aa-disable FILE` (the mode it had) | aa-complain(8), aa-enforce(8), aa-disable(8) |
+//! | AppArmor profiles | /sys/kernel/security/apparmor/profiles, /etc/apparmor.d/disable | `aa-complain`/`aa-enforce`/`aa-disable FILE` (the file and its links as they were, loaded again) | aa-complain(8), aa-enforce(8), aa-disable(8) |
 //! | AppArmor profiles of ctrlpanel's | /etc/apparmor.d/ctrlpanel.NAME | written, checked with `apparmor_parser -Q -K`, loaded with `apparmor_parser -r` (unloaded with `-R`, removed) | apparmor_parser(8) |
 //! | LSMs | /sys/kernel/security/lsm (active), CONFIG_LSM in /boot/config-RELEASE (built-in order) | the `lsm=` kernel parameter (Startup > Boot's plan) | admin-guide/LSM/index.rst |
 //!
@@ -268,12 +268,56 @@ pub fn profile_plan(r: &Rule, enforce: bool) -> Result<Plan, String> {
     with_aa_utils(profile_plan_for(r, enforce)?, have, fam)
 }
 
+/// Whether a profile in this file allows its program everything (flags=(unconfined), or AppArmor 4's
+/// default_allow): it is there to give the program a name, or user namespaces, and has no rules for
+/// what it does. aa-enforce takes these flags out, which leaves a profile that allows next to
+/// nothing.
+fn allows_everything(text: &str) -> bool {
+    text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| l.ends_with('{')).filter_map(|l| l.rsplit_once('(')?.1.split_once(')')).any(|(flags, _)| flags.split([',', ' ']).any(|f| matches!(f, "unconfined" | "default_allow")))
+}
+
+/// `name` in the folder `sub` (disable, force-complain) beside profile file `file`: a link there
+/// keeps the profile from loading, or has it loaded in complain mode (apparmor_parser(8)).
+fn aa_link(file: &str, sub: &str) -> String {
+    let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+    format!("{dir}/{sub}/{name}")
+}
+
+/// The steps that run `tool` (aa-complain, aa-enforce, aa-disable) on the file of profile `r` such
+/// that a rollback puts back exactly what was there. The tools rewrite the file's flags and take the
+/// links in disable/ and force-complain/ away, and none of them undoes another: aa-enforce makes a
+/// confined profile out of one that allowed everything. So the file is saved, the links are removed
+/// as steps of their own, and last, once those are back, the kernel gets the profile again.
+fn aa_steps(r: &Rule, tool: &str) -> Vec<Step> {
+    let linked = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let loaded = r.state != "disabled";
+    let mut v = Vec::new();
+    if loaded {
+        // the first step's undo runs last
+        v.push(Step::run_undo(&["true"], &["apparmor_parser", "-r", &r.file]));
+    }
+    let disable = aa_link(&r.file, "disable");
+    if tool == "aa-disable" {
+        let undo: Vec<&str> = if linked(&disable) { vec!["true"] } else { vec!["rm", "-f", "--", &disable] };
+        v.push(Step::run_undo(&[tool, &r.file], &undo));
+        return v;
+    }
+    v.push(Step::Snapshot { path: r.file.clone() });
+    v.extend([disable].into_iter().chain((tool == "aa-enforce").then(|| aa_link(&r.file, "force-complain"))).filter(|l| linked(l)).map(|path| Step::Unlink { path }));
+    let undo: Vec<&str> = if loaded { vec!["true"] } else { vec!["apparmor_parser", "-R", &r.file] };
+    v.push(Step::run_undo(&[tool, &r.file], &undo));
+    v
+}
+
 fn profile_plan_for(r: &Rule, enforce: bool) -> Result<Plan, String> {
     if r.file.is_empty() {
         return Err(format!("{}: no file in /etc/apparmor.d defines it (a profile loaded by a program, such as a snap's, is managed by that program)", r.name));
     }
-    let (a, b) = if enforce { ("aa-enforce", "aa-complain") } else { ("aa-complain", "aa-enforce") };
-    let mut p = Plan::new(format!("AppArmor {}: {}", r.name, if enforce { "enforce" } else { "complain" }), "security").step(Step::run_undo(&[a, &r.file], &[b, &r.file]));
+    if enforce && (r.state == "unconfined" || allows_everything(&crate::util::read(&r.file))) {
+        return Err(format!("{} allows its program everything on purpose (flags=(unconfined) in {}): it has no rules for what the program does, so enforcing it would block nearly all of it", r.name, r.file));
+    }
+    let mut p = Plan::new(format!("AppArmor {}: {}", r.name, if enforce { "enforce" } else { "complain" }), "security");
+    p.steps = aa_steps(r, if enforce { "aa-enforce" } else { "aa-complain" });
     p.notes.push(if enforce { "denials are blocked again: a program that needs more than its profile allows fails" } else { "the profile only logs what it would deny (journal: apparmor=\"ALLOWED\"): use it to find what a profile is missing" }.into());
     Ok(p)
 }
@@ -620,7 +664,9 @@ pub fn declared_name(text: &str) -> Option<String> {
 /// The plan that disables a profile (aa-disable) or enables a disabled one (aa-enforce).
 pub fn disable_plan(r: &Rule, disable: bool) -> Result<Plan, String> {
     let (have, fam) = aa_utils();
-    with_aa_utils(disable_plan_for(r, disable)?, have, fam)
+    let p = disable_plan_for(r, disable)?;
+    let uses = p.steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv[0].starts_with("aa-")));
+    with_aa_utils(p, have || !uses, fam)
 }
 
 /// Profiles disabled through /etc/apparmor.d/disable (aa-disable links the profile's file
@@ -643,8 +689,8 @@ pub fn local_override(file: &str, text: &str) -> Option<String> {
     text.lines().any(|l| l.trim_start().trim_start_matches('#').trim_start().starts_with("include") && l.contains(&inc)).then(|| format!("/etc/apparmor.d/local/{base}"))
 }
 
-/// Disable profile `r` (unloaded, and kept from loading at boot), undone by putting it back in
-/// the mode it had; or enable a disabled one in enforce mode.
+/// Disable profile `r` (unloaded, and kept from loading at boot), undone by loading it again as it
+/// was; or enable a disabled one, in enforce mode unless it allows everything.
 fn disable_plan_for(r: &Rule, disable: bool) -> Result<Plan, String> {
     if r.file.is_empty() {
         return Err(format!("{}: no file in /etc/apparmor.d defines it (a profile loaded by a program, such as a snap's, is managed by that program)", r.name));
@@ -653,15 +699,23 @@ fn disable_plan_for(r: &Rule, disable: bool) -> Result<Plan, String> {
         if r.state == "disabled" {
             return Err(format!("{} is disabled already", r.name));
         }
-        let back = if r.state == "complain" { "aa-complain" } else { "aa-enforce" };
-        let mut p = Plan::new(format!("AppArmor {}: disable", r.name), "security").step(Step::run_undo(&["aa-disable", &r.file], &[back, &r.file]));
+        let mut p = Plan::new(format!("AppArmor {}: disable", r.name), "security");
+        p.steps = aa_steps(r, "aa-disable");
         p.notes.push("the program runs unconfined from its next start (aa-disable unloads the profile and keeps it from loading at boot)".into());
         Ok(p)
     } else {
         if r.state != "disabled" {
             return Err(format!("{} isn't disabled", r.name));
         }
-        Ok(Plan::new(format!("AppArmor {}: enable (enforce)", r.name), "security").step(Step::run_undo(&["aa-enforce", &r.file], &["aa-disable", &r.file])))
+        if allows_everything(&crate::util::read(&r.file)) {
+            // as its file says: aa-enforce would confine a program the profile has no rules for
+            return Ok(Plan::new(format!("AppArmor {}: enable (unconfined, as its file says)", r.name), "security")
+                .step(Step::Unlink { path: aa_link(&r.file, "disable") })
+                .step(Step::run_undo(&["apparmor_parser", "-r", &r.file], &["apparmor_parser", "-R", &r.file])));
+        }
+        let mut p = Plan::new(format!("AppArmor {}: enable (enforce)", r.name), "security");
+        p.steps = aa_steps(r, "aa-enforce");
+        Ok(p)
     }
 }
 
@@ -864,12 +918,12 @@ mod tests {
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "setsebool -P httpd_can_network_connect on" && u.join(" ") == "setsebool -P httpd_can_network_connect off"));
         assert!(boolean_plan("x; rm", true).is_err());
         let r = Rule { name: "/usr/sbin/cupsd".into(), state: "enforce".into(), file: "/etc/apparmor.d/usr.sbin.cupsd".into() };
-        assert!(matches!(&profile_plan_for(&r, false).unwrap().steps[0], Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd"));
+        assert!(profile_plan_for(&r, false).unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd")));
         assert!(profile_plan_for(&Rule { file: String::new(), ..r.clone() }, false).is_err());
         // Debian 12's cloud image has no aa-complain: apparmor-utils comes first, and goes on a rollback
         let p = with_aa_utils(profile_plan_for(&r, false).unwrap(), false, crate::distro::Family::Debian).unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "apt-get -y install apparmor-utils" && u.iter().any(|w| w == "apparmor-utils")), "{:?}", p.steps[0]);
-        assert_eq!(with_aa_utils(profile_plan_for(&r, false).unwrap(), true, crate::distro::Family::Debian).unwrap().steps.len(), 1);
+        assert_eq!(with_aa_utils(profile_plan_for(&r, false).unwrap(), true, crate::distro::Family::Debian).unwrap().steps, profile_plan_for(&r, false).unwrap().steps);
         let m = mode_plan("Enforcing", "SELINUX=enforcing\n", "permissive").unwrap();
         assert!(matches!(&m.steps[0], Step::Run { argv, .. } if argv.join(" ") == "setenforce 0"));
         assert!(mode_plan("Enforcing", "", "disabled").is_err());
@@ -938,13 +992,66 @@ mod tests {
         assert!(module_plan(&mods, "a;b", &ModAction::Disable, 1).is_err());
     }
 
+    /// A rollback puts an AppArmor profile back as it was: the file with its flags, the links in
+    /// disable/ and force-complain/ that the aa-* tools take away or make, and, once those are there,
+    /// the profile the kernel had. Ubuntu 24.04 has some 90 profiles like runc's, which name a program
+    /// and allow it everything (flags=(unconfined)): enforced, they block all it does, so that is
+    /// refused, and enabling one again loads it as its file says.
+    #[test]
+    fn apparmor_rollback_restores_the_profile_exactly() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-aa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["disable", "force-complain"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let runc = "abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile runc /usr/sbin/runc flags=(unconfined) {\n  userns,\n}\n";
+        std::fs::write(f("runc"), runc).unwrap();
+        std::fs::write(f("man"), "/usr/bin/man {\n  include <abstractions/base>\n}\n").unwrap();
+        let rule = |n: &str, state: &str| Rule { name: n.into(), state: state.into(), file: f(n) };
+        let run = |a: &[&str], u: &[&str]| Step::run_undo(a, u);
+        let reload = |n: &str| run(&["true"], &["apparmor_parser", "-r", &f(n)]);
+
+        let e = profile_plan_for(&rule("runc", "unconfined"), true).unwrap_err();
+        assert!(e.contains("flags=(unconfined)") && e.contains("block"), "{e}");
+        // the kernel may say another mode (a profile changed and not loaded yet): the file decides too
+        assert!(profile_plan_for(&rule("runc", "complain"), true).is_err());
+        let p = profile_plan_for(&rule("runc", "unconfined"), false).unwrap();
+        assert_eq!(p.steps, [reload("runc"), Step::Snapshot { path: f("runc") }, run(&["aa-complain", &f("runc")], &["true"])]);
+        let p = disable_plan_for(&rule("runc", "unconfined"), true).unwrap();
+        assert_eq!(p.steps, [reload("runc"), run(&["aa-disable", &f("runc")], &["rm", "-f", "--", &f("disable/runc")])]);
+
+        symlink(f("runc"), f("disable/runc")).unwrap();
+        let p = disable_plan_for(&rule("runc", "disabled"), false).unwrap();
+        assert_eq!(p.steps, [Step::Unlink { path: f("disable/runc") }, run(&["apparmor_parser", "-r", &f("runc")], &["apparmor_parser", "-R", &f("runc")])]);
+        assert!(p.title.contains("unconfined") && !p.title.contains("enforce"), "{}", p.title);
+
+        // both links, as Debian's packages use them: aa-enforce takes them away
+        symlink(f("man"), f("force-complain/man")).unwrap();
+        let p = profile_plan_for(&rule("man", "complain"), true).unwrap();
+        assert_eq!(p.steps, [reload("man"), Step::Snapshot { path: f("man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["true"])]);
+        symlink(f("man"), f("disable/man")).unwrap();
+        let p = disable_plan_for(&rule("man", "disabled"), false).unwrap();
+        assert_eq!(p.steps, [Step::Snapshot { path: f("man") }, Step::Unlink { path: f("disable/man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["apparmor_parser", "-R", &f("man")])]);
+        // aa-complain leaves force-complain/ alone; aa-disable leaves a link that is there
+        let p = profile_plan_for(&rule("man", "enforce"), false).unwrap();
+        assert_eq!(p.steps, [reload("man"), Step::Snapshot { path: f("man") }, Step::Unlink { path: f("disable/man") }, run(&["aa-complain", &f("man")], &["true"])]);
+        assert_eq!(disable_plan_for(&rule("man", "enforce"), true).unwrap().steps.last(), Some(&run(&["aa-disable", &f("man")], &["true"])));
+
+        for (t, yes) in [("profile x flags = (attach_disconnected,unconfined) {", true), ("/usr/bin/x (default_allow) {", true), ("  profile x /usr/bin/x {  # unconfined (unconfined)", false), ("# profile x flags=(unconfined) {", false), ("profile \"a b\" flags=(complain) {", false), ("  change_profile -> unconfined,", false)] {
+            assert_eq!(allows_everything(t), yes, "{t}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// AppArmor: disable (undone to the mode it had), enable, a new profile, removing only
     /// ctrlpanel's own.
     #[test]
     fn apparmor_changes() {
         let r = Rule { name: "/usr/bin/man".into(), state: "complain".into(), file: "/etc/apparmor.d/usr.bin.man".into() };
         let d = disable_plan_for(&r, true).unwrap();
-        assert!(matches!(&d.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "aa-disable /etc/apparmor.d/usr.bin.man" && u.join(" ") == "aa-complain /etc/apparmor.d/usr.bin.man"));
+        assert!(matches!(d.steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv.join(" ") == "aa-disable /etc/apparmor.d/usr.bin.man" && u.join(" ") == "rm -f -- /etc/apparmor.d/disable/usr.bin.man"), "{:?}", d.steps);
         // Debian 12's tcpdump profile, disabled (aa-disable's link in disable/), and man's
         let off = disabled_profiles(&[
             ("/etc/apparmor.d/usr.bin.tcpdump".into(), "# vim:syntax=apparmor\n#include <tunables/global>\n\nprofile tcpdump /usr/bin/tcpdump {\n  #include <abstractions/base>\n  #include <local/usr.bin.tcpdump>\n}\n".into()),
@@ -958,7 +1065,7 @@ mod tests {
         assert_eq!(local_override("/etc/apparmor.d/usr.bin.tcpdump", "  #include <local/usr.bin.tcpdump>\n").as_deref(), Some("/etc/apparmor.d/local/usr.bin.tcpdump"));
         assert_eq!(local_override("/etc/apparmor.d/x", "  include if exists <local/x>\n").as_deref(), Some("/etc/apparmor.d/local/x"));
         assert_eq!(local_override("/etc/apparmor.d/x", "  # see local/README\n"), None);
-        assert!(matches!(&disable_plan_for(&off[0], false).unwrap().steps[0], Step::Run { argv, undo: Some(u) } if argv[0] == "aa-enforce" && u[0] == "aa-disable"));
+        assert!(matches!(disable_plan_for(&off[0], false).unwrap().steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv[0] == "aa-enforce" && u.join(" ") == "apparmor_parser -R /etc/apparmor.d/usr.bin.tcpdump"));
         assert!(disable_plan_for(&off[0], true).unwrap_err().contains("already"));
         let p = new_profile_plan("myapp", "/usr/local/bin/myapp", true, false, true).unwrap();
         assert!(matches!(&p.steps[0], Step::Write { path, content, .. } if path == "/etc/apparmor.d/ctrlpanel.myapp" && content.contains("abi <abi/3.0>,") && content.contains("profile myapp /usr/local/bin/myapp flags=(complain) {")));
