@@ -32,6 +32,8 @@ pub mod persist;
 pub mod sudoers;
 /// Who is certain to become root when root itself can't log in.
 mod admins;
+/// Whether a PAM stack refuses somebody without credentials, walked as libpam walks it.
+pub mod pamstack;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

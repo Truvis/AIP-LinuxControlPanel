@@ -8,7 +8,7 @@
 //!
 //! | check | where | real cases |
 //! |---|---|---|
-//! | auth-pam-stack | PAM modules, pam_permit, pam_exec | Plague (Nextron, 2025), UNC3886's MEDUSA (Mandiant), Ebury, Skidmap; ATT&CK T1556.003 |
+//! | auth-pam-stack | PAM modules, the logins' auth stacks (see [`pamstack`]), pam_exec | Plague (Nextron, 2025), UNC3886's MEDUSA (Mandiant), Ebury, Skidmap; ATT&CK T1556.003 |
 //! | persist-udev-run | udev rules that run programs | sedexp (Aon, 2024), REPTILE; ATT&CK T1546.017; CISA CM0138 |
 //! | persist-systemd-units | units, drop-ins and generators | RotaJakiro (360 Netlab), UNC3886 (Mandiant); ATT&CK T1543.002 |
 //! | persist-suspicious | cron, at, anacron, profile.d, motd, autostart, rc.local, udev | Kinsing, Rocke, GoldMax; ATT&CK T1053.003, T1546.004, T1547.013 |
@@ -16,6 +16,7 @@
 //! | priv-file-caps | file capabilities that amount to setuid | ATT&CK T1548; Elastic's setcap setuid/setgid rule |
 
 use super::extra::{items, verdict};
+use super::pamstack::{self, Verdict};
 use super::{Check, Ctx, Finding};
 use crate::sys::suspect::{programs, startup_signs};
 
@@ -117,10 +118,18 @@ pub(crate) fn pam_text(text: &str) -> Vec<String> {
 /// out, a bracketed control kept whole. libpam compares types and controls ignoring case
 /// (libpam/pam_handlers.c), so both are in lower case here: `Auth Sufficient` is a rule as well.
 pub fn pam_rules(text: &str) -> Vec<(String, String, String, Vec<String>)> {
+    pam_lines_all(text).into_iter().filter(|r| !r.0.starts_with('@') && !r.2.is_empty()).collect()
+}
+
+/// [`pam_rules`] with the lines it leaves out: `@include FILE` as ("@include", "", FILE), and a rule
+/// without a module, which is empty then.
+pub(super) fn pam_lines_all(text: &str) -> Vec<(String, String, String, Vec<String>)> {
     let mut v = Vec::new();
     for l in pam_text(text) {
         let l = l.trim();
         if l.starts_with('@') {
+            let mut w = l.split_whitespace();
+            v.push((w.next().unwrap_or("").to_ascii_lowercase(), String::new(), w.next().unwrap_or("").to_string(), Vec::new()));
             continue;
         }
         let ty = l.split_whitespace().next().unwrap_or("").trim_start_matches('-').to_ascii_lowercase();
@@ -135,16 +144,15 @@ pub fn pam_rules(text: &str) -> Vec<(String, String, String, Vec<String>)> {
             (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").trim_start())
         };
         let mut w = rest.split_whitespace();
-        let Some(module) = w.next() else { continue };
-        v.push((ty, ctl.to_ascii_lowercase(), module.to_string(), w.map(str::to_string).collect()));
+        let module = w.next().unwrap_or("").to_string();
+        v.push((ty, ctl.to_ascii_lowercase(), module, w.map(str::to_string).collect()));
     }
     v
 }
 
 /// The pam.d files that authenticate people (logins, su and sudo, the shared stacks they
-/// include, display managers, polkit): pam_permit as sufficient in one of these lets anyone in.
-/// Others may use it on purpose (Arch's system-services, for services that authenticate
-/// nobody).
+/// include, display managers, polkit): one of these that refuses nobody lets anyone in. Others
+/// may do so on purpose (Arch's system-services, for services that authenticate nobody).
 const LOGIN_STACKS: [&str; 28] = [
     "doas", "kde", "fingerprint-auth", "smartcard-auth",
     "sshd", "login", "remote", "su", "su-l", "sudo", "sudo-i", "runuser-l", "common-auth", "system-auth", "password-auth", "system-login",
@@ -155,14 +163,27 @@ const LOGIN_STACKS: [&str; 28] = [
 /// in the auth stack for everyone, every local account or every regular one (each module's
 /// pam_sm_authenticate in <https://github.com/linux-pam/linux-pam/tree/master/modules>).
 /// Err: only some people, for review.
-fn never_refuses(module: &str, args: &[String]) -> Option<Result<String, String>> {
+pub(super) fn never_refuses(module: &str, args: &[String]) -> Option<Result<String, String>> {
     match module {
         "pam_permit.so" => Some(Ok("lets anyone in".into())),
-        "pam_debug.so" => Some(Ok("lets anyone in (it is for testing PAM)".into())),
+        // it answers what auth= says: authselect puts `auth=authinfo_unavail` into unused stacks
+        "pam_debug.so" => (!args.iter().any(|a| a.starts_with("auth=") && a != "auth=success")).then(|| Ok("lets anyone in (it is for testing PAM)".into())),
         "pam_localuser.so" => Some(Ok("lets in every account in /etc/passwd without a password".into())),
         "pam_usertype.so" => Some(Ok("lets in accounts by their kind (system or regular) without a password".into())),
         "pam_shells.so" => Some(Ok("lets in every account with a listed shell without a password".into())),
         "pam_access.so" => Some(Ok("lets in whoever access.conf doesn't refuse, without a password".into())),
+        // it looks at the terminal for root only
+        "pam_securetty.so" => Some(Ok("lets in every account but root without a password".into())),
+        "pam_nologin.so" if args.iter().any(|a| a == "successok") => Some(Ok("lets anyone in while there is no /etc/nologin".into())),
+        "pam_listfile.so" => {
+            let of = |k: &str| args.iter().find_map(|a| a.strip_prefix(k)).unwrap_or("");
+            Some(if of("sense=") == "deny" { Ok(format!("lets in without a password whoever {} doesn't list", of("file="))) } else { Err(format!("lets in without a password whoever {} lists", of("file="))) })
+        }
+        "pam_wheel.so" if args.iter().any(|a| a == "trust") => {
+            let group = args.iter().find_map(|a| a.strip_prefix("group=")).unwrap_or("wheel");
+            Some(Err(format!("lets in the members of the group {group} without a password")))
+        }
+        "pam_rhosts.so" => Some(Err("lets in whoever a .rhosts file or hosts.equiv names, without a password".into())),
         "pam_succeed_if.so" => {
             // `user ingroup nopasswdlogin` is how gdm, sddm and lightdm offer a login without a
             // password: the group is empty until an admin puts someone in it
@@ -184,16 +205,8 @@ fn never_refuses(module: &str, args: &[String]) -> Option<Result<String, String>
     }
 }
 
-/// Whether success at auth rule `i` ends the stack well: sufficient, success=done, or a jump
-/// (success=2) over a pam_deny that would have refused.
-fn ends_well(auth: &[(String, String, String, Vec<String>)], i: usize) -> bool {
-    let ctl = &auth[i].1;
-    let on_success = ctl.trim_matches(['[', ']']).split_whitespace().find_map(|t| t.strip_prefix("success=")).or_else(|| ctl.trim_matches(['[', ']']).split_whitespace().find_map(|t| t.strip_prefix("default=")));
-    ctl == "sufficient" || (ctl.starts_with('[') && (on_success == Some("done") || on_success.and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| auth.iter().skip(i + 1).take(n).any(|r| base(&r.2) == "pam_deny.so"))))
-}
-
-/// PAM loads only modules a package installed, from the module directories; no auth stack lets
-/// anyone in through a module that never refuses; pam_exec runs only packaged programs.
+/// PAM loads only modules a package installed, from the module directories; no login's auth stack
+/// lets somebody in without credentials (see [`pamstack`]); pam_exec runs only packaged programs.
 pub fn pam_stack_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.exists("/etc/pam.d") {
         return Finding::na("no /etc/pam.d: PAM isn't used here");
@@ -227,20 +240,24 @@ pub fn pam_stack_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
         }
     }
-    for f in ctx.list("/etc/pam.d") {
-        let file = format!("/etc/pam.d/{f}");
-        let rules = pam_rules(&ctx.file(&file).unwrap_or_default());
-        // a module that always succeeds: as sufficient (or ending the stack on success) in auth,
-        // it lets people in whatever they type
-        let auth: Vec<_> = rules.iter().filter(|r| r.0 == "auth").cloned().collect();
-        for i in (0..auth.len()).filter(|i| LOGIN_STACKS.contains(&f.as_str()) && ends_well(&auth, *i)) {
-            let (_, ctl, module, args) = &auth[i];
-            match never_refuses(base(module), args) {
-                Some(Ok(why)) => bad.push(format!("{file}: auth {ctl} {} {why}", base(module))),
-                Some(Err(why)) => warn.push(format!("{file}: auth {ctl} {} {why}", base(module))),
-                None => {}
-            }
+    // the stacks as libpam would run them, and each rule that says yes named once
+    let mut yes: std::collections::BTreeMap<(bool, String), Vec<&str>> = std::collections::BTreeMap::new();
+    let mut unknown = Vec::new();
+    for s in LOGIN_STACKS {
+        match pamstack::judge(ctx, s) {
+            Some(Verdict::LetsIn(why)) => yes.entry((true, why)).or_default().push(s),
+            Some(Verdict::LetsInSome(why)) => yes.entry((false, why)).or_default().push(s),
+            Some(Verdict::Unknown(why)) if !unknown.contains(&why) => unknown.push(why),
+            _ => {}
         }
+    }
+    for ((anyone, why), mut stacks) in yes {
+        stacks.sort_unstable();
+        let who = format!("{why}, and nothing after or before it refuses them ({})", stacks.join(", "));
+        if anyone { bad.push(who) } else { warn.push(who) }
+    }
+    for file in pamstack::files(ctx) {
+        let rules = pam_rules(&ctx.file(&file).unwrap_or_default());
         for (_, _, module, args) in rules {
             let m = base(&module);
             if m == "pam_exec.so"
@@ -258,10 +275,13 @@ pub fn pam_stack_detect(ctx: &Ctx, _: &Check) -> Finding {
             }
         }
     }
+    if bad.is_empty() && warn.is_empty() && !unknown.is_empty() {
+        return Finding::error(format!("whom a login's auth stack lets in isn't known: {}", unknown[0])).items(unknown);
+    }
     if !db && bad.is_empty() {
         return Finding::info("no package database to check the PAM modules against");
     }
-    verdict(bad, warn, "PAM runs code no package vouches for, or lets anyone in", "PAM's directories hold a module no package installed", "every PAM module comes from a package, and no auth stack ends on pam_permit")
+    verdict(bad, warn, "PAM runs code no package vouches for, or lets anyone in", "PAM lets some people in without a password, or has a module no package installed", "every PAM module comes from a package, and no login's auth stack lets anybody in without credentials")
 }
 
 // --------------------------------------------------------------------------------- udev
@@ -674,6 +694,26 @@ mod tests {
             let f = stack(&format!("pam-bad-{i}"), "sshd", &format!("{t}\n"));
             assert_eq!(f.status, Status::Fail, "{t}: {f:?}");
         }
+        // no line of these looks wrong: what refuses is gone, or jumped over
+        for (i, t) in [
+            "auth [success=1 default=ignore] pam_unix.so nullok\nauth required pam_permit.so",
+            "auth [success=1 default=1] pam_unix.so nullok\nauth requisite pam_deny.so\nauth required pam_permit.so",
+            "auth required pam_permit.so",
+            "auth [success = done default = ignore] pam_permit.so",
+            "auth sufficient pam_nologin.so successok",
+            "auth sufficient pam_securetty.so",
+            "auth sufficient pam_listfile.so item=user sense=deny file=/etc/l",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let f = stack(&format!("pam-gone-{i}"), "common-auth", &format!("{t}\n"));
+            assert_eq!(f.status, Status::Fail, "{t}: {f:?}");
+        }
+        for (i, t) in ["auth sufficient pam_wheel.so trust group=staff", "auth sufficient pam_listfile.so item=user sense=allow file=/etc/l onerr=succeed", "auth sufficient pam_rhosts.so"].iter().enumerate() {
+            let f = stack(&format!("pam-few-{i}"), "su", &format!("{t}\nauth required pam_unix.so\n"));
+            assert_eq!(f.status, Status::Warn, "{t}: {f:?}");
+        }
         assert_eq!(stack("pam-some", "sudo", "auth sufficient pam_succeed_if.so user = alice\n").status, Status::Warn);
         assert_eq!(stack("pam-prog", "sudo", "auth sufficient pam_exec.so /usr/bin/check\n").status, Status::Warn);
         for (i, (name, t)) in [
@@ -694,6 +734,31 @@ mod tests {
             let f = stack(&format!("pam-ok-{i}"), name, t);
             assert_eq!(f.status, Status::Pass, "{name}: {f:?}");
         }
+    }
+
+    /// A stack is judged with the files it includes, whatever they are called and wherever they
+    /// are, and named once for all the services that go through it.
+    #[test]
+    fn stacks_and_what_they_include() {
+        use crate::security::Status;
+        let run = |tag: &str, files: &[(&str, &str)]| {
+            let ctx = with_db(&format!("pam-inc-{tag}"), files, &[]);
+            let f = pam_stack_detect(&ctx, &crate::security::catalog::all().remove(0));
+            let _ = std::fs::remove_dir_all(&ctx.root.0);
+            f
+        };
+        let ok = ("/etc/pam.d/common-auth", "auth [success=1 default=ignore] pam_unix.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n");
+        let f = run("sso", &[ok, ("/etc/pam.d/sshd", "@include common-sso\n@include common-auth\n"), ("/etc/pam.d/su", "auth include /etc/x/pam\n@include common-auth\n"), ("/etc/pam.d/common-sso", "auth sufficient pam_permit.so\n"), ("/etc/x/pam", "auth sufficient pam_localuser.so\n")]);
+        assert!(f.status == Status::Fail && f.items.len() == 2 && f.items[0].starts_with("/etc/pam.d/common-sso: ") && f.items[0].contains("sshd") && f.items[1].starts_with("/etc/x/pam: "), "{f:?}");
+        let f = run("shared", &[("/etc/pam.d/common-auth", "auth optional pam_unix.so\nauth required pam_permit.so\n"), ("/etc/pam.d/sshd", "@include common-auth\n"), ("/etc/pam.d/su", "auth sufficient pam_rootok.so\n@include common-auth\n")]);
+        assert!(f.status == Status::Fail && f.items.len() == 1 && f.items[0].contains("common-auth, sshd, su"), "{f:?}");
+        assert_eq!(run("vendor", &[ok, ("/usr/lib/pam.d/sshd", "auth sufficient pam_permit.so\n")]).status, Status::Fail);
+        // a program in a file a stack includes from elsewhere
+        assert_eq!(run("exec", &[ok, ("/etc/pam.d/sshd", "auth include /etc/x/pam\n@include common-auth\n"), ("/etc/x/pam", "auth optional pam_exec.so /tmp/x\n")]).status, Status::Fail);
+        // more than is judged is unknown, unless something was found
+        let twice = "auth include sshd\nauth include sshd\nauth required pam_env.so\n";
+        assert_eq!(run("many", &[ok, ("/etc/pam.d/sshd", twice)]).status, Status::Error);
+        assert_eq!(run("many-bad", &[ok, ("/etc/pam.d/sshd", twice), ("/etc/pam.d/su", "auth required pam_permit.so\n")]).status, Status::Fail);
     }
 
     /// udev: RUN, RUN{program}, PROGRAM and IMPORT{program}, with continuations; RUN{builtin}

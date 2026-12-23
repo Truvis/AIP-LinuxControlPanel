@@ -800,7 +800,7 @@ pub fn all() -> Vec<Check> {
         // ------------------------------------------------------------------ persistence and tampering from real intrusions (security::persist)
         Check::new("auth-pam-stack", "PAM loads only packaged modules and never lets anyone in", C::Integrity, High,
             Custom { detect: crate::security::persist::pam_stack_detect, fix: None },
-            "A PAM module is the classic Linux credential backdoor: Plague (2025) and UNC3886's MEDUSA log passwords and accept a master one; pam_permit as sufficient in an auth stack accepts any password. Every module PAM loads must come from a package and from the module directories; pam_exec must run packaged programs.")
+            "A PAM module is the classic Linux credential backdoor: Plague (2025) and UNC3886's MEDUSA log passwords and accept a master one. A stack can also be opened without any module: with its pam_deny line taken out or jumped over, or pam_permit put first, it accepts any password, so the auth stacks of logins, su and sudo are run through as libpam does. Every module PAM loads must come from a package and from the module directories; pam_exec must run packaged programs.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury)")),
         Check::new("persist-udev-run", "udev rules run only packaged programs", C::Integrity, High,
             Custom { detect: crate::security::persist::udev_run_detect, fix: None },
