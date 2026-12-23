@@ -1047,6 +1047,32 @@ fn file_system_walk() {
     }
     assert!(why("/usr/bin/ww").starts_with("world-writable") && why("/usr/lib/x/g").starts_with("group-writable"), "{:?}", s.sysbin);
     assert!(!s.truncated);
+    assert_eq!(s.clean("all right").status, Status::Pass);
+    // a walk that had to stop early, by its budget or its time, says so, and is no pass
+    let hour = std::time::Duration::from_secs(3600);
+    for s in [checks::scan_within(&ctx, 5, hour), checks::scan_within(&ctx, 1000, std::time::Duration::ZERO)] {
+        assert!(s.truncated);
+        assert_eq!(s.clean("all right").status, Status::Error);
+    }
+    assert_eq!(checks::FsScan { unread: 2, ..Default::default() }.clean("all right").status, Status::Error);
+}
+
+/// The threads of the walk share one list of directories: each file is looked at once, however
+/// wide or deep the tree.
+#[test]
+fn the_walk_sees_each_file_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let files: Vec<(String, &str)> = (0..40).flat_map(|a| (0..12).map(move |b| (format!("/srv/{a}/x/{b}/deep/er/f{b}"), "x"))).collect();
+    let root = tree("walk-threads", &files.iter().map(|(p, c)| (p.as_str(), *c)).collect::<Vec<_>>());
+    for (p, _) in &files {
+        std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let s = checks::scan_within(&Ctx::fake(root, Family::Debian, &[]), 1_000_000, std::time::Duration::from_secs(3600));
+    let mut want: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    want.sort();
+    assert_eq!(s.ww_files, want);
+    // /srv, 40 numbers, 40 x, 480 of each of the three below it, and the files
+    assert_eq!((s.scanned, s.truncated), (1 + 40 + 40 + 3 * 480 + 480, false));
 }
 
 #[test]

@@ -622,7 +622,7 @@ pub fn caps_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !bad.is_empty() || !warn.is_empty() {
         return verdict(bad, warn, "a program has capabilities that amount to root", "a packaged program has a capability as strong as root", "");
     }
-    Finding::pass(format!("no program has capabilities that amount to root ({} with file capabilities{})", s.caps.len(), if s.truncated { "; the scan stopped early" } else { "" })).items(items(all))
+    s.clean(format!("no program has capabilities that amount to root ({} with file capabilities)", s.caps.len())).items(items(all))
 }
 
 #[cfg(test)]

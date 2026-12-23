@@ -1381,8 +1381,23 @@ pub struct FsScan {
     pub caps: Vec<(String, u64, bool)>,
     /// Directory entries looked at.
     pub scanned: usize,
-    /// The budget ran out, so the lists are partial.
+    /// The budget or the time ran out, so the lists are partial.
     pub truncated: bool,
+    /// Directories the caller may not list.
+    pub unread: usize,
+}
+
+impl FsScan {
+    /// Nothing found: a pass when the walk saw everything, unknown when it didn't.
+    pub fn clean(&self, detail: impl Into<String>) -> Finding {
+        if self.truncated {
+            return Finding::error(format!("the scan stopped after {} files (at most {SCAN_BUDGET}, or {} seconds); nothing found in those", self.scanned, SCAN_TIME.as_secs()));
+        }
+        if self.unread > 0 {
+            return Finding::error(format!("can't list {} director{} (needs root); nothing found in the rest", self.unread, if self.unread == 1 { "y" } else { "ies" }));
+        }
+        Finding::pass(detail)
+    }
 }
 
 /// Trees the walk never enters: pseudo file systems, and the private storage of container,
@@ -1393,8 +1408,14 @@ const SCAN_SKIP: [&str; 15] = [
 ];
 /// Disk file systems the walk covers; network and pseudo file systems are left out.
 const LOCAL_FS: [&str; 10] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "bcachefs", "reiserfs"];
-/// At most this many directory entries, so a huge file system can't stall the audit.
-const SCAN_BUDGET: usize = 500_000;
+/// The walk ends after this many directory entries or this long, so a huge or a very slow file
+/// system can't stall the audit. Reading what the kernel hasn't cached is a wait for the disk per
+/// file, which adds up when one thread does it: 166 seconds for 500,000 entries on a cloud
+/// machine's disk, against 5 once cached.
+const SCAN_BUDGET: usize = 5_000_000;
+const SCAN_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+/// Threads that wait for the disk side by side; they need little processor time.
+const SCAN_THREADS: usize = 8;
 /// At most this many items listed, and fixed, per finding.
 const KEEP: usize = 500;
 
@@ -1406,42 +1427,139 @@ pub fn fs_scan(ctx: &Ctx) -> &FsScan {
 /// One bounded walk of the local disk filesystems for world-writable files, world-writable
 /// directories without the sticky bit, and setuid/setgid programs.
 fn scan(ctx: &Ctx) -> FsScan {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let skipped = |p: &str| SCAN_SKIP.iter().any(|s| under(p, s));
+    scan_within(ctx, SCAN_BUDGET, SCAN_TIME)
+}
+
+/// The directories still to read, shared by the threads of the walk.
+struct ScanQueue {
+    dirs: Vec<String>,
+    /// Threads reading a directory, which may still add to `dirs`: the walk is over when both
+    /// are empty.
+    busy: usize,
+    stop: bool,
+}
+
+pub(crate) fn scan_within(ctx: &Ctx, budget: usize, limit: std::time::Duration) -> FsScan {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
     // The device numbers of the local disk file systems (and /): the walk stays on these and
     // doesn't cross into other mounts.
     let mut devs = HashSet::new();
     for m in parse_mountinfo(&ctx.file("/proc/self/mountinfo").unwrap_or_default(), true) {
-        if (LOCAL_FS.contains(&m.fstype.as_str()) || m.target == "/") && !skipped(&m.target)
+        if (LOCAL_FS.contains(&m.fstype.as_str()) || m.target == "/") && !scan_skips(&m.target)
             && let Ok(md) = std::fs::metadata(ctx.root.p(&m.target))
         {
             devs.insert(md.dev());
         }
     }
+    let walk = Walk { root: ctx.root.clone(), devs, uid_min: ctx.uid_min(), budget, end: std::time::Instant::now() + limit, seen: AtomicUsize::new(0) };
     let mut r = FsScan::default();
-    let uid_min = ctx.uid_min();
-    let mut stack = vec!["/".to_string()];
-    'walk: while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(ctx.root.p(&dir)) else { continue };
-        let top = dir == "/";
+    let mut top = Vec::new();
+    walk.dir("/", &mut r, &mut top);
+    // the system trees first (the stack pops from the end), so a budget that runs out leaves out
+    // homes and data, not the commands and libraries
+    const FIRST: [&str; 9] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/boot", "/opt"];
+    top.sort_by_key(|p| FIRST.iter().position(|f| f == p).map_or(0, |i| FIRST.len() - i));
+    let queue = Mutex::new(ScanQueue { dirs: top, busy: 0, stop: false });
+    let more = Condvar::new();
+    let parts: Vec<FsScan> = std::thread::scope(|sc| {
+        let work = || {
+            let mut part = FsScan::default();
+            let mut subs = Vec::new();
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if q.stop {
+                    return part;
+                }
+                let Some(dir) = q.dirs.pop() else {
+                    if q.busy == 0 {
+                        more.notify_all();
+                        return part;
+                    }
+                    q = more.wait(q).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                q.busy += 1;
+                drop(q);
+                let whole = walk.dir(&dir, &mut part, &mut subs);
+                q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.busy -= 1;
+                q.stop |= !whole;
+                q.dirs.append(&mut subs);
+                more.notify_all();
+            }
+        };
+        let threads: Vec<_> = (0..SCAN_THREADS).map(|_| sc.spawn(work)).collect();
+        // a thread that panicked leaves its part out: the lists are then partial
+        threads.into_iter().map(|t| t.join().unwrap_or(FsScan { truncated: true, ..Default::default() })).collect()
+    });
+    for p in parts {
+        r.ww_files.extend(p.ww_files);
+        r.ww_dirs.extend(p.ww_dirs);
+        r.suid.extend(p.suid);
+        r.sgid.extend(p.sgid);
+        r.sysbin.extend(p.sysbin);
+        r.caps.extend(p.caps);
+        r.scanned += p.scanned;
+        r.truncated |= p.truncated;
+        r.unread += p.unread;
+    }
+    for v in [&mut r.ww_files, &mut r.ww_dirs, &mut r.suid, &mut r.sgid] {
+        v.sort();
+    }
+    r.sysbin.sort();
+    r.caps.sort();
+    r
+}
+
+/// In a tree the walk never enters.
+fn scan_skips(p: &str) -> bool {
+    SCAN_SKIP.iter().any(|s| under(p, s))
+}
+
+/// What the threads of one walk share.
+struct Walk {
+    root: crate::fsys::Root,
+    devs: HashSet<u64>,
+    uid_min: u32,
+    budget: usize,
+    end: std::time::Instant,
+    /// Directory entries looked at by all of them.
+    seen: std::sync::atomic::AtomicUsize,
+}
+
+impl Walk {
+    /// Look at each entry of one directory; the directories in it go to `subs`. False once the
+    /// budget or the time is used up.
+    fn dir(&self, dir: &str, r: &mut FsScan, subs: &mut Vec<String>) -> bool {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let rd = match std::fs::read_dir(self.root.p(dir)) {
+            Ok(rd) => rd,
+            Err(e) => {
+                r.unread += usize::from(e.kind() == std::io::ErrorKind::PermissionDenied);
+                return true;
+            }
+        };
         // whether the directory is in a tree of system commands and libraries, worked out once
         // for its entries: one of them is in one when the directory is, or when it is the tree
-        let sys_dir = SYS_TREES.iter().any(|t| under(&dir, t));
+        let sys_dir = SYS_TREES.iter().any(|t| under(dir, t));
         for e in rd.flatten() {
             r.scanned += 1;
-            if r.scanned > SCAN_BUDGET {
+            let seen = self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if seen > self.budget || std::time::Instant::now() >= self.end {
                 r.truncated = true;
-                break 'walk;
+                return false;
             }
             let path = format!("{}/{}", dir.trim_end_matches('/'), e.file_name().to_string_lossy());
             // a link is never followed: the type from the directory itself saves a stat
-            if skipped(&path) || e.file_type().is_ok_and(|t| t.is_symlink()) {
+            if scan_skips(&path) || e.file_type().is_ok_and(|t| t.is_symlink()) {
                 continue;
             }
             let Ok(md) = e.metadata() else { continue };
             // DirEntry::metadata doesn't follow links, so a link is seen as one and skipped; so are
             // entries on other devices.
-            if md.file_type().is_symlink() || (!devs.is_empty() && !devs.contains(&md.dev())) {
+            if md.file_type().is_symlink() || (!self.devs.is_empty() && !self.devs.contains(&md.dev())) {
                 continue;
             }
             let mode = md.permissions().mode();
@@ -1451,7 +1569,7 @@ fn scan(ctx: &Ctx) -> FsScan {
                 if mode & 0o022 != 0 && !(md.is_dir() && mode & 0o1000 != 0) {
                     why.push(if mode & 0o002 != 0 { "world-writable" } else { "group-writable" }.to_string());
                 }
-                if md.uid() >= uid_min && md.uid() != 65534 {
+                if md.uid() >= self.uid_min && md.uid() != 65534 {
                     why.push(format!("owned by uid {}", md.uid()));
                 }
                 if !why.is_empty() {
@@ -1463,7 +1581,7 @@ fn scan(ctx: &Ctx) -> FsScan {
                 if mode & 0o002 != 0 && mode & 0o1000 == 0 {
                     r.ww_dirs.push(path.clone());
                 }
-                stack.push(path);
+                subs.push(path);
             } else if md.is_file() {
                 if mode & 0o002 != 0 {
                     r.ww_files.push(path.clone());
@@ -1475,25 +1593,14 @@ fn scan(ctx: &Ctx) -> FsScan {
                     r.sgid.push(path.clone());
                 }
                 if mode & 0o111 != 0
-                    && let Some((set, eff)) = file_caps(&ctx.root.p(&path))
+                    && let Some((set, eff)) = file_caps(&self.root.p(&path))
                 {
                     r.caps.push((path, set, eff));
                 }
             }
         }
-        if top {
-            // the system trees first (the stack pops from the end), so a budget that runs out
-            // leaves out homes and data, not the commands and libraries
-            const FIRST: [&str; 9] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/boot", "/opt"];
-            stack.sort_by_key(|p| FIRST.iter().position(|f| f == p).map_or(0, |i| FIRST.len() - i));
-        }
+        true
     }
-    for v in [&mut r.ww_files, &mut r.ww_dirs, &mut r.suid, &mut r.sgid] {
-        v.sort();
-    }
-    r.sysbin.sort();
-    r.caps.sort();
-    r
 }
 
 /// `p` is the path `t` or a path under it.
@@ -1568,7 +1675,7 @@ fn scan_note(s: &FsScan) -> String {
 pub fn ww_files_detect(ctx: &Ctx, _: &Check) -> Finding {
     let s = fs_scan(ctx);
     if s.ww_files.is_empty() {
-        Finding::pass(format!("no world-writable files on local filesystems{}", scan_note(s)))
+        s.clean("no world-writable files on local filesystems")
     } else {
         Finding::fail(format!("{} world-writable file(s): any user can change them{}", s.ww_files.len(), scan_note(s))).items(capped(&s.ww_files))
     }
@@ -1590,7 +1697,7 @@ pub fn ww_files_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
 pub fn sticky_detect(ctx: &Ctx, _: &Check) -> Finding {
     let s = fs_scan(ctx);
     if s.ww_dirs.is_empty() {
-        Finding::pass(format!("every world-writable directory has the sticky bit{}", scan_note(s)))
+        s.clean("every world-writable directory has the sticky bit")
     } else {
         Finding::fail(format!("{} world-writable director(ies) without the sticky bit: users can delete each other's files{}", s.ww_dirs.len(), scan_note(s))).items(capped(&s.ww_dirs))
     }

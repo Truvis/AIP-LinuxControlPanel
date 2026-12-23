@@ -216,7 +216,7 @@ pub fn sysbin_detect(ctx: &Ctx, _: &Check) -> Finding {
     let s = super::checks::fs_scan(ctx);
     let note = if s.truncated { " (the scan stopped early; results are partial)" } else { "" };
     if s.sysbin.is_empty() {
-        return Finding::pass(format!("only root can change the system's commands and libraries{note}"));
+        return s.clean("only root can change the system's commands and libraries");
     }
     let v: Vec<String> = s.sysbin.iter().map(|(p, why)| format!("{p} ({why})")).collect();
     Finding::fail(format!("{} system command(s), libraries or directories someone other than root can change{note}", v.len())).items(items(v))
