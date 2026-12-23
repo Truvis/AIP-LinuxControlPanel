@@ -5318,7 +5318,12 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);
-            let keys = sys::sshkeys::keys(&util::read(&path));
+            let text = util::read(&path);
+            let keys = sys::sshkeys::keys(&text);
+            // on stderr, as --json is a list of keys: a line that isn't understood may still let someone in
+            for (n, l) in sys::sshkeys::unrecognised(&text) {
+                eprintln!("{} {path}:{n} isn't a key ctrlpanel recognises: {}", paint("note:", "33"), util::ellipsize(&util::sanitize(&l), 80));
+            }
             if o.json {
                 let v: Vec<serde_json::Value> = keys.iter().map(|k| serde_json::json!({"kind": k.kind, "fingerprint": k.fingerprint, "comment": k.comment, "options": k.options})).collect();
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());

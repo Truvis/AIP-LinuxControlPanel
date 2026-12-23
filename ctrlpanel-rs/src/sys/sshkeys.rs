@@ -107,13 +107,16 @@ pub fn parse_line(line: &str) -> Result<Key, String> {
     if line.contains("PRIVATE KEY") {
         return Err("that is a private key: paste the public key (the .pub file) instead, and keep the private one secret".into());
     }
-    // options may hold quoted spaces: find the type among the space-separated words
-    let words: Vec<&str> = line.split(' ').collect();
+    // options may hold quoted spaces: find the type among the words, parted by spaces and tabs as
+    // sshd parts them (sshkey_read)
+    let words: Vec<&str> = line.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
     let at = words
         .iter()
         .position(|w| TYPES.contains(w))
         .or_else(|| (0..words.len().saturating_sub(1)).find(|&i| self_describing(words[i], words[i + 1])))
         .ok_or("not a public key line: it starts with a type such as ssh-ed25519 or ssh-rsa, then the key")?;
+    // what stands around the key, as it is written
+    let place = |i: usize| words[i].as_ptr() as usize - line.as_ptr() as usize;
     let kind = words[at];
     let data = words.get(at + 1).copied().unwrap_or("");
     let blob = b64_decode(data).filter(|b| b.len() > 4).ok_or("the key data after the type isn't valid base64")?;
@@ -122,7 +125,7 @@ pub fn parse_line(line: &str) -> Result<Key, String> {
         return Err(format!("the key data isn't a {kind} key (it was cut short or mixed up)"));
     }
     let digest = sha2_digest(&blob);
-    Ok(Key { options: words[..at].join(" "), kind: kind.into(), fingerprint: format!("SHA256:{}", b64_encode(&digest)), comment: words.get(at + 2..).map(|w| w.join(" ")).unwrap_or_default(), line: line.to_string() })
+    Ok(Key { options: line[..place(at)].trim_end().to_string(), kind: kind.into(), fingerprint: format!("SHA256:{}", b64_encode(&digest)), comment: if words.len() > at + 2 { line[place(at + 2)..].to_string() } else { String::new() }, line: line.to_string() })
 }
 
 /// Whether `word` is a key type that `data` (base64) names as its own: how a type newer than
@@ -141,9 +144,16 @@ fn sha2_digest(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
 
-/// The keys of a file's text: every line that parses (comments and blanks skipped).
+/// The keys of a file's text: every line that parses (comments and blanks skipped; for the rest see
+/// [`unrecognised`]).
 pub fn keys(text: &str) -> Vec<Key> {
     text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).filter_map(|l| parse_line(l).ok()).collect()
+}
+
+/// The lines that are neither a comment nor a key this reads, with their numbers: listed beside the keys,
+/// so that a way in isn't left out because it is written in a way unknown here.
+pub fn unrecognised(text: &str) -> Vec<(usize, String)> {
+    text.lines().enumerate().map(|(i, l)| (i + 1, l.trim())).filter(|(_, l)| !l.is_empty() && !l.starts_with('#') && parse_line(l).is_err()).map(|(i, l)| (i, l.to_string())).collect()
 }
 
 /// This SSH session's connection, "CLIENT PORT SERVER PORT", as sshd set it in $SSH_CONNECTION (ssh(1),
@@ -364,6 +374,23 @@ mod tests {
         assert!(!is_ssh_connection(conn, &[]) && !is_ssh_connection("x", &[l("192.0.2.7:50122", 22, "900/sshd")]));
         assert!(!is_ssh_connection("192.0.2.7 50122 192.0.2.1 5432", &[l("192.0.2.7:50122", 5432, "77/postgres")]), "not SSH");
         assert!(!is_ssh_connection(conn, &[l("192.0.2.7:50123", 22, "900/sshd")]), "another connection");
+    }
+
+    /// Tabs part a line's fields as spaces do (OpenSSH's sshkey_read and skip_space): a key written with them
+    /// logs in, so it is listed, counted and removable. What isn't understood is listed as that, not
+    /// left out.
+    #[test]
+    fn a_key_written_with_tabs_is_seen() {
+        let tab = ED.replace(' ', "\t");
+        let text = format!("# ann's\n\n{tab}\n");
+        assert_eq!(keys(&text).iter().map(|k| (k.fingerprint.as_str(), k.comment.as_str(), k.line.as_str())).collect::<Vec<_>>(), [(ED_FP, "admin@laptop", tab.as_str())]);
+        let o = parse_line(&format!("from=\"10.0.0.0/8\",command=\"a  b\"\t{}", ED.replacen(' ', " \t ", 1))).unwrap();
+        assert_eq!((o.options.as_str(), o.fingerprint.as_str()), ("from=\"10.0.0.0/8\",command=\"a  b\"", ED_FP));
+        assert!(add_plan("ann", 1000, 1000, "/home/ann", Some(&text), ED).unwrap_err().contains("already"));
+        let p = remove_plan("ann", "/x", &text, ED_FP, None).unwrap();
+        assert!(matches!(&p.steps[0], Step::Write { content, .. } if content == "# ann's\n\n"));
+        assert!(unrecognised(&text).is_empty());
+        assert_eq!(unrecognised(&format!("{text}ssh-rsa AAAA cut@short\n  # x\ncommand=\"x\" \n")), [(4, "ssh-rsa AAAA cut@short".to_string()), (6, "command=\"x\"".to_string())]);
     }
 
     /// Adding, a duplicate, removing, and the lockout refusal.

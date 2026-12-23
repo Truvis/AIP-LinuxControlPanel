@@ -223,6 +223,9 @@ impl Users {
                                         .color(4, YELLOW),
                                 );
                             }
+                            for (n, l) in crate::sys::sshkeys::unrecognised(t) {
+                                rows.push(TRow::new(format!("err\t{path}:{n}"), vec![user.clone(), "unrecognised".into(), crate::util::ellipsize(&crate::util::sanitize(&l), 50), String::new(), String::new(), format!("{path}:{n}")]).color(1, YELLOW).color(2, YELLOW));
+                            }
                         }
                         Err(e) => rows.push(TRow::new(format!("err\t{path}"), vec![user.clone(), String::new(), e.clone(), String::new(), String::new(), path.clone()]).color(2, YELLOW)),
                     }
