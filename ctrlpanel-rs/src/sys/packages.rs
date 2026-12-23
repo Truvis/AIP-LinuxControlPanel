@@ -529,13 +529,21 @@ pub fn parse_apt_update(out: &str) -> AptRefresh {
         let w: Vec<&str> = rest.trim_start_matches(|c: char| c.is_ascii_digit()).split_whitespace().take(2).collect();
         (w.len() == 2).then(|| (tag.to_string(), w.join(" ")))
     };
+    // The number is the file's, and the last line about a file is what became of it: from a source
+    // without a Release file apt asks for Packages.xz, .bz2 and so on, and apt 3 says Err:3 for each
+    // that isn't there before Get:3 for the one that is. (A bad signature is Get:1, then Err:1.)
+    let item = |l: &str| l.split_whitespace().next().and_then(|w| w.split_once(':')).map(|(_, n)| n.to_string()).unwrap_or_default();
+    let recovered = |i: usize, src: &str| {
+        let last = lines[i + 1..].iter().rev().find_map(|l| entry(l).filter(|(_, s)| s == src && item(l) == item(lines[i])));
+        last.is_some_and(|(t, _)| t == "Hit" || t == "Get")
+    };
     let mut ok: Vec<String> = Vec::new();
     let mut err: Vec<(String, Option<String>)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         match entry(l) {
             Some((t, src)) if t == "Hit" || t == "Get" => ok.push(src),
             // the line under Err says why, indented
-            Some((t, src)) if t == "Err" && !err.iter().any(|(e, _)| *e == src) => err.push((src, lines.get(i + 1).filter(|n| n.starts_with(' ')).map(|n| n.trim().to_string()))),
+            Some((t, src)) if t == "Err" && !err.iter().any(|(e, _)| *e == src) && !recovered(i, &src) => err.push((src, lines.get(i + 1).filter(|n| n.starts_with(' ')).map(|n| n.trim().to_string()))),
             _ => {}
         }
     }
@@ -1167,6 +1175,11 @@ mod tests {
         assert_eq!(parse_apt_update(missing), AptRefresh { refreshed: 3, failed: vec![("https://deb.debian.org/debian bookworm-nonexistent".into(), "that release isn't there".into())] });
         let unreachable = "Ign:1 https://repo.example.invalid/debian bookworm InRelease\nHit:2 https://deb.debian.org/debian bookworm InRelease\nErr:1 https://repo.example.invalid/debian bookworm InRelease\n  Invalid response from proxy: HTTP/1.1 502 Bad Gateway  Content-Type: text/plain  Connection: close     [IP: 192.0.2.10 3128]\nReading package lists...\nW: Failed to fetch https://repo.example.invalid/debian/dists/bookworm/InRelease  Invalid response from proxy: HTTP/1.1 502 Bad Gateway  Content-Type: text/plain\nW: Some index files failed to download. They have been ignored, or old ones used instead.\n";
         assert_eq!(parse_apt_update(unreachable), AptRefresh { refreshed: 1, failed: vec![("https://repo.example.invalid/debian bookworm".into(), "Invalid response from proxy: HTTP/1.1 502 Bad Gateway".into())] });
+        // apt 3.0.4 (Debian 13), a source without a Release file whose list isn't compressed: each form
+        // it asks for first is an error, and then it has the list
+        let flat = "Ign:1 http://127.0.0.1:8088 ./ InRelease\nIgn:2 http://127.0.0.1:8088 ./ Release\nErr:3 http://127.0.0.1:8088 ./ Packages\n  404  File not found [IP: 127.0.0.1 8088]\nErr:3 http://127.0.0.1:8088 ./ Packages\n  404  File not found [IP: 127.0.0.1 8088]\nGet:3 http://127.0.0.1:8088 ./ Packages [118 B]\nErr:4 https://deb.debian.org/debian trixie InRelease\n  Unable to connect to 192.0.2.10:3128:\nReading package lists...\nW: Failed to fetch https://deb.debian.org/debian/dists/trixie/InRelease  Unable to connect to 192.0.2.10:3128:\n";
+        assert_eq!(parse_apt_update(flat), AptRefresh { refreshed: 1, failed: vec![("https://deb.debian.org/debian trixie".into(), "Unable to connect to 192.0.2.10:3128:".into())] });
+        assert_eq!(parse_apt_update(&flat.replace("Get:3 http://127.0.0.1:8088 ./ Packages [118 B]\n", "")).refreshed, 0, "none of its forms is there");
         // nothing reachable: apt-get update still exits 0
         let none = "Ign:1 https://deb.debian.org/debian bookworm InRelease\nErr:1 https://deb.debian.org/debian bookworm InRelease\n  Could not connect to 192.0.2.10:3128 (192.0.2.10). - connect (111: Connection refused)\nErr:2 https://deb.debian.org/debian bookworm-updates InRelease\n  Unable to connect to 192.0.2.10:3128:\nReading package lists...\nW: Failed to fetch https://deb.debian.org/debian/dists/bookworm/InRelease  Could not connect to 192.0.2.10:3128 (192.0.2.10). - connect (111: Connection refused)\nW: Failed to fetch https://deb.debian.org/debian/dists/bookworm-updates/InRelease  Unable to connect to 192.0.2.10:3128:\nW: Some index files failed to download. They have been ignored, or old ones used instead.\n";
         let r = parse_apt_update(none);
