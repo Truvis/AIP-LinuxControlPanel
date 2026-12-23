@@ -338,7 +338,7 @@ USAGE
                                               sssd.conf, NSS and PAM (authselect or pam-auth-update),
                                               home directories at first login; keep it within 180
                                               seconds, after a directory user logs in, or it is undone
-  ctrlpanel ldap leave NAME                   remove an SSSD domain (with no domain left, sssd stops)
+  ctrlpanel ldap leave NAME                   remove an SSSD domain (with none turned on, sssd stops)
   ctrlpanel ldap lookup USER                  look a user up the way logins do (getent passwd, id)
   ctrlpanel ldap flush                        clear SSSD's cache, so the next lookup asks the server
 
@@ -360,7 +360,8 @@ USAGE
   ctrlpanel pkg search TERM                   search package names (apt-cache, dnf, pacman)
   ctrlpanel pkg install|remove PACKAGE        install or remove a package, previewed with a dry run
   ctrlpanel pkg install /path/FILE            install a package file on this machine (.deb, .rpm,
-                                              .pkg.tar.zst); the rollback removes it
+                                              .pkg.tar.zst); the rollback removes it, if it
+                                              wasn't installed before
   ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or let it update again
   ctrlpanel pkg repos [--json]                the distribution's repositories (on by default or not,
                                               what each holds) and common third-party ones
