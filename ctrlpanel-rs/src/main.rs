@@ -6175,14 +6175,12 @@ fn startup_list(root: &fsys::Root, fam: Family, o: &Opts) -> ExitCode {
     }
     let item_line = |it: &st::Item| {
         let state = if it.enabled { paint(&format!("{:<4}", "on"), "32") } else { paint(&format!("{:<4}", "off"), "2") };
-        println!("  {state} {:<16} {:<16} {:<14} {}", it.kind.label(), it.when, it.scope, it.name);
-        let mut extra = format!("id {}", it.id);
-        if !it.state.is_empty() && it.state != "on" && it.state != "off" {
-            extra.push_str(&format!("  ({})", it.state));
-        }
-        println!("       {}", paint(&extra, "2"));
-        if !it.note.is_empty() {
-            println!("       {}", paint(&it.note, "33"));
+        for (i, l) in it.lines().iter().enumerate() {
+            match i {
+                0 => println!("  {state} {l}"),
+                1 => println!("       {}", paint(l, "2")),
+                _ => println!("       {}", paint(l, "33")),
+            }
         }
     };
     println!("\n{}", paint("Apps & scripts (desktop autostart, rc.local, boot modules, lingering, user units)", "1"));
@@ -6222,9 +6220,9 @@ fn print_guests(guests: &[sys::startup::Guest], notes: &[String]) {
         if !g.order.is_empty() {
             extra.push_str(&format!("  order {}", g.order));
         }
-        println!("       {}", paint(&extra, "2"));
+        println!("       {}", paint(&util::sanitize(&extra), "2"));
         if !g.note.is_empty() {
-            println!("       {}", paint(&g.note, "33"));
+            println!("       {}", paint(&util::sanitize(&g.note), "33"));
         }
     }
     for n in notes {
