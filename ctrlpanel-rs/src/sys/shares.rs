@@ -775,7 +775,10 @@ pub fn nfs_add_plan(ctx: &Ctx, st: &State, path: &str, clients: &str, rw: bool, 
 
 /// Stop exporting `path` (to `client`, or to every client) from the panel's file.
 pub fn nfs_remove_plan(ctx: &Ctx, st: &State, path: &str, client: Option<&str>) -> Result<Plan, String> {
-    let path = path.trim().trim_end_matches('/');
+    let path = match path.trim().trim_end_matches('/') {
+        "" if path.contains('/') => "/",
+        p => p,
+    };
     let hit = |e: &Export| e.path == path && client.is_none_or(|c| e.client == c);
     if !st.exports.iter().any(|e| e.ours && hit(e)) {
         return match st.exports.iter().find(|e| hit(e)) {
@@ -785,7 +788,8 @@ pub fn nfs_remove_plan(ctx: &Ctx, st: &State, path: &str, client: Option<&str>) 
     }
     let ours: Vec<Export> = st.exports.iter().filter(|e| e.ours && !hit(e)).cloned().collect();
     let mut plan = Plan::new(format!("Stop exporting {path}{} over NFS", client.map(|c| format!(" to {c}")).unwrap_or_default()), "shares");
-    nfs_apply(ctx, &State { nfs_active: st.nfs_active, systemd: st.systemd, ..Default::default() }, &mut plan, &ours);
+    // a server that is stopped stays so: starting it would publish the exports that are left
+    nfs_apply(ctx, &State { nfs_active: st.nfs_active, ..Default::default() }, &mut plan, &ours);
     plan.notes.push("clients with it mounted get \"stale file handle\" errors until they unmount it".into());
     Ok(plan)
 }
@@ -1377,6 +1381,21 @@ mod tests {
         assert!(!told.contains("alicepw") && !told.contains("in-fstab"), "{told}");
         e.rollback(&rec.id).unwrap();
         assert_eq!(r.read_string("/etc/ctrlpanel/cifs/home-a").unwrap(), "username=alice\npassword=alicepw\n");
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+
+    /// Taking an export away never starts a server that is stopped: that published the ones left. The root
+    /// directory's export, which the panel can add, it can take away too.
+    #[test]
+    fn stopping_an_export_starts_nothing() {
+        let r = root(&[(NFS_FILE, "/srv/a 10.0.0.0/24(rw)\n/srv/b 10.0.0.0/24(rw)\n/ 10.0.0.5(ro)\n"), ("/run/systemd/system/x", "")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[("exportfs -v", 0, "")]);
+        let s = read(&ctx);
+        assert!(s.systemd && !s.nfs_active);
+        for path in ["/srv/a", "/srv/a/", "/"] {
+            let p = nfs_remove_plan(&ctx, &s, path, None).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(matches!(&p.steps[..], [Step::Write { content, .. }] if content.contains("/srv/b ") && content.contains("10.0.0.5") == (path != "/")), "{path}: {:?}", p.steps);
+        }
         let _ = std::fs::remove_dir_all(&r.0);
     }
 
