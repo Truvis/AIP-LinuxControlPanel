@@ -934,14 +934,16 @@ mod tests {
     /// Podman), Incus instances, and their plans.
     #[test]
     fn container_and_incus_json() {
+        // not the machine the tests run on: there, whether docker.service is enabled adds a step
+        let root = Root("/nonexistent/ctrlpanel-guests".into());
         let docker = r#"[{"Name":"/web","State":{"Running":true},"Config":{"Image":"nginx:1.29"},"HostConfig":{"RestartPolicy":{"Name":"on-failure","MaximumRetryCount":3}}},
                          {"Name":"/db","State":{"Running":false},"Config":{"Image":"postgres"},"HostConfig":{"RestartPolicy":{"Name":"always","MaximumRetryCount":0}}}]"#;
         let v = parse_container_inspect(docker, GuestKind::Docker, PodmanBoot::ShouldStartOnBoot);
         assert_eq!((v[0].name.as_str(), v[0].autostart, v[0].raw.as_str()), ("web", false, "on-failure:3"));
         assert!(v[1].autostart && v[1].running == Some(false));
-        let p = guest_plan(&Root::default(), &v[1], false).unwrap();
+        let p = guest_plan(&root, &v[1], false).unwrap();
         assert_eq!(p.steps, vec![Step::Run { argv: owned(&["docker", "update", "--restart=no", "db"]), undo: Some(owned(&["docker", "update", "--restart=always", "db"])) }]);
-        let p = guest_plan(&Root::default(), &v[0], true).unwrap();
+        let p = guest_plan(&root, &v[0], true).unwrap();
         assert_eq!(argvs(&p), vec!["docker update --restart=always web"]);
         // Docker: never started, or unless-stopped and stopped by hand, means not at boot.
         let more = r#"[{"Name":"/fresh","State":{"Status":"created","Running":false,"StartedAt":"0001-01-01T00:00:00Z"},"HostConfig":{"RestartPolicy":{"Name":"always"}}},
@@ -950,7 +952,7 @@ mod tests {
         let v = parse_container_inspect(more, GuestKind::Docker, PodmanBoot::ShouldStartOnBoot);
         assert!(!v[0].autostart && !v[0].changeable && v[0].note.contains("docker start fresh"));
         assert!(!v[1].autostart && v[1].state.contains("stopped by hand"));
-        assert_eq!(argvs(&guest_plan(&Root::default(), &v[1], true).unwrap()), vec!["docker update --restart=always held"]);
+        assert_eq!(argvs(&guest_plan(&root, &v[1], true).unwrap()), vec!["docker update --restart=always held"]);
         assert!(v[2].autostart);
         // Podman: StoppedByUser decides unless-stopped; older Podman starts only restart=always.
         let pm = r#"[{"Name":"a","State":{"Status":"exited","Running":false,"StoppedByUser":true},"HostConfig":{"RestartPolicy":{"Name":"unless-stopped"}}},
@@ -963,7 +965,7 @@ mod tests {
         let incus = r#"[{"name":"c1","project":"default","status":"Running","config":{"boot.autostart":"false","boot.autostart.priority":"5"}},{"name":"c2","project":"lab","status":"Stopped","config":{}}]"#;
         let v = parse_incus(incus, GuestKind::Incus);
         assert!(!v[0].autostart && v[0].order == "5" && v[1].state == "restores its last state");
-        let p = guest_plan(&Root::default(), &v[1], true).unwrap();
+        let p = guest_plan(&root, &v[1], true).unwrap();
         assert_eq!(p.steps, vec![Step::Run { argv: owned(&["incus", "config", "set", "c2", "boot.autostart=true", "--project", "lab"]), undo: Some(owned(&["incus", "config", "unset", "c2", "boot.autostart", "--project", "lab"])) }]);
     }
 
