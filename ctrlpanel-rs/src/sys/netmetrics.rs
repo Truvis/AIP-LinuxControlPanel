@@ -355,7 +355,7 @@ pub fn node_exporter_dir(proc: &Path) -> Option<String> {
         if !e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(raw) = std::fs::read(e.path().join("cmdline")) else { continue };
+        let Ok((raw, _)) = crate::sys::proc::strings(e.path().join("cmdline"), crate::sys::proc::ARGS_MAX) else { continue };
         let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         if !args.first().is_some_and(|a| a.contains("node_exporter") || a.contains("node-exporter")) {
             continue;

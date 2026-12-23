@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use crate::util::{read, read_trim, sanitize};
@@ -212,6 +212,34 @@ pub fn text(path: impl AsRef<Path>) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
+/// The most read of one process's command line.
+pub const ARGS_MAX: usize = 32 << 10;
+/// The most read of one process's environment, which is only read for the process looked at.
+const ENV_MAX: usize = 1 << 20;
+
+/// A process's file of NUL-separated strings (cmdline, environ), `max` bytes of it at most, and
+/// whether there was more. How long it is is the process's choice: megabytes of ordinary
+/// arguments, and any length at all with prctl(2) PR_SET_MM_MAP, which takes no memory of its own.
+/// The lists read every process's each second, so one account could take all of the panel's.
+pub fn strings(path: impl AsRef<Path>, max: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut b = Vec::new();
+    fs::File::open(path)?.take(max as u64 + 1).read_to_end(&mut b)?;
+    let cut = b.len() > max;
+    b.truncate(max);
+    Ok((b, cut))
+}
+
+/// A process's arguments joined by spaces, sanitized, with a … where [`ARGS_MAX`] cut them; empty
+/// for a kernel thread.
+pub fn command_line(pid: impl Display) -> String {
+    let (raw, cut) = strings(format!("/proc/{pid}/cmdline"), ARGS_MAX).unwrap_or_default();
+    let mut cmd = sanitize(&raw.split(|b| *b == 0).filter(|s| !s.is_empty()).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" "));
+    if cut {
+        cmd.push_str(if cmd.is_empty() { "…" } else { " …" });
+    }
+    cmd
+}
+
 /// The pids of every process: the /proc entries whose names are numbers.
 pub fn pids() -> Vec<i32> {
     fs::read_dir("/proc")
@@ -257,14 +285,12 @@ pub fn processes(names: &HashMap<u32, String>) -> Vec<Proc> {
             let status = text(format!("/proc/{pid}/status")).unwrap_or_default();
             // The real uid: the first of the four numbers on the Uid: line (proc_pid_status(5)).
             let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
-            // The arguments, separated by NUL bytes; empty for a kernel thread.
-            let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let cmd = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>().join(" ");
+            let cmd = command_line(pid);
             let comm = sanitize(&comm);
             Some(Proc {
                 pid,
                 user: names.get(&uid).cloned().unwrap_or_else(|| uid.to_string()),
-                cmd: if cmd.is_empty() { format!("[{comm}]") } else { sanitize(&cmd) },
+                cmd: if cmd.is_empty() { format!("[{comm}]") } else { cmd },
                 comm,
                 state,
                 threads,
@@ -389,15 +415,17 @@ pub fn detail(pid: i32, sockets: &HashMap<u64, String>) -> Detail {
         }
         Err(e) => fd_error = Some(format!("open files: {} (root needed for other users' processes)", e.kind())),
     }
-    let env_names = fs::read(format!("{base}/environ"))
-        .map(|b| {
-            b.split(|c| *c == 0)
-                .filter_map(|kv| kv.split(|c| *c == b'=').next())
-                .filter(|k| !k.is_empty())
-                .map(|k| sanitize(&String::from_utf8_lossy(k)))
-                .collect()
-        })
-        .unwrap_or_default();
+    // a list cut at its limit ends in a line that says so, in the popup and in the exported report
+    let cut_at = |max: usize, what: &str| format!("(cut here: only the first {} of its {what} is read)", crate::util::fmt_bytes(max as u64));
+    let (env, env_cut) = strings(format!("{base}/environ"), ENV_MAX).unwrap_or_default();
+    let env_names = env
+        .split(|c| *c == 0)
+        .filter_map(|kv| kv.split(|c| *c == b'=').next())
+        .filter(|k| !k.is_empty())
+        .map(|k| sanitize(&String::from_utf8_lossy(k)))
+        .chain(env_cut.then(|| cut_at(ENV_MAX, "environment")))
+        .collect();
+    let (args, args_cut) = strings(format!("{base}/cmdline"), ARGS_MAX).unwrap_or_default();
     let caps = decode_caps(&get("CapEff"));
     // Seccomp: 0 disabled, 1 strict, 2 filter; Seccomp_filters counts the filters
     // (proc_pid_status(5)).
@@ -411,9 +439,7 @@ pub fn detail(pid: i32, sockets: &HashMap<u64, String>) -> Detail {
         status: keep.iter().map(|k| (k.to_string(), get(k))).filter(|(_, v)| !v.is_empty()).collect(),
         exe: link(&format!("{base}/exe")),
         cwd: link(&format!("{base}/cwd")),
-        cmdline: fs::read(format!("{base}/cmdline"))
-            .map(|b| b.split(|c| *c == 0).filter(|s| !s.is_empty()).map(|s| sanitize(&String::from_utf8_lossy(s))).collect())
-            .unwrap_or_default(),
+        cmdline: args.split(|c| *c == 0).filter(|s| !s.is_empty()).map(|s| sanitize(&String::from_utf8_lossy(s))).chain(args_cut.then(|| cut_at(ARGS_MAX, "arguments"))).collect(),
         cgroup: sanitize(text(format!("{base}/cgroup")).unwrap_or_default().lines().last().unwrap_or("")),
         namespaces,
         caps_full: caps.len() >= 40,
@@ -589,9 +615,13 @@ mod tests {
     struct Named(std::process::Child);
     impl Named {
         fn new(name: &str) -> Named {
+            Named::with(name, &[])
+        }
+        fn with(name: &str, args: &[String]) -> Named {
             use std::io::Read;
             let mut c = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("printf '{name}' > /proc/$$/comm; echo; read x")])
+                .args(["-c", &format!("printf '{name}' > /proc/$$/comm; echo; read x"), "sh"])
+                .args(args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -640,6 +670,24 @@ mod tests {
         let line = "1234 (tmux: server (x)) S 1 1234 1234 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 2 0 555 1000 77 18446744073709551615";
         let (comm, state, ppid, ticks, nice, threads, start, rss) = parse_stat(line).unwrap();
         assert_eq!((comm.as_str(), state, ppid, ticks, nice, threads, start, rss), ("tmux: server (x)", 'S', 1, 10, 0, 2, 555, 77));
+    }
+
+    /// A command line is as long as its process makes it, and every one is read each second: a
+    /// long one is cut, and says so.
+    #[test]
+    fn a_huge_command_line_is_cut() {
+        let c = Named::with("huge", &vec!["A".repeat(100_000); 10]);
+        let pid = c.pid();
+        let all = processes(&HashMap::new());
+        let cmd = &all.iter().find(|p| p.pid == pid).unwrap().cmd;
+        assert!(cmd.starts_with("/bin/sh -c ") && cmd.ends_with("AAA …") && cmd.len() < 40_000, "{} bytes", cmd.len());
+        let s = crate::sys::proctree::sample(&[pid].into_iter().collect());
+        assert_eq!(&s[0].cmd, cmd);
+        let d = detail(pid, &HashMap::new());
+        assert!(d.cmdline.iter().map(String::len).sum::<usize>() < 40_000 && d.cmdline.last().unwrap().contains("only the first 32.0 KiB"), "{:?}", d.cmdline.last().map(|l| l.len()));
+        // one of ordinary length is whole
+        let c = Named::with("short", &["x y".into()]);
+        assert!(detail(c.pid(), &HashMap::new()).cmdline.ends_with(&["sh".into(), "x y".into()]));
     }
 
     /// IPv4, IPv6 and IPv4-mapped addresses, and state names for TCP and UDP.

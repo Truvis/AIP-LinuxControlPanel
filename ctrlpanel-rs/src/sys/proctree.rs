@@ -57,8 +57,7 @@ pub fn sample_opts(pids: &BTreeSet<i32>, fds: bool) -> Vec<Sample> {
             let (comm, state, ppid, ticks, _nice, threads, start, rss) = crate::sys::proc::stat(pid)?;
             let status = crate::sys::proc::text(format!("/proc/{pid}/status")).unwrap_or_default();
             let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
-            let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let cmd = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>().join(" ");
+            let cmd = crate::sys::proc::command_line(pid);
             let io = fs::read_to_string(format!("/proc/{pid}/io")).ok().map(|t| {
                 let field = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
                 (field("read_bytes:"), field("write_bytes:"))
@@ -75,7 +74,7 @@ pub fn sample_opts(pids: &BTreeSet<i32>, fds: bool) -> Vec<Sample> {
                 (n, socks)
             }) };
             let comm = sanitize(&comm);
-            Some(Sample { pid, ppid, cmd: if cmd.is_empty() { format!("[{comm}]") } else { sanitize(&cmd) }, comm, uid, state, threads, rss: rss * page, ticks, start, io, fds })
+            Some(Sample { pid, ppid, cmd: if cmd.is_empty() { format!("[{comm}]") } else { cmd }, comm, uid, state, threads, rss: rss * page, ticks, start, io, fds })
         })
         .collect()
 }

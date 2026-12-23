@@ -105,8 +105,9 @@ Settings \(fc Report saves one to
 .TP
 .BI "report process " PID
 Everything about one process, for an incident ticket or a case folder, as Markdown on standard
-output: its signs with their ATT&CK techniques, its arguments one per line, the login user
-(\fI/proc/PID/loginuid\fP), the chain of parents and every process started from it with full
+output: its signs with their ATT&CK techniques, its arguments one per line (the first
+32 KiB of a command line), the login user
+(\fI/proc/PID/loginuid\fP), the chain of parents and every process started from it with their
 command lines, its network use, its capabilities, seccomp, LSM label and namespaces, the
 executable's SHA-256 (read through \fI/proc/PID/exe\fP, so a deleted program is hashed as it
 runs), the package that owns it and whether the file still matches it

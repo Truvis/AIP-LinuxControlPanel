@@ -160,7 +160,7 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
     if flags & PF_KTHREAD != 0 || state == "Z" {
         return v;
     }
-    let cmdline = root.read(&format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let (cmdline, _) = crate::sys::proc::strings(root.p(&format!("/proc/{pid}/cmdline")), crate::sys::proc::ARGS_MAX).unwrap_or_default();
     let cmd = String::from_utf8_lossy(&cmdline).replace('\0', " ").trim().to_string();
     let exe_link = std::fs::read_link(root.p(&format!("/proc/{pid}/exe"))).ok().map(|t| t.to_string_lossy().to_string());
     // 1. a user process dressed as a kernel thread
