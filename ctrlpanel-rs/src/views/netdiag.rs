@@ -129,6 +129,24 @@ fn push(q: &mut VecDeque<f64>, x: f64, n: usize) {
     }
 }
 
+impl Drop for Diag {
+    /// The panel is closing: what the tests run is stopped, and waited for, a second at most. The
+    /// threads that would do it end with the panel, and iperf3 waiting for a test would go on
+    /// listening on the network without it.
+    fn drop(&mut self) {
+        self.lan_cancel.store(true, Ordering::Relaxed);
+        self.speed_cancel.store(true, Ordering::Relaxed);
+        let until = Instant::now() + std::time::Duration::from_secs(1);
+        while (self.lan_loader.busy() || self.speed_rx.is_some()) && Instant::now() < until {
+            let _ = self.lan_loader.poll();
+            if self.speed_rx.as_ref().is_some_and(|rx| matches!(rx.try_recv(), Ok(SpeedMsg::Done(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected))) {
+                self.speed_rx = None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 impl Diag {
     /// The interface tests go out of: the one picked, else the default route's.
     fn iface(&self) -> String {
@@ -801,6 +819,38 @@ mod tests {
         assert_eq!(spark(&z, 10), "▁▁");
         let long: VecDeque<f64> = (0..100).map(f64::from).collect();
         assert_eq!(spark(&long, 40).chars().count(), 40);
+    }
+
+    /// Quitting stops what is running and waits for it: an iperf3 server outlived the panel,
+    /// listening until somebody ran a test.
+    #[test]
+    fn leaving_stops_the_tests_first() {
+        let mut d = Diag::default();
+        let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job = |cancel: &Arc<AtomicBool>| {
+            let (cancel, stopped) = (cancel.clone(), stopped.clone());
+            move || {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                // killing and reaping it takes a moment
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                stopped.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let (lan, speed) = (job(&d.lan_cancel), job(&d.speed_cancel));
+        d.lan_loader.start(move || {
+            lan();
+            Err("cancelled".into())
+        });
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            speed();
+            let _ = tx.send(SpeedMsg::Done(Box::default()));
+        });
+        d.speed_rx = Some(rx);
+        drop(d);
+        assert_eq!(stopped.load(Ordering::Relaxed), 2);
     }
 
     #[test]
