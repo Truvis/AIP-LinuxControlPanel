@@ -778,7 +778,7 @@ fn hello(b: &[u8], client: bool) -> Hello {
                     }
                 }
             }
-            43 if client => h.versions = x.get(1..).unwrap_or(&[]).chunks_exact(2).take(16).map(|c| u16::from_be_bytes([c[0], c[1]])).collect(),
+            43 if client => h.versions = x.get(1..).unwrap_or(&[]).as_chunks::<2>().0.iter().take(16).map(|c| u16::from_be_bytes(*c)).collect(),
             43 => h.versions = be16(x, 0).into_iter().collect(),
             _ => {}
         }

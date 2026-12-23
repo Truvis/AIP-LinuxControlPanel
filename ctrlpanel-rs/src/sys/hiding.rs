@@ -626,7 +626,7 @@ pub struct Utmp {
 /// int32 to glibc 2.39, uint32 from 2.40, read unsigned so 2038 doesn't wrap).
 pub fn parse_utmp(b: &[u8], now: i64) -> Utmp {
     let mut u = Utmp { stray: b.len() % UTMP_SIZE, ..Default::default() };
-    let recs: Vec<&[u8]> = b.chunks_exact(UTMP_SIZE).collect();
+    let recs = b.as_chunks::<UTMP_SIZE>().0;
     u.records = recs.len();
     let last_real = recs.iter().rposition(|r| r.iter().any(|&c| c != 0));
     for (i, r) in recs.iter().enumerate() {
@@ -665,7 +665,7 @@ pub fn login_records(ctx: &Ctx, now: i64) -> (Vec<Hit>, String) {
         }
     }
     if let Some(b) = raw::read_file(&ctx.root.p("/var/log/lastlog")) {
-        let future = b.chunks_exact(LASTLOG_SIZE).enumerate().filter(|(_, r)| (u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as i64) > now + 86_400).map(|(uid, _)| uid).collect::<Vec<_>>();
+        let future = b.as_chunks::<LASTLOG_SIZE>().0.iter().enumerate().filter(|(_, r)| (u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as i64) > now + 86_400).map(|(uid, _)| uid).collect::<Vec<_>>();
         looked.push("/var/log/lastlog".into());
         if !future.is_empty() {
             hits.push(Hit::new(Level::Review, "login records", "/var/log/lastlog", format!("UID {} last logged in after now", future.iter().take(5).map(|u| u.to_string()).collect::<Vec<_>>().join(", ")), "A last login in the future: a wrong clock, or a forged entry (ATT&CK T1070.006)."));

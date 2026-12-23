@@ -443,7 +443,7 @@ pub(crate) mod bpf {
             info[32..40].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
             // the kernel sets xlated_prog_insns to 0 when it may not show them
             if get(&mut info) && u64::from_ne_bytes(info[32..40].try_into().unwrap_or([0; 8])) != 0 {
-                out = Some(buf.chunks_exact(8).map(|c| c.try_into().unwrap_or([0; 8])).collect());
+                out = Some(buf.as_chunks::<8>().0.to_vec());
             }
         }
         // SAFETY: closes the descriptor PROG_GET_FD_BY_ID returned.

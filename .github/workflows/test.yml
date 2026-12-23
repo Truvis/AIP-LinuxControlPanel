@@ -29,7 +29,7 @@ defaults:
 
 jobs:
   test:
-    name: Unit tests, clippy, command line
+    name: Unit tests, command line
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -39,7 +39,6 @@ jobs:
       # the completion tests skip a shell that isn't there
       - run: sudo apt-get update -q && sudo apt-get install -y -q zsh fish
       - run: cargo test --locked
-      - run: cargo clippy --locked --all-targets --no-deps -- -D warnings
       - name: Every command-line form, as root and as nobody
         run: |
           cargo build --locked
@@ -47,6 +46,22 @@ jobs:
           sudo install -m 0755 target/debug/ctrlpanel /usr/local/bin/ctrlpanel
           sudo python3 tests/e2e/cli_matrix.py root /usr/local/bin/ctrlpanel -- env
           sudo python3 tests/e2e/cli_matrix.py nobody /usr/local/bin/ctrlpanel 65534 -- env
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # One Rust, not the runner's newest: each release adds lints, and with warnings as errors one
+      # would fail every open pull request on the day it comes out. Raise it when convenient.
+      CLIPPY_RUST: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install "$CLIPPY_RUST" --profile minimal -c clippy
+          cargo "+$CLIPPY_RUST" clippy --locked --all-targets --no-deps -- -D warnings
 
   msrv:
     name: The oldest Rust it says it needs
