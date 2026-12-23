@@ -259,7 +259,8 @@ impl Disks {
                 match p.mounts.first() {
                     // its options as mounted now (a local file system: no network wait)
                     Some(t) => {
-                        let opts = crate::sys::storage::mounts_within(false, std::time::Duration::from_millis(300)).into_iter().find(|m| m.target == *t).map(|m| m.options).unwrap_or_default();
+                        let mounts = crate::sys::storage::parse_mountinfo(&crate::util::read("/proc/self/mountinfo"), false);
+                        let opts = mounts.into_iter().find(|m| m.target == *t).map(|m| m.options).unwrap_or_default();
                         Act::plan(crate::sys::manage::remount_plan(t, &p.fstype, &opts, &crate::sys::manage::fstab_now()))
                     }
                     None => Act::info("it isn't mounted: m mounts it"),

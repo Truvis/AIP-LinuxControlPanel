@@ -179,7 +179,8 @@ impl Storage {
                     // a network file system that didn't answer has no numbers: what happened instead
                     let quiet = m.answer.as_ref().filter(|a| **a != crate::sys::storage::Answer::Yes);
                     let use_cell = match quiet {
-                        Some(a) => format!("{}  (M reconnects)", a.label()),
+                        Some(a) if storage::is_network(&m.fstype) => format!("{}  (M reconnects)", a.label()),
+                        Some(a) => a.label(),
                         None => format!("{} {p:>3.0}%", bar(p / 100.0, 10)),
                     };
                     TRow::new(m.target.clone(), vec![m.target.clone(), m.source.clone(), m.fstype.clone(), fmt_bytes(m.size), fmt_bytes(m.avail), use_cell, format!("{ip:.0}%"), m.options.clone()])

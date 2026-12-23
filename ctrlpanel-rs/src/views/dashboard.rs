@@ -104,6 +104,9 @@ pub struct Dashboard {
     tx: u64,
     /// Mounted file systems with a size, refreshed every 10 seconds.
     disks: Vec<storage::Mount>,
+    /// Reads them in the background: hundreds of mounts, or one whose server doesn't answer, take
+    /// their time.
+    disks_loader: Loader<Vec<storage::Mount>>,
     /// Samples taken so far: paces the mounts and temperatures.
     ticks: u64,
     /// Seconds ticked so far: paces the reloads (sample() doesn't touch it, so a visit's own
@@ -121,8 +124,9 @@ pub struct Dashboard {
     slow_loader: Loader<Slow>,
     /// Every temperature: the sysfs sensors, the command ones and SMART's, merged.
     temps: Vec<Temp>,
-    /// The sysfs sensors (hwmon, thermal zones, batteries), read every 5 seconds.
-    sysfs: Vec<Temp>,
+    /// The sysfs sensors (hwmon, thermal zones, batteries), read every 5 seconds; None until the
+    /// first reading is in.
+    sysfs: Option<Vec<Temp>>,
     /// GPUs (nvidia-smi) and the BMC (ipmitool), read every minute in the background.
     cmd_temps: Vec<Temp>,
     cmd_loader: Loader<Vec<Temp>>,
@@ -223,15 +227,12 @@ impl Dashboard {
             self.activity = ((ctxt.saturating_sub(pc) as f64 / dt) as u64, (forks.saturating_sub(pf) as f64 / dt) as u64, running, blocked);
         }
         self.act_prev = Some((now, ctxt, forks));
-        if self.ticks.is_multiple_of(10) {
-            // the screen's own thread: a network file system gets 0.3 s to answer, not the 2 s a
-            // loader gives it (one that doesn't answer has no size and drops out of the list)
-            self.disks = storage::mounts_within(false, std::time::Duration::from_millis(300)).into_iter().filter(|m| m.size > 0).collect();
+        if self.ticks.is_multiple_of(10) && !self.disks_loader.busy() {
+            // one that doesn't answer has no size and drops out of the list
+            self.disks_loader.start(|| storage::mounts(false).into_iter().filter(|m| m.size > 0).collect());
         }
-        if self.ticks.is_multiple_of(5) {
-            self.sysfs = hw::temps_now();
-            self.merge_temps();
-        }
+        self.sysfs = hw::temps_now();
+        self.merge_temps();
         if self.ticks.is_multiple_of(60) && !self.cmd_loader.busy() {
             self.cmd_loader.start(|| hw::command_temps(&crate::fsys::Root::default()));
         }
@@ -273,10 +274,11 @@ impl Dashboard {
 impl Dashboard {
     /// The sysfs sensors with the command ones and the drives SMART read that have no sensor.
     fn merge_temps(&mut self) {
-        let mut t = self.sysfs.clone();
+        let sysfs = self.sysfs.as_deref().unwrap_or(&[]);
+        let mut t = sysfs.to_vec();
         t.extend(self.cmd_temps.iter().cloned());
         if let Some(s) = &self.slow {
-            t.extend(hw::smart_temps(&s.smart, &self.sysfs));
+            t.extend(hw::smart_temps(&s.smart, sysfs));
         }
         hw::sort(&mut t);
         self.temps = t;
@@ -333,7 +335,9 @@ impl Dashboard {
                 Span::styled(next, fg(if h >= Heat::Hot { c } else { DIM })),
             ]));
         }
-        if lines.is_empty() {
+        if lines.is_empty() && self.sysfs.is_none() {
+            lines.push(Line::from(Span::styled(format!("{} reading the sensors…", spinner()), fg(MUTED))));
+        } else if lines.is_empty() {
             lines.push(Line::from(Span::styled("No sensors (normal in a VM).", fg(MUTED))));
             lines.push(Line::from(Span::styled("On hardware: load the sensor", fg(DIM))));
             lines.push(Line::from(Span::styled("driver (SATA: modprobe", fg(DIM))));
@@ -504,6 +508,9 @@ impl View for Dashboard {
         if let Some(s) = self.slow_loader.poll() {
             self.slow = Some(s);
             self.merge_temps();
+        }
+        if let Some(d) = self.disks_loader.poll() {
+            self.disks = d;
         }
         if let Some(t) = self.cmd_loader.poll() {
             self.cmd_temps = t;
