@@ -104,7 +104,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `mac port` | SELinux port labels | `--json` | no |
 | `mac port add\|remove TYPE PROTO PORT` | Label a port, or remove a local label | `--yes`, `--dry-run` | yes |
 | `mac fcontext` | The local SELinux file-context rules | `--json` | no |
-| `mac fcontext add PATH TYPE [FILETYPE]`, `set PATH TYPE`, `remove PATH` | A file-context rule, and the relabel of its files | `--yes`, `--dry-run` | yes |
+| `mac fcontext add PATH TYPE [FILETYPE]`, `set PATH TYPE`, `remove PATH` | A file-context rule, and the relabel of its files; not for a whole system directory or home | `--yes`, `--dry-run` | yes |
 | `mac permissive` | SELinux permissive domains | `--json` | no |
 | `mac permissive add\|remove DOMAIN` | Make a domain permissive, or enforced again | `--yes`, `--dry-run` | yes |
 | `mac module` | SELinux policy modules | `--json` | no |

@@ -416,11 +416,46 @@ fn valid_spec(s: &str) -> bool {
 /// special character, cut back to the last whole path component ("/srv/web(/.*)?" -> /srv/web).
 /// None for "/" or nothing (relabelling everything is a reboot's job: `fixfiles onboot`).
 pub fn relabel_path(spec: &str) -> Option<String> {
-    let lit: String = spec.chars().take_while(|c| !"()[]{}.*+?^$|\\".contains(*c)).collect();
-    let whole = if spec.len() == lit.len() || lit.ends_with('/') { lit.trim_end_matches('/').to_string() } else { lit.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default() };
+    let (mut lit, mut rest) = (String::new(), spec);
+    while let Some(c) = rest.chars().next() {
+        let next = &rest[c.len_utf8()..];
+        // a dot in a name (site.conf, a\.b) is meant as itself, unlike the one in .*
+        let (c, after) = match c {
+            '\\' if next.starts_with('.') => ('.', &next[1..]),
+            '.' if !next.starts_with(['*', '+', '?', '{']) => (c, next),
+            _ if "()[]{}.*+?^$|\\".contains(c) => break,
+            _ => (c, next),
+        };
+        lit.push(c);
+        rest = after;
+    }
     // "/srv/web(/.*)?": the literal ends exactly at a component boundary, so keep it
-    let whole = if spec[lit.len()..].starts_with("(/") || spec[lit.len()..].starts_with("/") { lit.trim_end_matches('/').to_string() } else { whole };
+    let whole = if rest.is_empty() || lit.ends_with('/') || rest.starts_with("(/") { lit.trim_end_matches('/').to_string() } else { lit.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default() };
     (!whole.is_empty() && whole != "/").then_some(whole)
+}
+
+/// The top directories the system itself runs from.
+const SYSTEM_TOP: [&str; 14] = ["bin", "boot", "dev", "etc", "home", "lib", "lib64", "proc", "root", "run", "sbin", "sys", "usr", "var"];
+
+/// Whether `dir` as a whole belongs to the system, or is somebody's home: a label for all that is in
+/// it would take the files the system needs away from it (/etc/shadow, /usr/bin, ~/.ssh). A folder
+/// further down (/etc/nginx/ssl, /var/www/app, /home/ann/www) can be one service's.
+fn system_dir(dir: &str) -> bool {
+    let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [] => true,
+        [top] => SYSTEM_TOP.contains(top) || *top == "tmp",
+        ["home" | "usr", _] | ["usr", "local", "bin" | "sbin" | "lib" | "lib64" | "libexec" | "etc"] => true,
+        ["var", sub] => matches!(*sub, "cache" | "db" | "empty" | "lib" | "local" | "lock" | "log" | "mail" | "opt" | "run" | "spool" | "tmp"),
+        _ => false,
+    }
+}
+
+/// Whether `dir` is one of the system's, or in one: no place to suggest another label for, whoever
+/// asks. (/var and /home hold data too: the folders in them count for themselves.)
+pub fn in_system_dir(dir: &str) -> bool {
+    let top = dir.split('/').find(|p| !p.is_empty()).unwrap_or("");
+    system_dir(dir) || dir.split('/').any(|p| p == "..") || top == "tmp" || SYSTEM_TOP.contains(&top) && !matches!(top, "var" | "home") || dir.starts_with("/var/tmp/")
 }
 
 /// What to do with a file-context rule.
@@ -439,6 +474,15 @@ pub fn fcontext_plan(local: &[FContext], spec: &str, ftype: &str, ty: &str, acti
     let spec = spec.trim();
     if !valid_spec(spec) {
         return Err("Path: an absolute path or regex, such as /srv/web(/.*)? (no blanks or quotes)".into());
+    }
+    if action != FcAction::Remove {
+        if spec.split('/').any(|p| p == "..") {
+            return Err("Path: without .. in it".into());
+        }
+        // (none: the rule would be about / itself)
+        if let Some(d) = relabel_path(spec).map_or(Some("/".to_string()), |d| Some(d).filter(|d| system_dir(d))) {
+            return Err(format!("{d} holds files the system needs, or is somebody's home: relabelling all of it breaks logins and services. Name the folder the service uses, such as {}", if d.starts_with("/home") { "/home/ann/www(/.*)?" } else { "/srv/web(/.*)?" }));
+        }
     }
     let flag = FTYPES.iter().find(|(n, f)| *n == ftype || *f == ftype).map(|(_, f)| *f).ok_or("File type: all files, regular file, directory...")?;
     let fargs: Vec<&str> = if flag.is_empty() { vec![] } else { vec!["-f", flag] };
@@ -929,6 +973,24 @@ mod tests {
         assert!(mode_plan("Enforcing", "", "disabled").is_err());
     }
 
+    /// A rule for a directory the system runs from, or a whole home, is refused: restorecon would
+    /// relabel everything in it (/etc/shadow, ~/.ssh). What is in them can be labelled.
+    #[test]
+    fn whole_system_directories_are_not_relabelled() {
+        for spec in ["/etc(/.*)?", "/etc/.*", "/etc", "/", "/.*", "/(.*)?", "/usr(/.*)?", "/usr/lib(/.*)?", "/var(/.*)?", "/var/lib(/.*)?", "/var/log/.*", "/home(/.*)?", "/home/ann(/.*)?", "/root(/.*)?", "/boot(/.*)?", "/lib64(/.*)?", "/etc/../etc(/.*)?"] {
+            let e = fcontext_plan(&[], spec, "all files", "httpd_sys_content_t", FcAction::Add, true).unwrap_err();
+            assert!(e.contains("system") || e.contains("home") || e.contains(".."), "{spec}: {e}");
+            let cur = [FContext { spec: spec.into(), ftype: "all files".into(), context: "system_u:object_r:httpd_sys_content_t:s0".into() }];
+            assert!(fcontext_plan(&cur, spec, "all files", "samba_share_t", FcAction::Modify, true).is_err(), "{spec}");
+        }
+        // one that is there can be taken back
+        let cur = [FContext { spec: "/etc(/.*)?".into(), ftype: "all files".into(), context: "system_u:object_r:httpd_sys_content_t:s0".into() }];
+        assert!(fcontext_plan(&cur, "/etc(/.*)?", "all files", "", FcAction::Remove, true).is_ok());
+        for spec in ["/srv(/.*)?", "/srv/web(/.*)?", "/etc/nginx/ssl(/.*)?", "/home/ann/www(/.*)?", "/var/www/app(/.*)?", "/opt/app(/.*)?", "/etc/app.conf", "/usr/local/share/app(/.*)?"] {
+            assert!(fcontext_plan(&[], spec, "all files", "httpd_sys_content_t", FcAction::Add, true).is_ok(), "{spec}");
+        }
+    }
+
     /// File-context rules from the real `semanage fcontext -l -C` of Fedora 44; the plans, with
     /// the relabel undone after the rule.
     #[test]
@@ -942,6 +1004,10 @@ mod tests {
         assert_eq!(relabel_path("/srv/cplogs").as_deref(), Some("/srv/cplogs"));
         assert_eq!(relabel_path("/var/www/html/site[0-9]+(/.*)?").as_deref(), Some("/var/www/html"));
         assert_eq!(relabel_path("/(.*)"), None);
+        // a dot in a name is itself, escaped or not: only that file, not all of /etc
+        assert_eq!(relabel_path("/etc/app.conf").as_deref(), Some("/etc/app.conf"));
+        assert_eq!(relabel_path("/srv/a\\.b(/.*)?").as_deref(), Some("/srv/a.b"));
+        assert_eq!(relabel_path("/srv/web/.*").as_deref(), Some("/srv/web"));
         // add: no-op whose undo relabels, the rule, the relabel
         let p = fcontext_plan(&l, "/srv/app(/.*)?", "all files", "httpd_sys_content_t", FcAction::Add, true).unwrap();
         let argv = |i: usize| match &p.steps[i] { Step::Run { argv, undo } => (argv.join(" "), undo.clone().unwrap_or_default().join(" ")), _ => panic!() };
