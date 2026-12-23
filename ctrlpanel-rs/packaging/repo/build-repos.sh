@@ -25,7 +25,8 @@
 # -s takes only releases sign-release.sh signed with this key: each PKGDIR must have SHA256SUMS
 # with a valid SHA256SUMS.asc, and every package its sum there. The release workflow uses it: what
 # goes into the repositories is signed again here, so a file somebody swapped on the release page
-# must not get that far.
+# must not get that far. A release with no signature at all (made before there was a key) is left
+# out, with a word on standard error; the newest one, by its folder's name (vX.Y.Z), must have one.
 #
 # Each repository is built in a container of its own family (docker, or CONTAINER=podman):
 # APT_IMAGE (Debian 12, from ECR Public's copy of the Docker official images), RPM_IMAGE
@@ -83,10 +84,15 @@ if [ "$signed" = 1 ]; then
     GNUPGHOME=$gpgdir gpg --batch --export > "$gpgdir/pub.gpg"
     [ -s "$gpgdir/pub.gpg" ] || die "no key in $keydir/signing-key.asc"
 fi
+newest=$(for d in "$@"; do basename "$d"; done | sort -V | tail -n 1)
 for d in "$@"; do
     [ -d "$d" ] || die "$d isn't a folder"
     if [ "$signed" = 1 ]; then
-        [ -f "$d/SHA256SUMS" ] && [ -f "$d/SHA256SUMS.asc" ] || die "$d: this release isn't signed (no SHA256SUMS.asc): run the release workflow by hand with its tag, with the signing key set"
+        if [ ! -f "$d/SHA256SUMS" ] || [ ! -f "$d/SHA256SUMS.asc" ]; then
+            [ "$(basename "$d")" != "$newest" ] || die "$d: this release isn't signed (no SHA256SUMS.asc): run the release workflow by hand with its tag, with the signing key set"
+            echo "build-repos: left out $d: that release isn't signed" >&2
+            continue
+        fi
         gpgv --keyring "$gpgdir/pub.gpg" "$d/SHA256SUMS.asc" "$d/SHA256SUMS" 2>/dev/null || die "$d: SHA256SUMS.asc isn't a good signature by this key"
     fi
     for f in "$d"/*.deb "$d"/*.rpm "$d"/ctrlpanel-*-x86_64-linux-gnu.tar.gz; do

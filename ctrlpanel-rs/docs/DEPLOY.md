@@ -574,7 +574,8 @@ every commit to `main`). It then:
    pacman repositories with `build-repos.sh` (each in a container of its own family: Debian 12,
    AlmaLinux 9, Arch), signs them, and deploys the folder to GitHub Pages. With `-s`, as here,
    `build-repos.sh` takes only files that a `SHA256SUMS` signed with the same key lists, so a file
-   swapped on a release page isn't signed again; a release without that signature stops it.
+   swapped on a release page isn't signed again. An older release without that signature is left
+   out; the newest one has to have it.
 
 A commit on `main` that changes `packaging/repo/` or the workflow, without a new version, runs
 step 3 alone, so the repositories always come from the current scripts. Run it by hand
