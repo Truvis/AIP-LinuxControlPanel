@@ -291,7 +291,7 @@ pub fn read(app: &App, s: &mut Session) -> Sample {
         "haproxy" => proxy::haproxy(s, &mut x),
         "squid" => proxy::squid(s, &mut x),
         "mariadb" => db::mysql(s, &mut x),
-        "postgresql" => db::postgres(s, &mut x),
+        "postgresql" => db::postgres(app, s, &mut x),
         "redis" => db::redis(app, s, &mut x),
         "memcached" => db::memcached(s, &mut x),
         "postfix" => mail::postfix(s, &mut x),

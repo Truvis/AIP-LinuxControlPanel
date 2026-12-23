@@ -10,7 +10,7 @@
 //! | App | Tried in order | Why it works |
 //! |---|---|---|
 //! | MariaDB / MySQL | the client as root with no options; `--defaults-extra-file=/etc/mysql/debian.cnf`; a login given in the panel | MariaDB 10.4+ creates root@localhost with unix_socket (Debian 9+, Ubuntu 15.10+, RHEL's packages), the client reads root's ~/.my.cnf itself; debian.cnf exists on hosts upgraded from older Debian releases |
-//! | PostgreSQL | `runuser -u postgres -- psql` (peer); psql as root to localhost as postgres with root's ~/.pgpass; a login given in the panel | Debian's pg_createcluster and RHEL's postgresql-setup both write `local all all peer` |
+//! | PostgreSQL | `runuser -u postgres -- psql` (peer); psql as root to localhost as postgres with root's ~/.pgpass; a login given in the panel (both only when PostgreSQL's own process listens there) | Debian's pg_createcluster and RHEL's postgresql-setup both write `local all all peer` |
 //! | Redis | the unix socket or bind address and port from redis.conf (the unit's own file), with `requirepass` (or a `user ... >password` line) from it | the password goes over the socket only, to one of Redis's own processes only, and lives in memory for this session |
 //!
 //! A login given in the panel is kept in memory; MariaDB and psql get it through a 0600 file
@@ -274,9 +274,20 @@ const PG_STATS: &str = "SELECT 'backends', sum(numbackends)::text FROM pg_stat_d
 const PG_ACT: &str = "SELECT 'A', pid, COALESCE(usename,''), COALESCE(datname,''), COALESCE(state,''), COALESCE(extract(epoch FROM now() - query_start)::bigint, -1), COALESCE(extract(epoch FROM now() - xact_start)::bigint, -1), COALESCE(wait_event_type,''), COALESCE(client_addr::text,'local'), left(regexp_replace(query, '\\s+', ' ', 'g'), 300) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()";
 const PG_REP: &str = "SELECT 'R', COALESCE(application_name,''), COALESCE(client_addr::text,'local'), COALESCE(state,''), COALESCE(extract(epoch FROM replay_lag)::bigint, 0) FROM pg_stat_replication";
 
+/// Where on this machine PostgreSQL itself takes TCP connections: 127.0.0.1 or ::1, on psql's port
+/// (PGPORT, or 5432). None when nothing of its own listens there.
+fn pg_address(ports: &[String], port: &str) -> Option<&'static str> {
+    ["127.0.0.1", "::1"].into_iter().find(|a| serves(ports, &if a.contains(':') { format!("[{a}]:{port}") } else { format!("{a}:{port}") }))
+}
+
 /// Run psql with a login: "peer" as the postgres user, "pgpass" as root with ~/.pgpass,
-/// "panel" with the login given.
-fn psql(login: &str, s: &Session, sqls: &[&str]) -> Output {
+/// "panel" with the login given. The last two send a password (in the clear, if the server asks
+/// for it so) to whatever listens on the port, and any user can while PostgreSQL is down: psql
+/// then goes to the address in `at`, where PostgreSQL's own processes listen, or not at all.
+fn psql(login: &str, at: Option<&str>, s: &Session, sqls: &[&str]) -> Output {
+    if login != "peer" && at.is_none() {
+        return Output { code: 1, out: String::new(), err: "no process of PostgreSQL's own listens on localhost's port 5432 (or PGPORT), so the password wasn't sent".into() };
+    }
     let mut argv: Vec<String> = Vec::new();
     let mut env: Vec<(String, String)> = Vec::new();
     let _file;
@@ -305,6 +316,10 @@ fn psql(login: &str, s: &Session, sqls: &[&str]) -> Output {
     // psql's own timeout for connecting
     let mut e2 = e.clone();
     e2.push(("PGCONNECT_TIMEOUT", "3"));
+    // localhost stays the name ~/.pgpass is searched for; this is where the connection goes
+    if let Some(a) = at.filter(|_| login != "peer") {
+        e2.push(("PGHOSTADDR", a));
+    }
     crate::util::run_env_timeout(&a, &e2, Duration::from_secs(10))
 }
 
@@ -350,15 +365,24 @@ fn pg_logins(s: &Session) -> Vec<(&'static str, &'static str)> {
     v
 }
 
-pub fn postgres(s: &mut Session, x: &mut Sample) {
+pub fn postgres(app: &App, s: &mut Session, x: &mut Sample) {
     let tries: Vec<(&str, &str)> = match s.found.get("pg-login") {
         Some(l) => pg_logins(s).into_iter().filter(|(k, _)| k == l).collect(),
         None => pg_logins(s),
     };
     let mut got = None;
     let mut last_err = String::new();
+    // without root another user's processes can't be looked into: only a password typed in the
+    // panel is sent then
+    let at = if !crate::util::is_root() && s.login.is_some() {
+        Some("127.0.0.1")
+    } else if tries.iter().any(|(k, _)| *k != "peer") {
+        pg_address(&crate::sys::apps::ports(app), &std::env::var("PGPORT").unwrap_or_else(|_| "5432".into()))
+    } else {
+        None
+    };
     for (k, label) in tries {
-        let o = psql(k, s, &[PG_STATS, PG_ACT, PG_REP]);
+        let o = psql(k, at, s, &[PG_STATS, PG_ACT, PG_REP]);
         if o.code == 0 {
             s.found.insert("pg-login".into(), k.into());
             got = Some((o.out, label));
@@ -740,6 +764,22 @@ mod tests {
         let p = pg_action("cancel", "77").unwrap();
         assert!(matches!(&p.steps[0], Step::Verify { argv, expect } if argv.last().unwrap() == "SELECT pg_cancel_backend(77)" && expect == "t"));
         assert!(pg_action("terminate", "-1 or 1=1").is_err());
+    }
+
+    /// A password for PostgreSQL goes to its own processes only, over the address they listen on;
+    /// without one psql isn't started.
+    #[test]
+    fn postgres_password_only_to_postgres() {
+        let ports = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pg_address(&ports(&["tcp 127.0.0.1:5432", "tcp6 [::1]:5432"]), "5432"), Some("127.0.0.1"));
+        assert_eq!(pg_address(&ports(&["tcp6 [::]:5432"]), "5432"), Some("::1"), "its IPv6 socket takes no IPv4: 127.0.0.1 could be somebody else's");
+        assert_eq!(pg_address(&ports(&["tcp 0.0.0.0:5433"]), "5432"), None);
+        assert_eq!(pg_address(&[], "5432"), None);
+        let s = Session { login: Some(("mon".into(), "s3cret".into())), ..Default::default() };
+        for login in ["pgpass", "panel"] {
+            let o = psql(login, None, &s, &["SELECT 1"]);
+            assert!(o.code != 0 && o.err.contains("the password wasn't sent"), "{login}: {o:?}");
+        }
     }
 
     /// The password in redis.conf goes to Redis's own processes only: a listener that isn't one
