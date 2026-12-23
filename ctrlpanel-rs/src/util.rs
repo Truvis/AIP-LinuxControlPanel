@@ -25,6 +25,8 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -139,12 +141,83 @@ pub fn run_owned(argv: &[String]) -> Output {
     run_timeout(&refs, CMD_TIMEOUT)
 }
 
+/// How long a pipe may stay silent, once the program has ended, before what it has printed counts
+/// as complete. A pipe ends when every process holding it has closed it, and one the program left
+/// running (a daemon a SysV script started, a wrapper's own child) can hold it for ever.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// One of a program's output pipes, read on a thread of its own.
+struct Pipe {
+    /// What it has printed so far.
+    text: Arc<Mutex<Vec<u8>>>,
+    /// Closed once the pipe has ended.
+    open: Receiver<()>,
+}
+
+impl Pipe {
+    /// Start reading `from`.
+    fn read(mut from: impl Read + Send + 'static) -> Pipe {
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let (keep, open) = channel::<()>();
+        let to = Arc::downgrade(&text);
+        thread::spawn(move || {
+            let _keep = keep;
+            let mut b = [0u8; 16384];
+            loop {
+                match from.read(&mut b) {
+                    Ok(0) => break,
+                    // Read to the end even once nobody waits for it any more (the text is gone then): a
+                    // pipe closed on a daemon that still writes to it would end it with SIGPIPE.
+                    Ok(n) => {
+                        if let Some(t) = to.upgrade() {
+                            t.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&b[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Pipe { text, open }
+    }
+
+    /// How much it has printed.
+    fn len(&self) -> usize {
+        self.text.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Everything printed to both pipes, once the program has ended: up to their end, or to
+    /// [`QUIET`] with nothing new, or to `until` where something it left running goes on printing.
+    fn finish(pipes: [Pipe; 2], until: Instant) -> [String; 2] {
+        // Counted in short waits rather than one long one: after the whole machine stood still (a
+        // suspend, heavy swapping) one long wait is over before the readers get their turn.
+        let step = Duration::from_millis(100);
+        let (mut had, mut quiet) = (0, Duration::ZERO);
+        while let Some(p) = pipes.iter().find(|p| p.open.try_recv() == Err(TryRecvError::Empty)) {
+            if p.open.recv_timeout(step) != Err(RecvTimeoutError::Timeout) {
+                continue;
+            }
+            let now = pipes.iter().map(Pipe::len).sum();
+            quiet = if now == had { quiet + step } else { Duration::ZERO };
+            had = now;
+            if quiet >= QUIET || Instant::now() >= until {
+                break;
+            }
+        }
+        pipes.map(|p| String::from_utf8_lossy(&std::mem::take(&mut *p.text.lock().unwrap_or_else(|e| e.into_inner()))).into_owned())
+    }
+}
+
 /// Run argv with a timeout, capturing stdout and stderr (lossy UTF-8).
 ///
 /// stdout and stderr are each read on their own thread while the main thread waits: a
 /// program that fills one pipe's buffer (64 KiB on Linux) blocks until someone reads it, so
 /// reading them one after the other could deadlock with a chatty program. When the timeout
 /// passes the child is killed and reaped, so no zombie is left behind.
+///
+/// The output is complete when the program and everything it started have ended. Something it
+/// leaves running that keeps the pipes open is waited for only while it prints ([`QUIET`]), and
+/// for no longer than the timeout or [`CMD_TIMEOUT`], whichever is shorter.
 pub fn run_timeout(argv: &[&str], timeout: Duration) -> Output {
     run_env_timeout(argv, &[], timeout)
 }
@@ -195,18 +268,8 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
     };
     // Take ownership of the pipe ends so each reader thread can own one. The expect can't fire:
     // both were set to Stdio::piped() above.
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_t = thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stdout.read_to_end(&mut b);
-        b
-    });
-    let err_t = thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stderr.read_to_end(&mut b);
-        b
-    });
+    let stdout = Pipe::read(child.stdout.take().expect("piped stdout"));
+    let stderr = Pipe::read(child.stderr.take().expect("piped stderr"));
     // Poll every 10 ms instead of blocking in wait(): a blocking wait couldn't be interrupted
     // when the deadline passes. 10 ms adds no noticeable delay to commands that finish quickly.
     let deadline = Instant::now() + timeout;
@@ -215,11 +278,10 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
         match child.try_wait() {
             // Ended by a signal: 128 + its number, as shells report it.
             Ok(Some(status)) => break status.code().unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0)),
-            // Too slow: kill it (SIGKILL), then wait() to reap it so it doesn't stay a zombie.
+            // Too slow: kill it (SIGKILL), then reap it so it doesn't stay a zombie.
             // 124 is what timeout(1) exits with, a convention scripts and people recognise.
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
-                let _ = child.wait();
                 killed = true;
                 break 124;
             }
@@ -229,10 +291,22 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
             Err(_) => break 1,
         }
     };
-    // The reader threads finish once the child's end of each pipe closes (it exited or was
-    // killed). A thread that panicked yields an empty buffer instead of taking the panel down.
-    let out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let mut err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
+    if killed {
+        // Dead in a moment, except in an uninterruptible wait (a failing disk), which holds even
+        // SIGKILL off until it ends: that one is reaped on a thread of its own.
+        let until = Instant::now() + QUIET;
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= until {
+                thread::spawn(move || child.wait());
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // Both pipes end when the last process holding them closes them, which is at once for nearly
+    // every command. A killed one's output is cut short anyway: what is there by now is enough.
+    let until = Instant::now() + if killed { QUIET } else { timeout.clamp(QUIET, CMD_TIMEOUT) };
+    let [out, mut err] = Pipe::finish([stdout, stderr], until);
     // Replace whatever the killed program had written with a clear reason; for a signal, add
     // one only when the program said nothing itself.
     if killed {
@@ -641,6 +715,64 @@ pub fn du(path: &Path, budget: &mut usize) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::{run_timeout, CMD_TIMEOUT};
+    use std::time::{Duration, Instant};
+
+    /// `sh -c script` within `limit`, and how long it took.
+    fn sh(script: &str, limit: Duration) -> (super::Output, Duration) {
+        let t = Instant::now();
+        let o = run_timeout(&["sh", "-c", script], limit);
+        (o, t.elapsed())
+    }
+
+    /// A program that ends but leaves one running that holds its output (as a script that starts a
+    /// daemon does): what it printed comes back, without waiting for the other to end.
+    #[test]
+    fn a_program_left_running_doesnt_hold_the_answer() {
+        let (o, took) = sh("sleep 25 & echo done; echo oops >&2; exit 3", CMD_TIMEOUT);
+        assert_eq!((o.code, o.out.as_str(), o.err.as_str()), (3, "done\n", "oops\n"));
+        assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+
+    /// The timeout holds too when the program it kills started another: 124, and its reason.
+    #[test]
+    fn the_timeout_holds_with_a_child_of_the_killed_program() {
+        let (o, took) = sh("echo first; sleep 25; echo never", Duration::from_secs(1));
+        assert_eq!((o.code, o.out.as_str(), o.err.as_str()), (124, "first\n", "sh: timed out after 1s"));
+        assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+
+    /// Output that comes after the program itself has ended still counts, and so does more than a
+    /// pipe holds.
+    #[test]
+    fn late_and_long_output_is_complete() {
+        let (o, _) = sh("(sleep 1; echo late; sleep 1; echo later) & echo first", CMD_TIMEOUT);
+        assert_eq!((o.code, o.out.as_str()), (0, "first\nlate\nlater\n"));
+        let (o, took) = sh("head -c 3000000 /dev/zero | tr '\\0' x; echo end >&2", CMD_TIMEOUT);
+        assert_eq!((o.code, o.out.len(), o.err.as_str()), (0, 3_000_000, "end\n"));
+        // nothing holds the pipes: no wait for quiet
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// One left running that writes to the pipe later isn't ended by it (SIGPIPE).
+    #[test]
+    fn a_program_left_running_can_go_on_writing() {
+        let f = std::env::temp_dir().join(format!("ctrlpanel-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let (o, _) = sh(&format!("(sleep 4; echo a; sleep 1; echo b; echo alive > '{}') & echo done", f.display()), CMD_TIMEOUT);
+        assert_eq!(o.out, "done\n");
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until && !std::fs::read_to_string(&f).is_ok_and(|t| t == "alive\n") {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let t = std::fs::read_to_string(&f);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(t.ok().as_deref(), Some("alive\n"));
+    }
 }
 
 #[cfg(test)]
