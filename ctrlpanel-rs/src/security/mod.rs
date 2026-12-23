@@ -30,6 +30,8 @@ pub mod baseline;
 pub mod persist;
 /// Sudoers as sudo reads it: includes followed, continued lines joined.
 pub mod sudoers;
+/// Who is certain to become root when root itself can't log in.
+mod admins;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1821,7 +1823,7 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     }
     // Turning root logins off (anything but yes) first makes sure another admin can log in.
     if settings.iter().any(|(k, v)| k.eq_ignore_ascii_case("PermitRootLogin") && !v.eq_ignore_ascii_case("yes")) {
-        admin_access_guard(ctx)?;
+        admins::guard(ctx)?;
     }
     let (path, content, mode) = sshd_managed_content(ctx, settings)?;
     let sshd = ctx.bin("sshd");
@@ -1843,65 +1845,23 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     Ok(plan)
 }
 
-/// Refuse to turn off root SSH logins unless another admin account can log in.
-fn admin_access_guard(ctx: &Ctx) -> Result<(), String> {
-    let RootGrants { mut users, groups, commented, .. } = root_grants(ctx);
-    let group = ctx.file("/etc/group").unwrap_or_default();
-    // members of the granted groups, by name, and the groups' ids for accounts whose primary
-    // group it is
-    let mut gids: HashSet<u32> = HashSet::new();
-    for l in group.lines() {
-        let f: Vec<&str> = l.split(':').collect();
-        if f.len() >= 4 && groups.contains(f[0]) {
-            if let Ok(g) = f[2].parse() {
-                gids.insert(g);
-            }
-            users.extend(f[3].split(',').filter(|m| !m.is_empty()).map(str::to_string));
-        }
-    }
-    let shadow = ctx.file("/etc/shadow").unwrap_or_default();
-    let pw_ok = |name: &str| shadow.lines().any(|l| l.split(':').next() == Some(name) && crate::sys::users::password_state(l.split(':').nth(1).unwrap_or("")) == "set");
-    let password_auth = match ctx.sshd() {
-        Ok(s) => s.values.get("passwordauthentication").is_none_or(|v| v.eq_ignore_ascii_case("yes")),
-        Err(_) => true,
-    };
-    for (name, uid, gid, _, home, shell) in crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()) {
-        if uid == 0 || !(users.contains(&name) || gids.contains(&gid)) || shell.ends_with("nologin") || shell.ends_with("false") {
-            continue;
-        }
-        // Can the account log in? A key in ~/.ssh/authorized_keys (other AuthorizedKeysFile places
-        // aren't looked at), or a password while password logins are on.
-        let keys = ctx.file(&format!("{home}/.ssh/authorized_keys")).is_some_and(|t| t.lines().any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')));
-        if keys || (password_auth && pw_ok(&name)) {
-            return Ok(());
-        }
-    }
-    Err(format!(
-        "refusing to turn off root logins: no account that sudo or doas lets become root can log in over SSH (no key, or no password while password logins are on), so this could lock you out. Create one first, for example: useradd -m -G {} NAME, give it an SSH key, and make sure sudoers grants that group{}",
-        if ctx.family == Family::Debian { "sudo" } else { "wheel" },
-        if commented { " (a %group line in /etc/sudoers is commented out here)" } else { "" }
-    ))
-}
-
-/// Who sudo or doas lets become root, read from sudoers (with sudoers.d) and doas.conf.
+/// The groups sudo or doas lets become root, read from sudoers (with sudoers.d) and doas.conf.
 pub(crate) struct RootGrants {
-    /// Users named in a sudoers line that mentions ALL, or in a doas permit rule.
-    pub users: HashSet<String>,
-    /// Groups named the same way (`%name` in sudoers, `:name` in doas.conf).
+    /// Groups that a sudoers rule lets run any command (`%name`), or that a doas permit rule names
+    /// (`:name`).
     pub groups: HashSet<String>,
     /// A `%group` line in sudoers is commented out (Arch ships `# %wheel ALL=(ALL:ALL) ALL`).
     pub commented: bool,
     /// /etc/sudoers or /etc/doas.conf could be read: without either (sudo not installed, or not
-    /// root), the sets say nothing.
+    /// root), the groups say nothing.
     pub known: bool,
 }
 
-/// Who sudo or doas lets become root: users and groups named in sudoers lines that mention ALL
-/// (a rough reading: a line limited to a few commands counts too, aliases don't), and in
-/// doas.conf permit rules. Being in wheel or sudo alone grants nothing: Arch's sudoers ships its
-/// %wheel line commented out.
+/// The groups sudo or doas lets become root, for a note about an account that joins one (a rough
+/// reading; what a fix may rely on is [`admins`]' to say). Being in wheel or sudo alone grants
+/// nothing: Arch's sudoers ships its %wheel line commented out.
 pub(crate) fn root_grants(ctx: &Ctx) -> RootGrants {
-    let main = ctx.file("/etc/sudoers");
+    let main = ctx.file(sudoers::main_file(ctx));
     let doas = ctx.file("/etc/doas.conf");
     let known = main.is_some() || doas.is_some();
     let read = sudoers::Sudoers::of(ctx).unwrap_or_default();
@@ -1921,58 +1881,24 @@ pub(crate) fn root_grants(ctx: &Ctx) -> RootGrants {
             raw.push_str(&t);
         }
     }
-    let (mut users, mut groups) = sudo_grants(&text);
-    let (du, dg) = doas_grants(&doas.unwrap_or_default());
-    users.extend(du);
-    groups.extend(dg);
+    let mut groups = sudo_grants(&text).1;
+    groups.extend(admins::doas_grants(&doas.unwrap_or_default()).1);
     let commented = raw.lines().map(str::trim).any(|l| l.strip_prefix('#').is_some_and(|r| r.trim_start().starts_with('%')));
-    RootGrants { users, groups, commented, known }
+    RootGrants { groups, commented, known }
 }
 
-/// Users and groups (from `%name`) that sudoers lines mentioning ALL grant; comments, Defaults
-/// and aliases are skipped.
+/// Users and groups (from `%name`) that sudoers rules let run any command as root; comments,
+/// Defaults, aliases, %#gid and non-Unix groups (%:name) are skipped.
 fn sudo_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
     let (mut users, mut groups) = (HashSet::new(), HashSet::new());
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("Defaults") && l.contains("ALL")) {
-        let Some(who) = l.split_whitespace().next() else { continue };
-        if let Some(g) = who.strip_prefix('%') {
-            // %#gid and non-Unix groups (%:name) aren't resolved
-            if !g.starts_with('#') && !g.starts_with(':') {
-                groups.insert(g.to_string());
-            }
-        } else if !who.ends_with("_Alias") {
-            users.insert(who.to_string());
-        }
-    }
-    (users, groups)
-}
-
-/// Users and groups (`:name`) that doas.conf permit rules name (doas.conf(5): `permit [options]
-/// identity [as target] [cmd command]`); deny rules are skipped.
-fn doas_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
-    let (mut users, mut groups) = (HashSet::new(), HashSet::new());
-    for l in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()) {
-        let mut toks = l.split_whitespace();
-        if toks.next() != Some("permit") {
-            continue;
-        }
-        let mut in_env = false;
-        for t in toks {
-            if in_env {
-                in_env = !t.ends_with('}');
-                continue;
-            }
-            match t {
-                "nopass" | "nolog" | "persist" | "keepenv" => {}
-                "setenv" => in_env = true,
-                _ if t.starts_with('{') => in_env = !t.ends_with('}'),
-                _ => {
-                    match t.strip_prefix(':') {
-                        Some(g) => groups.insert(g.to_string()),
-                        None => users.insert(t.to_string()),
-                    };
-                    break;
-                }
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let line = sudoers::Line { file: String::new(), no: 0, text: l.to_string() };
+        for who in line.root_rule(true).filter(|r| r.gives).map(|r| r.who).unwrap_or_default() {
+            match who.strip_prefix('%') {
+                Some(g) if g.starts_with(['#', ':']) => {}
+                Some(g) => drop(groups.insert(g.to_string())),
+                None if who.starts_with('!') => {}
+                None => drop(users.insert(who)),
             }
         }
     }

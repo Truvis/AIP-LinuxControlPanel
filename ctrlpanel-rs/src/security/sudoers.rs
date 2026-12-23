@@ -68,7 +68,7 @@ impl Line {
         let rest = self.text.strip_prefix("Defaults")?;
         let (global, rest) = match rest.chars().next()? {
             c if c.is_whitespace() => (true, rest),
-            ':' | '@' | '>' | '!' => (false, after_binding(&rest[1..])),
+            ':' | '@' | '>' | '!' => (false, names(&rest[1..]).1),
             _ => return None,
         };
         let mut out = vec![String::new()];
@@ -90,6 +90,65 @@ impl Line {
         }
         let out = out.iter().map(|o| (o.len(), o.trim_start_matches('!'))).filter(|(_, o)| !o.is_empty());
         Some((global, out.map(|(n, o)| if (n - o.len()) % 2 == 1 { format!("!{o}") } else { o.to_string() }).collect()))
+    }
+
+    /// What a rule says about running any command as root on every host, `to_root` when a command
+    /// without a (user) runs as root; None when it says nothing about that (one command, another
+    /// user's, another host's) and for a line that isn't a rule. Commands taken away by their
+    /// path leave the rest; taken away by a pattern or an alias, it isn't known what is left.
+    pub fn root_rule(&self, to_root: bool) -> Option<RootRule> {
+        let (who, mut rest) = names(&self.text);
+        if self.defaults().is_some() || who.iter().any(|w| w.ends_with("_Alias")) {
+            return None;
+        }
+        let mut is: Option<(bool, bool)> = None;
+        // HOSTS = COMMANDS, and again after each colon
+        loop {
+            let (hosts, r) = names(rest);
+            let mut r = r.trim_start().strip_prefix('=')?.trim_start();
+            let every = hosts == ["ALL"];
+            let (mut as_root, mut password, mut sure) = (to_root, true, true);
+            loop {
+                // (runas), then options (ROLE=x) and tags (NOPASSWD:), each until it is changed
+                if let Some(q) = r.strip_prefix('(') {
+                    let end = q.find(')')?;
+                    as_root = runs_as_root(&q[..end]);
+                    r = q[end + 1..].trim_start();
+                }
+                while let Some(end) = r.find(|c: char| !c.is_ascii_uppercase() && c != '_').filter(|n| *n > 0) {
+                    let (word, after) = (&r[..end], r[end..].trim_start());
+                    if let Some(v) = after.strip_prefix('=') {
+                        sure &= matches!(word, "ROLE" | "TYPE" | "CWD" | "TIMEOUT");
+                        r = v.trim_start();
+                        r = r[unescaped(r, char::is_whitespace).unwrap_or(r.len())..].trim_start();
+                    } else if let Some(v) = after.strip_prefix(':').filter(|_| word == "NOPASSWD" || word == "NOEXEC" || TAGS.contains(&word)) {
+                        password = if word == "NOPASSWD" { false } else { password || word == "PASSWD" };
+                        sure &= word != "NOEXEC";
+                        r = v.trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                let end = unescaped(r, |c| c == ',' || c == ':').unwrap_or(r.len());
+                let command = r[..end].trim();
+                let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
+                if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
+                    if !name.starts_with('/') || name.ends_with('/') || name.contains(['*', '?', '[']) {
+                        is = Some((false, true));
+                    }
+                } else if name == "ALL" && every && as_root && sure {
+                    is = Some((true, password));
+                }
+                match r[end..].chars().next() {
+                    Some(',') => r = r[end + 1..].trim_start(),
+                    Some(_) => {
+                        rest = &r[end + 1..];
+                        break;
+                    }
+                    None => return is.map(|(gives, password)| RootRule { who, gives, password }),
+                }
+            }
+        }
     }
 
     /// Whether a rule carries this tag (`NOPASSWD:`, a space before the colon allowed), rather
@@ -180,31 +239,71 @@ impl Sudoers {
     }
 }
 
-/// What follows the names a Defaults line is for (toke.l's GOTDEFS): a list with blanks allowed
-/// around its commas, of names, quoted names and commands, or regular expressions of commands
-/// (`^...$`, to the last $ of the line). A backslash escapes a blank or a comma in a name.
-fn after_binding(s: &str) -> &str {
+/// The list `s` starts with, and what follows it: names, quoted names and commands, or regular
+/// expressions of commands (`^...$`, to the last $ of the line), with blanks allowed around the
+/// commas (toke.l). A backslash escapes a blank, a comma or an = in a name. Each entry has its
+/// quotes and escapes off, and one ! in front when an odd number of them was.
+fn names(s: &str) -> (Vec<String>, &str) {
+    let mut out = Vec::new();
     let mut rest = s;
     loop {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '!');
-        let end = if let Some(q) = rest.strip_prefix('"') {
-            q.find('"').map(|i| i + 2)
-        } else if rest.starts_with('^') {
-            rest.rfind('$').map(|i| i + 1)
+        let start = rest.trim_start();
+        rest = start.trim_start_matches(|c: char| c.is_whitespace() || c == '!');
+        let not = start[..start.len() - rest.len()].matches('!').count() % 2 == 1;
+        let (end, name) = if let Some(q) = rest.strip_prefix('"') {
+            let i = q.find('"').unwrap_or(q.len());
+            ((i + 2).min(rest.len()), q[..i].to_string())
         } else {
-            let mut escaped = false;
-            rest.find(|c: char| {
-                let ends = !escaped && (c.is_whitespace() || c == ',');
-                escaped = c == '\\' && !escaped;
-                ends
-            })
+            let end = if rest.starts_with('^') { rest.rfind('$').map(|i| i + 1) } else { unescaped(rest, |c| c.is_whitespace() || c == ',' || c == '=') };
+            let end = end.unwrap_or(rest.len());
+            (end, rest[..end].replace('\\', ""))
         };
-        rest = &rest[end.unwrap_or(rest.len())..];
+        if !name.is_empty() {
+            out.push(if not { format!("!{name}") } else { name });
+        }
+        rest = &rest[end..];
         match rest.trim_start().strip_prefix(',') {
             Some(r) => rest = r,
-            None => return rest,
+            None => return (out, rest),
         }
     }
+}
+
+/// Where the first character `ends` names is that no backslash escapes.
+fn unescaped(s: &str, ends: impl Fn(char) -> bool) -> Option<usize> {
+    let mut escaped = false;
+    s.find(|c: char| {
+        let end = !escaped && ends(c);
+        escaped = c == '\\' && !escaped;
+        end
+    })
+}
+
+/// What a rule says about running any command as root (see [`Line::root_rule`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootRule {
+    /// The rule's users as written, a ! in front of a negated one: names, %groups, #IDs, ALL,
+    /// aliases.
+    pub who: Vec<String>,
+    /// It gives them that; false when it takes it away again.
+    pub gives: bool,
+    /// sudo asks for a password first.
+    pub password: bool,
+}
+
+/// Tags that change nothing about which commands a rule allows (sudoers(5), Tag_Spec). NOEXEC
+/// isn't one: a shell under it can't start anything.
+const TAGS: [&str; 14] = ["EXEC", "FOLLOW", "NOFOLLOW", "INTERCEPT", "NOINTERCEPT", "LOG_INPUT", "NOLOG_INPUT", "LOG_OUTPUT", "NOLOG_OUTPUT", "MAIL", "NOMAIL", "SETENV", "NOSETENV", "PASSWD"];
+
+/// Whether a runas list `(users:groups)` lets a command run as root, the last entry that says so
+/// deciding; an alias taken away may be root.
+fn runs_as_root(list: &str) -> bool {
+    let users = unescaped(list, |c| c == ':').map_or(list, |i| &list[..i]);
+    names(users).0.iter().fold(false, |root, u| match u.as_str() {
+        "ALL" | "root" | "#0" => true,
+        u if u.starts_with('!') => root && u[1..].starts_with(|c: char| !c.is_ascii_uppercase()) && !matches!(u, "!root" | "!#0"),
+        _ => root,
+    })
 }
 
 /// `l` without its comment, and whether it had one. A # starts a comment unless a number follows
@@ -272,15 +371,7 @@ fn include(l: &str) -> Option<(bool, String)> {
     let r = r.strip_prefix(|c: char| c.is_whitespace() || c == '"' || c == '/').map(|_| r.trim_start())?;
     let p = match r.strip_prefix('"') {
         Some(q) => q.split('"').next().unwrap_or(q).to_string(),
-        None => {
-            let mut escaped = false;
-            let end = r.find(|c: char| {
-                let ends = c.is_whitespace() && !escaped;
-                escaped = c == '\\' && !escaped;
-                ends
-            });
-            r[..end.unwrap_or(r.len())].replace("\\ ", " ")
-        }
+        None => r[..unescaped(r, char::is_whitespace).unwrap_or(r.len())].replace("\\ ", " "),
     };
     (!p.is_empty()).then_some((dir, p))
 }
@@ -404,6 +495,43 @@ mod tests {
         }
         for t in ["User_Alias NOPASSWD_USERS = a", "a ALL = PASSWD: ALL", "a ALL=(ALL) ALL"] {
             assert!(!l(t).tag("NOPASSWD"), "{t}");
+        }
+    }
+
+    /// What each shape of a rule says about running any command as root, as sudo 1.9.15 reads it
+    /// (checked with `cvtsudoers -f json`).
+    #[test]
+    fn rules_about_root() {
+        let r = |t: &str| Line { file: "f".into(), no: 1, text: t.into() }.root_rule(true).map(|r| (r.who.join(" "), r.gives, r.password));
+        let rule = |who: &str, gives: bool, password: bool| Some((who.to_string(), gives, password));
+        for (t, want) in [
+            ("root\tALL=(ALL:ALL) ALL", rule("root", true, true)),
+            ("%sudo , !!bob, !ann ALL = ALL", rule("%sudo bob !ann", true, true)),
+            ("\"a b\",c\\ d ALL=(ALL)NOPASSWD:SETENV : ALL", rule("a b c d", true, false)),
+            ("a ALL=NOPASSWD: /bin/x, ALL", rule("a", true, false)),
+            ("a ALL=NOPASSWD: ALL, PASSWD: /bin/x", rule("a", true, false)),
+            ("a ALL=(bob) /bin/x, ALL", None),
+            ("a ALL=(bob) /bin/x\\, y, (root:adm) ALL", rule("a", true, true)),
+            ("a web=(ALL) ALL : db = /bin/x : ALL=ALL", rule("a", true, true)),
+            ("a ALL=ALL, ! ALL", rule("a", false, true)),
+            ("a ALL=ALL, !!/bin/su, !!!/bin/su", rule("a", true, true)),
+            ("a ALL=/bin/x ALL", None),
+            ("a ALL=() ALL", None),
+            ("a ALL=sha256:abc ALL", None),
+            ("a ALL, !web = ALL", None),
+            ("User_Alias A = ALL", None),
+            ("Defaults:a !authenticate", None),
+            // not rules at all, and cut short
+            ("a", None),
+            ("a ALL", None),
+            ("a ALL=", None),
+            ("a ALL=(ALL", None),
+            ("a ALL=NOPASSWD:", None),
+            ("a ALL=ROLE=", None),
+            ("\"", None),
+            ("=", None),
+        ] {
+            assert_eq!(r(t), want, "{t}");
         }
     }
 

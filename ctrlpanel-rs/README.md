@@ -172,10 +172,14 @@ Lockout protection:
   restarted, because a reloaded sshd re-executes, tries to bind the port the socket holds and
   exits (seen on Debian 12 with ssh.socket enabled). The socket keeps the port and open
   sessions stay. The same goes for SSH edits in the Apps section.
-- `PermitRootLogin no` is refused unless another account that sudo or doas lets become root can
-  log in, with an SSH key, or with a password while password logins are on. Membership in wheel
-  or sudo counts only where sudoers (or doas.conf) grants that group: Arch ships its `%wheel`
-  line commented out. Adding an admin account says the same in its preview.
+- `PermitRootLogin no` is refused unless another account is certain to log in and become root: a
+  rule in sudoers (or doas.conf) lets it run any command as root, not one monitoring command; it
+  has the password sudo asks for, or the rule asks for none; and the SSH server lets it in, by
+  AllowUsers and the like and the Match blocks about it, with a key that gives it a shell, or
+  with a password while password logins are on. What isn't resolved (aliases, netgroups, rules for
+  one host) doesn't count, and the refusal says what stands in the way. Membership in wheel or
+  sudo counts only where the rules grant that group: Arch ships its `%wheel` line commented out.
+  Adding an admin account says the same in its preview.
 - The **firewall** fix starts a transient systemd timer before enabling ufw or firewalld. You get
   180 seconds to confirm. If you don't, or your session drops, the timer turns the firewall off
   by itself. SSH's ports are allowed first, and the preview lists the listening ports that will

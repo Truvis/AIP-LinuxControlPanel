@@ -159,6 +159,8 @@ fn ssh_root(tag: &str, include: bool) -> Root {
             ("/etc/group", "root:x:0:\nsudo:x:27:alice\nalice:x:1000:\n"),
             ("/etc/shadow", "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n"),
             ("/etc/sudoers", "Defaults env_reset\nroot ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n"),
+            ("/usr/bin/sudo", ""),
+            ("/usr/bin/doas", ""),
         ],
     )
 }
@@ -217,12 +219,17 @@ fn root_login_fix_needs_another_admin() {
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
     assert!(err.contains("lock you out"), "{err}");
     root.write_atomic("/home/alice/.ssh/authorized_keys", b"ssh-ed25519 AAAAC3Nza alice@laptop\n", 0o600, None).unwrap();
+    // she can log in now, but sudo asks for a password and hers is locked
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
+    let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
+    assert!(err.contains("lock you out") && err.contains("alice: sudo asks for a password"), "{err}");
+    root.write_atomic("/etc/shadow", b"root:$y$j9T$x:19000::::::\nalice:$y$j9T$x:19000::::::\n", 0o640, None).unwrap();
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
     assert!(plan_fix(&ctx, &[&check("ssh-root-login")]).is_ok());
     // Arch: alice is in wheel, but sudoers ships the %wheel line commented out, so wheel grants
     // nothing and she couldn't become root
     root.write_atomic("/etc/group", b"root:x:0:\nwheel:x:998:alice\nalice:x:1000:\n", 0o644, None).unwrap();
-    root.write_atomic("/etc/sudoers", b"root ALL=(ALL:ALL) ALL\n## Uncomment to allow members of group wheel to execute any command\n# %wheel ALL=(ALL:ALL) ALL\n", 0o440, None).unwrap();
+    root.write_atomic("/etc/sudoers", b"root ALL=(ALL:ALL) ALL\n## Uncomment to allow members of group wheel to execute any command\n# %wheel ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n", 0o440, None).unwrap();
     let ctx = Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]);
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
     assert!(err.contains("lock you out") && err.contains("commented out") && err.contains("-G wheel"), "{err}");
@@ -235,6 +242,102 @@ fn root_login_fix_needs_another_admin() {
     std::fs::remove_file(root.p("/etc/sudoers.d/wheel")).unwrap();
     root.write_atomic("/etc/doas.conf", b"permit persist setenv { PATH=/bin } :wheel\n", 0o400, None).unwrap();
     assert!(plan_fix(&Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]), &[&check("ssh-root-login")]).is_ok());
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Turning root logins off is refused unless an account is certain to become root after it: one
+/// that sudo lets run any command as root, that has what sudo asks for, and that the SSH server
+/// lets in.
+#[test]
+fn root_login_fix_is_certain_of_the_admin() {
+    let root = ssh_root("sshd-guard-sure", true);
+    root.write_atomic("/etc/group", b"root:x:0:\nsudo:x:27:\nssh:x:50:alice\nalice:x:1000:\n", 0o644, None).unwrap();
+    let hash = "root:$y$j9T$x:19000::::::\nalice:$y$j9T$x:19000::::::\n";
+    let locked = "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n";
+    let keyed = "ssh-ed25519 AAAAC3Nza alice@laptop\n";
+    // (sudoers rules, shadow, authorized_keys, lines before sshd -T's own, sshd_config's end)
+    let try_it = |rules: &str, shadow: &str, keys: &str, t: &str, conf: &str| {
+        root.write_atomic("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n{rules}\n").as_bytes(), 0o440, None).unwrap();
+        root.write_atomic("/etc/shadow", shadow.as_bytes(), 0o640, None).unwrap();
+        root.write_atomic("/home/alice/.ssh/authorized_keys", keys.as_bytes(), 0o600, None).unwrap();
+        root.write_atomic("/etc/ssh/sshd_config", format!("Include /etc/ssh/sshd_config.d/*.conf\n{conf}\n").as_bytes(), 0o600, None).unwrap();
+        let own: String = SSHD_T.lines().filter(|l| !t.lines().any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("{t}{own}"))]);
+        plan_fix(&ctx, &[&check("ssh-root-login")]).map(|_| ())
+    };
+    // what lets her stay root
+    for rule in ["alice ALL=(ALL) ALL", "alice ALL=ALL", "alice\tALL = (root) NOPASSWD: ALL", "%ssh ALL=(ALL:ALL) ALL, !/usr/bin/su", "#1000 ALL=(#0) ALL", "bob, alice ALL=(www-data) /bin/ls, (ALL, !bob) ALL", "ALL ALL=(ALL) TYPE=sysadm_t ROLE=sysadm_r ALL", "alice web=/bin/ls : ALL=(ALL)ALL", "Defaults !lecture\nalice ALL=(ALL) !SHELLS, ALL"] {
+        assert_eq!(try_it(rule, hash, keyed, "", ""), Ok(()), "{rule}");
+    }
+    // monitoring's one command, another user, other hosts, a rule taken back, and what isn't
+    // resolved here
+    for rule in [
+        "alice ALL=(root) NOPASSWD: /usr/lib/nagios/plugins/check_raid",
+        "alice ALL=(www-data) ALL",
+        "alice ALL=(:adm) ALL",
+        "alice ALL=(ALL, !root) ALL",
+        "alice web=(ALL) ALL",
+        "alice ALL=(ALL) ALL\nalice ALL=(ALL) !ALL",
+        "alice ALL=(ALL) ALL, !SHELLS",
+        "alice ALL=(ALL) ALL, !/usr/bin/*",
+        "alice ALL=(ALL) ALL\n%ssh ALL = ALL, !ALL",
+        "ALL, !alice ALL=(ALL) ALL",
+        "alice ALL=(ALL) CHROOT=/srv ALL",
+        "alice ALL=(ALL) NOEXEC: ALL",
+        "Defaults runas_default=www-data\nalice ALL=ALL",
+        "User_Alias ALICE = alice\nALICE ALL=/bin/ls",
+        "alice ALL=(ALL) /bin/echo ALL",
+    ] {
+        let e = try_it(rule, hash, keyed, "", "").expect_err(rule);
+        assert!(e.contains("lock you out"), "{e}");
+    }
+    let sudo = "alice ALL=(ALL) ALL";
+    // a password sudo asks for: hers, unless it asks for none, or for root's
+    for (rules, shadow, ok) in [
+        (sudo, locked, false),
+        ("alice ALL=(ALL) NOPASSWD: ALL", locked, true),
+        ("alice ALL=(ALL) NOPASSWD: /bin/ls, PASSWD: ALL", locked, false),
+        ("Defaults !authenticate\nalice ALL=(ALL) ALL", locked, true),
+        ("Defaults targetpw\nalice ALL=(ALL) ALL", "root:!:1::::::\nalice:$y$j9T$x:1::::::\n", false),
+        // expired long ago
+        (sudo, "root:!:1::::::\nalice:$y$j9T$x:1:::::100:\n", false),
+    ] {
+        assert_eq!(try_it(rules, shadow, keyed, "", "").is_ok(), ok, "{rules} {shadow}");
+    }
+    // the SSH server: keys that only run one command, access lists, methods, Match blocks
+    for (keys, t, conf, ok) in [
+        ("", "", "", true),
+        ("", "passwordauthentication no\n", "", false),
+        (keyed, "passwordauthentication no\n", "", true),
+        ("command=\"/bin/backup x\",no-pty ssh-ed25519 AAAAC3Nza b\nrestrict ssh-ed25519 AAAAC3Nza b\n", "passwordauthentication no\n", "", false),
+        (keyed, "passwordauthentication no\npubkeyauthentication no\n", "", false),
+        (keyed, "passwordauthentication no\nauthorizedkeysfile /etc/ssh/keys/%u\n", "", false),
+        (keyed, "allowusers root\nallowusers bob\n", "", false),
+        (keyed, "allowusers root\nallowusers al*\n", "", true),
+        (keyed, "allowusers alice@10.0.0.*\n", "", false),
+        (keyed, "denyusers alice\n", "", false),
+        (keyed, "allowgroups ssh\n", "", true),
+        (keyed, "allowgroups admins\n", "", false),
+        (keyed, "denygroups ssh\n", "", false),
+        (keyed, "authenticationmethods publickey,password\n", "", true),
+        ("", "authenticationmethods publickey,password\n", "", false),
+        (keyed, "authenticationmethods publickey,keyboard-interactive:pam publickey,hostbased\n", "", false),
+        (keyed, "forcecommand internal-sftp\n", "", false),
+        (keyed, "", "Match Group sftponly\n ForceCommand internal-sftp\nMatch User git,!alice\n PasswordAuthentication no\n PubkeyAuthentication no", true),
+        (keyed, "", "Match User al*\n ForceCommand /bin/false", false),
+        (keyed, "", "Match Address *,!10.0.0.0/8\n PasswordAuthentication no", true),
+        ("", "", "Match Address *,!10.0.0.0/8\n PasswordAuthentication no", false),
+        (keyed, "", "Match Group ssh\n DenyUsers alice", false),
+    ] {
+        assert_eq!(try_it(sudo, hash, keys, t, conf).is_ok(), ok, "{keys:?} {t:?} {conf:?}");
+    }
+    // sudo gone, its sudoers left behind; doas in its place
+    std::fs::remove_file(root.p("/usr/bin/sudo")).unwrap();
+    assert!(try_it(sudo, hash, keyed, "", "").is_err());
+    for (conf, ok) in [("permit persist alice", true), ("permit nopass alice as root cmd reboot", false), ("permit alice as www-data", false), ("permit :ssh\ndeny alice", false), ("deny :ssh\npermit nopass setenv { A=b } alice", true), ("permit 1000 as root", true)] {
+        root.write_atomic("/etc/doas.conf", format!("{conf}\n").as_bytes(), 0o400, None).unwrap();
+        assert_eq!(try_it(sudo, hash, keyed, "", "").is_ok(), ok, "{conf}");
+    }
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -272,7 +375,7 @@ fn batch_leaves_out_what_cant_be_fixed() {
 fn sudo_and_doas_grants() {
     let (u, g) = super::sudo_grants("# %wheel ALL=(ALL) ALL\nDefaults:alice !requiretty\nroot ALL=(ALL) ALL\n%admin ALL=(ALL) ALL\nbob host=(root) /usr/bin/systemctl\nUser_Alias OPS = carol\n%#27 ALL=(ALL) ALL\n");
     assert_eq!((u.into_iter().collect::<std::collections::BTreeSet<_>>(), g.into_iter().collect::<std::collections::BTreeSet<_>>()), (["root".to_string()].into(), ["admin".to_string()].into()));
-    let (u, g) = super::doas_grants("deny :guests\npermit nopass keepenv dave as root cmd reboot\npermit setenv { -ENV PS1=$DOAS_PS1 } :staff # admins\n");
+    let (u, g) = super::admins::doas_grants("deny :guests\npermit nopass keepenv dave as root cmd reboot\npermit setenv { -ENV PS1=$DOAS_PS1 } :staff # admins\n");
     assert!(u.contains("dave") && g.contains("staff") && !g.contains("guests") && u.len() == 1 && g.len() == 1);
 }
 
