@@ -1436,11 +1436,38 @@ fn unattended_upgrades_that_run() {
     let (f, p) = run(&format!("{on}APT::Periodic::Enable \"0\";\n"), Some(good));
     assert!(f.status == Status::Fail && f.detail.contains("Enable is 0") && p.contains("APT::Periodic::Enable"), "{f:?} {p}");
     let (f, p) = run(on, Some("LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"));
-    assert!(f.status == Status::Fail && p.contains("\"unmask\"") && p.contains("\"enable\""), "{f:?} {p}");
+    assert!(f.status == Status::Fail && p.contains("\"unmask\"") && p.contains("\"enable\"") && p.contains("\"start\""), "{f:?} {p}");
     let (f, p) = run(on, Some("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"));
     assert!(f.status == Status::Fail && !p.contains("\"unmask\"") && p.contains("\"enable\""), "{f:?} {p}");
     let (f, _) = run("APT::Periodic::Unattended-Upgrade \"1\";\n", Some(good));
     assert_eq!(f.status, Status::Warn, "{f:?}");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// A rollback of the automatic updates fix leaves apt's timer as it was: each step undoes only
+/// what it changed, so one that was enabled and stopped starts at the next boot again.
+#[test]
+fn apt_timer_goes_back_to_what_it_was() {
+    const T: &str = "apt-daily-upgrade.timer";
+    let root = tree("auto-undo", &[("/etc/debian_version", "13")]);
+    let undone = |state: &str| {
+        let list = packages::installed_argv(Family::Debian).unwrap().join(" ");
+        let show = "systemctl show --property=LoadState,UnitFileState,ActiveState apt-daily-upgrade.timer";
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[(list.as_str(), 0, "ii \tunattended-upgrades\t2.9\n"), ("apt-config dump APT::Periodic", 0, ""), (show, 0, state)]);
+        let steps = plan_fix(&ctx, &[&check("upd-auto")]).unwrap().steps;
+        steps.iter().filter_map(|s| if let Step::Run { argv, undo } = s { Some((argv[1..].join(" "), undo.clone().map(|u| u[1..].join(" ")).unwrap_or_default())) } else { None }).collect::<Vec<_>>()
+    };
+    let pair = |a: &str, b: &str| (format!("{a} {T}"), format!("{b} {T}"));
+    let (enable, start, unmask) = (pair("enable", "disable"), pair("start", "stop"), pair("unmask", "mask"));
+    assert_eq!(undone("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"), []);
+    assert_eq!(undone("LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n"), std::slice::from_ref(&start));
+    assert_eq!(undone("LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n"), std::slice::from_ref(&enable));
+    assert_eq!(undone("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"), [enable.clone(), start.clone()]);
+    let masked = "LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n";
+    assert_eq!(undone(masked), [unmask.clone(), enable, start.clone()]);
+    // masked over an enabled one: its link is still there
+    root.write_atomic("/etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer", b"", 0o644, None).unwrap();
+    assert_eq!(undone(masked), [unmask, start]);
     let _ = std::fs::remove_dir_all(&root.0);
 }
 

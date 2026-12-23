@@ -1175,11 +1175,16 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
                            APT::Periodic::Enable \"1\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
             plan.steps.push(Step::Write { path: AUTO_UPGRADES_FILE.into(), content: content.into(), mode: 0o644 });
             if let Some((load, file, active)) = apt_upgrade_timer(ctx) {
+                // each step only for what isn't so yet: its undo then restores what was
                 if load == "masked" {
                     plan.steps.push(Step::run_undo(&["systemctl", "unmask", APT_TIMER], &["systemctl", "mask", APT_TIMER]));
                 }
-                if !(is_enabled(&file) && active == "active") {
-                    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", APT_TIMER], &["systemctl", "disable", "--now", APT_TIMER]));
+                // masking leaves the link that enables it
+                if !is_enabled(&file) && !(load == "masked" && ctx.exists(&format!("/etc/systemd/system/timers.target.wants/{APT_TIMER}"))) {
+                    plan.steps.push(Step::run_undo(&["systemctl", "enable", APT_TIMER], &["systemctl", "disable", APT_TIMER]));
+                }
+                if active != "active" {
+                    plan.steps.push(Step::run_undo(&["systemctl", "start", APT_TIMER], &["systemctl", "stop", APT_TIMER]));
                 }
             }
             plan.notes.push("unattended-upgrades installs from the security pocket by default (Allowed-Origins in 50unattended-upgrades); reboots stay manual unless Automatic-Reboot is set".into());
