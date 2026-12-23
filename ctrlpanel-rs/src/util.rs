@@ -146,6 +146,10 @@ pub fn run_owned(argv: &[String]) -> Output {
 /// running (a daemon a SysV script started, a wrapper's own child) can hold it for ever.
 const QUIET: Duration = Duration::from_secs(2);
 
+/// The most of one pipe that is kept, as much as [`crate::fsys::read_file`] reads: some of what
+/// programs print comes from the network or from other accounts, who choose how much.
+const OUTPUT_MAX: usize = 256 << 20;
+
 /// One of a program's output pipes, read on a thread of its own.
 struct Pipe {
     /// What it has printed so far.
@@ -170,7 +174,9 @@ impl Pipe {
                     // pipe closed on a daemon that still writes to it would end it with SIGPIPE.
                     Ok(n) => {
                         if let Some(t) = to.upgrade() {
-                            t.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&b[..n]);
+                            let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+                            let room = OUTPUT_MAX - t.len();
+                            t.extend_from_slice(&b[..n.min(room)]);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -792,6 +798,15 @@ mod run_tests {
         let (o, took) = sh("sleep 25 & echo done; echo oops >&2; exit 3", CMD_TIMEOUT);
         assert_eq!((o.code, o.out.as_str(), o.err.as_str()), (3, "done\n", "oops\n"));
         assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+
+    /// What a program prints is kept up to OUTPUT_MAX, and read to its end all the same.
+    #[test]
+    fn endless_output_is_cut() {
+        use std::io::Read;
+        let p = super::Pipe::read(std::io::repeat(b'x').take(super::OUTPUT_MAX as u64 + (20 << 20)));
+        assert!(p.open.recv_timeout(Duration::from_secs(60)).is_err());
+        assert_eq!(p.len(), super::OUTPUT_MAX);
     }
 
     /// The timeout holds too when the program it kills started another: 124, and its reason.
