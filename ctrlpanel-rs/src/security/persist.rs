@@ -289,14 +289,55 @@ pub fn pam_stack_detect(ctx: &Ctx, _: &Check) -> Finding {
 /// Where udev reads rules, first wins by name.
 const UDEV_DIRS: [&str; 5] = ["/etc/udev/rules.d", "/run/udev/rules.d", "/usr/local/lib/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d"];
 
-/// The programs a udev rules file runs: (line number, key, the quoted value) for RUN,
-/// RUN{program}, PROGRAM and IMPORT{program}; RUN{builtin} and the rest are left out.
-/// Continuation lines (a trailing backslash) are joined.
+/// A udev value after its opening quote: what it says, and what follows the closing one. `\"` is a
+/// quote in it; one written e"..." has C's escapes too. None when udev can't read it either
+/// (udev_rule_parse_value in
+/// <https://github.com/systemd/systemd/blob/main/src/udev/udev-rules.c>).
+fn udev_value(s: &str, escapes: bool) -> Option<(String, &str)> {
+    let mut v = String::new();
+    let mut c = s.chars();
+    // a number of `n` digits at most, `all` of them needed
+    let number = |c: &mut std::str::Chars, n: usize, radix: u32| {
+        let d: String = c.clone().take(n).take_while(|d| d.is_digit(radix)).collect();
+        (d.len() == n).then(|| c.nth(n - 1))?;
+        char::from_u32(u32::from_str_radix(&d, radix).ok()?)
+    };
+    loop {
+        match c.next()? {
+            '"' => return Some((v, c.as_str())),
+            '\\' if escapes => match c.next()? {
+                'x' => v.push(number(&mut c, 2, 16)?),
+                'u' => v.push(number(&mut c, 4, 16)?),
+                'U' => v.push(number(&mut c, 8, 16)?),
+                'n' | 'r' | 't' | 's' | 'a' | 'b' | 'f' | 'v' => v.push(' '),
+                d @ '0'..='3' => {
+                    let rest = c.as_str().get(..2).filter(|r| r.chars().all(|r| r.is_digit(8)))?;
+                    v.push(char::from_u32(u32::from_str_radix(&format!("{d}{rest}"), 8).ok()?)?);
+                    c = c.as_str()[2..].chars();
+                }
+                q @ ('\\' | '"' | '\'') => v.push(q),
+                _ => return None,
+            },
+            '\\' if c.as_str().starts_with('"') => {
+                c.next();
+                v.push('"');
+            }
+            x => v.push(x),
+        }
+    }
+}
+
+/// The programs a udev rules file runs: (line number, key, the value) for RUN, RUN{program},
+/// PROGRAM and IMPORT{program}; RUN{builtin} and the rest are left out. A trailing backslash
+/// joins the next line, a comment line never does and is left out between joined ones.
 pub fn udev_programs(text: &str) -> Vec<(usize, String, String)> {
     let mut v = Vec::new();
     let mut joined = String::new();
     let mut start = 0;
     for (i, l) in text.lines().enumerate() {
+        if l.trim_start().starts_with('#') {
+            continue;
+        }
         if joined.is_empty() {
             start = i + 1;
         }
@@ -306,20 +347,18 @@ pub fn udev_programs(text: &str) -> Vec<(usize, String, String)> {
         }
         joined.push_str(l);
         let line = std::mem::take(&mut joined);
-        let t = line.trim();
-        if t.starts_with('#') {
-            continue;
-        }
-        let mut rest = t;
+        let mut rest = line.as_str();
         while let Some(q) = rest.find('"') {
+            // KEY{attribute} OPERATOR, then i and e: compare ignoring case, escaped
             let head = &rest[..q];
-            let after = &rest[q + 1..];
-            let Some(end) = after.find('"') else { break };
+            let before = head.trim_end_matches(['e', 'i']);
+            let (head, escapes) = if before.ends_with('=') { (before, head[before.len()..].contains('e')) } else { (head, false) };
+            let Some((value, after)) = udev_value(&rest[q + 1..], escapes) else { break };
             let key = head.rsplit(',').next().unwrap_or("").trim().trim_end_matches(['=', '+', '!', ':', '-']).trim();
             if ["RUN", "RUN{program}", "PROGRAM", "IMPORT{program}"].contains(&key) {
-                v.push((start, key.to_string(), after[..end].to_string()));
+                v.push((start, key.to_string(), value));
             }
-            rest = &after[end + 1..];
+            rest = after;
         }
     }
     v
@@ -773,6 +812,30 @@ mod tests {
             (3, "IMPORT{program}", "ata_id --export $devnode"),
             (5, "RUN{program}", "/bin/sh -c 'nohup /tmp/.x/run &'"),
         ]);
+    }
+
+    /// The spellings udev reads that hid a rule (each run through `udevadm test`): a comment that
+    /// ends in a backslash continues nothing, one between continued lines is left out, a value may
+    /// be escaped (e"...") and hold escaped quotes.
+    #[test]
+    fn udev_lines_as_udev_reads_them() {
+        for (t, want) in [
+            ("# a note \\\nRUN+=\"/tmp/x\"\n", vec![(2, "/tmp/x")]),
+            ("ACTION==\"add\", \\\n# a note \\\n  RUN+=\"/tmp/x\"\n", vec![(1, "/tmp/x")]),
+            ("  # RUN+=\"/tmp/y\"\nRUN{program} += \"/tmp/x\"", vec![(2, "/tmp/x")]),
+            ("RUN+=e\"/tmp/x\"", vec![(1, "/tmp/x")]),
+            ("ACTION==i\"ADD\", RUN+=e\"\\x2ftmp\\057x \\\"a\\\" \\u00e9\", PROGRAM=\"/b\"", vec![(1, "/tmp/x \"a\" \u{e9}"), (1, "/b")]),
+            ("RUN+=\"/bin/sh -c \\\"/tmp/x\\\"\"", vec![(1, "/bin/sh -c \"/tmp/x\"")]),
+            ("ENV{X}=\"\\\", RUN+=\\\"/no\", RUN+=\"/tmp/x\"", vec![(1, "/tmp/x")]),
+            // no rules to udev: values cut short, a prefix it doesn't know, an escape that isn't one
+            ("RUN+=\"/tmp/x", vec![]),
+            ("RUN+=e\"/tmp/x\\", vec![]),
+            ("RUN+=x\"/tmp/x\"", vec![]),
+            ("RUN+=e\"/tmp/\\q\"", vec![]),
+        ] {
+            let got = udev_programs(t);
+            assert_eq!(got.iter().map(|(l, _, v)| (*l, v.as_str())).collect::<Vec<_>>(), want, "{t}");
+        }
     }
 
     /// Exec lines with their prefixes off; ExecSearchPath and other keys left out.
