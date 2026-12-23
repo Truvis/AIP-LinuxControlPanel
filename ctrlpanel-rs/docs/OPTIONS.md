@@ -303,7 +303,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `shares smb remove NAME` | Stop sharing NAME, the panel's shares only | `--yes`, `--dry-run` | yes |
 | `shares smb password USER` | Set USER's Samba password (`smbpasswd -a` asks for it; a rollback takes a first one away again, or puts the old one back while no other Samba password changed since) | `--yes`, `--dry-run` | yes |
 | `shares mount nfs HOST:/PATH DIR` | Mount an NFS export at DIR (fstab with _netdev, nofail, x-systemd.automount; mounted now) | `--yes`, `--dry-run` | yes |
-| `shares mount smb //HOST/SHARE DIR [USER\|guest] [OWNER]` | Mount an SMB share at DIR; the password is asked for and kept in /etc/ctrlpanel/cifs/HOST-SHARE (0600), not in fstab; OWNER owns the files here | `--yes`, `--dry-run` | yes |
+| `shares mount smb //HOST/SHARE DIR [USER\|guest] [OWNER]` | Mount an SMB share at DIR; the password is asked for and kept in a file of the mount's own in /etc/ctrlpanel/cifs (0600), not in fstab; OWNER owns the files here | `--yes`, `--dry-run` | yes |
 | `shares unmount DIR` | Unmount a share and forget it (its fstab line and the panel's credentials file) | `--yes`, `--dry-run` | yes |
 | `shares remount DIR` | Reconnect a share mounted from /etc/fstab: `umount -f`, mount it again, check that it answers | `--yes`, `--dry-run` | yes |
 | `netdisk` (`netdisk list`) | Network block devices: NBD devices (nbdtab, connected or not, size, at boot, mounts) and iSCSI targets (node records and sessions, portal, disks, node.startup, mounts), the initiator name | `--json` | no |

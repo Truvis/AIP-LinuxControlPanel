@@ -974,10 +974,21 @@ pub fn smb_password_plan(ctx: &Ctx, st: &State, user: &str) -> Result<Plan, Stri
     Ok(p)
 }
 
-/// The credentials file for an SMB mount: /etc/ctrlpanel/cifs/HOST-SHARE.
-pub fn cred_file(source: &str) -> String {
-    let slug: String = source.trim_start_matches('/').chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect();
+/// The credentials file for the SMB mount at `target`: /etc/ctrlpanel/cifs/mnt-team for /mnt/team. By
+/// the mount point, as one share can be mounted twice, for two people; `-` for each / and +XX for what
+/// isn't a letter, digit, dot or _, so that no two mount points share a name.
+pub fn cred_file(target: &str) -> String {
+    let slug: String = target.trim_matches('/').bytes().map(|b| match b {
+        b'/' => "-".to_string(),
+        b if b.is_ascii_alphanumeric() || b == b'.' || b == b'_' => char::from(b).to_string(),
+        b => format!("+{b:02x}"),
+    }).collect();
     format!("{CRED_DIR}/{slug}")
+}
+
+/// Whether a line of fstab other than that of `target` reads its credentials from `file`.
+fn cred_in_use(fstab: &str, file: &str, target: &str) -> bool {
+    crate::sys::manage::fstab(fstab, &Default::default()).iter().any(|e| e.target != target && e.options.split(',').any(|o| o.split_once('=').is_some_and(|(k, v)| matches!(k, "credentials" | "cred") && v == file)))
 }
 
 /// The shell that asks for an SMB password in the terminal and writes the credentials file: the
@@ -1021,7 +1032,10 @@ pub fn mount_plan(ctx: &Ctx, st: &State, kind: &str, source: &str, target: &str,
                 return Err("User: a user name on that server (DOMAIN\\user and user@domain work too)".into());
             }
             let mut opts = String::new();
-            let cred = cred_file(source);
+            // (a mount an older ctrlpanel added has its file by the share's name, which may be this one)
+            let name = cred_file(target);
+            let fstab = ctx.file("/etc/fstab").unwrap_or_default();
+            let cred = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name}+{n}"))).find(|f| !cred_in_use(&fstab, f, target)).unwrap_or(name);
             if guest {
                 opts.push_str("guest");
             } else {
@@ -1073,7 +1087,7 @@ pub fn unmount_plan(ctx: &Ctx, st: &State, target: &str) -> Result<Plan, String>
     let e = entries.iter().find(|e| e.target == target).ok_or("not in /etc/fstab")?;
     let mut plan = crate::sys::manage::fstab_remove(ctx, &crate::sys::manage::Entry { mounted: m.mounted, ..e.clone() })?;
     plan.title = format!("Unmount {} from {target} and forget it", m.source);
-    if m.ours && !m.credentials.is_empty() && ctx.exists(&m.credentials) {
+    if m.ours && !m.credentials.is_empty() && ctx.exists(&m.credentials) && !cred_in_use(&text, &m.credentials, target) {
         plan.steps.push(Step::Remove { path: m.credentials.clone() });
     }
     Ok(plan)
@@ -1315,6 +1329,57 @@ mod tests {
         }
     }
 
+    /// Each mount has a credentials file of its own: a share mounted twice, for two people, kept one between
+    /// them, so the second password replaced the first and forgetting one mount broke the other. One that
+    /// several lines of fstab name (written before) stays until the last of them goes.
+    #[test]
+    fn a_mount_has_its_own_credentials() {
+        let line = |t: &str, c: &str| format!("//nas/data {t} cifs credentials={c},_netdev,nofail 0 0\n");
+        let old = "/etc/ctrlpanel/cifs/nas-data";
+        // an older line of another mount has the very name the new one would get
+        let fstab = [line("/home/a", old), line("/srv/x", "/etc/ctrlpanel/cifs/home-b")].concat();
+        let r = root(&[("/etc/fstab", &fstab), (old, "username=alice\npassword=alicepw\n"), ("/etc/ctrlpanel/cifs/home-b", "username=x\npassword=xpw\n")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+        let p = mount_plan(&ctx, &read(&ctx), "smb", "//nas/data", "/home/b", "bob", "").unwrap();
+        let written: Vec<&String> = p.steps.iter().filter_map(|s| if let Step::Write { path, .. } = s { path.starts_with(CRED_DIR).then_some(path) } else { None }).collect();
+        assert!(matches!(&written[..], [f] if ![old, "/etc/ctrlpanel/cifs/home-b"].contains(&f.as_str()) && p.then_run.contains(f)), "{written:?}");
+        assert!(p.steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == "/etc/fstab" && content.contains(&format!("/home/b cifs credentials={},", written[0])))));
+        assert_ne!(cred_file("/mnt/a-b"), cred_file("/mnt/a/b"));
+        // two lines, one file: it goes with the second
+        let r2 = root(&[("/etc/fstab", &[line("/home/a", old), line("/home/b", old)].concat()), (old, "username=alice\npassword=alicepw\n")]);
+        let removes = |ctx: &Ctx, t: &str| unmount_plan(ctx, &read(ctx), t).unwrap().steps.iter().any(|s| matches!(s, Step::Remove { path } if path == old));
+        assert!(!removes(&Ctx::fake(r2.clone(), Family::Debian, &[]), "/home/a"));
+        r2.write_atomic("/etc/fstab", line("/home/b", old).as_bytes(), 0o644, None).unwrap();
+        assert!(removes(&Ctx::fake(r2.clone(), Family::Debian, &[]), "/home/b"));
+        for r in [r, r2] {
+            let _ = std::fs::remove_dir_all(&r.0);
+        }
+    }
+
+    /// No password in a preview, the history or the log: not the credentials file's, replaced or removed, nor
+    /// one written into fstab by hand, next to the line that changes.
+    #[test]
+    fn passwords_are_never_shown() {
+        let fstab = "//nas/pub /mnt/p cifs username=u,password=in-fstab,nofail 0 0\n//nas/data /home/a cifs credentials=/etc/ctrlpanel/cifs/home-a,nofail 0 0\n//nas/q /mnt/q cifs nofail,pass=in-fstab 0 0\n";
+        let r = root(&[("/etc/fstab", fstab), ("/etc/ctrlpanel/cifs/home-a", "username=alice\npassword=alicepw\n"), ("/etc/passwd", "alice:x:1000:1000::/home/alice:/bin/sh\n")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+        let e = crate::engine::Engine::new(r.clone(), false);
+        let over = Plan::new("t", "t").step(Step::Write { path: "/etc/ctrlpanel/cifs/home-a".into(), content: "username=bob\npassword=bobpw\n".into(), mode: 0o600 });
+        let forget = unmount_plan(&ctx, &read(&ctx), "/home/a").unwrap();
+        for p in [&over, &forget] {
+            let shown = e.preview(p).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+            assert!(!["alicepw", "bobpw", "in-fstab"].iter().any(|w| shown.contains(w)), "{shown}");
+        }
+        assert!(e.preview(&forget).iter().any(|l| l.text.contains("username=u,password=(hidden),nofail")) && e.preview(&forget).iter().any(|l| l.text.ends_with("nofail,pass=(hidden) 0 0")), "the rest of the line is");
+        let rec = e.apply(&forget).unwrap();
+        assert!(!r.exists("/etc/ctrlpanel/cifs/home-a"));
+        let told = format!("{}\n{}\n{}", serde_json::to_string(&e.history()).unwrap(), r.read_string("/var/lib/ctrlpanel/changes.log").unwrap(), crate::app::undo_lines(&rec).join("\n"));
+        assert!(!told.contains("alicepw") && !told.contains("in-fstab"), "{told}");
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(r.read_string("/etc/ctrlpanel/cifs/home-a").unwrap(), "username=alice\npassword=alicepw\n");
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+
     /// Mounts: NFS with automount and nofail; SMB with a credentials file and the password asked
     /// in the terminal; guest; refusals.
     #[test]
@@ -1328,18 +1393,18 @@ mod tests {
         assert!(p.steps.iter().any(|x| matches!(x, Step::Run { argv, .. } if argv.join(" ") == "mount /mnt/a")));
         let p = mount_plan(&ctx, &s, "smb", "//nas/team", "/mnt/team", "alice", "alice").unwrap();
         let w = p.steps.iter().find_map(|x| match x { Step::Write { path, content, .. } if path == "/etc/fstab" => Some(content.clone()), _ => None }).unwrap();
-        assert!(w.contains("//nas/team /mnt/team cifs credentials=/etc/ctrlpanel/cifs/nas-team,uid=1000,gid=1000,_netdev,nofail,x-systemd.automount"), "{w}");
+        assert!(w.contains("//nas/team /mnt/team cifs credentials=/etc/ctrlpanel/cifs/mnt-team,uid=1000,gid=1000,_netdev,nofail,x-systemd.automount"), "{w}");
         assert!(!w.contains("password"));
-        assert!(p.steps.iter().any(|x| matches!(x, Step::Write { path, content, mode: 0o600 } if path == "/etc/ctrlpanel/cifs/nas-team" && content == "username=alice\n")));
+        assert!(p.steps.iter().any(|x| matches!(x, Step::Write { path, content, mode: 0o600 } if path == "/etc/ctrlpanel/cifs/mnt-team" && content == "username=alice\n")));
         assert_eq!(&p.then_run[..2], ["sh", "-c"]);
-        assert_eq!(&p.then_run[4..], ["alice", "nas", "/etc/ctrlpanel/cifs/nas-team", "/mnt/team"]);
+        assert_eq!(&p.then_run[4..], ["alice", "nas", "/etc/ctrlpanel/cifs/mnt-team", "/mnt/team"]);
         let p = mount_plan(&ctx, &s, "smb", "//nas/pub", "/mnt/pub", "guest", "").unwrap();
         assert!(p.then_run.is_empty() && p.steps.iter().any(|x| matches!(x, Step::Write { content, .. } if content.contains("cifs guest,_netdev"))));
         for (k, src, t) in [("nfs", "nas/srv", "/mnt/x"), ("smb", "nas/x", "/mnt/x"), ("nfs", "nas:/srv", "rel"), ("smb", "//n;as/x", "/mnt/x"), ("ftp", "x", "/mnt/x")] {
             assert!(mount_plan(&ctx, &s, k, src, t, "", "").is_err(), "{k} {src} {t}");
         }
         assert!(mount_plan(&ctx, &s, "smb", "//nas/x", "/mnt/x", "alice", "nobody").unwrap_err().contains("Owner"));
-        assert_eq!(cred_file("//nas.example/team share"), "/etc/ctrlpanel/cifs/nas.example-team-share");
+        assert_eq!(cred_file("/mnt/team share"), "/etc/ctrlpanel/cifs/mnt-team+20share");
         let _ = std::fs::remove_dir_all(&r.0);
     }
 

@@ -748,6 +748,11 @@ impl Engine {
                 Step::Write { path, content, mode } => match pending.insert(path, content).map(str::to_string).or_else(|| self.root.read_string(path)) {
                     Some(old) if is_private_key(&old) => out.push(pl(Pk::Info, format!("replace {path}: it holds a private key now (not shown)"))),
                     Some(old) if old == *content => out.push(pl(Pk::Info, format!("{path}: already up to date"))),
+                    // a share's password can stand in fstab, next to the line that changes
+                    Some(old) if path == "/etc/fstab" => {
+                        out.push(pl(Pk::Info, format!("edit {path}")));
+                        out.extend(diff(&hide_passwords(&old), &hide_passwords(content)));
+                    }
                     Some(old) => {
                         out.push(pl(Pk::Info, format!("edit {path}")));
                         out.extend(diff(&old, content));
@@ -1579,6 +1584,15 @@ impl Engine {
 /// after.
 fn secret_file(path: &str) -> bool {
     path.starts_with("/etc/ctrlpanel/cifs/") || path.starts_with("/run/ctrlpanel-run-")
+}
+
+/// fstab with the values of its password options (mount.cifs(8): password=, pass=, password2=) left out.
+fn hide_passwords(text: &str) -> String {
+    let option = |o: &str| match o.split_once('=') {
+        Some((k @ ("password" | "pass" | "password2"), v)) => format!("{k}=(hidden){}", &v[v.trim_end().len()..]),
+        _ => o.to_string(),
+    };
+    text.split_inclusive(char::is_whitespace).map(|w| w.split(',').map(option).collect::<Vec<_>>().join(",")).collect()
 }
 
 /// Whether `text` is a private key (PEM or OpenSSH armour, or a PuTTY key file): the preview
