@@ -87,7 +87,7 @@ pub const TASKS: [Task; 15] = [
     Task { id: "crash-dumps", title: "Crash dumps", why: "Core dumps kept by systemd-coredump and crash reports from apport. They can hold the crashed program's memory, including secrets.", risk: "developers lose the dumps for debugging" },
     Task { id: "rotated-logs", title: "Rotated logs older than 30 days", why: "Old compressed or numbered log files left by logrotate under /var/log.", risk: "logs are evidence: keep them if you are investigating an incident or must retain them" },
     Task { id: "containers", title: "Container leftovers", why: "Stopped containers, unused networks, dangling images and build cache (docker/podman system prune). Volumes and tagged images are kept.", risk: "stopped containers are deleted, including any data written inside them" },
-    Task { id: "snap-revisions", title: "Old snap revisions", why: "Snap keeps disabled older revisions of each snap for rollback.", risk: "you can't roll those snaps back to the removed revisions" },
+    Task { id: "snap-revisions", title: "Old snap revisions", why: "Snap keeps disabled older revisions of each snap for rollback. A snap that is turned off (snap disable) is left alone: its current revision is marked disabled too.", risk: "you can't roll those snaps back to the removed revisions" },
     Task { id: "journal-size", title: "Journal over 500 MB", why: "Archived journal files beyond the newest 500 MB (journalctl --vacuum-size); the active files are kept.", risk: "logs are evidence: export them first if you are investigating an incident" },
     Task { id: "dpkg-configs", title: "Settings of removed packages", why: "Packages removed without --purge leave their configuration files behind (dpkg state rc); purging removes those files and the package record. The files are saved first, so a rollback puts them back. A package whose own purge script could remove more (PostgreSQL's deletes its databases) is left alone and named.", risk: "reinstalling such a package starts from its default settings" },
     Task { id: "flatpak-unused", title: "Unused Flatpak runtimes", why: "Runtimes and extensions no installed Flatpak app uses any more (flatpak uninstall --unused); Flatpak installs them again when an app needs them.", risk: "" },
@@ -615,20 +615,26 @@ fn est_containers() -> Estimate {
     if total == 0 { Estimate::nothing(format!("{tool}: nothing to prune")) } else { Estimate::some(Some(total), format!("{tool} system prune (images and volumes in use are kept)"), items) }
 }
 
-/// Disabled snap revisions (name, revision): snap keeps them for rollback.
+/// Old snap revisions (name, revision): snap keeps them for rollback.
 fn snap_disabled() -> Vec<(String, String)> {
-    run(&["snap", "list", "--all"])
-        .out
+    old_revisions(&run(&["snap", "list", "--all"]).out)
+}
+
+/// The revisions `snap list --all` marks disabled, of the snaps that have another one in use. A
+/// snap that was turned off has no active revision: which of its revisions is the current one isn't
+/// shown, and removing the only one removes the snap and its data, so none of them is offered.
+fn old_revisions(out: &str) -> Vec<(String, String)> {
+    // columns: Name Version Rev Tracking Publisher Notes; Notes is a comma list ("disabled",
+    // "base,disabled")
+    let rows: Vec<(&str, &str, bool)> = out
         .lines()
         .skip(1)
-        // columns: Name Version Rev Tracking Publisher Notes; Notes is a comma list ("disabled",
-        // "base,disabled")
-        .filter(|l| l.split_whitespace().last().is_some_and(|n| n.split(',').any(|x| x == "disabled")))
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            Some((sanitize(f.first()?), sanitize(f.get(2)?)))
+            Some((*f.first()?, *f.get(2)?, f.last()?.split(',').any(|x| x == "disabled")))
         })
-        .collect()
+        .collect();
+    rows.iter().filter(|(n, _, off)| *off && rows.iter().any(|(m, _, off)| m == n && !off)).map(|(n, r, _)| (sanitize(n), sanitize(r))).collect()
 }
 
 /// Disabled snap revisions, with the size of their .snap files.
@@ -847,6 +853,22 @@ mod tests {
         let only: Vec<Removed> = v.iter().filter(|r| r.keep.is_some()).cloned().collect();
         assert!(purge_plan(&mut Plan::new("t", "t"), &only).unwrap_err().contains("postgresql-17"));
         let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// Old revisions of a snap that is in use only: one that was turned off (snap disable) has its
+    /// current revision marked disabled too, and removing a snap's last revision removes the snap
+    /// with its data (snapd's overlord/snapstate, removeAll).
+    #[test]
+    fn a_disabled_snap_is_not_an_old_revision() {
+        let out = "Name    Version   Rev    Tracking       Publisher   Notes\n\
+                   core22  20260101  1900   latest/stable  canonical   base,disabled\n\
+                   core22  20260601  2000   latest/stable  canonical   base\n\
+                   lxd     5.21.3    31333  5.21/stable    canonical   disabled\n\
+                   vlc     3.0.20    3777   latest/stable  videolan    disabled\n\
+                   vlc     3.0.21    3800   latest/stable  videolan    disabled\n\
+                   lxd_two 5.21.4    31400  5.21/stable    canonical   -\n";
+        assert_eq!(old_revisions(out), [("core22".to_string(), "1900".to_string())]);
+        assert!(old_revisions("").is_empty());
     }
 
     /// Ages from tmpfiles.d lines; the last rule for a path wins, and - means no age.
