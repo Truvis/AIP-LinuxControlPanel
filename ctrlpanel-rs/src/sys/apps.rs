@@ -667,15 +667,12 @@ pub fn owners(ctx: &Ctx, paths: &[String]) -> BTreeMap<String, String> {
             }
         }
         Family::Rhel => {
-            let mut argv = vec!["rpm", "-qf", "--qf", "%{NAME}\\n"];
-            argv.extend(&refs);
-            // One stdout line per path, in order: the NAME, or `file X is not owned by any package`
-            // (it has spaces: skipped). The pairing needs exactly one line per path, but a path that
-            // doesn't exist reports only on stderr, and a file two packages own prints two names; either
-            // shifts every later pair (rpm's lib/query.cc).
-            for (path, l) in asked.iter().zip(ctx.cmd(&argv).out.lines()) {
-                if !l.contains(' ') {
-                    found.insert(path.clone(), l.trim().to_string());
+            // every file of each owning package with the package's name, of which the asked ones are
+            // kept: one NAME per path can't be paired with the paths, since a file two packages own
+            // prints two and a missing one none
+            for (pkg, f) in rpm_files_of(ctx, &refs) {
+                if asked.binary_search(&f).is_ok() {
+                    found.entry(f).or_insert(pkg);
                 }
             }
         }
@@ -695,77 +692,120 @@ pub fn owners(ctx: &Ctx, paths: &[String]) -> BTreeMap<String, String> {
     paths.iter().filter_map(|p| found.get(p).or_else(|| twin(p).and_then(|t| found.get(&t))).map(|o| (p.clone(), o.clone()))).collect()
 }
 
+/// (package, file) for every file of the packages that own these paths. `[...]` repeats for each
+/// file, and `=` gives the tags that have one value in every line (rpm(8), QUERY FORMATS).
+fn rpm_files_of(ctx: &Ctx, paths: &[&str]) -> Vec<(String, String)> {
+    let mut argv = vec!["rpm", "-qf", "--qf", "[%{=NAME}\\t%{FILENAMES}\\n]"];
+    argv.extend(paths);
+    // `file X is not owned by any package` has no tab
+    ctx.cmd(&argv).out.lines().filter_map(|l| l.split_once('\t')).map(|(p, f)| (p.to_string(), f.to_string())).collect()
+}
+
 /// The packages with the app's programs, where they are named for the app: on RHEL 9 and Fedora
 /// nginx's configuration comes from nginx-core, which has /usr/sbin/nginx, while the unit is the
 /// nginx metapackage's and /etc/nginx is nginx-filesystem's. A program from a package named for
-/// something else (`ExecStart=/bin/sh ...` is bash's) adds nothing.
-fn program_packages(ctx: &Ctx, units: &[Unit], names: &[&str]) -> BTreeSet<String> {
-    let progs: Vec<String> = units.iter().map(|u| u.exec.clone()).filter(|e| e.starts_with('/')).collect();
-    owners(ctx, &progs).into_values().filter(|p| names.iter().any(|n| !n.is_empty() && p.starts_with(n))).collect()
+/// something else (`ExecStart=/bin/sh ...` is bash's) adds nothing. `owner`: what [`owners`] said.
+fn program_packages(owner: &BTreeMap<String, String>, units: &[Unit], names: &[&str]) -> BTreeSet<String> {
+    units.iter().filter_map(|u| owner.get(&u.exec)).filter(|p| names.iter().any(|n| !n.is_empty() && p.starts_with(n))).cloned().collect()
 }
 
-/// Packages that own the app's configuration directories: nginx's files come from
-/// nginx-common, not from the nginx package that has the program.
-fn dir_owners(ctx: &Ctx, dirs: &[String]) -> BTreeSet<String> {
+/// The packages that own each of these directories, asked for all of them at once: nginx's files
+/// come from nginx-common, not from the nginx package that has the program.
+fn dir_owners(ctx: &Ctx, dirs: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
     let dirs: Vec<&str> = dirs.iter().map(String::as_str).filter(|d| ctx.root.stat(d).is_some_and(|m| m.is_dir)).collect();
-    let mut v = BTreeSet::new();
+    let mut v: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if dirs.is_empty() {
         return v;
     }
+    let mut add = |dir: &str, pkg: &str| {
+        // not packages that own /etc subdirectories for everyone (filesystem layouts)
+        if !pkg.is_empty() && !["base-files", "filesystem", "setup", "systemd", "systemd-udev"].contains(&pkg) {
+            v.entry(dir.to_string()).or_default().insert(pkg.to_string());
+        }
+    };
     match ctx.family {
         Family::Debian => {
             let mut argv = vec!["dpkg-query", "-S"];
             argv.extend(&dirs);
             // a directory often has several owners, and all of them count
             for l in ctx.cmd(&argv).out.lines().filter(|l| !l.starts_with("diversion")) {
-                if let Some((pkgs, _)) = l.split_once(": ") {
-                    v.extend(pkgs.split(',').map(|p| p.trim().split(':').next().unwrap_or("").to_string()));
+                if let Some((pkgs, dir)) = l.split_once(": ") {
+                    for p in pkgs.split(',') {
+                        add(dir.trim(), p.trim().split(':').next().unwrap_or(""));
+                    }
                 }
             }
         }
         Family::Rhel => {
-            let mut argv = vec!["rpm", "-qf", "--qf", "%{NAME}\\n"];
-            argv.extend(&dirs);
-            // NAME lines; `file X is not owned by any package` has spaces
-            v.extend(ctx.cmd(&argv).out.lines().filter(|l| !l.contains(' ') && !l.is_empty()).map(str::to_string));
+            for (pkg, f) in rpm_files_of(ctx, &dirs) {
+                if dirs.contains(&f.as_str()) {
+                    add(&f, &pkg);
+                }
+            }
         }
         Family::Arch => {
             let mut argv = vec!["pacman", "-Qo"];
             argv.extend(&dirs);
+            // `/etc/nginx/ is owned by nginx 1.28.0-1`
             for l in ctx.cmd(&argv).out.lines() {
-                if let Some((_, rest)) = l.split_once(" is owned by ") {
-                    v.extend(rest.split_whitespace().next().map(str::to_string));
+                if let Some((dir, rest)) = l.split_once(" is owned by ") {
+                    add(dir.trim().trim_end_matches('/'), rest.split_whitespace().next().unwrap_or(""));
                 }
             }
         }
         Family::Other => {}
     }
-    // packages that own /etc subdirectories for everyone (filesystem layouts)
-    v.retain(|p| !p.is_empty() && !["base-files", "filesystem", "setup", "systemd", "systemd-udev"].contains(&p.as_str()));
     v
 }
 
-/// A package's configuration files: path -> changed from what it shipped (None: can't tell).
-pub fn package_confs(ctx: &Ctx, pkg: &str) -> BTreeMap<String, Option<bool>> {
-    let mut v = BTreeMap::new();
+/// What the package database knows of a package.
+#[derive(Default, Debug, PartialEq)]
+pub struct PackageData {
+    /// The installed version as its package manager prints it: dpkg's includes the epoch
+    /// (1:9.6p1-3ubuntu13), rpm's is VERSION-RELEASE without it.
+    pub version: String,
+    /// Its configuration files: path -> changed from what it shipped (None: can't tell).
+    pub confs: BTreeMap<String, Option<bool>>,
+}
+
+/// The version and configuration files of packages, in one query for all of them (a few on the
+/// RHEL family and Debian): asking for each on its own took 3 seconds on a machine with 20 apps.
+pub fn package_data(ctx: &Ctx, pkgs: &BTreeSet<String>) -> BTreeMap<String, PackageData> {
+    let mut v: BTreeMap<String, PackageData> = BTreeMap::new();
+    if pkgs.is_empty() {
+        return v;
+    }
+    let ask = |argv: &[&str]| {
+        let mut argv = argv.to_vec();
+        argv.extend(pkgs.iter().map(String::as_str));
+        ctx.cmd(&argv).out
+    };
+    let mut cur = String::new();
     match ctx.family {
         Family::Debian => {
+            // `P nginx-common\t1.24.0-2ubuntu7`, then its conffiles, a line each:
             // " /etc/nginx/nginx.conf 7bf8fa5df7d3a3d8ce1c9d9fb85f4bb5" (and maybe " obsolete")
-            let listed: Vec<(String, String)> = ctx
-                .cmd(&["dpkg-query", "-W", "-f=${Conffiles}\\n", pkg])
-                .out
-                .lines()
-                .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    (f.len() >= 2 && f[0].starts_with('/') && !f[2..].contains(&"obsolete")).then(|| (f[0].to_string(), f[1].to_string()))
-                })
-                .collect();
+            let out = ask(&["dpkg-query", "-W", "-f=P ${Package}\\t${Version}\\n${Conffiles}\\n"]);
+            let mut listed: Vec<(String, String, String)> = Vec::new();
+            for l in out.lines() {
+                if let Some((name, version)) = l.strip_prefix("P ").and_then(|l| l.split_once('\t')) {
+                    // a package installed for two architectures is listed twice: the first counts
+                    cur = name.to_string();
+                    v.entry(cur.clone()).or_insert_with(|| PackageData { version: sanitize(version.trim()), ..Default::default() });
+                    continue;
+                }
+                let f: Vec<&str> = l.split_whitespace().collect();
+                if f.len() >= 2 && f[0].starts_with('/') && !f[2..].contains(&"obsolete") {
+                    listed.push((cur.clone(), f[0].to_string(), f[1].to_string()));
+                }
+            }
             // hash the files that are still there: md5sum prints `HASH  PATH` (two spaces) per file
-            let present: Vec<&str> = listed.iter().map(|(p, _)| p.as_str()).filter(|p| ctx.exists(p)).collect();
+            let present: Vec<&str> = listed.iter().map(|(_, p, _)| p.as_str()).filter(|p| ctx.exists(p)).collect();
             let mut sums: BTreeMap<String, String> = BTreeMap::new();
-            if !present.is_empty() {
+            // a command line holds 2 MB
+            for some in present.chunks(2000) {
                 let mut argv = vec!["md5sum", "--"];
-                argv.extend(&present);
+                argv.extend(some);
                 for l in ctx.cmd(&argv).out.lines() {
                     if let Some((sum, path)) = l.split_once("  ") {
                         sums.insert(path.to_string(), sum.to_string());
@@ -773,37 +813,61 @@ pub fn package_confs(ctx: &Ctx, pkg: &str) -> BTreeMap<String, Option<bool>> {
                 }
             }
             // a file md5sum couldn't read, or one that's gone, has no hash: changed stays None (unknown)
-            for (path, shipped) in listed {
+            for (pkg, path, shipped) in listed {
                 let changed = sums.get(&path).map(|s| *s != shipped);
-                v.insert(path, changed);
+                v.entry(pkg).or_default().confs.insert(path, changed);
             }
         }
         Family::Rhel => {
-            // rpm -qc lists the %config files; each counts as unchanged unless rpm -V says otherwise
-            for l in ctx.cmd(&["rpm", "-qc", pkg]).out.lines().filter(|l| l.starts_with('/')) {
-                v.insert(l.to_string(), Some(false));
+            // `nginx-core\t1.20.1-32.el9`, then a line for each file: a tab, its flags, a tab, its
+            // path. `c` is a %config file, as rpm -qc lists them: %ghost ones too (firewalld.conf, `cg`).
+            let out = ask(&["rpm", "-q", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\n[\\t%{FILEFLAGS:fflags}\\t%{FILENAMES}\\n]"]);
+            let mut of: BTreeMap<String, String> = BTreeMap::new();
+            for l in out.lines() {
+                match l.strip_prefix('\t').map(|f| f.split_once('\t')) {
+                    Some(Some((flags, path))) if flags.contains('c') => {
+                        // each counts as unchanged unless rpm -V says otherwise
+                        v.entry(cur.clone()).or_default().confs.insert(path.to_string(), Some(false));
+                        of.insert(path.to_string(), cur.clone());
+                    }
+                    Some(_) => {}
+                    // `package X is not installed` has no tab
+                    None => {
+                        if let Some((name, version)) = l.split_once('\t') {
+                            cur = name.to_string();
+                            v.entry(cur.clone()).or_insert_with(|| PackageData { version: sanitize(version.trim()), ..Default::default() });
+                        }
+                    }
+                }
             }
             // "S.5....T.  c /etc/nginx/nginx.conf": 5 is the content digest
             // (rpm(8), VERIFY). `missing` stands in for the nine characters when the file is gone; a `?`
             // (the test couldn't run, say on a file unreadable without root) counts as unchanged here.
-            for l in ctx.cmd(&["rpm", "-V", pkg]).out.lines() {
-                let f: Vec<&str> = l.split_whitespace().collect();
-                if let (Some(flags), Some(path)) = (f.first(), f.last())
-                    && let Some(e) = v.get_mut(*path)
-                {
-                    *e = Some(flags.as_bytes().get(2) == Some(&b'5') || *flags == "missing");
+            for l in ask(&["rpm", "-V"]).lines() {
+                let Some(path) = l.find(" /").map(|i| l[i + 1..].trim_end()) else { continue };
+                let flags = l.split_whitespace().next().unwrap_or("");
+                if let Some(e) = of.get(path).and_then(|p| v.get_mut(p)).and_then(|d| d.confs.get_mut(path)) {
+                    *e = Some(flags.as_bytes().get(2) == Some(&b'5') || flags == "missing");
                 }
             }
         }
         Family::Arch => {
-            // "Backup Files  : /etc/nginx/nginx.conf [modified]" then indented continuation lines
-            let out = ctx.cmd(&["pacman", "-Qii", pkg]).out;
+            // "Name            : nginx", "Version         : 1.28.0-1", then
+            // "Backup Files    : /etc/nginx/nginx.conf [modified]" with indented continuation lines
             let mut inside = false;
-            for l in out.lines() {
-                if l.starts_with("Backup Files") {
-                    inside = true;
-                } else if !l.starts_with(' ') && !l.starts_with('\t') && l.contains(" : ") {
-                    inside = false;
+            for l in ask(&["pacman", "-Qii"]).lines() {
+                if !l.starts_with([' ', '\t'])
+                    && let Some((k, val)) = l.split_once(" : ").or_else(|| l.split_once(" :"))
+                {
+                    match k.trim() {
+                        "Name" => {
+                            cur = val.trim().to_string();
+                            v.entry(cur.clone()).or_default();
+                        }
+                        "Version" => v.entry(cur.clone()).or_default().version = sanitize(val.trim()),
+                        _ => {}
+                    }
+                    inside = k.trim() == "Backup Files";
                 }
                 if inside {
                     let t = l.split_once(" : ").map(|(_, r)| r).unwrap_or(l).trim();
@@ -812,7 +876,7 @@ pub fn package_confs(ctx: &Ctx, pkg: &str) -> BTreeMap<String, Option<bool>> {
                     {
                         // pacman also prints [unreadable] (it couldn't hash the file), [missing] and
                         // [unknown]; anything but [modified] counts as unchanged here
-                        v.insert(path.to_string(), Some(state == "[modified]"));
+                        v.entry(cur.clone()).or_default().confs.insert(path.to_string(), Some(state == "[modified]"));
                     }
                 }
             }
@@ -820,21 +884,6 @@ pub fn package_confs(ctx: &Ctx, pkg: &str) -> BTreeMap<String, Option<bool>> {
         Family::Other => {}
     }
     v
-}
-
-/// The installed version of a package as its package manager prints it: dpkg's includes the
-/// epoch (1:9.6p1-3ubuntu13), rpm's is VERSION-RELEASE without it, pacman's comes from
-/// `pacman -Q`. Empty when there is no package manager to ask.
-pub fn version(ctx: &Ctx, pkg: &str) -> String {
-    let o = match ctx.family {
-        Family::Debian => ctx.cmd(&["dpkg-query", "-W", "-f=${Version}", pkg]),
-        Family::Rhel => ctx.cmd(&["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", pkg]),
-        Family::Arch => ctx.cmd(&["pacman", "-Q", pkg]),
-        Family::Other => return String::new(),
-    };
-    let v = o.out.trim();
-    // pacman -Q prints `NAME VERSION`
-    sanitize(if ctx.family == Family::Arch { v.split_whitespace().nth(1).unwrap_or("") } else { v })
 }
 
 // ------------------------------------------------------------------------------- configuration files
@@ -937,7 +986,7 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
     // interpreter or wrapper, which says nothing about the app.
     let vendor = |f: &str| f.starts_with("/usr/") || f.starts_with("/lib/");
     let mut asked: Vec<String> = units.iter().map(|u| u.fragment.clone()).filter(|f| vendor(f)).collect();
-    asked.extend(units.iter().filter(|u| u.exec.starts_with('/') && !wrapper(&u.exec)).map(|u| u.exec.clone()));
+    asked.extend(units.iter().filter(|u| u.exec.starts_with('/')).map(|u| u.exec.clone()));
     let owner = owners(ctx, &asked);
     // group by package, or by unit name for programs no package owns
     let mut groups: BTreeMap<String, (String, Vec<Unit>)> = BTreeMap::new();
@@ -947,28 +996,48 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
         let key = if pkg.is_empty() { stem } else { pkg.clone() };
         groups.entry(key).or_insert_with(|| (pkg, Vec::new())).1.push(u);
     }
+    // what each group goes by and its directories, so that the package manager is asked about all
+    // of them at once
+    struct Group {
+        key: String,
+        pkg: String,
+        units: Vec<Unit>,
+        names: Vec<String>,
+        prof: Option<&'static Profile>,
+        dirs: Vec<String>,
+    }
+    let groups: Vec<Group> = groups
+        .into_iter()
+        .filter(|(_, (pkg, _))| !plumbing_package(pkg))
+        .map(|(key, (pkg, units))| {
+            // every name the app goes by, to match a profile and to find /etc/NAME directories
+            let mut names: Vec<String> = vec![pkg.clone(), key.clone()];
+            names.extend(units.iter().map(|u| u.name.trim_end_matches(".service").split('@').next().unwrap_or("").to_string()));
+            names.extend(units.iter().map(|u| u.exec.rsplit('/').next().unwrap_or("").to_string()));
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let prof = profile_for(&refs);
+            let dirs = own_dirs(ctx, &refs, prof);
+            Group { key, pkg, units, names, prof, dirs }
+        })
+        .collect();
+    let by_dir = dir_owners(ctx, &groups.iter().flat_map(|g| g.dirs.iter().cloned()).collect());
+    // sibling packages that own its directories carry configuration too (nginx-common for nginx)
+    let packages: Vec<BTreeSet<String>> = groups
+        .iter()
+        .map(|g| {
+            let names: Vec<&str> = g.names.iter().map(String::as_str).collect();
+            let mut pkgs = program_packages(&owner, &g.units, &names);
+            pkgs.extend(g.dirs.iter().filter_map(|d| by_dir.get(d.trim_end_matches('/'))).flatten().cloned());
+            pkgs.extend((!g.pkg.is_empty()).then(|| g.pkg.clone()));
+            pkgs
+        })
+        .collect();
+    let data = package_data(ctx, &packages.iter().flatten().cloned().collect());
     let mut apps = Vec::new();
-    for (key, (pkg, units)) in groups {
-        if plumbing_package(&pkg) {
-            continue;
-        }
-        // every name the app goes by, to match a profile and to find /etc/NAME directories
-        let stems: Vec<String> = units.iter().map(|u| u.name.trim_end_matches(".service").split('@').next().unwrap_or("").to_string()).collect();
-        let progs: Vec<String> = units.iter().map(|u| u.exec.rsplit('/').next().unwrap_or("").to_string()).collect();
-        let mut names: Vec<&str> = vec![pkg.as_str(), key.as_str()];
-        names.extend(stems.iter().map(String::as_str));
-        names.extend(progs.iter().map(String::as_str));
-        let prof = profile_for(&names);
-        let dirs = own_dirs(ctx, &names, prof);
-        // sibling packages that own its directories carry configuration too (nginx-common for nginx)
-        let mut pkgs: BTreeSet<String> = dir_owners(ctx, &dirs);
-        if !pkg.is_empty() {
-            pkgs.insert(pkg.clone());
-        }
-        pkgs.extend(program_packages(ctx, &units, &names));
+    for (Group { key, pkg, units, prof, dirs, .. }, pkgs) in groups.into_iter().zip(packages) {
         let mut pkg_confs = BTreeMap::new();
-        for p in &pkgs {
-            pkg_confs.extend(package_confs(ctx, p));
+        for p in pkgs.iter().filter_map(|p| data.get(p)) {
+            pkg_confs.extend(p.confs.clone());
         }
         let mut all_dirs = Vec::new();
         let confs = confs(ctx, &pkg_confs, &dirs, &units, &mut all_dirs);
@@ -982,7 +1051,7 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
         let title = prof.map(|p| p.title.to_string()).unwrap_or_else(|| key.clone());
         all_dirs.sort();
         all_dirs.dedup();
-        apps.push(App { id, title, version: if pkg.is_empty() { String::new() } else { version(ctx, &pkg) }, package: pkg, units, profile: prof.map(|p| p.id), confs, dirs: all_dirs });
+        apps.push(App { id, title, version: data.get(&pkg).map(|d| d.version.clone()).unwrap_or_default(), package: pkg, units, profile: prof.map(|p| p.id), confs, dirs: all_dirs });
     }
     // two packages can map to one profile (nginx-core and nginx-common): keep the first
     // (the groups come in key order, so the first is the alphabetically first package)
@@ -1388,12 +1457,9 @@ mod tests {
                 1,
                 "nginx: /usr/lib/systemd/system/nginx.service\nnginx: /usr/sbin/nginx\nopenssh-server: /usr/lib/systemd/system/ssh.service\nopenssh-server: /usr/sbin/sshd\ndiversion by x from: /usr/sbin/sshd\n",
             ),
-            ("dpkg-query -W -f=${Conffiles}\\n nginx", 0, ""),
-            ("dpkg-query -W -f=${Conffiles}\\n openssh-server", 0, " /etc/default/ssh 500e3cf069fe9a7b9936108eb9d9c035\n /etc/init.d/ssh 3649a6fe8c18ad1d5245fd91737de507\n /etc/pam.d/sshd 8b4c7a12b031424b2a9946881da59812\n /etc/ssh/moduli 5c8ee5ebf7a1ea4ac0ffb9fb4d9e6ef0 obsolete\n"),
+            ("dpkg-query -W -f=P ${Package}\\t${Version}\\n${Conffiles}\\n nginx openssh-server", 0, "P nginx\t1.24.0-2ubuntu7\n\nP openssh-server\t1:9.6p1-3ubuntu13\n /etc/default/ssh 500e3cf069fe9a7b9936108eb9d9c035\n /etc/init.d/ssh 3649a6fe8c18ad1d5245fd91737de507\n /etc/pam.d/sshd 8b4c7a12b031424b2a9946881da59812\n /etc/ssh/moduli 5c8ee5ebf7a1ea4ac0ffb9fb4d9e6ef0 obsolete\n"),
             // /etc/pam.d/sshd's hash differs from the shipped one: changed
             ("md5sum -- /etc/default/ssh /etc/pam.d/sshd", 0, "500e3cf069fe9a7b9936108eb9d9c035  /etc/default/ssh\nffffffffffffffffffffffffffffffff  /etc/pam.d/sshd\n"),
-            ("dpkg-query -W -f=${Version} nginx", 0, "1.24.0-2ubuntu7"),
-            ("dpkg-query -W -f=${Version} openssh-server", 0, "1:9.6p1-3ubuntu13"),
         ];
         (root, cmds)
     }
@@ -1519,43 +1585,56 @@ mod tests {
         assert!(nginx_includes("include sites-enabled/*;", "/etc/nginx/sites-enabled/default"));
     }
 
-    /// rpm -qc with rpm -V, rpm -qf through the /usr-merge twin, and pacman -Qii's backup list.
+    /// rpm's files with their flags and rpm -V, rpm -qf through the /usr-merge twin, and
+    /// pacman -Qii's backup list, each for several packages at once.
     #[test]
     fn rpm_and_pacman_package_data() {
-        let root = tree("rpm", &[("/etc/nginx/nginx.conf", "x"), ("/etc/nginx/mime.types", "y")]);
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        let root = tree("rpm", &[("/etc/nginx/nginx.conf", "x"), ("/etc/nginx/mime.types", "y"), ("/etc/ssh/sshd_config", "z")]);
+        const QUERY: &str = "rpm -q --qf %{NAME}\\t%{VERSION}-%{RELEASE}\\n[\\t%{FILEFLAGS:fflags}\\t%{FILENAMES}\\n] ";
+        const FILES: &str = "rpm -qf --qf [%{=NAME}\\t%{FILENAMES}\\n] ";
         let ctx = Ctx::fake(
             root.clone(),
             Family::Rhel,
             &[
-                ("rpm -qc nginx", 0, "/etc/nginx/mime.types\n/etc/nginx/nginx.conf\n"),
-                ("rpm -V nginx", 1, "S.5....T.  c /etc/nginx/nginx.conf\n.......T.    /usr/share/nginx/html/index.html\n"),
-                ("rpm -qf --qf %{NAME}\\n /bin/nginx /usr/bin/nginx", 0, "file /bin/nginx is not owned by any package\nnginx\n"),
+                (
+                    &format!("{QUERY}gone nginx nginx-core openssh-server"),
+                    1,
+                    "package gone is not installed\nnginx\t1.20.1-32.el9\nnginx-core\t1.20.1-32.el9\n\tcn\t/etc/nginx/mime.types\n\tcn\t/etc/nginx/nginx.conf\n\t\t/usr/sbin/nginx\n\tcg\t/etc/nginx/made at install\n\tg\t/run/nginx\nopenssh-server\t9.9p1-17.el9\n\tcn\t/etc/ssh/sshd_config\n",
+                ),
+                ("rpm -V gone nginx nginx-core openssh-server", 1, "package gone is not installed\nS.5....T.  c /etc/nginx/nginx.conf\n.......T.    /usr/share/nginx/html/index.html\n.M.......  c /etc/ssh/sshd_config\n"),
+                // two packages own the first path, and the second has no owner: answers by line
+                // number would give /usr/sbin/nginx to the wrong one
+                (&format!("{FILES}/bin/both /sbin/nginx /usr/bin/both /usr/sbin/nginx"), 2, "one\t/usr/bin/both\none\t/usr/bin/one\ntwo\t/usr/bin/both\nfile /sbin/nginx is not owned by any package\nnginx-core\t/etc/nginx/nginx.conf\nnginx-core\t/usr/sbin/nginx\n"),
+                (&format!("{FILES}/etc/nginx /etc/ssh"), 0, "nginx-filesystem\t/etc/nginx\nfilesystem\t/etc/ssh\nopenssh\t/etc/ssh\nopenssh\t/etc/ssh/moduli\n"),
             ],
         );
-        let c = package_confs(&ctx, "nginx");
-        assert_eq!(c.get("/etc/nginx/nginx.conf"), Some(&Some(true)));
-        assert_eq!(c.get("/etc/nginx/mime.types"), Some(&Some(false)));
-        assert_eq!(owners(&ctx, &["/usr/bin/nginx".to_string()]).get("/usr/bin/nginx").map(String::as_str), Some("nginx"));
+        let d = package_data(&ctx, &set(&["nginx", "nginx-core", "openssh-server", "gone"]));
+        assert_eq!(d.keys().map(String::as_str).collect::<Vec<_>>(), ["nginx", "nginx-core", "openssh-server"]);
+        assert_eq!((d["nginx"].version.as_str(), d["nginx"].confs.len()), ("1.20.1-32.el9", 0));
+        let c = &d["nginx-core"].confs;
+        assert_eq!((c.get("/etc/nginx/nginx.conf"), c.get("/etc/nginx/mime.types"), c.get("/etc/nginx/made at install"), c.len()), (Some(&Some(true)), Some(&Some(false)), Some(&Some(false)), 3));
+        assert_eq!(d["openssh-server"].confs.get("/etc/ssh/sshd_config"), Some(&Some(false)), "its mode changed, not its content");
+        let o = owners(&ctx, &["/usr/sbin/nginx".to_string(), "/usr/bin/both".to_string()]);
+        assert_eq!((o["/usr/sbin/nginx"].as_str(), o["/usr/bin/both"].as_str()), ("nginx-core", "one"));
+        let o = dir_owners(&ctx, &set(&["/etc/nginx", "/etc/ssh", "/etc/not-there"]));
+        assert_eq!(o.into_iter().collect::<Vec<_>>(), [("/etc/nginx".to_string(), set(&["nginx-filesystem"])), ("/etc/ssh".to_string(), set(&["openssh"]))]);
         // RHEL 9 and Fedora: the program (and the configuration) is nginx-core's; a shell isn't
-        let ctx = Ctx::fake(
-            tree("rpm2", &[]),
-            Family::Rhel,
-            &[("rpm -qf --qf %{NAME}\\n /bin/sh /sbin/nginx /usr/bin/sh /usr/sbin/nginx", 0, "bash\nfile /sbin/nginx is not owned by any package\nbash\nnginx-core\n")],
-        );
+        let owner = BTreeMap::from([("/usr/sbin/nginx".to_string(), "nginx-core".to_string()), ("/bin/sh".to_string(), "bash".to_string())]);
         let u = |exec: &str| Unit { exec: exec.into(), ..Default::default() };
-        assert_eq!(program_packages(&ctx, &[u("/usr/sbin/nginx"), u("/bin/sh")], &["nginx", "nginx.service"]).into_iter().collect::<Vec<_>>(), ["nginx-core"]);
+        assert_eq!(program_packages(&owner, &[u("/usr/sbin/nginx"), u("/bin/sh")], &["nginx", "nginx.service"]).into_iter().collect::<Vec<_>>(), ["nginx-core"]);
         let ctx = Ctx::fake(
             root,
             Family::Arch,
             &[(
-                "pacman -Qii nginx",
+                "pacman -Qii cronie nginx",
                 0,
-                "Name            : nginx\nBackup Files    : /etc/nginx/fastcgi.conf [unmodified]\n                  /etc/nginx/nginx.conf [modified]\nInstall Date    : x\n",
+                "Name            : cronie\nVersion         : 1.7.2-1\nDepends On      : pam  run-parts\nBackup Files    : None\nInstall Date    : x\n\nName            : nginx\nVersion         : 1.28.0-1\nBackup Files    : /etc/nginx/fastcgi.conf [unmodified]\n                  /etc/nginx/nginx.conf [modified]\nInstall Date    : x\n",
             )],
         );
-        let c = package_confs(&ctx, "nginx");
-        assert_eq!(c.get("/etc/nginx/nginx.conf"), Some(&Some(true)));
-        assert_eq!(c.get("/etc/nginx/fastcgi.conf"), Some(&Some(false)));
-        assert_eq!(c.len(), 2);
+        let d = package_data(&ctx, &set(&["nginx", "cronie"]));
+        assert_eq!((d["cronie"].version.as_str(), d["cronie"].confs.len(), d["nginx"].version.as_str()), ("1.7.2-1", 0, "1.28.0-1"));
+        let c = &d["nginx"].confs;
+        assert_eq!((c.get("/etc/nginx/nginx.conf"), c.get("/etc/nginx/fastcgi.conf"), c.len()), (Some(&Some(true)), Some(&Some(false)), 2));
     }
 }
