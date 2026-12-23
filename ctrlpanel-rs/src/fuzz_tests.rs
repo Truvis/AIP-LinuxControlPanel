@@ -222,7 +222,7 @@ const FILES: &[&str] = &[
     "/etc/pve/ha/resources.cfg", "/var/lib/lxc/c1/config", "/etc/lxc/lxc.conf", "/etc/default/lxc", "/etc/libvirt/qemu/vm.xml",
     "/etc/containers/systemd/x.container", "/etc/containers/systemd/x.container.d/10.conf", "/etc/systemd/system/x.service",
     "/etc/systemd/system/multi-user.target.wants/x.service", "/etc/passwd", "/etc/group", "/etc/shadow", "/etc/login.defs", "/etc/ssh/sshd_config",
-    "/etc/ssh/sshd_config.d/10.conf", "/etc/sudoers", "/etc/sudoers.d/x", "/etc/sysctl.conf", "/etc/sysctl.d/90-x.conf", "/etc/fstab",
+    "/etc/ssh/sshd_config.d/10.conf", "/etc/sudoers", "/etc/sudoers-rs", "/etc/sudoers.d/x", "/etc/sudo.conf", "/etc/doas.conf", "/etc/pam.d/sshd", "/etc/pam.d/common-auth", "/etc/logrotate.d/x", "/etc/sysctl.conf", "/etc/sysctl.d/90-x.conf", "/etc/fstab",
     "/etc/systemd/journald.conf", "/etc/security/limits.conf", "/etc/audit/rules.d/x.rules", "/etc/modprobe.d/x.conf", "/etc/default/libvirt-guests",
     "/var/spool/cron/atjobs/a0000101b2c3d4", "/var/lib/systemd/linger/alice", "/etc/systemd/user/default.target.wants/x.service",
     // loader and module readers
@@ -561,6 +561,42 @@ fn app_repository_and_socket_readers_never_panic() {
         let b = &t.as_bytes()[..r.below(t.len() + 1)];
         assert!(net::dechunk(b).len() <= b.len());
         let _ = net::read_resp(&mut std::io::Cursor::new(b), 0);
+    }
+}
+
+/// What the audit reads word by word: sudoers rules, PAM stacks that include each other, udev
+/// rules, logrotate scripts, command lines of anybody's making, and ss's users. A stack is judged
+/// in no more time than its rules take, however its files include each other.
+#[test]
+fn audit_readers_never_panic() {
+    use crate::security::{pamstack, persist, sudoers, Ctx};
+    use crate::sys::{footholds, rootscan, suspect};
+    const PARTS: &[&str] = &[
+        "alice", "%wheel", "#0", "#-1", "ALL", "ALL=", "(ALL)", "(ALL", ":ALL)", "NOPASSWD:", "PASSWD :", "ROLE=x", "CHROOT", "!", "!!", "^", "$", "/bin/x", "/usr/", "Defaults", "Defaults:", "Defaults!", "authenticate", "User_Alias",
+        "auth", "-auth", "include", "@include", "substack", "sshd", "sub", "[success=", "default=1", "done", "ok", "reset", "=", "]", "pam_permit.so", "pam_deny.so", "sufficient", "required", "account",
+        "RUN+=", "PROGRAM=", "IMPORT{program}==", "e\"", "i", "\"", "\\x4", "\\u00e9", "\\1", "\\\"", "postrotate", "endscript", "{", "}",
+        "curl", "wget", "-o", "-O/a", "-P", "http://a/b", "> /b", ">", "|", "||", "&&", ";", "&", "$(", "`", "<(", "sh", "bash -c", "-i", "nc", "-e", "socat", "exec:", "openssl", "-d", "base64", "find", "-exec", "env", "timeout", "cd", "/tmp", "./x", "xxd -r",
+        "users:((\"", "\",pid=", "7", ",fd=3)", ",(\"", "))", "#", ",", ":", "'", "\\", "\n", "\\\n", " ", "  ", "\t", "\0", "\u{e9}", "\u{1f642}", "\u{a0}", "0", "99999999999999999999", "",
+    ];
+    for seed in 1..=3000 * scale() {
+        let mut r = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+        eprintln!("seed {seed}");
+        let mut some = |n: usize| -> String { (0..r.below(n)).map(|_| format!("{}{}", r.pick(PARTS), r.pick(&["", " ", " ", "\n"]))).collect() };
+        let (a, b) = (some(40), some(20));
+        for t in a.lines() {
+            let l = sudoers::Line { file: "f".into(), no: 1, text: t.into() };
+            let _ = (l.defaults(), l.root_rule(true), l.tag("NOPASSWD"));
+            let _ = rootscan::ss_users(t);
+        }
+        let _ = (persist::exec_signs(&a), suspect::programs(&a), suspect::runs_decoded(&a), persist::udev_programs(&a), footholds::logrotate_scripts(&a), persist::unit_execs(&a));
+        if seed % 8 == 0 {
+            let root = crate::sys::startup::testutil::tree(&format!("fuzzaudit{seed}"), &[("/etc/pam.d/sshd", &a), ("/etc/pam.d/sub", &b), ("/etc/sudoers", &a), ("/etc/sudoers.d/x", &b)]);
+            let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+            let t = std::time::Instant::now();
+            let _ = (pamstack::judge(&ctx, "sshd"), pamstack::files(&ctx), sudoers::Sudoers::of(&ctx));
+            assert!(t.elapsed().as_secs() < 20, "{a}\n--\n{b}");
+            let _ = std::fs::remove_dir_all(&root.0);
+        }
     }
 }
 
