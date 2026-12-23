@@ -799,8 +799,9 @@ The pages under Diagnose:
   a second than a full one, each stands for the time until the next, up to 250 ms, in the median) and loss. Data: small up to 25 MB down and 10 up, normal 50 and 20, large 100 and 25. Live
   sparklines of the interface's rate and the latency while it runs; `x` stops it, `p` hides the
   address and location for screenshots.
-- **Path**: `mtr` report (loss and latency per hop), else `tracepath` (hops and path MTU). Loss
-  at one hop only is usually that router ignoring probes; loss that carries on to the end is real.
+- **Path**: `mtr` report (loss and latency per hop), else `tracepath` (hops and path MTU, as
+  routed: it takes no interface). Loss at one hop only is usually that router ignoring probes;
+  loss that carries on to the end is real.
 - **Compare**: the quick checks on every interface that is up, side by side (Wi-Fi against
   Ethernet against a VPN); Enter picks one for the other pages.
 - **LAN test**: iperf3 to another machine (`iperf3 -s` there), or wait for one test from

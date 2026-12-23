@@ -82,6 +82,9 @@ pub struct Diag {
     // Path
     path: Option<Result<(String, Vec<Hop>), String>>,
     path_for: String,
+    /// The interface it is traced out of, as the page names it, and its name: another one can be
+    /// picked before the answer comes.
+    path_from: (String, String),
     path_loader: Loader<Result<(String, Vec<Hop>), String>>,
     // Compare
     compare: Option<Vec<Quick>>,
@@ -173,6 +176,33 @@ impl Diag {
         }
     }
 
+    /// Trace the path to the target out of the interface with `run`, in the background.
+    fn trace(&mut self, run: impl FnOnce(&str, Option<&str>) -> Result<(String, Vec<Hop>), String> + Send + 'static) {
+        let (t, i) = (self.target(), self.iface());
+        self.path_for = t.clone();
+        self.path_from = (self.iface_label(), i.clone());
+        self.path = None;
+        self.path_loader.start(move || run(&t, Some(i.as_str()).filter(|i| !i.is_empty())));
+    }
+
+    /// The path's title: where to, out of what, and what found it.
+    fn path_title(&self) -> String {
+        match &self.path {
+            // tracepath takes no interface: its path is the routing table's
+            Some(Ok((tool, _))) if tool == nd::TRACEPATH => format!("Path to {} as routed ({tool})", self.path_for),
+            Some(Ok((tool, _))) => format!("Path to {} out of {} ({tool}): loss at one hop only is usually that router ignoring probes; loss that carries on to the end is real", self.path_for, self.path_from.0),
+            _ => format!("Path to {} out of {} {}", self.path_for, self.path_from.0, spinner()),
+        }
+    }
+
+    /// The finished path as a line of the history.
+    fn path_entry(&self) -> Option<Entry> {
+        let Some(Ok((tool, hops))) = &self.path else { return None };
+        let worst = hops.iter().filter_map(|h| h.loss).fold(0.0, f64::max);
+        let iface = if tool == nd::TRACEPATH { String::new() } else { self.path_from.1.clone() };
+        Some(Entry { when: crate::util::now_epoch(), kind: "path".into(), iface, summary: format!("{} hops to {} ({tool}), worst loss {worst:.0}%", hops.len(), self.path_for), ..Default::default() })
+    }
+
     /// Show page `p`: load what it needs.
     pub fn set_page(&mut self, p: usize) {
         self.page = p.min(PAGES.len() - 1);
@@ -235,11 +265,10 @@ impl Diag {
             changed = true;
         }
         if let Some(p) = self.path_loader.poll() {
-            if let Ok((tool, hops)) = &p {
-                let worst = hops.iter().filter_map(|h| h.loss).fold(0.0, f64::max);
-                let _ = nd::record(&Entry { when: crate::util::now_epoch(), kind: "path".into(), iface: self.iface(), summary: format!("{} hops to {} ({tool}), worst loss {worst:.0}%", hops.len(), self.path_for), ..Default::default() });
-            }
             self.path = Some(p);
+            if let Some(e) = self.path_entry() {
+                let _ = nd::record(&e);
+            }
             changed = true;
         }
         if let Some(c) = self.compare_loader.poll() {
@@ -489,11 +518,7 @@ impl Diag {
                 None if !self.path_loader.busy() => placeholder(f, area, "Path", &format!("r traces the path to a host out of {iface}: loss and latency per hop (mtr), or the hops and path MTU (tracepath)"), MUTED),
                 Some(Err(e)) if !self.path_loader.busy() => placeholder(f, area, "Path", e, RED),
                 _ => {
-                    let tool = match &self.path {
-                        Some(Ok((t, _))) => t.clone(),
-                        _ => String::new(),
-                    };
-                    let title = if self.path_loader.busy() { format!("Path to {} out of {iface} {}", self.path_for, spinner()) } else { format!("Path to {} out of {iface} ({tool}): loss at one hop only is usually that router ignoring probes; loss that carries on to the end is real", self.path_for) };
+                    let title = self.path_title();
                     self.table.render(f, area, &title, &["HOP", "HOST", "LOSS", "SENT", "AVG MS", "BEST", "WORST", "PMTU"], &[Constraint::Length(4), Constraint::Min(20), Constraint::Length(6), Constraint::Length(5), Constraint::Length(8), Constraint::Length(7), Constraint::Length(7), Constraint::Length(6)], true);
                 }
             },
@@ -587,10 +612,7 @@ impl Diag {
                 Act::None
             }
             (PATH, KeyCode::Char('r') | KeyCode::Enter) if !self.path_loader.busy() => {
-                let (t, i) = (self.target(), self.iface());
-                self.path_for = t.clone();
-                self.path = None;
-                self.path_loader.start(move || nd::path(&t, if i.is_empty() { None } else { Some(i.as_str()) }, 10));
+                self.trace(|t, i| nd::path(t, i, 10));
                 self.rebuild();
                 Act::info("tracing the path (about 20 seconds with mtr)")
             }
@@ -851,6 +873,30 @@ mod tests {
         d.speed_rx = Some(rx);
         drop(d);
         assert_eq!(stopped.load(Ordering::Relaxed), 2);
+    }
+
+    /// The path keeps the interface it was traced out of, whichever is picked meanwhile; tracepath
+    /// can't be given one, so its path isn't said to leave by any.
+    #[test]
+    fn a_path_names_the_interface_it_was_traced_out_of() {
+        let hop = Hop { n: 1, host: "192.0.2.1".into(), ..Default::default() };
+        let mut d = Diag::default();
+        for (tool, title, iface) in [("mtr", "Path to cloudflare.com out of eth0 (mtr)", "eth0"), (nd::TRACEPATH, "Path to cloudflare.com as routed (tracepath", "")] {
+            d.iface = "eth0".into();
+            let h = hop.clone();
+            d.trace(move |target, i| {
+                assert_eq!((target, i), ("cloudflare.com", Some("eth0")));
+                Ok((tool.to_string(), vec![h]))
+            });
+            d.iface = "br7".into();
+            assert!(d.path_title().starts_with("Path to cloudflare.com out of eth0 "), "{}", d.path_title());
+            while d.path.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                d.path = d.path_loader.poll();
+            }
+            assert!(d.path_title().starts_with(title), "{}", d.path_title());
+            assert_eq!(d.path_entry().map(|e| (e.kind, e.iface)), Some(("path".to_string(), iface.to_string())));
+        }
     }
 
     #[test]

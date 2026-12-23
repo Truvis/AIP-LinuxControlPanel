@@ -1432,6 +1432,9 @@ pub struct Hop {
 /// installed, else tracepath's hops; the tool used and its hops, or why there are none.
 pub fn path(target: &str, iface: Option<&str>, cycles: u32) -> Result<(String, Vec<Hop>), String> {
     if which("mtr") {
+/// The tool [`path`] names when it was tracepath.
+pub const TRACEPATH: &str = "tracepath (as routed, no loss figures; install mtr to pick the interface and see loss)";
+
         let mut a: Vec<String> = vec!["mtr".into(), "-n".into(), "-r".into(), "-j".into(), "-c".into(), cycles.to_string()];
         if let Some(i) = iface {
             a.extend(["-I".into(), i.to_string()]);
@@ -1456,7 +1459,7 @@ pub fn path(target: &str, iface: Option<&str>, cycles: u32) -> Result<(String, V
     if which("tracepath") {
         let o = run_timeout(&["tracepath", "-n", "--", target], Duration::from_secs(60));
         let h = parse_tracepath(&o.out);
-        return if h.is_empty() { Err(sanitize(o.err.lines().next().unwrap_or("tracepath found no hops"))) } else { Ok(("tracepath (no loss figures; install mtr for them)".into(), h)) };
+        return if h.is_empty() { Err(sanitize(o.err.lines().next().unwrap_or("tracepath found no hops"))) } else { Ok((TRACEPATH.into(), h)) };
     }
     Err("neither mtr nor tracepath is installed (mtr, iputils-tracepath)".into())
 }
