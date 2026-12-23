@@ -354,13 +354,23 @@ pub fn rates(a: &Snap, b: &Snap, secs: f64, zram_swap: bool) -> (Vec<Finding>, V
     if sent > 100 && retr_pct > 1.0 {
         out.push(f(Sev::Warn, "Network", format!("{retr_pct:.1}% of TCP segments retransmitted ({retr} of {sent})"), "Retransmits are a sign of a network or server issue: loss on the path, or a peer that can't keep up (Netflix). Rule of thumb: over 1%.", goto::CONNECTIONS));
     }
-    let lo = s("TcpExt.ListenOverflows") + s("TcpExt.ListenDrops");
-    if lo > 0 {
-        out.push(f(Sev::Warn, "Network", format!("{lo} connections dropped at a full listen queue during the sample"), "A server isn't accepting connections as fast as they arrive: clients time out or retry (snmp_counter.rst, ListenOverflows). Look at which listener: its backlog, or the program itself.", goto::LISTENING));
+    // every overflow counts as a drop too (snmp_counter.rst); a drop can have other reasons
+    let over = s("TcpExt.ListenOverflows");
+    let lo = over.max(s("TcpExt.ListenDrops"));
+    if over > 0 {
+        out.push(f(Sev::Warn, "Network", format!("{over} connections dropped at a full listen queue during the sample"), "A server isn't accepting connections as fast as they arrive: clients time out or retry (snmp_counter.rst, ListenOverflows). Look at which listener: its backlog, or the program itself.", goto::LISTENING));
     }
-    let udp = s("Udp.RcvbufErrors") + s("Udp.InErrors");
+    if lo > over {
+        out.push(f(Sev::Warn, "Network", format!("{} connections dropped for another reason than a full listen queue during the sample", lo - over), "The kernel refused them at a listening socket, for want of memory say (snmp_counter.rst, ListenDrops).", goto::LISTENING));
+    }
+    // InErrors counts them too, and packets with a bad checksum (net/ipv4/udp.c)
+    let udp = s("Udp.RcvbufErrors");
     if udp > 0 {
         out.push(f(Sev::Warn, "Network", format!("{udp} UDP packets lost at a full receive buffer"), "A UDP server (DNS, syslog, metrics) isn't reading fast enough, or its buffer is small: those packets are gone.", goto::LISTENING));
+    }
+    let bad = s("Udp.InErrors").saturating_sub(udp);
+    if bad > 0 {
+        out.push(f(Sev::Warn, "Network", format!("{bad} UDP packets dropped with errors"), "They arrived damaged (a bad checksum), or the kernel had no memory for them: look at the interface's own errors, and at the path they came by.", goto::INTERFACES));
     }
     // services throttled by CPUQuota=
     for (unit, (p2, t2)) in &b.throttle {
@@ -954,6 +964,17 @@ mod tests {
         assert!(z.iter().any(|x| x.what.starts_with("swapping") && x.sev == Sev::Info));
         let (none, _) = rates(&a, &a, 2.0, false);
         assert!(none.is_empty(), "{none:#?}");
+    }
+
+    /// Counters that include one another are counted once: the kernel raises ListenDrops with every
+    /// ListenOverflows (snmp_counter.rst), and InErrors with every RcvbufErrors (net/ipv4/udp.c).
+    #[test]
+    fn packets_lost_are_counted_once() {
+        let snap = |v: [u64; 4]| Snap { snmp: ["TcpExt.ListenOverflows", "TcpExt.ListenDrops", "Udp.RcvbufErrors", "Udp.InErrors"].iter().zip(v).map(|(k, n)| (k.to_string(), n)).collect(), ..Default::default() };
+        let what = |v: [u64; 4]| rates(&snap([0; 4]), &snap(v), 2.0, false).0.into_iter().map(|f| f.what).collect::<Vec<_>>();
+        assert_eq!(what([3, 3, 7, 7]), ["3 connections dropped at a full listen queue during the sample", "7 UDP packets lost at a full receive buffer"]);
+        assert_eq!(what([3, 5, 7, 9]), ["3 connections dropped at a full listen queue during the sample", "2 connections dropped for another reason than a full listen queue during the sample", "7 UDP packets lost at a full receive buffer", "2 UDP packets dropped with errors"]);
+        assert!(what([0; 4]).is_empty());
     }
 
     /// Mounts: disk file systems only, each once; fstab's ro entries.
