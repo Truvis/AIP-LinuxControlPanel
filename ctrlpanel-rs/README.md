@@ -1865,7 +1865,7 @@ it removes, so a rollback puts them back.
 | `journal` | `journalctl --vacuum-time=4weeks` | same | same |
 | `tmp` | `systemd-tmpfiles --clean` (the estimate reads the tmpfiles.d ages for /tmp and /var/tmp) | same | same |
 | `crash-dumps` | files in /var/lib/systemd/coredump and /var/crash (*.crash) | same | same |
-| `rotated-logs` | compressed, numbered or dated logrotate files under /var/log older than 30 days | same | same |
+| `rotated-logs` | compressed, numbered or dated logrotate files under /var/log older than 30 days (named after a log that is there, or a `.log`) | same | same |
 | `containers` | `docker system prune -f` or `podman system prune -f` (volumes and tagged images kept) | same | same |
 | `snap-revisions` | `snap remove NAME --revision=N` for the disabled revisions of snaps in use (a snap that is turned off keeps its own) | if snap is installed | if snap is installed |
 | `dpkg-configs` | `dpkg --purge` of packages removed without it, their configuration files saved first. A package whose own purge script does more than remove settings in /etc, or asks debconf (PostgreSQL's deletes its databases), is left alone and named | n/a | n/a |

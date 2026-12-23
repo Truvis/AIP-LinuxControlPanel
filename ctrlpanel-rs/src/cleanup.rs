@@ -581,13 +581,27 @@ fn odd_names(n: usize) -> String {
 }
 
 /// logrotate leftovers: compressed (.gz .xz .bz2 .zst), numbered (.1) or dated (-20251110).
+#[cfg(test)]
 pub fn is_rotated(name: &str) -> bool {
-    let base = name.trim_end_matches(".gz").trim_end_matches(".xz").trim_end_matches(".bz2").trim_end_matches(".zst");
-    if base.len() != name.len() {
-        return true;
+    rotated_from(name).is_some()
+}
+
+/// The name of the log a rotated file was made from: logrotate adds .1 and so on, or with dateext
+/// -20251110, then the compression's extension (logrotate.conf(5)).
+fn rotated_from(name: &str) -> Option<&str> {
+    let base = [".gz", ".xz", ".bz2", ".zst"].iter().find_map(|e| name.strip_suffix(e)).unwrap_or(name);
+    let count = |s: &str, sep: char, len: std::ops::RangeInclusive<usize>| s.rsplit_once(sep).filter(|(log, n)| !log.is_empty() && len.contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit())).map(|(log, _)| log.len());
+    match count(base, '.', 1..=3).or_else(|| count(base, '-', 8..=8)) {
+        Some(n) => Some(&base[..n]),
+        None => (base.len() != name.len()).then_some(base),
     }
-    let last = base.rsplit(['.', '-']).next().unwrap_or("");
-    !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()) && (last.len() <= 2 || last.len() == 8) && base.len() > last.len() + 1
+}
+
+/// Whether logrotate made this file: the log it is named after is there, or was a .log. A number at
+/// the end says nothing by itself: Samba writes a log per client, log.192.168.1.10.
+fn from_logrotate(p: &Path) -> bool {
+    let log = p.file_name().and_then(|n| rotated_from(n.to_str()?));
+    log.is_some_and(|l| l.ends_with(".log") || p.with_file_name(l).symlink_metadata().is_ok_and(|m| m.is_file()))
 }
 
 /// Rotated logs under /var/log (three levels) older than 30 days, at most 500; the journal
@@ -599,7 +613,7 @@ pub fn rotated_logs() -> (Vec<(String, u64)>, usize) {
     named(files
         .into_iter()
         .filter(|p| !p.starts_with("/var/log/journal"))
-        .filter(|p| p.file_name().is_some_and(|n| is_rotated(&n.to_string_lossy())))
+        .filter(|p| from_logrotate(p))
         .filter(|p| older_than(p, Duration::from_secs(30 * 86400)))
         .collect())
 }
@@ -836,6 +850,20 @@ mod tests {
         for n in ["syslog", "auth.log", "boot.log", "lastlog", "Xorg.0.log", "cloud-init.log", "php8.3-fpm.log"] {
             assert!(!is_rotated(n), "{n}");
         }
+    }
+
+    /// logrotate names its files after a log, which is still there or was a .log: Samba's logs, one
+    /// per client address or name, and the installer's package list aren't rotated logs.
+    #[test]
+    fn only_files_named_after_a_log_are_rotated_logs() {
+        let old = ["/var/log/syslog.1", "/var/log/syslog.2.gz", "/var/log/messages-20251110", "/var/log/gone/app.log.12.gz", "/var/log/gone/error.log-20251110.xz", "/var/log/cups/access_log.120", "/var/log/samba/log.smbd.1", "/var/log/kern.log.gz"];
+        let kept = ["/var/log/syslog", "/var/log/messages", "/var/log/cups/access_log", "/var/log/samba/log.smbd", "/var/log/samba/log.192.168.1.10", "/var/log/samba/log.10.0.0.5", "/var/log/samba/log.fileserver", "/var/log/samba/log.fileserver-01", "/var/log/installer/initial-status.gz", "/var/log/app/state-7", "/var/log/app/state", "/var/log/gone/report.3"];
+        let files: Vec<(&str, &str)> = old.iter().chain(&kept).map(|f| (*f, "x")).collect();
+        let root = tree("rotated", &files);
+        let picked = |l: &[&str]| l.iter().filter(|f| from_logrotate(&root.p(f))).map(|f| f.to_string()).collect::<Vec<_>>();
+        assert_eq!(picked(&old), old);
+        assert_eq!(picked(&kept), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// The new tasks are listed, and each per-user task names its folders.
