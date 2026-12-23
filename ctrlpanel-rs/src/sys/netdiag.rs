@@ -257,9 +257,14 @@ pub fn parse_ipv6_route(text: &str) -> Vec<Route> {
 
 /// [`links`] from the commands' output (testable): kinds from linkinfo, defaults from the routes.
 pub fn parse_links(addr_json: &str, routes4: &str, routes6: &str) -> Vec<Link> {
+    // ip prints a name as the kernel has it, and one can hold control bytes (only / : and
+    // whitespace are refused), which JSON doesn't allow: the whole list would be unreadable
+    let list = |text: &str| -> Vec<Value> {
+        let t: String = text.chars().map(|c| if c.is_control() && !c.is_whitespace() { '\u{FFFD}' } else { c }).collect();
+        serde_json::from_str(&t).unwrap_or_default()
+    };
     let defaults = |text: &str| -> Vec<Route> {
-        let mut v: Vec<Route> = serde_json::from_str::<Vec<Value>>(text)
-            .unwrap_or_default()
+        let mut v: Vec<Route> = list(text)
             .iter()
             .filter_map(|r| {
                 Some(Route {
@@ -273,8 +278,7 @@ pub fn parse_links(addr_json: &str, routes4: &str, routes6: &str) -> Vec<Link> {
         v
     };
     let (d4, d6) = (defaults(routes4), defaults(routes6));
-    serde_json::from_str::<Vec<Value>>(addr_json)
-        .unwrap_or_default()
+    list(addr_json)
         .iter()
         .filter_map(|l| {
             let name = sanitize(l.get("ifname")?.as_str()?);
@@ -1428,13 +1432,13 @@ pub struct Hop {
     pub pmtu: Option<u32>,
 }
 
+/// The tool [`path`] names when it was tracepath.
+pub const TRACEPATH: &str = "tracepath (as routed, no loss figures; install mtr to pick the interface and see loss)";
+
 /// The path to `target`: mtr's report (loss and latency per hop, out of `iface`) where mtr is
 /// installed, else tracepath's hops; the tool used and its hops, or why there are none.
 pub fn path(target: &str, iface: Option<&str>, cycles: u32) -> Result<(String, Vec<Hop>), String> {
     if which("mtr") {
-/// The tool [`path`] names when it was tracepath.
-pub const TRACEPATH: &str = "tracepath (as routed, no loss figures; install mtr to pick the interface and see loss)";
-
         let mut a: Vec<String> = vec!["mtr".into(), "-n".into(), "-r".into(), "-j".into(), "-c".into(), cycles.to_string()];
         if let Some(i) = iface {
             a.extend(["-I".into(), i.to_string()]);
@@ -1701,6 +1705,17 @@ mod tests {
         assert_eq!((f.code, f.body.as_str()), (0, ""));
         assert!(f.error.contains("larger than 1 MiB"), "{}", f.error);
         assert!(sent.load(std::sync::atomic::Ordering::Relaxed) < 50 << 20);
+    }
+
+    /// ip prints an interface's name as it is, control bytes too, which JSON doesn't allow: one
+    /// such name left the list empty, and Diagnose without an interface to test.
+    #[test]
+    fn a_name_with_a_control_byte_hides_no_interface() {
+        let odd = ADDR.replace("veth1a2b", "a\x1b[31mb");
+        let routes = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"eth0","metric":100},{"dst":"default","dev":"XX","metric":200}]"#.replace("XX", "a\x1b[31mb");
+        let v = parse_links(&odd, &routes, "[]");
+        assert_eq!(v.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["lo", "eth0", "wg0", "a\u{FFFD}[31mb"]);
+        assert_eq!(default_iface(&v).as_deref(), Some("eth0"));
     }
 
     #[test]

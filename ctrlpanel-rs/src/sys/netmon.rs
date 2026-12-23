@@ -207,13 +207,18 @@ pub fn recordable(name: &str) -> bool {
     !name.is_empty() && name.len() <= 15 && name.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
-/// Every interface under `sys` (/sys/class/net) not matched by `ignore`, by name.
+/// The interfaces under `sys` (/sys/class/net) not matched by `ignore`, by name.
+fn iface_names(sys: &Path, ignore: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(sys).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !ignore.iter().any(|p| glob_match(p, n))).collect();
+    v.sort();
+    v
+}
+
+/// What each interface under `sys` not matched by `ignore` says now, by name.
 pub fn read_ifaces(sys: &Path, ignore: &[String]) -> Vec<IfRead> {
-    let Ok(rd) = std::fs::read_dir(sys) else { return vec![] };
-    let mut names: Vec<String> = rd.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned())).filter(|n| recordable(n) && !ignore.iter().any(|p| glob_match(p, n))).collect();
-    names.sort();
-    names
+    iface_names(sys, ignore)
         .into_iter()
+        .filter(|n| recordable(n))
         .map(|name| {
             let d = sys.join(&name);
             let num = |f: &str| std::fs::read_to_string(d.join(f)).ok().and_then(|s| s.trim().parse::<u64>().ok());
@@ -1268,6 +1273,11 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
     rep.rules = cfg.rules.len();
     let mut st = load_state(&p.data);
     let reads = read_ifaces(&p.sys, &cfg.settings.ignore);
+    // one that isn't watched, traffic, carrier or alerts, is worth a line
+    let odd: Vec<String> = iface_names(&p.sys, &cfg.settings.ignore).iter().filter(|n| !recordable(n)).map(|n| sanitize(n)).collect();
+    if !odd.is_empty() {
+        rep.notes.push(format!("not recorded, their names can't be kept in the files: {}", odd.join(" ")));
+    }
     rep.read = reads.iter().map(|r| (r.name.clone(), r.state, r.speed)).collect();
     let secs = now - st.t;
     if st.t > 0 && secs == 0 {
@@ -1924,7 +1934,13 @@ mod tests {
         }
         let r1 = r1.unwrap();
         assert!(r1.rows.is_empty() && r1.notes.iter().any(|n| n.contains("first sample")));
+        assert!(!r1.notes.iter().any(|n| n.contains("not recorded")), "{:?}", r1.notes);
         assert_eq!(r1.pruned, vec!["2020-01-01".to_string()]);
+        // an interface the files can't name isn't watched, and the sample says so
+        iface(&sys, "a,b", 5, 5, "0x1003", Some("1"), 0, "-1");
+        iface(&sys, "c\x1b[2J", 5, 5, "0x1003", Some("1"), 0, "-1");
+        let odd = sample_at(&p, t0 + 30, false, &mut probe).unwrap();
+        assert!(odd.notes.iter().any(|n| n == "not recorded, their names can't be kept in the files: a,b c\u{FFFD}[2J"), "{:?}", odd.notes);
         // a minute later eth0 received 7.5 MB (1 Mb/s): rows for eth0 and eth1, not lo or veth9
         iface(&sys, "eth0", 8_500_000, 500, "0x1003", Some("0"), 2, "1000");
         let r2 = sample_at(&p, t0 + 60, true, &mut probe).unwrap();
