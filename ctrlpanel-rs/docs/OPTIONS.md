@@ -502,7 +502,7 @@ Storage:
 |---|---|
 | Mounts | Enter what uses the space (Disk usage), `M` mount it again in place (a network share reconnects) |
 | Block devices | none of its own: Enter opens the selected device |
-| Disk usage | Enter opens a directory, Backspace goes up, each entry with its mode and owner (world-writable and setuid ones marked), `i` its details (mode, owner, ACL, SELinux context, capabilities, what to watch), `p` permissions (octal), `o` owner and group, `r` restore its SELinux context (restorecon; the rollback sets the old one), never through a symbolic link |
+| Disk usage | Enter opens a directory, Backspace goes up (/proc, /sys and network shares mounted there are listed, not counted), each entry with its mode and owner (world-writable and setuid ones marked), `i` its details (mode, owner, ACL, SELinux context, capabilities, what to watch), `p` permissions (octal), `o` owner and group, `r` restore its SELinux context (restorecon; the rollback sets the old one), never through a symbolic link |
 | fstab | `n` add an entry, `x` remove one, `e` edit the file, `m` mount or unmount |
 | Volumes and swap | `P` a physical volume from an empty device, `g` a volume group from unused physical volumes, `a` add one to the selected group, `l` a logical volume (a size, or all the free space), `e` extend a logical volume, `x` remove the selected logical volume (not one in use; type its name: one-way), empty volume group or unused physical volume, `n` a new swap file |
 | Disks | `t` new partition table (GPT or MBR), `n` new partition, `f` format, `m` mount, `M` mount it again in place, `u` unmount, `d` delete, `r` read again (destructive steps ask for the device name; the old partition table is saved, so a rollback restores it; formatting is one-way) |

@@ -320,25 +320,52 @@ fn statvfs_errno(path: &str) -> Result<Numbers, i32> {
     Ok((size, used, st.f_bavail as u64 * bs, st.f_files as u64, st.f_ffree as u64))
 }
 
-/// Sizes of the entries directly under `dir`, largest first; stays on one filesystem.
-pub fn scan(dir: &str, budget: usize) -> Vec<(String, u64, bool)> {
+/// An entry of a scanned directory: its name, its size in bytes (or, for a mount point left out,
+/// the file system type there), and whether it is a directory.
+pub type Scanned = (String, Result<u64, String>, bool);
+
+/// Sizes of the entries directly under `dir`, largest first; each is measured on its own file
+/// system. The kernel's own file systems and network ones mounted there are left out: counting /proc
+/// (hundreds of entries for each process) used up the budget on a busy server, so /var and /home
+/// showed as a few KiB, and a share whose server is down would never answer.
+pub fn scan(dir: &str, budget: usize) -> Vec<Scanned> {
+    scan_with(dir, budget, &left_out(&read("/proc/self/mountinfo")))
+}
+
+/// The mount points a scan leaves out, with their types, from /proc/self/mountinfo: where a path is
+/// mounted over again, the last mount is the one on top.
+fn left_out(mountinfo: &str) -> std::collections::HashMap<String, String> {
+    let mut m: std::collections::HashMap<String, String> = parse_mountinfo(mountinfo, true).into_iter().map(|x| (x.target, x.fstype)).collect();
+    // squashfs holds real files (a snap's), only of no use in the mount list
+    m.retain(|_, t| is_network(t) || (PSEUDO.contains(&t.as_str()) && t != "squashfs"));
+    m
+}
+
+/// [`scan`], given the mount points to leave out.
+fn scan_with(dir: &str, budget: usize, skip: &std::collections::HashMap<String, String>) -> Vec<Scanned> {
     // One budget shared by every du call below: once it is spent, sizes stop growing and are
     // lower bounds.
     let mut left = budget;
-    let mut out: Vec<(String, u64, bool)> = std::fs::read_dir(dir)
+    let mut out: Vec<Scanned> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
                 .map(|e| {
                     let p = e.path();
                     let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    (sanitize(&e.file_name().to_string_lossy()), du(&p, &mut left), is_dir)
+                    // mount points come sanitized
+                    let size = match skip.get(&sanitize(&p.to_string_lossy())) {
+                        Some(t) => Err(t.clone()),
+                        None => Ok(du(&p, &mut left)),
+                    };
+                    (sanitize(&e.file_name().to_string_lossy()), size, is_dir)
                 })
                 .collect()
         })
         .unwrap_or_default();
-    out.sort_by_key(|e| std::cmp::Reverse(e.1));
+    // the ones left out come last
+    out.sort_by_key(|e| std::cmp::Reverse(e.1.as_ref().ok().copied()));
     if left == 0 {
-        out.push(("(scan budget reached: sizes are lower bounds)".into(), 0, false));
+        out.push(("(scan budget reached: sizes are lower bounds)".into(), Ok(0), false));
     }
     out
 }
@@ -363,6 +390,34 @@ mod tests {
     fn slow(_: &str) -> Result<(u64, u64, u64, u64, u64), i32> {
         std::thread::sleep(std::time::Duration::from_millis(800));
         Ok((1, 1, 0, 0, 0))
+    }
+
+    /// A scan leaves out kernel and network file systems mounted in the directory, so they don't
+    /// use up the budget; a separate local one and a btrfs subvolume are measured.
+    #[test]
+    fn a_scan_leaves_out_kernel_and_network_mounts() {
+        let d = std::env::temp_dir().join(format!("ctrlpanel-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (sub, n) in [("a-proc", 40), ("home", 10), ("nas", 40), ("var", 10)] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+            for i in 0..n {
+                std::fs::write(d.join(sub).join(i.to_string()), vec![b'x'; 8192]).unwrap();
+            }
+        }
+        let at = d.to_string_lossy();
+        let info = format!(
+            "20 1 0:5 / {at}/a-proc rw - proc proc rw\n21 1 0:40 / {at}/home rw - btrfs /dev/sda2 rw,subvol=/home\n\
+             22 1 0:41 / {at}/nas rw - nfs4 srv:/x rw\n23 1 0:42 / {at}/var rw - autofs systemd-1 rw\n24 23 8:3 / {at}/var rw - ext4 /dev/sda3 rw\n"
+        );
+        // room for home and var, not for the others as well
+        let v = scan_with(&at, 30, &left_out(&info));
+        let _ = std::fs::remove_dir_all(&d);
+        let get = |n: &str| v.iter().find(|e| e.0 == n).map(|e| e.1.clone());
+        assert_eq!((get("a-proc"), get("nas")), (Some(Err("proc".into())), Some(Err("nfs4".into()))));
+        for n in ["home", "var"] {
+            assert!(get(n).is_some_and(|s| s.is_ok_and(|b| b >= 10 * 8192)), "{n}: {v:?}");
+        }
+        assert!(v.len() == 4 && v[0].1.is_ok() && v[3].1.is_err(), "{v:?}");
     }
 
     #[test]

@@ -677,8 +677,9 @@ pub fn ellipsize(s: &str, max: usize) -> String {
 ///
 /// The disk-usage browser uses it to size each entry of a directory. Sizes are allocated
 /// blocks (st_blocks × 512, as `du` reports), not apparent sizes, so sparse files count for
-/// what they really occupy. Other filesystems are skipped (as `du -x` does), so sizing /
-/// doesn't descend into /proc, /sys or a mounted NAS. The budget caps how many entries are
+/// what they really occupy. Filesystems mounted below `path` are skipped (as `du -x` does);
+/// `path` may be a mount point itself (the scan leaves out /proc, /sys or a mounted NAS before
+/// it asks, see storage::scan). The budget caps how many entries are
 /// examined, so one huge tree can't keep the background thread busy for minutes; it is
 /// shared and decremented across calls, which bounds a whole listing.
 pub fn du(path: &Path, budget: &mut usize) -> u64 {
