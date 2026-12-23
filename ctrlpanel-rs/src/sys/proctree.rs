@@ -36,6 +36,9 @@ pub struct Sample {
     pub ticks: u64,
     /// When it started, clock ticks after boot (tells a reused PID apart).
     pub start: u64,
+    /// A kernel thread, by its flag (PF_KTHREAD): its parent, its name and an empty command line can
+    /// be a program's too.
+    pub kernel: bool,
     /// Bytes read from and written to storage (read_bytes, write_bytes); None without access.
     pub io: Option<(u64, u64)>,
     /// Open file descriptors, and how many are sockets; None without access.
@@ -54,7 +57,9 @@ pub fn sample_opts(pids: &BTreeSet<i32>, fds: bool) -> Vec<Sample> {
     let page = crate::sys::proc::page_size();
     pids.iter()
         .filter_map(|&pid| {
-            let (comm, state, ppid, ticks, _nice, threads, start, rss) = crate::sys::proc::stat(pid)?;
+            let stat = crate::sys::proc::text(format!("/proc/{pid}/stat")).ok()?;
+            let (comm, state, ppid, ticks, _nice, threads, start, rss) = crate::sys::proc::parse_stat(&stat)?;
+            let kernel = crate::sys::proc::is_kernel_thread(&stat);
             let status = crate::sys::proc::text(format!("/proc/{pid}/status")).unwrap_or_default();
             let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0);
             let cmd = crate::sys::proc::command_line(pid);
@@ -74,7 +79,7 @@ pub fn sample_opts(pids: &BTreeSet<i32>, fds: bool) -> Vec<Sample> {
                 (n, socks)
             }) };
             let comm = sanitize(&comm);
-            Some(Sample { pid, ppid, cmd: if cmd.is_empty() { format!("[{comm}]") } else { cmd }, comm, uid, state, threads, rss: rss * page, ticks, start, io, fds })
+            Some(Sample { pid, ppid, cmd: if cmd.is_empty() { format!("[{comm}]") } else { cmd }, comm, uid, state, threads, rss: rss * page, ticks, start, kernel, io, fds })
         })
         .collect()
 }

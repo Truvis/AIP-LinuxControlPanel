@@ -568,7 +568,7 @@ mod tests {
     /// Children depth first, each under its parent.
     #[test]
     fn tree_order() {
-        let p = |pid, ppid| Sample { pid, ppid, comm: format!("p{pid}"), cmd: String::new(), uid: 0, state: 'S', threads: 1, rss: 0, ticks: 0, start: 0, io: None, fds: None };
+        let p = |pid, ppid| Sample { pid, ppid, comm: format!("p{pid}"), cmd: String::new(), uid: 0, state: 'S', threads: 1, rss: 0, ticks: 0, start: 0, kernel: false, io: None, fds: None };
         let all = [p(1, 0), p(10, 1), p(11, 10), p(12, 1), p(13, 11)];
         let mut by_parent: HashMap<i32, Vec<&Sample>> = HashMap::new();
         for x in &all {

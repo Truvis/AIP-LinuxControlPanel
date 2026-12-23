@@ -4436,7 +4436,7 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
             match nd::path(&host, iface.as_deref(), 10) {
                 Ok((tool, hops)) => {
                     let worst = hops.iter().filter_map(|h| h.loss).fold(0.0, f64::max);
-                    let _ = nd::record(&nd::Entry { when: util::now_epoch(), kind: "path".into(), iface: iface.clone().unwrap_or_default(), summary: format!("{} hops to {host} ({tool}), worst loss {worst:.0}%", hops.len()), ..Default::default() });
+                    let _ = nd::record(&nd::Entry { when: util::now_epoch(), kind: "path".into(), iface: iface.clone().filter(|_| tool != nd::TRACEPATH).unwrap_or_default(), summary: format!("{} hops to {host} ({tool}), worst loss {worst:.0}%", hops.len()), ..Default::default() });
                     if o.json {
                         json(&serde_json::json!({"tool": tool, "hops": hops}));
                     } else {
