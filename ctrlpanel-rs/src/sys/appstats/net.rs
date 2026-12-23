@@ -337,12 +337,14 @@ pub fn fastcgi(target: &str, params: &[(&str, &str)]) -> Result<String, String> 
     req.extend(fcgi_record(5, &[])); // an empty STDIN
     let mut c = Peer::connect(target)?;
     c.send(&req)?;
+    // a record's header is eight bytes: read one by one, a reply in small records took seconds
+    let mut c = BufReader::with_capacity(65536, c);
     let mut out = Vec::new();
     let mut err = Vec::new();
     loop {
         let mut h = [0u8; 8];
         if let Err(e) = c.read_exact(&mut h) {
-            if c.left == 0 {
+            if c.get_ref().left == 0 {
                 return Err(format!("{target}: reply too large"));
             }
             if e.kind() == std::io::ErrorKind::TimedOut && out.is_empty() {
