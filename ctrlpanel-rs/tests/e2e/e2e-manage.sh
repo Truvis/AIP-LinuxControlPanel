@@ -50,7 +50,7 @@ back() { "$CP" rollback latest --yes >/dev/null 2>&1; }
 keep() { printf 'keep\n' | "$CP" "$@" --yes; }
 
 # leftovers of an earlier run
-userdel -r cptest >/dev/null 2>&1; groupdel cptgroup >/dev/null 2>&1
+for u in cptest cpann cpbob; do userdel -r $u >/dev/null 2>&1; done; groupdel cptgroup >/dev/null 2>&1
 umount /mnt/cptmp 2>/dev/null; sed -i '\#/mnt/cptmp#d; \#/mnt/cpbad#d' /etc/fstab; rmdir /mnt/cptmp /mnt/cpbad 2>/dev/null
 for r in "allow 8443/tcp" "deny from 192.0.2.0/24 to any port 2222 proto tcp"; do ufw delete $r >/dev/null 2>&1; done
 installed bc && uninstall bc
@@ -92,6 +92,30 @@ check "and the rollback of group add removes it" sh -c '! getent group cptgroup'
 back
 check "rolling back user add removes the account and its home" sh -c '! id cptest && [ ! -d /home/cptest ]'
 check "/etc/shadow is as it was before the test" same /etc/shadow /tmp/shadow.before
+# an older change rolled back after newer ones: the accounts added and the passwords set since stay
+id_of() { sed -n 's/.*undo with `ctrlpanel rollback \([^`]*\)`.*/\1/p' "$1"; }
+hash_of() { getent shadow "$1" | cut -d: -f2; }
+"$CP" user add cpann --yes >/tmp/m7 2>&1
+"$CP" user add cpbob --yes >/tmp/m8 2>&1
+echo 'cpbob:e2e-Pass-1' | chpasswd
+bob=$(hash_of cpbob)
+check "rolling back the older of two added accounts" "$CP" rollback "$(id_of /tmp/m7)" --yes
+check "  it is gone, and its unused home" sh -c '! id cpann && [ ! -d /home/cpann ]'
+check "  the newer one stays, with its password" sh -c "id cpbob && [ \"\$(getent shadow cpbob | cut -d: -f2)\" = '$bob' ]"
+"$CP" user lock cpbob --yes >/dev/null 2>&1
+check "locking a locked account is refused: rolling that back would unlock it" sh -c "! '$CP' user lock cpbob --yes && getent shadow cpbob | cut -d: -f2 | grep -q '^!'"
+back
+check "  the lock itself rolls back" [ "$(hash_of cpbob)" = "$bob" ]
+"$CP" user del cpbob --yes >/tmp/m9 2>&1
+"$CP" user add cpann --yes >/dev/null 2>&1
+if [ "$(id -u cpann)" = "$(stat -c %u /home/cpbob)" ]; then
+    check "a deleted account whose UID was given away since doesn't come back over it" sh -c "! '$CP' rollback '$(id_of /tmp/m9)' --yes >/tmp/m10 2>&1 && grep -q 'belongs to cpann now' /tmp/m10 && id cpann && ! id cpbob"
+    userdel -r cpann
+fi
+check "a deleted account comes back beside what was added since" sh -c "'$CP' rollback '$(id_of /tmp/m9)' --yes && [ \"\$(getent shadow cpbob | cut -d: -f2)\" = '$bob' ]"
+echo kept > /home/cpbob/letter.txt
+check "rolling back an added account leaves a home with files in it, and says so" sh -c "! '$CP' rollback '$(id_of /tmp/m8)' --yes >/tmp/m11 2>&1; grep -q 'stays: files were made in it since' /tmp/m11 && ! id cpbob && [ -s /home/cpbob/letter.txt ]"
+rm -rf /home/cpbob; userdel -r cpann >/dev/null 2>&1
 
 section "fstab"
 cp /etc/fstab /tmp/fstab.before

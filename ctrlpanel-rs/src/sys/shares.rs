@@ -945,8 +945,13 @@ pub fn smb_remove_plan(ctx: &Ctx, st: &State, name: &str) -> Result<Plan, String
     Ok(plan)
 }
 
-/// Set `user`'s Samba password: smbpasswd runs in the terminal; the password database is saved
-/// first, so a rollback puts it back.
+/// Takes `user` ($1) out of Samba's password database, if it is in it.
+const FORGET_SMB: &str = "pdbedit -L -u \"$1\" >/dev/null 2>&1 || exit 0; exec smbpasswd -x -- \"$1\"";
+
+/// Set `user`'s Samba password: smbpasswd runs in the terminal. Its first one is undone by taking it out of
+/// the password database again; for another, the database is saved first, and a rollback puts it back
+/// while nothing else changed in it since (its records can't be told apart: every Samba password would
+/// go back with this one).
 pub fn smb_password_plan(ctx: &Ctx, st: &State, user: &str) -> Result<Plan, String> {
     let user = user.trim();
     if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
@@ -959,10 +964,12 @@ pub fn smb_password_plan(ctx: &Ctx, st: &State, user: &str) -> Result<Plan, Stri
     if !known {
         return Err(format!("{user} isn't a user here: Samba needs the Unix account first (smbpasswd(8))"));
     }
-    let mut p = Plan::new(format!("Set the Samba password of {user}"), "shares").step(Step::Snapshot { path: PASSDB.into() });
+    let first = st.smb_users.as_ref().is_some_and(|l| !l.iter().any(|u| u == user));
+    let step = if first { Step::run_undo(&["true"], &["sh", "-c", FORGET_SMB, "sh", user]) } else { Step::SnapshotLines { path: PASSDB.into(), name: user.into(), group: false } };
+    let mut p = Plan::new(format!("Set the Samba password of {user}"), "shares").step(step);
     p.then_run = vec!["smbpasswd".into(), "-a".into(), "--".into(), user.into()];
     p.notes.push("smbpasswd runs in this terminal next: type the new password there (ctrlpanel never sees it)".into());
-    p.notes.push("it is separate from the login password; rolling this back puts the Samba passwords back as they were".into());
+    p.notes.push(format!("it is separate from the login password; rolling this back {}", if first { "takes it away again" } else { "puts the old one back, while no other Samba password changed since" }));
     Ok(p)
 }
 
@@ -1270,12 +1277,41 @@ mod tests {
         assert!(runs.iter().any(|r| r == "restorecon -RF -- /srv/team"), "{runs:?}");
         let p = smb_add_plan(&ctx, &State { selinux: true, ..s.clone() }, "dots", "/srv/my.files", false, "", false).unwrap();
         assert!(p.notes.iter().any(|n| n.contains("regex characters")) && !p.steps.iter().any(|x| matches!(x, Step::Run { argv, .. } if argv[0] == "semanage")));
-        // a Samba password: the database saved, smbpasswd in the terminal
+        // a Samba password: the database saved, smbpasswd in the terminal; a first one is taken out again,
+        // and nobody else's is touched
         let p = smb_password_plan(&ctx, &s, "alice").unwrap();
-        assert!(matches!(&p.steps[0], Step::Snapshot { path } if path == PASSDB) && p.then_run == ["smbpasswd", "-a", "--", "alice"]);
+        assert!(matches!(&p.steps[0], Step::SnapshotLines { path, name, group: false } if path == PASSDB && name == "alice") && p.then_run == ["smbpasswd", "-a", "--", "alice"]);
+        let first = smb_password_plan(&ctx, &State { smb_users: Some(vec!["bob".into()]), ..s.clone() }, "alice").unwrap();
+        assert!(matches!(&first.steps[..], [Step::Run { argv, undo: Some(u) }] if argv == &["true"] && u.join(" ") == format!("sh -c {FORGET_SMB} sh alice")), "{:?}", first.steps);
         assert!(smb_password_plan(&ctx, &s, "nobody-here").is_err());
         let _ = std::fs::remove_dir_all(&r.0);
         let _ = std::fs::remove_dir_all(&ra.0);
+    }
+
+    /// Rolling back a changed Samba password: the database as it was, while only this change touched it;
+    /// refused, touching nothing, once somebody else's password changed too.
+    #[test]
+    fn a_samba_password_goes_back_alone_or_not_at_all() {
+        for later in [false, true] {
+            let r = root(&[("/etc/passwd", "alice:x:1000:1000::/home/alice:/bin/sh\n"), (PASSDB, "alice=old bob=1")]);
+            let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+            let p = smb_password_plan(&ctx, &State { smb: true, smb_users: Some(vec!["alice".into(), "bob".into()]), ..Default::default() }, "alice").unwrap();
+            let e = crate::engine::Engine::new(r.clone(), false);
+            let rec = e.apply(&p).unwrap();
+            let put = |t: &str| r.write_atomic(PASSDB, t.as_bytes(), 0o600, None).unwrap();
+            put("alice=new bob=1");
+            e.terminal_done(&rec.id);
+            if later {
+                put("alice=new bob=2");
+                let err = e.rollback(&rec.id).unwrap_err();
+                assert!(err.contains("changed since") && err.contains("nothing was changed"), "{err}");
+                assert_eq!(r.read_string(PASSDB).unwrap(), "alice=new bob=2");
+            } else {
+                e.rollback(&rec.id).unwrap();
+                assert_eq!(r.read_string(PASSDB).unwrap(), "alice=old bob=1");
+            }
+            let _ = std::fs::remove_dir_all(&r.0);
+        }
     }
 
     /// Mounts: NFS with automount and nofail; SMB with a credentials file and the password asked

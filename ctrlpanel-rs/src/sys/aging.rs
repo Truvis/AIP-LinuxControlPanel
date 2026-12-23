@@ -127,10 +127,10 @@ pub fn plan(user: &str, cur: &Aging, new: &Aging, force: bool, today: i64, me: &
     Ok(p)
 }
 
-/// The plan that sets `user`'s password: /etc/shadow saved first (a rollback puts the old
-/// password back exactly), then passwd in the terminal.
+/// The plan that sets `user`'s password: /etc/shadow saved first (a rollback puts `user`'s line
+/// back as it was, and nobody else's), then passwd in the terminal.
 pub fn password_plan(user: &str) -> Plan {
-    let mut p = Plan::new(format!("Set the password of {user}"), "users").step(Step::Snapshot { path: "/etc/shadow".into() });
+    let mut p = Plan::new(format!("Set the password of {user}"), "users").step(Step::SnapshotLines { path: "/etc/shadow".into(), name: user.into(), group: false });
     p.then_run = vec!["passwd".into(), "--".into(), user.into()];
     p.notes.push("passwd runs in this terminal next: type the new password there (ctrlpanel never sees it)".into());
     p.notes.push("rolling this change back later puts the old password back".into());
@@ -177,6 +177,6 @@ mod tests {
         assert!(plan("ann", &cur, &Aging { min: Some(10), max: Some(5), ..cur.clone() }, false, 20500, "root").is_err());
         let pw = password_plan("ann");
         assert_eq!(pw.then_run, ["passwd", "--", "ann"]);
-        assert!(matches!(&pw.steps[0], Step::Snapshot { path } if path == "/etc/shadow"));
+        assert!(matches!(&pw.steps[0], Step::SnapshotLines { path, name, group: false } if path == "/etc/shadow" && name == "ann"));
     }
 }

@@ -997,6 +997,7 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
+                engine.terminal_done(&rec.id);
                 if !ok {
                     eprintln!("{} {} didn't finish; the change itself stays (undo it with `ctrlpanel rollback {}`)", paint("note:", "33"), cmd, rec.id);
                     return ExitCode::from(1);

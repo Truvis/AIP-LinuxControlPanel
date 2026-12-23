@@ -36,14 +36,123 @@ pub fn valid_name(n: &str) -> bool {
     n.len() <= 32 && c.next().is_some_and(|f| f.is_ascii_lowercase() || f == '_') && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '_' || x == '-')
 }
 
-/// Snapshot the account files that exist, so a rollback restores them byte for byte, whatever
-/// the tools wrote (gshadow and subuid included).
-fn snapshot(plan: &mut Plan, ctx: &Ctx) {
+/// Snapshot the account files that exist before a tool changes them for `name` (a group's, with
+/// `group`), so a rollback restores them byte for byte, whatever the tools wrote (gshadow and subuid
+/// included), and only `name`'s lines in those that something else changed since.
+fn snapshot(plan: &mut Plan, ctx: &Ctx, name: &str, group: bool) {
     for f in ACCOUNT_FILES {
         if ctx.exists(f) {
-            plan.steps.push(Step::Snapshot { path: f.into() });
+            plan.steps.push(Step::SnapshotLines { path: f.into(), name: name.into(), group });
         }
     }
+}
+
+/// Whether `path` is an account file, so that one account can be told from the others in it.
+pub fn has_lines(path: &str) -> bool {
+    ACCOUNT_FILES.contains(&path)
+}
+
+/// The name a line of an account file is for: what comes before its first colon.
+fn line_name(l: &[u8]) -> &[u8] {
+    l.split(|b| *b == b':').next().unwrap_or_default()
+}
+
+/// Whether an account file has a line for `name`.
+pub fn has_line(text: &[u8], name: &str) -> bool {
+    text.split(|b| *b == b'\n').any(|l| line_name(l) == name.as_bytes())
+}
+
+/// The names with a line in an account file `now` that had none in the copy `saved`.
+pub fn added_since(saved: &[u8], now: &[u8]) -> Vec<String> {
+    let names = |t: &[u8]| t.split(|b| *b == b'\n').map(line_name).filter(|n| !n.is_empty()).map(|n| crate::util::sanitize(&String::from_utf8_lossy(n))).collect::<BTreeSet<_>>();
+    names(now).difference(&names(saved)).cloned().collect()
+}
+
+/// The account file `path` as it is `now`, with the lines of `name` (a group's, with `group`) as they are
+/// in `saved`: everybody else's stay. For an account, its place in the other groups' member lists comes
+/// back too. `there`: whether the change being undone left a line for it (None when that isn't known).
+///
+/// Err, naming why, where they no longer fit: the name was taken again since, or its line is gone; its
+/// user or group ID, or its subordinate IDs, went to somebody else; or the file has no lines (Samba's
+/// password database). Bytes, not text: a name in a GECOS field needn't be UTF-8, and other accounts'
+/// lines aren't this change's to alter.
+pub fn lines_back(path: &str, name: &str, group: bool, there: Option<bool>, saved: &[u8], now: &[u8]) -> Result<Vec<u8>, String> {
+    if !has_lines(path) {
+        return Err(format!("{path} changed since this change: putting {name} back as it was would undo what others changed in it too"));
+    }
+    let show = |b: &[u8]| crate::util::sanitize(&String::from_utf8_lossy(b));
+    let lines = |t: &'_ [u8]| -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = t.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
+        v.pop_if(|l| l.is_empty());
+        v
+    };
+    let field = |l: &[u8], i: usize| -> Vec<u8> { l.split(|b| *b == b':').nth(i).unwrap_or_default().to_vec() };
+    let (old, mut out) = (lines(saved), lines(now));
+    let is = |l: &Vec<u8>| line_name(l) == name.as_bytes();
+    let own: Vec<Vec<u8>> = old.iter().filter(|l| is(l)).cloned().collect();
+    let have = out.iter().any(is);
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let groups = matches!(file, "group" | "gshadow");
+    // an account's own group is a line too, but its members are others: only one that went comes back
+    let own_group = groups && !group;
+    if have && there == Some(false) {
+        return Err(format!("{path}: {name} exists again, made since this change"));
+    }
+    if !have && there == Some(true) && !own.is_empty() && !own_group {
+        return Err(format!("{path}: {name} is gone, deleted since this change"));
+    }
+    if !have && there != Some(true) {
+        // the IDs it comes back with must still be free
+        for l in &own {
+            let others = || out.iter().filter(|o| !old.contains(o));
+            let clash = match file {
+                "passwd" | "group" => others().find(|o| field(o, 2) == field(l, 2)).map(|o| (format!("the {} ID {}", if file == "passwd" { "user" } else { "group" }, show(&field(l, 2))), o)),
+                "subuid" | "subgid" => {
+                    let range = |l: &[u8]| Some((show(&field(l, 1)).parse::<u64>().ok()?, show(&field(l, 2)).trim().parse::<u64>().ok()?));
+                    let mine = range(l);
+                    others().find(|o| mine.zip(range(o)).is_some_and(|((a, n), (b, m))| a < b.saturating_add(m) && b < a.saturating_add(n))).map(|o| (format!("the range {}", show(l)), o))
+                }
+                _ => None,
+            };
+            if let Some((what, o)) = clash {
+                return Err(format!("{path}: {name} can't come back as it was: {what} belongs to {} now", show(line_name(o))));
+            }
+        }
+    }
+    if !(own_group && have) {
+        // in its place: where its line is, else after the line that came before it
+        let at = out.iter().position(is).unwrap_or_else(|| {
+            let before = old.iter().position(is).unwrap_or(0);
+            old[..before].iter().rev().find_map(|b| out.iter().position(|o| line_name(o) == line_name(b))).map_or(0, |i| i + 1)
+        });
+        out.retain(|l| !is(l));
+        if !(own_group && there == Some(true)) {
+            let at = at.min(out.len());
+            out.splice(at..at, own);
+        }
+    }
+    if own_group {
+        // group: NAME:x:GID:MEMBERS; gshadow: NAME:PASSWORD:ADMINS:MEMBERS
+        for o in &mut out {
+            let Some(was) = old.iter().find(|l| line_name(l) == line_name(o)) else { continue };
+            let mut f: Vec<Vec<u8>> = o.split(|b| *b == b':').map(<[u8]>::to_vec).collect();
+            for i in if file == "group" { 3..4 } else { 2..4 } {
+                let member = |l: &[u8]| l.split(|b| *b == b',').any(|m| m == name.as_bytes());
+                if let Some(now) = f.get_mut(i).filter(|now| member(&field(was, i)) && !member(now)) {
+                    if !now.is_empty() {
+                        now.push(b',');
+                    }
+                    now.extend(name.as_bytes());
+                }
+            }
+            *o = f.join(&b':');
+        }
+    }
+    let mut text = out.join(&b'\n');
+    if !text.is_empty() {
+        text.push(b'\n');
+    }
+    Ok(text)
 }
 
 /// Every group name in /etc/group.
@@ -80,6 +189,10 @@ pub fn groups_of(ctx: &Ctx, user: &str) -> Vec<String> {
         .collect()
 }
 
+/// Undoes useradd ($1: the account): its home directory goes with it only while it is as useradd made it
+/// (or empty). One with files made since stays, and the failure says so.
+const UNDO_USERADD: &str = "h=$(getent passwd \"$1\" | cut -d: -f6); if diff -r /etc/skel \"$h\" >/dev/null 2>&1 || { [ -d \"$h\" ] && [ -z \"$(ls -A \"$h\")\" ]; }; then exec userdel --remove -- \"$1\"; fi; userdel -- \"$1\" || exit; [ ! -d \"$h\" ] || { echo \"$h stays: files were made in it since\" >&2; exit 1; }";
+
 /// Plan useradd for a new account: a home directory, a shell from /etc/shells, a full name,
 /// supplementary groups (plus the admin group with `admin`). No password is set; that is
 /// passwd's job, so ctrlpanel never handles one.
@@ -109,7 +222,10 @@ pub fn add_user(ctx: &Ctx, name: &str, full: &str, shell: &str, groups: &str, ad
         return Err(format!("there is no group {g}"));
     }
     let mut plan = Plan::new(format!("Add the user {name}"), "users");
-    snapshot(&mut plan, ctx);
+    // useradd has an inverse, so each file is put back exactly or left to it
+    for f in ACCOUNT_FILES.iter().filter(|f| ctx.exists(f)) {
+        plan.steps.push(Step::SnapshotExact { path: f.to_string() });
+    }
     let mut argv = owned(&["useradd", "--create-home", "--shell", shell]);
     if !full.is_empty() {
         argv.extend(["--comment".into(), full.to_string()]);
@@ -118,8 +234,8 @@ pub fn add_user(ctx: &Ctx, name: &str, full: &str, shell: &str, groups: &str, ad
         argv.extend(["--groups".into(), gs.join(",")]);
     }
     argv.extend(["--".into(), name.to_string()]);
-    // The undo also removes the home directory useradd created.
-    plan.steps.push(Step::Run { argv, undo: Some(owned(&["userdel", "--remove", "--", name])) });
+    plan.steps.push(Step::Run { argv, undo: Some(owned(&["sh", "-c", UNDO_USERADD, "sh", name])) });
+    plan.notes.push(format!("a rollback removes {name}, and the home directory while it holds only what useradd put there (/etc/skel); with files made since it stays"));
     plan.notes.push(format!("{name} has no password yet: set one with `passwd {name}`, or add an SSH key; until then password logins are refused"));
     if admin {
         let g = admin_group(ctx);
@@ -175,7 +291,7 @@ pub fn delete_user(ctx: &Ctx, name: &str) -> Result<Plan, String> {
         return Err(format!("{name} is running this ctrlpanel through sudo"));
     }
     let mut plan = Plan::new(format!("Delete the user {name}"), "users");
-    snapshot(&mut plan, ctx);
+    snapshot(&mut plan, ctx, name, false);
     plan.steps.push(Step::run(&["userdel", "--", name]));
     plan.notes.push(format!("the home directory {} and the files {name} owns elsewhere stay; a rollback brings the account back with the same UID ({uid})", f[5]));
     Ok(plan)
@@ -252,7 +368,7 @@ pub fn delete_group(ctx: &Ctx, name: &str) -> Result<Plan, String> {
         return Err(format!("{name} is the primary group of {}", u.split(':').next().unwrap_or("")));
     }
     let mut plan = Plan::new(format!("Delete the group {name}"), "users");
-    snapshot(&mut plan, ctx);
+    snapshot(&mut plan, ctx, name, true);
     plan.steps.push(Step::run(&["groupdel", "--", name]));
     Ok(plan)
 }
@@ -1143,9 +1259,10 @@ mod tests {
         assert!(!p.install.contains(&"--") && !p.sim_install.contains(&"--"), "dnf5 refuses -- after install");
     }
 
-    /// A temporary root holding these files, unique to this test and process.
+    /// A temporary root holding these files, unique to this call.
     fn tree(tag: &str, files: &[(&str, &str)]) -> Root {
-        let dir = std::env::temp_dir().join(format!("ctrlpanel-manage-{tag}-{}", std::process::id()));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-manage-{tag}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = Root(dir);
@@ -1197,10 +1314,10 @@ mod tests {
         assert_eq!(admin_group(&ctx), "sudo");
         assert_eq!(groups_of(&ctx, "alice"), ["sudo", "adm"]);
         let p = add_user(&ctx, "carol", "Carol C", "/usr/bin/fish", "adm", true).unwrap();
-        assert!(matches!(&p.steps[0], Step::Snapshot { path } if path == "/etc/passwd"));
+        assert!(matches!(&p.steps[0], Step::SnapshotExact { path } if path == "/etc/passwd"));
         let Some(Step::Run { argv, undo: Some(u) }) = p.steps.last() else { panic!() };
         assert_eq!(argv.join(" "), "useradd --create-home --shell /usr/bin/fish --comment Carol C --groups adm,sudo -- carol");
-        assert_eq!(u.join(" "), "userdel --remove -- carol");
+        assert_eq!(u.join(" "), format!("sh -c {UNDO_USERADD} sh carol"));
         // no sudoers here and no sudo program: the note says so instead of promising sudo
         assert!(p.notes.iter().any(|n| n.contains("sudo isn't installed")), "{:?}", p.notes);
         assert!(add_user(&ctx, "alice", "", "", "", false).is_err() && add_user(&ctx, "dave", "", "/bin/zsh", "", false).is_err() && add_user(&ctx, "dave", "", "", "nope", false).is_err());
@@ -1213,6 +1330,191 @@ mod tests {
         assert!(set_shell(&ctx, "bob", "/bin/bash").is_ok() && set_shell(&ctx, "bob", "/bin/sh").is_err() && set_shell(&ctx, "bob", "/tmp/x").is_err());
         assert!(add_group(&ctx, "ops").is_ok() && add_group(&ctx, "team").is_err());
         assert!(delete_group(&ctx, "team").is_ok() && delete_group(&ctx, "bob").is_err() && delete_group(&ctx, "adm").is_err());
+    }
+
+    /// The account files of [`users`], with a hash for alice and bob.
+    fn with_shadow() -> Root {
+        let root = users().root;
+        for (f, t) in [("/etc/shadow", "root:*:1::::::\nalice:$y$a:20000:0:99999:7:::\nbob:$y$b:20001:0:99999:7:::\n"), ("/etc/gshadow", "root:*::\nsudo:*::alice\nadm:*::alice,bob\nalice:!::\nbob:!::\nteam:!::\n"), ("/etc/subuid", "alice:100000:65536\nbob:165536:65536\n"), ("/etc/subgid", "alice:100000:65536\nbob:165536:65536\n")] {
+            root.write_atomic(f, t.as_bytes(), 0o640, None).unwrap();
+        }
+        root
+    }
+
+    /// Every account file's text, in [`ACCOUNT_FILES`]' order.
+    fn account_files(root: &Root) -> Vec<String> {
+        ACCOUNT_FILES.iter().map(|f| root.read_string(f).unwrap_or_default()).collect()
+    }
+
+    /// `text` with `line` at its end.
+    fn append(root: &Root, file: &str, line: &str) {
+        let t = root.read_string(file).unwrap_or_default();
+        root.write_atomic(file, format!("{t}{line}\n").as_bytes(), 0o644, None).unwrap();
+    }
+
+    /// `plan` with commands that do to the files under `root` what the real tools do to /etc: userdel
+    /// and groupdel take the lines and memberships of `name` away, useradd adds `lines`.
+    fn on_tree(plan: &Plan, root: &Root, name: &str, lines: &[(&str, &str)]) -> Plan {
+        let r = root.0.display();
+        let del = format!("for f in passwd shadow group gshadow subuid subgid; do [ -e {r}/etc/$f ] || continue; sed -i -E -e '/^{name}:/d' -e 's/([:,]){name}(,|$)/\\1\\2/; s/,,/,/; s/:,/:/; s/,$//' {r}/etc/$f; done");
+        let add = lines.iter().map(|(f, l)| format!("echo '{l}' >> {r}{f}")).collect::<Vec<_>>().join("; ");
+        let mut p = plan.clone();
+        for s in &mut p.steps {
+            if let Step::Run { argv, undo } = s {
+                *argv = owned(&["sh", "-c", if argv[0] == "useradd" { &add } else { &del }]);
+                if let Some(u) = undo {
+                    *u = owned(&["sh", "-c", &del]);
+                }
+            }
+        }
+        p
+    }
+
+    /// An account change rolled back with nothing else changed since: every file as it was, to the byte.
+    /// With another account added, another password set or another group joined since, those stay, and the
+    /// change's own account is put back as it was. (All of /etc/passwd and /etc/shadow was put back
+    /// before: rolling back `user add alice` deleted bob, added after her.)
+    #[test]
+    fn rolling_back_one_account_leaves_the_others() {
+        let carol = [("/etc/passwd", "carol:x:1002:1002::/home/carol:/bin/bash"), ("/etc/shadow", "carol:!:20900:0:99999:7:::"), ("/etc/group", "carol:x:1002:"), ("/etc/gshadow", "carol:!::"), ("/etc/subuid", "carol:231072:65536"), ("/etc/subgid", "carol:231072:65536")];
+        let dave = [("/etc/passwd", "dave:x:1003:1003::/home/dave:/bin/bash"), ("/etc/shadow", "dave:$y$d:20900:0:99999:7:::"), ("/etc/group", "dave:x:1003:"), ("/etc/gshadow", "dave:!::"), ("/etc/subuid", "dave:296608:65536"), ("/etc/subgid", "dave:296608:65536")];
+        let add_dave = |root: &Root| dave.iter().for_each(|(f, l)| append(root, f, l));
+        // (the plan, whose account it is, what the files hold once dave came since and it is rolled back)
+        for (what, name) in [("add", "carol"), ("delete", "bob"), ("password", "bob"), ("group", "team")] {
+            for later in [false, true] {
+                let root = with_shadow();
+                let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+                let before = account_files(&root);
+                let e = crate::engine::Engine::new(root.clone(), false);
+                let plan = match what {
+                    "add" => add_user(&ctx, name, "", "", "", false).unwrap(),
+                    "delete" => delete_user(&ctx, name).unwrap(),
+                    "group" => delete_group(&ctx, name).unwrap(),
+                    _ => crate::sys::aging::password_plan(name),
+                };
+                let rec = e.apply(&on_tree(&plan, &root, name, &carol)).unwrap();
+                if what == "password" {
+                    // passwd runs once the change is recorded (Plan::then_run)
+                    let t = root.read_string("/etc/shadow").unwrap().replace("bob:$y$b:20001:", "bob:$y$new:20900:");
+                    root.write_atomic("/etc/shadow", t.as_bytes(), 0o640, None).unwrap();
+                    e.terminal_done(&rec.id);
+                }
+                assert_ne!(account_files(&root), before, "{what}: the stand-in changes something");
+                if later {
+                    add_dave(&root);
+                    let t = root.read_string("/etc/shadow").unwrap().replace("alice:$y$a:20000:", "alice:$y$a2:20901:");
+                    root.write_atomic("/etc/shadow", t.as_bytes(), 0o640, None).unwrap();
+                }
+                e.rollback(&rec.id).unwrap_or_else(|x| panic!("{what}: {x}"));
+                let sorted = |v: &[String]| v.iter().map(|t| { let mut l: Vec<String> = t.lines().map(str::to_string).collect(); l.sort(); l }).collect::<Vec<_>>();
+                if later {
+                    let want: Vec<String> = before.iter().zip(ACCOUNT_FILES).map(|(t, f)| format!("{}{}\n", t.replace("alice:$y$a:20000:", "alice:$y$a2:20901:"), dave.iter().find(|(d, _)| *d == f).unwrap().1)).collect();
+                    assert_eq!(sorted(&account_files(&root)), sorted(&want), "{what}: dave and alice's new password stay");
+                } else {
+                    assert_eq!(account_files(&root), before, "{what}: nothing else changed, so exactly as before");
+                }
+                let _ = std::fs::remove_dir_all(&root.0);
+            }
+        }
+    }
+
+    /// What can't be put back is refused before anything is touched, saying why: the name taken again,
+    /// the user ID or the subordinate IDs given to somebody else, the account deleted since.
+    #[test]
+    fn an_account_that_no_longer_fits_is_refused() {
+        for (what, since, says) in [
+            ("delete", vec![("/etc/passwd", "bob:x:1005:1005::/home/bob:/bin/bash")], "bob exists again"),
+            ("delete", vec![("/etc/passwd", "dave:x:1001:1001::/home/dave:/bin/bash")], "the user ID 1001 belongs to dave now"),
+            ("delete", vec![("/etc/group", "ops:x:1001:")], "the group ID 1001 belongs to ops now"),
+            ("delete", vec![("/etc/subuid", "dave:165536:65536")], "dave now"),
+            ("password", vec![], "bob is gone"),
+        ] {
+            let root = with_shadow();
+            let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+            let e = crate::engine::Engine::new(root.clone(), false);
+            let plan = if what == "delete" { delete_user(&ctx, "bob").unwrap() } else { crate::sys::aging::password_plan("bob") };
+            let rec = e.apply(&on_tree(&plan, &root, "bob", &[])).unwrap();
+            for (f, l) in &since {
+                append(&root, f, l);
+            }
+            if what == "password" {
+                root.write_atomic("/etc/shadow", b"root:*:1::::::\nalice:$y$a:20000:0:99999:7:::\n", 0o640, None).unwrap();
+            }
+            let now = account_files(&root);
+            let err = e.rollback(&rec.id).unwrap_err();
+            assert!(err.contains(says) && err.contains("nothing was changed"), "{what}: {err}");
+            assert_eq!(account_files(&root), now, "{what}: untouched");
+            assert!(e.history()[0].undoable(), "{what}: it can be tried again");
+            let _ = std::fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// A change recorded by 0.6.1 or older saved the account files whole: rolled back as it was then while
+    /// nobody was added since, and refused, naming who would be lost, once somebody was.
+    #[test]
+    fn an_older_versions_account_change_deletes_nobody() {
+        for later in [false, true] {
+            let root = with_shadow();
+            let before = account_files(&root);
+            let e = crate::engine::Engine::new(root.clone(), false);
+            // `user add carol` as 0.6.1 planned it
+            let mut old = Plan::new("Add the user carol", "users");
+            old.steps.extend(ACCOUNT_FILES.iter().map(|f| Step::Snapshot { path: f.to_string() }));
+            old.steps.push(Step::run_undo(&["useradd", "--", "carol"], &["userdel", "--remove", "--", "carol"]));
+            let mut old = on_tree(&old, &root, "carol", &[("/etc/passwd", "carol:x:1002:1002::/home/carol:/bin/bash")]);
+            if let Some(Step::Run { undo: Some(u), .. }) = old.steps.last_mut() {
+                u.extend(owned(&["sh", "carol"]));
+            }
+            let rec = e.apply(&old).unwrap();
+            if later {
+                append(&root, "/etc/passwd", "dave:x:1003:1003::/home/dave:/bin/bash");
+                let now = account_files(&root);
+                let err = e.rollback(&rec.id).unwrap_err();
+                assert!(err.contains("dave added since") && !err.contains("carol added") && err.contains("nothing was changed"), "{err}");
+                assert_eq!(account_files(&root), now);
+            } else {
+                e.rollback(&rec.id).unwrap();
+                assert_eq!(account_files(&root), before);
+            }
+            let _ = std::fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// Rolling back `user add` deletes the home directory only while it is as useradd made it (what
+    /// /etc/skel holds); with anything in it since it stays, and the rollback says so. The preview says it
+    /// beforehand.
+    #[test]
+    fn rolling_back_an_added_user_keeps_files_made_since() {
+        let ctx = users();
+        let p = add_user(&ctx, "carol", "", "", "", false).unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("home directory") && n.contains("rollback") && n.contains("stays")), "{:?}", p.notes);
+        let Some(Step::Run { undo: Some(undo), .. }) = p.steps.last() else { panic!() };
+        // a userdel that says how it was run, and a getent that knows carol's home
+        let root = tree("undo-home", &[]);
+        let (bin, home) = (root.p("/bin"), root.p("/home/carol"));
+        std::fs::create_dir_all(&bin).unwrap();
+        for (n, t) in [("userdel", format!("#!/bin/sh\necho \"$*\" > {}\n", root.p("/ran").display())), ("getent", format!("#!/bin/sh\necho \"carol:x:1002:1002::{}:/bin/bash\"\n", home.display()))] {
+            std::fs::write(bin.join(n), t).unwrap();
+            std::fs::set_permissions(bin.join(n), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let undo_it = || {
+            let mut argv = vec!["env".to_string(), format!("PATH={}:/usr/sbin:/usr/bin:/sbin:/bin", bin.display())];
+            argv.extend(undo.iter().cloned());
+            let o = crate::util::run_owned(&argv);
+            (std::fs::read_to_string(root.p("/ran")).unwrap(), o)
+        };
+        // as useradd makes it: a copy of /etc/skel, empty where there is none
+        std::fs::create_dir_all(&home).unwrap();
+        let _ = std::process::Command::new("cp").arg("-aT").arg("/etc/skel").arg(&home).status();
+        let (ran, o) = undo_it();
+        assert!(ran == "--remove -- carol\n" && o.ok(), "as made: {ran} {o:?}");
+        std::fs::write(home.join("thesis.txt"), "years of work").unwrap();
+        let (ran, o) = undo_it();
+        assert_eq!(ran, "-- carol\n", "the account goes, its files don't");
+        assert!(!o.ok() && o.reason().contains("stays"), "and it is said: {o:?}");
+        for r in [&ctx.root, &root] {
+            let _ = std::fs::remove_dir_all(&r.0);
+        }
     }
 
     /// fstab parsing (\040, swap counted as mounted), an add with mkdir, check, reload and mount,

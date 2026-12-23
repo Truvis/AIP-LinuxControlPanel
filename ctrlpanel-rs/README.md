@@ -1042,8 +1042,12 @@ deletes them (`userdel`, the home directory stays), and sets their groups (`gpas
 shell (`usermod`); Groups adds and deletes groups. Before a tool rewrites the account files,
 ctrlpanel saves `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid` and
 `/etc/subgid`, so a rollback puts them back byte for byte (a deleted account comes back with its
-UID and password hash). Root, system accounts and the user running sudo can't be deleted; a new
-account has no password until `passwd` sets one.
+UID and password hash). Rolled back after something else changed in them (another account added,
+another password set), it puts back that account's own lines and leaves the rest, or refuses,
+saying why, when they no longer fit: its name or its UID is somebody else's by then. Rolling
+back a new account removes its home directory only while nothing was added to it. Root, system
+accounts and the user running sudo can't be deleted; a new account has no password until
+`passwd` sets one.
 
 Storage › fstab lists `/etc/fstab` with what is mounted. A new entry makes its mount point,
 and `findmnt --verify` checks the file: it may not report more errors than before, so a UUID

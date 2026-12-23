@@ -301,7 +301,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `shares nfs remove PATH [CLIENT]` | Stop exporting PATH (to CLIENT), the panel's exports only | `--yes`, `--dry-run` | yes |
 | `shares smb add NAME PATH [rw\|ro] [USERS\|guest]` | Share PATH as NAME with Samba (a marked block in smb.conf, checked by `testparm -s`, then `smbcontrol all reload-config`) | `--yes`, `--dry-run` | yes |
 | `shares smb remove NAME` | Stop sharing NAME, the panel's shares only | `--yes`, `--dry-run` | yes |
-| `shares smb password USER` | Set USER's Samba password (`smbpasswd -a` asks for it; the password database is saved first for a rollback) | `--yes`, `--dry-run` | yes |
+| `shares smb password USER` | Set USER's Samba password (`smbpasswd -a` asks for it; a rollback takes a first one away again, or puts the old one back while no other Samba password changed since) | `--yes`, `--dry-run` | yes |
 | `shares mount nfs HOST:/PATH DIR` | Mount an NFS export at DIR (fstab with _netdev, nofail, x-systemd.automount; mounted now) | `--yes`, `--dry-run` | yes |
 | `shares mount smb //HOST/SHARE DIR [USER\|guest] [OWNER]` | Mount an SMB share at DIR; the password is asked for and kept in /etc/ctrlpanel/cifs/HOST-SHARE (0600), not in fstab; OWNER owns the files here | `--yes`, `--dry-run` | yes |
 | `shares unmount DIR` | Unmount a share and forget it (its fstab line and the panel's credentials file) | `--yes`, `--dry-run` | yes |

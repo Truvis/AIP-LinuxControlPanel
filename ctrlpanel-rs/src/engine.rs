@@ -69,6 +69,19 @@ pub enum Step {
         /// The file's absolute path.
         path: String,
     },
+    /// Save a file with a line for each account or group (/etc/passwd, /etc/shadow, /etc/group...),
+    /// which a later step's tool rewrites for one of them. A rollback puts the saved copy back while the
+    /// file is as the change left it; changed since (another account added, another password set), it puts
+    /// back only that one's lines ([`crate::sys::manage::lines_back`]), and does nothing at all when they
+    /// no longer fit: the name or its ID is somebody else's now.
+    SnapshotLines {
+        /// The file's absolute path.
+        path: String,
+        /// The account, or with `group` the group.
+        name: String,
+        /// `name` is a group's.
+        group: bool,
+    },
     /// Delete a file for good (clean-up). Not reversible.
     Delete {
         /// The file's absolute path.
@@ -214,7 +227,7 @@ impl Step {
         match self {
             Step::Write { path, .. } => format!("write {path}"),
             Step::Remove { path } | Step::Delete { path } => format!("remove {path}"),
-            Step::Snapshot { path } | Step::SnapshotExact { path } => format!("save {path}"),
+            Step::Snapshot { path } | Step::SnapshotExact { path } | Step::SnapshotLines { path, .. } => format!("save {path}"),
             Step::Chmod { path, mode } => format!("chmod {mode:04o} {path}"),
             Step::Chown { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
             Step::Sysctl { key, value } => format!("sysctl {key}={value}"),
@@ -374,6 +387,25 @@ pub enum Undo {
         /// fingerprint: a hash, or "absent"), and a rollback restores only over exactly that.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exact: bool,
+    },
+    /// Put one account's (or group's) lines of a file back: `Step::SnapshotLines`.
+    Lines {
+        /// The file's absolute path.
+        path: String,
+        /// The account, or with `group` the group.
+        name: String,
+        /// `name` is a group's.
+        group: bool,
+        /// The saved copy in the change directory.
+        backup: String,
+        /// The file's permission bits, owner and group before the step.
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        /// The file's fingerprint once the change was complete; empty until then.
+        sha256_after: String,
+        /// Whether `name` had a line of its own in the file then.
+        there: Option<bool>,
     },
     /// Restore a file's permission bits.
     Mode {
@@ -670,7 +702,7 @@ impl Engine {
     pub fn snapshot(&self, plan: &mut Plan) {
         plan.base.clear();
         for s in &plan.steps {
-            if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } | Step::SnapshotExact { path } = s
+            if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } | Step::SnapshotExact { path } | Step::SnapshotLines { path, .. } = s
                 && !plan.base.iter().any(|(p, _)| p == path)
             {
                 let now = if matches!(s, Step::Delete { .. }) { self.identity(path) } else { self.fingerprint(path) };
@@ -728,6 +760,10 @@ impl Engine {
                 Step::Remove { path } => out.push(pl(Pk::Del, format!("remove {path} (a backup is kept)"))),
                 Step::Snapshot { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now)"))),
                 Step::SnapshotExact { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now, unless it changes again first)"))),
+                Step::SnapshotLines { path, name, .. } => {
+                    let changed = if crate::sys::manage::has_lines(path) { format!("or only {name}'s lines if it changes again first") } else { "unless it changes again first".into() };
+                    out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now, {changed})")));
+                }
                 Step::Delete { path } => out.push(pl(Pk::Del, format!("delete {path} (not reversible)"))),
                 Step::Chmod { path, mode } => {
                     let now = self.root.stat(path).map(|m| format!("{:04o}", m.mode)).unwrap_or_else(|| "missing".into());
@@ -887,12 +923,7 @@ impl Engine {
             self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "error": e}));
             return Err(format!("{e}{rb}"));
         }
-        // What the commands left in the files saved for an exact rollback: it restores only over this.
-        for u in &mut rec.undo {
-            if let Undo::File { path, exact: true, sha256_after, .. } = u {
-                *sha256_after = self.fingerprint(path);
-            }
-        }
+        self.note_what_is_left(&mut rec.undo);
         // Complete: the final manifest names no step in progress and no process.
         rec.warnings = WARNINGS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         rec.interrupted = None;
@@ -901,6 +932,31 @@ impl Engine {
         save(&rec).map_err(|e| format!("the change was applied, but {e}"))?;
         self.log(&serde_json::json!({"event": "applied", "id": rec.id, "title": rec.title, "source": rec.source, "actor": rec.actor, "reversible": rec.reversible}));
         Ok(rec)
+    }
+
+    /// Record what the change left in the files saved for an exact rollback, or for one account's lines:
+    /// a rollback puts the saved copy back only over this.
+    fn note_what_is_left(&self, undo: &mut [Undo]) {
+        for u in undo {
+            match u {
+                Undo::File { path, exact: true, sha256_after, .. } => *sha256_after = self.fingerprint(path),
+                Undo::Lines { path, name, sha256_after, there, .. } => {
+                    *sha256_after = self.fingerprint(path);
+                    *there = Some(self.root.read(path).is_ok_and(|t| crate::sys::manage::has_line(&t, name)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The change's command in the terminal (passwd: [`Plan::then_run`]) has ended: what the change left
+    /// is what it wrote too, so it is noted again.
+    pub fn terminal_done(&self, id: &str) {
+        let manifest = self.changes_dir().join(id).join("manifest.json");
+        let Ok(_lock) = self.lock() else { return };
+        let Some(mut rec) = fs::read(&manifest).ok().and_then(|b| serde_json::from_slice::<Record>(&b).ok()) else { return };
+        self.note_what_is_left(&mut rec.undo);
+        let _ = serde_json::to_vec_pretty(&rec).map(|json| write_private(&manifest, &json));
     }
 
     /// An exclusive lock on /var/lib/ctrlpanel/lock for the length of an apply or rollback, so
@@ -983,6 +1039,13 @@ impl Engine {
                 }
                 (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true }),
             },
+            Step::SnapshotLines { path, name, group } => {
+                if let Some(meta) = self.root.stat(path) {
+                    let backup = format!("{i}.orig");
+                    write_private(&dir.join(&backup), &self.root.read(path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::Lines { path: path.clone(), name: name.clone(), group: *group, backup, mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), there: None });
+                }
+            }
             Step::Remove { path } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
                 let name = format!("{i}.orig");
@@ -1193,6 +1256,10 @@ impl Engine {
             // A file that existed but has no backup: the engine never records that, so the manifest
             // was damaged or edited.
             Undo::File { path, .. } => Err(format!("{path}: no backup recorded")),
+            Undo::Lines { path, mode, uid, gid, .. } => {
+                let data = self.lines_back(u, dir)?;
+                self.root.write_atomic(path, &data, *mode, Some((*uid, *gid))).map_err(|e| format!("{path}: {e}"))
+            }
             Undo::Mode { path, mode } => self.root.chmod(path, *mode).map_err(|e| format!("{path}: {e}")),
             Undo::Owner { path, uid, gid } => self.root.chown(path, *uid, *gid).map_err(|e| format!("{path}: {e}")),
             Undo::Sysctl { key, value } => {
@@ -1250,6 +1317,20 @@ impl Engine {
         }
     }
 
+    /// What an [`Undo::Lines`] writes: the saved copy while the file is as the change left it (or the
+    /// change failed and is undone at once, before its fingerprint was taken), else the file as it is now
+    /// with that account's or group's lines as they were. Err when those no longer fit, or for any other
+    /// undo.
+    fn lines_back(&self, u: &Undo, dir: &Path) -> Result<Vec<u8>, String> {
+        let Undo::Lines { path, name, group, backup, sha256_after, there, .. } = u else { return Err("not an account file".into()) };
+        let saved = fs::read(dir.join(backup)).map_err(|e| format!("{path}: backup unreadable: {e}"))?;
+        if sha256_after.is_empty() || self.fingerprint(path) == *sha256_after {
+            return Ok(saved);
+        }
+        let now = self.root.read(path).map_err(|e| format!("{path}: {e}"))?;
+        crate::sys::manage::lines_back(path, name, *group, *there, &saved, &now)
+    }
+
     // ------------------------------------------------------------------ rollback / history
 
     /// Roll back a recorded change, or "latest" (the newest one that can be): restore every
@@ -1283,6 +1364,30 @@ impl Engine {
         }
         if !rec.undoable() {
             return Err(format!("{id} can't be rolled back: every step was one-way (package changes, deletions, signals)"));
+        }
+        // An account's lines go back whole or not at all: refused before anything is undone.
+        for u in &mut rec.undo {
+            // cut off before the change was complete: what it left isn't known
+            if let Undo::Lines { sha256_after, .. } = u
+                && sha256_after.is_empty()
+            {
+                *sha256_after = "unknown".into();
+            }
+        }
+        let own: Vec<&String> = rec.undo.iter().filter_map(|u| if let Undo::Run { argv } = u { argv.last() } else { None }).collect();
+        for u in &rec.undo {
+            match u {
+                Undo::Lines { .. } => drop(self.lines_back(u, &dir).map_err(|e| format!("{e}; nothing was changed"))?),
+                // saved whole (by 0.6.1 and older for each account change): who came since would go
+                Undo::File { path, backup: Some(b), exact: false, sha256_after, .. } if sha256_after.is_empty() && crate::sys::manage::has_lines(path) => {
+                    let (saved, now) = (fs::read(dir.join(b)).unwrap_or_default(), self.root.read(path).unwrap_or_default());
+                    let since: Vec<String> = crate::sys::manage::added_since(&saved, &now).into_iter().filter(|n| !own.contains(&n)).collect();
+                    if !since.is_empty() {
+                        return Err(format!("{path}: {} added since this change would be gone from it: undo it by hand ({} holds the file as it was); nothing was changed", since.join(", "), dir.join(b).display()));
+                    }
+                }
+                _ => {}
+            }
         }
         if self.dry_run {
             return Ok(rec);
