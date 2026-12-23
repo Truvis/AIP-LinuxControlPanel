@@ -21,13 +21,24 @@ use crate::sys::packages;
 
 // ------------------------------------------------------------------------------- helpers
 
+/// One setting of such a file: `key = value`, `key value` or a bare flag, a comment after it left
+/// out. pam_faillock and libpwquality read their files so (faillock_config.c, settings.c in
+/// <https://github.com/libpwquality/libpwquality>): the first space or = ends the key.
+fn conf_line(l: &str) -> Option<(&str, &str)> {
+    let l = l.split('#').next().unwrap_or("").trim();
+    let (k, v) = l.split_once(|c: char| c.is_whitespace() || c == '=').unwrap_or((l, ""));
+    let v = v.trim_start();
+    // the = of "key = value" is still in front, that of "key=value" isn't
+    let v = if l[k.len()..].starts_with('=') { v } else { v.strip_prefix('=').unwrap_or(v) };
+    (!k.is_empty()).then_some((k, v.trim()))
+}
+
 /// `key = value` settings of a file in the style of faillock.conf, pwquality.conf and
-/// auditd.conf: comments (#) and blank lines skipped, keys lowercased. A line with no `=` is a
+/// auditd.conf: comments (#) and blank lines skipped, keys lowercased. A line with only a key is a
 /// flag (`enforce_for_root`) and gets an empty value. Later lines win.
 pub fn conf_values(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let (k, v) = l.split_once('=').map_or((l, ""), |(k, v)| (k.trim(), v.trim()));
+    for (k, v) in text.lines().filter_map(conf_line) {
         let k = k.to_ascii_lowercase();
         out.retain(|(ek, _)| *ek != k);
         out.push((k, v.to_string()));
@@ -49,11 +60,7 @@ pub fn set_conf_keys(text: &str, sets: &[(&str, &str)], sep: &str) -> String {
     let mut out: Vec<String> = text
         .lines()
         .filter_map(|l| {
-            let t = l.trim();
-            if t.starts_with('#') || t.is_empty() {
-                return Some(l.to_string());
-            }
-            let key = t.split_once('=').map_or(t, |(k, _)| k).trim();
+            let Some((key, _)) = conf_line(l) else { return Some(l.to_string()) };
             match sets.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
                 Some(i) if !done[i] => {
                     done[i] = true;
@@ -270,16 +277,21 @@ pub fn faillock_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String> {
 
 // ------------------------------------------------------------------------------- password quality
 
-/// pwquality.conf(5): the main file, then the drop-ins in pwquality.conf.d.
+/// pwquality.conf(5): the main file, read after the drop-ins in pwquality.conf.d.
 const PWQUALITY_CONF: &str = "/etc/security/pwquality.conf";
 
-/// The effective pwquality settings: the main file, the drop-ins (in name order, later wins),
-/// then the module line's own arguments.
+/// The effective pwquality settings, later ones winning: the drop-ins in name order (one in /etc
+/// hides the vendor's of the same name), pwquality.conf after them (pwquality.conf(5): the
+/// library "first reads all *.conf files" of the directory), then the module line's own arguments.
 fn pwquality_values(ctx: &Ctx, line: Option<&PamLine>) -> Vec<(String, String)> {
-    let mut text = ctx.file(PWQUALITY_CONF).unwrap_or_default();
-    for n in ctx.list("/etc/security/pwquality.conf.d").into_iter().filter(|n| n.ends_with(".conf")) {
+    let mut drop = std::collections::BTreeMap::new();
+    for d in ["/usr/lib/security/pwquality.conf.d", "/etc/security/pwquality.conf.d"] {
+        drop.extend(ctx.list(d).into_iter().filter(|n| n.ends_with(".conf")).map(|n| (n.clone(), format!("{d}/{n}"))));
+    }
+    let mut text = String::new();
+    for f in drop.values().map(String::as_str).chain([PWQUALITY_CONF]) {
+        text.push_str(&ctx.file(f).unwrap_or_default());
         text.push('\n');
-        text.push_str(&ctx.file(&format!("/etc/security/pwquality.conf.d/{n}")).unwrap_or_default());
     }
     if let Some(l) = line {
         for a in &l.args {
@@ -350,7 +362,7 @@ pub fn pwquality_detect(ctx: &Ctx, _: &Check) -> Finding {
 }
 
 /// Write the quality settings into pwquality.conf (read by every libpwquality version, unlike
-/// the .d directory), and install the module on Debian, where it is a separate package.
+/// the .d directory, and after it, so they win), and install the module on Debian, where it is a separate package.
 pub fn pwquality_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     let mut plan = Plan::default();
     let in_stack = stack(ctx, "password").iter().any(|(_, l)| l.module == "pam_pwquality.so");
@@ -368,7 +380,6 @@ pub fn pwquality_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> 
     let text = ctx.file(PWQUALITY_CONF).unwrap_or_default();
     let sets = [("minlen", "14"), ("difok", "2"), ("maxrepeat", "3"), ("dictcheck", "1"), ("enforce_for_root", "")];
     plan.steps.push(Step::Write { path: PWQUALITY_CONF.into(), content: set_conf_keys(&text, &sets, " = "), mode: 0o644 });
-    plan.notes.push("drop-ins in /etc/security/pwquality.conf.d are read after this file and can still override it".into());
     plan.notes.push("remembering 24 passwords (pam_pwhistory) and removing nullok are left to you: they edit the distribution's generated PAM files".into());
     Ok(plan)
 }
@@ -709,11 +720,24 @@ pub fn cron_allow_detect(ctx: &Ctx, _: &Check) -> Finding {
     let mut problems = Vec::new();
     if cron {
         problems.extend(allow_file_problems(ctx, "/etc/cron.allow", &["root", "crontab"]));
+        let gid = cron_allow_gid(ctx);
+        if gid != 0 && ctx.root.stat("/etc/cron.allow").is_some_and(|m| m.gid != gid && m.mode & 0o004 == 0) {
+            problems.push("/etc/cron.allow isn't readable by the group crontab, so crontab refuses the people it lists too".into());
+        }
     }
     if at_present(ctx) {
         problems.extend(allow_file_problems(ctx, "/etc/at.allow", &["root", "daemon"]));
     }
     verdict(problems, "cron and at are limited to the users in their allow files", "access-list problems")
+}
+
+/// The group that must read cron.allow: Debian's crontab isn't root's but runs with the group
+/// crontab (dpkg-statoverride in its cron.postinst), and refuses everyone when it can't read the
+/// file (allowed() in <https://sources.debian.org/src/cron/latest/misc.c/>); CIS Ubuntu 24.04
+/// 2.4.1.8 asks for root:crontab there. Elsewhere crontab is set-user-ID root: group root.
+fn cron_allow_gid(ctx: &Ctx) -> u32 {
+    let setgid = ctx.root.stat("/usr/bin/crontab").is_some_and(|m| m.mode & 0o6000 == 0o2000);
+    if setgid { crate::fsys::lookup_id(&ctx.root, "/etc/group", "crontab").unwrap_or(0) } else { 0 }
 }
 
 /// Create the missing allow files with root plus everyone who owns a crontab now (so no job
@@ -730,13 +754,17 @@ pub fn cron_allow_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String>
     for (path, users) in files {
         let Some(m) = ctx.root.stat(path) else {
             plan.steps.push(Step::Write { path: path.into(), content: format!("{}\n", users.join("\n")), mode: 0o640 });
+            if path == "/etc/cron.allow" && cron_allow_gid(ctx) != 0 {
+                plan.steps.push(Step::Chown { path: path.into(), uid: 0, gid: cron_allow_gid(ctx) });
+            }
             continue;
         };
         if m.mode & !0o640 != 0 {
             plan.steps.push(Step::Chmod { path: path.into(), mode: m.mode & 0o640 });
         }
-        if m.uid != 0 || !["root", "crontab", "daemon"].contains(&group_name(ctx, m.gid).as_str()) {
-            plan.steps.push(Step::Chown { path: path.into(), uid: 0, gid: 0 });
+        let gid = if path == "/etc/cron.allow" { cron_allow_gid(ctx) } else { 0 };
+        if m.uid != 0 || !["root", "crontab", "daemon"].contains(&group_name(ctx, m.gid).as_str()) || (gid != 0 && m.gid != gid && m.mode & 0o004 == 0) {
+            plan.steps.push(Step::Chown { path: path.into(), uid: 0, gid });
         }
     }
     if plan.steps.is_empty() {
@@ -1261,6 +1289,19 @@ mod tests {
         let v = conf_values(&out);
         assert_eq!(get(&v, "deny"), Some("3"));
         assert_eq!(get(&v, "even_deny_root"), Some(""));
+    }
+
+    /// Settings as the PAM modules read them: a comment after the value, no spaces around the =,
+    /// a space instead of it; a rewritten line replaces each of these.
+    #[test]
+    fn conf_line_forms() {
+        for l in ["deny = 50", "deny=50", "deny 50", "  deny\t=\t50  # five tries", "deny = 50#x", "Deny =50"] {
+            assert_eq!(get(&conf_values(l), "deny"), Some("50"), "{l}");
+            assert_eq!(set_conf_keys(l, &[("deny", "3")], " = "), "deny = 3\n", "{l}");
+        }
+        assert_eq!(get(&conf_values("even_deny_root # yes"), "even_deny_root"), Some(""));
+        assert_eq!(get(&conf_values("badwords = a b = c"), "badwords"), Some("a b = c"));
+        assert!(conf_values("# deny = 3\n\n  #x\n").is_empty());
     }
 
     /// Options go into the matching fstab line only; a missing line is None.

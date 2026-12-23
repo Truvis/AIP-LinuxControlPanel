@@ -923,7 +923,8 @@ pub fn privileged_rules_plan(ctx: &Ctx) -> Result<Plan, String> {
         return Err("no setuid, setgid or file-capability programs were found".into());
     }
     let uid_min = ctx.file("/etc/login.defs").and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("UID_MIN").map(|v| v.trim().to_string()))).filter(|v| v.parse::<u32>().is_ok()).unwrap_or_else(|| "1000".into());
-    let mut plan = Plan::new(format!("Record the {} privileged programs being run", programs.len()), "controls").step(Step::Write { path: PRIVILEGED_RULES.into(), content: privileged_rules(&programs, &uid_min), mode: 0o640 });
+    let (content, _) = crate::sys::auditrules::without_loaded(ctx, PRIVILEGED_RULES.rsplit('/').next().unwrap_or(PRIVILEGED_RULES), &privileged_rules(&programs, &uid_min));
+    let mut plan = Plan::new(format!("Record the {} privileged programs being run", programs.len()), "controls").step(Step::Write { path: PRIVILEGED_RULES.into(), content, mode: 0o640 });
     plan.steps.push(Step::run(&["augenrules", "--load"]));
     plan.after.push(owned(&["augenrules", "--load"]));
     plan.notes.push(format!("{}: {}", programs.len(), some_of(&programs, 12)));

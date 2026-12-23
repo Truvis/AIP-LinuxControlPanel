@@ -330,8 +330,14 @@ pub fn audit_rules_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String
     if ctx.cmd(&["auditctl", "-s"]).out.lines().any(|l| l.trim() == "enabled 2") {
         return Err("audit rules are locked until reboot (immutable mode, -e 2): add the rules file and reboot".into());
     }
-    let mut plan = Plan::default().step(Step::Write { path: AUDIT_RULES.into(), content: audit_rules_content(ctx), mode: 0o640 });
+    // a machine with part of the CIS rules in files of its own: those stay where they are, as
+    // the kernel refuses a rule twice and the whole load fails with it
+    let (content, twice) = crate::sys::auditrules::without_loaded(ctx, AUDIT_RULES.rsplit('/').next().unwrap_or(AUDIT_RULES), &audit_rules_content(ctx));
+    let mut plan = Plan::default().step(Step::Write { path: AUDIT_RULES.into(), content, mode: 0o640 });
     plan.after.push(owned(&["augenrules", "--load"]));
+    if twice > 0 {
+        plan.notes.push(format!("{twice} rule{} already loaded by another file in rules.d: commented out here", if twice == 1 { "" } else { "s" }));
+    }
     plan.notes.push("rules on busy paths add audit log volume; the auditd.conf rotation settings decide how much is kept".into());
     Ok(plan)
 }
@@ -794,6 +800,23 @@ pub fn mac_detect(ctx: &Ctx, _: &Check) -> Finding {
     }])
 }
 
+/// Whether a GRUB configuration sets a superuser and a password for it. The RHEL family's
+/// 01_users writes both into every grub.cfg, behind a test for ${GRUB2_PASSWORD}
+/// (<https://github.com/rhboot/grub2/blob/fedora-42/util/grub.d/01_users.in>): that password is
+/// in user.cfg, which grub2-setpassword writes (`user_cfg`), and without it nothing is set.
+fn grub_password_set(cfg: &str, user_cfg: &str) -> bool {
+    let lines = || cfg.lines().map(str::trim).filter(|l| !l.starts_with('#'));
+    let superuser = lines().filter_map(|l| l.strip_prefix("set ")).filter_map(|l| l.trim_start().strip_prefix("superusers=")).any(|v| !v.trim_matches(['"', '\'', ' ']).is_empty());
+    let hash = lines().filter_map(|l| l.strip_prefix("password_pbkdf2 ")).filter_map(|l| l.split_whitespace().nth(1)).any(|h| {
+        if h.contains("GRUB2_PASSWORD") {
+            user_cfg.lines().any(|l| l.trim().strip_prefix("GRUB2_PASSWORD=").is_some_and(|v| v.trim_matches(['"', '\'']).starts_with("grub.pbkdf2.")))
+        } else {
+            h.starts_with("grub.pbkdf2.")
+        }
+    });
+    superuser && hash
+}
+
 /// grub.cfg must define a superuser with a PBKDF2 password; without one, anyone at the console
 /// can edit the boot entry. Guidance only: a password can stop unattended boots.
 pub fn grub_pw_detect(ctx: &Ctx, _: &Check) -> Finding {
@@ -801,11 +824,16 @@ pub fn grub_pw_detect(ctx: &Ctx, _: &Check) -> Finding {
         return Finding::na("no GRUB configuration (another boot loader, or a container)");
     };
     let Some(text) = ctx.file(cfg) else { return Finding::error(format!("can't read {cfg} (needs root)")) };
-    if text.contains("password_pbkdf2") && text.contains("superusers") {
+    // ${prefix} is grub.cfg's own directory, or the EFI system partition's (RHEL 8)
+    let mut dirs = vec![cfg.trim_end_matches("/grub.cfg").to_string()];
+    dirs.extend(ctx.list("/boot/efi/EFI").into_iter().map(|d| format!("/boot/efi/EFI/{d}")));
+    let user_cfg: String = dirs.iter().filter_map(|d| ctx.file(&format!("{d}/user.cfg"))).collect::<Vec<_>>().join("\n");
+    if grub_password_set(&text, &user_cfg) {
         Finding::pass(format!("{cfg} sets a boot loader superuser and password"))
     } else {
         Finding::fail("no boot loader password: anyone at the console can edit the kernel command line (init=/bin/sh)").items(vec![
-            "Create a hash with grub-mkpasswd-pbkdf2 (grub2-mkpasswd-pbkdf2 on RHEL), add `set superusers=\"admin\"` and `password_pbkdf2 admin <hash>` to /etc/grub.d/40_custom, then regenerate grub.cfg (update-grub, grub2-mkconfig, grub-mkconfig).".into(),
+            "RHEL family: grub2-setpassword sets one (in /boot/grub2/user.cfg) for the user root.".into(),
+            "Elsewhere: create a hash with grub-mkpasswd-pbkdf2, add `set superusers=\"admin\"` and `password_pbkdf2 admin <hash>` to /etc/grub.d/40_custom, then regenerate grub.cfg (update-grub, grub-mkconfig).".into(),
             "Add --unrestricted to the default menu entries if unattended boots must keep working.".into(),
         ])
     }
@@ -1070,7 +1098,32 @@ fn apt_periodic(ctx: &Ctx, key: &str) -> Option<String> {
     o.out.lines().find_map(|l| l.strip_prefix(&format!("APT::Periodic::{key} "))).map(|v| v.trim().trim_end_matches(';').trim_matches('"').to_string())
 }
 
-/// Debian: unattended-upgrades installed and APT::Periodic::Unattended-Upgrade not 0. RHEL: an
+/// The timer that runs unattended-upgrades: (LoadState, UnitFileState, ActiveState); None where
+/// systemd can't say (then cron.daily's apt-compat runs it).
+fn apt_upgrade_timer(ctx: &Ctx) -> Option<(String, String, String)> {
+    let o = ctx.cmd(&["systemctl", "show", "--property=LoadState,UnitFileState,ActiveState", APT_TIMER]);
+    let get = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").to_string();
+    let t = (get("LoadState="), get("UnitFileState="), get("ActiveState="));
+    (o.ok() && matches!(t.0.as_str(), "loaded" | "masked")).then_some(t)
+}
+
+/// apt's own timer for it (apt.systemd.daily install).
+const APT_TIMER: &str = "apt-daily-upgrade.timer";
+
+/// Why unattended-upgrades never runs although it is switched on: APT::Periodic::Enable 0 turns
+/// off everything periodic (apt.systemd.daily,
+/// <https://salsa.debian.org/apt-team/apt/-/blob/main/debian/apt.systemd.daily>), and nothing
+/// starts it with its timer masked, or disabled and stopped.
+fn apt_periodic_stopped(ctx: &Ctx) -> Option<String> {
+    if apt_periodic(ctx, "Enable").as_deref() == Some("0") {
+        return Some("APT::Periodic::Enable is 0, which turns off every periodic apt job".into());
+    }
+    let (load, file, active) = apt_upgrade_timer(ctx)?;
+    (load == "masked" || !(is_enabled(&file) || active == "active")).then(|| format!("{APT_TIMER}, which runs it, is {}", if load == "masked" { "masked".to_string() } else { format!("{file} and {active}") }))
+}
+
+/// Debian: unattended-upgrades installed, APT::Periodic::Unattended-Upgrade not 0, and nothing
+/// keeping it from running; a warning when the package lists aren't refreshed. RHEL: an
 /// enabled dnf-automatic timer that installs (dnf-automatic-install.timer, or any of them with
 /// apply_updates = yes). Arch: information only.
 pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
@@ -1080,6 +1133,10 @@ pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
                 return Finding::fail("unattended-upgrades is not installed: security fixes wait for someone to run apt");
             }
             match apt_periodic(ctx, "Unattended-Upgrade") {
+                Some(v) if v != "0" && !v.is_empty() && apt_periodic_stopped(ctx).is_some() => Finding::fail(format!("unattended-upgrades is on but never runs: {}", apt_periodic_stopped(ctx).unwrap_or_default())),
+                Some(v) if v != "0" && !v.is_empty() && apt_periodic(ctx, "Update-Package-Lists").is_none_or(|l| l == "0" || l.is_empty()) => {
+                    Finding::warn("unattended-upgrades runs, but nothing refreshes the package lists (APT::Periodic::Update-Package-Lists is 0 or unset): it sees new updates only after an apt update by hand")
+                }
                 Some(v) if v != "0" && !v.is_empty() => Finding::pass(format!("unattended-upgrades runs (APT::Periodic::Unattended-Upgrade \"{v}\")")),
                 _ => Finding::fail("unattended-upgrades is installed but switched off (APT::Periodic::Unattended-Upgrade is 0 or unset)"),
             }
@@ -1114,8 +1171,16 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
                 plan.steps.push(Step::run_undo(&["apt-get", "-y", "install", "unattended-upgrades"], &["apt-get", "-y", "remove", "unattended-upgrades"]));
             }
             let content = "// Managed by ctrlpanel: refresh package lists and install security updates daily.\n\
-                           APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
+                           APT::Periodic::Enable \"1\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
             plan.steps.push(Step::Write { path: AUTO_UPGRADES_FILE.into(), content: content.into(), mode: 0o644 });
+            if let Some((load, file, active)) = apt_upgrade_timer(ctx) {
+                if load == "masked" {
+                    plan.steps.push(Step::run_undo(&["systemctl", "unmask", APT_TIMER], &["systemctl", "mask", APT_TIMER]));
+                }
+                if !(is_enabled(&file) && active == "active") {
+                    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", APT_TIMER], &["systemctl", "disable", "--now", APT_TIMER]));
+                }
+            }
             plan.notes.push("unattended-upgrades installs from the security pocket by default (Allowed-Origins in 50unattended-upgrades); reboots stay manual unless Automatic-Reboot is set".into());
         }
         Family::Rhel => {

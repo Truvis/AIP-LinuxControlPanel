@@ -784,7 +784,7 @@ impl Ctx {
     /// The first uid of regular accounts: UID_MIN from /etc/login.defs, 1000 when it isn't set.
     pub fn uid_min(&self) -> u32 {
         self.file("/etc/login.defs")
-            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("UID_MIN")?.trim().parse().ok()))
+            .and_then(|t| t.lines().rev().find_map(|l| l.trim().strip_prefix("UID_MIN")?.trim().parse().ok()))
             .unwrap_or(1000)
     }
 
@@ -994,7 +994,17 @@ pub fn coalesce(mut plan: Plan) -> Plan {
 fn fix_one(ctx: &Ctx, c: &Check, f: &Finding) -> Result<Plan, String> {
     match c.kind {
         Kind::Sysctl { keys, want, set } => fix_sysctl(ctx, keys, want, set),
-        Kind::Sshd { key, set, .. } => fix_sshd(ctx, &[(key, set.to_string())]),
+        Kind::Sshd { key, want, set } => {
+            // written in the global section, a value changes nothing where a Match block or the
+            // command line sets another
+            if let (true, Some(l)) = (ctx.sshd().as_ref().is_ok_and(|s| s.values.get(&key.to_ascii_lowercase()).is_some_and(|v| want.ok(v))), sshd_loosened(ctx, key, want).0.first()) {
+                return Err(format!("{l}: change it there"));
+            }
+            if sshd_unit_options(ctx).iter().filter_map(|o| sshd_setting(o)).any(|(k, v)| k.eq_ignore_ascii_case(key) && !want.ok(&v)) {
+                return Err(format!("the SSH server's unit sets {key} on its command line (systemctl cat {}), which wins over every file: change it there", ssh_unit(ctx)));
+            }
+            fix_sshd(ctx, &[(key, set.to_string())])
+        }
         Kind::SshdAlgos { key, weak } => fix_algos(ctx, key, weak),
         Kind::Files { paths, max, groups } => fix_files(ctx, paths, max, groups),
         Kind::Modules { names } => fix_modules(ctx, names),
@@ -1182,6 +1192,32 @@ fn proc_sys_writable(ctx: &Ctx, key: &str) -> bool {
     (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0) && st.f_flag & libc::ST_RDONLY == 0
 }
 
+/// The interfaces that still do what `key` (net.ipv6.conf.all.accept_redirects or accept_ra)
+/// turns off, with the value each has. For these two the kernel reads only the interface's own
+/// value: writing all or default changes no interface that exists already
+/// (Documentation/networking/ip-sysctl.rst; rt6_do_redirect in net/ipv6/route.c, ipv6_accept_ra
+/// in include/net/ipv6.h). One that forwards takes no redirects, and advertisements only at 2;
+/// one with IPv6 off takes neither.
+fn ipv6_interfaces_on(ctx: &Ctx, key: &str) -> Vec<(String, String)> {
+    let Some(name) = key.strip_prefix("net.ipv6.conf.all.").filter(|n| matches!(*n, "accept_redirects" | "accept_ra")) else { return Vec::new() };
+    let dir = "/proc/sys/net/ipv6/conf";
+    let get = |i: &str, n: &str| ctx.root.read_string(&format!("{dir}/{i}/{n}")).map(|s| s.trim().to_string()).unwrap_or_default();
+    ctx.root
+        .list(dir)
+        .into_iter()
+        .filter(|i| !matches!(i.as_str(), "all" | "default" | "lo"))
+        .map(|i| (get(&i, name), i))
+        .filter(|(v, i)| !v.is_empty() && v != "0" && get(i, "disable_ipv6") != "1" && (get(i, "forwarding") != "1" || (name == "accept_ra" && v == "2")))
+        .map(|(v, i)| (i, v))
+        .collect()
+}
+
+/// One interface's own form of a net.ipv6.conf.all key, with slashes where the interface's name
+/// has a dot (eth0.100): sysctl(8) and sysctl.d(5) both read it so.
+fn interface_key(key: &str, iface: &str) -> String {
+    if iface.contains('.') { key.replace('.', "/").replace("/conf/all/", &format!("/conf/{iface}/")) } else { key.replace(".conf.all.", &format!(".conf.{iface}.")) }
+}
+
 /// Each key now (/proc/sys) and at boot (sysctl.d): pass when both are right or the default is
 /// right and nothing overrides it, warn when now and boot disagree, fail when the value in
 /// effect is wrong and the boot configuration doesn't put it right either.
@@ -1213,6 +1249,10 @@ fn detect_sysctl(ctx: &Ctx, keys: &[&str], want: Want) -> Finding {
         };
         status = worst(status, st);
         items.push(msg);
+        for (i, v) in ipv6_interfaces_on(ctx, key) {
+            status = worst(status, Status::Fail);
+            items.push(format!("{} = {v}, want {w}: the kernel goes by each interface's own value", interface_key(key, &i)));
+        }
     }
     if items.is_empty() {
         return if hosted > 0 {
@@ -1254,6 +1294,23 @@ fn fix_sysctl(ctx: &Ctx, keys: &[&str], want: Want, set: &str) -> Result<Plan, S
         let writable = proc_sys_writable(ctx, key);
         if ctx.in_container && !writable {
             continue;
+        }
+        for (i, v) in ipv6_interfaces_on(ctx, key) {
+            let k = interface_key(key, &i);
+            // an interface that is there before systemd-sysctl runs (from the initramfs) misses
+            // `default`; its own line is applied when udev announces it (99-systemd.rules)
+            if ctx.exists(&format!("/sys/class/net/{i}/device")) {
+                entries.insert(k.clone(), set.to_string());
+            }
+            if !writable {
+                continue;
+            }
+            plan.steps.push(if k.contains('/') {
+                let sysctl = ctx.bin("sysctl");
+                Step::run_undo(&[&sysctl, "-w", &format!("{k}={set}")], &[&sysctl, "-w", &format!("{k}={v}")])
+            } else {
+                Step::Sysctl { key: k, value: set.to_string() }
+            });
         }
         // Nothing set at boot (so the default applies), or a good boot value.
         let pers_ok = sysctl_persisted(ctx, key).is_none_or(|(v, _)| want.ok(&v));
@@ -1402,14 +1459,18 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions("/run/sshd", std::fs::Permissions::from_mode(0o755));
         }
-        let mut o = ctx.cmd(&[&ctx.bin("sshd"), "-T"]);
+        let sshd = ctx.bin("sshd");
+        // with the options its unit gives it: -o on the command line wins over every file
+        let with = |test: &str| [vec![sshd.clone(), test.to_string()], sshd_unit_options(ctx)].concat();
+        let run = |test: &str| ctx.cmd(&with(test).iter().map(String::as_str).collect::<Vec<_>>());
+        let mut o = run("-T");
         // sshd -T loads the host keys and stops without them. Arch generates them when sshd
         // first starts (sshdgenkeys.service), so an sshd that hasn't run yet has none. sshd -G
         // (sshd(8): "Parse and print configuration file") prints the same configuration without
         // loading them, where this OpenSSH has it.
         let no_keys = |o: &Output| o.err.contains("no hostkeys available") || o.out.contains("no hostkeys available");
         if !o.ok() && no_keys(&o) {
-            let g = ctx.cmd(&[&ctx.bin("sshd"), "-G"]);
+            let g = run("-G");
             if g.ok() {
                 o = g;
             }
@@ -1434,61 +1495,170 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
         why = format!("sshd -T failed: {}", o.reason());
     }
     let mut values = HashMap::new();
-    let mut stop = false;
-    parse_sshd_file(ctx, "/etc/ssh/sshd_config", &mut values, 0, &mut stop);
+    for o in sshd_unit_options(ctx).iter().filter(|o| *o != "-o") {
+        if let Some((k, v)) = sshd_setting(o) {
+            values.entry(k).or_insert(v);
+        }
+    }
+    parse_sshd_file(ctx, "/etc/ssh/sshd_config", &mut values, 0);
     for (k, v) in SSHD_DEFAULTS {
         values.entry(k.to_string()).or_insert_with(|| v.to_string());
     }
     Ok(Sshd { values, approximate: Some(why) })
 }
 
-/// Read the global section the way sshd does: the first value of each keyword wins, Include
-/// is followed in place (relative paths are under /etc/ssh, matches in sorted order), and the
-/// first Match ends the global settings (`stop`). Includes nest at most 4 deep here.
-fn parse_sshd_file(ctx: &Ctx, path: &str, map: &mut HashMap<String, String>, depth: usize, stop: &mut bool) {
-    if depth > 4 || *stop {
-        return;
-    }
-    let Some(text) = ctx.file(path) else { return };
-    for line in text.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        // A keyword and its value are separated by whitespace or = (sshd_config(5)).
-        let (k, v) = match l.find(|c: char| c.is_whitespace() || c == '=') {
-            Some(i) => (l[..i].to_ascii_lowercase(), l[i + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == '=').trim()),
-            None => continue,
-        };
-        match k.as_str() {
-            // What follows a Match applies only to some connections.
-            "match" => {
-                *stop = true;
-                return;
-            }
-            "include" => {
-                for pat in v.split_whitespace() {
-                    let pat = if pat.starts_with('/') { pat.to_string() } else { format!("/etc/ssh/{pat}") };
-                    let mut files = ctx.glob(&pat);
-                    files.sort();
-                    for f in files {
-                        parse_sshd_file(ctx, &f, map, depth + 1, stop);
-                        if *stop {
-                            return;
-                        }
+/// The -o options the SSH server's unit starts it with (`-o`, `Keyword=value`, ...), with the
+/// variables in ExecStart= taken from its Environment= and EnvironmentFile=: Debian's SSHD_OPTS in
+/// /etc/default/ssh, the RHEL family's OPTIONS in /etc/sysconfig/sshd. -f (another configuration
+/// file) is among them.
+fn sshd_unit_options(ctx: &Ctx) -> Vec<String> {
+    use crate::sys::firewall::shell_words;
+    let text = ctx.cmd(&["systemctl", "cat", "--", &ssh_unit(ctx)]).out;
+    let (mut exec, mut vars) = (String::new(), HashMap::new());
+    for l in persist::unit_lines(&text) {
+        let Some((k, v)) = l.trim().split_once('=') else { continue };
+        match k.trim() {
+            // an empty one takes back what came before it; otherwise the last file's counts
+            "ExecStart" => exec = v.trim().to_string(),
+            "Environment" => vars.extend(shell_words(v).iter().filter_map(|w| w.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string()))),
+            "EnvironmentFile" => {
+                for l in ctx.file(v.trim().trim_start_matches('-')).unwrap_or_default().lines().map(str::trim).filter(|l| !l.starts_with(['#', ';'])) {
+                    if let Some((k, v)) = l.split_once('=') {
+                        vars.insert(k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string());
                     }
                 }
             }
+            _ => {}
+        }
+    }
+    let words = shell_words(&exec).into_iter().flat_map(|w| match w.strip_prefix('$') {
+        Some(v) => shell_words(vars.get(v.trim_matches(['{', '}'])).map_or("", String::as_str)),
+        None => vec![w],
+    });
+    let mut out: Vec<String> = Vec::new();
+    let mut flag = None;
+    for w in words {
+        if let Some(f) = flag.take() {
+            out.extend([f, w]);
+        } else if w == "-o" || w == "-f" {
+            flag = Some(w);
+        } else if let Some(v) = w.strip_prefix("-o").or(w.strip_prefix("-f")) {
+            out.extend([w[..2].to_string(), v.to_string()]);
+        }
+    }
+    out
+}
+
+/// A keyword, in lower case, and its value: they are separated by whitespace or = (sshd_config(5)),
+/// a comment may follow, and quotes around the value are dropped. None for a line with neither.
+fn sshd_setting(l: &str) -> Option<(String, String)> {
+    let l = l.trim();
+    if l.starts_with('#') {
+        return None;
+    }
+    let i = l.find(|c: char| c.is_whitespace() || c == '=')?;
+    let v = l[i + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+    let v = v.split_once(" #").map_or(v, |(v, _)| v).trim();
+    Some((l[..i].to_ascii_lowercase(), v.trim_matches('"').to_string()))
+}
+
+/// The files an Include names, in the order sshd reads them: relative paths are under /etc/ssh,
+/// matches in sorted order.
+fn sshd_includes(ctx: &Ctx, v: &str) -> Vec<String> {
+    v.split_whitespace()
+        .flat_map(|pat| {
+            let pat = pat.trim_matches('"');
+            let mut files = ctx.glob(&if pat.starts_with('/') { pat.to_string() } else { format!("/etc/ssh/{pat}") });
+            files.sort();
+            files
+        })
+        .collect()
+}
+
+/// Read the global section the way sshd does: the first value of each keyword wins, Include is
+/// followed in place, and a Match ends the global settings of its own file only: an included file
+/// doesn't "clobber the containing file's Match state" (process_server_config_line in
+/// <https://github.com/openssh/openssh-portable/blob/master/servconf.c>). Includes nest at most 4
+/// deep here.
+fn parse_sshd_file(ctx: &Ctx, path: &str, map: &mut HashMap<String, String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    for (k, v) in ctx.file(path).unwrap_or_default().lines().filter_map(sshd_setting) {
+        match k.as_str() {
+            // What follows a Match applies only to some connections.
+            "match" => return,
+            "include" => {
+                for f in sshd_includes(ctx, &v) {
+                    parse_sshd_file(ctx, &f, map, depth + 1);
+                }
+            }
+            // The first value wins.
             _ => {
-                // The first value wins; quotes around it are dropped.
-                map.entry(k).or_insert_with(|| v.trim_matches('"').to_string());
+                map.entry(k).or_insert(v);
             }
         }
     }
 }
 
-/// One keyword's effective value against what the check wants. A value read from the files is
-/// marked as approximate.
+/// A setting inside a Match block.
+pub(crate) struct Matched {
+    /// FILE:LINE of the setting.
+    pub place: String,
+    /// The Match line's criteria.
+    pub criteria: String,
+    /// The keyword, in lower case, and its value.
+    pub key: String,
+    pub value: String,
+}
+
+impl Matched {
+    /// The block applies to every connection: `Match all`, `Match User *`, `Match Address
+    /// 0.0.0.0/0`. Every criterion must (they are combined with and).
+    fn everyone(&self) -> bool {
+        let c = self.criteria.to_ascii_lowercase().replace('=', " ");
+        let w: Vec<&str> = c.split_whitespace().collect();
+        w == ["all"] || (!w.is_empty() && w.len() % 2 == 0 && w.chunks(2).all(|p| !p[1].contains('!') && p[1].split(',').any(|v| matches!(v, "*" | "0.0.0.0/0" | "*.*.*.*"))))
+    }
+}
+
+/// Every setting inside a Match block, in the main file and the ones it includes. `sshd -T`
+/// answers for a connection no block matches, so what they loosen has to be read here.
+pub(crate) fn sshd_matched(ctx: &Ctx) -> Vec<Matched> {
+    fn walk(ctx: &Ctx, path: &str, outer: &str, depth: usize, out: &mut Vec<Matched>) {
+        if depth > 4 {
+            return;
+        }
+        let mut criteria = outer.to_string();
+        for (i, l) in ctx.file(path).unwrap_or_default().lines().enumerate() {
+            let Some((k, v)) = sshd_setting(l) else { continue };
+            match k.as_str() {
+                "match" => criteria = v,
+                "include" => {
+                    for f in sshd_includes(ctx, &v) {
+                        walk(ctx, &f, &criteria, depth + 1, out);
+                    }
+                }
+                _ if !criteria.is_empty() => out.push(Matched { place: format!("{path}:{}", i + 1), criteria: criteria.clone(), key: k, value: v }),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(ctx, "/etc/ssh/sshd_config", "", 0, &mut out);
+    out
+}
+
+/// Settings in Match blocks that don't satisfy `want`, as "FILE:LINE: Match CRITERIA sets KEY
+/// VALUE", and whether one of them is for everyone.
+fn sshd_loosened(ctx: &Ctx, key: &str, want: Want) -> (Vec<String>, bool) {
+    let v: Vec<Matched> = sshd_matched(ctx).into_iter().filter(|m| m.key.eq_ignore_ascii_case(key) && !want.ok(&m.value)).collect();
+    (v.iter().map(|m| format!("{}: Match {} sets {key} {}", m.place, m.criteria, m.value)).collect(), v.iter().any(Matched::everyone))
+}
+
+/// One keyword's effective value against what the check wants, and what Match blocks make of it:
+/// one that loosens it for some connections is a warning, for all of them a failure. A value read
+/// from the files is marked as approximate.
 fn detect_sshd(ctx: &Ctx, key: &str, want: Want) -> Finding {
     let s = match ctx.sshd() {
         Ok(s) => s,
@@ -1498,7 +1668,11 @@ fn detect_sshd(ctx: &Ctx, key: &str, want: Want) -> Finding {
     let lk = key.to_ascii_lowercase();
     let suffix = s.approximate.as_ref().map(|w| format!(" (from the config files; {w})")).unwrap_or_default();
     match s.values.get(&lk) {
-        Some(v) if want.ok(v) => Finding::pass(format!("{key} {v}{suffix}")),
+        Some(v) if want.ok(v) => match sshd_loosened(ctx, key, want) {
+            (l, _) if l.is_empty() => Finding::pass(format!("{key} {v}{suffix}")),
+            (l, true) => Finding::fail(format!("{key} {v}, but a Match block changes it for every connection{suffix}")).items(l),
+            (l, false) => Finding::warn(format!("{key} {v}, but a Match block changes it for some connections{suffix}")).items(l),
+        },
         Some(v) => Finding::fail(format!("{key} {v}, want {}{suffix}", want.describe())),
         None => Finding::error(format!("sshd didn't report {key}")),
     }
@@ -2186,10 +2360,11 @@ fn fix_pkgs_absent(ctx: &Ctx, names: &[&str]) -> Result<Plan, String> {
 
 // ------------------------------------------------------------------------------- login.defs
 
-/// A key's value in /etc/login.defs, from the first line that sets it. (shadow's own reader
-/// keeps the last one, so a key set twice can read differently here.)
+/// A key's value in /etc/login.defs, from the last line that sets it: each line shadow reads
+/// replaces the value of the one before
+/// (<https://github.com/shadow-maint/shadow/blob/master/lib/getdef.c>).
 pub fn login_defs_value(ctx: &Ctx, key: &str) -> Option<String> {
-    ctx.file("/etc/login.defs")?.lines().find_map(|l| {
+    ctx.file("/etc/login.defs")?.lines().rev().find_map(|l| {
         let mut w = l.split_whitespace();
         (w.next() == Some(key)).then(|| w.next().unwrap_or("").to_string())
     })
@@ -2197,13 +2372,12 @@ pub fn login_defs_value(ctx: &Ctx, key: &str) -> Option<String> {
 
 /// The value to assume when /etc/login.defs doesn't set a key. login.defs(5) assumes -1 (no
 /// limit) for PASS_MAX_DAYS, which 99999 also means and fails the check the same way; 0 for
-/// PASS_MIN_DAYS; 022 for UMASK. For PASS_WARN_AGE it gives no warning at all, so the 7 here
-/// makes a missing key pass although no warning is given.
+/// PASS_MIN_DAYS; 022 for UMASK; -1, no warning at all, for PASS_WARN_AGE.
 fn login_defs_default(key: &str) -> &'static str {
     match key {
         "PASS_MAX_DAYS" => "99999",
         "PASS_MIN_DAYS" => "0",
-        "PASS_WARN_AGE" => "7",
+        "PASS_WARN_AGE" => "-1",
         "UMASK" => "022",
         _ => "",
     }
@@ -2228,18 +2402,18 @@ fn detect_login_defs(ctx: &Ctx, key: &str, want: Want) -> Finding {
     }
 }
 
-/// Set the key on the first line that has it, or append it; the file keeps its mode.
+/// Set the key on the first line that has it and take out any later one, which would win, or
+/// append it; the file keeps its mode.
 fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
     let text = ctx.file("/etc/login.defs").ok_or("/etc/login.defs not found")?;
     let mut done = false;
     let mut out: Vec<String> = text
         .lines()
-        .map(|l| {
-            if !done && l.split_whitespace().next() == Some(key) {
-                done = true;
-                format!("{key}\t{set}")
+        .filter_map(|l| {
+            if l.split_whitespace().next() != Some(key) {
+                Some(l.to_string())
             } else {
-                l.to_string()
+                (!std::mem::replace(&mut done, true)).then(|| format!("{key}\t{set}"))
             }
         })
         .collect();

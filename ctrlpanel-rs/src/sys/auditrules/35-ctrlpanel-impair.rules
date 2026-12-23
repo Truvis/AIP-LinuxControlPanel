@@ -50,8 +50,10 @@
 -a always,exit -F arch=b64 -S unlinkat,truncate,linkat,symlinkat -F path=/root/.bash_history -F key=cp_impair_history
 ## root's bash history opened with O_TRUNC (": > ~/.bash_history", "cat /dev/null > ..."), including from inside bash. [T1070.003] src: [new]. test: sudo cp /root/.bash_history /tmp/h; sudo sh -c ': > /root/.bash_history'; sudo cp /tmp/h /root/.bash_history
 -a always,exit -F arch=b64 -S openat -F a2&01000 -F path=/root/.bash_history -F key=cp_impair_history
-## Carve-out: bash itself appending or renaming its history under /root at the end of every root session (O_TRUNC opens were already caught above). dir= + exe= is used because path= + exe= stopped matching after the file was replaced (seen on 6.18; finding F6). [n/a] src: [new]; verified on 6.18. test: sudo bash -c 'echo y >> /root/.bash_history' (no event)
--a never,exit -F arch=b64 -S openat,renameat,renameat2 -F dir=/root -F exe=/usr/bin/bash
+## Carve-out: bash itself appending to its history under /root at the end of every root session, giving it its owner again and renaming a trimmed copy over it (O_TRUNC opens were already caught above). dir= + exe= is used because path= + exe= stopped matching after the file was replaced (seen on 6.18; finding F6). [n/a] src: [new]; verified on 6.18. test: sudo bash -c 'echo y >> /root/.bash_history' (no event)
+-a never,exit -F arch=b64 -S openat,renameat,renameat2,fchownat -F dir=/root -F exe=/usr/bin/bash
+## The same with the calls glibc's rename() and chown() make on x86_64 (aarch64 has only the *at ones; ctrlpanel drops this line there). [n/a] src: bash lib/readline/histfile.c; strace of bash 5.2.21. test: sudo -i, then exit (no event)
+-a never,exit -F arch=b64 -S rename,chown -F dir=/root -F exe=/usr/bin/bash
 ## Any other write, rename or attribute change of root's history (truncate -s0 uses ftruncate on an fd; ln -sf and mv rename over it; editors rewrite it). [T1070.003] src: [new]. test: sudo cp /root/.bash_history /tmp/h; sudo truncate -s0 /root/.bash_history; sudo cp /tmp/h /root/.bash_history
 -a always,exit -F arch=b64 -F path=/root/.bash_history -F perm=wa -F key=cp_impair_history
 ## FS_IOC_SETFLAGS ioctl (chattr +i/+a/-i): Kinsing clears +i on ld.so.preload, Outlaw and TeamTNT lock authorized_keys; catches renamed chattr copies too. Human-initiated only here. [T1222.002] src: TM-KINSING; GIB-TNT; [new] ioctl filter. test: touch /tmp/cp-i && sudo chattr +i /tmp/cp-i && sudo chattr -i /tmp/cp-i && rm /tmp/cp-i

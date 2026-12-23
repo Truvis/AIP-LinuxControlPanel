@@ -372,7 +372,7 @@ const GEN_DIRS: [&str; 7] = ["/etc/systemd/system-generators", "/usr/local/lib/s
 /// A unit file's lines with the continued ones joined, as systemd reads them: a backslash at the
 /// end of a line joins the next one, and comment lines in between are left out
 /// (systemd.syntax(7), <https://www.freedesktop.org/software/systemd/man/latest/systemd.syntax.html>).
-fn unit_lines(text: &str) -> Vec<String> {
+pub(super) fn unit_lines(text: &str) -> Vec<String> {
     let mut v = Vec::new();
     let mut cur: Option<String> = None;
     for l in text.lines() {

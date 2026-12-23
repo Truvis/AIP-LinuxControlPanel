@@ -285,8 +285,9 @@ fn sshd_without_root_reads_files() {
     let mut ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
     ctx.is_root = false;
     let f = evaluate(&ctx, &check("ssh-max-auth-tries"));
-    assert_eq!(f.status, Status::Pass, "{f:?}");
-    assert!(f.detail.contains("from the config files"));
+    // 3 in the global section; bob's Match block allows 9
+    assert_eq!(f.status, Status::Warn, "{f:?}");
+    assert!(f.detail.starts_with("MaxAuthTries 3") && f.detail.contains("from the config files"), "{f:?}");
     assert_eq!(evaluate(&ctx, &check("ssh-root-login")).status, Status::Fail, "default prohibit-password isn't 'no'");
     assert_eq!(evaluate(&ctx, &check("ssh-macs")).status, Status::Error, "lists need sshd -T");
     let _ = std::fs::remove_dir_all(&root.0);
@@ -375,12 +376,43 @@ fn login_defs_edits_in_place() {
     let root = tree("logindefs", &[("/etc/login.defs", "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t99999\nPASS_MIN_DAYS\t0\nUMASK\t\t022\n")]);
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
     assert_eq!(evaluate(&ctx, &check("acct-umask")).status, Status::Fail);
-    assert_eq!(evaluate(&ctx, &check("acct-pass-warn-age")).detail, "PASS_WARN_AGE not set (default 7)");
+    // unset gives no warning at all (login.defs(5))
+    assert_eq!(evaluate(&ctx, &check("acct-pass-warn-age")).status, Status::Fail);
     let plan = plan_fix(&ctx, &[&check("acct-pass-max-days"), &check("acct-umask"), &check("acct-pass-min-days")]).unwrap();
     let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
     assert_eq!(content, "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t365\nPASS_MIN_DAYS\t1\nUMASK\t027\n");
     assert_eq!(plan.steps.len(), 1);
+    // a key set twice: the last line counts, and the fix leaves one
+    root.write_atomic("/etc/login.defs", b"PASS_MAX_DAYS 365\nUMASK 022\nPASS_MAX_DAYS 99999\n", 0o644, None).unwrap();
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    assert_eq!(evaluate(&ctx, &check("acct-pass-max-days")).status, Status::Fail);
+    let plan = plan_fix(&ctx, &[&check("acct-pass-max-days")]).unwrap();
+    let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
+    assert_eq!(content, "PASS_MAX_DAYS\t365\nUMASK 022\n");
     let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// The boot loader password: a stock RHEL grub.cfg names superusers and password_pbkdf2 without
+/// having either (01_users asks for user.cfg), so only the hash itself counts; commented lines
+/// don't.
+#[test]
+fn grub_password_needs_a_hash() {
+    let rhel = "### BEGIN /etc/grub.d/01_users ###\nif [ -f ${prefix}/user.cfg ]; then\n  source ${prefix}/user.cfg\n  if [ -n \"${GRUB2_PASSWORD}\" ]; then\n    set superusers=\"root\"\n    export superusers\n    password_pbkdf2 root ${GRUB2_PASSWORD}\n  fi\nfi\n### END /etc/grub.d/01_users ###\n";
+    let own = "set superusers=\"admin\"\npassword_pbkdf2 admin grub.pbkdf2.sha512.10000.AB.CD\n";
+    let run = |tag: &str, files: &[(&str, &str)]| {
+        let root = tree(tag, files);
+        let f = evaluate(&Ctx::fake(root.clone(), Family::Rhel, &[]), &check("boot-grub-password"));
+        let _ = std::fs::remove_dir_all(&root.0);
+        f.status
+    };
+    let hash = "GRUB2_PASSWORD=grub.pbkdf2.sha512.10000.AB.CD\n";
+    assert_eq!(run("grub-rhel", &[("/boot/grub2/grub.cfg", rhel)]), Status::Fail);
+    assert_eq!(run("grub-rhel-empty", &[("/boot/grub2/grub.cfg", rhel), ("/boot/grub2/user.cfg", "GRUB2_PASSWORD=\n")]), Status::Fail);
+    assert_eq!(run("grub-rhel-set", &[("/boot/grub2/grub.cfg", rhel), ("/boot/grub2/user.cfg", hash)]), Status::Pass);
+    assert_eq!(run("grub-rhel8-efi", &[("/boot/grub2/grub.cfg", rhel), ("/boot/efi/EFI/redhat/user.cfg", hash)]), Status::Pass);
+    assert_eq!(run("grub-own", &[("/boot/grub/grub.cfg", own)]), Status::Pass);
+    assert_eq!(run("grub-comment", &[("/boot/grub/grub.cfg", "#set superusers=\"admin\"\n# password_pbkdf2 admin grub.pbkdf2.sha512.1.A.B\n")]), Status::Fail);
+    assert_eq!(run("grub-no-user", &[("/boot/grub/grub.cfg", "set superusers=\"\"\npassword_pbkdf2 admin grub.pbkdf2.sha512.1.A.B\n")]), Status::Fail);
 }
 
 /// Loaded rule keys are read in both spellings; the rules file watches only paths that exist
@@ -1106,6 +1138,187 @@ fn unread_is_not_a_pass() {
     root.write_atomic("/sys/kernel/debug/kprobes/list", b"", 0o644, None).unwrap();
     for id in ["rk-ftrace", "rk-kprobes"] {
         assert_eq!(evaluate(&ctx, &check(id)).status, Status::Pass, "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// pwquality.conf is read after its drop-ins and wins over them; a drop-in in /etc hides the
+/// vendor's of the same name; a comment after faillock's value isn't part of it.
+#[test]
+fn pam_settings_in_the_order_the_modules_read_them() {
+    let stack = "auth required pam_faillock.so preauth\nauth required pam_faillock.so authfail\npassword requisite pam_pwquality.so\npassword required pam_pwhistory.so remember=24\n";
+    let rest = "difok = 2\nmaxrepeat = 3\nenforce_for_root\n";
+    let run = |tag: &str, id: &str, files: &[(&str, &str)]| {
+        let mut all = vec![("/etc/pam.d/system-auth", stack)];
+        all.extend(files);
+        let root = tree(tag, &all);
+        let f = evaluate(&Ctx::fake(root.clone(), Family::Rhel, &[]), &check(id));
+        let _ = std::fs::remove_dir_all(&root.0);
+        f
+    };
+    let main = format!("minlen = 6\n{rest}");
+    let f = run("pwq-main", "acct-pwquality", &[("/etc/security/pwquality.conf", &main), ("/etc/security/pwquality.conf.d/50-len.conf", "minlen = 14\n")]);
+    assert!(f.status == Status::Fail && f.detail.contains("minlen = 6"), "{f:?}");
+    let f = run("pwq-drop", "acct-pwquality", &[("/etc/security/pwquality.conf", rest), ("/etc/security/pwquality.conf.d/50-len.conf", "minlen = 14 # the site's\n")]);
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    let f = run("pwq-vendor", "acct-pwquality", &[("/etc/security/pwquality.conf", rest), ("/etc/security/pwquality.conf.d/50-len.conf", "minlen = 8\n"), ("/usr/lib/security/pwquality.conf.d/50-len.conf", "minlen = 14\n")]);
+    assert_eq!(f.status, Status::Fail, "{f:?}");
+    for (i, (conf, want)) in [("deny = 50 # lots\nunlock_time = 900\neven_deny_root\n", Status::Fail), ("deny 50\nunlock_time 900\neven_deny_root\n", Status::Fail), ("deny = 5 # tries\nunlock_time = 900\neven_deny_root\n", Status::Pass)].iter().enumerate() {
+        let f = run(&format!("faillock-{i}"), "acct-faillock", &[("/etc/security/faillock.conf", conf)]);
+        assert_eq!(f.status, *want, "{conf}: {f:?}");
+    }
+}
+
+/// Debian's crontab runs with the group crontab and must be able to read cron.allow: the fix
+/// gives the file that group, a file it can't read fails; a crontab that is root's keeps root.
+#[test]
+fn cron_allow_is_readable_by_crontab() {
+    for (tag, mode) in [("cronallow-deb", 0o2755), ("cronallow-rhel", 0o4755)] {
+        let root = tree(tag, &[("/usr/bin/crontab", ""), ("/etc/group", "root:x:0:\ncrontab:x:105:\n")]);
+        root.chmod("/usr/bin/crontab", mode).unwrap();
+        let ctx = Ctx::fake(root.clone(), if mode == 0o2755 { Family::Debian } else { Family::Rhel }, &[]);
+        let p = plan_fix(&ctx, &[&check("files-cron-allow")]).unwrap();
+        let chown = p.steps.contains(&Step::Chown { path: "/etc/cron.allow".into(), uid: 0, gid: 105 });
+        assert_eq!(chown, mode == 0o2755, "{:?}", p.steps);
+        root.write_atomic("/etc/cron.allow", b"root\n", 0o640, None).unwrap();
+        if crate::util::is_root() {
+            let f = evaluate(&Ctx::fake(root.clone(), Family::Debian, &[]), &check("files-cron-allow"));
+            assert_eq!(f.status, if mode == 0o2755 { Status::Fail } else { Status::Pass }, "{f:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+}
+
+/// unattended-upgrades counts only when something runs it: Enable 0 and a masked or stopped timer
+/// fail, lists nobody refreshes warn, and the fix turns each back on; without systemd cron runs it.
+#[test]
+fn unattended_upgrades_that_run() {
+    let root = tree("auto-upd", &[("/etc/debian_version", "13")]);
+    let on = "APT::Periodic \"\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
+    let run = |conf: &str, timer: Option<&str>| {
+        let list = packages::installed_argv(Family::Debian).unwrap().join(" ");
+        let mut cmds = vec![(list.as_str(), 0, "ii \tunattended-upgrades\t2.9\n"), ("apt-config dump APT::Periodic", 0, conf)];
+        let show = "systemctl show --property=LoadState,UnitFileState,ActiveState apt-daily-upgrade.timer";
+        cmds.extend(timer.map(|t| (show, 0, t)));
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &cmds);
+        let f = evaluate(&ctx, &check("upd-auto"));
+        let p = plan_fix(&ctx, &[&check("upd-auto")]).map(|p| format!("{:?}", p.steps)).unwrap_or_default();
+        (f, p)
+    };
+    let good = "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n";
+    assert_eq!(run(on, Some(good)).0.status, Status::Pass);
+    assert_eq!(run(on, None).0.status, Status::Pass, "no systemd: cron.daily");
+    let (f, p) = run(&format!("{on}APT::Periodic::Enable \"0\";\n"), Some(good));
+    assert!(f.status == Status::Fail && f.detail.contains("Enable is 0") && p.contains("APT::Periodic::Enable"), "{f:?} {p}");
+    let (f, p) = run(on, Some("LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"));
+    assert!(f.status == Status::Fail && p.contains("\"unmask\"") && p.contains("\"enable\""), "{f:?} {p}");
+    let (f, p) = run(on, Some("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"));
+    assert!(f.status == Status::Fail && !p.contains("\"unmask\"") && p.contains("\"enable\""), "{f:?} {p}");
+    let (f, _) = run("APT::Periodic::Unattended-Upgrade \"1\";\n", Some(good));
+    assert_eq!(f.status, Status::Warn, "{f:?}");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// With part of the CIS rules in the administrator's own file, the fix leaves those out (the
+/// kernel refuses a rule twice, and nothing would load) and writes the rest.
+#[test]
+fn audit_rules_beside_an_admins_own() {
+    let root = tree("audit-twice", &[("/etc/passwd", ""), ("/etc/group", ""), ("/etc/sudoers", ""), ("/etc/sudoers.d/x", ""), ("/etc/audit/rules.d/50-identity.rules", "## CIS\n-w /etc/passwd -p wa -k identity\n-a always,exit -F dir=/etc/sudoers.d/ -F perm=aw -F key=scope\n")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("auditctl -l", 0, "-w /etc/passwd -p wa -k identity\n"), ("auditctl -s", 0, "enabled 1\n"), ("augenrules --load", 0, "")]);
+    let p = plan_fix(&ctx, &[&check("log-audit-rules")]).unwrap();
+    let Some(Step::Write { content, .. }) = p.steps.first() else { panic!("{:?}", p.steps) };
+    let live: Vec<&str> = content.lines().filter(|l| l.starts_with("-w")).collect();
+    assert!(!live.contains(&"-w /etc/passwd -p wa -k identity") && !live.contains(&"-w /etc/sudoers.d -p wa -k scope"), "{live:?}");
+    assert!(live.contains(&"-w /etc/group -p wa -k identity") && live.contains(&"-w /etc/sudoers -p wa -k scope"), "{live:?}");
+    assert!(content.contains("already in 50-identity.rules") && p.notes.iter().any(|n| n.starts_with("2 rules already loaded")), "{:?}", p.notes);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// IPv6 redirects and router advertisements: the kernel goes by each interface's own value, so
+/// one left on fails although all and default are off; the fix sets it now, keeps it for a
+/// network card, and a rollback puts it back. Forwarding, IPv6 off and lo don't count.
+#[test]
+fn ipv6_settings_of_each_interface() {
+    let v6 = "/proc/sys/net/ipv6/conf";
+    let v4 = "/proc/sys/net/ipv4/conf";
+    let mut files: Vec<(String, &str)> = Vec::new();
+    for c in ["all", "default"] {
+        files.extend([(format!("{v4}/{c}/accept_redirects"), "0\n"), (format!("{v6}/{c}/accept_redirects"), "0\n"), (format!("{v6}/{c}/accept_ra"), "0\n")]);
+    }
+    for (i, redirects, ra, forwarding, off) in [("lo", "1", "1", "0", "0"), ("eth0", "1", "1", "0", "0"), ("eth0.100", "1", "0", "0", "0"), ("br0", "1", "1", "1", "0"), ("wan0", "0", "2", "1", "0"), ("dummy0", "1", "1", "0", "1"), ("eth1", "0", "0", "0", "0")] {
+        files.extend([(format!("{v6}/{i}/accept_redirects"), redirects), (format!("{v6}/{i}/accept_ra"), ra), (format!("{v6}/{i}/forwarding"), forwarding), (format!("{v6}/{i}/disable_ipv6"), off)]);
+    }
+    files.push(("/sys/class/net/eth0/device/uevent".into(), ""));
+    let root = tree("ipv6-if", &files.iter().map(|(p, t)| (p.as_str(), *t)).collect::<Vec<_>>());
+    let ctx = || Ctx::fake(root.clone(), Family::Debian, &[]);
+    let f = evaluate(&ctx(), &check("net-accept-ra"));
+    let bad = |f: &Finding| f.items.iter().filter(|i| i.contains("own value")).cloned().collect::<Vec<_>>();
+    assert_eq!(f.status, Status::Fail);
+    assert_eq!(bad(&f), ["net.ipv6.conf.eth0.accept_ra = 1, want 0: the kernel goes by each interface's own value", "net.ipv6.conf.wan0.accept_ra = 2, want 0: the kernel goes by each interface's own value"]);
+    let f = evaluate(&ctx(), &check("net-accept-redirects"));
+    assert_eq!(f.status, Status::Fail);
+    assert_eq!(bad(&f).len(), 2, "{f:?}");
+    assert!(bad(&f)[1].starts_with("net/ipv6/conf/eth0.100/accept_redirects = 1"), "{f:?}");
+    let p = plan_fix(&ctx(), &[&check("net-accept-redirects")]).unwrap();
+    let Some(Step::Write { content, .. }) = p.steps.first() else { panic!("{:?}", p.steps) };
+    assert!(content.contains("net.ipv6.conf.eth0.accept_redirects = 0") && !content.contains("eth0.100"), "{content}");
+    assert!(p.steps.iter().any(|s| matches!(s, Step::Run { argv, undo: Some(u) } if argv[2] == "net/ipv6/conf/eth0.100/accept_redirects=0" && u[2] == "net/ipv6/conf/eth0.100/accept_redirects=1")), "{:?}", p.steps);
+    // the engine sets and restores eth0's own value
+    let p = plan_fix(&ctx(), &[&check("net-accept-ra")]).unwrap();
+    let e = Engine::new(root.clone(), false);
+    let rec = e.apply(&p).unwrap();
+    let now = |i: &str| root.read_string(&format!("{v6}/{i}/accept_ra")).unwrap().trim().to_string();
+    assert_eq!((now("eth0"), now("br0")), ("0".into(), "1".into()));
+    assert_eq!(evaluate(&ctx(), &check("net-accept-ra")).status, Status::Pass);
+    e.rollback(&rec.id).unwrap();
+    assert_eq!((now("eth0"), now("wan0")), ("1".into(), "2".into()));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// What a Match block or the unit's command line makes of a setting that is right in the global
+/// section: a failure for everyone, a warning for some; a block that tightens is quiet, and the
+/// fix, which writes the global section, says where to look instead.
+#[test]
+fn sshd_settings_outside_the_global_section() {
+    let good = "permitrootlogin no\npermitemptypasswords no\nx11forwarding no\nmaxauthtries 4\n";
+    let cat = "systemctl cat -- ssh.service";
+    let show = "systemctl show -p LoadState --value ssh.service";
+    let unit = "# /usr/lib/systemd/system/ssh.service\n[Service]\nEnvironmentFile=-/etc/default/ssh\nExecStartPre=/usr/sbin/sshd -t\nExecStart=/usr/sbin/sshd -D $SSHD_OPTS\n";
+    let run = |tag: &str, conf: &str, opts: &str, id: &str| {
+        let root = tree(tag, &[("/etc/ssh/sshd_config", conf), ("/etc/ssh/sshd_config.d/a.conf", "Match Group sftp\n  X11Forwarding no\n  ForceCommand internal-sftp\n"), ("/etc/default/ssh", opts)]);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, good), ("sshd -T -o PermitRootLogin=yes", 0, "permitrootlogin yes\n"), (cat, 0, unit), (show, 0, "loaded\n")]);
+        let f = evaluate(&ctx, &check(id));
+        let e = plan_fix(&ctx, &[&check(id)]).err().unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&root.0);
+        (f, e)
+    };
+    let inc = "Include /etc/ssh/sshd_config.d/*.conf\n";
+    let (f, _) = run("match-ok", inc, "# x\nSSHD_OPTS=\n", "ssh-x11");
+    assert_eq!(f.status, Status::Pass, "{f:?}");
+    for (i, (m, want)) in [
+        ("Match Address 0.0.0.0/0", Status::Fail),
+        ("match all", Status::Fail),
+        ("Match User=* Address *", Status::Fail),
+        ("Match Address 10.0.0.0/8", Status::Warn),
+        ("Match User *,!root", Status::Warn),
+        ("Match User * Address 10.0.0.1", Status::Warn),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (f, e) = run(&format!("match-{i}"), &format!("{inc}PermitRootLogin no\n{m}\n\tpermitrootlogin=yes # for now\n"), "", "ssh-root-login");
+        assert_eq!(f.status, *want, "{m}: {f:?}");
+        assert!(f.items[0].starts_with("/etc/ssh/sshd_config:4: ") && e.contains("change it there"), "{m}: {f:?} {e}");
+    }
+    let (f, e) = run("unit-opts", inc, "SSHD_OPTS=\"-o PermitRootLogin=yes\"\n", "ssh-root-login");
+    assert!(f.status == Status::Fail && e.contains("command line"), "{f:?} {e}");
+
+    // without root: an included file's Match is its own; what follows the Include still counts
+    let root = tree("match-files", &[("/etc/ssh/sshd_config", "Include /etc/ssh/sshd_config.d/*.conf\nX11Forwarding yes # wanted\nPermitEmptyPasswords yes\n"), ("/etc/ssh/sshd_config.d/10-backup.conf", "Match User backup\n  X11Forwarding no\n"), ("/etc/ssh/sshd_config.d/20-x.conf", "MaxAuthTries 3\n")]);
+    let mut ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    ctx.is_root = false;
+    for (id, want) in [("ssh-x11", Status::Fail), ("ssh-empty-passwords", Status::Fail), ("ssh-max-auth-tries", Status::Pass)] {
+        assert_eq!(evaluate(&ctx, &check(id)).status, want, "{id}");
     }
     let _ = std::fs::remove_dir_all(&root.0);
 }

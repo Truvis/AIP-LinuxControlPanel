@@ -31,6 +31,8 @@
 -a always,exit -F arch=b64 -S setns -F auid>=1000 -F auid!=unset -F key=cp_escape_setns
 ## nsenter execution by anyone (escapes from a privileged container commonly run nsenter -t 1). [T1611] src: [new]. test: sudo nsenter -t 1 -m true
 -a always,exit -F arch=b64 -F path=/usr/bin/nsenter -F perm=x -F key=cp_escape_nsenter
+## The docker CLI run by a person who isn't root: membership of the docker group is root on the host (docker run -v /:/host), and nothing else records it, as the CLI's connects are carved out below. Services and CI runners (auid unset) and sudo docker (cp_privesc_sudo_exec) stay out. [T1611, T1610] src: docs.docker.com/engine/security ("only trusted users should be allowed to control your Docker daemon"); [new]. test: docker ps as a member of the docker group
+-a always,exit -F arch=b64 -F path=/usr/bin/docker -F perm=x -F uid!=0 -F auid>=1000 -F auid!=unset -F key=cp_escape_docker_cli
 ## Carve-out: the docker CLI talking to its own socket. exe= alone (no path=) because path= + exe= stopped matching once the watched file was recreated (seen on 6.18; finding F6). [n/a] src: [new]. test: docker ps (no event)
 -a never,exit -F arch=b64 -S connect -F exe=/usr/bin/docker
 ## Anything else connecting to the Docker API socket (curl --unix-socket, a mounted socket inside a container, a Python script): full root on the host. [T1610, T1609, T1611] src: GIB-TNT; AQUA-KINSING (Docker API abuse); [new] connect+path form. test: sudo curl -s --unix-socket /run/docker.sock http://x/_ping
