@@ -23,8 +23,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -174,6 +174,33 @@ impl Lat {
         Some(Lat { n: v.len(), min: s[0], median, max: s[s.len() - 1], jitter })
     }
 
+    /// [`Lat::of`] for samples (latency, weight) whose median is weighted: the latency below which
+    /// half the weight lies (between two samples when a split falls exactly on one, as in an
+    /// unweighted median). The rest as [`Lat::of`]. No weight at all: the plain median.
+    pub fn of_weighted(v: &[(f64, f64)]) -> Option<Lat> {
+        let lat: Vec<f64> = v.iter().map(|x| x.0).collect();
+        let mut l = Lat::of(&lat)?;
+        let total: f64 = v.iter().map(|x| x.1.max(0.0)).sum();
+        if total > 0.0 {
+            let mut s = v.to_vec();
+            s.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cum = 0.0;
+            for (i, (x, w)) in s.iter().enumerate() {
+                cum += w.max(0.0);
+                let d = cum * 2.0 - total;
+                if d.abs() <= total * 1e-9 && i + 1 < s.len() {
+                    l.median = (x + s[i + 1].0) / 2.0;
+                    break;
+                }
+                if d > 0.0 {
+                    l.median = *x;
+                    break;
+                }
+            }
+        }
+        Some(l)
+    }
+
     /// Round trips per minute at the median (the responsiveness draft's unit).
     pub fn rpm(&self) -> f64 {
         if self.median > 0.0 { 60_000.0 / self.median } else { 0.0 }
@@ -300,7 +327,7 @@ fn reach(srv: &Server, bind: &Option<String>) -> Result<(), String> {
 
 fn latency_batch(srv: &Server, bind: &Option<String>, n: usize) -> (Vec<f64>, String) {
     let mut a = curl_args(bind, 15);
-    a.extend(["-D".into(), "-".into(), "-w".into(), "LAT %{time_pretransfer} %{time_starttransfer} %{http_code}\n".into()]);
+    a.extend(["-D".into(), "-".into(), "-w".into(), "LAT %{time_pretransfer} %{time_starttransfer} %{http_code} %{time_total}\n".into()]);
     for _ in 0..n {
         a.extend(["-o".into(), "/dev/null".into(), srv.ping()]);
     }
@@ -310,10 +337,20 @@ fn latency_batch(srv: &Server, bind: &Option<String>, n: usize) -> (Vec<f64>, St
 }
 
 /// Latencies from [`latency_batch`]'s output: each response's headers, then its "LAT pre start
-/// code" line (curl reads a -w that starts with @ from a file, so the marker can't); the server's own time (the first `dur=` in Server-Timing) is taken off.
+/// code total" line (curl reads a -w that starts with @ from a file, so the marker can't); the
+/// server's own time (the first `dur=` in Server-Timing) is taken off.
 pub fn parse_latency(text: &str) -> Vec<f64> {
+    parse_latency_timed(text).into_iter().filter_map(|(_, _, l)| l).collect()
+}
+
+/// [`parse_latency`] with when each request ran: (start, end, latency), start and end in ms from
+/// the batch's start. curl runs a batch's requests one after another, so each starts when the one
+/// before ended; a request that failed has no latency but still takes its time. A line without
+/// the total (an older format) ends at its first byte.
+pub fn parse_latency_timed(text: &str) -> Vec<(f64, f64, Option<f64>)> {
     let mut v = Vec::new();
     let mut server_ms = 0.0;
+    let mut at = 0.0;
     for l in text.lines() {
         let low = l.to_ascii_lowercase();
         if low.starts_with("server-timing:") && !low.contains("cfl4") {
@@ -321,16 +358,66 @@ pub fn parse_latency(text: &str) -> Vec<f64> {
         }
         if let Some(r) = l.strip_prefix("LAT ") {
             let w: Vec<&str> = r.split_whitespace().collect();
-            let (pre, start, code) = (w.first().and_then(|x| x.parse::<f64>().ok()), w.get(1).and_then(|x| x.parse::<f64>().ok()), w.get(2).and_then(|x| x.parse::<u16>().ok()));
-            if let (Some(p), Some(s), Some(c)) = (pre, start, code)
-                && (200..400).contains(&c)
-            {
-                v.push(((s - p) * 1000.0 - server_ms).max(0.1));
-            }
+            let num = |i: usize| w.get(i).and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite() && *x >= 0.0);
+            let (pre, start, code) = (num(0), num(1), w.get(2).and_then(|x| x.parse::<u16>().ok()));
+            let total = num(3).or(start).unwrap_or(0.0) * 1000.0;
+            let lat = match (pre, start, code) {
+                (Some(p), Some(s), Some(c)) if (200..400).contains(&c) => Some(((s - p) * 1000.0 - server_ms).max(0.1)),
+                _ => None,
+            };
+            v.push((at, at + total, lat));
+            at += total;
             server_ms = 0.0;
         }
     }
     v
+}
+
+/// The latencies that count as loaded, each with the time it stands for, from probes (start,
+/// end, latency), the rounds of parallel transfers (start, and until when all of them ran:
+/// [`all_running_until`]) and the interface's rate (from, to, Mb/s), all in ms from the same
+/// instant. A probe counts when it starts once a round has run [`STEADY_MS`], while all its
+/// transfers still run, and while the link is busy: the interface moving at least half its best
+/// rate (when its rate is known). Not the sizing transfer, the ramp-up at a round's start or the
+/// gap between rounds, where the queue isn't full yet; and not a round's tail, where the
+/// transfers that are left wait out a loss or a retransmission timeout and the queue has drained
+/// (the rate check for every transfer stalled at once). Each probe on its own: a batch can
+/// outlast the steady part of a round.
+/// If none counts, the probes started in a round's steady part, then in any part of a round;
+/// every probe only if no round ran at all.
+///
+/// The probes run one after another on one connection (a new connection per probe would measure
+/// its own handshake and losses through the full queue, not the queue), so an empty queue
+/// answers many more of them a second than a full one. Each stands for the time until the next
+/// one started, at most [`HOLD_MS`], and the median is weighted by it ([`Lat::of_weighted`]):
+/// as if probes were spread evenly over the test. The cap keeps one that waited out a lost
+/// packet, or the deep queue's slower ones, from counting for more than an evenly spread probe
+/// would; the 500 ms rate samples are too coarse to catch every moment a queue drains, and this
+/// covers the rest.
+fn loaded_latencies(probes: &[(f64, f64, f64)], rounds: &[(f64, f64)], rates: &[(f64, f64, f64)]) -> Vec<(f64, f64)> {
+    let held: Vec<f64> = probes.iter().enumerate().map(|(i, p)| (probes.get(i + 1).map(|n| n.0).unwrap_or(p.1) - p.0).clamp(0.0, HOLD_MS)).collect();
+    let peak = rates.iter().map(|r| r.2).fold(0.0, f64::max);
+    let busy = |t: f64| peak <= 0.0 || rates.iter().filter(|r| t > r.0 && t <= r.1).all(|r| r.2 >= peak / 2.0);
+    let pick = |lead: f64, need_busy: bool| -> Vec<(f64, f64)> {
+        probes
+            .iter()
+            .zip(&held)
+            .filter(|(p, _)| rounds.iter().any(|r| p.0 >= r.0 + lead && p.0 < r.1) && (!need_busy || busy(p.0)))
+            .map(|(p, w)| (p.2, *w))
+            .collect()
+    };
+    [pick(STEADY_MS as f64, true), pick(STEADY_MS as f64, false), pick(0.0, false)]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| probes.iter().zip(&held).map(|(p, w)| (p.2, *w)).collect())
+}
+
+/// Until when every transfer of a round still ran, in ms from the same instant as `begun`, the
+/// round's start: the first to finish ends the full load (the transfers left can stall on a loss
+/// or a timeout and the queue drains). Each transfer as [`round`] gives it, (bytes, first byte,
+/// end) in seconds from the round's start; none (a round that failed): when it ended.
+fn all_running_until(begun: f64, transfers: &[(u64, f64, f64)], ended: f64) -> f64 {
+    transfers.iter().map(|t| begun + t.2 * 1000.0).fold(ended, f64::min)
 }
 
 /// A header's value from a header dump.
@@ -435,57 +522,63 @@ fn bytes_of(iface: &str, up: bool) -> u64 {
 /// How long a round of parallel transfers runs before its latency probes count as loaded.
 const STEADY_MS: u64 = 750;
 
+/// The most time one loaded latency probe stands for (ms), in the weighted median.
+const HOLD_MS: f64 = 250.0;
+
 /// One direction: a first transfer to size the rounds, then rounds of parallel transfers until
 /// one lasts long enough or the budget is spent; meanwhile latency under load and the
-/// interface's rate. Returns the Mb/s, the bytes moved and the loaded latencies.
+/// interface's rate. Returns the Mb/s, the bytes moved and the loaded latencies with their weights.
 #[allow(clippy::too_many_arguments)] // one direction of one test: each is its own input
-fn direction(srv: &Server, bind: &Option<String>, rate_if: &Option<String>, up: bool, budget: u64, streams: u32, ev: &Option<Sender<Event>>, cancel: &Arc<AtomicBool>) -> (Result<f64, String>, u64, Vec<f64>) {
+fn direction(srv: &Server, bind: &Option<String>, rate_if: &Option<String>, up: bool, budget: u64, streams: u32, ev: &Option<Sender<Event>>, cancel: &Arc<AtomicBool>) -> (Result<f64, String>, u64, Vec<(f64, f64)>) {
     let send = |e: Event| {
         if let Some(t) = ev {
             let _ = t.send(e);
         }
     };
     let stop = Arc::new(AtomicBool::new(false));
-    // when the round running now started (ms since t0, plus 1), 0 between rounds
     let t0 = Instant::now();
-    let live = Arc::new(AtomicU64::new(0));
-    // latency under load, on its own connection. A probe counts once a round of parallel
-    // transfers has run STEADY_MS and is still running: not the sizing transfer, the ramp-up at
-    // a round's start or the gap between rounds, where the queue isn't full yet and the median
-    // would understate the bloat. Every probe if no round ran long enough for one.
+    let ms = move || t0.elapsed().as_secs_f64() * 1000.0;
+    // each round of parallel transfers: when it started and ended, in ms since t0
+    let rounds: Arc<Mutex<Vec<(f64, f64)>>> = Arc::new(Mutex::new(Vec::new()));
+    // latency under load, on its own connection: every probe with when it ran, sorted out against
+    // the rounds at the end (loaded_latencies)
     let lat = {
-        let (srv, bind, stop, ev, live) = (srv.clone(), bind.clone(), stop.clone(), ev.clone(), live.clone());
+        let (srv, bind, stop, ev) = (srv.clone(), bind.clone(), stop.clone(), ev.clone());
         std::thread::spawn(move || {
-            let (mut steady, mut all) = (Vec::new(), Vec::new());
+            let mut probes = Vec::new();
             std::thread::sleep(Duration::from_millis(400));
             while !stop.load(Ordering::Relaxed) {
-                let (at, begun) = (live.load(Ordering::Relaxed), t0.elapsed().as_millis() as u64);
-                let (s, _) = latency_batch(&srv, &bind, 4);
-                for x in &s {
-                    if let Some(t) = &ev {
-                        let _ = t.send(Event::Latency { ms: *x, loaded: true });
+                let begun = ms();
+                let (_, text) = latency_batch(&srv, &bind, 4);
+                for (s, e, l) in parse_latency_timed(&text) {
+                    if let Some(x) = l {
+                        if let Some(t) = &ev {
+                            let _ = t.send(Event::Latency { ms: x, loaded: true });
+                        }
+                        probes.push((begun + s, begun + e, x));
                     }
                 }
-                if at != 0 && begun + 1 >= at + STEADY_MS && live.load(Ordering::Relaxed) == at {
-                    steady.extend(&s);
-                }
-                all.extend(s);
                 std::thread::sleep(Duration::from_millis(150));
             }
-            if steady.is_empty() { all } else { steady }
+            probes
         })
     };
-    // the interface's rate, twice a second
+    // the interface's rate, twice a second: shown as it runs, and kept (from, to, Mb/s) to tell
+    // when the link was busy (loaded_latencies)
+    let rated: Arc<Mutex<Vec<(f64, f64, f64)>>> = Arc::new(Mutex::new(Vec::new()));
     let rates = rate_if.clone().map(|i| {
-        let (stop, ev) = (stop.clone(), ev.clone());
+        let (stop, ev, rated) = (stop.clone(), ev.clone(), rated.clone());
         std::thread::spawn(move || {
-            let mut last = (Instant::now(), bytes_of(&i, up));
+            let mut last = (ms(), bytes_of(&i, up));
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
-                let now = (Instant::now(), bytes_of(&i, up));
-                let mbps = now.1.saturating_sub(last.1) as f64 * 8.0 / now.0.duration_since(last.0).as_secs_f64() / 1e6;
+                let now = (ms(), bytes_of(&i, up));
+                let mbps = now.1.saturating_sub(last.1) as f64 * 8.0 / ((now.0 - last.0).max(1.0) / 1000.0) / 1e6;
                 if let Some(t) = &ev {
                     let _ = t.send(Event::Rate { up, mbps });
+                }
+                if let Ok(mut r) = rated.lock() {
+                    r.push((last.0, now.0, mbps));
                 }
                 last = now;
             }
@@ -508,9 +601,11 @@ fn direction(srv: &Server, bind: &Option<String>, rate_if: &Option<String>, up: 
                     break;
                 }
                 send(Event::Phase(format!("{}: {streams} connections × {:.1} MB (round {})", if up { "upload" } else { "download" }, each as f64 / 1e6, n + 1)));
-                live.store(t0.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+                let begun = ms();
                 let res = round(srv, bind, up, streams, each, cancel);
-                live.store(0, Ordering::Relaxed);
+                if let Ok(mut r) = rounds.lock() {
+                    r.push((begun, all_running_until(begun, res.as_deref().unwrap_or_default(), ms())));
+                }
                 match res {
                     Ok(r) => {
                         moved += r.iter().map(|x| x.0).sum::<u64>();
@@ -539,10 +634,11 @@ fn direction(srv: &Server, bind: &Option<String>, rate_if: &Option<String>, up: 
         Err(e) => best = Err(e),
     }
     stop.store(true, Ordering::Relaxed);
-    let loaded = lat.join().unwrap_or_default();
+    let probes = lat.join().unwrap_or_default();
     if let Some(r) = rates {
         let _ = r.join();
     }
+    let loaded = loaded_latencies(&probes, &rounds.lock().map(|r| r.clone()).unwrap_or_default(), &rated.lock().map(|r| r.clone()).unwrap_or_default());
     (best, moved, loaded)
 }
 
@@ -599,7 +695,7 @@ pub fn run(o: &Opts, ev: Option<Sender<Event>>) -> SpeedResult {
             Err(e) => r.notes.push(format!("download: {e}")),
         }
         r.bytes_down = b;
-        r.loaded_down = Lat::of(&l);
+        r.loaded_down = Lat::of_weighted(&l);
     }
     if !o.cancel.load(Ordering::Relaxed) {
         let (m, b, l) = direction(&o.server, &bind, &rate_if, true, bu, o.streams, &ev, &o.cancel);
@@ -608,7 +704,7 @@ pub fn run(o: &Opts, ev: Option<Sender<Event>>) -> SpeedResult {
             Err(e) => r.notes.push(format!("upload: {e}")),
         }
         r.bytes_up = b;
-        r.loaded_up = Lat::of(&l);
+        r.loaded_up = Lat::of_weighted(&l);
     }
     // 4. loss, with ping
     if !o.cancel.load(Ordering::Relaxed) {
@@ -800,6 +896,116 @@ mod tests {
         assert!((v[0] - 12.0).abs() < 1e-6 && (v[1] - 12.0).abs() < 1e-6, "{v:?}");
         // a server without Server-Timing (LibreSpeed)
         assert_eq!(parse_latency("HTTP/1.1 200 OK\r\n\r\nLAT 0.010 0.030 200\n").len(), 1);
+    }
+
+    #[test]
+    fn each_request_placed_in_time() {
+        // three requests on one connection, one after another: the first connects (0.3 s in all),
+        // the second fails (a 500 still takes its 0.2 s), the third has no total (an older format)
+        let t = "HTTP/2 200\r\n\r\nLAT 0.100 0.250 200 0.300\nHTTP/2 500\r\n\r\nLAT 0.000 0.150 500 0.200\nHTTP/2 200\r\n\r\nLAT 0.000 0.120 200\n";
+        let v = parse_latency_timed(t);
+        assert_eq!(v.len(), 3);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(v[0].0, 0.0) && near(v[0].1, 300.0) && near(v[0].2.unwrap(), 150.0), "{v:?}");
+        assert!(near(v[1].0, 300.0) && near(v[1].1, 500.0) && v[1].2.is_none(), "{v:?}");
+        assert!(near(v[2].0, 500.0) && near(v[2].1, 620.0) && near(v[2].2.unwrap(), 120.0), "{v:?}");
+        assert_eq!(parse_latency(t), vec![150.0, 120.0]);
+        // garbage in the numbers: no latency, no time
+        assert_eq!(parse_latency_timed("LAT nan -1 200 inf\n"), vec![(0.0, 0.0, None)]);
+    }
+
+    /// The latencies alone.
+    fn lats(v: Vec<(f64, f64)>) -> Vec<f64> {
+        v.into_iter().map(|x| x.0).collect()
+    }
+
+    #[test]
+    fn loaded_latency_counts_each_probe_in_a_steady_round() {
+        // a deep queue (the lab's 400 ms one): the sizing transfer and the ramp-up see little of
+        // it, a round's steady part ~270 ms. One round from 2000 to 6300 ms.
+        let rounds = [(2000.0, 6300.0)];
+        let probes = [
+            (500.0, 520.0, 2.0),     // the sizing transfer
+            (900.0, 915.0, 13.0),    // the sizing transfer
+            (2100.0, 2120.0, 13.0),  // ramp-up: under STEADY_MS into the round
+            (2600.0, 2700.0, 90.0),  // ramp-up
+            (2900.0, 3170.0, 265.0), // steady
+            (3170.0, 3450.0, 270.0), // steady
+            (6200.0, 6480.0, 268.0), // starts in the round, ends after it: counts
+            (6400.0, 6410.0, 3.0),   // the queue drained, after the round
+        ];
+        let l = loaded_latencies(&probes, &rounds, &[]);
+        assert_eq!(lats(l.clone()), vec![265.0, 270.0, 268.0]);
+        // each stands for the time until the next one started, at most HOLD_MS; the last, its own
+        assert_eq!(l.iter().map(|x| x.1).collect::<Vec<_>>(), vec![250.0, 250.0, 200.0]);
+        assert_eq!(loaded_latencies(&probes[..7], &rounds, &[])[2], (268.0, 250.0));
+        // no probe in a round's steady part: those started in a round, ramp-up included
+        assert_eq!(lats(loaded_latencies(&probes[..4], &rounds, &[])), vec![13.0, 90.0]);
+        // no round at all (the sizing transfer was the whole test): every probe
+        assert_eq!(lats(loaded_latencies(&probes[..2], &[], &[])), vec![2.0, 13.0]);
+        assert!(loaded_latencies(&[], &rounds, &[]).is_empty());
+        // two rounds: each one's own steady part
+        let two = [(1000.0, 2000.0), (3000.0, 4000.0)];
+        let p = [(1500.0, 1510.0, 1.0), (1800.0, 1810.0, 2.0), (2500.0, 2510.0, 3.0), (3900.0, 3910.0, 4.0)];
+        assert_eq!(lats(loaded_latencies(&p, &two, &[])), vec![2.0, 4.0]);
+    }
+
+    #[test]
+    fn loaded_latency_leaves_out_a_rounds_idle_tail() {
+        // a round from 400 to 4940 ms whose transfers are done or waiting out a timeout from
+        // ~3500 ms: the interface drops from ~49 Mb/s to under 5, the queue drains and the probes
+        // come back in 0.1 ms, four to a batch, a batch every ~160 ms
+        let rounds = [(400.0, 4940.0)];
+        let rates = [(0.0, 500.0, 30.0), (500.0, 1000.0, 49.0), (1000.0, 1500.0, 49.5), (1500.0, 2000.0, 49.3), (2000.0, 2500.0, 49.1), (2500.0, 3000.0, 48.0), (3000.0, 3500.0, 40.0), (3500.0, 4000.0, 4.0), (4000.0, 4500.0, 2.0), (4500.0, 5000.0, 6.0)];
+        let mut probes = vec![(1221.0, 1393.0, 170.0), (1393.0, 1570.0, 176.0), (1570.0, 1760.0, 189.0), (1924.0, 3112.0, 527.0), (3112.0, 3378.0, 265.0), (3378.0, 3485.0, 105.0)];
+        for b in 0..7 {
+            for k in 0..4 {
+                let t = 3700.0 + 160.0 * f64::from(b) + f64::from(k);
+                probes.push((t, t + 1.0, 0.1));
+            }
+        }
+        let median = |v: Vec<(f64, f64)>| Lat::of_weighted(&v).unwrap().median;
+        let plain = |v: Vec<(f64, f64)>| Lat::of(&lats(v)).unwrap().median;
+        // by time alone the drained queue's probes outnumber the loaded ones 28 to 6: a plain
+        // median is theirs, one weighted by the time each stands for isn't
+        assert!(plain(loaded_latencies(&probes, &rounds, &[])) < 1.0);
+        assert!(median(loaded_latencies(&probes, &rounds, &[])) > 100.0);
+        // with the rate, only those while the link moved at least half its best
+        assert_eq!(lats(loaded_latencies(&probes, &rounds, &rates)), vec![170.0, 176.0, 189.0, 527.0, 265.0, 105.0]);
+        // none while busy: the steady part by time
+        assert_eq!(loaded_latencies(&probes[6..], &rounds, &rates).len(), 28);
+        // rates of nothing at all (an interface that counts nothing) don't rule a probe out
+        assert_eq!(lats(loaded_latencies(&probes[..2], &rounds, &[(0.0, 5000.0, 0.0)])), vec![170.0, 176.0]);
+    }
+
+    #[test]
+    fn full_load_ends_with_the_first_transfer() {
+        // a round from 400 ms: four transfers ending 3.4, 4.1, 4.6 and 4.8 s after its start
+        let t = [(6_250_000, 0.2, 4.1), (6_250_000, 0.2, 3.4), (6_250_000, 0.3, 4.8), (6_250_000, 0.2, 4.6)];
+        assert_eq!(all_running_until(400.0, &t, 5300.0), 3800.0);
+        // a round that failed: until it ended
+        assert_eq!(all_running_until(400.0, &[], 900.0), 900.0);
+    }
+
+    #[test]
+    fn weighted_median() {
+        // equal weights: the plain median, odd and even
+        for v in [vec![1.0, 5.0, 3.0], vec![4.0, 1.0, 3.0, 2.0]] {
+            let w: Vec<(f64, f64)> = v.iter().map(|x| (*x, 7.0)).collect();
+            assert_eq!(Lat::of_weighted(&w).unwrap().median, Lat::of(&v).unwrap().median);
+        }
+        // one sample holding most of the time decides
+        let l = Lat::of_weighted(&[(0.1, 1.0), (0.1, 1.0), (0.1, 1.0), (250.0, 900.0), (0.1, 1.0)]).unwrap();
+        assert_eq!((l.n, l.min, l.median, l.max), (5, 0.1, 250.0, 250.0));
+        // no weight at all: the plain median
+        assert_eq!(Lat::of_weighted(&[(1.0, 0.0), (9.0, 0.0), (5.0, 0.0)]).unwrap().median, 5.0);
+        assert!(Lat::of_weighted(&[]).is_none());
+        // a probe that waited out a lost packet (743 ms through a 400 ms queue) stands for no
+        // more than HOLD_MS, as an evenly spread one would: it doesn't decide a median of five
+        let probes = [(1000.0, 1250.0, 250.0), (1250.0, 1510.0, 260.0), (1510.0, 3010.0, 743.0), (3010.0, 3250.0, 240.0), (3250.0, 3500.0, 245.0)];
+        let l = loaded_latencies(&probes, &[(0.0, 4000.0)], &[]);
+        assert_eq!(l.iter().map(|x| x.1).collect::<Vec<_>>(), vec![250.0, 250.0, 250.0, 240.0, 250.0]);
+        assert_eq!(Lat::of_weighted(&l).unwrap().median, 250.0);
     }
 
     #[test]
