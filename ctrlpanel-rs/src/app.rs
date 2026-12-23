@@ -133,11 +133,14 @@ pub enum Act {
         /// The work: a message for the status line, or why it failed.
         job: Box<dyn FnOnce() -> Result<String, String> + Send>,
     },
-    /// Read something slow (a registry's answer over the network) on a background thread with
-    /// a progress dialog, then show what it found as [`Act::Detail`] (or why not on the status line).
+    /// Read something that can be slow (a registry's answer over the network, a unit's entries in
+    /// a big journal) on a background thread with a progress dialog, then show what it found as
+    /// [`Act::Detail`] (or why not on the status line). [`Act::read`] makes one for this machine.
     Lookup {
         /// What is being read, shown while it is.
         title: String,
+        /// Where from, and that nothing changes, under the title.
+        note: &'static str,
         /// The work: the popup's title and lines, or why it failed.
         job: LookupJob,
     },
@@ -335,6 +338,12 @@ impl Act {
     /// A warning status message.
     pub fn warn(s: impl Into<String>) -> Act {
         Act::Status(s.into(), Level::Warn)
+    }
+    /// Run commands or read files on a background thread, then show the popup they make: for a key
+    /// whose answer can take seconds (journalctl on a big journal, one command per jail), which
+    /// would hold up the screen.
+    pub fn read(title: impl Into<String>, job: impl FnOnce() -> Result<(String, Vec<Line<'static>>), String> + Send + 'static) -> Act {
+        Act::Lookup { title: title.into(), note: "reading the system; nothing changes", job: Box::new(job) }
     }
     /// Preview a plan, or say why there is none (the builder's error).
     pub fn plan(r: Result<Plan, String>) -> Act {
@@ -1406,30 +1415,9 @@ impl App {
                 },
             },
             Act::Copy(text) => self.copy(text),
-            Act::Prepare { title, job } => {
-                self.origin = self.cur;
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(job().map(Ready::Plan));
-                });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "working out the preview; nothing changes until you confirm it" });
-            }
-            Act::Background { title, job } => {
-                self.origin = self.cur;
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(job().map(Ready::Done));
-                });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "reading the system; nothing changes" });
-            }
-            Act::Lookup { title, job } => {
-                self.origin = self.cur;
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(job().map(|(t, l)| Ready::Show(t, l)));
-                });
-                self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note: "asking over the network; nothing changes here" });
-            }
+            Act::Prepare { title, job } => self.wait_for(title, "working out the preview; nothing changes until you confirm it", move || job().map(Ready::Plan)),
+            Act::Background { title, job } => self.wait_for(title, "reading the system; nothing changes", move || job().map(Ready::Done)),
+            Act::Lookup { title, note, job } => self.wait_for(title, note, move || job().map(|(t, l)| Ready::Show(t, l))),
             // a refusal that says root is needed, in a panel without it: the offer to restart as root
             Act::Status(s, Level::Warn) if !self.sh.is_root && says_root_needed(&s) => self.need_root(&s),
             Act::Status(s, l) => self.set_status(s, l),
@@ -1523,6 +1511,31 @@ impl App {
         }
     }
 
+    /// Run `job` on a background thread, with a progress box up until its answer is there. Most
+    /// answer at once: those are waited for a moment, so that no box flashes by first.
+    fn wait_for(&mut self, title: String, note: &'static str, job: impl FnOnce() -> Result<Ready, String> + Send + 'static) {
+        self.origin = self.cur;
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(r) => self.ready(r),
+            // still at it, or gone: poll_dialog says so
+            Err(_) => self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note }),
+        }
+    }
+
+    /// What background work brought back: a preview, a popup or a message.
+    fn ready(&mut self, r: Result<Ready, String>) {
+        match r {
+            Ok(Ready::Plan(p)) => self.handle(Act::Confirm(p)),
+            Ok(Ready::Done(m)) => self.set_status(m, Level::Ok),
+            Ok(Ready::Show(t, l)) => self.handle(Act::Detail(t, l)),
+            Err(e) => self.handle(Act::plan(Err(e))),
+        }
+    }
+
     /// Apply a plan on a background thread, with the Busy dialog up until it reports back.
     fn start_apply(&mut self, plan: Plan) {
         let (tx, rx) = channel();
@@ -1566,12 +1579,10 @@ impl App {
             };
             if let Some(r) = got {
                 self.dialog = None;
-                match r {
-                    Ok(Ready::Plan(p)) => self.handle(Act::Confirm(p)),
-                    Ok(Ready::Done(m)) => self.set_status(m, Level::Ok),
-                    Ok(Ready::Show(t, l)) => self.handle(Act::Detail(t, l)),
-                    Err(e) => self.handle(Act::plan(Err(e))),
-                }
+                // asked for from a box: what opens goes on top of that one, as it does at once
+                self.nesting = matches!(r, Ok(Ready::Plan(_) | Ready::Show(..))) && !self.back.is_empty();
+                self.ready(r);
+                self.nesting = false;
             }
             return;
         }

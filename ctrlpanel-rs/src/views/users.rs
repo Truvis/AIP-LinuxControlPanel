@@ -569,35 +569,41 @@ impl View for Users {
                 if !crate::util::which("fail2ban-client") {
                     return Act::info("fail2ban isn't installed: nothing bans addresses after failed logins here");
                 }
-                let mut lines = Vec::new();
-                for (jail, ips) in crate::sys::diag::bans() {
-                    lines.push(heading(&format!("{jail}: {} banned", ips.len())));
-                    lines.extend(ips.iter().map(|ip| ratatui::text::Line::from(format!("  {ip}"))));
-                }
-                if lines.is_empty() {
-                    lines.push(ratatui::text::Line::from("fail2ban answers no jails (is it running? systemctl status fail2ban)"));
-                }
-                Act::Detail("fail2ban bans".into(), lines)
+                // one command per jail, each a Python program
+                Act::read("Asking fail2ban for its bans", || {
+                    let mut lines = Vec::new();
+                    for (jail, ips) in crate::sys::diag::bans() {
+                        lines.push(heading(&format!("{jail}: {} banned", ips.len())));
+                        lines.extend(ips.iter().map(|ip| ratatui::text::Line::from(format!("  {ip}"))));
+                    }
+                    if lines.is_empty() {
+                        lines.push(ratatui::text::Line::from("fail2ban answers no jails (is it running? systemctl status fail2ban)"));
+                    }
+                    Ok(("fail2ban bans".into(), lines))
+                })
             }
             KeyCode::Char('u') if self.sub == FAILED => {
                 let Some(ip) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
-                let jails: Vec<String> = crate::sys::diag::bans().into_iter().filter(|(_, b)| b.contains(&ip)).map(|(j, _)| j).collect();
-                if jails.is_empty() {
-                    return Act::info(format!("{ip} isn't banned by fail2ban"));
+                Act::Prepare {
+                    title: format!("Looking for the jails that ban {ip}"),
+                    job: Box::new(move || {
+                        let jails: Vec<String> = crate::sys::diag::bans().into_iter().filter(|(_, b)| b.contains(&ip)).map(|(j, _)| j).collect();
+                        if jails.is_empty() {
+                            return Err(format!("{ip} isn't banned by fail2ban"));
+                        }
+                        let mut plan: Option<crate::engine::Plan> = None;
+                        for j in &jails {
+                            let p = crate::sys::diag::unban_plan(j, &ip)?;
+                            match &mut plan {
+                                Some(all) => all.steps.extend(p.steps),
+                                None => plan = Some(p),
+                            }
+                        }
+                        let mut p = plan.unwrap_or_default();
+                        p.title = format!("Unban {ip} ({})", jails.join(", "));
+                        Ok(p)
+                    }),
                 }
-                let mut plan: Option<crate::engine::Plan> = None;
-                for j in &jails {
-                    match crate::sys::diag::unban_plan(j, &ip) {
-                        Ok(p) => match &mut plan {
-                            Some(all) => all.steps.extend(p.steps),
-                            None => plan = Some(p),
-                        },
-                        Err(e) => return Act::warn(e),
-                    }
-                }
-                let mut p = plan.unwrap_or_default();
-                p.title = format!("Unban {ip} ({})", jails.join(", "));
-                Act::Confirm(p)
             }
             KeyCode::Enter if self.sub == LOGIN => {
                 let Some(p) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };

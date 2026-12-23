@@ -172,14 +172,13 @@ impl Journal {
                 if e.cursor.is_empty() {
                     return Act::warn("this journalctl gives no cursor for the entry");
                 }
-                match systemd::entry_fields(&e.cursor) {
-                    Ok(fields) => {
-                        let w = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(10).min(28) + 2;
-                        let lines = fields.into_iter().map(|(k, v)| kvw(&k, v, w, if k == "MESSAGE" { prio_color(e.priority) } else { FG })).collect();
-                        Act::Detail(format!("{} {}", e.time, e.ident), lines)
-                    }
-                    Err(err) => Act::warn(err),
-                }
+                let e = e.clone();
+                Act::read("Reading the entry", move || {
+                    let fields = systemd::entry_fields(&e.cursor)?;
+                    let w = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(10).min(28) + 2;
+                    let lines = fields.into_iter().map(|(k, v)| kvw(&k, v, w, if k == "MESSAGE" { prio_color(e.priority) } else { FG })).collect();
+                    Ok((format!("{} {}", e.time, e.ident), lines))
+                })
             }
             KeyCode::Char('r') => {
                 self.load();
