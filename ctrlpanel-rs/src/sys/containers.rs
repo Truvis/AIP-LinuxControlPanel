@@ -88,12 +88,13 @@ pub fn parse_virsh(out: &str) -> Vec<Item> {
         .skip_while(|l| !l.trim_start().starts_with('-'))
         .skip(1)
         .filter_map(|l| {
-            let w: Vec<&str> = l.split_whitespace().collect();
-            if w.len() < 3 {
-                return None;
-            }
-            let state = w[2..].join(" ");
-            Some(Item { engine: "libvirt".into(), name: sanitize(w[1]), image: "virtual machine".into(), state: if state == "running" { "running".into() } else { state.clone() }, status: state, ..Default::default() })
+            let rest = l.trim_start().split_once(char::is_whitespace)?.1.trim();
+            // the state after the gap between the columns: a name can have spaces ("web old"), and
+            // cut at the first one it would be another VM's. Older virsh leaves one space after a
+            // name longer than its column
+            let (name, state) = rest.rsplit_once("  ").or_else(|| ["shut off", "in shutdown", "no state"].iter().find_map(|s| Some((rest.strip_suffix(s)?, *s)))).or_else(|| rest.rsplit_once(' '))?;
+            let (name, state) = (name.trim(), state.trim().to_string());
+            Some(Item { engine: "libvirt".into(), name: sanitize(name), image: "virtual machine".into(), state: if state == "running" { "running".into() } else { state.clone() }, status: state, ..Default::default() })
         })
         .collect()
 }
@@ -308,6 +309,12 @@ mod tests {
         let vms = parse_virsh(" Id   Name     State\n------------------------\n 1    web      running\n -    backup   shut off\n");
         assert_eq!(vms.len(), 2);
         assert_eq!((vms[1].name.as_str(), vms[1].state.as_str()), ("backup", "shut off"));
+        // a name with a space isn't the VM named by its first word; and a name wider than an older
+        // virsh's column
+        let vms = parse_virsh(" Id   Name      State\n-------------------------\n 1    web       running\n -    web old   shut off\n -    a-name-longer-than-thirty-letters shut off\n");
+        let got: Vec<(&str, &str)> = vms.iter().map(|v| (v.name.as_str(), v.state.as_str())).collect();
+        assert_eq!(got, [("web", "running"), ("web old", "shut off"), ("a-name-longer-than-thirty-letters", "shut off")]);
+        assert!(action_plan(&vms[1], "start").is_err(), "not `virsh start web`");
     }
 
     /// Start is undone by stop; VMs shut down; refusals.
