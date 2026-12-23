@@ -649,17 +649,6 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(o.stdout)
 }
 
-/// An ASCII-armored copy of a key (RFC 9580 6; the CRC-24 line is optional and left out), so it
-/// can be written as text: apt reads armored keys from a `.asc` file, rpm imports them.
-fn armor(key: &[u8]) -> String {
-    if key.iter().position(|b| !b.is_ascii_whitespace()).is_some_and(|i| key[i..].starts_with(b"-----BEGIN PGP")) {
-        return String::from_utf8_lossy(key).into_owned();
-    }
-    // base64 with its "=" padding (RFC 4648 4), which armor requires: Debian 13's sqv refuses a
-    // block without it ("Invalid ASCII Armor footer")
-    crate::sys::pgp::enarmor(key)
-}
-
 /// The plan that turns catalog entry `id` on or off (adds or removes a third-party one).
 /// `fetch` downloads a vendor's key (the tests pass their own).
 pub fn set_plan(ctx: &Ctx, id: &str, on: bool, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Plan, String> {
@@ -862,10 +851,14 @@ fn here_env(ctx: &Ctx, e: &Env, k: &Known) -> Env {
     with_series(e, series_here(ctx, e, k).unwrap_or(""))
 }
 
-/// Whether key data `a` and `b` hold the same keys (fingerprints, subkeys) lasting as long,
-/// however their files are laid out (a keyserver may serve a key with other armor or
-/// certifications).
+/// Whether the key file here, `a`, and the vendor's, `b`, hold the same keys (fingerprints,
+/// subkeys) lasting as long, however their files are laid out (a keyserver may serve a key with
+/// other armor or certifications). Not when `a` holds anything besides public keys: apt or gpg
+/// may read a key from what isn't one here, so it is written again.
 fn same_key(a: &[u8], b: &[u8]) -> bool {
+    if crate::sys::pgp::transferable(a).is_err() {
+        return false;
+    }
     let certs = |d: &[u8]| crate::sys::pgp::certificates(d).ok().map(|cs| cs.into_iter().map(|c| (c.fpr, c.subkeys)).collect::<Vec<_>>());
     certs(a).is_some() && certs(a) == certs(b) && crate::sys::pgp::expiries(a).ok() == crate::sys::pgp::expiries(b).ok()
 }
@@ -892,9 +885,9 @@ fn switch_plan(ctx: &Ctx, e: &Env, k: &Known, to: &'static str, fetch: &dyn Fn(&
     let mut plan = Plan::new(format!("Switch {} from {from} to {to}", k.name), "packages");
     for (url, path) in &new.keys {
         let key = fetch(url)?;
-        crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?;
-        if !same_key(ctx.file(path).unwrap_or_default().as_bytes(), &key) {
-            plan.steps.push(Step::Write { path: path.to_string(), content: armor(&key), mode: 0o644 });
+        let key = crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?.armored;
+        if !same_key(ctx.file(path).unwrap_or_default().as_bytes(), key.as_bytes()) {
+            plan.steps.push(Step::Write { path: path.to_string(), content: key, mode: 0o644 });
             plan.notes.push(format!("{path}: the key from {url} differs from the one here, and is written"));
         }
     }
@@ -1061,11 +1054,11 @@ fn third_plan(ctx: &Ctx, e: &Env, k: &Known, t: &Third, on: bool, plan: &mut Pla
                 for (url, path) in &s.keys {
                     let key = fetch(url)?;
                     let got = crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?;
-                    seen.extend(got.iter().map(|f| crate::sys::pgp::spaced(f)));
-                    plan.steps.push(Step::Write { path: path.to_string(), content: armor(&key), mode: 0o644 });
-                    if let Some(when) = key_expiry(&key) {
+                    seen.extend(got.fingerprints.iter().map(|f| crate::sys::pgp::spaced(f)));
+                    if let Some(when) = key_expiry(got.armored.as_bytes()) {
                         plan.notes.push(format!("the key from {url} expires {}", day(when)));
                     }
+                    plan.steps.push(Step::Write { path: path.to_string(), content: got.armored, mode: 0o644 });
                 }
                 for m in &modules {
                     plan.steps.push(Step::run_undo(&["dnf", "-y", "-q", "module", "disable", m], &["dnf", "-y", "-q", "module", "reset", m]));
@@ -1215,8 +1208,7 @@ pub fn refresh_plan(ctx: &Ctx, id: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>,
     let mut plan = Plan::new(format!("Refresh {}'s signing key", k.name), "packages");
     for (url, path) in &s.keys {
         let key = fetch(url)?;
-        crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?;
-        let new = armor(&key);
+        let new = crate::sys::pgp::check_pinned(&key, fingerprints).map_err(|why| format!("refused the signing key from {url}: {why}"))?.armored;
         let old = ctx.file(path).unwrap_or_default();
         let when = |b: &[u8]| key_expiry(b).map_or("never expires".to_string(), |x| format!("expires {}", day(x)));
         if same_key(old.as_bytes(), new.as_bytes()) {
@@ -2385,6 +2377,9 @@ deb-src http://deb.debian.org/debian bookworm-updates main non-free-firmware
         // the right key with another appended: refused too (dnf and apt would trust both)
         let both = |_: &str| -> Result<Vec<u8>, String> { Ok(format!("{DOCKER}\n{}", crate::sys::pgp::tests_key()).into_bytes()) };
         assert!(set_plan(&ctx, "docker", true, &both).unwrap_err().contains("isn't the one published"));
+        // and with another where only apt would find it, in a block with another title
+        let hidden = |_: &str| -> Result<Vec<u8>, String> { Ok(format!("{DOCKER}\n{}", crate::sys::pgp::tests_key().replace("PUBLIC KEY BLOCK", "MESSAGE")).into_bytes()) };
+        assert!(set_plan(&ctx, "docker", true, &hidden).unwrap_err().contains("isn't a public key"));
         // a download that fails: nothing planned
         let down = |_: &str| -> Result<Vec<u8>, String> { Err("couldn't download".into()) };
         assert!(set_plan(&ctx, "docker", true, &down).is_err());
@@ -2604,15 +2599,15 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
     fn armor_pads_base64() {
         for n in 1..=7usize {
             let data: Vec<u8> = (0..n as u8).map(|b| b.wrapping_mul(37).wrapping_add(200)).collect();
-            let a = armor(&data);
-            let body: String = a.lines().filter(|l| !l.starts_with("-----") && !l.is_empty()).collect();
+            let a = crate::sys::pgp::enarmor(&data);
+            let body: String = a.lines().filter(|l| !l.starts_with("-----") && !l.is_empty() && !l.starts_with('=')).collect();
             assert_eq!(body.len() % 4, 0, "{n} bytes: {a}");
             assert_eq!(crate::sys::sshkeys::b64_decode(&body).as_deref(), Some(&data[..]), "{n} bytes");
         }
         let text = crate::sys::pgp::tests_key();
         let body: String = text.lines().filter(|l| !l.starts_with("-----") && !l.is_empty() && !l.starts_with('=')).collect();
         let bin = crate::sys::sshkeys::b64_decode(&body).unwrap();
-        assert_eq!(crate::sys::pgp::primary_fingerprints(armor(&bin).as_bytes()).unwrap(), crate::sys::pgp::primary_fingerprints(text.as_bytes()).unwrap());
+        assert_eq!(crate::sys::pgp::primary_fingerprints(crate::sys::pgp::enarmor(&bin).as_bytes()).unwrap(), crate::sys::pgp::primary_fingerprints(text.as_bytes()).unwrap());
     }
 
     /// `Third::base` patterns: text in order, `*` for anything, `|` between alternatives; the
@@ -2904,7 +2899,8 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
             Ok(KEY.as_bytes().to_vec())
         };
         let p = refresh_plan(&ctx, "kubernetes", &fetch).unwrap();
-        assert_eq!(written(&p, "/etc/apt/keyrings/kubernetes.asc"), Some(KEY));
+        // the vendor's armor as gpg writes it, without its Version header
+        assert_eq!(written(&p, "/etc/apt/keyrings/kubernetes.asc"), Some(KEY.replacen("Version: GnuPG v1.4.5 (GNU/Linux)\n", "", 1).as_str()));
         assert!(p.notes.iter().any(|n| n.contains("was never expires, now expires 2026-12-29")), "{:?}", p.notes);
         let other = |_: &str| -> Result<Vec<u8>, String> { Ok(crate::sys::pgp::tests_key().as_bytes().to_vec()) };
         assert!(refresh_plan(&ctx, "kubernetes", &other).unwrap_err().contains("refused the signing key"));
@@ -2915,6 +2911,12 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
         let ctx = system("k8s4", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/kubernetes.sources", src.as_str()), ("/etc/apt/keyrings/kubernetes.asc", commented.as_str())], &[("dpkg --print-architecture", 0, "amd64\n")]);
         assert!(refresh_plan(&ctx, "kubernetes", &fetch).unwrap_err().contains("same key"));
         assert!(refresh_plan(&ctx, "main", &no_fetch).unwrap_err().contains("distribution's own"));
+        // a stored file with a second key where apt reads one and a list of public key blocks
+        // doesn't show it: written again without it
+        let smuggled = format!("{KEY}\n{}", crate::sys::pgp::tests_key().replace("PUBLIC KEY BLOCK", "MESSAGE"));
+        let ctx = system("k8s5", Family::Debian, &[("/etc/os-release", osr), ("/etc/apt/sources.list.d/kubernetes.sources", src.as_str()), ("/etc/apt/keyrings/kubernetes.asc", smuggled.as_str())], &[("dpkg --print-architecture", 0, "amd64\n")]);
+        let p = refresh_plan(&ctx, "kubernetes", &fetch).unwrap();
+        assert!(written(&p, "/etc/apt/keyrings/kubernetes.asc").is_some_and(|t| !t.contains("MESSAGE")), "{:?}", p.steps);
         // not set up by ctrlpanel: nothing of ctrlpanel's to refresh
         let ctx = system("k8s3", Family::Debian, &[("/etc/os-release", osr)], &[("dpkg --print-architecture", 0, "amd64\n")]);
         assert!(refresh_plan(&ctx, "kubernetes", &no_fetch).unwrap_err().contains("wasn't set up by ctrlpanel"));

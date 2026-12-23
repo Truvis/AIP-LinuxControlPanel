@@ -6,7 +6,9 @@
 //! OpenPGP public keys: the primary key fingerprints in a key file, ASCII-armored or binary, so
 //! a repository's signing key can be checked against the fingerprint its vendor publishes before
 //! the package manager is told to trust it. apt trusts every key in a `Signed-By` file, so a file
-//! holding any primary key that isn't pinned is refused whole.
+//! holding any primary key that isn't pinned is refused whole. What is written is the armor of the
+//! packets checked here, never the download itself: gpg, apt and this file needn't agree on what
+//! counts as a key in it (apt's gpgv method decodes every "-----BEGIN" block, whatever its kind).
 //!
 //! RFC 9580: packet headers (4.2), the Public-Key packet (tag 6, 5.5.2), fingerprints (5.5.4):
 //! v4 is SHA-1 over 0x99, a two-octet length and the packet body; v6 is SHA-256 over 0x9B, a
@@ -280,25 +282,87 @@ pub fn signers(data: &[u8]) -> Vec<String> {
     out
 }
 
-/// An ASCII-armored public key block of binary packets (RFC 9580 6; base64 padded, no CRC line).
+/// An ASCII-armored public key block of binary packets (RFC 9580 6; base64 padded). The CRC-24 line
+/// is optional there, but rpm's own parser (RHEL 8 and 9) looks for it to find the data's end.
 pub fn enarmor(bin: &[u8]) -> String {
-    let mut b64 = crate::sys::sshkeys::b64_encode(bin);
-    while !b64.len().is_multiple_of(4) {
-        b64.push('=');
-    }
-    let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
-    format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n", lines.join("\n"))
+    let b64 = |b: &[u8]| {
+        let mut s = crate::sys::sshkeys::b64_encode(b);
+        while !s.len().is_multiple_of(4) {
+            s.push('=');
+        }
+        s
+    };
+    let data = b64(bin);
+    let lines: Vec<&str> = data.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
+    format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n={}\n-----END PGP PUBLIC KEY BLOCK-----\n", lines.join("\n"), b64(&crc24(bin).to_be_bytes()[1..]))
 }
 
-/// The fingerprints in `data` if every primary key there is one of `pinned` (spaces and case
-/// ignored), else why not.
-pub fn check_pinned(data: &[u8], pinned: &[&str]) -> Result<Vec<String>, String> {
+/// The armor checksum (RFC 9580 6.1.1).
+fn crc24(data: &[u8]) -> u32 {
+    data.iter().fold(0xb7_04ce, |crc, b| {
+        (0..8).fold(crc ^ (u32::from(*b) << 16), |c, _| {
+            let c = c << 1;
+            if c & 0x100_0000 != 0 { c ^ 0x186_4cfb } else { c }
+        })
+    })
+}
+
+/// The public key blocks of a vendor's key file as binary packets (a binary file is one block), or
+/// why it holds something else. Only what a Transferable Public Key is made of (RFC 9580 10.1) is
+/// taken: primary keys (packet type 6) with their subkeys (14), user IDs (13, 17) and signatures
+/// (2). gpg would also import a key from inside a compressed packet, and apt one from a block with
+/// another title, so those are refused, not skipped.
+pub fn transferable(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let blocks = if armored(data) {
+        let text = std::str::from_utf8(data).map_err(|_| "the armored data isn't text".to_string())?;
+        if let Some(l) = text.lines().map(str::trim).find(|l| l.starts_with("-----BEGIN") && *l != "-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+            return Err(format!("it holds a block that isn't a public key: {}", crate::util::sanitize(&crate::util::ellipsize(l, 60))));
+        }
+        dearmor_blocks(data, "PUBLIC KEY BLOCK")?
+    } else {
+        vec![data.to_vec()]
+    };
+    for b in &blocks {
+        if b.is_empty() {
+            return Err("there is no OpenPGP public key in it".into());
+        }
+        let mut i = 0;
+        while i < b.len() {
+            let (tag, _, next) = packet(b, i)?;
+            if !matches!(tag, 2 | 6 | 13 | 14 | 17) || (i == 0 && tag != 6) {
+                return Err(format!("it holds something that isn't part of a public key (packet type {tag})"));
+            }
+            // a Legacy header without a length runs to the end of the file here, and could end
+            // elsewhere for another reader
+            if b[i] & 0x43 == 0x03 {
+                return Err("it holds a packet without a length, which key files don't".into());
+            }
+            i = next;
+        }
+    }
+    Ok(blocks)
+}
+
+/// A vendor's key file that passed [`check_pinned`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pinned {
+    /// The primary keys' fingerprints, in file order.
+    pub fingerprints: Vec<String>,
+    /// The file to write: the blocks that were checked, armored again.
+    pub armored: String,
+}
+
+/// The keys in `data` if it holds nothing but public keys ([`transferable`]) and every primary key
+/// there is one of `pinned` (spaces and case ignored), else why not.
+pub fn check_pinned(data: &[u8], pinned: &[&str]) -> Result<Pinned, String> {
     let want: Vec<String> = pinned.iter().map(|p| normalize(p)).collect();
-    let got = primary_fingerprints(data)?;
+    let armored = transferable(data)?.iter().map(|b| enarmor(b)).collect::<String>();
+    // read from the text that will be written, so what is checked is what is trusted
+    let got = primary_fingerprints(armored.as_bytes())?;
     if let Some(bad) = got.iter().find(|f| !want.contains(f)) {
         return Err(format!("it holds a key that isn't the one published for this repository: {} (expected {})", spaced(bad), want.iter().map(|w| spaced(w)).collect::<Vec<_>>().join(" or ")));
     }
-    Ok(got)
+    Ok(Pinned { fingerprints: got, armored })
 }
 
 /// A fingerprint as hex digits only, upper case.
@@ -323,6 +387,11 @@ fn dearmor(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// The binary packets of every armored block of one kind ("PUBLIC KEY BLOCK", "SIGNATURE").
 fn dearmor_kind(data: &[u8], kind: &str) -> Result<Vec<u8>, String> {
+    Ok(dearmor_blocks(data, kind)?.concat())
+}
+
+/// [`dearmor_kind`], block by block.
+fn dearmor_blocks(data: &[u8], kind: &str) -> Result<Vec<Vec<u8>>, String> {
     let text = std::str::from_utf8(data).map_err(|_| "the armored data isn't text".to_string())?;
     let (begin, end) = (format!("-----BEGIN PGP {kind}-----"), format!("-----END PGP {kind}-----"));
     let mut out = Vec::new();
@@ -332,7 +401,7 @@ fn dearmor_kind(data: &[u8], kind: &str) -> Result<Vec<u8>, String> {
             b64 = Some(String::new());
         } else if line == end {
             let s = b64.take().ok_or("an armor end line without its start")?;
-            out.extend(crate::sys::sshkeys::b64_decode(&s).ok_or("the armored key isn't valid base64")?);
+            out.push(crate::sys::sshkeys::b64_decode(&s).ok_or("the armored key isn't valid base64")?);
         } else if let Some(s) = b64.as_mut()
             && !line.is_empty()
             && !line.contains(':')
@@ -344,7 +413,7 @@ fn dearmor_kind(data: &[u8], kind: &str) -> Result<Vec<u8>, String> {
     if b64.is_some() {
         return Err("the armored key block isn't closed".into());
     }
-    if out.is_empty() {
+    if out.iter().all(Vec::is_empty) {
         return Err("there is no public key block in it".into());
     }
     Ok(out)
@@ -512,6 +581,44 @@ I8kWVkXU6vFOi+HWvv/ira7ofJu16NnoUkhclkUrk0mXubZvyl4GBg==
         assert!(e.contains("4BF1 5241 4B30 2731 9E18  14E8") || e.contains("4BF1 5241 4B30 2731 9E18 14E8"), "{e}");
         assert!(check_pinned(both.as_bytes(), &[ONE_FPR, TWO_FPR]).is_ok());
         assert!(check_pinned(TWO.as_bytes(), &[ONE_FPR]).is_err());
+    }
+
+    /// What is written is what was checked: a second key where gpg or apt would find it but a
+    /// reader of public key blocks wouldn't (a block with another title, a compressed packet) gets
+    /// the file refused, armored or binary, and nothing of the download outside the key is kept.
+    #[test]
+    fn only_checked_keys_are_written() {
+        let pin = [ONE_FPR];
+        // apt's gpgv method decodes every block that starts with -----BEGIN
+        for title in ["MESSAGE", "SIGNATURE", "PRIVATE KEY BLOCK"] {
+            let e = check_pinned(format!("{ONE}\n{}", TWO.replace("PUBLIC KEY BLOCK", title)).as_bytes(), &pin).unwrap_err();
+            assert!(e.contains("isn't a public key") && e.contains(title), "{e}");
+        }
+        let (one, two) = (unhex(ONE_BIN), dearmor(TWO.as_bytes()).unwrap());
+        let new_packet = |tag: u8, body: &[u8]| [&[0xc0 | tag, 0xff][..], &(body.len() as u32).to_be_bytes(), body].concat();
+        // compressed data (8) that is a stored key, a secret key (5), a literal (11), a marker (10)
+        for tag in [8u8, 5, 11, 10] {
+            let file = [&one[..], &new_packet(tag, &[&[0][..], &two].concat())].concat();
+            for data in [file.clone(), enarmor(&file).into_bytes()] {
+                let e = check_pinned(&data, &pin).unwrap_err();
+                assert!(e.contains(&format!("packet type {tag}")), "{e}");
+            }
+        }
+        // a user ID without a length, which another reader could end before the key inside it
+        let e = check_pinned(&[&one[..], &[0x80 | (13 << 2) | 3], &two].concat(), &pin).unwrap_err();
+        assert!(e.contains("without a length"), "{e}");
+        // packets before the first key belong to none
+        assert!(check_pinned(&[&new_packet(13, b"x"), &one[..]].concat(), &pin).unwrap_err().contains("packet type 13"));
+        // the text around the key isn't written; its packets are, byte for byte
+        let p = check_pinned(ONE.replace("-----\n\nmDME", "-----\nComment: x\n\nmDME").as_bytes(), &pin).unwrap();
+        assert_eq!((p.fingerprints.as_slice(), p.armored.as_str()), (&[ONE_FPR.to_string()][..], ONE), "GnuPG's own armor, checksum included");
+        assert_eq!(check_pinned(&one, &pin).unwrap(), p, "binary and armored: the same file written");
+        // several pinned keys: in one block, or a block each, as the vendor has them
+        let pins = [ONE_FPR, TWO_FPR];
+        let p = check_pinned(format!("{ONE}\n{TWO}").as_bytes(), &pins).unwrap();
+        assert_eq!((p.fingerprints.len(), p.armored.matches("-----BEGIN").count()), (2, 2));
+        let p = check_pinned(&[one, two].concat(), &pins).unwrap();
+        assert_eq!((p.fingerprints.len(), p.armored.matches("-----BEGIN").count()), (2, 1));
     }
 
     // One ed25519 key generated with GnuPG 2.4.4 to expire 2027-01-01, exported, its expiry
