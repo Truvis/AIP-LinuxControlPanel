@@ -792,8 +792,10 @@ The pages under Diagnose:
   from Server-Timing), download and upload over several connections at once (one TCP
   connection is limited to window × 8 / RTT, RFC 6349), latency while each direction runs
   (bufferbloat, also as round trips per minute, the unit of the IETF responsiveness draft:
-  probes count once the parallel transfers have run 0.75 s, so TCP's ramp-up and the gaps
-  between rounds, where the queue isn't full yet, don't pull the figure down) and loss. Data: small up to 25 MB down and 10 up, normal 50 and 20, large 100 and 25. Live
+  a probe counts once the parallel transfers have run 0.75 s, while all of them still run and
+  the link is busy, so TCP's ramp-up, the gaps between rounds and a round's tail, where the
+  queue isn't full, don't pull the figure down; and as an empty queue answers many more probes
+  a second than a full one, each stands for the time until the next, up to 250 ms, in the median) and loss. Data: small up to 25 MB down and 10 up, normal 50 and 20, large 100 and 25. Live
   sparklines of the interface's rate and the latency while it runs; `x` stops it, `p` hides the
   address and location for screenshots.
 - **Path**: `mtr` report (loss and latency per hop), else `tracepath` (hops and path MTU). Loss
