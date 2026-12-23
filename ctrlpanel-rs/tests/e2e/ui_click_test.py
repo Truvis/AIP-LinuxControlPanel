@@ -168,7 +168,8 @@ def try_control(where, label, keyname, x, y, restore):
             restore()
 
 
-SKIP_HINTS = {"q", "?", "R", "/", "↑↓", "Ctrl-U"}
+# T too: the next colour theme, and this test knows the keys by the Night theme's colours
+SKIP_HINTS = {"q", "?", "R", "T", "/", "↑↓", "Ctrl-U"}
 pump(5)
 for sec in SECTIONS:
     key(sec, 3)
