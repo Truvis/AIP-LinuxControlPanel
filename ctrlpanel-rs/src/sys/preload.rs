@@ -183,6 +183,16 @@ fn problems(root: &Root, value: &str, system: bool) -> Vec<(Level, String)> {
     paths_in(value).iter().filter_map(|p| judge_path(root, p, system)).collect()
 }
 
+/// What is wrong with a value's paths, for a note: alerts first, three at most and how many more.
+fn noted(found: &[(Level, String)]) -> String {
+    let (alerts, others): (Vec<_>, Vec<_>) = found.iter().partition(|(l, _)| *l == Level::Alert);
+    let mut n: String = alerts.iter().chain(&others).take(3).map(|(_, w)| format!("{w}. ")).collect();
+    if found.len() > 3 {
+        n.push_str(&format!("(and {} more) ", found.len() - 3));
+    }
+    n
+}
+
 // ------------------------------------------------------------------------------- /etc/ld.so.preload
 
 /// The explanation that goes with every library found in /etc/ld.so.preload.
@@ -343,12 +353,7 @@ fn scan_text(root: &Root, hits: &mut Vec<Hit>, path: &str, text: &str, system: b
         }
         if let Some(var) = ld_var(t) {
             let found = problems(root, value_after(t, var), system);
-            let mut n = note.to_string();
-            // Each problem goes in front of the general note.
-            for (_, w) in &found {
-                n = format!("{w}. {n}");
-            }
-            hits.push(Hit::new(level_for(var, &found), "setting", format!("{path}:{}", i + 1), t, n));
+            hits.push(Hit::new(level_for(var, &found), "setting", format!("{path}:{}", i + 1), t, noted(&found) + note));
         }
     }
     env_files
@@ -759,10 +764,7 @@ pub fn processes(root: &Root) -> Scan {
         let mut states: Vec<&str> = procs.iter().map(|(_, s)| s.as_str()).filter(|s| !s.is_empty()).collect();
         states.sort();
         states.dedup();
-        let mut note = String::new();
-        for (_, w) in &found {
-            note.push_str(&format!("{w}. "));
-        }
+        let mut note = noted(&found);
         if !states.is_empty() {
             note.push_str(&format!("{}. ", states.join("; ")));
         }
@@ -1035,6 +1037,19 @@ mod tests {
         ] {
             assert_eq!(ld_var(l), want, "{l}");
         }
+    }
+
+    /// A line that names very many libraries (anybody's ~/.profile, a process's environment) is
+    /// judged whole, in time that grows with it, and its note names a few of them, the worst first.
+    #[test]
+    fn a_line_of_many_libraries() {
+        let long = format!("export LD_PRELOAD={}/tmp/evil.so\n", (0..150_000).map(|i| format!("/no{i}:")).collect::<String>());
+        let root = tree("many", &[("/root/.profile", &long)]);
+        let t = std::time::Instant::now();
+        let hits = settings(&root, None);
+        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+        assert!(hits.len() == 1 && hits[0].level == Level::Alert && hits[0].note.starts_with("/tmp/evil.so is in a temporary directory. ") && hits[0].note.contains("and 149998 more") && hits[0].note.len() < 1000, "{}", crate::util::ellipsize(&hits[0].note, 300));
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// Each kind of settings file at its level; EnvironmentFile= targets followed; continued lines
