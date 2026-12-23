@@ -33,6 +33,8 @@
 -a always,exit -F arch=b64 -F dir=/etc/sudoers.d -F perm=wa -F key=cp_privesc_sudoers
 ## b32 twin of the sudoers.d watch. [T1548.003] src: AUS/30-stig. test: needs a 32-bit binary
 -a always,exit -F arch=b32 -F dir=/etc/sudoers.d -F perm=wa -F key=cp_privesc_sudoers
+## /etc/sudoers-rs: sudo-rs (Ubuntu's sudo from 25.10 on) reads it instead of /etc/sudoers once it exists. [T1548.003] src: sudo-rs README; [new]. test: touch /etc/sudoers-rs && rm /etc/sudoers-rs
+-a always,exit -F arch=b64 -F path=/etc/sudoers-rs -F perm=wa -F key=cp_privesc_sudoers
 ## /etc/sudo.conf: its Plugin lines load shared objects into every sudo run as root. [T1548.003] src: [new]. test: touch /etc/sudo.conf
 -a always,exit -F arch=b64 -F path=/etc/sudo.conf -F perm=wa -F key=cp_privesc_sudoers
 ## /etc/doas.conf (OpenDoas on Arch and some minimal installs). [T1548.003] src: [new]. test: touch /etc/doas.conf && rm /etc/doas.conf (if it did not exist)

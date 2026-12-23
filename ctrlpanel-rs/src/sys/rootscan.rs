@@ -971,7 +971,7 @@ fn inode_flags(p: &Path) -> Option<u32> {
 
 /// The files that hold persistence and accounts.
 pub(crate) fn persistence_files(ctx: &Ctx) -> Vec<String> {
-    let mut v: Vec<String> = ["/etc/ld.so.preload", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/crontab", "/etc/rc.local", "/etc/rc.d/rc.local", "/etc/hosts", "/etc/resolv.conf", "/etc/profile", "/etc/bash.bashrc", "/etc/environment", "/root/.ssh/authorized_keys", "/root/.bashrc"].iter().map(|s| s.to_string()).collect();
+    let mut v: Vec<String> = ["/etc/ld.so.preload", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/sudoers-rs", "/etc/crontab", "/etc/rc.local", "/etc/rc.d/rc.local", "/etc/hosts", "/etc/resolv.conf", "/etc/profile", "/etc/bash.bashrc", "/etc/environment", "/root/.ssh/authorized_keys", "/root/.bashrc"].iter().map(|s| s.to_string()).collect();
     for d in ["/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/sudoers.d", "/etc/profile.d", "/var/spool/cron", "/var/spool/cron/crontabs", "/etc/systemd/system"] {
         v.extend(ctx.list(d).into_iter().map(|n| format!("{d}/{n}")).filter(|p| ctx.root.p(p).is_file()));
     }
