@@ -108,6 +108,8 @@ if command -v netplan >/dev/null; then
     # start the timer's service now instead of waiting the 180 s
     systemctl start "${unit%.timer}.service"
     check "the timer put the file back" wait_same /etc/netplan/50-test.yaml /tmp/np.before
+    # put back by a rename: a new file, still private, and no copy left beside it
+    check "still private (0600), nothing left beside it" sh -c '[ "$(stat -c %a /etc/netplan/50-test.yaml)" = 600 ] && ! ls -A /etc/netplan | grep -q ctrlpanel-undo'
     check "and the address" wait_addr tnp0 10.10.1.5
     systemctl stop "$unit" 2>/dev/null
     printf 'keep\n' | SUDO_EDITOR="sed -i s#addresses:#adresses:#" "$CP" net edit tnp0 --yes >/tmp/n8 2>&1; rc=$?

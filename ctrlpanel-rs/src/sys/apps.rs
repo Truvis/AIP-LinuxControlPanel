@@ -1109,13 +1109,14 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
     // name out of sha256sum's output, so cut gets the bare hash
     let still = format!("[ \"$(sha256sum < {} | cut -d' ' -f1)\" = {} ]", sq(path), crate::engine::sha256(new.as_bytes()));
     let mut restore = if existed {
-        // keep the original in /run/ctrlpanel (0700, root only): cp -p keeps its mode, owner and
-        // times, and rolling this change back deletes the copy; a kept change leaves it there until
-        // the next boot clears /run
+        // keep the original in /run/ctrlpanel (0700, root only): cp -p keeps its mode, ACLs, owner
+        // and times, and rolling this change back deletes the copy; a kept change leaves it there
+        // until the next boot clears /run. The timer puts it back with a rename, never by writing
+        // into the file sshd reads (sys::keep::restore).
         let orig = format!("/run/ctrlpanel/{unit}.orig");
         plan.steps.push(Step::Mkdir { path: "/run/ctrlpanel".into(), mode: 0o700 });
         plan.steps.push(Step::run_undo(&["cp", "-p", "--", path, &orig], &["rm", "-f", "--", &orig]));
-        format!("{still} && cp -p -- {} {}", sq(&orig), sq(path))
+        format!("{still} && {}", crate::sys::keep::restore(&orig, path))
     } else {
         // a new file: undoing it removes the file
         format!("{still} && rm -f -- {}", sq(path))
@@ -1484,7 +1485,7 @@ mod tests {
         assert_eq!(keep.secs, 180);
         let Step::Guard { argv } = &plan.steps[2] else { panic!("{:?}", plan.steps) };
         let script = argv.last().unwrap();
-        assert!(script.contains(&crate::engine::sha256(b"Port 22\n")) && script.contains("cp -p --"), "{script}");
+        assert!(script.contains(&crate::engine::sha256(b"Port 22\n")) && script.contains("cp -p -- '/run/ctrlpanel/") && script.contains("mv -f -- \"$t\" '/etc/ssh/sshd_config'"), "{script}");
         assert!(!script.contains("reload-or-restart") && !script.ends_with("&& "), "socket-activated and idle: only the file goes back: {script}");
         assert!(matches!(plan.steps.last(), Some(Step::Check { argv }) if argv == &["sshd", "-t"]));
         // removing: only files an administrator added
