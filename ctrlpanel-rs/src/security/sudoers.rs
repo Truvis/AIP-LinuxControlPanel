@@ -42,20 +42,16 @@ impl Line {
         format!("{}:{}", self.file, self.no)
     }
 
-    /// A Defaults line's options, and whether it is for everyone (not for one user, host,
-    /// command or target: `Defaults:bob`). None for any other line. Options are split at the
-    /// commas outside quotes, and spaces around their operator are dropped (`env_keep += "A B"`
-    /// reads `env_keep+="A B"`).
+    /// A Defaults line's options, and whether it is for everyone (not for some users, hosts,
+    /// commands or targets: `Defaults:bob, ann`). None for any other line. Options are split at the
+    /// commas outside quotes, spaces around their operator are dropped (`env_keep += "A B"` reads
+    /// `env_keep+="A B"`), and several ! are one when odd in number and none when even, as sudo
+    /// reads them.
     pub fn defaults(&self) -> Option<(bool, Vec<String>)> {
         let rest = self.text.strip_prefix("Defaults")?;
         let (global, rest) = match rest.chars().next()? {
             c if c.is_whitespace() => (true, rest),
-            // the binding may have spaces and a quoted name before the options
-            ':' | '@' | '>' | '!' => {
-                let r = rest[1..].trim_start();
-                let end = if let Some(q) = r.strip_prefix('"') { q.find('"').map_or(r.len(), |i| i + 2) } else { r.find(char::is_whitespace).unwrap_or(r.len()) };
-                (false, &r[end..])
-            }
+            ':' | '@' | '>' | '!' => (false, after_binding(&rest[1..])),
             _ => return None,
         };
         let mut out = vec![String::new()];
@@ -75,8 +71,8 @@ impl Line {
             }
             escaped = c == '\\' && !escaped;
         }
-        out.retain(|o| !o.is_empty());
-        Some((global, out))
+        let out = out.iter().map(|o| (o.len(), o.trim_start_matches('!'))).filter(|(_, o)| !o.is_empty());
+        Some((global, out.map(|(n, o)| if (n - o.len()) % 2 == 1 { format!("!{o}") } else { o.to_string() }).collect()))
     }
 
     /// Whether a rule carries this tag (`NOPASSWD:`, a space before the colon allowed), rather
@@ -157,6 +153,33 @@ impl Sudoers {
     }
 }
 
+/// What follows the names a Defaults line is for (toke.l's GOTDEFS): a list with blanks allowed
+/// around its commas, of names, quoted names and commands, or regular expressions of commands
+/// (`^...$`, to the last $ of the line). A backslash escapes a blank or a comma in a name.
+fn after_binding(s: &str) -> &str {
+    let mut rest = s;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '!');
+        let end = if let Some(q) = rest.strip_prefix('"') {
+            q.find('"').map(|i| i + 2)
+        } else if rest.starts_with('^') {
+            rest.rfind('$').map(|i| i + 1)
+        } else {
+            let mut escaped = false;
+            rest.find(|c: char| {
+                let ends = !escaped && (c.is_whitespace() || c == ',');
+                escaped = c == '\\' && !escaped;
+                ends
+            })
+        };
+        rest = &rest[end.unwrap_or(rest.len())..];
+        match rest.trim_start().strip_prefix(',') {
+            Some(r) => rest = r,
+            None => return rest,
+        }
+    }
+}
+
 /// `l` without its comment, and whether it had one. A # starts a comment unless a number follows
 /// (a user or group ID) or it is quoted or escaped.
 fn uncomment(l: &str) -> (&str, bool) {
@@ -210,15 +233,28 @@ fn logical_lines(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// An include line: whether it names a directory, and the path (quotes and escapes off).
+/// An include line: whether it names a directory, and the path (quotes and escapes off), which
+/// ends at the first blank that isn't quoted or escaped. sudo reads the file whatever comes after
+/// that (gram.y: "INCLUDE WORD error").
 fn include(l: &str) -> Option<(bool, String)> {
     let r = l.strip_prefix(['@', '#'])?.strip_prefix("include")?;
     let (dir, r) = match r.strip_prefix("dir") {
         Some(r) => (true, r),
         None => (false, r),
     };
-    let r = r.strip_prefix(|c: char| c.is_whitespace() || c == '"' || c == '/').map(|_| r.trim())?;
-    let p = r.strip_prefix('"').and_then(|q| q.strip_suffix('"')).map_or_else(|| r.replace("\\ ", " "), str::to_string);
+    let r = r.strip_prefix(|c: char| c.is_whitespace() || c == '"' || c == '/').map(|_| r.trim_start())?;
+    let p = match r.strip_prefix('"') {
+        Some(q) => q.split('"').next().unwrap_or(q).to_string(),
+        None => {
+            let mut escaped = false;
+            let end = r.find(|c: char| {
+                let ends = c.is_whitespace() && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            r[..end.unwrap_or(r.len())].replace("\\ ", " ")
+        }
+    };
     (!p.is_empty()).then_some((dir, p))
 }
 
@@ -297,6 +333,10 @@ mod tests {
             ("/etc/more/m", "Defaults m"),
         ]);
         assert_eq!(got, ["Defaults a", "Defaults local", "Defaults rel", "Defaults space", "Defaults space", "Defaults host", "Defaults a1", "Defaults b", "Defaults m", "Defaults z"]);
+        // what follows the path isn't part of it: a comment, or anything else (gram.y's include)
+        for t in ["#include /etc/a # site rules\n", "@include /etc/a # site rules\n", "@include /etc/a junk\n", "#include \"/etc/a\" # x\n", "#includedir /etc/d # x\n"] {
+            assert_eq!(texts(&[("/etc/sudoers", t), ("/etc/a", "Defaults a"), ("/etc/d/a", "Defaults a")]), ["Defaults a"], "{t}");
+        }
         let s = read(&[("/etc/sudoers", "@include /etc/gone\nDefaults x\n")]).unwrap();
         assert_eq!((s.unread, s.lines.len()), (vec!["/etc/gone".to_string()], 1));
         let s = read(&[("/etc/sudoers", "Defaults x\n@include /etc/sudoers\n@include /etc/sudoers\n")]).unwrap();
@@ -311,6 +351,25 @@ mod tests {
         assert_eq!(l("Defaults\tuse_pty, passprompt=\"a, b\" , env_keep += \"A B\"").defaults(), Some((true, vec!["use_pty".into(), "passprompt=\"a, b\"".into(), "env_keep+=\"A B\"".into()])));
         for t in ["Defaults:bob !authenticate", "Defaults: bob !authenticate", "Defaults@host !authenticate", "Defaults>root !authenticate", "Defaults!/bin/x !authenticate", "Defaults:\"a b\" !authenticate"] {
             assert_eq!(l(t).defaults(), Some((false, vec!["!authenticate".into()])), "{t}");
+        }
+        // a list after the binding, with blanks around its commas; a regular expression; several
+        // ! are one when odd in number, none when even
+        for t in [
+            "Defaults:daemon, bob !authenticate",
+            "Defaults:daemon , bob\t!authenticate",
+            "Defaults:!daemon,!!bob !authenticate",
+            "Defaults:\"a, b\" , bob !authenticate",
+            "Defaults:a\\ b, bob !authenticate",
+            "Defaults!/usr/bin/id, /usr/bin/ls !authenticate",
+            "Defaults!^/usr/bin/(id|ls) .*$ !authenticate",
+            "Defaults:bob !!!authenticate",
+            "Defaults:bob ! authenticate",
+        ] {
+            assert_eq!(l(t).defaults(), Some((false, vec!["!authenticate".into()])), "{t}");
+        }
+        assert_eq!(l("Defaults !!!authenticate, !!use_pty, !!!!x").defaults(), Some((true, vec!["!authenticate".into(), "use_pty".into(), "x".into()])));
+        for t in ["Defaults:", "Defaults:bob", "Defaults:bob,", "Defaults:\"bob", "Defaults!^x", "Defaults:,"] {
+            assert_eq!(l(t).defaults(), Some((false, vec![])), "{t}");
         }
         assert_eq!(l("root ALL=ALL").defaults(), None);
         for t in ["a ALL=NOPASSWD:ALL", "a ALL=(ALL) NOPASSWD : ALL", "a ALL=(ALL)NOPASSWD: ALL", "a ALL=SETENV:NOPASSWD:ALL"] {
