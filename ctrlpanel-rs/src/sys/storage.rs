@@ -146,8 +146,9 @@ impl Answer {
 /// How long a network file system has to answer before it counts as not answering.
 pub const NET_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Mount points whose statvfs is still waiting in the kernel. Looked at again, they answer No at
-/// once: a thread blocked there can't be stopped, so another one would only wait behind it.
+/// Mount points, and devices, whose question is still waiting in the kernel. Looked at again, they
+/// answer No at once: a thread blocked there can't be stopped, so another one would only wait behind
+/// it.
 static WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// statvfs(3) of `path` within `limit`, on a thread of its own: whether the file system
@@ -158,31 +159,38 @@ pub fn probe(path: &str, limit: std::time::Duration) -> (Answer, Option<Numbers>
 
 /// [`probe`] with the call to make, for tests.
 fn probe_with(path: &str, limit: std::time::Duration, call: Statvfs) -> (Answer, Option<Numbers>) {
+    match within(path, limit, call) {
+        Ok(Some(Ok(v))) => (Answer::Yes, Some(v)),
+        Ok(Some(Err(e))) if e == libc::ESTALE => (Answer::Stale, None),
+        Ok(Some(Err(e))) => (Answer::Error(std::io::Error::from_raw_os_error(e).to_string()), None),
+        Ok(None) => (Answer::No, None),
+        Err(e) => (Answer::Error(e), None),
+    }
+}
+
+/// What `call` says of `path`, on a thread of its own, or None when it doesn't within `limit` (or an
+/// earlier question about `path` still waits). Err: there was no thread to ask from.
+pub(crate) fn within<T: Send + 'static>(path: &str, limit: std::time::Duration, call: fn(&str) -> T) -> Result<Option<T>, String> {
     let lock = || WAITING.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut w = lock();
         if w.iter().any(|p| p == path) {
-            return (Answer::No, None);
+            return Ok(None);
         }
         w.push(path.to_string());
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let p = path.to_string();
-    let started = std::thread::Builder::new().name("statvfs".into()).spawn(move || {
+    let started = std::thread::Builder::new().name("ask".into()).spawn(move || {
         let r = call(&p);
         WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != p);
         let _ = tx.send(r);
     });
     if let Err(e) = started {
         lock().retain(|x| x != path);
-        return (Answer::Error(format!("no thread to ask it from: {e}")), None);
+        return Err(format!("no thread to ask it from: {e}"));
     }
-    match rx.recv_timeout(limit) {
-        Ok(Ok(v)) => (Answer::Yes, Some(v)),
-        Ok(Err(e)) if e == libc::ESTALE => (Answer::Stale, None),
-        Ok(Err(e)) => (Answer::Error(std::io::Error::from_raw_os_error(e).to_string()), None),
-        Err(_) => (Answer::No, None),
-    }
+    Ok(rx.recv_timeout(limit).ok())
 }
 
 /// Pseudo and virtual file systems, left out of the mount list unless all are asked for;

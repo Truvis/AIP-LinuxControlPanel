@@ -55,6 +55,9 @@ pub struct Nbd {
     pub mounted: Vec<String>,
     /// What else uses it: LVM volumes, LUKS devices and RAID arrays on it, swap.
     pub held: Vec<String>,
+    /// Why it couldn't be told whether anything uses it that isn't in those lists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsure: Vec<String>,
 }
 
 /// One iSCSI target: a node record, logged in or not.
@@ -74,6 +77,9 @@ pub struct Iscsi {
     pub mounted: Vec<String>,
     /// What else uses them: LVM volumes, LUKS devices and RAID arrays on them, swap.
     pub held: Vec<String>,
+    /// Why it couldn't be told whether anything uses them that isn't in those lists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsure: Vec<String>,
 }
 
 /// Network block devices.
@@ -165,6 +171,53 @@ fn uses(ctx: &Ctx, mounts: &str, swaps: &str, dev: &str) -> (Vec<String>, Vec<St
     (mounted, held)
 }
 
+/// Whether something has the disk `path` to itself, which is how the kernel keeps a file system, a
+/// volume or an array and everybody else apart: O_EXCL on a block device is refused with EBUSY then
+/// (open(2)), also when it is a partition that is used. The mounts name one device of a btrfs that
+/// spans several and none of a ZFS pool's, and neither is a holder in sysfs. Err: it can't be told.
+///
+/// Read-only and closed at once: udev looks at a disk again only when one opened for writing is
+/// closed. With a time limit, as opening a disk waits while its session is being recovered.
+fn claimed(path: &str) -> Result<bool, String> {
+    fn open(path: &str) -> std::io::Result<bool> {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(path) {
+            Ok(f) if f.metadata()?.file_type().is_block_device() => Ok(false),
+            Ok(_) => Err(std::io::Error::other("not a block device")),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+    match crate::sys::storage::within(path, crate::sys::storage::NET_LIMIT, open) {
+        Ok(Some(r)) => r.map_err(|e| crate::util::plain_io(&e.to_string())),
+        Ok(None) => Err("it doesn't answer".into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`uses`] of `dev`, and where that finds nothing, whether the kernel says it is in use all the
+/// same (`claimed`: see there): (mounted, held, why it can't be told).
+fn used(ctx: &Ctx, mounts: &str, swaps: &str, dev: &str, claimed: fn(&str) -> Result<bool, String>) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mounted, mut held) = uses(ctx, mounts, swaps, dev);
+    let mut unsure = Vec::new();
+    if mounted.is_empty() && held.is_empty() {
+        match claimed(&format!("/dev/{dev}")) {
+            Ok(true) => held.push(format!("something that has /dev/{dev} to itself (a btrfs of several disks, a ZFS pool)")),
+            Ok(false) => {}
+            Err(e) => unsure.push(format!("/dev/{dev}: {e}")),
+        }
+    }
+    (mounted, held, unsure)
+}
+
+/// The preview's word on a disk that may be in use (see [`claimed`]). Not a refusal: the disk of a
+/// server that is gone can't be opened, and disconnecting is what is left to do with it.
+fn unsure_note(plan: &mut Plan, unsure: &[String]) {
+    if !unsure.is_empty() {
+        plan.notes.push(format!("couldn't tell whether a btrfs of several disks or a ZFS pool uses it ({}): check before you go on", unsure.join("; ")));
+    }
+}
+
 /// Err when `what` is in use: disconnecting it would break what is mounted from it, or what runs on
 /// a volume made of it (a virtual machine's disk).
 fn refuse_used(what: &str, mounted: &[String], held: &[String]) -> Result<(), String> {
@@ -172,7 +225,7 @@ fn refuse_used(what: &str, mounted: &[String], held: &[String]) -> Result<(), St
         return Err(format!("{what} is mounted on {}: unmount it first", mounted.join(", ")));
     }
     if !held.is_empty() {
-        return Err(format!("{what} is in use by {}: stop that first (vgchange -an, cryptsetup close, mdadm --stop, swapoff)", held.join(", ")));
+        return Err(format!("{what} is in use by {}: stop that first (vgchange -an, cryptsetup close, mdadm --stop, swapoff, umount, zpool export)", held.join(", ")));
     }
     Ok(())
 }
@@ -304,6 +357,8 @@ pub fn read(ctx: &Ctx) -> State {
     let mut st = State { nbd_client: ctx.have("nbd-client"), nbd_module: ctx.exists("/sys/module/nbd"), udevadm: ctx.have("udevadm"), iscsiadm: ctx.have("iscsiadm"), ..Default::default() };
     let mounts = ctx.file("/proc/self/mounts").unwrap_or_default();
     let swaps = ctx.file("/proc/swaps").unwrap_or_default();
+    // a test's devices aren't this machine's
+    let claimed = if ctx.is_fake() { |_: &str| Ok(false) } else { claimed };
     let mut by_dev: BTreeMap<String, Nbd> = BTreeMap::new();
     for (dev, host, export, opts) in nbdtab(&ctx.file(NBDTAB).unwrap_or_default()) {
         by_dev.insert(dev.clone(), Nbd { dev, host, export, opts, ..Default::default() });
@@ -319,7 +374,8 @@ pub fn read(ctx: &Ctx) -> State {
     }
     for n in by_dev.values_mut() {
         n.boot = nbd_wanted(ctx, &n.dev) || nbd_enabled(ctx, &n.dev);
-        (n.mounted, n.held) = uses(ctx, &mounts, &swaps, &n.dev);
+        // (one that isn't connected is only looked up: nothing has it to itself any more)
+        (n.mounted, n.held, n.unsure) = used(ctx, &mounts, &swaps, &n.dev, if n.connected { claimed } else { |_| Ok(false) });
     }
     st.nbd = by_dev.into_values().collect();
     if st.iscsiadm {
@@ -342,9 +398,10 @@ pub fn read(ctx: &Ctx) -> State {
         }
         for i in list.iter_mut() {
             for d in &i.disks {
-                let (m, h) = uses(ctx, &mounts, &swaps, d);
+                let (m, h, u) = used(ctx, &mounts, &swaps, d, claimed);
                 i.mounted.extend(m);
                 i.held.extend(h);
+                i.unsure.extend(u);
             }
             // an array over two of its disks is one thing in the way
             i.held.sort();
@@ -452,6 +509,7 @@ pub fn nbd_disconnect_plan(ctx: &Ctx, st: &State, dev: &str) -> Result<Plan, Str
     let n = st.nbd.iter().find(|n| n.dev == dev).ok_or_else(|| format!("no NBD device {}", crate::util::sanitize(dev)))?;
     refuse_used(&format!("/dev/{dev}"), &n.mounted, &n.held)?;
     let mut plan = Plan::new(format!("Disconnect /dev/{dev}{}", if n.host.is_empty() { String::new() } else { format!(" ({} on {})", n.export, n.host) }), "netdisk");
+    unsure_note(&mut plan, &n.unsure);
     if n.connected {
         let undo = if n.host.is_empty() { vec!["true".to_string()] } else { vec!["nbd-client".to_string(), dev.to_string()] };
         plan.steps.push(Step::Run { argv: vec!["nbd-client".into(), "-d".into(), format!("/dev/{dev}")], undo: Some(undo) });
@@ -645,8 +703,10 @@ pub fn down_plan(st: &State, what: &str) -> Result<Plan, String> {
         if n.host.is_empty() {
             return Err(format!("/dev/{w} isn't in {NBDTAB}, so it couldn't be brought back: disconnect it with x"));
         }
-        return Ok(Plan::new(format!("Disconnect /dev/{w} for now ({} on {}; its configuration stays)", n.export, n.host), "netdisk")
-            .step(Step::Run { argv: vec!["nbd-client".into(), "-d".into(), format!("/dev/{w}")], undo: Some(vec!["nbd-client".into(), w.into()]) }));
+        let mut plan = Plan::new(format!("Disconnect /dev/{w} for now ({} on {}; its configuration stays)", n.export, n.host), "netdisk")
+            .step(Step::Run { argv: vec!["nbd-client".into(), "-d".into(), format!("/dev/{w}")], undo: Some(vec!["nbd-client".into(), w.into()]) });
+        unsure_note(&mut plan, &n.unsure);
+        return Ok(plan);
     }
     if let Some(i) = st.iscsi.iter().find(|i| i.target == what.trim()) {
         if !i.logged_in {
@@ -654,7 +714,9 @@ pub fn down_plan(st: &State, what: &str) -> Result<Plan, String> {
         }
         refuse_used("its disk", &i.mounted, &i.held)?;
         let node = |op: &str| -> Vec<String> { ["iscsiadm", "-m", "node", "-T", &i.target, "-p", &i.portal, op].iter().map(|s| s.to_string()).collect() };
-        return Ok(Plan::new(format!("Log out of the iSCSI target {} for now (its node record stays)", i.target), "netdisk").step(Step::Run { argv: node("--logout"), undo: Some(node("--login")) }));
+        let mut plan = Plan::new(format!("Log out of the iSCSI target {} for now (its node record stays)", i.target), "netdisk").step(Step::Run { argv: node("--logout"), undo: Some(node("--login")) });
+        unsure_note(&mut plan, &i.unsure);
+        return Ok(plan);
     }
     Err(format!("no NBD device or iSCSI target {}", crate::util::sanitize(what)))
 }
@@ -669,6 +731,7 @@ pub fn iscsi_logout_plan(st: &State, target: &str) -> Result<Plan, String> {
         v
     };
     let mut plan = Plan::new(format!("Log out of the iSCSI target {} at {}{}", i.target, i.portal, if i.disks.is_empty() { String::new() } else { format!(" (/dev/{})", i.disks.join(", /dev/")) }), "netdisk");
+    unsure_note(&mut plan, &i.unsure);
     if i.logged_in {
         plan.steps.push(Step::Run { argv: node(&["--logout"]), undo: Some(node(&["--login"])) });
     }
@@ -898,6 +961,42 @@ mod tests {
         assert!(nbd_disconnect_plan(&ctx, &st, "nbd0").unwrap_err().contains("in use by vg-idle"));
         assert!(iscsi_logout_plan(&st, "iqn.2026-12.test:d1").unwrap_err().contains("mounted on /srv"));
         let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// A disk that is part of a ZFS pool, or of a btrfs the mounts name another disk of: only the kernel
+    /// knows, and logging out is refused. One it can't be asked about isn't taken for free, nor
+    /// refused: a disk whose server is gone can't be opened, and has to be let go of.
+    #[test]
+    fn used_by_what_no_list_names() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-netdisk-excl-{}", std::process::id())));
+        root.write_atomic("/sys/class/block/sdb/size", b"1\n", 0o644, None).unwrap();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let ask = |claimed: fn(&str) -> Result<bool, String>| used(&ctx, "tank /tank zfs rw 0 0\n/dev/sdc /data btrfs rw 0 0\n", "", "sdb", claimed);
+        let _ = std::fs::remove_dir_all(&root.0);
+        let target = "iqn.2026-12.test:d1";
+        let plans = |(mounted, held, unsure): (Vec<String>, Vec<String>, Vec<String>)| {
+            let nbd = Nbd { dev: "nbd0".into(), host: "h".into(), connected: true, mounted: mounted.clone(), held: held.clone(), unsure: unsure.clone(), ..Default::default() };
+            let st = State { nbd: vec![nbd], iscsi: vec![Iscsi { target: target.into(), logged_in: true, mounted, held, unsure, ..Default::default() }], ..Default::default() };
+            [down_plan(&st, "nbd0"), down_plan(&st, target), iscsi_logout_plan(&st, target), nbd_disconnect_plan(&ctx, &st, "nbd0")]
+        };
+        for p in plans(ask(|d| Ok(d == "/dev/sdb"))) {
+            assert!(p.unwrap_err().contains("in use by something that has /dev/sdb to itself"));
+        }
+        for p in plans(ask(|_| Err("it doesn't answer".into()))) {
+            assert!(p.unwrap().notes.iter().any(|n| n.contains("couldn't tell") && n.contains("/dev/sdb: it doesn't answer")));
+        }
+        for p in plans(ask(|_| Ok(false))) {
+            assert!(!p.unwrap().notes.iter().any(|n| n.contains("couldn't tell")));
+        }
+        // asked of what is there: only EBUSY is an answer, and only of a block device
+        assert!(claimed("/dev/null").unwrap_err().contains("not a block device") && claimed("/nonexistent/sdb").unwrap_err().contains("No such file"));
+        for l in std::fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines() {
+            let dev = l.split(' ').next().unwrap_or("");
+            // (without root, or in a container, it can't be opened)
+            if let (true, Ok(busy)) = (dev.starts_with("/dev/"), claimed(dev)) {
+                assert!(busy, "{l}");
+            }
+        }
     }
 
     /// The names in the undo of a logout are arguments: a server can answer discovery with any name, and
