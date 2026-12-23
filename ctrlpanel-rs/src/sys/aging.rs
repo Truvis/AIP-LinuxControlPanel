@@ -77,6 +77,17 @@ pub fn date_to_day(s: &str) -> Option<i64> {
     (day_to_date(days) == format!("{:04}-{m:02}-{d:02}", if m <= 2 { y + 1 } else { y })).then_some(days)
 }
 
+/// The chage arguments that put `a` back as it was for `user`: -1 empties a field, so an unset one is
+/// unset again. The last-change day too: left alone, it stayed at the 0 that forces a new password.
+fn chage_back(a: &Aging, user: &str) -> Vec<String> {
+    let mut args = vec!["chage".to_string()];
+    for (opt, v) in [("-m", a.min), ("-M", a.max), ("-W", a.warn), ("-I", a.inactive), ("-E", a.expire), ("-d", a.last)] {
+        args.extend([opt.to_string(), v.unwrap_or(-1).to_string()]);
+    }
+    args.extend(["--".to_string(), user.to_string()]);
+    args
+}
+
 /// The chage arguments that set `a` for `user` (an unset field is -1, which chage reads as
 /// "no limit"; the last-change day is left alone when unset).
 fn chage_args(a: &Aging, user: &str, force: bool) -> Vec<String> {
@@ -114,7 +125,7 @@ pub fn plan(user: &str, cur: &Aging, new: &Aging, force: bool, today: i64, me: &
         return Err("nothing changed".into());
     }
     // the undo puts every field back, the last-change day included (so a forced change is undone)
-    let mut p = Plan::new(format!("Change password aging of {user}"), "users").step(Step::Run { argv: chage_args(new, user, force), undo: Some(chage_args(cur, user, false)) });
+    let mut p = Plan::new(format!("Change password aging of {user}"), "users").step(Step::Run { argv: chage_args(new, user, force), undo: Some(chage_back(cur, user)) });
     if force {
         p.notes.push(format!("{user} must choose a new password at the next login; a login by SSH key may then be refused until they do (PAM's password change needs a terminal)"));
     }
@@ -170,6 +181,11 @@ mod tests {
         let Step::Run { argv, undo: Some(u) } = &p.steps[0] else { panic!() };
         assert_eq!(argv.join(" "), "chage -m 0 -M 90 -W 7 -I -1 -E 21000 -d 0 -- ann");
         assert_eq!(u.join(" "), "chage -m 0 -M 99999 -W 7 -I -1 -E -1 -d 20400 -- ann");
+        // the undo empties what was empty (-1): the last-change day too, or a forced change stays forced
+        let bare = Aging::default();
+        let p = plan("ann", &bare, &Aging { max: Some(90), ..bare.clone() }, true, 20500, "root").unwrap();
+        let Step::Run { undo: Some(u), .. } = &p.steps[0] else { panic!() };
+        assert_eq!(u.join(" "), "chage -m -1 -M -1 -W -1 -I -1 -E -1 -d -1 -- ann");
         // expiring yourself is refused; nothing changed is refused
         assert!(plan("root", &cur, &Aging { expire: Some(20500), ..cur.clone() }, false, 20500, "root").is_err());
         assert!(plan("ann", &cur, &Aging { expire: Some(20500), ..cur.clone() }, false, 20500, "ann").is_err());
