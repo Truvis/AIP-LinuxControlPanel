@@ -10,9 +10,10 @@
 # journal, after systemd forgets the unit too), then passing again; stor-backup-health and
 # Troubleshooting follow. borgmatic's packaged units with a configuration of the test's: run,
 # failing with a wrong passphrase, unconfigured. Cron: a restic line run now through
-# systemd-run, a line cron runs found in cron's log, a file cron skips (Debian: a dot in the
-# name; cronie: executable), rsnapshot's last snapshot, a remote destination that makes
-# stor-backup-jobs pass. Each result is read back from systemd, the journal or the tool.
+# systemd-run, one with variables in braces and input run as cron would, a line cron runs found in
+# cron's log, a file cron skips (Debian: a dot in the name; cronie: executable), rsnapshot's last
+# snapshot, a remote destination that makes stor-backup-jobs pass. Each result is read back from
+# systemd, the journal or the tool.
 #   sh e2e-backups.sh [path to ctrlpanel]
 
 set -u
@@ -53,7 +54,7 @@ debian=0; [ -e /etc/debian_version ] && debian=1
 cleanup() {
     for t in /etc/systemd/system/e2e-restic-*.timer; do [ -e "$t" ] && systemctl disable --now "$(basename "$t")" >/dev/null 2>&1; done
     rm -f /etc/systemd/system/e2e-restic-*.service /etc/systemd/system/e2e-restic-*.timer /var/lib/systemd/timers/stamp-e2e-restic-*.timer /etc/e2e-restic.env /etc/e2e-restic.pw /etc/e2e-rsnapshot.conf
-    rm -f /etc/cron.d/e2e-backup /etc/cron.d/e2e-cronlog /etc/cron.d/e2e.backup /etc/cron.d/e2e-skipped /etc/cron.d/e2e-remote /etc/cron.d/e2e-rsnap
+    rm -f /etc/cron.d/e2e-backup /etc/cron.d/e2e-cronlog /etc/cron.d/e2e.backup /etc/cron.d/e2e-skipped /etc/cron.d/e2e-remote /etc/cron.d/e2e-rsnap /etc/cron.d/e2e-vars-backup
     [ -e /etc/borgmatic/config.yaml.e2e-saved ] && mv /etc/borgmatic/config.yaml.e2e-saved /etc/borgmatic/config.yaml
     [ -e /etc/borgmatic/.e2e-made ] && rm -f /etc/borgmatic/config.yaml /etc/borgmatic/.e2e-made
     rm -rf /srv/e2e-bak /var/cache/e2e-restic
@@ -192,6 +193,16 @@ before=$(snaps)
 settle ctrlpanel-run-etc-cron-d-e2e-backup-1.service
 t "run now: a transient service runs the command, restic has one more snapshot" "[ \"\$(snaps)\" = $((before + 1)) ]"
 t "  its output in the journal" "journalctl -u ctrlpanel-run-etc-cron-d-e2e-backup-1 --no-pager | grep -q 'snapshot .* saved'"
+# run now is what cron runs: ${...} filled in by the shell (systemd empties it otherwise), \% a %,
+# the variables above the line set and only those, what follows a bare % the input. The line prints
+# a path into a file, nothing else.
+printf '%s\n' "E2E_OUT=\"$B/line.txt\"" 'E2E_WORD = "a $b \ c"' '30 3 1 1 * root D=/srv/e2e; { echo "${D}/x $(date +\%Y) ${E2E_WORD} [${E2E_LATER-}]"; pwd; cat; } > ${E2E_OUT}%one%two' 'E2E_LATER=no' > /etc/cron.d/e2e-vars-backup
+chmod 644 /etc/cron.d/e2e-vars-backup
+"$CP" backups run /etc/cron.d/e2e-vars-backup:3 --yes >/tmp/r.out 2>&1
+settle ctrlpanel-run-etc-cron-d-e2e-vars-backup-3.service
+printf '%s\n' "/srv/e2e/x $(date +%Y) a \$b \\ c []" "$(getent passwd root | cut -d: -f6)" one two > "$B/want.txt"
+check "run now: \${...}, \\%, the crontab's variables, its home and its input as cron has them" cmp "$B/line.txt" "$B/want.txt"
+t "  the variables named, their values not shown nor kept in the history" "grep -q E2E_WORD /tmp/r.out && ! grep -qF 'a \$b' /tmp/r.out && ! grep -rqF 'a \$b' /var/lib/ctrlpanel && ! ls /run/ctrlpanel-run-*.env"
 if [ $debian = 1 ]; then skipped=/etc/cron.d/e2e.backup; mode=644; why="name"; else skipped=/etc/cron.d/e2e-skipped; mode=755; why="cronie"; fi
 printf '0 4 * * * root %s -r %s/restic backup %s/data\n' "$RESTIC" "$B" "$B" > "$skipped"
 chmod $mode "$skipped"

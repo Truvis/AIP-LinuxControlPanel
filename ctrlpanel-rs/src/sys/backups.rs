@@ -153,6 +153,9 @@ pub struct Job {
     pub command: String,
     /// cron: the user it runs as.
     pub user: String,
+    /// cron: the variables set above the line. Not in --json: a crontab is where RESTIC_PASSWORD= is kept.
+    #[serde(skip)]
+    pub env: Vec<(String, String)>,
     /// The schedule as written (OnCalendar= values, cron fields, "cron.daily").
     pub schedule: String,
     /// How many seconds apart that is (None: once per boot, or not known).
@@ -960,6 +963,47 @@ fn systemd_jobs(ctx: &Ctx, mounts: &[(String, String, String)]) -> Vec<Job> {
     jobs
 }
 
+/// A crontab's `NAME = value` line as cron reads it (load_env, cronie's env.c): quotes around the name or
+/// the value go, spaces around them too. None for anything else, and for a name no shell has.
+fn cron_env(line: &str) -> Option<(String, String)> {
+    let l = line.trim();
+    let quoted = |s: &str| s.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let (name, rest) = match quoted(l) {
+        Some(q) => l[1..].split_once(q)?,
+        None => l.split_at(l.find(|c: char| c == '=' || c.is_whitespace())?),
+    };
+    let v = rest.trim_start().strip_prefix('=')?.trim_start();
+    let value = match quoted(v) {
+        Some(q) => v[1..].split_once(q).filter(|(_, after)| after.trim().is_empty())?.0,
+        None => v,
+    };
+    let word = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    word.then(|| (name.to_string(), value.to_string()))
+}
+
+/// A cron line's command as cron splits it (do_command.c): `\%` is a `%`; the first bare `%` ends the
+/// command, and what follows it is the command's input, where each further one starts a new line.
+fn cron_command(cmd: &str) -> (String, Option<String>) {
+    let mut out = String::new();
+    let mut it = cmd.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        match (c, it.peek().map(|(_, n)| *n)) {
+            ('%', _) => return (out, Some(cmd[i + 1..].to_string())),
+            ('\\', Some('%')) => {
+                out.push('%');
+                it.next();
+            }
+            // a pair: the second backslash escapes nothing
+            ('\\', Some(n)) => {
+                out.extend(['\\', n]);
+                it.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    (out, None)
+}
+
 /// A crontab line: (schedule, user, command); None for comments, settings and blank lines.
 /// System crontabs (/etc/crontab, /etc/cron.d) have the user field.
 pub fn cron_line(l: &str, system: bool) -> Option<(String, String, String)> {
@@ -1034,7 +1078,14 @@ fn cron_jobs(ctx: &Ctx, mounts: &[(String, String, String)]) -> Vec<Job> {
         let name = base(&path).to_string();
         let cron_d = path.starts_with("/etc/cron.d/");
         let skip = cron_skips(ctx.family, &name, ctx.root.stat(&path), cron_d);
+        let mut env: Vec<(String, String)> = Vec::new();
         for (i, l) in text.lines().enumerate() {
+            // a variable holds for the lines below it
+            if let Some((k, v)) = cron_env(l) {
+                env.retain(|(n, _)| *n != k);
+                env.push((k, v));
+                continue;
+            }
             let Some((sched, user, cmd)) = cron_line(l, system) else { continue };
             let named = name.to_ascii_lowercase().contains("backup") && !NOT_BACKUPS.contains(&name.as_str());
             let found = find_tool(ctx, &cmd);
@@ -1058,6 +1109,7 @@ fn cron_jobs(ctx: &Ctx, mounts: &[(String, String, String)]) -> Vec<Job> {
                 kind,
                 file: path.clone(),
                 user: if system { user } else { owner.clone() },
+                env: env.clone(),
                 every: cron_every(&sched),
                 schedule: sched,
                 scheduled: skip.is_none(),
@@ -1216,7 +1268,17 @@ pub fn find<'a>(st: &'a State, which: &str) -> Result<&'a Job, String> {
 
 /// Run a job now. A systemd job: its service starts in the background (`systemctl start
 /// --no-block`), as its timer would. A cron line: a transient service runs the command as its
-/// user (`systemd-run`), so that it goes on after ctrlpanel and its output is in the journal.
+/// user (`systemd-run`), so that it goes on after ctrlpanel and its output is in the journal; with
+/// what cron gives it: its shell, `%` and `\%` ([`cron_command`]), its home as the directory, and the
+/// crontab's variables.
+///
+/// systemd replaces `${NAME}` in a service's arguments itself, with nothing where the service has no such
+/// variable: `find ${D}/ -mtime +30` in a cron line that sets D reached sh as `find / -mtime +30`. So every
+/// `$` is passed as `$$`, which every version turns back into one (systemd.service(5), COMMAND LINES;
+/// systemd-run's --expand-environment=no is of version 254).
+///
+/// The variables go in a file of root's only that systemd reads as it starts the service, and that is
+/// deleted then: on the command line a password would show in ps, in the preview and in the history.
 pub fn run_plan(j: &Job, systemd: bool) -> Result<Plan, String> {
     if j.kind == Kind::Agent {
         return Err(format!("{} is an agent: its backups start from the backup server", j.service));
@@ -1234,9 +1296,30 @@ pub fn run_plan(j: &Job, systemd: bool) -> Result<Plan, String> {
         }
         let unit = transient_unit(&j.name);
         let user = if j.user.is_empty() { "root".to_string() } else { j.user.clone() };
-        let mut argv = owned(&["systemd-run", "--unit", &unit, "--uid", &user, "--description", &format!("{} (ctrlpanel: run now)", j.name), "--", "/bin/sh", "-c"]);
-        argv.push(j.command.clone());
+        let mut argv = owned(&["systemd-run", "--unit", &unit, "--uid", &user, "--description", &format!("{} (ctrlpanel: run now)", j.name), "--property=WorkingDirectory=-~"]);
+        let env_file = format!("/run/{unit}.env");
+        if !j.env.is_empty() {
+            // the quoting every version of systemd reads the same way (systemd.exec(5), EnvironmentFile=)
+            let quote = |v: &str| v.chars().flat_map(|c| matches!(c, '"' | '\\' | '`' | '$').then_some('\\').into_iter().chain([c])).collect::<String>();
+            p.steps.push(Step::Write { path: env_file.clone(), content: j.env.iter().map(|(k, v)| format!("{k}=\"{}\"\n", quote(v))).collect(), mode: 0o600 });
+            argv.push(format!("--property=EnvironmentFile={env_file}"));
+            p.notes.push(format!("with the variables the crontab sets above the line: {}", j.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        argv.push("--".into());
+        let shell = j.env.iter().find(|(k, v)| k == "SHELL" && v.starts_with('/')).map_or("/bin/sh", |(_, v)| v.as_str());
+        let (command, input) = cron_command(&j.command);
+        // in the input too, \% is a %; every other % ends a line, a last one what is the last anyway
+        let input = input.map(|t| t.replace("\\%", "\0")).map(|t| t.strip_suffix('%').unwrap_or(&t).to_string()).filter(|t| !t.is_empty());
+        let mut run: Vec<String> = match input {
+            None => owned(&[shell, "-c", &command]),
+            Some(_) => owned(&["/bin/sh", "-c", "s=$1 c=$2; shift 2; printf '%s\\n' \"$@\" | \"$s\" -c \"$c\"", "sh", shell, &command]),
+        };
+        run.extend(input.iter().flat_map(|t| t.split('%')).map(|l| l.replace('\0', "%")));
+        argv.extend(run.iter().map(|a| a.replace('$', "$$")));
         p.steps.push(Step::Run { argv, undo: None });
+        if !j.env.is_empty() {
+            p.steps.push(Step::Delete { path: env_file });
+        }
         p.notes.push(format!("the command runs as {user} in the transient service {unit}.service; its output: journalctl -u {unit}"));
     }
     Ok(p)
@@ -1533,5 +1616,64 @@ mod tests {
         assert!(run_plan(&c, false).is_err());
         assert!(timer_plan(&c, true).unwrap_err().contains("cron line"));
         assert!(run_plan(&Job { kind: Kind::Agent, service: "bacula-fd.service".into(), ..Default::default() }, true).is_err());
+    }
+
+    /// What systemd makes of an ExecStart= argument before it runs it (replace_env_argv, src/basic/env-util.c)
+    /// where no variable is set: `${NAME}` goes, `$$` is one `$`, any other `$` inside a word stays.
+    fn after_systemd(arg: &str) -> String {
+        let (mut out, mut rest) = (String::new(), arg);
+        while let Some(i) = rest.find('$') {
+            out.push_str(&rest[..i]);
+            rest = &rest[i + 1..];
+            if let Some(r) = rest.strip_prefix('$') {
+                out.push('$');
+                rest = r;
+            } else if let Some((_, r)) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
+                rest = r;
+            } else {
+                out.push('$');
+            }
+        }
+        out + rest
+    }
+
+    /// "Run now" runs what cron would: systemd expands `${NAME}` in a command's arguments itself, so
+    /// `${D}/old` in a cron line reached sh as `/old`. The shell gets every `$`, `\%` as `%`, what
+    /// follows a bare `%` as input, and the variables set above the line (and only those), which stay out of
+    /// the command line, the preview and the history: a crontab is where RESTIC_PASSWORD= is kept.
+    #[test]
+    fn a_cron_line_runs_as_cron_runs_it() {
+        let tab = "SHELL=/bin/bash\nMAILTO=\"\"\nRESTIC_PASSWORD = 'pa\\$\"s s'\n30 2 * * * root D=/srv/backup; echo ${D}/etc-$(date +\\%F) $$ $D\nLATER=no\n5 5 * * * root restic -r /r backup \\\\%one%two\n";
+        let st = read(&ctx(Family::Debian, &[("/etc/cron.d/backup", tab, 0o644)], &[]));
+        assert_eq!(st.jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["/etc/cron.d/backup:4", "/etc/cron.d/backup:6"]);
+        let p = run_plan(&st.jobs[0], true).unwrap();
+        let run = p.steps.iter().find_map(|s| if let Step::Run { argv, .. } = s { Some(argv.clone()) } else { None }).unwrap();
+        let at = run.iter().position(|a| a == "--").unwrap();
+        assert_eq!(run[at + 1..].iter().map(|a| after_systemd(a)).collect::<Vec<_>>(), ["/bin/bash", "-c", "D=/srv/backup; echo ${D}/etc-$(date +%F) $$ $D"]);
+        // the variables: in a file of root's only, made before the run and gone after it
+        let Some(Step::Write { path, content, mode: 0o600 }) = p.steps.first() else { panic!("{:?}", p.steps) };
+        assert_eq!(content, "SHELL=\"/bin/bash\"\nMAILTO=\"\"\nRESTIC_PASSWORD=\"pa\\\\\\$\\\"s s\"\n");
+        assert!(run.contains(&format!("--property=EnvironmentFile={path}")), "{run:?}");
+        assert!(matches!(p.steps.last(), Some(Step::Delete { path: d }) if d == path), "{:?}", p.steps);
+        // not on the screen, and not in a record that a rollback could think it can undo
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-backups-cron-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        let e = crate::engine::Engine::new(root.clone(), false);
+        let shown = |p: &Plan| e.preview(p).into_iter().map(|l| l.text).chain(p.notes.iter().cloned()).collect::<Vec<_>>().join("\n");
+        assert!(shown(&p).contains("RESTIC_PASSWORD") && !shown(&p).contains("s s"), "{}", shown(&p));
+        let mut dry = p.clone();
+        dry.steps[1] = Step::run(&["true"]);
+        let rec = e.apply(&dry).unwrap();
+        assert!(!rec.undoable() && !root.exists(path), "{rec:?}");
+        let _ = std::fs::remove_dir_all(&root.0);
+        // no variable above the line, and input after the first bare %
+        let p = run_plan(&Job { name: "/etc/cron.d/b:1".into(), user: "bob".into(), command: "cat > x%one%two \\% three".into(), ..Default::default() }, true).unwrap();
+        let [Step::Run { argv, undo: None }] = &p.steps[..] else { panic!("{:?}", p.steps) };
+        assert_eq!(argv[argv.len() - 4..].iter().map(|a| after_systemd(a)).collect::<Vec<_>>(), ["/bin/sh", "cat > x", "one", "two % three"]);
+        // a doubled backslash is one pair: the % after it is bare
+        assert_eq!(cron_command(&st.jobs[1].command), ("restic -r /r backup \\\\".to_string(), Some("one%two".to_string())));
+        for (l, want) in [("A=1", Some(("A", "1"))), ("  A = b c  ", Some(("A", "b c"))), ("\"A\"='b '", Some(("A", "b "))), ("A=", Some(("A", ""))), ("A='b' c", None), ("30 2 * * * root A=1", None), ("@daily root A=1 x", None), ("# A=1", None)] {
+            assert_eq!(cron_env(l), want.map(|(k, v)| (k.to_string(), v.to_string())), "{l}");
+        }
     }
 }

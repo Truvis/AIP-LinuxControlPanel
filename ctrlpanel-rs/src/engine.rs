@@ -708,6 +708,11 @@ impl Engine {
                     let verb = if pending.insert(path, content).is_some() || self.root.exists(path) { "replace" } else { "create" };
                     out.push(pl(Pk::Info, format!("{verb} {path} (mode {mode:04o}): a private key, {} lines, not shown", content.trim_end().lines().count())));
                 }
+                // nor is what the panel keeps because it can hold a password
+                Step::Write { path, content, mode } if secret_file(path) => {
+                    let verb = if pending.insert(path, content).is_some() || self.root.exists(path) { "replace" } else { "create" };
+                    out.push(pl(Pk::Info, format!("{verb} {path} (mode {mode:04o}): it can hold a password, {} line(s), not shown", content.lines().count())));
+                }
                 Step::Write { path, content, mode } => match pending.insert(path, content).map(str::to_string).or_else(|| self.root.read_string(path)) {
                     Some(old) if is_private_key(&old) => out.push(pl(Pk::Info, format!("replace {path}: it holds a private key now (not shown)"))),
                     Some(old) if old == *content => out.push(pl(Pk::Info, format!("{path}: already up to date"))),
@@ -997,6 +1002,8 @@ impl Engine {
             }
             Step::Delete { path } => {
                 self.root.remove(path).map_err(io)?;
+                // a file this change made and is done with (what a command read once): nothing to undo
+                undo.retain(|u| !matches!(u, Undo::File { path: p, existed: false, .. } if p == path));
                 undo.push(Undo::Irreversible { what: format!("deleted {path}") });
             }
             Step::Chmod { path, mode } => {
@@ -1460,6 +1467,13 @@ impl Engine {
             let _ = run_owned(&owned(&["logger", "-t", "ctrlpanel", "-p", "authpriv.notice", "--", &format!("{msg} {line}")]));
         }
     }
+}
+
+/// Whether the panel wrote `path` because it can hold a password: an SMB share's credentials, a crontab's
+/// variables for a job run now. The preview names such a file and never shows what is in it, before or
+/// after.
+fn secret_file(path: &str) -> bool {
+    path.starts_with("/etc/ctrlpanel/cifs/") || path.starts_with("/run/ctrlpanel-run-")
 }
 
 /// Whether `text` is a private key (PEM or OpenSSH armour, or a PuTTY key file): the preview
