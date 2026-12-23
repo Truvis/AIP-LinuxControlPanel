@@ -216,30 +216,33 @@ rm /home/alice/.config/autostart; mv /home/alice/.config/autostart.real /home/al
 
 section "cron: alice's jobs; owner, group and mode kept; cron honours the rewritten file (about 4 minutes)"
 waitfile() { for i in $(seq 1 "$2"); do [ -e "$1" ] && return 0; sleep 1; done; return 1; }
-rm -f /tmp/cpdemo-cron-a /tmp/cpdemo-cron-b
+# The markers go in alice's home, not /tmp: cronie 1.8.0's unit runs crond with PrivateTmp=yes
+# (Arch has it), so a job's /tmp isn't this script's; its ProtectHome=no leaves homes shared.
+MK=$(getent passwd alice | cut -d: -f6)/cpdemo-cron
+rm -f $MK-a $MK-b
 # alice's crontab: an @reboot line to list, and two every-minute jobs that leave marker files
-printf '@reboot /bin/true # cpdemo\n* * * * * touch /tmp/cpdemo-cron-a\n* * * * * touch /tmp/cpdemo-cron-b\n' | crontab -u alice -
+printf '@reboot /bin/true # cpdemo\n* * * * * touch %s-a\n* * * * * touch %s-b\n' $MK $MK | crontab -u alice -
 crontab -u alice -l > $O/cron.orig
 # Debian's spool is crontabs/ (alice, group crontab); cronie's (the RHEL family, Arch) the user's file in /var/spool/cron
 CRONFILE=/var/spool/cron/crontabs/alice; [ -e $CRONFILE ] || CRONFILE=/var/spool/cron/alice
 CRONSTAT=$(stat -c '%U %G %a' $CRONFILE)
 CID=$(item "i['kind']=='cron' and 'cpdemo' in i['name'] and i['when']=='at boot'")
 [ -n "$CID" ] && ok "@reboot line listed as $CID" || bad "@reboot line not listed"
-waitfile /tmp/cpdemo-cron-a 75 && ok "baseline: cron runs alice's every-minute jobs" || bad "cron never ran alice's job"
+waitfile $MK-a 75 && ok "baseline: cron runs alice's every-minute jobs" || bad "cron never ran alice's job"
 AID=$(item "i['kind']=='cron' and 'cpdemo-cron-a' in i['name']")
 mark=$(date '+%Y-%m-%d %H:%M:%S')
 $CP startup off "$AID" --yes > $O/cron-off.txt 2>&1 && ok "job a turned off" || { bad "failed"; cat $O/cron-off.txt; }
-t "line prefixed" sh -c "crontab -u alice -l | grep -qx '#ctrlpanel-off# \* \* \* \* \* touch /tmp/cpdemo-cron-a'"
+t "line prefixed" sh -c "crontab -u alice -l | grep -qx '#ctrlpanel-off# \* \* \* \* \* touch $MK-a'"
 t "owner, group and mode as cron left them ($CRONSTAT)" test "$(stat -c '%U %G %a' $CRONFILE)" = "$CRONSTAT"
 # Wait for the next minute (10# reads "08" as decimal, not octal), clear the markers, and wait
 # one more: then only the job still on can have left its marker.
-s=$(date +%S); sleep $((63 - 10#$s)); rm -f /tmp/cpdemo-cron-a /tmp/cpdemo-cron-b; sleep 62
-tn "job a no longer runs" test -e /tmp/cpdemo-cron-a
-t "job b in the same file still runs (cron loaded the rewritten file)" test -e /tmp/cpdemo-cron-b
+s=$(date +%S); sleep $((63 - 10#$s)); rm -f $MK-a $MK-b; sleep 62
+tn "job a no longer runs" test -e $MK-a
+t "job b in the same file still runs (cron loaded the rewritten file)" test -e $MK-b
 tn "no WRONG FILE OWNER from cron" sh -c "journalctl --since '$mark' --no-pager | grep -q 'WRONG FILE OWNER'"
 rb; t "rollback restores the crontab exactly" sh -c "[ \"\$(crontab -u alice -l | sha256sum)\" = \"\$(sha256sum < $O/cron.orig)\" ]"
-rm -f /tmp/cpdemo-cron-a; waitfile /tmp/cpdemo-cron-a 75 && ok "job a runs again after the rollback" || bad "job a didn't come back"
-crontab -u alice -r; rm -f /tmp/cpdemo-cron-a /tmp/cpdemo-cron-b
+rm -f $MK-a; waitfile $MK-a 75 && ok "job a runs again after the rollback" || bad "job a didn't come back"
+crontab -u alice -r; rm -f $MK-a $MK-b
 
 section "cron.daily script: the executable bit decides"
 mkdir -p /etc/cron.daily; printf '#!/bin/sh\nexit 0\n' > /etc/cron.daily/cpdemo; chmod 755 /etc/cron.daily/cpdemo

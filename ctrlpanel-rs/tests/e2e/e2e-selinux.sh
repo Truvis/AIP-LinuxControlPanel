@@ -7,7 +7,8 @@
 # can't load a policy): file-context rules with the relabel of the files they cover, permissive
 # domains, policy modules (disable, install a CIL module, remove it and bring it back from the
 # saved copy), port labels, and an LSM order that would turn SELinux off, refused. Each change
-# is rolled back and the system checked to be as before.
+# is rolled back and the system checked to be as before. Last, a keep timer putting a file back
+# (sshd's lockout guard) keeps the label the file had.
 #   sh e2e-selinux.sh [path to ctrlpanel]
 # Every semanage or semodule change rebuilds the policy: about a minute each without KVM.
 CP=${1:-/work/ctrlpanel}
@@ -102,6 +103,42 @@ $CP mac lsm set lockdown,yama,bpf --dry-run > $O/nosel.txt 2>&1 && bad "an order
 ORDER=$(cat /sys/kernel/security/lsm | tr ',' '\n' | grep -v capability | paste -sd,)
 $CP mac lsm set "$ORDER" --dry-run > $O/lsmset.txt 2>&1 && ok "the active order is accepted (dry run)" || { bad "refused"; cat $O/lsmset.txt; }
 check "  through grubby, for every kernel" grep -q "grubby --update-kernel=ALL --args=lsm=" $O/lsmset.txt
+
+section "keep timers: a file put back keeps its label"
+# sshd's lockout guard puts sshd_config back unless the edit is kept. The timer renames a copy
+# over the file and gives it the label the file has (chcon --reference), so a label an
+# administrator set survives; sshd_key_t here, as a new file in /etc/ssh would get another.
+F=/etc/ssh/sshd_config
+L0=$(stat -c %C $F) M0=$(stat -c %a $F)
+check "  sshd_config has the line the edit changes (#MaxAuthTries 6)" grep -q '^#MaxAuthTries 6' $F
+cp $F $O/sshd_config.before
+chcon -t sshd_key_t $F
+touch /etc/ssh/.cplabel; NEWDEF=$(label /etc/ssh/.cplabel); rm -f /etc/ssh/.cplabel
+check "  a new file in /etc/ssh would be $NEWDEF, not sshd_key_t" [ "$NEWDEF" != sshd_key_t ]
+T0=$(date +%s) A0=$(wc -l < /var/log/audit/audit.log 2>/dev/null || echo 0)
+printf '#!/bin/sh\nsed -i "s/^#MaxAuthTries 6/MaxAuthTries 4/" "$1"\n' > $O/ed; chmod +x $O/ed
+# the edit waits for keep on a pipe that stays silent; killed, only the timer is left
+(sleep 600 | EDITOR=$O/ed $CP apps edit sshd $F --yes > $O/guard.txt 2>&1) &
+i=0; while [ -z "$(systemctl list-units --plain --no-legend 'ctrlpanel-keep-*.timer')" ] && [ $i -lt 300 ]; do sleep 1; i=$((i + 1)); done
+sleep 2
+check "  edited and waiting: the label stays sshd_key_t" sh -c "grep -q '^MaxAuthTries 4' $F && [ \"\$(stat -c %C $F | cut -d: -f3)\" = sshd_key_t ]"
+unit=$(systemctl list-units --plain --no-legend 'ctrlpanel-keep-*.timer' | awk '{print $1}' | head -1)
+pkill -9 -f "apps edit sshd"; pkill -f 'sleep 600'
+# fire it now rather than in 180 s; systemd-run's service is Type=simple, so start returns
+# once the script runs, not when it is done: wait for it (the restore and sshd's reload)
+systemctl start "${unit%.timer}.service"
+i=0; while systemctl is-active -q "${unit%.timer}.service" && [ $i -lt 120 ]; do sleep 0.25; i=$((i + 1)); done
+check "  the timer put the file back" cmp -s $F $O/sshd_config.before
+check "  with its label (sshd_key_t) and mode" sh -c "[ \"\$(stat -c %C $F | cut -d: -f3)\" = sshd_key_t ] && [ \"\$(stat -c %a $F)\" = $M0 ]"
+check "  nothing left beside it" sh -c '! ls -A /etc/ssh | grep -q ctrlpanel-undo'
+check "  sshd reads it, and runs" sh -c 'sshd -t && systemctl is-active -q sshd'
+# denials from the restore (cp, chcon, mv) or on sshd_config, in the audit log or the journal
+{ tail -n +$((A0 + 1)) /var/log/audit/audit.log 2>/dev/null; journalctl -q --since "@$T0" 2>/dev/null; } | grep 'avc: *denied' | grep -E 'comm="(cp|chcon|mv|sync|sh|sshd)"|sshd_config|ctrlpanel' > $O/avc.txt
+check "  no SELinux denials" [ ! -s $O/avc.txt ]
+sed 's/^/      /' $O/avc.txt | head -5
+systemctl stop "$unit" 2>/dev/null
+chcon "$L0" $F
+check "  the label is back to $(echo "$L0" | cut -d: -f3)" [ "$(stat -c %C $F)" = "$L0" ]
 
 echo
 echo "passed $pass, failed $fail"
