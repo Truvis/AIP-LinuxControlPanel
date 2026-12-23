@@ -538,20 +538,6 @@ fn unzipper(zip: &str) -> Option<&'static str> {
     }
 }
 
-/// A private directory for a decompressed day (mkdtemp(3): mode 0700, a new name).
-fn private_dir() -> Option<std::path::PathBuf> {
-    let template = std::env::temp_dir().join("ctrlpanel-sar-XXXXXX");
-    let mut bytes = template.to_string_lossy().into_owned().into_bytes();
-    bytes.push(0);
-    // SAFETY: bytes is a NUL-terminated buffer mkdtemp rewrites in place.
-    let p = unsafe { libc::mkdtemp(bytes.as_mut_ptr() as *mut libc::c_char) };
-    if p.is_null() {
-        return None;
-    }
-    bytes.pop();
-    Some(std::path::PathBuf::from(String::from_utf8(bytes).ok()?))
-}
-
 /// The arguments for reading a day: `sadf -d -U FILE -- -u -r -S -q -B -W -d -p -n DEV,EDEV`.
 pub fn sadf_argv(file: &str) -> Vec<String> {
     let mut v = owned(&["sadf", "-d", "-U", file, "--"]);
@@ -561,7 +547,8 @@ pub fn sadf_argv(file: &str) -> Vec<String> {
 
 /// A day's samples.
 pub fn load(ctx: &Ctx, day: &Day) -> Result<Series, String> {
-    let mut tmp = None;
+    // where a compressed day is unpacked, until this returns
+    let tmp;
     let file = match &day.zip {
         None => day.path.clone(),
         Some(z) => {
@@ -569,12 +556,10 @@ pub fn load(ctx: &Ctx, day: &Day) -> Result<Series, String> {
             if !ctx.have(tool) {
                 return Err(format!("{} is compressed with {tool}, which isn't installed", day.path));
             }
-            let dir = private_dir().ok_or("no temporary directory to decompress into")?;
-            let out = dir.join("sa").to_string_lossy().into_owned();
+            tmp = crate::fsys::PrivateDir::new("sar").map_err(|e| format!("no temporary directory to decompress into: {e}"))?;
+            let out = tmp.path().join("sa").to_string_lossy().into_owned();
             let o = ctx.cmd(&["sh", "-c", "\"$1\" -dc -- \"$2\" > \"$3\"", "sh", tool, &day.path, &out]);
-            tmp = Some(dir);
             if !o.ok() {
-                cleanup(&tmp);
                 return Err(format!("decompressing {}: {}", day.path, o.reason()));
             }
             out
@@ -582,7 +567,6 @@ pub fn load(ctx: &Ctx, day: &Day) -> Result<Series, String> {
     };
     let argv = sadf_argv(&file);
     let o = ctx.cmd(&argv.iter().map(String::as_str).collect::<Vec<_>>());
-    cleanup(&tmp);
     if !o.ok() && o.out.trim().is_empty() {
         return Err(format!("sadf couldn't read {}: {}", day.path, o.reason()));
     }
@@ -591,13 +575,6 @@ pub fn load(ctx: &Ctx, day: &Day) -> Result<Series, String> {
     s.date = day.date.clone();
     s.path = day.path.clone();
     Ok(s)
-}
-
-/// Remove the temporary directory.
-fn cleanup(dir: &Option<std::path::PathBuf>) {
-    if let Some(d) = dir {
-        let _ = std::fs::remove_dir_all(d);
-    }
 }
 
 /// Parse `sadf -d -U` output. `mem_total_kb` (MemTotal) is the fallback when a sample's

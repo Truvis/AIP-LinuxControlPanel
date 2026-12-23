@@ -300,8 +300,16 @@ fn is_executable(p: &Path) -> bool {
 
 /// The whole file as text, or "" when it is missing or unreadable. For /proc and /sys
 /// files and optional configuration, where "not there" simply means "nothing to show".
+/// Bytes that aren't UTF-8 read as "", as with `read_to_string`; a FIFO or a file too large to
+/// hold too ([`crate::fsys::read_file`]), since some of these are in people's home directories.
 pub fn read(path: &str) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+    read_text(path).unwrap_or_default()
+}
+
+/// [`read`] that says why not: for a file in somebody's home, where `std::fs::read_to_string`
+/// would wait for ever on a FIFO put in its place.
+pub fn read_text(path: &str) -> std::io::Result<String> {
+    String::from_utf8(crate::fsys::read_file(Path::new(path))?).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text"))
 }
 
 /// [`read`] without the leading and trailing whitespace (most /proc and /sys values end with

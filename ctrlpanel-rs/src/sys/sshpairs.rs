@@ -339,9 +339,9 @@ pub fn default_name(home: &str, kind: &str) -> String {
 fn read_pair(user: &str, path: &str, pub_path: Option<&str>, derive: &dyn Fn(&str) -> Option<String>) -> Option<Pair> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file() && m.len() <= MAX_KEY_FILE)?;
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::util::read_text(path).ok()?;
     let mut p = Pair { user: user.into(), path: path.into(), mode: meta.mode() & 0o7777, uid: meta.uid(), mtime: meta.mtime(), ..Default::default() };
-    let pubtext = pub_path.and_then(|q| std::fs::read_to_string(q).ok()).unwrap_or_default();
+    let pubtext = pub_path.and_then(|q| crate::util::read_text(q).ok()).unwrap_or_default();
     let public = parse_line(pubtext.lines().next().unwrap_or("")).ok();
     if let Some(q) = pub_path.filter(|_| public.is_some()) {
         p.pub_path = q.into();
@@ -429,7 +429,7 @@ pub fn scan(user: &str, home: &str, derive: &dyn Fn(&str) -> Option<String>) -> 
     for n in names.iter().filter(|n| n.ends_with(".pub") && !names.contains(&n.trim_end_matches(".pub").to_string())) {
         let path = format!("{dir}/{n}");
         let Some(meta) = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file() && m.len() <= MAX_KEY_FILE) else { continue };
-        if let Ok(k) = parse_line(std::fs::read_to_string(&path).unwrap_or_default().lines().next().unwrap_or("")) {
+        if let Ok(k) = parse_line(crate::util::read_text(&path).unwrap_or_default().lines().next().unwrap_or("")) {
             let bits = b64_decode(k.line.split_whitespace().nth(1).unwrap_or("")).map_or(0, |b| key_bits(&b));
             out.push(Pair { user: user.into(), pub_path: path, kind: k.kind, bits, fingerprint: k.fingerprint, comment: k.comment, format: "public key only".into(), mode: meta.mode() & 0o7777, uid: meta.uid(), public_line: k.line, mtime: meta.mtime(), ..Default::default() });
         }
@@ -454,7 +454,7 @@ pub fn host_keys(dir: &str) -> Vec<Pair> {
     for n in names {
         let path = format!("{dir}/{n}");
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        let Ok(k) = parse_line(std::fs::read_to_string(&path).unwrap_or_default().lines().next().unwrap_or("")) else { continue };
+        let Ok(k) = parse_line(crate::util::read_text(&path).unwrap_or_default().lines().next().unwrap_or("")) else { continue };
         let bits = b64_decode(k.line.split_whitespace().nth(1).unwrap_or("")).map_or(0, |b| key_bits(&b));
         let mut p = Pair { pub_path: path, kind: k.kind, bits, fingerprint: k.fingerprint, comment: k.comment, format: "host key".into(), mode: meta.mode() & 0o7777, uid: meta.uid(), public_line: k.line, mtime: meta.mtime(), ..Default::default() };
         judge(&mut p);
@@ -480,10 +480,19 @@ pub fn sshfp(host: &str, public_line: &str) -> Option<String> {
     Some(format!("{host} IN SSHFP {alg} 2 {hex}"))
 }
 
+/// `argv` run as `user`: with runuser(1), else with su(1), which every system has (the command's
+/// words go to the shell as arguments, so none of them is read as script or as an option of su's).
+/// Never as root on a file in their home: root would write where a link there leads.
+fn as_user(user: &str, argv: Vec<String>, runuser: bool) -> Vec<String> {
+    let mut v = if runuser { crate::engine::owned(&["runuser", "-u", user, "--"]) } else { crate::engine::owned(&["su", "-s", "/bin/sh", "-c", "exec \"$@\"", "--", user, "sh"]) };
+    v.extend(argv);
+    v
+}
+
 /// The plan that makes a key pair for `user`: ~/.ssh made if missing, then ssh-keygen run in the
 /// terminal as the account, which asks for the passphrase itself (ctrlpanel never sees it).
-/// `kind` is one of [`TYPES`]; `runuser` says whether runuser(1) is there (else ssh-keygen runs
-/// as root and the files are given to the account afterwards).
+/// `kind` is one of [`TYPES`]; `runuser` says whether runuser(1) is there (else su(1) runs
+/// ssh-keygen as the account).
 #[allow(clippy::too_many_arguments)]
 pub fn new_plan(user: &str, uid: u32, gid: u32, home: &str, kind: &str, name: &str, comment: &str, runuser: bool) -> Result<Plan, String> {
     let (_, args, why) = TYPES.iter().find(|t| t.0 == kind).ok_or_else(|| format!("Type: one of {}", TYPES.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")))?;
@@ -514,15 +523,7 @@ pub fn new_plan(user: &str, uid: u32, gid: u32, home: &str, kind: &str, name: &s
     let mut keygen: Vec<String> = vec!["ssh-keygen".into()];
     keygen.extend(args.iter().map(|a| a.to_string()));
     keygen.extend(["-f".to_string(), path.clone(), "-C".to_string(), comment.to_string()]);
-    plan.then_run = if runuser {
-        let mut v: Vec<String> = vec!["runuser".into(), "-u".into(), user.into(), "--".into()];
-        v.extend(keygen);
-        v
-    } else {
-        let mut v: Vec<String> = vec!["sh".into(), "-c".into(), "o=$1; k=$2; shift 2; \"$@\" && chown \"$o\" \"$k\" \"$k.pub\"".into(), "sh".into(), format!("{uid}:{gid}"), path.clone()];
-        v.extend(keygen);
-        v
-    };
+    plan.then_run = as_user(user, keygen, runuser);
     plan.notes.push(format!("{kind}: {why}"));
     plan.notes.push(format!("ssh-keygen runs in this terminal next, as {user}: type a passphrase there (ctrlpanel never sees it); an empty one leaves the key unprotected on disk"));
     plan.notes.push(format!("the key pair: {path} (0600) and {path}.pub (0644)"));
@@ -612,7 +613,7 @@ pub fn export_plan(p: &Pair, dest: &str, uid: u32, gid: u32) -> Result<Plan, Str
     if !pm.0 {
         return Err(format!("{parent} isn't a directory"));
     }
-    let text = std::fs::read_to_string(&p.path).map_err(|e| format!("{}: {e}", p.path))?;
+    let text = crate::util::read_text(&p.path).map_err(|e| format!("{}: {e}", p.path))?;
     let mut plan = Plan::new(format!("Copy the private key {} of {} to {dest}", p.name(), p.user), "users")
         .step(Step::Write { path: dest.to_string(), content: text, mode: 0o600 })
         .step(Step::Chown { path: dest.to_string(), uid, gid });
@@ -650,7 +651,7 @@ pub fn passphrase_plan(p: &Pair, runuser: bool) -> Result<Plan, String> {
     }
     let mut plan = Plan::new(format!("Set the passphrase of {} ({})", p.name(), p.user), "users").step(Step::check(&["test", "-f", &p.path]));
     let keygen = ["ssh-keygen".to_string(), "-p".into(), "-f".into(), p.path.clone()];
-    plan.then_run = if runuser { ["runuser".to_string(), "-u".into(), p.user.clone(), "--".into()].into_iter().chain(keygen).collect() } else { keygen.to_vec() };
+    plan.then_run = as_user(&p.user, keygen.to_vec(), runuser);
     plan.notes.push(format!("ssh-keygen runs in this terminal next, as {}: it asks for the old passphrase (if the key has one), then the new one twice (ctrlpanel never sees them)", p.user));
     if p.format != "OpenSSH" {
         plan.notes.push(format!("the {} key is rewritten in OpenSSH's own format (ssh-keygen -p does that since OpenSSH 7.8)", p.format));
@@ -839,7 +840,7 @@ mod tests {
         assert_eq!(p.then_run[..4], ["runuser", "-u", "ann", "--"]);
         assert!(p.then_run.ends_with(&["-t".into(), "ed25519".into(), "-f".into(), format!("{h}/.ssh/id_ed25519"), "-C".into(), "ann@box".into()]));
         let r = new_plan("ann", 1000, 1000, &h, "rsa", "id_rsa", "", false).unwrap();
-        assert!(r.then_run[0] == "sh" && r.then_run.contains(&"4096".to_string()) && r.then_run.contains(&"1000:1000".to_string()));
+        assert!(r.then_run[..9] == ["su", "-s", "/bin/sh", "-c", "exec \"$@\"", "--", "ann", "sh", "ssh-keygen"] && r.then_run.contains(&"4096".to_string()), "{:?}", r.then_run);
         assert!(new_plan("ann", 1000, 1000, &h, "dsa", "id_dsa", "", true).is_err());
         assert!(new_plan("ann", 1000, 1000, "/nonexistent/ann", "ed25519", "id_ed25519", "", true).unwrap_err().contains("doesn't exist"));
         // the import: both halves written, the private one never in a preview

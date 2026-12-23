@@ -324,7 +324,7 @@ impl View for Users {
             for a in accounts.iter().filter(|a| a.human || a.uid == 0) {
                 for name in ["authorized_keys", "authorized_keys2"] {
                     let path = format!("{}/.ssh/{name}", a.home.trim_end_matches('/'));
-                    match std::fs::read_to_string(&path) {
+                    match crate::util::read_text(&path) {
                         Ok(t) => ssh.push((a.name.clone(), path, Ok(t))),
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => ssh.push((a.name.clone(), path, Err("can't be read: root needed".to_string()))),
                         Err(_) => {}
@@ -473,7 +473,7 @@ impl View for Users {
                 let p = self.pair.clone().ok_or("the key pair is no longer selected")?;
                 let user = get(0).trim().to_string();
                 let (uid, gid, home) = sshkeys::owner(&user).ok_or_else(|| format!("no account named {user:?}"))?;
-                let existing = std::fs::read_to_string(sshkeys::path_for(&home)).ok();
+                let existing = crate::util::read_text(&sshkeys::path_for(&home)).ok();
                 sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), &p.public_line)
             }
             "pair-export" => {
@@ -496,7 +496,7 @@ impl View for Users {
                 use crate::sys::sshkeys;
                 let user = get(0).trim().to_string();
                 let (uid, gid, home) = sshkeys::owner(&user).ok_or_else(|| format!("no account named {user:?}"))?;
-                let existing = std::fs::read_to_string(sshkeys::path_for(&home)).ok();
+                let existing = crate::util::read_text(&sshkeys::path_for(&home)).ok();
                 sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), get(1).trim())
             }
             _ => return Ok(Act::None),
@@ -559,7 +559,7 @@ impl View for Users {
                 let Some(r) = self.table.selected() else { return Act::None };
                 let Some((path, fp)) = r.key.split_once('\t').filter(|(p, _)| *p != "err") else { return Act::None };
                 let user = r.cells[0].clone();
-                let text = match std::fs::read_to_string(path) {
+                let text = match crate::util::read_text(path) {
                     Ok(t) => t,
                     Err(e) => return Act::warn(format!("{path}: {e}")),
                 };
@@ -601,7 +601,7 @@ impl View for Users {
             }
             KeyCode::Enter if self.sub == LOGIN => {
                 let Some(p) = self.table.selected().map(|r| r.key.clone()) else { return Act::None };
-                match std::fs::read_to_string(&p) {
+                match crate::util::read_text(&p) {
                     Ok(t) => Act::Detail(p, crate::views::plain(&t.lines().map(crate::util::sanitize).collect::<Vec<_>>(), FG)),
                     Err(e) => Act::info(format!("{p}: {e} (e creates it)")),
                 }

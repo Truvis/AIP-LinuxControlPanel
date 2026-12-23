@@ -5246,13 +5246,13 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let user = arg(1);
             let line = rest.get(2..).unwrap_or(&[]).join(" ");
             sys::sshkeys::owner(&user).ok_or_else(|| format!("no account named {}", util::sanitize(&user))).and_then(|(uid, gid, home)| {
-                let existing = std::fs::read_to_string(sys::sshkeys::path_for(&home)).ok();
+                let existing = util::read_text(&sys::sshkeys::path_for(&home)).ok();
                 sys::sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), line.trim())
             })
         }
         ("sshkey", Some("remove")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).and_then(|(_, _, home)| {
             let path = sys::sshkeys::path_for(&home);
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            let text = util::read_text(&path).map_err(|e| format!("{path}: {e}"))?;
             sys::sshkeys::remove_plan(&arg(1), &path, &text, &arg(2), sys::sshkeys::session_key().as_deref())
         }),
         ("sshkey", Some("fix")) => sys::sshkeys::owner(&arg(1)).ok_or_else(|| format!("no account named {}", util::sanitize(&arg(1)))).map(|(uid, gid, home)| {
@@ -5304,7 +5304,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);
-            let keys = sys::sshkeys::keys(&std::fs::read_to_string(&path).unwrap_or_default());
+            let keys = sys::sshkeys::keys(&util::read(&path));
             if o.json {
                 let v: Vec<serde_json::Value> = keys.iter().map(|k| serde_json::json!({"kind": k.kind, "fingerprint": k.fingerprint, "comment": k.comment, "options": k.options})).collect();
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());

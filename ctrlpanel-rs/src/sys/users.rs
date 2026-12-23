@@ -390,7 +390,7 @@ pub fn sudoers() -> Vec<String> {
     }
     let mut out = Vec::new();
     for f in files {
-        match std::fs::read_to_string(&f) {
+        match crate::util::read_text(&f) {
             Ok(t) => {
                 let lines: Vec<String> = t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(sanitize).collect();
                 if !lines.is_empty() {

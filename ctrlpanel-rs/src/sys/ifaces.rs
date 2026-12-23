@@ -2101,9 +2101,11 @@ fn netplan_stage(ctx: &Ctx, sets: &[(Option<String>, String)]) -> Result<Vec<(St
         // tests script `netplan set` outputs through the fake files instead
         return Err("netplan staging needs the real system".into());
     }
-    let stage = std::env::temp_dir().join(format!("ctrlpanel-netplan-{}-{}", std::process::id(), crate::util::now_epoch()));
-    let _ = std::fs::remove_dir_all(&stage);
-    let result = (|| {
+    // A new directory only root can enter: the copies hold Wi-Fi keys, and what comes out of it is
+    // what gets applied. Removed when `private` goes out of scope.
+    let private = crate::fsys::PrivateDir::new("netplan").map_err(|e| format!("can't create a private directory: {e}"))?;
+    let stage = private.path();
+    (|| {
         // Copy every netplan directory into the stage, so `netplan set` sees the whole configuration
         // and changes the same file it would change on the real system.
         for d in NETPLAN_DIRS {
@@ -2148,9 +2150,7 @@ fn netplan_stage(ctx: &Ctx, sets: &[(Option<String>, String)]) -> Result<Vec<(St
             }
         }
         Ok(changed)
-    })();
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+    })()
 }
 
 /// The addresses and routes to set: the new IPv4 addresses plus the IPv6 ones (those already

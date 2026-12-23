@@ -12,14 +12,14 @@
 //! The editor is $SUDO_EDITOR, $VISUAL or $EDITOR (the first that is set, split on spaces:
 //! quoting isn't supported), else the first of editor, nano, vim and vi on the PATH.
 
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
+use crate::fsys::PrivateDir;
 use crate::util::which;
 
 /// The largest edited copy that is read back: 16 MiB, far beyond any configuration file, so
@@ -93,24 +93,11 @@ fn sudo_user() -> Option<Drop> {
     Some(Drop { uid, gid, groups, name, home })
 }
 
-/// A new directory only this process can enter (mkdtemp(3) makes it with mode 0700 and a
-/// random name), in $TMPDIR when that is a directory, else in /tmp.
-fn private_dir() -> Result<PathBuf, String> {
-    let base = std::env::var("TMPDIR").ok().filter(|d| Path::new(d).is_dir()).unwrap_or_else(|| "/tmp".into());
-    let template = CString::new(format!("{base}/ctrlpanel-edit-XXXXXX")).map_err(|e| e.to_string())?;
-    let mut buf = template.into_bytes_with_nul();
-    // SAFETY: a writable, NUL-terminated template ending in XXXXXX.
-    let p = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
-    if p.is_null() {
-        return Err(format!("can't create a private directory in {base}: {}", std::io::Error::last_os_error()));
-    }
-    // mkdtemp filled in the XXXXXX in place; drop the NUL to get the path back.
-    buf.pop();
-    Ok(PathBuf::from(String::from_utf8_lossy(&buf).into_owned()))
-}
-
 /// Read the edited copy: not through a link, and only if it is still a regular file.
-fn read_back(p: &Path) -> Result<String, String> {
+///
+/// `user` is who edited it: a hard link to a file that isn't theirs (possible where
+/// fs.protected_hardlinks is 0) would have root read them that file.
+fn read_back(p: &Path, user: Option<u32>) -> Result<String, String> {
     // The directory belongs to the user while the editor runs, so anything may be there now.
     // O_NOFOLLOW: a link put in place of the copy fails to open instead of being followed (to
     // /etc/shadow, say). O_NONBLOCK: a FIFO there can't make the open hang; it is then refused as
@@ -119,6 +106,9 @@ fn read_back(p: &Path) -> Result<String, String> {
     let m = f.metadata().map_err(|e| e.to_string())?;
     if !m.is_file() {
         return Err("the edited copy is no longer a regular file; nothing changed".into());
+    }
+    if m.nlink() > 1 && user.is_some_and(|u| u != m.uid()) {
+        return Err("the edited copy is now a link to somebody else's file; nothing changed".into());
     }
     if m.len() > MAX {
         return Err("the edited copy is larger than 16 MiB; nothing changed".into());
@@ -132,30 +122,30 @@ fn read_back(p: &Path) -> Result<String, String> {
 /// not saved. The terminal must already be in normal (cooked) mode.
 pub fn edit(target: &str, initial: &str) -> Result<Option<String>, String> {
     let argv = editor_argv().ok_or("no editor found: set EDITOR (or install nano or vi)")?;
-    let dir = private_dir()?;
+    // Removed however this ends, when `private` goes out of scope.
+    let private = PrivateDir::new("edit").map_err(|e| format!("can't create a private directory: {e}"))?;
+    let dir = private.path();
     // The copy keeps the target's file name, so the editor picks the right syntax highlighting. A
     // name starting with a dot (".." among them) becomes "file", so the copy stays in the directory.
     let name = target.rsplit('/').next().filter(|n| !n.is_empty() && !n.starts_with('.')).unwrap_or("file");
     let copy = dir.join(name);
-    // Everything that can fail runs in this closure, so the private directory is removed however
-    // it ends.
-    let result = (|| {
+    // Everything runs before `private` is dropped, so the copy is gone however it ends.
+    (|| {
         // A new file (create_new) that only this process can read until it is handed over.
         let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&copy).map_err(|e| e.to_string())?;
         f.write_all(initial.as_bytes()).map_err(|e| e.to_string())?;
-        drop(f);
         let user = sudo_user();
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).arg(&copy);
         if let Some(u) = &user {
             // Hand the directory and the copy to the user. Editors save by writing a new file and
             // renaming it over the old one, or keep swap files next to it, which needs the directory.
-            for p in [&dir, &copy] {
-                std::os::unix::fs::chown(p, Some(u.uid), Some(u.gid)).map_err(|e| e.to_string())?;
-            }
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+            // The copy first, through the open file: once the directory is theirs, the copy's name may
+            // be a link to anything, and chown(2) would follow it.
+            std::os::unix::fs::fchown(&f, Some(u.uid), Some(u.gid)).map_err(|e| e.to_string())?;
+            std::os::unix::fs::chown(dir, Some(u.uid), Some(u.gid)).map_err(|e| e.to_string())?;
             // The basics of the user's own environment, so the editor reads their settings.
-            cmd.env("HOME", &u.home).env("USER", &u.name).env("LOGNAME", &u.name).current_dir(&dir);
+            cmd.env("HOME", &u.home).env("USER", &u.name).env("LOGNAME", &u.name).current_dir(dir);
             let (uid, gid, groups) = (u.uid, u.gid, u.groups.clone());
             // In the child, between fork and exec: Ctrl-C and Ctrl-\ get their default action back (this
             // process ignores them while the editor runs, and ignoring survives exec), then privileges
@@ -196,12 +186,10 @@ pub fn edit(target: &str, initial: &str) -> Result<Option<String>, String> {
         if !status.success() {
             return Err(format!("{} exited with {status}; nothing changed", argv[0]));
         }
-        let new = read_back(&copy)?;
+        let new = read_back(&copy, user.map(|u| u.uid))?;
         // An unchanged copy (saved as it was, or not saved at all) means there is nothing to do.
         Ok(if new == initial { None } else { Some(new) })
-    })();
-    let _ = fs::remove_dir_all(&dir);
-    result
+    })()
 }
 
 /// The editor is a non-interactive stand-in (sed, false), so the tests run unattended.
@@ -230,10 +218,19 @@ mod tests {
     /// A link put where the copy was is refused, not followed.
     #[test]
     fn a_link_in_place_of_the_copy_is_refused() {
-        let dir = private_dir().unwrap();
-        let link = dir.join("x.conf");
+        let dir = PrivateDir::new("edit").unwrap();
+        let link = dir.path().join("x.conf");
         std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
-        assert!(read_back(&link).is_err(), "O_NOFOLLOW: a link to another file is never read");
-        fs::remove_dir_all(dir).unwrap();
+        assert!(read_back(&link, None).is_err(), "O_NOFOLLOW: a link to another file is never read");
+        // a hard link to a file that isn't the editing user's; one of their own is fine
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, "secret").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let me = fs::metadata(&a).unwrap().uid();
+        assert!(read_back(&b, Some(me + 1)).unwrap_err().contains("somebody else's"));
+        assert_eq!(read_back(&b, Some(me)).unwrap(), "secret");
+        let kept = dir.path().to_path_buf();
+        drop(dir);
+        assert!(!kept.exists());
     }
 }

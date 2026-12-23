@@ -153,10 +153,12 @@ fn probe(port: u16) -> Option<Cert> {
     let target = format!("127.0.0.1:{port}");
     let o = run_timeout(&["openssl", "s_client", "-connect", &target, "-servername", "localhost", "-showcerts"], Duration::from_secs(5));
     let pem = first_pem(&o.out)?;
-    let tmp = std::env::temp_dir().join(format!("ctrlpanel-probe-{}-{port}.pem", std::process::id()));
+    // in a directory of its own: a name in /tmp worked out from the PID could be somebody's link
+    let dir = crate::fsys::PrivateDir::new("probe").ok()?;
+    let tmp = dir.path().join("cert.pem");
     std::fs::write(&tmp, &pem).ok()?;
     let t = run(&["openssl", "x509", "-in", &tmp.to_string_lossy(), "-noout", "-text", "-fingerprint", "-sha256", "-nameopt", "RFC2253"]);
-    let _ = std::fs::remove_file(&tmp);
+    drop(dir);
     if !t.ok() {
         return None;
     }
