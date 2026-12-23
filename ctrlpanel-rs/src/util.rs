@@ -208,12 +208,57 @@ impl Pipe {
     }
 }
 
+/// Kill `child`, not waited for yet, and everything it started that is still under it. A step that
+/// ran out of time is undone next, and what `sh -c`, dracut or fsadm had running went on with the
+/// change beside that. What has let go of its parent (a daemon) isn't found, and goes on.
+///
+/// Not by a process group of its own: Ctrl-C reaches the commands only in the terminal's.
+fn kill_tree(child: u32) {
+    // (its parent, when it started), from /proc/PID/stat
+    let stat = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| (s.2, s.6));
+    // SAFETY: kill(2) with a PID and a signal number; one that is gone is no matter.
+    let send = |pid: i32, sig: i32| unsafe { libc::kill(pid, sig) };
+    // Stopped first, parents before children: a stopped process starts nothing more, and doesn't
+    // take the exit of its children, so that no PID found here can become another process's before
+    // the kill.
+    let mut tree: Vec<(i32, (i32, u64))> = vec![(child as i32, (0, 0))];
+    send(child as i32, libc::SIGSTOP);
+    // again until nothing new turns up: one may have started another just before it stopped
+    for _ in 0..16 {
+        let all: Vec<(i32, (i32, u64))> = crate::sys::proc::pids().into_iter().filter_map(|p| Some((p, stat(p)?))).collect();
+        let known = tree.len();
+        // a parent's children are looked at after it, whatever the order of the PIDs
+        let mut i = 0;
+        while i < tree.len() {
+            for (p, s) in all.iter().filter(|(_, s)| s.0 == tree[i].0).copied().collect::<Vec<_>>() {
+                if !tree.iter().any(|t| t.0 == p) && stat(p) == Some(s) {
+                    send(p, libc::SIGSTOP);
+                    tree.push((p, s));
+                }
+            }
+            i += 1;
+        }
+        if tree.len() == known {
+            break;
+        }
+    }
+    // Children before parents, so no parent is left to take a PID back while its children are gone
+    // through. The start time says it is still the process stopped above; its parent needn't be the
+    // same any more (something else may have ended that), and it can't be left standing still.
+    for (p, s) in tree[1..].iter().rev() {
+        if stat(*p).is_some_and(|now| now.1 == s.1) {
+            send(*p, libc::SIGKILL);
+        }
+    }
+    send(child as i32, libc::SIGKILL);
+}
+
 /// Run argv with a timeout, capturing stdout and stderr (lossy UTF-8).
 ///
 /// stdout and stderr are each read on their own thread while the main thread waits: a
 /// program that fills one pipe's buffer (64 KiB on Linux) blocks until someone reads it, so
 /// reading them one after the other could deadlock with a chatty program. When the timeout
-/// passes the child is killed and reaped, so no zombie is left behind.
+/// passes the child is killed, with what it started, and reaped, so no zombie is left behind.
 ///
 /// The output is complete when the program and everything it started have ended. Something it
 /// leaves running that keeps the pipes open is waited for only while it prints ([`QUIET`]), and
@@ -281,7 +326,7 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
             // Too slow: kill it (SIGKILL), then reap it so it doesn't stay a zombie.
             // 124 is what timeout(1) exits with, a convention scripts and people recognise.
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_tree(child.id());
                 killed = true;
                 break 124;
             }
@@ -755,6 +800,27 @@ mod run_tests {
         let (o, took) = sh("echo first; sleep 25; echo never", Duration::from_secs(1));
         assert_eq!((o.code, o.out.as_str(), o.err.as_str()), (124, "first\n", "sh: timed out after 1s"));
         assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+
+    /// The timeout ends what the program started too, however deep: a step that ran out of time is
+    /// undone next, and its children worked on beside that. One that let go of it (a daemon) lives.
+    #[test]
+    fn the_timeout_ends_the_whole_tree() {
+        let f = std::env::temp_dir().join(format!("ctrlpanel-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&f);
+        std::fs::create_dir_all(&f).unwrap();
+        let d = f.display();
+        let (o, took) = sh(&format!("(sleep 3; echo x > '{d}/background') >/dev/null 2>&1 & sh -c \"(sleep 3; echo x > '{d}/deep'); echo x > '{d}/next'\"; echo x > '{d}/last'"), Duration::from_secs(1));
+        assert_eq!(o.code, 124);
+        // nobody holds the pipes any more
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        let (o, _) = sh(&format!("(setsid sh -c \"sleep 3; echo x > '{d}/daemon'\" >/dev/null 2>&1 &); sleep 25"), Duration::from_secs(1));
+        assert_eq!(o.code, 124);
+        std::thread::sleep(Duration::from_secs(4));
+        let mut left: Vec<String> = std::fs::read_dir(&f).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&f);
+        assert_eq!(left, ["daemon"]);
     }
 
     /// Output that comes after the program itself has ended still counts, and so does more than a
