@@ -530,7 +530,7 @@ impl Diag {
                 let title = if self.compare_loader.busy() { format!("Compare {}", spinner()) } else { "Compare: the quick checks on every interface (Enter: pick it for the other pages)".into() };
                 self.table.render(f, area, &title, &["IFACE", "KIND", "ADDRESS", "LINK", "GATEWAY", "DNS", "IPV4", "IPV6", "WEB", "VERDICT"], &[Constraint::Length(12), Constraint::Length(10), Constraint::Length(16), Constraint::Length(20), Constraint::Length(20), Constraint::Length(16), Constraint::Length(12), Constraint::Length(12), Constraint::Length(14), Constraint::Min(14)], true);
             }
-            LIVE => self.table.render(f, area, "Live rates: every interface, each second (errors and drops since the last second)", &["IFACE", "↓ MB/S", "↑ MB/S", "PKT/S", "ERRORS", "DROPS", "LAST 60 S"], &[Constraint::Length(14), Constraint::Length(9), Constraint::Length(9), Constraint::Length(8), Constraint::Length(7), Constraint::Length(6), Constraint::Min(20)], true),
+            LIVE => self.table.render(f, area, "Live rates: every interface, each second (errors and drops since the last second)", &["IFACE", "↓ Mb/s", "↑ Mb/s", "PKT/S", "ERRORS", "DROPS", "LAST 60 S"], &[Constraint::Length(14), Constraint::Length(9), Constraint::Length(9), Constraint::Length(8), Constraint::Length(7), Constraint::Length(6), Constraint::Min(20)], true),
             TCP => {
                 let title = format!("TCP health: established connections, kernel's view (ss -ti){}", if self.tcp_loader.busy() && self.tcp.is_empty() { format!(" {}", spinner()) } else { String::new() });
                 self.table.render(f, area, &title, &["PEER", "LOCAL", "RTT MS", "RTTVAR", "RETRANS", "CWND", "CC", "DELIVERY"], &[Constraint::Min(22), Constraint::Length(22), Constraint::Length(8), Constraint::Length(7), Constraint::Length(8), Constraint::Length(6), Constraint::Length(6), Constraint::Length(12)], true);
@@ -897,6 +897,19 @@ mod tests {
             assert!(d.path_title().starts_with(title), "{}", d.path_title());
             assert_eq!(d.path_entry().map(|e| (e.kind, e.iface)), Some(("path".to_string(), iface.to_string())));
         }
+    }
+
+    /// The rates are megabits, and the headers say so: "MB/S" read as megabytes.
+    #[test]
+    fn live_rates_are_labelled_in_megabits() {
+        let mut d = Diag::default();
+        d.page = LIVE;
+        d.live_rows = vec![("eth0".into(), 84.0, 1.0, 10.0, 0, 0)];
+        d.rebuild();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 8)).unwrap();
+        t.draw(|f| d.draw(f, f.area())).unwrap();
+        let text: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("↓ Mb/s") && text.contains("↑ Mb/s") && !text.contains("MB/S"), "{text}");
     }
 
     #[test]

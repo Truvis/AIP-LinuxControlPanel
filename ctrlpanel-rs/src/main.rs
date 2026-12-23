@@ -3821,7 +3821,7 @@ fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 });
             }
             println!("{} (the last {}, per minute: peaks are the busiest minute)", paint("Network usage", "1"), range.0);
-            let h = ["IFACE", "↓ AVG", "↑ AVG", "↓ PEAK", "↑ PEAK", "↓ TOTAL", "↑ TOTAL", "ERRORS", "DROPS", "DOWN", "MB/S"];
+            let h = ["IFACE", "↓ AVG", "↑ AVG", "↓ PEAK", "↑ PEAK", "↓ TOTAL", "↑ TOTAL", "ERRORS", "DROPS", "DOWN", "Mb/s"];
             println!("  {:<15} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>7} {:>7} {:>5}  {}", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10]);
             for x in u {
                 let sum: Vec<f64> = x.rx_series.iter().zip(&x.tx_series).map(|(a, b)| if *a < 0.0 { -1.0 } else { a + b }).collect();
