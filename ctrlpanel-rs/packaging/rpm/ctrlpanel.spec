@@ -52,6 +52,17 @@ install -Dpm 0644 %{SOURCE4} %{buildroot}%{_datadir}/fish/vendor_completions.d/c
 install -dm 0700 %{buildroot}/var/lib/ctrlpanel
 cp -p %{SOURCE5} %{SOURCE6} %{SOURCE7} .
 
+%preun
+# Removed, not upgraded (0 versions left): stop the network monitor and the metrics endpoint, if
+# ctrlpanel was told to run them (units it wrote, running this binary).
+if [ "$1" = 0 ]; then
+    for u in ctrlpanel-netmon.timer:ctrlpanel-netmon.service ctrlpanel-metrics.socket:ctrlpanel-metrics@.service; do
+        grep -qs '^ExecStart=/usr/bin/ctrlpanel ' "/etc/systemd/system/${u#*:}" || continue
+        if [ -d /run/systemd/system ]; then systemctl disable --now "${u%%:*}" >/dev/null 2>&1 || true; fi
+    done
+    if grep -qs '/usr/bin/ctrlpanel net sample' /etc/cron.d/ctrlpanel-netmon; then rm -f /etc/cron.d/ctrlpanel-netmon; fi
+fi
+
 %files
 # What the package owns: the files installed above.
 %license LICENSE THIRD-PARTY-LICENSES.txt

@@ -11,16 +11,21 @@
 #   SITE/apt/                     apt: dists/stable (InRelease, Release.gpg), pool/, ctrlpanel.sources
 #   SITE/rpm/                     dnf and yum: signed .rpm files, repodata/ (repomd.xml.asc), ctrlpanel.repo
 #   SITE/arch/x86_64/             pacman: the signed package and database ctrlpanel.db
-#   SITE/aur/ctrlpanel-bin/       PKGBUILD and .SRCINFO to push to the AUR
+#   SITE/aur/ctrlpanel-bin/       PKGBUILD, .SRCINFO and ctrlpanel.install to push to the AUR
 #   SITE/index.html               how to install, by hand or with install.sh
 #
-#   sh packaging/repo/build-repos.sh [-o SITE] [-u BASE_URL] KEYDIR PKGDIR...
+#   sh packaging/repo/build-repos.sh [-s] [-o SITE] [-u BASE_URL] KEYDIR PKGDIR...
 #
 # KEYDIR holds signing-key.asc (the armored secret key) and, if the key has one, passphrase.
 # Each PKGDIR is a release's files (release.sh's dist/, or a GitHub release downloaded): every
 # .deb and .rpm in them goes into the apt and dnf repositories, so older versions stay
 # installable; pacman gets the newest ctrlpanel-VERSION-x86_64-linux-gnu.tar.gz. SITE defaults to
 # ./site and BASE_URL to https://truvis.github.io/AIP-LinuxControlPanel.
+#
+# -s takes only releases sign-release.sh signed with this key: each PKGDIR must have SHA256SUMS
+# with a valid SHA256SUMS.asc, and every package its sum there. The release workflow uses it: what
+# goes into the repositories is signed again here, so a file somebody swapped on the release page
+# must not get that far.
 #
 # Each repository is built in a container of its own family (docker, or CONTAINER=podman):
 # APT_IMAGE (Debian 12, from ECR Public's copy of the Docker official images), RPM_IMAGE
@@ -36,15 +41,17 @@ die() { echo "build-repos: $*" >&2; exit 1; }
 
 site=$PWD/site
 base=https://truvis.github.io/AIP-LinuxControlPanel
-while getopts o:u: opt; do
+signed=0
+while getopts so:u: opt; do
     case $opt in
+        s) signed=1 ;;
         o) site=$OPTARG ;;
         u) base=${OPTARG%/} ;;
-        *) die "usage: build-repos.sh [-o SITE] [-u BASE_URL] KEYDIR PKGDIR..." ;;
+        *) die "usage: build-repos.sh [-s] [-o SITE] [-u BASE_URL] KEYDIR PKGDIR..." ;;
     esac
 done
 shift $((OPTIND - 1))
-[ $# -ge 2 ] || die "usage: build-repos.sh [-o SITE] [-u BASE_URL] KEYDIR PKGDIR..."
+[ $# -ge 2 ] || die "usage: build-repos.sh [-s] [-o SITE] [-u BASE_URL] KEYDIR PKGDIR..."
 keydir=$(cd "$1" && pwd)
 shift
 [ -r "$keydir/signing-key.asc" ] || die "no signing-key.asc in $keydir"
@@ -58,11 +65,38 @@ arch_img=${ARCH_IMAGE:-ghcr.io/archlinux/archlinux:latest}
 
 # What goes in: copied into one folder, so the containers see nothing else of the machine.
 stage=$(mktemp -d "${TMPDIR:-/tmp}/ctrlpanel-repo.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
+gpgdir=
+# importing the key starts a gpg-agent that holds it: stopped before its folder goes
+cleanup() {
+    if [ -n "$gpgdir" ]; then gpgconf --homedir "$gpgdir" --kill all 2>/dev/null || true; rm -rf "$gpgdir"; fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+if [ "$signed" = 1 ]; then
+    for t in gpg gpgv sha256sum; do command -v "$t" >/dev/null 2>&1 || die "-s needs $t"; done
+    # the public half alone, in a keyring of its own: gpgv trusts nothing else
+    gpgdir=$(mktemp -d "${TMPDIR:-/tmp}/gnupg.XXXXXX")
+    GNUPGHOME=$gpgdir gpg --batch --quiet --import "$keydir/signing-key.asc" 2>/dev/null || die "gpg couldn't import $keydir/signing-key.asc"
+    GNUPGHOME=$gpgdir gpg --batch --export > "$gpgdir/pub.gpg"
+    [ -s "$gpgdir/pub.gpg" ] || die "no key in $keydir/signing-key.asc"
+fi
 for d in "$@"; do
     [ -d "$d" ] || die "$d isn't a folder"
+    if [ "$signed" = 1 ]; then
+        [ -f "$d/SHA256SUMS" ] && [ -f "$d/SHA256SUMS.asc" ] || die "$d: this release isn't signed (no SHA256SUMS.asc): run the release workflow by hand with its tag, with the signing key set"
+        gpgv --keyring "$gpgdir/pub.gpg" "$d/SHA256SUMS.asc" "$d/SHA256SUMS" 2>/dev/null || die "$d: SHA256SUMS.asc isn't a good signature by this key"
+    fi
     for f in "$d"/*.deb "$d"/*.rpm "$d"/ctrlpanel-*-x86_64-linux-gnu.tar.gz; do
-        [ -f "$f" ] && cp "$f" "$stage/"
+        [ -f "$f" ] || continue
+        cp "$f" "$stage/"
+        [ "$signed" = 1 ] || continue
+        # the copy, which is what gets signed
+        n=${f##*/}
+        want=$(awk -v f="$n" '$2 == f || $2 == "*" f { print $1 }' "$d/SHA256SUMS")
+        [ -n "$want" ] && [ "$(sha256sum < "$stage/$n" | cut -d' ' -f1)" = "$want" ] || die "$f isn't the file its signed SHA256SUMS lists"
     done
 done
 ls "$stage"/*.deb >/dev/null 2>&1 || die "no .deb in $*"

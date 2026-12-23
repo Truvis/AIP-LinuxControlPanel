@@ -37,6 +37,7 @@ id builder >/dev/null 2>&1 || useradd -m builder
 b=$(mktemp -d /tmp/build.XXXXXX)
 cp "$tarball" "$b/"
 sh /repo/pkgbuild-bin.sh ctrlpanel "$b/$file" "" "$rel" > "$b/PKGBUILD"
+sh /repo/pkgbuild-bin.sh --install > "$b/ctrlpanel.install"
 chown -R builder "$b"
 # PKGDEST: the package lands in the build folder; --nodeps: the only dependency is glibc
 su builder -s /bin/sh -c "cd '$b' && PKGDEST='$b' makepkg --nodeps --noconfirm --clean > makepkg.log 2>&1" \
@@ -69,6 +70,7 @@ aur=/out/aur/ctrlpanel-bin
 rm -rf "$aur"
 mkdir -p "$aur"
 sh /repo/pkgbuild-bin.sh ctrlpanel-bin "$tarball" "$dl/v$ver/$file" "$rel" > "$aur/PKGBUILD"
+sh /repo/pkgbuild-bin.sh --install > "$aur/ctrlpanel.install"
 chown -R builder "$aur"
 su builder -s /bin/sh -c "cd '$aur' && makepkg --printsrcinfo > .SRCINFO" || die "makepkg --printsrcinfo failed"
 own /out/arch "$aur"

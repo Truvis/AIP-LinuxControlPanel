@@ -387,10 +387,14 @@ images you build (Packer, a golden template), install the package in the image i
 
 ```bash
 for h in web01 db01; do
-  scp -r dist packaging "$h":/tmp/ctrlpanel-release/ &&
-  ssh -t "$h" 'sudo sh /tmp/ctrlpanel-release/packaging/install.sh && rm -rf /tmp/ctrlpanel-release'
+  d=$(ssh "$h" mktemp -d) &&
+  scp -r dist packaging "$h:$d/" &&
+  ssh -t "$h" "sudo sh $d/packaging/install.sh; rm -rf $d"
 done
 ```
+
+`mktemp -d` makes a new directory only you can enter. A fixed name in `/tmp` could be made first by
+someone else on the host, who could then change the installer before `sudo` runs it.
 
 ## What ends up on a host
 

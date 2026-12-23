@@ -1505,6 +1505,7 @@ pub fn service_text(exe: &str, textfile: Option<&str>) -> String {
 [Unit]
 Description=ctrlpanel network monitor: one sample and the alert rules
 Documentation=man:ctrlpanel(1)
+ConditionFileIsExecutable={exe}
 
 [Service]
 Type=oneshot
@@ -1583,7 +1584,7 @@ pub fn on_plan(ctx: &Ctx, st: &Status) -> Result<Plan, String> {
         if !ctx.exists("/etc/cron.d") || !["cron", "crond", "cronie"].iter().any(|b| ctx.have(b)) {
             return Err("systemd isn't running here and there is no cron (/etc/cron.d and a cron daemon) to run the samples".into());
         }
-        plan.steps.push(Step::Write { path: CRON.into(), content: format!("# written by ctrlpanel: a sample of every interface each minute, and the alert rules\n* * * * * root {exe} net sample >/dev/null 2>&1\n"), mode: 0o644 });
+        plan.steps.push(Step::Write { path: CRON.into(), content: format!("# written by ctrlpanel: a sample of every interface each minute, and the alert rules\n* * * * * root [ -x {exe} ] && {exe} net sample >/dev/null 2>&1\n"), mode: 0o644 });
     }
     let n = st.ifaces.len().max(read_ifaces(&ctx.root.p("/sys/class/net"), &st.config.settings.ignore).len()).max(1) as u64;
     plan.notes.push(format!("each minute, {exe} net sample reads /sys/class/net and adds a line per interface to {DATA_DIR} (about {} a day for {n} interface(s), kept {} days)", crate::util::fmt_bytes(n * 1440 * 75), st.config.settings.keep));
@@ -1950,6 +1951,8 @@ mod tests {
             assert!(trusted_path(&std::fs::canonicalize("/usr/bin/env").unwrap()).is_ok());
         }
         assert!(service_text("/usr/bin/ctrlpanel", None).contains("ExecStart=/usr/bin/ctrlpanel net sample\n"));
+        // skipped, not failed every minute, once the program is removed
+        assert!(service_text("/usr/bin/ctrlpanel", None).contains("\nConditionFileIsExecutable=/usr/bin/ctrlpanel\n"));
         assert!(service_text("/usr/bin/ctrlpanel", Some("/var/lib/node_exporter")).contains("\nReadWritePaths=-/var/lib/node_exporter\n"));
         assert!(TIMER_TEXT.contains("OnCalendar=minutely\nAccuracySec=1s\n"));
         let ctx = Ctx::fake(crate::fsys::Root(tmp("plans")), crate::distro::Family::Debian, &[]);

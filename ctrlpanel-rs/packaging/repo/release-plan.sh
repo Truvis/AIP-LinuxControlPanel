@@ -22,9 +22,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 version=$(awk -F'"' '/^version = / { print $2; exit }' "$here/../../Cargo.toml")
 [ -n "$version" ] || { echo "release-plan: no version in Cargo.toml" >&2; exit 1; }
 
-# gh api answers 404 (non-zero) for a tag or release that doesn't exist
-has_tag() { gh api "repos/$GH_REPO/git/ref/tags/$1" >/dev/null 2>&1; }
-has_release() { gh api "repos/$GH_REPO/releases/tags/$1" >/dev/null 2>&1; }
+# exists PATH: whether the API has it. gh api fails with "(HTTP 404)" for a tag or a release that
+# doesn't exist; any other failure (a 502, a rate limit, no network) says nothing about it, and
+# taking it for "not there" would release over a version that is already out: stop instead.
+exists() {
+    if err=$(gh api "$1" 2>&1 >/dev/null); then return 0; fi
+    case $err in *"(HTTP 404)"*) return 1 ;; esac
+    echo "release-plan: couldn't ask GitHub for $1: $err" >&2
+    exit 1
+}
+has_tag() { exists "repos/$GH_REPO/git/ref/tags/$1"; }
+has_release() { exists "repos/$GH_REPO/releases/tags/$1"; }
 
 case $EVENT in
     push)

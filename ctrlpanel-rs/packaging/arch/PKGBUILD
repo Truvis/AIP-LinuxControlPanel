@@ -15,6 +15,8 @@ depends=('glibc' 'gcc-libs')
 # cargo builds it; python writes THIRD-PARTY-LICENSES.txt
 makedepends=('cargo' 'python')
 optdepends=('sudo: run changes as root')
+# stops the network monitor before the package is removed
+install=ctrlpanel.install
 # The source tarball next to this file, no URL: make-source-tarball.sh writes it and puts its
 # sum in sha256sums.
 source=("ctrlpanel-rs-$pkgver.tar.gz")

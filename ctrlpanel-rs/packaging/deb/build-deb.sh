@@ -101,16 +101,36 @@ Description: Linux control panel for the terminal
  with backups, recorded and can be rolled back. The same changes are available
  as commands for scripts.
 EOF
-# Quoted 'EOF': the script is written as it stands ($1 is the postrm's own argument).
+# Quoted 'EOF': the scripts are written as they stand ($1 is their own argument).
+cat > "$root/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+# Removed, not upgraded: stop the network monitor and the metrics endpoint, if ctrlpanel was told
+# to run them (units it wrote, running this binary).
+if [ "$1" = remove ]; then
+    for u in ctrlpanel-netmon.timer:ctrlpanel-netmon.service ctrlpanel-metrics.socket:ctrlpanel-metrics@.service; do
+        grep -qs '^ExecStart=/usr/bin/ctrlpanel ' "/etc/systemd/system/${u#*:}" || continue
+        if [ -d /run/systemd/system ]; then systemctl disable --now "${u%:*}" >/dev/null 2>&1 || true; fi
+    done
+    if grep -qs '/usr/bin/ctrlpanel net sample' /etc/cron.d/ctrlpanel-netmon; then rm -f /etc/cron.d/ctrlpanel-netmon; fi
+fi
+EOF
 cat > "$root/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
-# Purging deletes the change history and the backups it holds; removing keeps them.
+# Purging deletes the change history and the backups it holds, and the network monitor's units
+# and samples; removing keeps them.
 if [ "$1" = purge ]; then
-    rm -rf /var/lib/ctrlpanel
+    rm -rf /var/lib/ctrlpanel /var/lib/ctrlpanel-net
+    for u in ctrlpanel-netmon.timer:ctrlpanel-netmon.service ctrlpanel-metrics.socket:ctrlpanel-metrics@.service; do
+        if grep -qs '^ExecStart=/usr/bin/ctrlpanel ' "/etc/systemd/system/${u#*:}"; then
+            rm -f "/etc/systemd/system/${u%:*}" "/etc/systemd/system/${u#*:}"
+        fi
+    done
+    if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
 fi
 EOF
-chmod 0755 "$root/DEBIAN/postrm"
+chmod 0755 "$root/DEBIAN/prerm" "$root/DEBIAN/postrm"
 # DEBIAN/md5sums: checksums of the installed files, which debsums and dpkg --verify compare.
 (cd "$root" && find usr -type f -exec md5sum {} + | sort -k2) > "$root/DEBIAN/md5sums"
 

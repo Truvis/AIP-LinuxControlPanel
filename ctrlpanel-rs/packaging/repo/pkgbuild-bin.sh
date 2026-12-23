@@ -8,6 +8,8 @@
 # completions and licenses.
 #
 #   sh pkgbuild-bin.sh NAME TARBALL [URL] [PKGREL]
+#   sh pkgbuild-bin.sh --install     the package's install file, to put next to it as
+#                                    ctrlpanel.install (the same as packaging/arch's)
 #
 # NAME ctrlpanel: for the pacman repository; the tarball is a local file next to the PKGBUILD.
 # NAME ctrlpanel-bin: for the AUR, which already has the name ctrlpanel for building from source;
@@ -15,6 +17,20 @@
 # conflicts with ctrlpanel.
 
 set -eu
+if [ "$1" = --install ]; then
+    cat <<'EOF'
+# Before the package goes: stop the network monitor and the metrics endpoint, if ctrlpanel was told
+# to run them (units it wrote, running this binary). An upgrade doesn't call this.
+pre_remove() {
+    for u in ctrlpanel-netmon.timer:ctrlpanel-netmon.service ctrlpanel-metrics.socket:ctrlpanel-metrics@.service; do
+        grep -qs '^ExecStart=/usr/bin/ctrlpanel ' "/etc/systemd/system/${u#*:}" || continue
+        if [ -d /run/systemd/system ]; then systemctl disable --now "${u%:*}" >/dev/null 2>&1 || true; fi
+    done
+    if grep -qs '/usr/bin/ctrlpanel net sample' /etc/cron.d/ctrlpanel-netmon; then rm -f /etc/cron.d/ctrlpanel-netmon; fi
+}
+EOF
+    exit 0
+fi
 name=$1 tarball=$2 url=${3-} rel=${4:-1}
 file=${tarball##*/}
 # ctrlpanel-0.6.0-x86_64-linux-gnu.tar.gz -> 0.6.0
@@ -37,6 +53,7 @@ license=('MIT')
 # the binary links only glibc (libc, libpthread, libdl, libutil)
 depends=('glibc')
 optdepends=('sudo: run changes as root')
+install=ctrlpanel.install
 EOF
 if [ "$name" != ctrlpanel ]; then
     printf "provides=('ctrlpanel=%s')\nconflicts=('ctrlpanel')\n" "$ver"
