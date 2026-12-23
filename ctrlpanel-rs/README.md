@@ -713,10 +713,10 @@ sets a default (idle transactions, Apache's busy workers), the finding says so.
 Logging in needs no password where the distribution allows it: MariaDB's root account uses its
 unix socket (MariaDB 10.4 and later, Debian, Ubuntu and RHEL packages), PostgreSQL lets the
 postgres user in by peer login (Debian's pg_createcluster and RHEL's postgresql-setup), and
-root's own `~/.my.cnf`, `/etc/mysql/debian.cnf` and `~/.pgpass` are used where they exist (PostgreSQL's only when a process of its own listens on
-the port: anyone can while it is down). Redis's
-password is read from its own configuration (`requirepass`, or a default user's password) and
-sent over its socket. Where none of that works, `p` asks for a login, kept in memory for the
+root's own `~/.my.cnf`, `/etc/mysql/debian.cnf` and `~/.pgpass` are used where they exist
+(`~/.pgpass` only when a process of PostgreSQL's own listens on the port: any user can while it is
+down). Redis's password is read from its own configuration (`requirepass`, or a default user's
+password) and sent over its socket. Where none of that works, `p` asks for a login, kept in memory for the
 session: it is handed to mysql or psql in a 0600 file under /run/ctrlpanel that is removed when
 the client exits, and never put on a command line, in an environment variable, in the change
 history or in JSON output.
