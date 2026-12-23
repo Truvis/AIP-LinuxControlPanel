@@ -95,7 +95,7 @@ pub(super) fn login_accounts(ctx: &Ctx) -> Vec<(String, u32, String)> {
 
 /// A PAM file's lines without comments and blanks, the ones a backslash continues joined
 /// (pam.conf(5): "may be extended with an escaped end of line").
-pub(super) fn pam_text(text: &str) -> Vec<String> {
+pub(crate) fn pam_text(text: &str) -> Vec<String> {
     let mut v = Vec::new();
     let mut cur = String::new();
     for l in text.lines() {

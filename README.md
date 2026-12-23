@@ -6,7 +6,7 @@
 place and runs every change through a single engine that previews it, validates it, records it
 and can roll it back.
 
-![The Security section: 190 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
+![The Security section: 191 hardening checks with evidence, rationale and CIS/STIG references](ctrlpanel-rs/screenshots/18-security.png)
 
 | At a glance | |
 |---|---|
@@ -263,7 +263,7 @@ toggles, the hint bar's keys and every dialog button.
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space; Disk health: each drive's SMART data (its own verdict, temperature, bad sectors, wear, self-tests, every attribute and log); Shares: what is served over NFS and SMB and what is mounted from other machines | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it); start or abort a drive's self-test, turn SMART on, load drivetemp for live SATA temperatures; the same from the shell with `ctrlpanel disk`, `smart`, `pv`, `vg`, `lv` |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, key pairs (each account's private keys: fingerprint, passphrase or not, permissions, where they log in here; the host keys), recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d) | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; make a key pair (ssh-keygen asks for the passphrase, so the panel never sees it), import one by paste, copy the public key, export a copy of the private key, set its passphrase, delete it; unban an address; edit or add a limits or profile.d file |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key, a catalog of each distribution's own and common third-party repositories (CentOS Stream and CentOS 7 too, with EPEL) | refresh, upgrade (the metadata refreshed and what it will do shown first: held, phased and kept-back packages named), security-only upgrade, full upgrade (dist-upgrade, distro-sync: removals listed first), fix an interrupted install, install, remove, hold a package at its version, turn a repository on or off, add or remove a catalog entry with its pinned key, point an end-of-life CentOS at the vault |
-| 0 | Security | 190 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; AppArmor and SELinux under Controls: an overview of the one in force in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, with its state, and under it a sub-section each for auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
+| 0 | Security | 191 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; AppArmor and SELinux under Controls: an overview of the one in force in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, with its state, and under it a sub-section each for auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices); for each module, what uses it (a reference, a module that needs it, a device it drives, a mounted file system) and an Idle group of modules nothing uses | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
 | + | Tuning | 82 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
@@ -639,7 +639,7 @@ The changes that can cut off your own session get extra guards:
 
 ### The hardening audit
 
-The audit comes first; fixing is a separate, explicit step. Each of the 190 checks reports PASS,
+The audit comes first; fixing is a separate, explicit step. Each of the 191 checks reports PASS,
 FAIL, WARN (correct now but not pinned for the next boot, or the reverse), INFO, N/A (with the
 reason) or ERROR (couldn't tell, usually needs root). The score weights high, medium and low
 severity 3:2:1, and a warning counts half.
@@ -810,7 +810,7 @@ account.
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/17e-kernel-sysctl.png" alt="sysctl"><br><b>Kernel, sysctl.</b> Now, the default, at boot, who set it, and what it does.</td>
 <td><img src="ctrlpanel-rs/screenshots/24-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> 15 tasks, each measured before anything runs.</td>
-<td><img src="ctrlpanel-rs/screenshots/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit: 190 checks.</td>
+<td><img src="ctrlpanel-rs/screenshots/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit: 191 checks.</td>
 </tr>
 <tr>
 <td><img src="ctrlpanel-rs/screenshots/15d-users-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
@@ -1126,7 +1126,7 @@ The short version; the full list is in
     │   ├── app.rs, ui.rs      TUI shell, dialogs, keep-or-revert, theme, tables
     │   ├── views/             one file per section
     │   ├── engine.rs          plans, preview and diff, apply with backups, rollback, audit log, lock
-    │   ├── security/          the 190 checks, their fixes, and tests
+    │   ├── security/          the 191 checks, their fixes, and tests
     │   ├── sys/               read-only collectors and plan builders (startup/, apps, preload, modules ...)
     │   ├── cleanup.rs, editor.rs, distro.rs, fsys.rs, util.rs
     │   └── doc_tests.rs, fuzz_tests.rs

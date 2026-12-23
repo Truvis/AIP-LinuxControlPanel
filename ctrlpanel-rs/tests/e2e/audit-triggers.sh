@@ -86,6 +86,7 @@ trigger() {
     cp_c2_ingress_svc) has curl || return 2; as_service -p User=daemon "$(readlink -f "$(command -v curl)")" --version ;;
     cp_c2_shell_connect) bash -c 'exec 3<>/dev/tcp/127.0.0.1/9; exec 3>&-' 2>/dev/null; true ;;
     cp_c2_packet_socket) has tcpdump || return 2; timeout 3 tcpdump -c1 -i lo >/dev/null 2>&1; true ;;
+    cp_escape_docker_cli) has docker || return 2; as_user docker --version ;;
     cp_escape_userns) has unshare || return 2; as_user unshare -Ur true ;;
     cp_escape_setns | cp_escape_nsenter) has nsenter || return 2; as_admin nsenter -t 1 -m true ;;
     cp_escape_sysctl) v=$(cat /proc/sys/kernel/core_pattern); printf '%s\n' "$v" > /proc/sys/kernel/core_pattern ;;
