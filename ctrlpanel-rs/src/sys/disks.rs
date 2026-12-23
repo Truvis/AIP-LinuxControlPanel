@@ -152,10 +152,11 @@ pub fn free_space(t: &Table) -> Vec<(u64, u64)> {
 }
 
 /// Whether a word of fstab, crypttab or /proc/swaps names `d`: a tag (fstab(5): UUID=, LABEL=,
-/// PARTUUID=, PARTLABEL=, the value quoted or not), its node, or another name for the node (a link
-/// such as /dev/disk/by-uuid/..., which Ubuntu's server installer writes; /dev/dm-1 for a volume).
+/// PARTUUID=, PARTLABEL=, the value quoted or not, a space in it written \040), its node, or another
+/// name for the node (a link such as /dev/disk/by-uuid/..., which Ubuntu's server installer writes;
+/// /dev/dm-1 for a volume).
 fn names(d: &Dev, word: &str) -> bool {
-    let w = word.replace('"', "");
+    let w = crate::sys::storage::unescape(&word.replace('"', ""));
     let tag = |t: &str, v: &str| !v.is_empty() && w.strip_prefix(t).is_some_and(|x| x == v);
     let same_node = || w.starts_with("/dev/") && std::fs::canonicalize(&w).is_ok_and(|p| std::fs::canonicalize(&d.path).is_ok_and(|q| p == q));
     w == d.path || tag("UUID=", &d.uuid) || tag("LABEL=", &d.label) || tag("PARTUUID=", &d.partuuid) || tag("PARTLABEL=", &d.partlabel) || same_node()
@@ -578,6 +579,17 @@ mod tests {
         }
         assert!(in_use(&named, "PARTUUID=3c1f-01 /data ext4 noauto 0 2\n/dev/zero /x ext4 noauto 0 0\n", "", "", &[]).is_empty());
         assert_eq!(in_use(&named, "", "", "Filename Type Size Used Priority\n/dev/./null partition 1 0 -2\n", &[]), ["in use as swap"]);
+    }
+
+    /// fstab writes a space in a name as \040. A disk whose name has one ("Basic data partition" is
+    /// what Windows calls every partition) was offered for formatting though fstab names it.
+    #[test]
+    fn names_with_spaces_in_fstab() {
+        let d = Dev { path: "/dev/sdy1".into(), label: "My Disk".into(), partlabel: "Basic data partition".into(), ..Default::default() };
+        for spec in ["LABEL=My\\040Disk", "LABEL=\"My\\040Disk\"", "PARTLABEL=Basic\\040data\\040partition"] {
+            assert_eq!(in_use(&d, &format!("{spec} /backup ext4 noauto 0 0\n"), "", "", &[]), ["named in /etc/fstab"], "{spec}");
+        }
+        assert!(in_use(&d, "LABEL=My\\040Disks /backup ext4 noauto 0 0\nLABEL=My /b ext4 noauto 0 0\n", "", "", &[]).is_empty());
     }
 
     /// The plans: the table saved and written back as the undo; refusals.
