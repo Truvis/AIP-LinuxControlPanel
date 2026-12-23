@@ -72,16 +72,16 @@ pub fn files_with(plan: &mut Plan, name: &str, files: &[Touched], before: &[Stri
             Some(c) => still.push(format!("[ \"$(sha256sum < {} | cut -d' ' -f1)\" = {} ]", sq(&t.path), sha256(c.as_bytes()))),
             None => still.push(format!("[ ! -e {} ]", sq(&t.path))),
         }
-        // A file that existed is copied to /run/ctrlpanel first (cp -p keeps mode, owner and times)
-        // and the timer copies it back; a file the change creates is just removed. /run is a tmpfs,
-        // so the copies go at reboot, as does the transient timer itself.
+        // A file that existed is copied to /run/ctrlpanel first (cp -p keeps mode, ACLs, owner and
+        // times) and the timer puts it back with a rename (see restore); a file the change creates
+        // is just removed. /run is a tmpfs, so the copies go at reboot, as does the transient timer.
         if t.existed {
             let orig = format!("/run/ctrlpanel/{unit}.{i}.orig");
             if steps.is_empty() {
                 steps.push(Step::Mkdir { path: "/run/ctrlpanel".into(), mode: 0o700 });
             }
             steps.push(Step::run_undo(&["cp", "-p", "--", &t.path, &orig], &["rm", "-f", "--", &orig]));
-            restore.push(format!("cp -p -- {} {}", sq(&orig), sq(&t.path)));
+            restore.push(self::restore(&orig, &t.path));
         } else {
             restore.push(format!("rm -f -- {}", sq(&t.path)));
         }
@@ -138,6 +138,25 @@ fn finish(plan: &mut Plan, mut steps: Vec<Step>, unit: &str, script: String, wha
     plan.steps.splice(0..0, steps);
 }
 
+/// The shell command a keep timer runs to put the saved copy `orig` back at `path`, as one
+/// `{ ...; }` group that fails when the file wasn't put back. It never writes into the file
+/// itself: `cp -p` makes a new copy beside it (a dot-name, so `*.conf` globs and the loaders
+/// that skip hidden files pass it by), gives that copy the SELinux label `path` has now (as
+/// the engine's own writes do; `chcon` fails harmlessly without SELinux), flushes it to disk,
+/// and `mv -f` renames it over `path`. rename(2) is atomic, so a reader (a socket-activated
+/// sshd reads sshd_config at each connection) or a crash part-way sees the changed file or the
+/// original, never one emptied by cp and only half written again. `$$`, the timer shell's PID,
+/// keeps two timers that fire together off each other's copy.
+pub fn restore(orig: &str, path: &str) -> String {
+    let (dir, name) = path.rsplit_once('/').unwrap_or((".", path));
+    let tmp = format!("{}$$'.tmp'", sq(&format!("{dir}/.{name}.ctrlpanel-undo-")));
+    format!(
+        "{{ t={tmp}; cp -p -- {o} \"$t\" && {{ chcon --reference={p} -- \"$t\" 2>/dev/null; sync -- \"$t\" 2>/dev/null; mv -f -- \"$t\" {p}; }} || {{ rm -f -- \"$t\"; false; }}; }}",
+        o = sq(orig),
+        p = sq(path)
+    )
+}
+
 /// The timer's script and steps, with and without systemd.
 #[cfg(test)]
 mod tests {
@@ -173,5 +192,41 @@ mod tests {
         commands(&mut plan, "x", &["nmcli connection up uuid U".into()], "it", false);
         assert_eq!(plan.keep.as_ref().map(|k| k.unit.as_str()), Some(""));
         assert!(plan.steps.is_empty() && !plan.notes.is_empty());
+    }
+
+    /// The restore, run through /bin/sh as the timer runs it: the saved copy comes back with its
+    /// mode, as a new file renamed over the old one (another inode, so nothing was written into the
+    /// file a reader may have open), with no temp file left; a quote in the name is no problem;
+    /// when the copy is gone it fails and leaves the file and the directory as they were.
+    #[test]
+    fn restore_renames_a_whole_copy_over_the_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-keep-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("it's.conf");
+        let orig = dir.join("saved.orig");
+        std::fs::write(&path, "changed\n").unwrap();
+        std::fs::write(&orig, "original\n").unwrap();
+        std::fs::set_permissions(&orig, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        let run = |cmd: String| std::process::Command::new("/bin/sh").arg("-c").arg(cmd).status().unwrap().success();
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert!(run(restore(orig.to_str().unwrap(), path.to_str().unwrap())));
+        let m = std::fs::metadata(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
+        assert_eq!(m.mode() & 0o7777, 0o640);
+        assert_ne!(m.ino(), before, "renamed over, not written into");
+        assert_eq!(names(), ["it's.conf", "saved.orig"]);
+        // the copy is gone: a failure, and nothing changes
+        std::fs::write(&path, "changed again\n").unwrap();
+        assert!(!run(restore(dir.join("missing.orig").to_str().unwrap(), path.to_str().unwrap())));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed again\n");
+        assert_eq!(names(), ["it's.conf", "saved.orig"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -143,6 +143,7 @@ check "history says kept" '$C history | grep "Edit /etc/ssh/sshd_config" | head 
 # sshd: the session drops before the change is kept; the guard timer undoes it
 # The edit waits for keep on a pipe that stays open and silent, like a session that went
 # quiet; killing it with -9 leaves only the guard timer to undo the change.
+M0=$(stat -c %a /etc/ssh/sshd_config)
 (sleep 600 | ED_FROM="MaxAuthTries 5" ED_TO="MaxAuthTries 4" EDITOR="$T/sub" $C apps edit sshd /etc/ssh/sshd_config --yes > "$T/out2" 2>&1) &
 i=0
 while [ -z "$(systemctl list-units --plain --no-legend 'ctrlpanel-keep-*.timer')" ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -152,6 +153,8 @@ pkill -9 -f "ctrlpanel apps edit sshd"
 i=0
 while grep -q "MaxAuthTries 4" /etc/ssh/sshd_config && [ $i -lt 220 ]; do sleep 2; i=$((i + 2)); done
 check "after the session dropped, the timer put the file back" 'grep -q "MaxAuthTries 5" /etc/ssh/sshd_config'
+# by a rename (the loop above can't catch it half written): its mode, and no copy left beside it
+check "put back whole, with its mode, nothing left beside it" '[ "$(stat -c %a /etc/ssh/sshd_config)" = "$M0" ] && ! ls -A /etc/ssh | grep -q ctrlpanel-undo'
 # the timer's service is still finishing when the file is back: give it a moment to unload
 i=0; while [ -n "$(systemctl list-units --plain --no-legend 'ctrlpanel-keep-*.timer')" ] && [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done
 check "and the guard is gone" '[ -z "$(systemctl list-units --plain --no-legend "ctrlpanel-keep-*.timer")" ]'

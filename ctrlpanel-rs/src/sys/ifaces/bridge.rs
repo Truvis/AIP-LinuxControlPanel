@@ -969,7 +969,8 @@ mod tests {
         let up = a.iter().position(|x| x.starts_with("sh -c ifup 'br0' || { rc=$?; ifdown --force 'br0'")).unwrap();
         assert!(down < up);
         let guard = p.steps.iter().find_map(|s| if let Step::Guard { argv } = s { argv.last().cloned() } else { None }).unwrap();
-        assert!(guard.contains("{ ifdown --force 'br0' >/dev/null 2>&1; cp -p"), "{guard}");
+        assert!(guard.contains("{ ifdown --force 'br0' >/dev/null 2>&1; { t='/etc/network/.interfaces.ctrlpanel-undo-'$$'.tmp'; cp -p -- '/run/ctrlpanel/"), "{guard}");
+        assert!(guard.contains("mv -f -- \"$t\" '/etc/network/interfaces'; }"), "{guard}");
         assert!(guard.ends_with("ifup 'eth1'; }"), "{guard}");
         // a bond without ifenslave's hook
         let g = new_group(&n, "bond", "bond0", "eth2", "", Cfg { dhcp: true, ..Default::default() }).unwrap();
