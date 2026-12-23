@@ -1012,10 +1012,11 @@ pub fn apparmor_install_plan(ctx: &Ctx) -> Result<Plan, String> {
     Ok(plan)
 }
 
-/// A plan that installs `pkgs` (undone by removing them).
+/// A plan that installs `pkgs`, undone by removing those that weren't there before.
 fn install_steps(ctx: &Ctx, pkgs: &[&str], title: &str) -> Result<Plan, String> {
     let inst = packages::install_argv(ctx.family, pkgs).ok_or("no supported package manager")?;
-    let rm = packages::remove_argv(ctx.family, pkgs).ok_or("no supported package manager")?;
+    let new: Vec<&str> = pkgs.iter().copied().filter(|p| !ctx.installed().contains(*p)).collect();
+    let rm = if new.is_empty() { owned(&["true"]) } else { packages::remove_argv(ctx.family, &new).ok_or("no supported package manager")? };
     Ok(Plan::new(title, "controls").step(Step::Run { argv: inst, undo: Some(rm) }))
 }
 
@@ -1596,6 +1597,22 @@ mod tests {
             idle_files: texts.iter().filter(|(_, t)| idle_rules(t)).map(|(n, _)| n.clone()).collect(),
             ..Default::default()
         }
+    }
+
+    /// What was installed before stays after a rollback: fail2ban's plan also names python3-systemd,
+    /// which other programs may need, and removing it takes them along.
+    #[test]
+    fn undoing_an_installation_removes_only_what_it_installed() {
+        let list = |l: &str| l.split(' ').map(|p| format!("ii \t{p}\t1.0\n")).collect::<String>();
+        let plan = |have: &str| {
+            let ctx = Ctx::fake(crate::fsys::Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), Family::Debian, &[("dpkg-query -W -f ${db:Status-Abbrev}\t${binary:Package}\t${Version}\n", 0, &list(have))]);
+            install_steps(&ctx, &["fail2ban", "python3-systemd"], "t").unwrap().steps[0].clone()
+        };
+        let undo = |s: &Step| if let Step::Run { undo: Some(u), .. } = s { u.join(" ") } else { panic!("{s:?}") };
+        assert_eq!(undo(&plan("bash dash")), "apt-get -y remove fail2ban python3-systemd");
+        assert_eq!(undo(&plan("bash python3-systemd:amd64")), "apt-get -y remove fail2ban");
+        // nothing new: nothing to remove
+        assert_eq!(undo(&plan("fail2ban python3-systemd")), "true");
     }
 
     /// auditd's state unread: the summary says why (a container, auditctl missing), and falls
