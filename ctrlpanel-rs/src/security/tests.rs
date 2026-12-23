@@ -1373,6 +1373,47 @@ fn cron_allow_is_readable_by_crontab() {
     }
 }
 
+/// An allow file the fix narrows stays readable by the program that reads it, or everyone it lists
+/// is refused: Debian's crontab runs with the group crontab, its at with daemon's. One the check
+/// has nothing against isn't touched, and one fix is enough.
+#[test]
+fn allow_files_keep_the_people_they_list() {
+    let root = tree("allow-files", &[("/usr/bin/crontab", ""), ("/usr/bin/at", ""), ("/etc/group", "root:x:0:\ndaemon:x:1:\ncrontab:x:105:\nusers:x:100:\n")]);
+    root.chmod("/usr/bin/crontab", 0o2755).unwrap();
+    root.chmod("/usr/bin/at", 0o6755).unwrap();
+    let files = [("/etc/cron.allow", 105), ("/etc/at.allow", 1)];
+    let plan = || plan_fix(&Ctx::fake(root.clone(), Family::Debian, &[]), &[&check("files-cron-allow")]);
+    // created
+    let p = plan().unwrap();
+    for (f, gid) in files {
+        assert!(p.steps.contains(&Step::Chown { path: f.into(), uid: 0, gid }), "{f}: {:?}", p.steps);
+    }
+    // there already, as an editor leaves it, or with another group
+    for (mode, own) in [(0o644, 0), (0o640, 0), (0o664, 100), (0o600, 0)] {
+        for (f, gid) in files {
+            root.write_atomic(f, b"root\nalice\n", mode, None).unwrap();
+            if crate::util::is_root() {
+                std::os::unix::fs::chown(root.p(f), Some(0), Some(own)).unwrap();
+            }
+            let p = plan().unwrap();
+            assert!(p.steps.contains(&Step::Chown { path: f.into(), uid: 0, gid }), "{f} {mode:o}: {:?}", p.steps);
+            assert_eq!(p.steps.contains(&Step::Chmod { path: f.into(), mode: 0o640 }), mode != 0o640, "{f} {mode:o}: {:?}", p.steps);
+        }
+    }
+    if crate::util::is_root() {
+        for (f, gid) in files {
+            let run = || evaluate(&Ctx::fake(root.clone(), Family::Debian, &[]), &check("files-cron-allow"));
+            assert!(run().status == Status::Fail && run().items.iter().any(|i| i.contains(f) && i.contains("isn't readable")), "{:?}", run());
+            std::os::unix::fs::chown(root.p(f), Some(0), Some(gid)).unwrap();
+            assert!(run().items.iter().any(|i| i.contains(f) && i.contains("isn't readable")), "its group, at 0600: {:?}", run());
+            root.chmod(f, 0o640).unwrap();
+        }
+        assert_eq!(evaluate(&Ctx::fake(root.clone(), Family::Debian, &[]), &check("files-cron-allow")).status, Status::Pass);
+        assert!(plan().is_err());
+    }
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// unattended-upgrades counts only when something runs it: Enable 0 and a masked or stopped timer
 /// fail, lists nobody refreshes warn, and the fix turns each back on; without systemd cron runs it.
 #[test]
