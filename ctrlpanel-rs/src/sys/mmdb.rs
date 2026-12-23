@@ -18,7 +18,8 @@
 //!   pointers (type 1) carry 11, 19 (+2048), 27 (+526336) or 32 bits, never to a pointer.
 //!
 //! The file is read whole and every offset is checked: a damaged or hostile file makes a lookup
-//! fail, never the panel. Decoding stops at 64 levels of nesting and 65,536 values a lookup.
+//! fail, never the panel. Decoding stops at 64 levels of nesting, 65,536 values and 1 MiB of text a
+//! lookup (a few bytes of pointer can name a string of megabytes, any number of times).
 
 use std::net::IpAddr;
 
@@ -27,7 +28,20 @@ const MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 /// The largest file read (City databases run to a few hundred MB).
 pub const FILE_MAX: u64 = 1 << 30;
 const DEPTH_MAX: u32 = 64;
-const VALUES_MAX: u32 = 65_536;
+
+/// What one decoding may still take.
+struct Budget {
+    values: u32,
+    /// Bytes of strings and byte fields, map keys included: a record of the largest databases has
+    /// a few KiB.
+    bytes: usize,
+}
+
+impl Budget {
+    fn new() -> Budget {
+        Budget { values: 65_536, bytes: 1 << 20 }
+    }
+}
 
 /// A decoded value.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,7 +122,7 @@ impl Db {
         let at = buf[tail..].windows(MARKER.len()).rposition(|w| w == MARKER).map(|p| tail + p).ok_or_else(|| bad("no metadata marker"))?;
         let meta = at + MARKER.len();
         let mut db = Db { buf, node_count: 0, record_size: 0, ip_version: 0, data: 0, meta, v4_start: None, database_type: String::new(), build_epoch: 0, description: String::new() };
-        let mut budget = VALUES_MAX;
+        let mut budget = Budget::new();
         let (md, _) = db.decode(meta, meta, 0, &mut budget)?;
         let num = |k: &str| md.uint(&[k]).ok_or_else(|| bad(&format!("no {k} in the metadata")));
         db.node_count = u32::try_from(num("node_count")?).map_err(|_| bad("node_count too large"))?;
@@ -188,7 +202,7 @@ impl Db {
         if off < 16 {
             return Err(bad("a record pointing into the separator"));
         }
-        let mut budget = VALUES_MAX;
+        let mut budget = Budget::new();
         let (v, _) = self.decode(self.data, self.data + off - 16, 0, &mut budget)?;
         // the network's length counts from the IPv4 root for an IPv4 address in an IPv6 tree
         let _ = skip;
@@ -208,14 +222,14 @@ impl Db {
 
     /// The field at `at`, in the section starting at `sec` (pointers count from it); the value and
     /// where the next field starts.
-    fn decode(&self, sec: usize, at: usize, depth: u32, budget: &mut u32) -> Result<(Value, usize), String> {
+    fn decode(&self, sec: usize, at: usize, depth: u32, budget: &mut Budget) -> Result<(Value, usize), String> {
         if depth > DEPTH_MAX {
             return Err(bad("nested too deep"));
         }
-        if *budget == 0 {
+        if budget.values == 0 {
             return Err(bad("too many values"));
         }
-        *budget -= 1;
+        budget.values -= 1;
         let ctrl = self.byte(at)?;
         let mut p = at + 1;
         let mut kind = ctrl >> 5;
@@ -269,6 +283,9 @@ impl Db {
             _ => {}
         }
         let uint = |b: &[u8]| b.iter().fold(0u128, |a, x| (a << 8) | u128::from(*x));
+        if matches!(kind, 2 | 4) {
+            budget.bytes = budget.bytes.checked_sub(size).ok_or_else(|| bad("too much text"))?;
+        }
         Ok(match kind {
             2 => {
                 let s = std::str::from_utf8(self.slice(p, size)?).map_err(|_| bad("a string that isn't UTF-8"))?;
@@ -361,7 +378,7 @@ pub fn peek(path: &std::path::Path) -> Result<Info, String> {
     let at = tail.windows(MARKER.len()).rposition(|w| w == MARKER).ok_or_else(|| bad("no metadata marker"))?;
     let meta = at + MARKER.len();
     let db = Db { buf: tail, node_count: 0, record_size: 0, ip_version: 0, data: 0, meta, v4_start: None, database_type: String::new(), build_epoch: 0, description: String::new() };
-    let mut budget = VALUES_MAX;
+    let mut budget = Budget::new();
     let (md, _) = db.decode(meta, meta, 0, &mut budget)?;
     Ok(Info { database_type: md.str(&["database_type"]).unwrap_or("").to_string(), build_epoch: md.uint(&["build_epoch"]).unwrap_or(0) as u64 })
 }
@@ -683,6 +700,51 @@ mod tests {
             let want = [2usize, 3, 4, 5][usize::from(ss)];
             assert_eq!(b.len(), want, "pointer to {to}");
         }
+    }
+
+    /// A small file whose record is an array of pointers to one long string: refused, where every
+    /// pointer made its own copy (30,000 of a 1 MB string: 30 GB). The same in the metadata, which
+    /// finding the databases reads. A record with as much text as real ones have still reads.
+    #[test]
+    fn text_has_a_budget() {
+        let file = |data: &[u8], record: usize| {
+            let mut f: Vec<u8> = [1 + 16 + record as u32; 2].iter().flat_map(|r| r.to_be_bytes()).collect();
+            f.extend([0u8; 16]);
+            f.extend(data);
+            f.extend(MARKER);
+            let base = [("node_count", 1), ("record_size", 32), ("ip_version", 4), ("binary_format_major_version", 2)];
+            enc(&Value::Map(base.iter().map(|(k, v)| (k.to_string(), Value::Uint(*v))).collect()), &mut f);
+            f
+        };
+        let ip: IpAddr = "8.8.8.8".parse().unwrap();
+        for (len, n, ok) in [(1_000_000, 30_000, false), (100, 5_000, true)] {
+            let mut data = vec![];
+            enc(&Value::Str("A".repeat(len)), &mut data);
+            let at = data.len();
+            enc_ctrl(11, n, &mut data);
+            (0..n).for_each(|_| enc_ptr_ss(0, 0, &mut data));
+            let got = Db::from_bytes(file(&data, at)).unwrap().lookup(ip);
+            assert_eq!(got.is_ok(), ok, "{n} times {len} bytes: {:?}", got.err());
+            assert!(ok || got.unwrap_err().contains("too much text"));
+        }
+        // in the metadata: its last member a pointer array to its own first string
+        let mut md = vec![];
+        enc(&Value::Str("x".into()), &mut md);
+        enc_ctrl(11, 30_000, &mut md);
+        let mut f = vec![0u8; 24];
+        f.extend(MARKER);
+        let start = f.len();
+        enc_ctrl(7, 2, &mut f);
+        enc(&Value::Str("a".into()), &mut f);
+        let s = f.len() - start;
+        enc(&Value::Str("A".repeat(60_000)), &mut f);
+        f.extend(md);
+        (0..30_000).for_each(|_| enc_ptr_ss(s, 0, &mut f));
+        let path = std::env::temp_dir().join(format!("ctrlpanel-mmdb-{}.mmdb", std::process::id()));
+        std::fs::write(&path, &f).unwrap();
+        let e = peek(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(e.contains("too much text"), "{e}");
     }
 
     /// MaxMind's conformance files (github.com/maxmind/MaxMind-DB, test-data): every file in
