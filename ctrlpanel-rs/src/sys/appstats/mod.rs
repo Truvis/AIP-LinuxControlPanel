@@ -332,7 +332,11 @@ fn clean(x: &mut Sample) {
         r.cells.iter_mut().for_each(c);
     });
     x.signals.iter_mut().for_each(|g| c(&mut g.text));
-    x.insights.iter_mut().for_each(|i| c(&mut i.what));
+    x.insights.iter_mut().for_each(|i| {
+        c(&mut i.what);
+        // some quote the app: a replica's last error is the source server's text
+        c(&mut i.why);
+    });
     x.errors.iter_mut().for_each(c);
     x.sources.iter_mut().for_each(c);
 }
@@ -629,7 +633,9 @@ mod tests {
     fn cleaned() {
         let mut x = Sample::default();
         x.list("paths", "t", &["PATH"], vec![row("/a\x1b]0;pwned\x07", vec!["/a\x1b[2Jb".into()])]);
+        x.insights.push(Insight { id: "i".into(), level: Level::Crit, what: "a\x1b[2J".into(), rule: "r".into(), why: "error connecting: \x1b]0;pwned\x07".into() });
         clean(&mut x);
+        assert!(x.insights.iter().all(|i| !i.what.contains('\x1b') && !i.why.contains(char::is_control)), "{:?}", x.insights);
         assert!(x.lists[0].rows[0].cells[0].chars().all(|c| !c.is_control()) && x.lists[0].rows[0].key.chars().all(|c| !c.is_control()));
     }
 

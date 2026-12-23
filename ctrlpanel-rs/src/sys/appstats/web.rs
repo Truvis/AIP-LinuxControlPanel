@@ -66,17 +66,21 @@ pub fn log_time(t: &str) -> Option<f64> {
 }
 
 /// One combined-format line (with or without a leading "vhost:port"); None if it isn't one.
+///
+/// The user name in it is the client's to choose (nginx logs the one in the Authorization header
+/// whether or not the page asks for a login) and can hold spaces and brackets: the client is taken
+/// from the line's start, and the time from the brackets right before the request. Both servers
+/// escape a quote in it, so `] "` can't be part of it.
 pub fn parse_line(l: &str) -> Option<Hit> {
-    let t0 = l.find('[')?;
-    let t1 = t0 + l[t0..].find(']')?;
-    let mut pre: Vec<&str> = l[..t0].split_whitespace().collect();
-    // vhost_combined: "www.example.com:80 1.2.3.4 - - [..."
-    if pre.len() == 4 {
-        pre.remove(0);
-    }
-    let client = pre.first()?.to_string();
+    let t1 = l.find("] \"").or_else(|| l.find(']'))?;
+    let t0 = l[..t1].rfind('[')?;
+    let pre: Vec<&str> = l[..t0].split_whitespace().collect();
+    // vhost_combined: "www.example.com:80 1.2.3.4 - - [...", where combined has the address, then
+    // the identd name, which is "-"
+    let vhost = pre.len() > 2 && pre[1] != "-" && pre[0].parse::<std::net::IpAddr>().is_err();
+    let client = pre.get(usize::from(vhost))?.to_string();
     let q0 = t1 + l[t1..].find('"')?;
-    let q1 = q0 + 1 + l[q0 + 1..].find('"')?;
+    let q1 = q0 + 1 + closing_quote(&l[q0 + 1..])?;
     let req = &l[q0 + 1..q1];
     let mut rw = req.split_whitespace();
     let method = rw.next().unwrap_or("").to_string();
@@ -85,6 +89,17 @@ pub fn parse_line(l: &str) -> Option<Hit> {
     let status: u16 = after.next()?.parse().ok()?;
     let bytes = after.next().and_then(|b| b.parse().ok()).unwrap_or(0);
     Some(Hit { at: log_time(&l[t0 + 1..t1]).unwrap_or(0.0), client, method, path, status, bytes })
+}
+
+/// Where a quoted field ends: at the first quote that isn't escaped (Apache writes one in the
+/// request as `\"`, nginx as `\x22`).
+fn closing_quote(s: &str) -> Option<usize> {
+    let mut esc = false;
+    s.bytes().position(|b| {
+        let end = b == b'"' && !esc;
+        esc = b == b'\\' && !esc;
+        end
+    })
 }
 
 /// The lines added to a log since the last read: from the end of the last read, from the start
@@ -484,6 +499,19 @@ mod tests {
         let v = parse_line(r#"lab.example:8080 10.0.0.5 - bob [13/Dec/2026:02:13:11 +0100] "POST /a HTTP/1.1" 502 0 "-" "x""#).unwrap();
         assert_eq!((v.client.as_str(), v.status, v.at), ("10.0.0.5", 502, 1797124391.0));
         assert!(parse_line("garbage").is_none());
+        // the client picks the user name: with a space the client read "-", with a bracket the
+        // time read 0 and the request was left out of the last minute's
+        for user in ["a b", "a [b", "x] y [31/Dec/2099", "a b c d", "\\x22] \\x22"] {
+            let h = parse_line(&format!(r#"203.0.113.9 - {user} [13/Dec/2026:01:13:11 +0000] "GET /x HTTP/1.1" 500 0 "-" "-""#)).unwrap();
+            assert_eq!((h.client.as_str(), h.at, h.status), ("203.0.113.9", 1797124391.0, 500), "{user}");
+            let h = parse_line(&format!(r#"lab.example:80 203.0.113.9 - {user} [13/Dec/2026:01:13:11 +0000] "GET /x HTTP/1.1" 500 0 "-" "-""#)).unwrap();
+            assert_eq!((h.client.as_str(), h.at), ("203.0.113.9", 1797124391.0), "{user}");
+        }
+        // a quote in the request, as Apache writes it; a host name for the client (HostnameLookups)
+        let h = parse_line(r#"host.example - - [13/Dec/2026:01:13:11 +0000] "GET /a\"b\\ HTTP/1.1" 404 12"#).unwrap();
+        assert_eq!((h.client.as_str(), h.path.as_str(), h.status), ("host.example", "/a\\\"b\\\\", 404));
+        // a field between the time and the request
+        assert_eq!(parse_line(r#"10.0.0.5 - - [13/Dec/2026:01:13:11 +0000] lab.example "GET / HTTP/1.1" 200 5"#).unwrap().client, "10.0.0.5");
         assert_eq!(log_time("01/Jan/1970:00:00:00 +0000"), Some(0.0));
     }
 
