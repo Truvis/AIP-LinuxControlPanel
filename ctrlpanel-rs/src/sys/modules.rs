@@ -249,8 +249,9 @@ pub fn unload_tree_plan(names: &[String], holders_of: &dyn Fn(&str) -> Vec<Strin
     Ok(p)
 }
 
-/// Load `names` now (modprobe loads their dependencies too), undone by unloading them.
-pub fn load_many_plan(names: &[String]) -> Result<crate::engine::Plan, String> {
+/// Load `names` now (modprobe loads their dependencies too), undone by unloading them. One that is
+/// `loaded` already is left out: loading it does nothing, and the undo would unload it.
+pub fn load_many_plan(names: &[String], loaded: &dyn Fn(&str) -> bool) -> Result<crate::engine::Plan, String> {
     use crate::engine::{Plan, Step};
     if let Some(bad) = names.iter().find(|n| !valid_name(n)) {
         return Err(format!("{} isn't a module name", sanitize(bad)));
@@ -258,7 +259,15 @@ pub fn load_many_plan(names: &[String]) -> Result<crate::engine::Plan, String> {
     if names.is_empty() {
         return Err("no module named".into());
     }
-    let mut p = Plan::new(format!("Load kernel module{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", ")), "kernel");
+    let (there, names): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| loaded(&norm(n)));
+    let list = |v: &[&String]| v.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
+    if names.is_empty() {
+        return Err(format!("{}: loaded already", list(&there)));
+    }
+    let mut p = Plan::new(format!("Load kernel module{} {}", if names.len() == 1 { "" } else { "s" }, list(&names)), "kernel");
+    if !there.is_empty() {
+        p.notes.push(format!("{}: loaded already, left out", list(&there)));
+    }
     for n in names {
         p.steps.push(Step::run_undo(&["modprobe", "--", n], &["modprobe", "-r", "--", n]));
     }
@@ -1525,8 +1534,13 @@ mod tests {
         assert_eq!(m.get("bonding"), Some(&vec!["bond0".to_string()]), "the alias names the module, not the kind");
         assert_eq!(m.get("dummy"), Some(&vec!["dummy0".to_string()]), "no alias: the kind itself");
         assert!(!m.contains_key("lo") && !m.contains_key("e1000e"));
-        let l = load_many_plan(&["dummy".into(), "vxlan".into()]).unwrap();
+        let l = load_many_plan(&["dummy".into(), "vxlan".into()], &|_| false).unwrap();
         assert_eq!(l.steps.iter().map(crate::engine::Step::describe).collect::<Vec<_>>(), ["modprobe -- dummy", "modprobe -- vxlan"]);
+        // one that is loaded already isn't loaded again: the rollback would unload it
+        let l = load_many_plan(&["nf-conntrack".into(), "vxlan".into()], &|m| m == "nf_conntrack").unwrap();
+        assert_eq!(l.steps.iter().map(crate::engine::Step::describe).collect::<Vec<_>>(), ["modprobe -- vxlan"]);
+        assert!(l.notes.iter().any(|n| n.contains("nf-conntrack") && n.contains("loaded already")), "{:?}", l.notes);
+        assert!(load_many_plan(&["dummy".into()], &|_| true).unwrap_err().contains("loaded already"));
     }
 
     /// Adding a module: parameters checked against what it takes, files for the next boot, and

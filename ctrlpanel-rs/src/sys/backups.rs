@@ -1331,14 +1331,17 @@ pub fn transient_unit(name: &str) -> String {
     format!("ctrlpanel-run-{}", s.trim_matches('-'))
 }
 
-/// Turn a job's timer on (enable it and start it) or off.
-pub fn timer_plan(j: &Job, on: bool) -> Result<Plan, String> {
+/// Turn a job's timer on (enable it and start it) or off. `now`: what it is, so that a rollback puts back
+/// that, and one that is so already is left alone.
+pub fn timer_plan(j: &Job, on: bool, now: crate::sys::systemd::Now) -> Result<Plan, String> {
     if j.timer.is_empty() {
         return Err(if j.service.is_empty() { format!("{} is a cron line: edit {} (e) to change it", j.name, j.file) } else { format!("{} has no timer", j.service) });
     }
-    let (verb, undo) = if on { ("enable", "disable") } else { ("disable", "enable") };
+    if if on { now.enabled && now.active } else { !now.enabled && !now.active } {
+        return Err(format!("{} is {} already", j.timer, if on { "on" } else { "off" }));
+    }
     let mut p = Plan::new(format!("{} {}", if on { "Turn on" } else { "Turn off" }, j.timer), "backups");
-    p.steps.push(Step::run_undo(&["systemctl", verb, "--now", &j.timer], &["systemctl", undo, "--now", &j.timer]));
+    p.steps.push(if on { crate::sys::systemd::start_step(&j.timer, now) } else { crate::sys::systemd::stop_step(&j.timer, now) });
     if !on {
         p.notes.push(format!("{} won't run by itself until turned on again", j.service));
     }
@@ -1605,7 +1608,13 @@ mod tests {
         let j = Job { name: "restic-backup.service".into(), service: "restic-backup.service".into(), timer: "restic-backup.timer".into(), ..Default::default() };
         let p = run_plan(&j, true).unwrap();
         assert_eq!(p.steps, vec![Step::run(&["systemctl", "start", "--no-block", "restic-backup.service"])]);
-        let p = timer_plan(&j, false).unwrap();
+        use crate::sys::systemd::Now;
+        let on = Now { enabled: true, active: true };
+        assert!(timer_plan(&j, true, on).unwrap_err().contains("on already") && timer_plan(&j, false, Now::default()).unwrap_err().contains("off already"));
+        // started by hand, not enabled: turning it off is undone by starting it alone
+        let p = timer_plan(&j, false, Now { enabled: false, active: true }).unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "systemctl start restic-backup.timer"), "{:?}", p.steps);
+        let p = timer_plan(&j, false, on).unwrap();
         assert_eq!(p.steps, vec![Step::run_undo(&["systemctl", "disable", "--now", "restic-backup.timer"], &["systemctl", "enable", "--now", "restic-backup.timer"])]);
         assert!(run_plan(&Job { running: true, ..j.clone() }, true).is_err());
         let c = Job { name: "/etc/cron.d/b:1".into(), user: "backup".into(), command: "restic backup /home".into(), ..Default::default() };
@@ -1614,7 +1623,7 @@ mod tests {
         assert_eq!(argv[..5], owned(&["systemd-run", "--unit", "ctrlpanel-run-etc-cron-d-b-1", "--uid", "backup"])[..]);
         assert_eq!(argv.last().unwrap(), "restic backup /home");
         assert!(run_plan(&c, false).is_err());
-        assert!(timer_plan(&c, true).unwrap_err().contains("cron line"));
+        assert!(timer_plan(&c, true, Now::default()).unwrap_err().contains("cron line"));
         assert!(run_plan(&Job { kind: Kind::Agent, service: "bacula-fd.service".into(), ..Default::default() }, true).is_err());
     }
 

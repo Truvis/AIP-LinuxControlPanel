@@ -42,6 +42,7 @@ use serde::Serialize;
 use crate::distro::Family;
 use crate::engine::{owned, Plan, Step};
 use crate::security::Ctx;
+use crate::sys::systemd;
 
 /// The panel's NFS exports.
 pub const NFS_FILE: &str = "/etc/exports.d/ctrlpanel.exports";
@@ -715,7 +716,7 @@ fn nfs_apply(ctx: &Ctx, st: &State, plan: &mut Plan, ours: &[Export]) {
         plan.steps.push(Step::check(&["exportfs", "-ra"]));
         plan.after.push(owned(&["exportfs", "-ra"]));
     } else if st.systemd && !ours.is_empty() {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", NFS_UNIT], &["systemctl", "disable", "--now", NFS_UNIT]));
+        plan.steps.push(systemd::start_step(NFS_UNIT, systemd::unit_now(&|a| ctx.cmd(a), NFS_UNIT)));
         plan.steps.push(Step::check(&["exportfs", "-ra"]));
         plan.notes.push(format!("{NFS_UNIT} wasn't running: it is started, and at boot"));
     }
@@ -839,13 +840,13 @@ fn without_block(conf: &str, name: &str) -> String {
 }
 
 /// The steps that write smb.conf, check it with testparm and make smbd read it.
-fn smb_apply(st: &State, plan: &mut Plan, content: String, unit: &str) {
+fn smb_apply(ctx: &Ctx, st: &State, plan: &mut Plan, content: String, unit: &str) {
     plan.steps.push(Step::Write { path: SMB_CONF.into(), content, mode: 0o644 });
     plan.steps.push(Step::check(&["sh", "-c", "testparm -s >/dev/null"]));
     if st.smb_active {
         plan.after.push(owned(&["smbcontrol", "all", "reload-config"]));
     } else if st.systemd && !unit.is_empty() {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", unit], &["systemctl", "disable", "--now", unit]));
+        plan.steps.push(systemd::start_step(unit, systemd::unit_now(&|a| ctx.cmd(a), unit)));
         plan.notes.push(format!("{unit} wasn't running: it is started, and at boot"));
     }
 }
@@ -891,7 +892,7 @@ pub fn smb_add_plan(ctx: &Ctx, st: &State, name: &str, path: &str, writable: boo
     conf.push('\n');
     conf.push_str(&share_block(name, path, writable, users, guest));
     let st2 = if st.smb { st.clone() } else { State { smb_active: false, ..st.clone() } };
-    smb_apply(&st2, &mut plan, conf, &unit);
+    smb_apply(ctx, &st2, &mut plan, conf, &unit);
     if guest && writable {
         plan.notes.push("guests can write here without a password: anything on the network can fill or change it".into());
     }
@@ -940,7 +941,7 @@ pub fn smb_remove_plan(ctx: &Ctx, st: &State, name: &str) -> Result<Plan, String
     }
     let conf = without_block(&ctx.file(SMB_CONF).unwrap_or_default(), &s.name);
     let mut plan = Plan::new(format!("Stop sharing [{}] over SMB", s.name), "shares");
-    smb_apply(&State { smb_active: st.smb_active, ..Default::default() }, &mut plan, conf, "");
+    smb_apply(ctx, &State { smb_active: st.smb_active, ..Default::default() }, &mut plan, conf, "");
     plan.notes.push(format!("the files in {} stay; connections open now keep it until they close", s.path));
     Ok(plan)
 }

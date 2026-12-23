@@ -267,6 +267,15 @@ pub fn lock_plan(ctx: &Ctx, name: &str, lock: bool) -> Result<Plan, String> {
     if name == "root" && lock {
         return Err("lock root from the Security section instead (it checks that another admin can log in)".into());
     }
+    // a lock on a locked account, or an unlock on an open one, changes nothing: its undo would
+    if let Some(p) = ctx.file("/etc/shadow").unwrap_or_default().lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')?.split(':').next().map(str::to_string)) {
+        match (lock, p.strip_prefix('!')) {
+            (true, Some(_)) => return Err(format!("the password of {name} is locked already")),
+            (false, None) => return Err(format!("the password of {name} isn't locked")),
+            (false, Some("" | "!" | "*")) => return Err(format!("{name} has no password to unlock: set one (passwd {name})")),
+            _ => {}
+        }
+    }
     let (a, b) = if lock { ("-L", "-U") } else { ("-U", "-L") };
     let mut plan = Plan::new(format!("{} the password of {name}", if lock { "Lock" } else { "Unlock" }), "users").step(Step::run_undo(&["usermod", a, "--", name], &["usermod", b, "--", name]));
     if lock {
@@ -1562,6 +1571,21 @@ mod tests {
         assert!(run(&install(&rpm, "sshd").unwrap()).is_none());
         let arch = Ctx::fake(tree("inst-arch", &[]), Family::Arch, &[("pacman -S --print --needed --print-format %n %v -- sshd", 0, "sshd 2.0\n"), ("pacman -Q -- sshd", 0, "sshd 1.0\n")]);
         assert!(run(&install(&arch, "sshd").unwrap()).is_none());
+    }
+
+    /// Locking a locked account, or unlocking one that isn't locked, is refused: neither changes anything,
+    /// and rolling it back would unlock a locked account, or lock an open one.
+    #[test]
+    fn a_lock_that_changes_nothing_is_refused() {
+        let root = users().root;
+        root.write_atomic("/etc/shadow", b"alice:!$y$a:20000::::::\nbob:$y$b:20000::::::\nbin:!!:20000::::::\n", 0o640, None).unwrap();
+        let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
+        assert!(lock_plan(&ctx, "alice", true).unwrap_err().contains("locked already"));
+        assert!(lock_plan(&ctx, "bob", false).unwrap_err().contains("isn't locked"));
+        assert!(lock_plan(&ctx, "bin", true).unwrap_err().contains("locked already"), "no password was ever set: nothing to put a ! in front of");
+        assert!(lock_plan(&ctx, "bin", false).unwrap_err().contains("no password"));
+        assert!(lock_plan(&ctx, "alice", false).is_ok() && lock_plan(&ctx, "bob", true).is_ok());
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// fstab parsing (\040, swap counted as mounted), an add with mkdir, check, reload and mount,

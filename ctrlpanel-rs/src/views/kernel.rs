@@ -602,7 +602,7 @@ impl Kernel {
                 if todo.is_empty() {
                     return Act::info("loaded already");
                 }
-                kmods::load_many_plan(&todo)
+                kmods::load_many_plan(&todo, &|m| kmods::proc_modules(&root).contains(m))
             }
         };
         self.table.marked.clear();

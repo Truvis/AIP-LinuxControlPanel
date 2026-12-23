@@ -1916,7 +1916,7 @@ fn backups_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("run") if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::run_plan(j, st.systemd)),
-        Some(v @ ("enable" | "disable")) if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::timer_plan(j, v == "enable")),
+        Some(v @ ("enable" | "disable")) if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::timer_plan(j, v == "enable", sys::systemd::unit_now(&util::run, &j.timer))),
         Some(v @ ("run" | "enable" | "disable")) => Err(format!("wrong arguments for backups {v}; see `ctrlpanel --help`")),
         Some(other) => Err(format!("unknown backups command {}; see `ctrlpanel --help`", util::sanitize(other))),
     };
@@ -4890,7 +4890,7 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::from(1);
             }
             let plan = if verb == "load" {
-                sys::modules::load_many_plan(&names)
+                sys::modules::load_many_plan(&names, &|m| sys::modules::proc_modules(&fsys::Root::default()).contains(m))
             } else {
                 let dir = sys::modules::module_dir(&root, &sys::modules::release(&root)).unwrap_or_default();
                 let ifs = sys::modules::system_ifaces(&root, &dir);
@@ -5785,8 +5785,7 @@ fn system_cmd(rest: &[String], o: &Opts) -> ExitCode {
         Some("hostname") => need("NAME").and_then(|v| systemd::hostname_plan(&util::read_trim("/proc/sys/kernel/hostname"), &v)),
         Some("timezone") => need("ZONE").and_then(|v| systemd::timezone_plan(&systemd::time_settings().timezone, &v, &systemd::timezones())),
         Some("ntp") => match value {
-            Some("on") => Ok(systemd::ntp_plan(true)),
-            Some("off") => Ok(systemd::ntp_plan(false)),
+            Some(v @ ("on" | "off")) => systemd::ntp_plan(&systemd::time_settings().ntp, v == "on"),
             _ => Err("usage: ctrlpanel system ntp on|off".into()),
         },
         Some("locale") => need("LANG").and_then(|v| sys::locale::plan(&sys::locale::current(), &v, "")),
@@ -5912,7 +5911,7 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
             return fail(format!("ctrlpanel service {verb} needs root (try --dry-run to preview)"));
         }
         let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
-        return match sys::systemd::unit_action_plan(verb, &unit) {
+        return match sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active) {
             Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
             Err(e) => fail(e),
         };

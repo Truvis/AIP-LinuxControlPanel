@@ -930,7 +930,7 @@ impl Storage {
         let none = || Act::info(if self.bak.jobs.is_empty() { "no backup job was found (i says what was looked for)" } else { "select a job first" });
         Some(match (k, j) {
             (KeyCode::Char('r'), Some(j)) => Act::plan(backups::run_plan(&j, self.bak.systemd)),
-            (KeyCode::Char('t'), Some(j)) => Act::plan(backups::timer_plan(&j, !j.scheduled)),
+            (KeyCode::Char('t'), Some(j)) => Act::plan(backups::timer_plan(&j, !j.scheduled, crate::sys::systemd::unit_now(&crate::util::run, &j.timer))),
             (KeyCode::Char('l'), Some(j)) if !j.service.is_empty() => crate::views::unit_log(&j.service),
             (KeyCode::Char('l'), Some(j)) => crate::views::unit_log(&backups::transient_unit(&j.name)),
             (KeyCode::Char('e'), Some(j)) => Act::Edit { path: j.file.clone(), initial: None },

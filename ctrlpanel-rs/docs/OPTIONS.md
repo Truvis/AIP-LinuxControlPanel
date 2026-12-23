@@ -243,7 +243,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `user del NAME` | Delete an account; its home directory and files stay (not root, system accounts or the sudo user) | `--yes`, `--dry-run` | yes |
 | `user groups NAME G,...\|none` | Set its supplementary groups | `--yes`, `--dry-run` | yes |
 | `user shell NAME PATH` | Set its login shell (from `/etc/shells`, or a nologin shell) | `--yes`, `--dry-run` | yes |
-| `user lock NAME`, `user unlock NAME` | Lock or unlock its password (`usermod -L`/`-U`); root is refused (lock it from the Security section) | `--yes`, `--dry-run` | yes |
+| `user lock NAME`, `user unlock NAME` | Lock or unlock its password (`usermod -L`/`-U`), unless it is that already; root is refused (lock it from the Security section) | `--yes`, `--dry-run` | yes |
 | `user reset NAME` | Reset its failed logins (`faillock --reset`) | `--yes`, `--dry-run` | yes |
 | `group add NAME`, `group del NAME` | Add or delete a group (not a system group or anyone's primary group) | `--yes`, `--dry-run` | yes |
 | `fstab` | `/etc/fstab` entries and whether each is mounted (swap: on) | `--json` | no |
@@ -339,7 +339,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `fw bans` | The addresses fail2ban has banned, by jail | `--json` | yes |
 | `fw unban JAIL ADDRESS` | Lift a fail2ban ban (a rollback bans it again) | `--yes`, `--dry-run` | yes |
 | `service limits UNIT [memory SIZE] [cpu PERCENT] [tasks N] [nice N] [nofile N]` | Resource limits as ctrlpanel's drop-in, starting from the ones already set; `none` removes one; they apply at the next start | `--yes`, `--dry-run` | yes |
-| `service start\|stop\|restart UNIT` | Start, stop or restart a unit now; start and stop roll back as the opposite; a warning when it is the SSH server or a core service | `--yes`, `--dry-run` | yes |
+| `service start\|stop\|restart UNIT` | Start, stop or restart a unit now; start and stop roll back as the opposite, and are refused when the unit runs, or doesn't, already; a warning when it is the SSH server or a core service | `--yes`, `--dry-run` | yes |
 
 ### Loader and kernel modules
 
@@ -388,7 +388,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `modules` | Autoload helper (`kernel.modprobe`), `modules_disabled`, signature enforcement, lockdown, command line blocks; modprobe.d install and remove lines and what they run; module files depmod doesn't know, loaded modules without a file, modules missing from `/proc/modules` or `/sys/module`, unaccounted taint flags; then each module not from the kernel package with its state, then every loaded module that isn't plainly the kernel's with a verdict (third-party, no known file, odd taint, hidden, known rootkit name; `loaded` in the JSON); exits 2 on an alert, a hidden module or a rootkit name | `--all` (every module), `--json` | no |
 | `modules idle` | What uses each loaded module (references, modules that need it, devices it drives, mounts, the boot file that loads it); the idle ones by default, every loaded module with `--all` | `--all`, `--json` | no |
 | `modules block MODULE...` / `unblock MODULE...` | Add or remove `install MODULE /bin/false` and `blacklist MODULE` in `/etc/modprobe.d/60-ctrlpanel-hardening.conf`, several in one edit; blocks in other files are named, not changed; the preview names the modules that need them and so can't load either, loaded ones first | `--yes`, `--dry-run` | yes |
-| `modules load MODULE...` / `unload MODULE...` | Load or unload modules now with `modprobe` (the rollback does the opposite); not kept across a reboot. Unloading also unloads the modules holding them, holders first, and refuses when a device, a mount or a program holds one, or when one has network interfaces of its link kind (unloading would delete them) | `--yes`, `--dry-run` | yes |
+| `modules load MODULE...` / `unload MODULE...` | Load or unload modules now with `modprobe` (the rollback does the opposite; one loaded already is left out); not kept across a reboot. Unloading also unloads the modules holding them, holders first, and refuses when a device, a mount or a program holds one, or when one has network interfaces of its link kind (unloading would delete them) | `--yes`, `--dry-run` | yes |
 | `modules tree MODULE` | What a module requires (modinfo depends, recursively; soft dependencies) and what uses it (holders, recursively; network interfaces), as trees | `--json` | no |
 | `modules add MODULE [KEY=VALUE...]` | Load a module now and/or at every boot with parameters it takes: `/etc/modules-load.d/ctrlpanel-MODULE.conf`, and the parameters in `/etc/modprobe.d/zz-ctrlpanel-MODULE.conf`, read after every other modprobe.d file so its values win | `--now`, `--boot` (neither: both), `--yes`, `--dry-run` | yes |
 

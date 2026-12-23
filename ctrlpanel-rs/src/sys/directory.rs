@@ -31,6 +31,7 @@ use crate::distro::Family;
 use crate::engine::{Plan, Step};
 use crate::security::Ctx;
 use crate::sys::keep::{self, sq, Touched};
+use crate::sys::systemd;
 
 /// SSSD's main configuration file.
 pub const SSSD_CONF: &str = "/etc/sssd/sssd.conf";
@@ -542,6 +543,14 @@ fn backup_name() -> String {
     format!("ctrlpanel-{}", crate::util::now_epoch())
 }
 
+/// Start `unit`, at boot too: the step, and the command the keep timer undoes it with.
+fn start(plan: &mut Plan, unit: &str, now: systemd::Now) -> String {
+    let step = systemd::start_step(unit, now);
+    let back = if let Step::Run { undo: Some(u), .. } = &step { keep::line(u) } else { "true".into() };
+    plan.steps.push(step);
+    back
+}
+
 /// Join an LDAP directory through SSSD: packages, sssd.conf, NSS and PAM, sssd started. The
 /// change waits to be kept (a new login should work first); the keep timer puts the files back,
 /// restores authselect's backup or turns pam_mkhomedir off again, and stops or restarts sssd.
@@ -592,10 +601,9 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
             plan.steps.push(Step::Run { argv, undo: Some(vec!["authselect".into(), "backup-restore".into(), backup.clone()]) });
             revert.push(format!("authselect backup-restore {}", sq(&backup)));
             if j.mkhomedir {
-                let active = ctx.cmd(&["systemctl", "is-active", "oddjobd"]).out.trim() == "active";
-                if !active {
-                    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "oddjobd"], &["systemctl", "disable", "--now", "oddjobd"]));
-                    revert.push("systemctl disable --now oddjobd".into());
+                let now = systemd::unit_now(&|a| ctx.cmd(a), "oddjobd.service");
+                if !now.active {
+                    revert.push(start(&mut plan, "oddjobd", now));
                 }
             }
             if profile != "sssd" && !profile.is_empty() {
@@ -627,8 +635,7 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
         plan.steps.push(Step::run_undo(&["systemctl", "restart", "sssd"], &["systemctl", "restart", "sssd"]));
         revert.push("systemctl restart sssd".into());
     } else {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "sssd"], &["systemctl", "disable", "--now", "sssd"]));
-        revert.push("systemctl disable --now sssd".into());
+        revert.push(start(&mut plan, "sssd", systemd::unit_now(&|a| ctx.cmd(a), "sssd.service")));
     }
     plan.after.push(vec!["sh".into(), "-c".into(), "sss_cache -E >/dev/null 2>&1; exit 0".into()]);
     keep::files(&mut plan, &format!("ldap-{}", j.name), &touched, &revert, &format!("joining {}", j.uri), systemd);

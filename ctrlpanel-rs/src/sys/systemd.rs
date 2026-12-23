@@ -558,22 +558,29 @@ pub fn timezone_plan(old: &str, new: &str, known: &[String]) -> Result<crate::en
     Ok(Plan::new(format!("Set the time zone to {new}"), "dashboard").step(Step::run_undo(&["timedatectl", "set-timezone", new], &["timedatectl", "set-timezone", old])))
 }
 
-/// The plan that turns network time synchronization on or off, undone by the opposite.
-pub fn ntp_plan(on: bool) -> crate::engine::Plan {
+/// The plan that turns network time synchronization on or off, undone by the opposite; refused where it
+/// is that already (`now`: timedatectl's NTP, yes or no).
+pub fn ntp_plan(now: &str, on: bool) -> Result<crate::engine::Plan, String> {
     use crate::engine::{Plan, Step};
+    if now == if on { "yes" } else { "no" } {
+        return Err(format!("network time synchronization is {} already", if on { "on" } else { "off" }));
+    }
     let (to, back) = if on { ("true", "false") } else { ("false", "true") };
-    Plan::new(format!("Turn NTP time synchronization {}", if on { "on" } else { "off" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back]))
+    Ok(Plan::new(format!("Turn NTP time synchronization {}", if on { "on" } else { "off" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
 }
 
-/// The plan that starts, stops or restarts a unit now: start and stop are undone by the
-/// opposite; a restart has nothing to undo. Stopping the SSH server or a core service carries a
+/// The plan that starts, stops or restarts a unit now (`active`: whether it runs): start and stop are
+/// undone by the opposite, so starting what runs or stopping what doesn't is refused (nothing would
+/// change, but its rollback would stop or start it); a restart has nothing to undo. Stopping the SSH server or a core service carries a
 /// warning.
-pub fn unit_action_plan(verb: &str, unit: &str) -> Result<crate::engine::Plan, String> {
+pub fn unit_action_plan(verb: &str, unit: &str, active: bool) -> Result<crate::engine::Plan, String> {
     use crate::engine::{Plan, Step};
     if !valid_unit(unit) {
         return Err(format!("{} isn't a unit name", sanitize(unit)));
     }
     let step = match verb {
+        "start" if active => return Err(format!("{unit} runs already")),
+        "stop" if !active => return Err(format!("{unit} isn't running")),
         "start" => Step::run_undo(&["systemctl", "start", unit], &["systemctl", "stop", unit]),
         "stop" => Step::run_undo(&["systemctl", "stop", unit], &["systemctl", "start", unit]),
         "restart" => Step::run(&["systemctl", "restart", unit]),
@@ -588,6 +595,44 @@ pub fn unit_action_plan(verb: &str, unit: &str) -> Result<crate::engine::Plan, S
         plan.notes.push("core system service: stopping it can break logins or logging".into());
     }
     Ok(plan)
+}
+
+/// Whether a unit starts at boot, and whether it runs: what a plan has to know so that its undo puts back
+/// what was, no more and no less.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Now {
+    /// Enabled (systemctl(1), is-enabled): static and generated units aren't, nothing turned them on.
+    pub enabled: bool,
+    /// Active, or reloading.
+    pub active: bool,
+}
+
+/// Ask systemd about `unit`, with `cmd` to run systemctl (neither, when it can't be asked).
+pub fn unit_now(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Now {
+    let o = cmd(&["systemctl", "show", "--property=UnitFileState,ActiveState", "--", unit]);
+    let is = |k: &str, any: &[&str]| o.out.lines().filter_map(|l| l.strip_prefix(k)).any(|v| any.contains(&v.trim()));
+    Now { enabled: is("UnitFileState=", &["enabled"]), active: is("ActiveState=", &["active", "reloading"]) }
+}
+
+/// `systemctl enable --now UNIT`, undone as far as it did something: a unit that started at boot already
+/// is only stopped again, one that ran already only disabled.
+pub fn start_step(unit: &str, now: Now) -> crate::engine::Step {
+    crate::engine::Step::Run { argv: crate::engine::owned(&["systemctl", "enable", "--now", unit]), undo: Some(back("disable", "stop", unit, !now.enabled, !now.active)) }
+}
+
+/// `systemctl disable --now UNIT`, undone the same way.
+pub fn stop_step(unit: &str, now: Now) -> crate::engine::Step {
+    crate::engine::Step::Run { argv: crate::engine::owned(&["systemctl", "disable", "--now", unit]), undo: Some(back("enable", "start", unit, now.enabled, now.active)) }
+}
+
+/// The command that reverses what happened at boot (`boot`), now (`run`), both, or nothing.
+fn back(boot_verb: &str, run_verb: &str, unit: &str, boot: bool, run: bool) -> Vec<String> {
+    match (boot, run) {
+        (true, true) => crate::engine::owned(&["systemctl", boot_verb, "--now", unit]),
+        (true, false) => crate::engine::owned(&["systemctl", boot_verb, unit]),
+        (false, true) => crate::engine::owned(&["systemctl", run_verb, unit]),
+        (false, false) => crate::engine::owned(&["true"]),
+    }
 }
 
 /// Every time zone name timedatectl knows.
@@ -663,6 +708,34 @@ mod tests {
         assert!(valid_unit("nginx.service") && valid_unit("getty@tty1.service"));
         assert!(!valid_unit("-x.service") && !valid_unit("a b.service") && !valid_unit("noext"));
         assert!(valid_hostname("edge-02.lab") && !valid_hostname("bad_host!") && !valid_hostname("-x"));
+    }
+
+    /// A plan's undo reverses what its step did, and that alone: starting what runs, stopping what doesn't
+    /// or setting what is set already is refused, as its rollback would stop, start or unset it; a unit
+    /// started and enabled is put back to what it was of the two.
+    #[test]
+    fn an_undo_reverses_only_what_was_done() {
+        let undo = |s: &crate::engine::Step| if let crate::engine::Step::Run { undo: Some(u), .. } = s { u.join(" ") } else { panic!("{s:?}") };
+        assert!(unit_action_plan("start", "cron.service", true).unwrap_err().contains("runs already"));
+        assert!(unit_action_plan("stop", "cron.service", false).unwrap_err().contains("isn't running"));
+        assert_eq!(undo(&unit_action_plan("start", "cron.service", false).unwrap().steps[0]), "systemctl stop cron.service");
+        assert_eq!(undo(&unit_action_plan("stop", "cron.service", true).unwrap().steps[0]), "systemctl start cron.service");
+        assert!(unit_action_plan("restart", "cron.service", true).is_ok() && unit_action_plan("restart", "cron.service", false).is_ok());
+        assert!(ntp_plan("yes", true).unwrap_err().contains("on already") && ntp_plan("no", false).unwrap_err().contains("off already"));
+        assert_eq!(undo(&ntp_plan("no", true).unwrap().steps[0]), "timedatectl set-ntp false");
+        assert_eq!(undo(&ntp_plan("yes", false).unwrap().steps[0]), "timedatectl set-ntp true");
+        for (enabled, active, start, stop) in [
+            (false, false, "systemctl disable --now x.service", "true"),
+            (true, false, "systemctl stop x.service", "systemctl enable x.service"),
+            (false, true, "systemctl disable x.service", "systemctl start x.service"),
+            (true, true, "true", "systemctl enable --now x.service"),
+        ] {
+            let now = Now { enabled, active };
+            assert_eq!((undo(&start_step("x.service", now)).as_str(), undo(&stop_step("x.service", now)).as_str()), (start, stop), "{now:?}");
+        }
+        let show = |t: &'static str| move |_: &[&str]| Output { code: 0, out: t.into(), err: String::new() };
+        assert_eq!(unit_now(&show("UnitFileState=enabled\nActiveState=inactive\n"), "x"), Now { enabled: true, active: false });
+        assert_eq!(unit_now(&show("ActiveState=active\nUnitFileState=static\n"), "x"), Now { enabled: false, active: true });
     }
 
     /// The text fallback's column split keeps the description whole.

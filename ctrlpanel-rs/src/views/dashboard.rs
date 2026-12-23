@@ -775,7 +775,7 @@ impl View for Dashboard {
             },
             KeyCode::Char('n') => {
                 let on = self.info.as_ref().is_some_and(|i| i.time.ntp == "yes");
-                Act::Confirm(systemd::ntp_plan(!on))
+                Act::plan(systemd::ntp_plan(&systemd::time_settings().ntp, !on))
             }
             KeyCode::Char('b') => self.power_form(),
             // who is using the disks: Processes at Disk I/O

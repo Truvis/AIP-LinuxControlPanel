@@ -40,6 +40,7 @@ use crate::engine::{owned, Plan, Step};
 use crate::security::checks::systemd_conf_value;
 use crate::security::Ctx;
 use crate::sys::logging::{self, Kind};
+use crate::sys::systemd::{self, Now};
 
 /// Where the panel's rsyslog forwards go.
 pub const RSYSLOG_DIR: &str = "/etc/rsyslog.d";
@@ -126,6 +127,9 @@ pub struct State {
     pub upload: bool,
     /// It runs.
     pub upload_active: bool,
+    /// It starts at boot.
+    #[serde(skip)]
+    pub upload_enabled: bool,
     /// Its URL, and the file that sets it.
     pub upload_url: Option<(String, String)>,
     /// systemd runs the machine.
@@ -178,6 +182,7 @@ pub fn read(ctx: &Ctx) -> State {
     st.rsyslog_active = active("rsyslog.service");
     st.upload = units.iter().any(|u| u.name == UPLOAD_UNIT);
     st.upload_active = active(UPLOAD_UNIT);
+    st.upload_enabled = units.iter().any(|u| u.name == UPLOAD_UNIT && u.enabled == "enabled");
     let conf = logging::rsyslog(ctx);
     let forward_to_syslog = logging::journal(ctx, None).get("ForwardToSyslog") == "yes";
     st.gets_journal = conf.imjournal || (conf.imuxsock && forward_to_syslog);
@@ -323,7 +328,7 @@ pub fn add_plan(ctx: &Ctx, st: &State, host: &str, port: Option<u16>, proto: Pro
     if st.rsyslog_active {
         plan.after.push(owned(&["systemctl", "restart", "rsyslog.service"]));
     } else if st.systemd {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "rsyslog.service"], &["systemctl", "disable", "--now", "rsyslog.service"]));
+        plan.steps.push(systemd::start_step("rsyslog.service", systemd::unit_now(&|a| ctx.cmd(a), "rsyslog.service")));
         plan.notes.push("rsyslog wasn't running: it is started, and at boot".into());
     } else {
         plan.notes.push("rsyslog isn't running, and nothing here starts it".into());
@@ -423,7 +428,7 @@ pub fn upload_plan(ctx: &Ctx, st: &State, url: &str, key: &str, cert: &str, ca: 
     if st.upload_active {
         plan.after.push(owned(&["systemctl", "restart", UPLOAD_UNIT]));
     } else {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", UPLOAD_UNIT], &["systemctl", "disable", "--now", UPLOAD_UNIT]));
+        plan.steps.push(systemd::start_step(UPLOAD_UNIT, Now { enabled: st.upload_enabled, active: false }));
     }
     plan.notes.push("it sends the journal from its start the first time, then follows it; where it got to is kept in /var/lib/systemd/journal-upload/state".into());
     if https {
