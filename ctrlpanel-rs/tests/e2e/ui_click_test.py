@@ -12,7 +12,8 @@ answered with Esc (never y), so nothing on the machine changes.
 usage: python3 tests/e2e/ui_click_test.py [BINARY [SECTIONS]]   (needs pyte: pip install pyte)
 SECTIONS is the section keys to test (default all: 1234567890-=+*!); run several at once to
 go faster, each in its own pseudo-terminal.
-exit status: 0 when every action reacted, 1 otherwise."""
+exit status: 0 when every action reacted, 1 otherwise. A tab whose key bar shows no keys to try is
+a failure too: every tab has some, so none found means this test no longer finds the bar."""
 import fcntl, os, pty, select, struct, sys, termios, time, tempfile
 import pyte
 
@@ -61,6 +62,21 @@ def click(x, y, wait=0.9):
     pump(wait)
 
 
+def until_changed(before, limit=2.0):
+    """Read the panel's output until the screen differs from `before` and has been the same for
+    0.15 s, or `limit` seconds have passed: an action is given time on a busy machine, and one
+    that reacts at once costs a fraction of it."""
+    end = time.time() + limit
+    last, same_since = None, time.time()
+    while time.time() < end:
+        pump(0.05)
+        now = snap()
+        if now != last:
+            last, same_since = now, time.time()
+        elif now != before and time.time() - same_since >= 0.15:
+            return
+
+
 def text(y):
     return "".join(scr.buffer[y][x].data for x in range(COLS)).rstrip()
 
@@ -95,8 +111,11 @@ def find_row(needle, right_of=0):
     return None
 
 
-def reset():
-    """Close whatever opened: Esc twice (a dialog, a form, the filter)."""
+def reset(terminal=False):
+    """Close whatever opened: Esc twice (a dialog, a form, the filter). F12's shell takes Esc for
+    itself: F12 closes it."""
+    if terminal:
+        key("\x1b[24~", 0.6)
     key("\x1b", 0.25)
     key("\x1b", 0.35)
 
@@ -126,10 +145,12 @@ def try_control(where, label, keyname, x, y, restore):
     """The control by click, then (when it has a key) by keyboard; restore() puts the section
     and tab back when the action moved away from them."""
     home = snap()
-    click(x + max(1, len(label) // 2), y, 1.0)
+    # on the control itself: a key cap is as wide as its key, not as its label here
+    click(x + max(1, len(label.replace("hint ", "")) // 2), y, 0)
+    until_changed(home)
     ok, what = reaction(home)
     report((where, label, "click", ok, what))
-    reset()
+    reset(label == "hint F12")
     if snap() != home:
         restore()
     # a key the bar no longer shows (the click moved the focus, say) isn't one to press here
@@ -137,11 +158,12 @@ def try_control(where, label, keyname, x, y, restore):
         keyname = ""
     if keyname:
         before = snap()
-        k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ", "→": "\x1b[C", "←": "\x1b[D"}.get(keyname, keyname)
-        key(k, 1.0)
+        k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ", "F12": "\x1b[24~", "→": "\x1b[C", "←": "\x1b[D"}.get(keyname, keyname)
+        key(k, 0)
+        until_changed(before)
         ok, what = reaction(before)
         report((where, label, f"key {keyname}", ok, what))
-        reset()
+        reset(keyname == "F12")
         if snap() != home:
             restore()
 
@@ -204,16 +226,19 @@ for sec in SECTIONS:
                 if x >= 23 and t:
                     k = t.split()[0]
                     controls.append((f"tab {t}", k if len(k) == 1 else "", x, show_y))
-        # hint bar keys: the key caps of the padded key bar (accent; ? and q muted), on the row
-        # that ends with "q quit"
-        # (the bar's rows: below the status box, one or two of them)
-        box_end = max((y for y in range(ROWS - 8, ROWS) if "╰" in text(y)), default=ROWS - 5)
-        for hint_y in range(box_end + 1, ROWS):
+        # hint bar keys: the key caps of the "Keys" box at the bottom (accent; the ones every
+        # section has are muted), on the rows between its title and its lower border
+        keys_top = next((y for y in range(ROWS - 1, -1, -1) if text(y).startswith("╭ Keys")), None)
+        hints = 0
+        for hint_y in range(keys_top + 1, ROWS - 1) if keys_top is not None else []:
             for x, t in sorted(runs(hint_y, ACCENT) + runs(hint_y, MUTED)):
                 if t and t not in SKIP_HINTS:
                     if t.startswith("←"):
                         continue  # ← moves the focus to the sidebar: its own check below
-                    controls.append((f"hint {t}", t.split("/")[0] if len(t.split("/")[0]) == 1 or t in ("Enter", "space", "Space", "F2", "Backspace", "Esc") else "", x, hint_y))
+                    hints += 1
+                    controls.append((f"hint {t}", t.split("/")[0] if len(t.split("/")[0]) == 1 or t in ("Enter", "space", "Space", "F2", "F12", "Backspace", "Esc") else "", x, hint_y))
+        if not hints:
+            report((where, "Keys box", "find", False, "no key to try was found in it"))
         for label, k, x, y in controls:
             try_control(where, label, k, x, y, restore)
 
