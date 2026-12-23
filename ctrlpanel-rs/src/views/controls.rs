@@ -618,7 +618,9 @@ impl ControlsView {
             self.show(*page);
             return Act::None;
         }
-        if self.table_mut().nav(k.code) {
+        // g gets the samples back where they are listed, before it is the table's (its first row)
+        let samples = self.page == Page::Audit && self.audit_list == AuditList::Samples;
+        if !(samples && k.code == KeyCode::Char('g')) && self.table_mut().nav(k.code) {
             return Act::None;
         }
         // r looks again on the overview; on auditd's page it picks rules from a sample (R, the

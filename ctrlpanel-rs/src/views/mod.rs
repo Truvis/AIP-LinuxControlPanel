@@ -234,3 +234,52 @@ fn unit_log_lines(unit: &str) -> Vec<Line<'static>> {
         Err(e) => vec![Line::from(Span::styled(e, fg(RED)))],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::TRow;
+    use ratatui::crossterm::event::KeyCode;
+
+    /// A table takes j, k, g and G to move. A section whose keys include one of them has to handle
+    /// it before its table does, or the key bar offers a key that only moves the selection (g: new
+    /// volume group, get the audit samples back).
+    #[test]
+    fn no_key_on_offer_is_taken_by_the_table() {
+        let mut distro = crate::distro::detect();
+        // no package manager to ask: the tabs only have to be shown, not read
+        distro.family = crate::distro::Family::Other;
+        let sh = Shared { distro, is_root: false, dry_run: true, summary: Default::default(), notice: None };
+        let (mut dead, mut tried) = (Vec::new(), 0);
+        for mut v in all(&sh) {
+            for i in 0..v.tabs().len().max(1) {
+                if !v.tabs().is_empty() {
+                    v.set_tab(i, &sh);
+                }
+                // the tab as it opens, then each of its own pages (the chips drawn as tabs)
+                let pages: Vec<KeyCode> = v.chips().iter().filter(|c| c.tab > 0).map(|c| c.key).collect();
+                for page in std::iter::once(None).chain(pages.into_iter().map(Some)) {
+                    if let Some(k) = page {
+                        v.key(k.into(), &sh);
+                    }
+                    let mut keys: Vec<(char, &str)> = Vec::new();
+                    for (h, what) in v.hints() {
+                        keys.extend(h.split([' ', '/']).filter(|k| ["j", "k", "g", "G"].contains(k)).flat_map(str::chars).map(|k| (k, what)));
+                    }
+                    for (k, what) in keys {
+                        let Some(t) = v.table() else { continue };
+                        t.set_rows((0..3).map(|n| TRow::new(n.to_string(), vec![n.to_string(); 12])).collect());
+                        t.state.select(Some(1));
+                        let a = v.key(KeyCode::Char(k).into(), &sh);
+                        tried += 1;
+                        if matches!(a, Act::None) && v.table().is_some_and(|t| t.state.selected() != Some(1)) {
+                            dead.push(format!("{} › {}: {k}, {what}", v.name(), v.tabs().get(i).unwrap_or(&"")));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(dead.is_empty(), "these keys only move the selection:\n  {}", dead.join("\n  "));
+        assert!(tried >= 4, "only {tried} keys tried: users' g, Volumes' g, the samples' g and G in Network at least");
+    }
+}

@@ -1285,7 +1285,8 @@ impl View for Storage {
         if self.sub == HEALTH {
             return self.health.key(k);
         }
-        if self.table.nav(k.code) {
+        // g is Volumes' own (a new group) before it is the table's (its first row)
+        if !(self.sub == VOLUMES && k.code == KeyCode::Char('g')) && self.table.nav(k.code) {
             return Act::None;
         }
         if self.sub == AUTOMOUNT
