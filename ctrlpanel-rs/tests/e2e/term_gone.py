@@ -72,12 +72,17 @@ os.waitpid(pid, 0)
 
 pid, fd = start()
 pump(fd, 4)
-before = {p for p in filter(str.isdigit, os.listdir("/proc")) if (stat(p) or (0, 0))[1] == pid}
 os.write(fd, b"\x1b[24~")  # F12
 pump(fd, 1.5)
-new = [p for p in filter(str.isdigit, os.listdir("/proc")) if (stat(p) or (0, 0))[1] == pid and p not in before]
-shells = [p for p in new if b"sh" in open(f"/proc/{p}/cmdline", "rb").read()]
-check("F12 opens a shell", len(shells) == 1, str(new))
+# of the panel's children, the shell leads a session of its own; the programs it asks things don't
+shells = []
+for p in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        if (stat(p) or (0, 0))[1] == pid and os.getsid(int(p)) == int(p):
+            shells.append(p)
+    except ProcessLookupError:
+        pass
+check("F12 opens a shell", len(shells) == 1, str(shells))
 os.write(fd, b"while :; do echo y; done\r")
 pump(fd, 1)
 os.kill(pid, signal.SIGKILL)
