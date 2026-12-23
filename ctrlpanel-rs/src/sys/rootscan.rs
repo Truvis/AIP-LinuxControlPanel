@@ -623,25 +623,36 @@ pub struct PacketFilter {
 /// as the process set it, quotes included, so a process named `x",pid=812,` would pass for PID
 /// 812 to a reader that takes the first pid= it sees. The kernel keeps 15 bytes of a name, one
 /// less than it takes to forge a whole entry (`",pid=1,fd=1),("`): of the ways to read the list,
-/// only the one ss wrote accounts for all of it.
+/// only the one ss wrote accounts for all of it. Worked out from the end back, an entry at a time:
+/// a socket may have a hundred thousand holders.
 pub(crate) fn ss_users(line: &str) -> Vec<(String, u32)> {
-    /// The entries from `s` on, or None when it can't be read to the end.
-    fn entries(s: &str) -> Option<Vec<(String, u32)>> {
-        let rest = s.strip_prefix("(\"")?;
-        for (i, _) in rest.char_indices().take(16) {
-            let Some(t) = rest[i..].strip_prefix("\",pid=") else { continue };
-            let number = |t: &str| t.find(|c: char| !c.is_ascii_digit()).filter(|n| *n > 0);
-            let Some(n) = number(t) else { continue };
-            let Some(t2) = t[n..].strip_prefix(",fd=") else { continue };
-            let Some(t2) = number(t2).and_then(|m| t2[m..].strip_prefix(')')) else { continue };
-            let after = if t2.trim_end() == ")" { Some(Vec::new()) } else { t2.strip_prefix(',').and_then(entries) };
-            if let (Some(after), Ok(pid)) = (after, t[..n].parse()) {
-                return Some([vec![(crate::util::sanitize(&rest[..i]), pid)], after].concat());
-            }
+    let Some(s) = line.find("users:(").map(|i| line[i + 7..].trim_end()) else { return Vec::new() };
+    let digits = |t: &str| t.bytes().take(11).take_while(u8::is_ascii_digit).count();
+    // the places an entry can start at and be read on from to the list's end: its name, its PID and
+    // where the next one starts
+    let mut read: BTreeMap<usize, (&str, u32, usize)> = BTreeMap::new();
+    for (at, _) in s.rmatch_indices("(\"") {
+        let name = &s[at + 2..];
+        let entry = name.char_indices().take(16).find_map(|(i, _)| {
+            let t = name[i..].strip_prefix("\",pid=")?;
+            let (pid, t) = t.split_at(digits(t));
+            let t = t.strip_prefix(",fd=")?;
+            let fd = Some(digits(t)).filter(|n| *n > 0)?;
+            let after = t[fd..].strip_prefix(')')?;
+            let next = s.len() - after.len() + 1;
+            (after == ")" || (after.starts_with(',') && read.contains_key(&next))).then_some((&name[..i], pid.parse().ok()?, next))
+        });
+        if let Some(e) = entry {
+            read.insert(at, e);
         }
-        None
     }
-    line.find("users:(").and_then(|i| entries(&line[i + 7..])).unwrap_or_default()
+    let mut v = Vec::new();
+    let mut at = 0;
+    while let Some((name, pid, next)) = read.get(&at) {
+        v.push((crate::util::sanitize(name), *pid));
+        at = *next;
+    }
+    v
 }
 
 /// `ss -0 -p -b -n`: a socket line naming its users (users:(("name",pid=N,fd=M))), then
@@ -1209,6 +1220,11 @@ p_raw 0      0             [2048]:*                  *     \n";
         assert!(u("(\"cut").is_empty() && ss_users("no users here").is_empty());
         let f = parse_ss_filters("p_raw 0 0 [2048]:* * users:((\"x\",pid=812,\",pid=999,fd=3))\n\tbpf filter (1):  0x15 0 1 29269,\n");
         assert_eq!(f[0].pid, 999);
+        // a socket that very many processes hold
+        let t = std::time::Instant::now();
+        let many = u(&(0..200_000).map(|i| format!("(\"a),(\"b\",pid={i},fd=3)")).collect::<Vec<_>>().join(","));
+        assert!(many.len() == 200_000 && many[199_999] == ("a),(\"b".to_string(), 199_999), "{:?}", many.last());
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
     }
 
     /// enabled_functions as Debian 12 prints it, and with an IPMODIFY hook from a module.

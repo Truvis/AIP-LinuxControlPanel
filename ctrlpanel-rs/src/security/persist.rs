@@ -23,10 +23,10 @@ use crate::sys::suspect::{programs, startup_signs};
 /// only for the words that run (see [`programs`]): running from /tmp is strong, from a hidden
 /// directory weak (toolchains live in ~/.cargo, ~/.bun, ~/.nvm); `rm -f /tmp/x` or a hidden file
 /// as an argument is neither. The shapes of a download run at once, base64 decoded to run, or a
-/// reverse shell are judged on the whole line, and are strong.
+/// reverse shell are judged on the whole line, and are strong; a line too long to judge is weak.
 pub(crate) fn exec_signs(cmd: &str) -> (Vec<String>, Vec<String>) {
-    let mut strong: Vec<String> = startup_signs(cmd).into_iter().filter(|s| !s.starts_with("uses a hidden") && !s.starts_with("runs something from a temporary")).collect();
-    let mut weak = Vec::new();
+    let whole = startup_signs(cmd).into_iter().filter(|s| !s.starts_with("uses a hidden") && !s.starts_with("runs something from a temporary"));
+    let (mut weak, mut strong): (Vec<String>, Vec<String>) = whole.partition(|s| s.ends_with("out of sight"));
     for t in programs(cmd) {
         for s in startup_signs(&t) {
             let v = if s.starts_with("uses a hidden") { &mut weak } else { &mut strong };
