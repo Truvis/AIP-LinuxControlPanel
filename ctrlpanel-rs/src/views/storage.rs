@@ -221,9 +221,9 @@ impl Storage {
                     .iter()
                     .map(|(n, s, d)| {
                         use std::os::unix::fs::MetadataExt;
-                        // a network share isn't asked from here: its server may not answer
+                        // a network share isn't asked from here, nor a stuck FUSE mount: neither may answer
                         let m = match s {
-                            Err(t) if storage::is_network(t) => Err(std::io::ErrorKind::Other.into()),
+                            Err(t) if storage::can_hang(t) => Err(std::io::ErrorKind::Other.into()),
                             _ => std::fs::symlink_metadata(format!("{}/{n}", self.dir.trim_end_matches('/'))),
                         };
                         let (mode, owner, odd) = match &m {

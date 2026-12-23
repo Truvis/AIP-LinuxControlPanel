@@ -678,11 +678,17 @@ pub fn ellipsize(s: &str, max: usize) -> String {
 /// The disk-usage browser uses it to size each entry of a directory. Sizes are allocated
 /// blocks (st_blocks × 512, as `du` reports), not apparent sizes, so sparse files count for
 /// what they really occupy. Filesystems mounted below `path` are skipped (as `du -x` does);
-/// `path` may be a mount point itself (the scan leaves out /proc, /sys or a mounted NAS before
-/// it asks, see storage::scan). The budget caps how many entries are
+/// `path` may be a mount point itself. The budget caps how many entries are
 /// examined, so one huge tree can't keep the background thread busy for minutes; it is
 /// shared and decremented across calls, which bounds a whole listing.
 pub fn du(path: &Path, budget: &mut usize) -> u64 {
+    du_without(path, budget, &Default::default())
+}
+
+/// [`du`] that doesn't even ask about some entries: `without` has their names (sanitized), by the
+/// directory they are in. Skipping a mount needs its device number, and a share whose server is
+/// down doesn't give that: the question waits for ever (see storage::scan).
+pub fn du_without(path: &Path, budget: &mut usize, without: &std::collections::HashMap<std::path::PathBuf, Vec<String>>) -> u64 {
     use std::os::unix::fs::MetadataExt;
     // symlink_metadata: a symlink counts as itself (a few bytes) and is never followed, so a
     // link to / can't make the walk loop or leave the starting filesystem.
@@ -697,7 +703,11 @@ pub fn du(path: &Path, budget: &mut usize) -> u64 {
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let out = without.get(&dir);
         for e in entries.flatten() {
+            if out.is_some_and(|names| names.contains(&sanitize(&e.file_name().to_string_lossy()))) {
+                continue;
+            }
             // Out of budget: return the partial total; the caller shows it as a lower bound.
             if *budget == 0 {
                 return total;
