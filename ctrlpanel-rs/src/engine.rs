@@ -256,8 +256,8 @@ pub struct Plan {
     /// session is cut off; confirming stops it.
     #[serde(default)]
     pub keep: Option<Keep>,
-    /// Content hashes of the files the plan touches, taken when it was previewed
-    /// ([`Engine::snapshot`]); apply refuses to run if any of them changed since.
+    /// Content hashes of the files the plan touches (for a file it deletes, which file it is), taken
+    /// when it was previewed ([`Engine::snapshot`]); apply refuses to run if any of them changed since.
     #[serde(default)]
     pub base: Vec<(String, String)>,
     /// Running services that read the files this plan writes: once it is applied, the panel
@@ -631,6 +631,9 @@ pub struct Engine {
     pub dry_run: bool,
 }
 
+/// How an [`Engine::identity`] starts, which tells it from a content hash in [`Plan::base`].
+const INODE: &str = "inode ";
+
 /// Lower-case hex SHA-256, used to notice files that changed under a plan or after a change.
 pub fn sha256(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
@@ -670,7 +673,8 @@ impl Engine {
             if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } | Step::SnapshotExact { path } = s
                 && !plan.base.iter().any(|(p, _)| p == path)
             {
-                plan.base.push((path.clone(), self.fingerprint(path)));
+                let now = if matches!(s, Step::Delete { .. }) { self.identity(path) } else { self.fingerprint(path) };
+                plan.base.push((path.clone(), now));
             }
         }
     }
@@ -679,6 +683,14 @@ impl Engine {
     /// the preview counts as a change too.
     fn fingerprint(&self, path: &str) -> String {
         self.root.read(path).map(|d| sha256(&d)).unwrap_or_else(|_| "absent".into())
+    }
+
+    /// Which file a path to be deleted is: the inode, its size and its times, as stat(2) gives them,
+    /// changed by any write to it and by another file in its place. Its contents aren't read: a crash
+    /// dump can be gigabytes, and they don't matter for a file that goes.
+    fn identity(&self, path: &str) -> String {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(self.root.p(path)).map_or_else(|_| format!("{INODE}none"), |m| format!("{INODE}{}:{} size {} times {}.{} {}.{}", m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
     }
 
     /// Everything the plan will do, line by line: a diff for each file written, the commands,
@@ -807,7 +819,7 @@ impl Engine {
         let _signals = self.root.is_real().then(Signals::hold);
         // The preview showed a diff against these contents; applying over a file that someone edited
         // since could throw that edit away unseen.
-        if let Some((path, _)) = plan.base.iter().find(|(p, h)| self.fingerprint(p) != *h) {
+        if let Some((path, _)) = plan.base.iter().find(|(p, h)| if h.starts_with(INODE) { self.identity(p) != *h } else { self.fingerprint(p) != *h }) {
             return Err(format!("{path} changed after the preview, so nothing was applied; preview the change again"));
         }
         let id = self.new_id(&plan.title);
@@ -2240,6 +2252,35 @@ mod tests {
             assert!(err.contains("symbolic link"), "{err}");
             assert!(!root.exists("/ran"));
         }
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A file to be deleted is recognized by what stat(2) says, not by reading it: crash dumps run
+    /// to gigabytes. Another file under its name, the same bytes or not, stops the change.
+    #[test]
+    fn a_file_replaced_before_it_is_deleted_is_noticed() {
+        let root = temp_root("replaced");
+        let e = Engine::new(root.clone(), false);
+        let big = root.p("/core.big");
+        root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
+        fs::File::create(&big).unwrap().set_len(3 << 30).unwrap();
+        let mut plan = Plan::new("t", "t").step(Step::Delete { path: "/core.1".into() }).step(Step::Delete { path: "/core.big".into() });
+        let t = Instant::now();
+        e.snapshot(&mut plan);
+        assert!(t.elapsed() < Duration::from_secs(1), "read {:?}", t.elapsed());
+        root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
+        assert!(e.apply(&plan).unwrap_err().contains("/core.1 changed after the preview"));
+        e.snapshot(&mut plan);
+        fs::File::options().append(true).open(&big).unwrap().set_len(4 << 30).unwrap();
+        assert!(e.apply(&plan).unwrap_err().contains("/core.big changed after the preview"));
+        assert!(root.exists("/core.1") && root.exists("/core.big"));
+        e.snapshot(&mut plan);
+        e.apply(&plan).unwrap();
+        assert!(!root.exists("/core.1") && !root.exists("/core.big"));
+        // gone at the preview, there again at the apply
+        e.snapshot(&mut plan);
+        root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
+        assert!(e.apply(&plan).unwrap_err().contains("changed after the preview"));
         let _ = fs::remove_dir_all(&root.0);
     }
 
