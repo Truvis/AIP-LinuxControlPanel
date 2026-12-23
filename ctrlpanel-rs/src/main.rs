@@ -5662,7 +5662,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let want = arg(1);
             return match lvs.iter().find(|l| format!("{}/{}", l.vg, l.name) == want) {
                 // one-way: the panel's typed confirmation, unless --yes
-                Some(lv) => match sys::volumes::lv_remove_plan(lv) {
+                Some(lv) => match sys::volumes::lv_remove_plan(lv, &lvs) {
                     Ok(p) => apply_typed(&Engine::new(fsys::Root::default(), o.dry), &p, o, &lv.name),
                     Err(e) => fail(e),
                 },

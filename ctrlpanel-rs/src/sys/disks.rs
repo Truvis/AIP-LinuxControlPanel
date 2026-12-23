@@ -39,6 +39,9 @@ pub struct Dev {
     pub label: String,
     /// Its file-system UUID.
     pub uuid: String,
+    /// The partition's own UUID and name, from the partition table.
+    pub partuuid: String,
+    pub partlabel: String,
     /// Where it is mounted (several for bind mounts and btrfs subvolumes).
     pub mounts: Vec<String>,
     /// The model (disks).
@@ -49,7 +52,7 @@ pub struct Dev {
     pub children: Vec<Dev>,
 }
 
-/// lsblk's JSON (`--json --bytes -o NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL,RO`).
+/// lsblk's JSON (`--json --bytes -o NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,PARTUUID,PARTLABEL,MOUNTPOINTS,MODEL,RO`).
 pub fn parse_lsblk(json: &str) -> Vec<Dev> {
     fn dev(v: &Value) -> Dev {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(crate::util::sanitize).unwrap_or_default();
@@ -69,6 +72,8 @@ pub fn parse_lsblk(json: &str) -> Vec<Dev> {
             fstype: s("fstype"),
             label: s("label"),
             uuid: s("uuid"),
+            partuuid: s("partuuid"),
+            partlabel: s("partlabel"),
             mounts,
             model: s("model"),
             ro: v.get("ro").and_then(Value::as_bool).unwrap_or(false),
@@ -146,23 +151,31 @@ pub fn free_space(t: &Table) -> Vec<(u64, u64)> {
     out
 }
 
+/// Whether a word of fstab, crypttab or /proc/swaps names `d`: a tag (fstab(5): UUID=, LABEL=,
+/// PARTUUID=, PARTLABEL=, the value quoted or not), its node, or another name for the node (a link
+/// such as /dev/disk/by-uuid/..., which Ubuntu's server installer writes; /dev/dm-1 for a volume).
+fn names(d: &Dev, word: &str) -> bool {
+    let w = word.replace('"', "");
+    let tag = |t: &str, v: &str| !v.is_empty() && w.strip_prefix(t).is_some_and(|x| x == v);
+    let same_node = || w.starts_with("/dev/") && std::fs::canonicalize(&w).is_ok_and(|p| std::fs::canonicalize(&d.path).is_ok_and(|q| p == q));
+    w == d.path || tag("UUID=", &d.uuid) || tag("LABEL=", &d.label) || tag("PARTUUID=", &d.partuuid) || tag("PARTLABEL=", &d.partlabel) || same_node()
+}
+
 /// Everything that makes a device "in use", for a refusal: its own mounts and swap, what holds
-/// it (LVM, RAID, dm-crypt), and fstab or crypttab entries naming it by path, UUID, PARTUUID or
-/// label.
+/// it (LVM, RAID, dm-crypt), and fstab or crypttab entries naming it (see [`names`]).
 pub fn in_use(d: &Dev, fstab: &str, crypttab: &str, swaps: &str, holders: &[String]) -> Vec<String> {
     let mut why = Vec::new();
     if !d.mounts.is_empty() {
         why.push(format!("mounted at {}", d.mounts.join(", ")));
     }
-    if swaps.lines().skip(1).any(|l| l.split_whitespace().next() == Some(d.path.as_str())) {
+    if swaps.lines().skip(1).any(|l| l.split_whitespace().next().is_some_and(|w| names(d, w))) {
         why.push("in use as swap".into());
     }
     if !holders.is_empty() {
         why.push(format!("held by {}", holders.join(", ")));
     }
-    let names: Vec<String> = [Some(d.path.clone()), (!d.uuid.is_empty()).then(|| format!("UUID={}", d.uuid)), (!d.label.is_empty()).then(|| format!("LABEL={}", d.label))].into_iter().flatten().collect();
     for (file, text) in [("/etc/fstab", fstab), ("/etc/crypttab", crypttab)] {
-        if text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| l.split_whitespace().any(|w| names.iter().any(|n| n == w))) {
+        if text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| l.split_whitespace().any(|w| names(d, w))) {
             why.push(format!("named in {file}"));
         }
     }
@@ -220,7 +233,7 @@ pub fn root_disk(devs: &[Dev]) -> String {
 
 /// The disks, with their partitions and file systems (loop devices only when they back a file).
 pub fn read() -> Vec<Dev> {
-    let o = run(&["lsblk", "--json", "--bytes", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL,RO"]);
+    let o = run(&["lsblk", "--json", "--bytes", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,PARTUUID,PARTLABEL,MOUNTPOINTS,MODEL,RO"]);
     // zram is compressed memory, not a disk to partition (Volumes and swap shows it)
     let mut devs: Vec<Dev> = parse_lsblk(&o.out).into_iter().filter(|d| (d.kind == "disk" || d.kind == "loop") && d.size > 0 && !d.name.starts_with("zram")).collect();
     // lsblk names swap's place "[SWAP]": not a mount point (in use as swap says it)
@@ -557,6 +570,14 @@ mod tests {
         assert!(in_use(&free, "UUID=1234-5678 /data ext4 defaults 0 2\n", "", "", &[]).iter().any(|w| w.contains("fstab")));
         assert!(in_use(&free, "# UUID=1234-5678 /data ext4\n", "", "", &[]).is_empty());
         assert!(!in_use(&free, "", "", "", &["dm-0".into()]).is_empty());
+        // by the partition's own UUID or name, a quoted tag, and a link to the node (/dev/./null
+        // stands in for /dev/disk/by-uuid/...)
+        let named = Dev { path: "/dev/null".into(), partuuid: "3c1f-02".into(), partlabel: "backup".into(), ..free.clone() };
+        for spec in ["PARTUUID=3c1f-02", "PARTLABEL=\"backup\"", "UUID=\"1234-5678\"", "/dev/./null"] {
+            assert_eq!(in_use(&named, &format!("{spec} /data ext4 noauto 0 2\n"), "", "", &[]), ["named in /etc/fstab"], "{spec}");
+        }
+        assert!(in_use(&named, "PARTUUID=3c1f-01 /data ext4 noauto 0 2\n/dev/zero /x ext4 noauto 0 0\n", "", "", &[]).is_empty());
+        assert_eq!(in_use(&named, "", "", "Filename Type Size Used Priority\n/dev/./null partition 1 0 -2\n", &[]), ["in use as swap"]);
     }
 
     /// The plans: the table saved and written back as the undo; refusals.

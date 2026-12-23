@@ -1641,7 +1641,7 @@ impl View for Storage {
                     if get(0).trim() != lv.name {
                         return Err(format!("type {} exactly to confirm", lv.name));
                     }
-                    volumes::lv_remove_plan(lv)
+                    volumes::lv_remove_plan(lv, lvs)
                 }
                 _ => return Ok(Act::None),
             }
