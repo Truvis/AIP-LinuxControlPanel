@@ -211,8 +211,8 @@ never synced at all (a fresh container) gets them all synced, as pacman refuses 
 anything while one is missing.
 
 By hand, the same thing (the key's fingerprint is on the
-[repository's page](https://truvis.github.io/AIP-LinuxControlPanel/) and in each release's
-notes):
+[repository's page](https://truvis.github.io/AIP-LinuxControlPanel/), and the key itself is in each
+signed release as `RPM-GPG-KEY-ctrlpanel`):
 
 ```bash
 # Debian, Ubuntu and derivatives
@@ -408,9 +408,13 @@ someone else on the host, who could then change the installer before `sudo` runs
 | `/var/lib/ctrlpanel/changes.log`, `lock` | changes | JSON lines; one change at a time |
 | journal entries, `SYSLOG_IDENTIFIER=ctrlpanel` | each change | see below |
 | `ctrlpanel-*-revert-*.timer` | firewall or SSH-server changes, for 180 seconds | gone once kept or rolled back |
+| `ctrlpanel-netmon.timer` and `.service` in `/etc/systemd/system/`, or `/etc/cron.d/ctrlpanel-netmon` | only `net monitor on` | one sample a minute, into `/var/lib/ctrlpanel-net/` (0755) |
+| `ctrlpanel-metrics.socket` and `ctrlpanel-metrics@.service` in `/etc/systemd/system/` | only `net monitor prometheus on` | listens on 127.0.0.1:19100 unless told otherwise |
+| `/etc/ctrlpanel/` | saved profiles, `net monitor on`, `autostart on`, SMB mounts | settings; `net-alerts.conf` and `autostart.conf` among them |
 
 When ctrlpanel isn't running, nothing of it runs: no service, no network listener, and no timer
-other than a revert timer in the 180 seconds after a firewall or SSH-server change.
+other than a revert timer in the 180 seconds after a firewall or SSH-server change. The exceptions
+are the two you turn on yourself, the network monitor and its metrics endpoint (above).
 
 ## Running it safely
 
@@ -506,6 +510,14 @@ program and keep `/var/lib/ctrlpanel`, so the history and its backups survive a 
 rolled back (the journal entries stay). With rpm and pacman, delete it by hand:
 `sudo rm -rf /var/lib/ctrlpanel`.
 
+Every one of them stops and disables the network monitor's timer and the metrics socket first, and
+deletes the monitor's cron line, if they run the copy being removed. Their unit files and the
+samples in `/var/lib/ctrlpanel-net` stay, except with `install.sh --purge` and `apt purge`. With rpm
+and pacman, delete those by hand too (`ctrlpanel-netmon.*` and `ctrlpanel-metrics*` in
+`/etc/systemd/system`).
+`/etc/ctrlpanel` always stays, and so do the hooks of `autostart on`, which do nothing while
+ctrlpanel isn't installed; `ctrlpanel autostart off`, before removing it, takes them away.
+
 ## Publishing a release
 
 For whoever builds the releases: `sh packaging/release.sh` runs the unit tests, builds the
@@ -560,7 +572,9 @@ every commit to `main`). It then:
    release if the tag has one already);
 3. downloads the .deb, .rpm and binary tarball of the newest 5 releases, builds the apt, dnf and
    pacman repositories with `build-repos.sh` (each in a container of its own family: Debian 12,
-   AlmaLinux 9, Arch), signs them, and deploys the folder to GitHub Pages.
+   AlmaLinux 9, Arch), signs them, and deploys the folder to GitHub Pages. With `-s`, as here,
+   `build-repos.sh` takes only files that a `SHA256SUMS` signed with the same key lists, so a file
+   swapped on a release page isn't signed again; a release without that signature stops it.
 
 A commit on `main` that changes `packaging/repo/` or the workflow, without a new version, runs
 step 3 alone, so the repositories always come from the current scripts. Run it by hand
@@ -599,16 +613,23 @@ month, and release files up to 2 GiB each [20][21]; five releases make a site of
 3. Turn on Pages with the workflow as its source: Settings, Pages, Build and deployment, Source:
    **GitHub Actions** [22].
 
+Without the secret a release goes out unsigned, and without Pages the last job fails; either way
+the package repositories are not published. If a release was made before both were set, run the
+workflow by hand with its tag: that signs the release, then builds and publishes the repositories.
+
 **Each release:** raise the version (Cargo.toml, then what `cargo test` names: the RPM spec,
 the PKGBUILD, the docs) and merge it to `main`: the workflow tags the merge `vX.Y.Z` and
-publishes everything. Or tag a commit yourself and push the tag:
+publishes everything. [.github/workflows/test.yml](../../.github/workflows/test.yml) tests every pull
+request and commit on `main` before that: the unit tests, clippy, the oldest Rust supported, every
+command-line form, and that every script parses (`sh packaging/check-scripts.sh`, to run by hand
+too). Or tag a commit yourself and push the tag:
 
 ```bash
 git tag v0.6.1 && git push origin v0.6.1
 ```
 
-**The AUR** needs an account of your own with an SSH key. Each run puts `PKGBUILD` and `.SRCINFO`
-for `ctrlpanel-bin` (the release binary, downloaded from the GitHub release) at
+**The AUR** needs an account of your own with an SSH key. Each run puts `PKGBUILD`, `.SRCINFO`
+and `ctrlpanel.install` for `ctrlpanel-bin` (the release binary, downloaded from the GitHub release) at
 `https://truvis.github.io/AIP-LinuxControlPanel/aur/ctrlpanel-bin/`. The first time, and after
 each release:
 
@@ -616,7 +637,8 @@ each release:
 git clone ssh://aur@aur.archlinux.org/ctrlpanel-bin.git && cd ctrlpanel-bin
 curl -fsSLO https://truvis.github.io/AIP-LinuxControlPanel/aur/ctrlpanel-bin/PKGBUILD
 curl -fsSLO https://truvis.github.io/AIP-LinuxControlPanel/aur/ctrlpanel-bin/.SRCINFO
-git add PKGBUILD .SRCINFO && git commit -m "ctrlpanel-bin $(sed -n 's/^pkgver=//p' PKGBUILD)" && git push
+curl -fsSLO https://truvis.github.io/AIP-LinuxControlPanel/aur/ctrlpanel-bin/ctrlpanel.install
+git add PKGBUILD .SRCINFO ctrlpanel.install && git commit -m "ctrlpanel-bin $(sed -n 's/^pkgver=//p' PKGBUILD)" && git push
 ```
 
 **Try it without GitHub**, with a throwaway key and any web server: build the packages, then the
