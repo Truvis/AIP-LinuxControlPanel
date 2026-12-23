@@ -93,10 +93,15 @@ impl Term {
         let io = |f: &File| f.try_clone().map(Stdio::from).map_err(|e| e.to_string());
         let mut cmd = Command::new(&shell);
         cmd.stdin(io(&slave)?).stdout(io(&slave)?).stderr(io(&slave)?).env("TERM", "xterm-256color").env("CTRLPANEL_TERMINAL", "1").env_remove("COLUMNS").env_remove("LINES");
-        // SAFETY: only async-signal-safe calls between fork and exec: a new session, then the
-        // terminal on stdin as its controlling terminal
+        // SAFETY: only async-signal-safe calls between fork and exec: every signal back to its
+        // default, a new session, then the terminal on stdin as its controlling terminal. An ignored
+        // signal stays ignored through exec: under a panel started with nohup, a loop in this shell
+        // ran on, at full speed, after the panel had gone.
         unsafe {
             cmd.pre_exec(|| {
+                for sig in 1..=libc::SIGRTMAX() {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -412,6 +417,26 @@ mod tests {
             a.elapsed()
         });
         assert!(took.is_some_and(|d| d < Duration::from_secs(1)), "{took:?}");
+    }
+
+    /// A panel that ignores signals (one started with nohup) doesn't hand that on to the shell, or
+    /// closing the terminal wouldn't end it.
+    #[test]
+    fn the_shell_ignores_no_signal() {
+        // SAFETY: SIGWINCH does nothing by default either, so no other test notices
+        let old = unsafe { libc::signal(libc::SIGWINCH, libc::SIG_IGN) };
+        let r = within_10s("grep SigIgn /proc/self/status; echo end-$((6*7))\r", |t| {
+            while !t.parser.screen().contents().contains("end-42") {
+                t.pump();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            t.parser.screen().contents()
+        });
+        unsafe { libc::signal(libc::SIGWINCH, old) };
+        let screen = r.expect("an answer");
+        // (the prompt may stand before it on its line)
+        let ignored = screen.lines().find_map(|l| l.split_once("SigIgn:\t").or_else(|| l.split_once("SigIgn: "))).map(|(_, v)| v).map(|v| u64::from_str_radix(v.trim(), 16).unwrap());
+        assert_eq!(ignored, Some(0), "{screen}");
     }
 
     /// The shell doesn't inherit the panel's side of the terminal, so it is hung up on when the
