@@ -1777,7 +1777,7 @@ Details that matter:
 
 | ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
 |---|---|---|---|---|---|---|---|---|---|
-| `ssh-keys-audit` | No SSH keys on system or no-login accounts | high | guidance |  |  |  |  |  | ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand; sshd(8) AUTHORIZED_KEYS FILE FORMAT |
+| `ssh-keys-audit` | No SSH keys on system or no-login accounts | high | guidance |  |  |  |  |  | ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand, TrustedUserCAKeys; sshd(8) AUTHORIZED_KEYS FILE FORMAT |
 
 #### Accounts and login
 
@@ -1855,7 +1855,7 @@ Details that matter:
 | `auth-pam-stack` | PAM loads only packaged modules and never lets anyone in | high | guidance |  |  |  |  |  | ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury) |
 | `persist-udev-run` | udev rules run only packaged programs | high | guidance |  |  |  |  |  | ATT&CK T1546.017; Aon (sedexp, 2024); CISA countermeasure CM0138 |
 | `persist-systemd-units` | Units and generators run only packaged or admin programs | high | guidance |  |  |  |  |  | ATT&CK T1543.002; 360 Netlab (RotaJakiro); Mandiant (UNC3886) |
-| `persist-suspicious` | Nothing that starts by itself looks like an intruder's | high | guidance |  |  |  |  |  | ATT&CK T1053.003, T1546.004, T1547.013 |
+| `persist-suspicious` | Nothing that starts by itself looks like an intruder's | high | guidance |  |  |  |  |  | ATT&CK T1053.002, T1053.003, T1546, T1546.004, T1547.013, T1037, T1105, T1059.004 |
 
 191 checks.
 

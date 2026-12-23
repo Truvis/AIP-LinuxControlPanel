@@ -605,6 +605,53 @@ fn decodes_text(stage: &str) -> bool {
     (has("openssl") && w.contains(&"-d") && w.iter().any(|w| matches!(*w, "base64" | "-base64" | "-a"))) || (has("xxd") && option('r')) || (has("base32") && (option('d') || w.iter().any(|w| w.starts_with("--d")))) || has("uudecode")
 }
 
+/// A text as the signs are looked for in it: one command a line, but for the lines a backslash
+/// joins; one space between words, so that "base64  -d" is no way around; lower case.
+fn plain_commands(text: &str) -> String {
+    start_of(text).replace("\\\n", " ").replace('\n', " ; ").to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether base64 decodes something in `t`: -d among its options, whole or in a cluster.
+fn decodes_base64(t: &str) -> bool {
+    let words: Vec<&str> = t.split([' ', '|', ';', '(', '"', '\'']).filter(|w| !w.is_empty()).collect();
+    let decodes = |w: &str| w.starts_with("--d") || (w.starts_with('-') && !w.starts_with("--") && w.contains('d'));
+    words.iter().enumerate().any(|(i, w)| base(w) == "base64" && words[i + 1..].iter().take_while(|o| o.starts_with('-')).any(|o| decodes(o)))
+}
+
+/// Whether a script runs what base64 decodes in it: piped into a shell or an interpreter, given to
+/// one, to eval or to source on the same line or by way of a variable, or saved in a file that
+/// runs later. For a command that starts by itself decoding is sign enough ([`startup_signs`]); a
+/// script may read a password that way.
+pub fn runs_decoded(script: &str) -> bool {
+    let takes = |s: &str| {
+        s.split([' ', '(', '"', '\'', '|', '&', '`']).filter(|w| !w.is_empty()).any(|w| {
+            let bare = base(w).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            SHELLS.contains(&base(w)) || INTERPRETERS.contains(&bare) || matches!(w, "eval" | "source" | "." | "exec")
+        })
+    };
+    let (mut files, mut vars): (HashSet<String>, HashSet<String>) = Default::default();
+    for line in commands(&plain_commands(script)).split(';') {
+        if !files.is_empty() && programs(line).iter().any(|p| files.contains(p)) {
+            return true;
+        }
+        let names = |s: &str| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>();
+        if !vars.is_empty() && line.split('$').skip(1).any(|v| vars.contains(&names(v.trim_start_matches('{')))) && takes(line) {
+            return true;
+        }
+        let Some(at) = line.find("base64").filter(|_| decodes_base64(line)) else { continue };
+        if piped_to_code(line, decodes_base64) || takes(&line[..at]) {
+            return true;
+        }
+        files.extend(files_saved(line));
+        let set = line.trim_start().trim_start_matches("export ").trim_start_matches("local ");
+        let name = names(set);
+        if !name.is_empty() && set[name.len()..].starts_with('=') {
+            vars.insert(name);
+        }
+    }
+    false
+}
+
 /// Signs on a startup item, from its command, file and detail text: a program in a temporary
 /// or unusual hidden directory, or the shapes of a download-and-run or a reverse shell
 /// (ATT&CK T1053.003 for cron, T1546.004 for shell profiles, T1059.004 for the shell, T1105 for
@@ -612,9 +659,7 @@ fn decodes_text(stage: &str) -> bool {
 /// [`JUDGED`] bytes: a longer one is a sign too.
 pub fn startup_signs(text: &str) -> Vec<String> {
     let mut v = Vec::new();
-    // one command a line, but for the lines a backslash joins; one space between words, so that
-    // "base64  -d" is no way around
-    let t = start_of(text).replace("\\\n", " ").replace('\n', " ; ").to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = plain_commands(text);
     // cd /tmp, then ./x: after the first cd is after every other too
     let cd_temp = TEMP.iter().any(|d| {
         let d = d.trim_end_matches('/');
@@ -634,9 +679,7 @@ pub fn startup_signs(text: &str) -> Vec<String> {
     if download_and_run(&t) {
         v.push("downloads something and runs it straight away (curl or wget into a shell)".to_string());
     }
-    let words: Vec<&str> = t.split([' ', '|', ';', '(', '"', '\'']).filter(|w| !w.is_empty()).collect();
-    let decodes = |w: &str| w.starts_with("--d") || (w.starts_with('-') && !w.starts_with("--") && w.contains('d'));
-    if words.iter().enumerate().any(|(i, w)| base(w) == "base64" && words[i + 1..].iter().take_while(|o| o.starts_with('-')).any(|o| decodes(o))) {
+    if decodes_base64(&t) {
         v.push("decodes base64 to run it: a way to hide a command".to_string());
     } else if commands(&t).split(';').any(|l| piped_to_code(l, decodes_text)) {
         v.push("decodes text and runs it: a way to hide a command".to_string());
@@ -898,11 +941,12 @@ mod tests {
     /// whatever is in it: a megabyte made of the words these readers look for takes no minutes.
     #[test]
     fn long_lines_take_no_time() {
-        for unit in ["nc ", "nc -", "curl http://a/b ./b ", "curl -o a ./c ", "$(curl", "`curl", "\"$(curl -c ", "-c $(curl ", "cd /tmp ", "cd /tmp;", "./x;", "sh -c ", "base64 -", "socat exec:", "find -exec ", "sh -i ", "> ", "/.", "((((", "wget x|sh -x|", "\\\n", "a\n"] {
+        for unit in ["nc ", "nc -", "curl http://a/b ./b ", "curl -o a ./c ", "$(curl", "`curl", "\"$(curl -c ", "-c $(curl ", "cd /tmp ", "cd /tmp;", "./x;", "sh -c ", "base64 -", "socat exec:", "find -exec ", "sh -i ", "> ", "/.", "((((", "wget x|sh -x|", "a=$(base64 -d b);", "base64 -d b > /c;", "$a $", "\\\n", "a\n"] {
             for start in ["", "cd /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;", "curl "] {
                 let text = format!("{start}{}", unit.repeat(1_500_000 / unit.len()));
                 let t = std::time::Instant::now();
                 let (strong, weak) = crate::security::persist::exec_signs(&text);
+                runs_decoded(&text);
                 assert!(t.elapsed().as_secs() < 20, "{start:?} {unit:?}: {:?}", t.elapsed());
                 assert!(strong.iter().chain(&weak).any(|s| s.contains("only the start of it was judged")), "{unit:?}: says what it left out");
             }

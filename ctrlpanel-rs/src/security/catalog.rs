@@ -808,12 +808,12 @@ pub fn all() -> Vec<Check> {
             .refs(r("", "", "", "", "", "").also("ATT&CK T1546.017; Aon (sedexp, 2024); CISA countermeasure CM0138")),
         Check::new("persist-systemd-units", "Units and generators run only packaged or admin programs", C::Integrity, High,
             Custom { detect: crate::security::persist::units_detect, fix: None },
-            "RotaJakiro and UNC3886 persist as systemd services running a binary planted in a system directory. A unit, drop-in or generator that runs a program in a package directory that no package installed, or anything from a temporary or hidden place, is flagged; an admin's own programs in /usr/local or /opt are fine.")
+            "RotaJakiro and UNC3886 persist as systemd services running a binary planted in a system directory. A unit, drop-in or generator, the system's or a user's own, that runs a program in a package directory that no package installed, or anything from a temporary or hidden place, is flagged; an admin's own programs in /usr/local or /opt are fine.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1543.002; 360 Netlab (RotaJakiro); Mandiant (UNC3886)")),
         Check::new("persist-suspicious", "Nothing that starts by itself looks like an intruder's", C::Integrity, High,
             Custom { detect: crate::security::persist::suspicious_detect, fix: None },
-            "Cron and at jobs, anacron, periodic scripts, profile.d, motd scripts, desktop autostart, rc.local and udev in /etc, judged as Startup judges them: run from a temporary or hidden place, download and run, decode base64, or look like a reverse shell (Kinsing, Rocke, GoldMax).")
-            .refs(r("", "", "", "", "", "").also("ATT&CK T1053.003, T1546.004, T1547.013")),
+            "Cron and at jobs, anacron, periodic scripts, profile.d, the shells' start files of the system and each account, motd scripts, desktop autostart, rc.local, network hooks (ifupdown, NetworkManager, DHCP clients, pppd) and udev in /etc, each shell script to its last line: run from a temporary or hidden place, download and run, decode base64, or look like a reverse shell (Kinsing, Rocke, GoldMax).")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1053.002, T1053.003, T1546, T1546.004, T1547.013, T1037, T1105, T1059.004")),
         Check::new("log-shell-history", "Shell history is kept", C::Logging, Medium,
             Custom { detect: crate::security::persist::history_detect, fix: None },
             "Intruders turn history off so their commands leave no trail: Plague sets HISTFILE=/dev/null. A history file linked to /dev/null, or HISTFILE, HISTSIZE or HISTFILESIZE emptied in a shell start file, is flagged.")
