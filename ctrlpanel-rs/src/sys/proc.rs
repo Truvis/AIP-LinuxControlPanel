@@ -267,6 +267,13 @@ pub fn parse_stat(text: &str) -> Option<StatFields> {
     Some((comm, state, ppid, ticks, nice, num(17), num(19), num(21))) // threads, starttime, rss pages
 }
 
+/// Whether /proc/PID/stat is a kernel thread's: PF_KTHREAD (include/linux/sched.h) in its flags,
+/// field 9, which no program can set on itself.
+pub fn is_kernel_thread(stat: &str) -> bool {
+    let flags = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(6)?.parse::<u64>().ok());
+    flags.is_some_and(|f| f & 0x0020_0000 != 0)
+}
+
 /// [`parse_stat`] for a process now; None once it is gone.
 pub fn stat(pid: impl Display) -> Option<StatFields> {
     parse_stat(&text(format!("/proc/{pid}/stat")).ok()?)
@@ -688,6 +695,14 @@ mod tests {
         // one of ordinary length is whole
         let c = Named::with("short", &["x y".into()]);
         assert!(detail(c.pid(), &HashMap::new()).cmdline.ends_with(&["sh".into(), "x y".into()]));
+    }
+
+    /// The kernel's own mark, not a name or a PID, says what a kernel thread is.
+    #[test]
+    fn kernel_threads_by_their_flag() {
+        assert!(is_kernel_thread("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0"));
+        assert!(!is_kernel_thread("2 (kthreadd) S 1 2 2 0 -1 4194560 0 0"));
+        assert!(!is_kernel_thread("7 (a) S 0 0 0 0 -1 2129984) S 1 2 2 0 -1 4194560 0 0"));
     }
 
     /// IPv4, IPv6 and IPv4-mapped addresses, and state names for TCP and UDP.
