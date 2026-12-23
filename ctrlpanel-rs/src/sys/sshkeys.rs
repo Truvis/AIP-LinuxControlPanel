@@ -146,10 +146,54 @@ pub fn keys(text: &str) -> Vec<Key> {
     text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).filter_map(|l| parse_line(l).ok()).collect()
 }
 
+/// This SSH session's connection, "CLIENT PORT SERVER PORT", as sshd set it in $SSH_CONNECTION (ssh(1),
+/// ENVIRONMENT). sudo takes it out of the environment (env_reset, sudoers(5)), and the panel is usually
+/// run through sudo: then the nearest ancestor that has it, which is sudo itself. What it says is what the
+/// account set there, so it serves to refuse and to warn (this key, this interface carries your
+/// session); for which port to leave open, see [`checked_connection`].
+pub fn ssh_connection() -> Option<String> {
+    std::env::var("SSH_CONNECTION").ok().filter(|v| !v.is_empty()).or_else(|| {
+        let parent = |pid: u32| crate::sys::proc::parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).and_then(|s| u32::try_from(s.2).ok());
+        ancestor_connection(std::process::id(), &parent, &|pid| std::fs::read(format!("/proc/{pid}/environ")).ok())
+    })
+}
+
+/// SSH_CONNECTION in the environment of the nearest ancestor of `pid` that has one. `parent` and
+/// `environ` read /proc.
+fn ancestor_connection(pid: u32, parent: &dyn Fn(u32) -> Option<u32>, environ: &dyn Fn(u32) -> Option<Vec<u8>>) -> Option<String> {
+    let mut pid = pid;
+    // deeper than any session nests, and an end to a loop of reused PIDs
+    for _ in 0..64 {
+        pid = parent(pid).filter(|p| *p > 1)?;
+        let env = environ(pid).unwrap_or_default();
+        if let Some(v) = env.split(|b| *b == 0).find_map(|v| v.strip_prefix(b"SSH_CONNECTION=")).filter(|v| !v.is_empty()) {
+            return String::from_utf8(v.to_vec()).ok();
+        }
+    }
+    None
+}
+
+/// [`ssh_connection`] for a choice that opens something (the port a firewall rule set always allows): one
+/// from an ancestor's environment counts only while the kernel shows that connection, with sshd at this
+/// end of it. `conns`: the connections with the process holding each ([`crate::sys::net::sockets`]).
+pub fn checked_connection(conns: &[crate::sys::net::Listener]) -> Option<String> {
+    std::env::var("SSH_CONNECTION").ok().or_else(|| ssh_connection().filter(|c| is_ssh_connection(c, conns)))
+}
+
+/// Whether `conn` is one of `conns`, held by sshd (sshd-session since OpenSSH 9.8).
+fn is_ssh_connection(conn: &str, conns: &[crate::sys::net::Listener]) -> bool {
+    let [client, client_port, _, port] = conn.split_whitespace().collect::<Vec<_>>()[..] else { return false };
+    conns.iter().any(|c| {
+        let (addr, p) = c.remote.rsplit_once(':').unwrap_or_default();
+        let addr = addr.trim_matches(['[', ']']);
+        c.proto.starts_with("tcp") && c.port.to_string() == port && p == client_port && addr.strip_prefix("::ffff:").unwrap_or(addr) == client && c.process.split_once('/').is_some_and(|(_, n)| n.starts_with("sshd"))
+    })
+}
+
 /// The fingerprint the SSH session this panel runs in logged in with, if it used a key: the
-/// sshd log line for the address and port in $SSH_CONNECTION.
+/// sshd log line for the address and port of [`ssh_connection`].
 pub fn session_key() -> Option<String> {
-    let conn = std::env::var("SSH_CONNECTION").ok()?;
+    let conn = ssh_connection()?;
     let mut w = conn.split_whitespace();
     let (addr, port) = (w.next()?.to_string(), w.next()?.to_string());
     let o = crate::util::run(&["journalctl", "-q", "--no-pager", "-o", "cat", "-t", "sshd", "-t", "sshd-session", "-n", "20000"]);
@@ -297,6 +341,29 @@ mod tests {
         let log = "Accepted publickey for root from 10.0.0.5 port 50000 ssh2: ED25519 SHA256:old\nAccepted publickey for root from 10.0.0.5 port 50022 ssh2: ED25519 SHA256:abc\n";
         assert_eq!(session_key_in(log, "10.0.0.5", "50022"), Some("SHA256:abc".into()));
         assert_eq!(session_key_in(log, "10.0.0.6", "50022"), None);
+    }
+
+    /// The connection when sudo dropped SSH_CONNECTION from the environment: the first ancestor that has it,
+    /// sudo's own environment being its caller's. Nobody has it: a local session.
+    #[test]
+    fn the_connection_survives_sudo() {
+        let conn = "192.0.2.7 50122 192.0.2.1 22";
+        // ctrlpanel (50) < sudo (40) < bash (30) < sshd (20) < init
+        let parent = |pid: u32| match pid { 50 => Some(40), 40 => Some(30), 30 => Some(20), 20 => Some(1), _ => None };
+        let env = |has: &'static [(u32, &'static str)]| move |pid: u32| has.iter().find(|(p, _)| *p == pid).map(|(_, e)| e.as_bytes().to_vec());
+        assert_eq!(ancestor_connection(50, &parent, &env(&[(40, "TERM=xterm\0SSH_CONNECTION=192.0.2.7 50122 192.0.2.1 22\0")])).as_deref(), Some(conn));
+        assert_eq!(ancestor_connection(50, &parent, &env(&[(40, "TERM=xterm\0"), (30, "SSH_CONNECTION=192.0.2.7 50122 192.0.2.1 22\0"), (20, "SSH_CONNECTION=10.0.0.1 1 10.0.0.2 22\0")])).as_deref(), Some(conn), "the nearest one");
+        assert_eq!(ancestor_connection(50, &parent, &env(&[(40, "XSSH_CONNECTION=1 2 3 4\0")])), None);
+        assert_eq!(ancestor_connection(50, &|p| Some(p), &env(&[])), None, "a loop ends");
+        // which port a firewall rule set always allows may not come from an ancestor's word alone: the
+        // kernel must show that connection, with sshd at this end
+        let l = |remote: &str, port: u16, process: &str| crate::sys::net::Listener { proto: "tcp".into(), local: format!("192.0.2.1:{port}"), remote: remote.into(), state: "ESTABLISHED".into(), process: process.into(), port, exposed: true };
+        assert!(is_ssh_connection(conn, &[l("192.0.2.7:50122", 22, "900/sshd-session")]));
+        assert!(is_ssh_connection("2001:db8::7 50122 2001:db8::1 22", &[l("[2001:db8::7]:50122", 22, "900/sshd")]));
+        assert!(is_ssh_connection(conn, &[l("[::ffff:192.0.2.7]:50122", 22, "900/sshd")]));
+        assert!(!is_ssh_connection(conn, &[]) && !is_ssh_connection("x", &[l("192.0.2.7:50122", 22, "900/sshd")]));
+        assert!(!is_ssh_connection("192.0.2.7 50122 192.0.2.1 5432", &[l("192.0.2.7:50122", 5432, "77/postgres")]), "not SSH");
+        assert!(!is_ssh_connection(conn, &[l("192.0.2.7:50123", 22, "900/sshd")]), "another connection");
     }
 
     /// Adding, a duplicate, removing, and the lockout refusal.

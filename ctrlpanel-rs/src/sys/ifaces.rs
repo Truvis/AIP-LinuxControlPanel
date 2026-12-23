@@ -2723,9 +2723,9 @@ pub fn updown_plan(net: &Net, i: &Iface, up: bool, session: Option<&str>) -> Res
     Ok(plan)
 }
 
-/// The interface that carries this SSH session, from SSH_CONNECTION and the addresses.
+/// The interface that carries this SSH session, from its connection and the addresses.
 pub fn session_iface(addrs: &[(String, Vec<String>)]) -> Option<String> {
-    let conn = std::env::var("SSH_CONNECTION").ok()?;
+    let conn = crate::sys::sshkeys::ssh_connection()?;
     // SSH_CONNECTION is "client-ip client-port server-ip server-port"; the server address is on
     // the interface the session uses.
     let local = conn.split_whitespace().nth(2)?.to_string();

@@ -3500,8 +3500,8 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("fw", Some("preset")) => {
             use sys::fwpresets;
             let st = sys::firewall::state(&ctx);
-            let listeners = sys::net::sockets(true);
-            let ssh = fwpresets::ssh_ports(&listeners, std::env::var("SSH_CONNECTION").ok().as_deref());
+            let (listeners, conns) = sys::net::sockets_both();
+            let ssh = fwpresets::ssh_ports(&listeners, sys::sshkeys::checked_connection(&conns).as_deref());
             let (mut from, mut only) = (String::new(), false);
             let mut words = rest.get(2..).unwrap_or(&[]).iter();
             let mut bad = None;
@@ -5729,7 +5729,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     let now = util::fmt_local(util::now_epoch() as i64);
                     let local = power::parse_clock(now.get(11..16).unwrap_or("00:00")).unwrap_or((0, 0));
                     let sessions = util::run(&["who"]).out.lines().count();
-                    Ok(power::plan(what == "reboot", &when, &message, local, sessions, std::env::var_os("SSH_CONNECTION").is_some()))
+                    Ok(power::plan(what == "reboot", &when, &message, local, sessions, sys::sshkeys::ssh_connection().is_some()))
                 }
             }
         }

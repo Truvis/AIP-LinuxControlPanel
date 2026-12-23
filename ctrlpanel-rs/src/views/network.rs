@@ -1121,8 +1121,8 @@ impl View for Network {
         }
         if tag == "fw-set" {
             use crate::sys::fwpresets;
-            let listeners = crate::sys::net::sockets(true);
-            let ssh = fwpresets::ssh_ports(&listeners, std::env::var("SSH_CONNECTION").ok().as_deref());
+            let (listeners, conns) = crate::sys::net::sockets_both();
+            let ssh = fwpresets::ssh_ports(&listeners, crate::sys::sshkeys::checked_connection(&conns).as_deref());
             let (title, wants) = if get(0) == LISTENING_SET {
                 ("allow what listens now".to_string(), fwpresets::from_listening(&listeners, &ssh))
             } else {
