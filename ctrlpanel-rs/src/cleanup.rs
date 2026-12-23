@@ -543,14 +543,28 @@ fn est_tmp() -> Estimate {
 
 /// systemd-coredump's dumps and apport's crash reports (.crash, .upload, .uploaded), at most
 /// 500.
-pub fn crash_dumps() -> Vec<(String, u64)> {
+pub fn crash_dumps() -> (Vec<(String, u64)>, usize) {
     let mut files = Vec::new();
     let mut budget = 20_000;
     files_in("/var/lib/systemd/coredump", 0, &mut files, &mut budget);
     let mut crash = Vec::new();
     files_in("/var/crash", 0, &mut crash, &mut budget);
     files.extend(crash.into_iter().filter(|p| p.extension().is_some_and(|e| e == "crash" || e == "upload" || e == "uploaded")));
-    files.into_iter().take(500).map(|p| (p.to_string_lossy().into_owned(), size_on_disk(&p))).collect()
+    named(files)
+}
+
+/// The first 500 of these files by name, with their sizes, and how many there are whose names
+/// aren't UTF-8: a plan names files as text, so those can't be deleted by it.
+fn named(files: Vec<std::path::PathBuf>) -> (Vec<(String, u64)>, usize) {
+    let all = files.len();
+    let text: Vec<(String, &Path)> = files.iter().filter_map(|p| p.to_str().map(|t| (t.to_string(), p.as_path()))).collect();
+    let odd = all - text.len();
+    (text.into_iter().take(500).map(|(t, p)| (t, size_on_disk(p))).collect(), odd)
+}
+
+/// What is said of the files left out for their names; empty when there are none.
+fn odd_names(n: usize) -> String {
+    if n == 0 { String::new() } else { format!("{n} file(s) left alone: their names aren't UTF-8 text (delete them by hand)") }
 }
 
 /// logrotate leftovers: compressed (.gz .xz .bz2 .zst), numbered (.1) or dated (-20251110).
@@ -565,27 +579,26 @@ pub fn is_rotated(name: &str) -> bool {
 
 /// Rotated logs under /var/log (three levels) older than 30 days, at most 500; the journal
 /// has its own task.
-pub fn rotated_logs() -> Vec<(String, u64)> {
+pub fn rotated_logs() -> (Vec<(String, u64)>, usize) {
     let mut files = Vec::new();
     let mut budget = 50_000;
     files_in("/var/log", 3, &mut files, &mut budget);
-    files
+    named(files
         .into_iter()
         .filter(|p| !p.starts_with("/var/log/journal"))
         .filter(|p| p.file_name().is_some_and(|n| is_rotated(&n.to_string_lossy())))
         .filter(|p| older_than(p, Duration::from_secs(30 * 86400)))
-        .take(500)
-        .map(|p| (p.to_string_lossy().into_owned(), size_on_disk(&p)))
-        .collect()
+        .collect())
 }
 
-/// An estimate from a list of files and their sizes.
-fn list_estimate(v: Vec<(String, u64)>, what: &str) -> Estimate {
+/// An estimate from a list of files and their sizes, and how many were left out for their names.
+fn list_estimate((v, odd): (Vec<(String, u64)>, usize), what: &str) -> Estimate {
+    let left = if odd > 0 { format!("; {}", odd_names(odd)) } else { String::new() };
     if v.is_empty() {
-        return Estimate::nothing(format!("no {what}s"));
+        return Estimate::nothing(format!("no {what}s{left}"));
     }
     let bytes = v.iter().map(|(_, b)| b).sum();
-    Estimate::some(Some(bytes), format!("{} {what}(s)", v.len()), v.into_iter().map(|(p, b)| format!("{}  ({})", sanitize(&p), fmt_bytes(b))).collect())
+    Estimate::some(Some(bytes), format!("{} {what}(s){left}", v.len()), v.into_iter().map(|(p, b)| format!("{}  ({})", sanitize(&p), fmt_bytes(b))).collect())
 }
 
 /// docker or podman, whichever is installed and has its daemon (or service) answering.
@@ -688,11 +701,14 @@ pub fn plan(t: &Task, f: Family) -> Result<Plan, String> {
         "journal" => p.steps.push(Step::run(&["journalctl", "--vacuum-time=4weeks"])),
         "tmp" => p.steps.push(Step::run(&["systemd-tmpfiles", "--clean"])),
         "crash-dumps" | "rotated-logs" => {
-            let files = if t.id == "crash-dumps" { crash_dumps() } else { rotated_logs() };
+            let (files, odd) = if t.id == "crash-dumps" { crash_dumps() } else { rotated_logs() };
             if files.is_empty() {
                 return Err("nothing to remove".into());
             }
             p.steps.extend(files.into_iter().map(|(path, _)| Step::Delete { path }));
+            if odd > 0 {
+                p.notes.push(odd_names(odd));
+            }
         }
         "containers" => {
             let tool = container_tool().ok_or("no running docker or podman")?;
@@ -869,6 +885,24 @@ mod tests {
                    lxd_two 5.21.4    31400  5.21/stable    canonical   -\n";
         assert_eq!(old_revisions(out), [("core22".to_string(), "1900".to_string())]);
         assert!(old_revisions("").is_empty());
+    }
+
+    /// Anybody can leave a file in /var/crash (mode 1777 with apport), whatever its name: one that
+    /// isn't UTF-8 can't be named in a plan, and must not stop the others from being deleted.
+    #[test]
+    fn a_name_that_is_not_text_is_left_out_and_counted() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tree("names", &[("/var/crash/_usr_bin_app.0.crash", "x")]);
+        let odd = root.p("/var/crash").join(std::ffi::OsStr::from_bytes(b"\xff.crash"));
+        std::fs::write(&odd, "x").unwrap();
+        let (v, left) = named(vec![odd, root.p("/var/crash/_usr_bin_app.0.crash")]);
+        assert_eq!((v.len(), left), (1, 1));
+        assert!(v[0].0.ends_with("/_usr_bin_app.0.crash") && v[0].1 > 0);
+        let e = list_estimate((v, left), "crash dump");
+        assert!(e.ready && e.detail.contains("1 crash dump(s)") && e.detail.contains("left alone"), "{}", e.detail);
+        let e = list_estimate((Vec::new(), 2), "crash dump");
+        assert!(!e.ready && e.detail.contains("left alone"), "{}", e.detail);
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// Ages from tmpfiles.d lines; the last rule for a path wins, and - means no age.
