@@ -509,3 +509,95 @@ fn geoip_databases_and_rdap_answers() {
         }
     }
 }
+
+/// What the Apps, Packages and Network sections read of others' text: the apps' own tools and
+/// status pages (a mail queue holds addresses anyone may write to), apt's and dnf's files (a comment
+/// can look like an entry), ss (a process picks its own name).
+#[test]
+fn app_repository_and_socket_readers_never_panic() {
+    use crate::sys::appstats::{db, mail, net, php, prom, proxy, svc, web};
+    use crate::sys::{netegress, repocat, repos, traffic};
+    const PARTS: &[&str] = &[
+        // exim -bp, postqueue, lpstat, smbstatus
+        "12m ", "25h  2.1K 1xcZW2-0003eW-0C <> ", "<a@b.example>", "\n          ", "D ", "*** frozen ***", "josé@exampleé", "lab-1 ", "printer ", "---\n", " (", ")", "ipv4:1.2.3.4:5 ",
+        // apt, dnf, pacman
+        "deb ", "deb-src ", "# deb ", "[", "]", "[arch=amd64 signed-by=/k.asc", "https://x.example/debian ", "noble ", "main ", "Types: deb\n", "URIs: ", "Suites: ", "Enabled: ", "no", "[a]\n", "enabled=0", "enabled_metadata=1", "enabled", "baseurl=", "Server = ",
+        // ss
+        "tcp ESTAB 0 0 10.0.0.2:5 1.2.3.4:443 ", "users:((\"", "x", "\",pid=", "\",pid=7,fd=3)", ",(\"", "))", " cgroup:", " ino:5", "LISTEN 0 4 [::]:80 *:* ", "\n\t bytes_acked:",
+        // access logs, status pages, Prometheus, RESP
+        "1.2.3.4 - ", "host:80 ", " [13/Dec/2026:01:13:11 +0000] ", "\"GET /a?b HTTP/1.1\" ", "502 ", "Active connections: ", "requests ", "# TYPE a counter\n", "a{b=\"c\\\"", "} 5 ", "Total Accesses: ", "listen 80;", "stub_status;", "server {", "location ", "+OK", "$5\r\n", "$-1", "*2\r\n", ":1\r\n", "1\r\n", "ffffffffffffffff\r\n",
+        "PL\t1\t", "A\u{1f}5\u{1f}", "= ", ": ", ":", "=", ",", "%", "\"", "'", "\\", "\t", " ", "\n", "\r\n", "\0", "\x1b[2J", "é", "…", "🙂", "\u{a0}", "0", "9", "-1", "99999999999999999999", "",
+    ];
+    for seed in 1..=4000 * scale() {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        eprintln!("seed {seed}");
+        let n = r.below(30);
+        let t: String = (0..n).map(|_| r.pick(PARTS)).collect();
+        for add in [true, false] {
+            for (list, deb822) in [(repos::parse_list("/x.list", &t), false), (repos::parse_deb822("/x.sources", &t), true), (repos::parse_repo("/x.repo", &t), false)] {
+                for e in &list {
+                    let _ = repos::toggled(&t, e, add);
+                }
+                let _ = repocat::apt_src_edit_skip(&t, deb822, add, "noble", &[]);
+            }
+            let _ = repos::pacman_ignore(&t, "x", add);
+            let _ = repocat::pacman_set(&t, "a", add, "/etc/x", &["b"]);
+        }
+        let _ = repos::parse_pacman(&t);
+        let _ = repos::parse_holds(Family::Rhel, &t);
+        for l in t.lines() {
+            let _ = netegress::holder(l);
+            let _ = web::parse_line(l);
+        }
+        let _ = netegress::outbound(&netegress::parse_ss(&t));
+        let _ = traffic::parse_ss(&t);
+        let _ = (mail::parse_exim_bp(&t), mail::parse_postqueue(&t), mail::parse_eq(&t), mail::parse_rndc(&t));
+        let _ = (db::parse_mysql(&t), db::parse_replica(&t), db::parse_pg(&t), db::parse_info(&t), db::parse_stats(&t));
+        let _ = db::parse_redis_conf(&t, &|_| t.clone(), 0);
+        let _ = (web::nginx_conf(&t), web::parse_stub(&t), web::parse_auto(&t), php::parse_pools("/x", &t), prom::parse(&t).http_requests());
+        let _ = (proxy::socket_of(&t), proxy::parse_stat(&t), proxy::parse_backends(&t), proxy::parse_counters(&t), proxy::parse_varnishstat(&t));
+        let _ = (svc::parse_smbstatus_text(&t, &t), svc::parse_lpstat_o(&t), svc::parse_lpstat_p(&t, &t), svc::parse_queues("/", &t));
+        // as bytes, some cut inside a character
+        let b = &t.as_bytes()[..r.below(t.len() + 1)];
+        assert!(net::dechunk(b).len() <= b.len());
+        let _ = net::read_resp(&mut std::io::Cursor::new(b), 0);
+    }
+}
+
+/// A vendor's signing key comes from its server: damaged or made up, binary or armored, it is
+/// refused or written as the keys that were checked, and never anything else.
+#[test]
+fn key_files_never_panic() {
+    use crate::sys::pgp;
+    let real: [&[u8]; 3] = [include_bytes!("../tests/fixtures/keys/docker-ce-deb.asc"), include_bytes!("../tests/fixtures/keys/subkey-renewed-2030.asc"), pgp::tests_key().as_bytes()];
+    let bins: Vec<Vec<u8>> = real.iter().map(|k| pgp::transferable(k).unwrap().concat()).collect();
+    let mut taken = 0;
+    for seed in 0..(2000 * scale()) {
+        let mut r = Rng(seed * 2 + 13);
+        let i = r.below(3);
+        let mut b = if r.below(2) == 0 { bins[i].clone() } else { real[i].to_vec() };
+        match r.below(4) {
+            0 => (0..1 + r.below(4)).for_each(|_| {
+                let at = r.below(b.len());
+                b[at] = r.next() as u8;
+            }),
+            1 => b.truncate(r.below(b.len() + 1)),
+            2 => {
+                let at = r.below(b.len());
+                b.splice(at..at, (0..r.below(12)).map(|_| r.next() as u8));
+            }
+            // whole files run together: a second key, in this form or the other
+            _ => b.extend(if r.below(2) == 0 { &bins[r.below(3)][..] } else { real[r.below(3)] }),
+        }
+        let _ = (pgp::certificates(&b), pgp::expiries(&b), pgp::signers(&b));
+        let pins = pgp::primary_fingerprints(real[i]).unwrap();
+        let pins: Vec<&str> = pins.iter().map(String::as_str).collect();
+        if let Ok(p) = pgp::check_pinned(&b, &pins) {
+            taken += 1;
+            let written = pgp::primary_fingerprints(p.armored.as_bytes()).unwrap();
+            assert!(written == p.fingerprints && written.iter().all(|f| pins.contains(&f.as_str())), "seed {seed}");
+            assert!(pgp::transferable(p.armored.as_bytes()).is_ok(), "seed {seed}");
+        }
+    }
+    assert!(taken > 0, "some of them still hold the key alone");
+}
