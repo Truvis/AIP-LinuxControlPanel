@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fsys::Root;
+use crate::sys::fileperm::Privileges;
 use crate::util::{actor, compact_utc, iso_utc, now_epoch, run_owned, which};
 
 /// One action in a [`Plan`]. Each kind knows how to describe itself in the preview, how to
@@ -422,6 +423,13 @@ pub enum Undo {
         uid: u32,
         /// The group ID to put back.
         gid: u32,
+    },
+    /// Give a program back the setuid and setgid bits and capabilities a change of owner took.
+    Privileges {
+        /// The file's absolute path.
+        path: String,
+        /// What it had.
+        of: Privileges,
     },
     /// Write a kernel parameter's old value back.
     Sysctl {
@@ -1081,7 +1089,12 @@ impl Engine {
             }
             Step::Chown { path, uid, gid } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
+                let had = self.root.open_to_change(path).ok().and_then(|f| Privileges::of(&f));
                 self.root.chown(path, *uid, *gid).map_err(io)?;
+                // before the owner in the list, so after it in a rollback: chown would clear them again
+                if let Some(of) = had {
+                    undo.push(Undo::Privileges { path: path.clone(), of });
+                }
                 undo.push(Undo::Owner { path: path.clone(), uid: meta.uid, gid: meta.gid });
             }
             Step::Sysctl { key, value } => {
@@ -1266,6 +1279,7 @@ impl Engine {
                 self.root.write_atomic(path, &data, *mode, Some((*uid, *gid))).map_err(|e| format!("{path}: {e}"))
             }
             Undo::Mode { path, mode } => self.root.chmod(path, *mode).map_err(|e| format!("{path}: {e}")),
+            Undo::Privileges { path, of } => self.root.open_to_change(path).map_err(|e| e.to_string()).and_then(|f| of.give_back(&f)).map_err(|e| format!("{path}: {e}")),
             Undo::Owner { path, uid, gid } => self.root.chown(path, *uid, *gid).map_err(|e| format!("{path}: {e}")),
             Undo::Sysctl { key, value } => {
                 fs::write(self.root.p(&sysctl_path(key)), format!("{value}\n")).map_err(|e| format!("{key}: {e}"))
@@ -2425,6 +2439,41 @@ mod tests {
         root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
         assert!(e.apply(&plan).unwrap_err().contains("changed after the preview"));
         let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A new owner takes a program's setuid bit and its capabilities (chown(2)); the rollback gives them back
+    /// with the old owner, but only to the same program: whoever owned it meanwhile could have put
+    /// another in its place, which would then run as root.
+    #[test]
+    fn a_chown_rolled_back_gives_setuid_back_to_the_same_program_only() {
+        use std::os::unix::fs::MetadataExt;
+        if !crate::util::is_root() {
+            return;
+        }
+        for swapped in [false, true] {
+            let root = temp_root("suid");
+            root.write_atomic("/bin/tool", b"the program", 0o4755, Some((0, 0))).unwrap();
+            // a file system without them (or a container that may not set them) has none to lose
+            let cap = std::process::Command::new("setcap").arg("cap_net_raw=ep").arg(root.p("/bin/tool")).output().is_ok_and(|o| o.status.success());
+            let caps = || String::from_utf8_lossy(&std::process::Command::new("getcap").arg(root.p("/bin/tool")).output().map(|o| o.stdout).unwrap_or_default()).contains("cap_net_raw");
+            let e = Engine::new(root.clone(), false);
+            let rec = e.apply(&Plan::new("owner", "t").step(Step::Chown { path: "/bin/tool".into(), uid: 4242, gid: 4242 })).unwrap();
+            assert_eq!(root.stat("/bin/tool").unwrap().mode, 0o755, "the kernel took it");
+            if swapped {
+                fs::write(root.p("/bin/tool"), "another one").unwrap();
+            }
+            let r = e.rollback(&rec.id);
+            let m = fs::metadata(root.p("/bin/tool")).unwrap();
+            assert_eq!((m.uid(), m.gid()), (0, 0));
+            if swapped {
+                assert!(r.as_ref().unwrap_err().contains("isn't the program it was"), "{r:?}");
+                assert_eq!((m.mode() & 0o7777, caps()), (0o755, false));
+            } else {
+                r.unwrap();
+                assert_eq!((m.mode() & 0o7777, caps()), (0o4755, cap));
+            }
+            let _ = fs::remove_dir_all(&root.0);
+        }
     }
 
     /// Changes made within the same second list newest first, however their ids would sort.

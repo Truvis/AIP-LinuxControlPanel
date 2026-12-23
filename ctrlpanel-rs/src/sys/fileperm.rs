@@ -18,8 +18,75 @@
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
+use serde::{Deserialize, Serialize};
+
 use crate::engine::{Plan, Step};
 use crate::util::sanitize;
+
+/// What a change of owner takes from a program: its setuid and setgid bits (chown(2)) and its file
+/// capabilities (capabilities(7)), with the hash of the content they were given to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Privileges {
+    /// The permission bits, with the special ones.
+    pub mode: u32,
+    /// The security.capability attribute, as it is stored; empty for none.
+    pub caps: Vec<u8>,
+    /// The content.
+    pub sha256: String,
+}
+
+/// The attribute file capabilities are stored in.
+const CAPS: &std::ffi::CStr = c"security.capability";
+
+/// The hash of an open file's content, from its start.
+fn content(f: &std::fs::File) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::{Read, Seek};
+    let mut f = f;
+    f.rewind()?;
+    let (mut h, mut b) = (sha2::Sha256::new(), vec![0u8; 1 << 16]);
+    loop {
+        match f.read(&mut b)? {
+            0 => return Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect()),
+            n => h.update(&b[..n]),
+        }
+    }
+}
+
+impl Privileges {
+    /// Those of an open file; None when it has none (a directory keeps its bits).
+    pub fn of(f: &std::fs::File) -> Option<Privileges> {
+        use std::os::fd::AsRawFd;
+        let m = f.metadata().ok().filter(|m| m.is_file())?;
+        let mut caps = vec![0u8; 256];
+        // SAFETY: an open file, a NUL-terminated name, and a buffer as long as the length passed.
+        let n = unsafe { libc::fgetxattr(f.as_raw_fd(), CAPS.as_ptr(), caps.as_mut_ptr().cast(), caps.len()) };
+        caps.truncate(usize::try_from(n).unwrap_or(0));
+        let mode = m.mode() & 0o7777;
+        (mode & 0o6000 != 0 || !caps.is_empty()).then(|| content(f).ok()).flatten().map(|sha256| Privileges { mode, caps, sha256 })
+    }
+
+    /// Give them back to an open file, which has its owner back: only while it holds what it held. The
+    /// account it belonged to meanwhile could have put a program of its own there, and that one would run
+    /// as root. Set first and compared after: the kernel takes them away at a write, so nothing can change
+    /// between the comparison and the setting.
+    pub fn give_back(&self, f: &std::fs::File) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m: u32| f.set_permissions(std::fs::Permissions::from_mode(m)).map_err(|e| e.to_string());
+        mode(self.mode)?;
+        // SAFETY: an open file, a NUL-terminated name, and as many bytes as the length passed.
+        let set = self.caps.is_empty() || unsafe { libc::fsetxattr(f.as_raw_fd(), CAPS.as_ptr(), self.caps.as_ptr().cast(), self.caps.len(), 0) } == 0;
+        let failed = std::io::Error::last_os_error();
+        if content(f).ok().as_ref() != Some(&self.sha256) {
+            mode(self.mode & 0o1777)?;
+            // SAFETY: an open file and a NUL-terminated name.
+            unsafe { libc::fremovexattr(f.as_raw_fd(), CAPS.as_ptr()) };
+            return Err("it isn't the program it was: its setuid and setgid bits and capabilities stay off".into());
+        }
+        if set { Ok(()) } else { Err(format!("its capabilities: {failed}")) }
+    }
+}
 
 /// What a path is and who may do what with it.
 #[derive(Clone, Debug, Default)]
@@ -166,8 +233,8 @@ pub fn chown_plan(i: &Info, owner: &str, group: &str) -> Result<Plan, String> {
         return Err(format!("{} belongs to {}:{} already", i.path, i.owner, i.group));
     }
     let mut p = Plan::new(format!("Owner of {}: {}:{} -> {}:{}", i.path, i.owner, i.group, name_of("/etc/passwd", uid), name_of("/etc/group", gid)), "storage").step(Step::Chown { path: i.path.clone(), uid, gid });
-    if i.mode & 0o6000 != 0 && i.kind == "file" {
-        p.notes.push("the kernel clears setuid and setgid when the owner changes: set the mode again if they must stay".into());
+    if (i.mode & 0o6000 != 0 || i.caps.is_some()) && i.kind == "file" {
+        p.notes.push("the kernel clears setuid, setgid and file capabilities when the owner changes: set them again if they must stay (a rollback does, while the file's content is the same)".into());
     }
     if i.kind == "directory" {
         p.notes.push("only the directory itself changes, not what is in it".into());

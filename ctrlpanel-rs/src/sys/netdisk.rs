@@ -631,7 +631,8 @@ pub fn iscsi_login_plan(ctx: &Ctx, st: &State, p: &str, target: &str, boot: bool
     if st.iscsi.iter().any(|i| i.target == target && i.logged_in) {
         return Err(format!("{target} is logged in already"));
     }
-    let known = st.iscsi.iter().any(|i| i.target == target && i.portal == p);
+    let known = st.iscsi.iter().find(|i| i.target == target && i.portal == p);
+    let was = if known.is_some_and(|i| i.boot) { "automatic" } else { "manual" };
     let mut plan = Plan::new(format!("Log in to the iSCSI target {target} at {p}"), "netdisk");
     install_step(ctx, false, st.iscsiadm, &mut plan)?;
     let node = |op: &[&str]| -> Vec<String> {
@@ -639,11 +640,11 @@ pub fn iscsi_login_plan(ctx: &Ctx, st: &State, p: &str, target: &str, boot: bool
         v.extend(op.iter().map(|s| s.to_string()));
         v
     };
-    if !known {
+    if known.is_none() {
         plan.steps.push(Step::Run { argv: node(&["-o", "new"]), undo: Some(node(&["-o", "delete"])) });
     }
     let startup = if boot { "automatic" } else { "manual" };
-    plan.steps.push(Step::Run { argv: node(&["-o", "update", "-n", "node.startup", "-v", startup]), undo: Some(node(&["-o", "update", "-n", "node.startup", "-v", "manual"])) });
+    plan.steps.push(Step::Run { argv: node(&["-o", "update", "-n", "node.startup", "-v", startup]), undo: Some(node(&["-o", "update", "-n", "node.startup", "-v", was])) });
     plan.steps.push(Step::Run { argv: node(&["--login"]), undo: Some(node(&["--logout"])) });
     if boot {
         iscsi_boot_steps(ctx, &mut plan);
@@ -797,6 +798,23 @@ pub fn describe(st: &State) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Logging in to a known target that logged in at boot, without that this time: the rollback puts its
+    /// node.startup back to what it was.
+    #[test]
+    fn a_login_puts_node_startup_back() {
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-netdisk-startup-{}", std::process::id())));
+        let ctx = Ctx::fake(root, Family::Debian, &[]);
+        for was in [true, false] {
+            let st = State { iscsiadm: true, iscsi: vec![Iscsi { target: "iqn.2024-01.org.example:disk1".into(), portal: "192.0.2.10:3260".into(), boot: was, ..Default::default() }], ..Default::default() };
+            for boot in [true, false] {
+                let p = iscsi_login_plan(&ctx, &st, "192.0.2.10", "iqn.2024-01.org.example:disk1", boot).unwrap();
+                let Step::Run { argv, undo: Some(u) } = &p.steps[0] else { panic!("{:?}", p.steps) };
+                let word = |b: bool| if b { "automatic" } else { "manual" };
+                assert_eq!((argv.last().unwrap().as_str(), u.last().unwrap().as_str()), (word(boot), word(was)));
+            }
+        }
+    }
     use crate::fsys::Root;
 
     /// The boot drop-in retries only where systemd can restart a oneshot unit (244 and later): before,

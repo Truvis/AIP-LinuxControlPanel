@@ -271,7 +271,7 @@ impl Root {
     /// make root change the link's target instead: /etc/shadow, say (CWE-59). A hard link would do
     /// the same where the kernel lets users link files they don't own (fs.protected_hardlinks=0):
     /// a file with other names, in the directory of an account that doesn't own it, is refused.
-    fn open_to_change(&self, abs: &str) -> io::Result<File> {
+    pub(crate) fn open_to_change(&self, abs: &str) -> io::Result<File> {
         let at = self.at(abs, false)?;
         let f = openat(&at.dir, &at.name, LOOK, 0)?;
         let (m, dir) = (f.metadata()?, at.dir.metadata()?.uid());

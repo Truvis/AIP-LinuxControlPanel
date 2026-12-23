@@ -999,6 +999,9 @@ fn cred_in_use(fstab: &str, file: &str, target: &str) -> bool {
 /// user name, host and file come as arguments, never inside the script.
 const ASK_PASSWORD: &str = "umask 077; printf 'Password for %s on %s: ' \"$1\" \"$2\"; stty -echo 2>/dev/null; IFS= read -r p; stty echo 2>/dev/null; echo; printf 'username=%s\\npassword=%s\\n' \"$1\" \"$p\" > \"$3\" && echo \"saved in $3 (root only); mounting $4\" && mount \"$4\" && echo mounted";
 
+/// Unmounts $1 if anything is mounted there: the share, then the automount under it.
+const UNMOUNT: &str = "for n in 1 2; do findmnt -n --mountpoint \"$1\" >/dev/null || exit 0; umount -- \"$1\" || exit 1; done";
+
 /// Mount another machine's share at `target`: `kind` nfs (host:/path) or smb (//host/share), for
 /// SMB as `user` (empty or "guest": no password), files owned locally by `owner` (SMB, optional).
 pub fn mount_plan(ctx: &Ctx, st: &State, kind: &str, source: &str, target: &str, user: &str, owner: &str) -> Result<Plan, String> {
@@ -1067,6 +1070,8 @@ pub fn mount_plan(ctx: &Ctx, st: &State, kind: &str, source: &str, target: &str,
                 // the file exists, root only, before the password is typed into it
                 plan.steps.push(Step::Write { path: cred.clone(), content: format!("username={user}\n"), mode: 0o600 });
                 plan.then_run = vec!["sh".into(), "-c".into(), ASK_PASSWORD.into(), "sh".into(), user.into(), host.into(), cred.clone(), target.into()];
+                // that mounts it once the change is recorded: a rollback unmounts it first
+                plan.steps.push(Step::run_undo(&["true"], &["sh", "-c", UNMOUNT, "sh", target]));
                 plan.notes.push(format!("the password is asked for in this terminal next and saved in {cred} (mode 0600, root only), not in /etc/fstab; then it is mounted"));
             }
             if owner.is_empty() {
@@ -1084,7 +1089,17 @@ pub fn unmount_plan(ctx: &Ctx, st: &State, target: &str) -> Result<Plan, String>
     let target = target.trim().trim_end_matches('/');
     let Some(m) = st.mounts.iter().find(|m| m.target == target) else { return Err(format!("nothing is mounted at {} from another machine", crate::util::sanitize(target))) };
     if !m.fstab {
-        return Ok(Plan::new(format!("Unmount {target}"), "shares").step(Step::run_undo(&["umount", target], &["mount", "-t", if m.kind == "smb" { "cifs" } else { "nfs" }, &m.source, target])).note("it isn't in /etc/fstab, so it won't come back at boot"));
+        // mounted again with the options it has (/proc/mounts), read-only and sec= among them, less the
+        // addresses, which mount(8) looks up itself
+        let options = m.options.split(',').filter(|o| !["addr=", "clientaddr=", "mountaddr="].iter().any(|k| o.starts_with(k))).collect::<Vec<_>>().join(",");
+        let has = |k: &str| m.options.split(',').any(|o| o.starts_with(k));
+        // the kernel keeps an SMB password to itself
+        let known = m.kind != "smb" || has("sec=none") || !has("username=");
+        let undo = known.then(|| owned(&["mount", "-t", if m.kind == "smb" { "cifs" } else { "nfs" }, "-o", &options, &m.source, target]));
+        return Ok(Plan::new(format!("Unmount {target}"), "shares")
+            .step(Step::Run { argv: owned(&["umount", target]), undo })
+            .note("it isn't in /etc/fstab, so it won't come back at boot")
+            .note(if known { "" } else { "a rollback can't mount it again: its password isn't known here" }));
     }
     let text = ctx.file("/etc/fstab").unwrap_or_default();
     let entries = crate::sys::manage::fstab(&text, &Default::default());
@@ -1396,6 +1411,29 @@ mod tests {
             let p = nfs_remove_plan(&ctx, &s, path, None).unwrap_or_else(|e| panic!("{path}: {e}"));
             assert!(matches!(&p.steps[..], [Step::Write { content, .. }] if content.contains("/srv/b ") && content.contains("10.0.0.5") == (path != "/")), "{path}: {:?}", p.steps);
         }
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+
+    /// Rolling back an unmount mounts the share as it was: read-only stays read-only and Kerberos stays; one
+    /// whose password isn't known can't be mounted again, which is said instead of tried. And rolling
+    /// back a mount whose password was typed unmounts it.
+    #[test]
+    fn unmounting_and_mounting_are_undone_as_they_were() {
+        let mount = |kind: &str, options: &str| State { mounts: vec![Mount { kind: kind.into(), source: "srv:/x".into(), target: "/mnt/x".into(), options: options.into(), mounted: true, ..Default::default() }], ..Default::default() };
+        let r = root(&[("/etc/fstab", ""), ("/etc/passwd", "alice:x:1000:1000::/home/alice:/bin/sh\n")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+        let undo = |s: &State| {
+            let p = unmount_plan(&ctx, s, "/mnt/x").unwrap();
+            let Step::Run { undo, .. } = &p.steps[0] else { panic!() };
+            (undo.as_ref().map(|u| u.join(" ")), p.notes.join("\n"))
+        };
+        assert_eq!(undo(&mount("nfs", "ro,relatime,vers=4.2,soft,sec=krb5p,clientaddr=10.0.0.1,local_lock=none,addr=10.0.0.5")).0.as_deref(), Some("mount -t nfs -o ro,relatime,vers=4.2,soft,sec=krb5p,local_lock=none srv:/x /mnt/x"));
+        assert_eq!(undo(&mount("smb", "ro,vers=3.1.1,sec=none,uid=0,addr=10.0.0.5")).0.as_deref(), Some("mount -t cifs -o ro,vers=3.1.1,sec=none,uid=0 srv:/x /mnt/x"));
+        let (none, notes) = undo(&mount("smb", "rw,vers=3.1.1,username=alice,uid=0"));
+        assert!(none.is_none() && notes.contains("password"), "{none:?} {notes}");
+        let p = mount_plan(&ctx, &State::default(), "smb", "//nas/team", "/mnt/team", "alice", "").unwrap();
+        let written = p.steps.iter().rposition(|s| matches!(s, Step::Write { .. })).unwrap();
+        assert!(p.steps[written..].iter().any(|s| matches!(s, Step::Run { undo: Some(u), .. } if u.join(" ").contains("umount") && u.last().unwrap() == "/mnt/team")), "{:?}", p.steps);
         let _ = std::fs::remove_dir_all(&r.0);
     }
 

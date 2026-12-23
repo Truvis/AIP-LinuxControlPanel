@@ -4791,6 +4791,7 @@ pub fn undo_lines(rec: &Record) -> Vec<String> {
             Undo::Lines { path, .. } => format!("restore {path} from the backup, if nothing changed in it since"),
             Undo::Mode { path, mode } => format!("chmod {mode:04o} {path}"),
             Undo::Owner { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
+            Undo::Privileges { path, of } => format!("chmod {:04o} {path}{}, while its content is the same", of.mode, if of.caps.is_empty() { "" } else { " and its capabilities" }),
             Undo::Sysctl { key, value } => format!("sysctl -w {key}={value}"),
             Undo::Run { argv } => format!("$ {}", crate::engine::shell_quote(argv)),
             Undo::Rmdir { path } => format!("rmdir {path} (if empty)"),
