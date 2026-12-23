@@ -940,7 +940,7 @@ pub fn su_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     let text = ctx.file(PAM_SU).ok_or("su has no PAM file here")?;
     let mut plan = Plan::default();
     if group_members(ctx, SU_GROUP).is_none() {
-        plan.steps.push(Step::Snapshot { path: "/etc/group".into() });
+        plan.steps.push(Step::SnapshotExact { path: "/etc/group".into() });
         plan.steps.push(Step::run_undo(&["groupadd", SU_GROUP], &["groupdel", SU_GROUP]));
     }
     let rule = format!("auth       required   pam_wheel.so use_uid group={SU_GROUP}");
