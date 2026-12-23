@@ -215,7 +215,7 @@ pub fn text(path: impl AsRef<Path>) -> io::Result<String> {
 /// The most read of one process's command line.
 pub const ARGS_MAX: usize = 32 << 10;
 /// The most read of one process's environment, which is only read for the process looked at.
-const ENV_MAX: usize = 1 << 20;
+pub const ENV_MAX: usize = 1 << 20;
 
 /// A process's file of NUL-separated strings (cmdline, environ), `max` bytes of it at most, and
 /// whether there was more. How long it is is the process's choice: megabytes of ordinary

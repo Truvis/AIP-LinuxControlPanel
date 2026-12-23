@@ -573,7 +573,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     s.push('\n');
 
     s.push_str("## Memory map\n\n");
-    match std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+    match proc::text(format!("/proc/{pid}/maps")) {
         Ok(t) => {
             let (files, n) = maps(&t);
             let deleted: Vec<&String> = files.keys().filter(|f| f.ends_with(" (deleted)") || f.starts_with("/memfd:")).collect();
@@ -598,8 +598,11 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
 
     // ---- environment
     s.push_str("## Environment\n\nThe environment it was started with (/proc/PID/environ does not show later changes, proc_pid_environ(5)). Values are kept only for variables that say how it was started or change what it loads; every other value is left out, since environments carry passwords and tokens.\n\n");
-    match std::fs::read(format!("/proc/{pid}/environ")) {
-        Ok(raw) => {
+    match proc::strings(format!("/proc/{pid}/environ"), proc::ENV_MAX) {
+        Ok((raw, cut)) => {
+            if cut {
+                let _ = writeln!(s, "Only its first {} are read: there is more.\n", fmt_bytes(proc::ENV_MAX as u64));
+            }
             let (env, overwritten) = environment(&raw);
             if overwritten > 0 {
                 let _ = writeln!(
@@ -631,7 +634,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     s.push_str("## Raw /proc files\n\n");
     for f in ["status", "stat", "limits", "io", "wchan", "cgroup", "mountinfo"] {
         let _ = writeln!(s, "### /proc/{pid}/{f}\n\n```");
-        match std::fs::read_to_string(format!("/proc/{pid}/{f}")) {
+        match proc::text(format!("/proc/{pid}/{f}")) {
             Ok(t) => {
                 for l in t.lines().take(400) {
                     let _ = writeln!(s, "{}", code(l));
