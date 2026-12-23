@@ -57,7 +57,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Debian 12 nocloud and Fedora 44 Cloud in QEMU (kernels 6.1.0-58 and 6.19.10, `qemu_vm.py`); Arch (booted Docker container, the deep scan's pacman part) | `e2e-rootscan.sh` with `rk/pktfilter.py` (inert reproductions, no malware: a bind mount over /proc/PID, refused by Fedora's SELinux policy; packet filters with BPFDoor's three constants and one other; a kprobe on vfs_read, a review not an alert; a file at Symbiote's path; an immutable startup file; a changed `who`; an unowned PAM module; the rk-* checks (16 since the second set of views); the deep scan with no alert on the clean system), `rootscan_ui.py` (the tab, a planted finding, `c`, `S` to the end) | Debian 22, 7; Fedora 20 (the bind mount refused by SELinux), 7; Arch: the changed `who` an alert, the unowned PAM module a review, clean after restoring |
 | Debian 12 nocloud and Fedora 44 Cloud in QEMU (kernels 6.1.0-58 and 6.19.10); 13 plain containers (Ubuntu 22.04, 24.04, 26.04, Debian 11, 13, AlmaLinux 8, 9, 10, CentOS 7, Stream 10, Fedora 44, Arch, Amazon Linux 2023) for the loader and process checks | `e2e-rootkit-views.sh` with `rk/bpfprogs.py` (inert, no malware: a line forged in /dev/kmsg isn't taken for the kernel's; `dmesg -C` seen while /dev/kmsg still holds the records; three unattached eBPF programs, bpf_probe_write_user an alert, bpf_send_signal a review, bpf_ktime_get_ns no helper named; a kprobe event on getdents64; a file bind-mounted over ps (ls where procps is missing) in the host namespace, over ss and a tmpfs over /proc/1 in a private one; a blank record between two real ones in wtmp; perl renaming itself `/sbin/udevd -d`, `exec -a` naming a missing program, the loader run directly, a program in `/usr/local/lib/...`; each gone once removed; the 16 rk-* checks). On kernels to 6.13 the bpf_probe_write_user warning cp_write causes stays in the log for the boot, so `rk-ebpf` fails afterwards, as it should; run `e2e-rootscan.sh` in a fresh boot | 27 and 27 (Fedora has no perl: BPFDoor's name not reproduced there); `e2e-rootscan.sh` 22 on Debian, 20 on Fedora; the containers: one loader each, containing /etc/ld.so.preload, no loader, login, mount or process hit |
 | Debian 12 nocloud and Fedora 44 Cloud in QEMU; containers (Ubuntu 22.04, 24.04, Debian 13, AlmaLinux 9, 10, CentOS Stream 10, Fedora 44, Arch, Amazon Linux 2023) for the audit's eight new checks | `e2e-rootkit-footholds.sh` with `rk/iouring.py` (inert: a socket in a private network namespace, compared and not hidden; an io_uring instance held by python3, listed, and by an unpackaged hard link of it with PYTHONHOME=/usr, a review; a copy of a packaged libnss module under another name, a review, then named on nsswitch.conf's passwd line, an alert; a polkit rule granting one made-up action to anyone; a D-Bus service starting /dev/shm/cptest; a NetworkManager dispatcher script; init= in /etc/default/grub (update-grub not run), an unpackaged grub.d script and initramfs-tools hook or dracut module; a copy of true in /usr/bin, one backdated with touch -d, one set-user-ID; each gone when removed; the 24 rk-* checks). Run in the order rootscan, footholds, views in one boot (views leaves cp_write's warning on kernels to 6.13) | Debian 22, 24, 27 (clean: one review, the cloud image's /etc/grub.d/enable_cloud); Fedora 20, 24, 27 (clean: no review from the new checks: 821 programs and 288 boot files all packaged, six SELinux netfilter hooks built in); the containers: no failure, the Debian and Ubuntu images' build stubs (policy-rc.d, man, initctl) reviews |
-| Fedora 44 Cloud in QEMU (SELinux enforcing, kernel 6.19.10; TCG, `qemu_vm.py` with a cloud-init seed); Debian 12 nocloud in QEMU (AppArmor 3.0.8, kernel 6.1.0-58) | `e2e-selinux.sh` (file-context rules added, changed and removed with the files relabelled, each rolled back in order; a directory-only rule; permissive domains; disabling a policy module; installing a CIL module, removing it and the rollback that installs the saved copy; port labels; an LSM order without selinux refused), `e2e-apparmor.sh` (disable and enable a packaged profile, the rollback restoring complain mode; a new complain-mode profile confining a program; a broken edit undone by apparmor_parser -Q, a good one loaded; local/ overrides; lsm= without tomoyo across a reboot, then removed across another), `mac_ui.py` (every page in the panel, the Overview first) | Fedora 52, 17; Debian 41 + 6 + 2 after the reboots, 11 |
+| Fedora 44 Cloud in QEMU (SELinux enforcing, kernel 6.19.10; TCG, `qemu_vm.py` with a cloud-init seed); Debian 12 nocloud in QEMU (AppArmor 3.0.8, kernel 6.1.0-58) | `e2e-selinux.sh` (file-context rules added, changed and removed with the files relabelled, each rolled back in order; a directory-only rule; permissive domains; disabling a policy module; installing a CIL module, removing it and the rollback that installs the saved copy; port labels; an LSM order without selinux refused; sshd's lockout guard timer putting sshd_config back with the label it had (sshd_key_t, not the etc_t a new file there would get), its mode, nothing left beside it, sshd running and no denials), `e2e-apparmor.sh` (disable and enable a packaged profile, the rollback restoring complain mode; a new complain-mode profile confining a program; a broken edit undone by apparmor_parser -Q, a good one loaded; local/ overrides; lsm= without tomoyo across a reboot, then removed across another), `mac_ui.py` (every page in the panel, the Overview first) | Fedora 61, 18; Debian 41 + 6 + 2 after the reboots, 12 |
 | Fedora 44 Cloud in QEMU (SELinux enforcing, samba and sshd); Debian 12 nocloud in QEMU (AppArmor 3.0.8, no apparmor-utils) | `e2e-mac-overview.sh` (`mac summary`, what Access control's Overview shows: SELinux denials from an unlabelled Samba share and sshd on an unlabelled port, grouped, with audit2why's booleans and the narrower label first; the port labelled, sshd binding it, rolled back. AppArmor: a profile's refusal, a program running without its profile, complain mode installing apparmor-utils first where aa-complain is missing, logged-only accesses apart from refusals, rolled back) | 11 on Fedora 44, 9 on Debian 12 (twice: with and without apparmor-utils) |
 | Fedora 41 + firewalld 2.2.3; Ubuntu 22.04 + ufw 0.36.1; Debian 12 + nftables 1.0.6 (Debian's ruleset); Debian 12 + iptables 1.8.9 with FORWARD policy DROP (booted Docker containers) | `e2e-nat.sh TOOL` (port forwarding and masquerading, checked by connecting: a client and a web server in network namespaces either side of the container; a forward to a port here, a change not kept rolled back, a forward to the server, its way back cut and masquerading restoring it, everything still there after the tool reloads (ufw: one jump to each chain after two reloads), all taken away with ufw's route rule and iptables' FORWARD accept, IPv4 forwarding off and on), `nat_ui.py` (Network › Forwarding with firewalld: n with a same-port forward refused, x, f, i) | 24; 26; 24; 25; 10 |
 | Fedora 41 + NetworkManager 1.50; Ubuntu 22.04 + NetworkManager 1.36, netplan.io 0.107, systemd-networkd 249; Debian 12 + ifupdown 0.8.41; Debian 12 + ifupdown2 3.0.0 (booted Docker containers) | `e2e-routes.sh` (static routes through each tool: two set and kept, in the tool's own configuration and the kernel's table; a change not kept rolled back with the routes still there; replaced, the old ones gone from the kernel too, which on ifupdown2 ifreload alone doesn't do; an IPv4 change leaving them; a route in another table left alone, a change of routes refused; IPv6 routes from dry runs on a kernel without IPv6), `routes_ui.py` (Network › Interfaces' form on a systemd-networkd interface: the route shown, an MTU change leaving it, typed routes replacing it in the file and the kernel, host bits refused, the details); `e2e-net6.sh` again, after the change | 13; 39; 14; 14; 8 (`e2e-net6.sh`: 14, 41, 16, 16) |
@@ -154,6 +154,121 @@ on each tool's own systems when written (the five network tools' `e2e-net.sh`, `
 `e2e-routes.sh`, `e2e-bridges.sh`, `e2e-nat.sh`), and those that need a second machine or real
 servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its directory, the apps labs,
 `e2e-repos.sh`'s third-party mirrors).
+
+### Results (2026-12-23)
+
+`sweep.py` on main as of #137, every suite: both popup audits (as root and as nobody) and the
+latency check included. 460 suites and 57,583 checks, none failed once the fixes below were in.
+The command-line matrix counts as two suites. Debian, Ubuntu and Fedora 41 ran first on main
+before #137. On #137's build they then ran `e2e-apps.sh`, `e2e-manage.sh`, `e2e-startup.sh` and
+`popup_audit_user.py` again, and the other nine ran `e2e-startup.sh` and `popup_audit_user.py`
+again.
+
+| Distribution | systemd | Suites | Checks passed | Skipped |
+|---|---|---|---|---|
+| Debian 12 | systemd 252 | 30 | 3,846 |  |
+| Debian 13 | systemd 257 | 30 | 3,860 |  |
+| Ubuntu 22.04 | systemd 249 | 30 | 3,875 |  |
+| Ubuntu 24.04 | systemd 255 | 30 | 3,872 |  |
+| Ubuntu 26.04 | systemd 259 | 30 | 3,875 |  |
+| Fedora 41 | systemd 256 | 32 | 3,868 |  |
+| Fedora 44 | systemd 259 | 32 | 3,899 |  |
+| AlmaLinux 8 | systemd 239 | 31 | 3,829 | e2e-backups.sh (restic isn't packaged here) |
+| AlmaLinux 9 | systemd 252 | 31 | 3,829 | e2e-backups.sh (restic isn't packaged here) |
+| AlmaLinux 10 | systemd 257 | 31 | 3,843 | e2e-backups.sh (restic isn't packaged here) |
+| Rocky 8 | systemd 239 | 31 | 3,822 | e2e-backups.sh (restic isn't packaged here) |
+| CentOS Stream 9 | systemd 252 | 31 | 3,805 | e2e-backups.sh (restic isn't packaged here) |
+| CentOS Stream 10 | systemd 257 | 31 | 3,804 | e2e-backups.sh (restic isn't packaged here) |
+| Amazon Linux 2023 | systemd 252 | 31 | 3,752 | e2e-backups.sh (restic isn't packaged here) |
+| Arch | systemd 262 | 29 | 3,804 | e2e-autofs.sh (autofs is only in the AUR) |
+
+Fixed on the way:
+- **A keep timer put a file back in place, not whole (#137).** `e2e-apps.sh` on Fedora 44 passed
+  29 of 30: its check read sshd_config just as the lockout guard's timer put it back.
+  `cp -p ORIG FILE` truncates the file and writes it again, so a reader (sshd starting, the
+  check) could find it empty or half written, and a crash between the two left it that way. The
+  restore now copies to a temporary file beside the original, with its mode, owner, timestamps
+  and SELinux label (`chcon --reference`). It syncs the copy and renames it over the original, so
+  a reader sees the old file or the new one. In a race test of 1,500 restores with a reader
+  looping, the old restore gave 77,689 torn or missing reads out of 1,105,926; the new one gave 0
+  out of 2,241,414. `e2e-apps.sh` and `e2e-net.sh` now check that the file comes back whole, with
+  its mode and nothing left beside it. `e2e-selinux.sh` checks that it keeps its label (below).
+- **The speed test's loaded latency missed deep queues (#138).** `e2e-netdiag.sh` passed 42 of
+  44. On the lab's 50 Mb/s link with a 400 ms queue, the speed test reported 13 ms of loaded
+  latency while the router's queue held about 240 ms. Three causes:
+  - A batch of four probes counted only if it fit whole in a round's steady part, and the
+    fallback took every probe.
+  - A round's tail ran on after its first transfer finished, while the others waited out a loss
+    and the queue drained.
+  - Back-to-back probes come back many times a second from an empty queue and few from a full
+    one.
+  
+  A probe now counts on its own: from 0.75 s into a round, until the round's first transfer
+  finishes, and while the interface moves at least half its best rate. The median is weighted by
+  the time each probe stands for, up to 250 ms. In 13 lab runs the 400 ms queue read 209 to
+  283 ms and the 5 ms queue 13.2 to 22.5 ms. `e2e-netdiag.sh` passed 44 of 44, three times.
+- **cron jobs on Arch write to a /tmp of their own.** `e2e-startup.sh` on Arch passed 73 of 76:
+  cron never seemed to run alice's jobs, although the journal showed them run each minute.
+  cronie 1.8.0's unit, which Arch ships, runs crond with `PrivateTmp=yes`; 1.7.2's had none of
+  that hardening ([1.8.0](https://github.com/cronie-crond/cronie/blob/cronie-1.8.0/contrib/cronie.systemd)).
+  The jobs' marker files therefore went to crond's private /tmp. The markers now go in alice's
+  home (the unit has `ProtectHome=no`). With that, Arch passed 76 of 76, and the cron section
+  passes on all 15. The panel's own cron handling was right all along: the turn-off, the
+  rewrite (cron reloaded it each time) and the rollback.
+
+The rest:
+- **Unit tests:** 668 passed, 3 ignored. The fuzzer at 200 times its scale passed 5 of 5 in 45
+  minutes with no panic: 800,000 parser texts, 400,000 container JSON documents, 24,000 random
+  file trees, 80,000 packets, 60,000 capture files, 60,000 MaxMind DB files and 60,000 RDAP
+  answers.
+- **Network labs** (privileged Debian 12 containers):
+  - `e2e-netmon.sh` 32 of 32;
+  - `e2e-netegress.sh` 43 of 43, `egress_ui.py` 21 of 21;
+  - `e2e-netcap.sh` 55 of 55, `capture_ui.py` 23 of 23;
+  - `e2e-netdiag.sh` 44 of 44 on #138's build, three times.
+- **`e2e-netdiag-cli.sh`** on all 15 sweep distributions, #138's build: 99 of 99 each, as root
+  and as nobody.
+- **`geo_ui.py`:** 32 of 32.
+- **`whois-live.sh`:** 49 of 50, twice. registro.br answered 403 once to the panel and once to
+  the script's own reference fetch. Plain curl to the same URL got 403 on 4 of 12 requests, with
+  curl's User-Agent and a browser's alike, so the registry was throttling this address; the
+  client wasn't at fault.
+- **`e2e-net.sh`** in booted Ubuntu 24.04 Docker containers, on main before #137 and on #137's
+  build:
+  - netplan with NetworkManager: 48 of 48;
+  - ifupdown: 14 of 14, once Docker's default route was removed. ifupdown's
+    `ip route add default` fails with "File exists" where a default route is set already;
+    the systemd-nspawn `--private-network` lab above has none.
+
+VM groups (`sweep_vm.py`) on #138's build, which is main as of #138: every group, with Debian 12
+and Fedora 44 run side by side. Each guest was prepared afresh from its cloud image, and each
+group ran in a fresh overlay. A cell lists the checks passed per step, as in the 2026-12-14 table;
+the kernel group's tuning steps are new since then. 2,052 checks, none failed in the end.
+
+| Guest | kernel | btrfs | controls | disks | raid | MAC | smart | temps | netdisk | shares |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Debian 12 (6.1, systemd 252, AppArmor) | modules 44, 5, 9; troubleshoot 19, 6; tuning 16, 2; rootscan 22, 7; checks 22; rootkit views 27, footholds 24 | 35, 17 | 31, 47, 131 | 130, 18 | 47, 14 | 41, 6, 2, 12, 9 | 57, 11 | 23, 13 | 42, 7, 20 | 52, 11, 26, 9 |
+| Fedora 44 (6.19, systemd 259, SELinux enforcing) | modules 42, 5, 9; troubleshoot 19, 6; tuning 16, 2; rootscan 20, 7; checks 20; rootkit views 27, footholds 24 | 41, 17 | 46 with `--stig`, 47, 126 | 130, 18 | 44, 14 | 61, 18, 8 | 57, 11 | 23, 13 | 42, 7, 20 | 52, 11, 26, 9 |
+
+- **A keep timer keeps the file's SELinux label.** `e2e-selinux.sh` has a new section for #137:
+  - sshd_config is labelled sshd_key_t, which a new file in /etc/ssh would not get (etc_t);
+  - `apps edit sshd` changes it, and the session is killed while the lockout guard waits;
+  - the guard's timer is then fired.
+
+  The first run passed 60 of 61: "the timer put the file back" failed, and the test was at
+  fault. systemd-run makes a `Type=simple` service
+  ([systemd-run(1)](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)),
+  so `systemctl start` returned as soon as the timer's shell started, and the check compared the
+  file before the restore had run. The section now waits for the service to finish, as
+  `e2e-net.sh` waits for its file. Rerun in a fresh guest, it passed 61 of 61:
+  - the file came back whole, still sshd_key_t, with its mode;
+  - nothing was left beside it;
+  - `sshd -t` and the service were fine;
+  - there were no AVC denials.
+- Fedora's MAC suite counts 61 against 52 before: the nine checks of that section.
+- Fedora's controls panel test counts 47, as Debian's does. fail2ban installs there now (see the
+  #117 rerun under 2026-12-14), and `controls_ui.py` walks fail2ban's pages only where it is
+  installed.
 
 ### Results (2026-12-19)
 
