@@ -1,0 +1,61 @@
+-P INPUT DROP -c 0 0
+-N ufw6-after-input
+-N ufw6-after-logging-input
+-N ufw6-before-input
+-N ufw6-before-logging-input
+-N ufw6-logging-allow
+-N ufw6-logging-deny
+-N ufw6-reject-input
+-N ufw6-skip-to-policy-input
+-N ufw6-track-input
+-N ufw6-user-input
+-N ufw6-user-limit
+-N ufw6-user-limit-accept
+-N ufw6-user-logging-input
+-A INPUT -c 0 0 -j ufw6-before-logging-input
+-A INPUT -c 0 0 -j ufw6-before-input
+-A INPUT -c 0 0 -j ufw6-after-input
+-A INPUT -c 0 0 -j ufw6-after-logging-input
+-A INPUT -c 0 0 -j ufw6-reject-input
+-A INPUT -c 0 0 -j ufw6-track-input
+-A ufw6-after-input -p udp -m udp --dport 137 -c 0 0 -j ufw6-skip-to-policy-input
+-A ufw6-after-input -p udp -m udp --dport 138 -c 0 0 -j ufw6-skip-to-policy-input
+-A ufw6-after-input -p tcp -m tcp --dport 139 -c 0 0 -j ufw6-skip-to-policy-input
+-A ufw6-after-input -p tcp -m tcp --dport 445 -c 0 0 -j ufw6-skip-to-policy-input
+-A ufw6-after-input -p udp -m udp --dport 546 -c 0 0 -j ufw6-skip-to-policy-input
+-A ufw6-after-input -p udp -m udp --dport 547 -c 0 0 -j ufw6-skip-to-policy-input
+-A ufw6-before-input -i lo -c 0 0 -j ACCEPT
+-A ufw6-before-input -m rt --rt-type 0 -c 0 0 -j DROP
+-A ufw6-before-input -m conntrack --ctstate RELATED,ESTABLISHED -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 129 -c 0 0 -j ACCEPT
+-A ufw6-before-input -m conntrack --ctstate INVALID -c 0 0 -j ufw6-logging-deny
+-A ufw6-before-input -m conntrack --ctstate INVALID -c 0 0 -j DROP
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 1 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 2 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 3 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 4 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 128 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 133 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 134 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 135 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 136 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 141 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 142 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -p ipv6-icmp -m icmp6 --icmpv6-type 130 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -p ipv6-icmp -m icmp6 --icmpv6-type 131 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -p ipv6-icmp -m icmp6 --icmpv6-type 132 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -p ipv6-icmp -m icmp6 --icmpv6-type 143 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 148 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 149 -m hl --hl-eq 255 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -p ipv6-icmp -m icmp6 --icmpv6-type 151 -m hl --hl-eq 1 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -p ipv6-icmp -m icmp6 --icmpv6-type 152 -m hl --hl-eq 1 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -p ipv6-icmp -m icmp6 --icmpv6-type 153 -m hl --hl-eq 1 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 144 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 145 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 146 -c 0 0 -j ACCEPT
+-A ufw6-before-input -p ipv6-icmp -m icmp6 --icmpv6-type 147 -c 0 0 -j ACCEPT
+-A ufw6-before-input -s fe80::/10 -d fe80::/10 -p udp -m udp --sport 547 --dport 546 -c 0 0 -j ACCEPT
+-A ufw6-before-input -d ff02::fb/128 -p udp -m udp --dport 5353 -c 0 0 -j ACCEPT
+-A ufw6-before-input -d ff02::f/128 -p udp -m udp --dport 1900 -c 0 0 -j ACCEPT
+-A ufw6-before-input -c 0 0 -j ufw6-user-input
+-A ufw6-skip-to-policy-input -c 0 0 -j DROP

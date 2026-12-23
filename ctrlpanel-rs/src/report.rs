@@ -14,6 +14,7 @@
 use std::fmt::Write as _;
 
 pub mod process;
+mod reach;
 
 use crate::distro::{Distro, Family};
 use crate::security::{self, catalog, Ctx, Status};
@@ -79,6 +80,11 @@ pub struct Fw {
     pub summary: String,
     /// What needs attention (two managers, rules lost at reboot, Docker bypassing ufw...).
     pub warnings: Vec<String>,
+    /// Rules the tool lists that this couldn't make sense of: a port none of the others allow may be
+    /// open by one of these.
+    pub unread: Vec<String>,
+    /// The rules the kernel has loaded, to check what the tool's list says against.
+    pub loaded: reach::Loaded,
 }
 
 /// One incoming rule.
@@ -86,14 +92,18 @@ pub struct Fw {
 pub struct FwRule {
     /// As the tool names it (22/tcp, 80,443/tcp, OpenSSH, ssh).
     pub what: String,
-    /// The ports it covers; empty when they couldn't be worked out (an application profile).
+    /// The ports it covers.
     pub ports: Vec<(u16, u16)>,
+    /// It covers every port.
+    pub any_port: bool,
     /// tcp, udp, or "" for both.
     pub proto: String,
     /// Allows (true) or denies, rejects or limits (limit counts as allow).
     pub allow: bool,
     /// Where from (Anywhere, an address, a network).
     pub from: String,
+    /// What else limits it, in words: "on eth0", "to 10.0.0.5", "in zone internal (eth1)".
+    pub partly: String,
 }
 
 /// "22", "80,443", "6000:6007" into port ranges.
@@ -106,11 +116,21 @@ fn port_ranges(s: &str) -> Vec<(u16, u16)> {
         .collect()
 }
 
+/// The words in ufw's Action column for incoming traffic: (what it prints, whether it lets in).
+/// LIMIT lets in, up to six connections in 30 seconds from one address (ufw(8)).
+const UFW_IN: [(&str, bool); 4] = [(" ALLOW IN ", true), (" LIMIT IN ", true), (" DENY IN ", false), (" REJECT IN ", false)];
+
+/// The same for traffic that leaves or passes through: none of it is about ports here.
+const UFW_ELSEWHERE: [&str; 8] = [" ALLOW OUT ", " LIMIT OUT ", " DENY OUT ", " REJECT OUT ", " ALLOW FWD ", " LIMIT FWD ", " DENY FWD ", " REJECT FWD "];
+
 /// `ufw status verbose`: the status line, the default policy, and the rules table (To, Action,
-/// From, split at runs of two or more spaces; the v6 duplicates are left out).
+/// From). The action is looked for by its words: a long To takes up the space between the columns.
+/// The IPv6 twin of a rule is left out, a rule for IPv6 alone isn't, and a line this can't read is
+/// kept in `unread`.
 pub fn parse_ufw(out: &str) -> Fw {
     let mut fw = Fw { tool: "ufw".into(), ..Fw::default() };
     let mut in_table = false;
+    let mut v6 = Vec::new();
     for l in out.lines() {
         let t = l.trim();
         if let Some(st) = t.strip_prefix("Status:") {
@@ -119,30 +139,80 @@ pub fn parse_ufw(out: &str) -> Fw {
             fw.default_in = d.split(',').find(|p| p.contains("(incoming)")).map(|p| p.replace("(incoming)", "").trim().to_string()).unwrap_or_default();
         } else if t.starts_with("--") {
             in_table = true;
-        } else if in_table && !t.is_empty() && !t.contains("(v6)") {
-            let cols: Vec<&str> = t.split("  ").map(str::trim).filter(|c| !c.is_empty()).collect();
-            if cols.len() < 3 || cols[1].contains("OUT") {
+        } else if in_table && !t.is_empty() {
+            let padded = format!("{t} ");
+            let first = |words: &str| padded.find(words);
+            let Some((at, words, allow)) = UFW_IN.iter().filter_map(|(w, allow)| first(w).map(|i| (i, *w, *allow))).min() else {
+                if !UFW_ELSEWHERE.iter().any(|w| first(w).is_some()) {
+                    fw.unread.push(sanitize(t));
+                }
                 continue;
-            }
-            let (to, action, from) = (cols[0], cols[1], cols[2]);
-            let (ports, proto) = match to.split_once('/') {
-                Some((p, pr)) => (port_ranges(p), pr.to_string()),
-                None => (port_ranges(to), String::new()),
             };
-            fw.rules.push(FwRule { what: to.into(), ports, proto, allow: action.starts_with("ALLOW") || action.starts_with("LIMIT"), from: from.into() });
+            let (to, from) = (padded[..at].trim(), &padded[at + words.len()..]);
+            // "(log)" and "# comment" follow From in a column of their own
+            let from = from.trim().split("  ").next().unwrap_or("").split(" (log").next().unwrap_or("").trim();
+            match ufw_rule(to, allow, from) {
+                Some(r) if to.contains("(v6)") || from.contains("(v6)") => v6.push(r),
+                Some(r) => fw.rules.push(r),
+                None => fw.unread.push(sanitize(t)),
+            }
+        }
+    }
+    for r in v6 {
+        if !fw.rules.iter().any(|x| (&x.what, &x.from, x.allow, &x.proto) == (&r.what, &r.from, r.allow, &r.proto)) {
+            let partly = [r.partly.as_str(), "over IPv6"].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(", ");
+            fw.rules.push(FwRule { partly, ..r });
         }
     }
     fw
 }
 
+/// One row of ufw's table: To is `[ADDRESS ]PORTS[/PROTO][ (PROFILE)][ on INTERFACE]`, or an address
+/// or Anywhere alone (every port). None for anything else, such as a profile whose ports it doesn't
+/// give.
+fn ufw_rule(to: &str, allow: bool, from: &str) -> Option<FwRule> {
+    let (to, from) = (to.replace(" (v6)", ""), from.replace(" (v6)", ""));
+    let mut partly = Vec::new();
+    let mut t = to.trim();
+    if let Some((rest, iface)) = t.rsplit_once(" on ") {
+        partly.push(format!("on {iface}"));
+        t = rest.trim();
+    }
+    if t.ends_with(')')
+        && let Some((rest, _)) = t.split_once(" (")
+    {
+        t = rest.trim();
+    }
+    let address = |x: &str| x.split('/').next().is_some_and(|a| a.parse::<std::net::IpAddr>().is_ok());
+    let w: Vec<&str> = t.split_whitespace().collect();
+    let ports = match w.as_slice() {
+        [a] if address(a) => {
+            partly.push(format!("to {a}"));
+            "Anywhere"
+        }
+        [p] => p,
+        [a, p] if address(a) => {
+            partly.push(format!("to {a}"));
+            p
+        }
+        _ => return None,
+    };
+    let (p, proto) = ports.split_once('/').unwrap_or((ports, ""));
+    let any_port = p == "Anywhere";
+    // every item has to be a port: "Samba", a profile, isn't one
+    let list = if any_port { Vec::new() } else { p.split(',').map(|x| port_ranges(x).first().copied()).collect::<Option<Vec<_>>>()? };
+    Some(FwRule { what: to.trim().into(), ports: list, any_port, proto: proto.into(), allow, from, partly: partly.join(", ") })
+}
+
 /// A firewalld service's ports by its name: (first, last, protocol) for each.
 pub type ServicePorts = dyn Fn(&str) -> Vec<(u16, u16, String)>;
 
-/// `firewall-cmd --list-all` for the default zone: its target, services (their ports from the
-/// service definitions `svc_ports` gives) and ports. firewalld's "default" target rejects what
-/// no rule allows.
+/// `firewall-cmd --list-all` for one zone: its target, services (their ports from the service
+/// definitions `svc_ports` gives), ports, forward ports and rich rules. firewalld's "default" target
+/// rejects what no rule allows.
 pub fn parse_firewalld(state_ok: bool, out: &str, svc_ports: &ServicePorts) -> Fw {
     let mut fw = Fw { tool: "firewalld".into(), active: Some(state_ok), ..Fw::default() };
+    let allow = |what: String, ports: Vec<(u16, u16)>, proto: String| FwRule { what, ports, proto, allow: true, from: "Anywhere".into(), ..FwRule::default() };
     for l in out.lines().map(str::trim) {
         if let Some(t) = l.strip_prefix("target:") {
             let t = t.trim().to_ascii_lowercase();
@@ -153,25 +223,141 @@ pub fn parse_firewalld(state_ok: bool, out: &str, svc_ports: &ServicePorts) -> F
             };
         } else if let Some(s) = l.strip_prefix("services:") {
             for svc in s.split_whitespace() {
-                let p = svc_ports(svc);
-                let proto = p.first().map(|x| x.2.clone()).unwrap_or_default();
-                fw.rules.push(FwRule { what: svc.into(), ports: p.iter().map(|x| (x.0, x.1)).collect(), proto, allow: true, from: "Anywhere".into() });
+                fw.rules.extend(service_rules(svc, svc_ports).into_iter().map(|(ports, proto)| allow(svc.into(), ports, proto)));
             }
         } else if let Some(s) = l.strip_prefix("ports:") {
             for p in s.split_whitespace() {
                 let (pp, proto) = p.split_once('/').unwrap_or((p, ""));
-                fw.rules.push(FwRule { what: p.into(), ports: port_ranges(pp), proto: proto.into(), allow: true, from: "Anywhere".into() });
+                fw.rules.push(allow(p.into(), port_ranges(pp), proto.into()));
+            }
+        } else if let Some(s) = l.strip_prefix("protocols:") {
+            fw.rules.extend(s.split_whitespace().map(|p| FwRule { any_port: true, ..allow(format!("protocol {p}"), Vec::new(), p.into()) }));
+        } else if let Some(s) = l.strip_prefix("source-ports:") {
+            // whoever connects chooses the port they connect from
+            for p in s.split_whitespace() {
+                let (from, proto) = p.split_once('/').unwrap_or((p, ""));
+                fw.rules.push(FwRule { any_port: true, partly: format!("from port {from}"), ..allow(format!("source port {p}"), Vec::new(), proto.into()) });
+            }
+        } else if l.contains("port=") && l.contains(":toport=") {
+            // what arrives at the port is sent on: to another port here, which that opens too, or to
+            // another host
+            for p in l.split_whitespace().map(|p| p.trim_start_matches("forward-ports:")).filter(|p| p.starts_with("port=")) {
+                let part = |k: &str| p.split(':').find_map(|x| x.strip_prefix(k)).unwrap_or("");
+                let (at, to) = (part("port="), part("toport="));
+                let mut ports = port_ranges(at);
+                // (an IPv6 address has colons of its own)
+                let to = match p.split_once(":toaddr=").map(|(_, a)| a).filter(|a| !a.is_empty()) {
+                    Some(host) if to.is_empty() => host.into(),
+                    Some(host) => format!("{host} port {to}"),
+                    None => {
+                        ports.extend(port_ranges(to));
+                        to.into()
+                    }
+                };
+                fw.rules.push(allow(format!("port {at} sent on to {to}"), ports, part("proto=").into()));
+            }
+        } else if l.starts_with("rule ") && l.split_whitespace().any(|w| w == "accept") {
+            match rich_rule(l, svc_ports) {
+                Some(r) => fw.rules.extend(r),
+                None => fw.unread.push(sanitize(l)),
             }
         }
     }
     fw
 }
 
-/// A firewalld service's ports from its definition (/etc/firewalld/services wins over
-/// /usr/lib/firewalld/services): `<port protocol="tcp" port="22"/>`.
-fn firewalld_service_ports(name: &str) -> Vec<(u16, u16, String)> {
+/// A service's ports for each of its protocols; one entry without ports for a service that has none
+/// known here.
+fn service_rules(svc: &str, svc_ports: &ServicePorts) -> Vec<(Vec<(u16, u16)>, String)> {
+    let mut v: Vec<(Vec<(u16, u16)>, String)> = Vec::new();
+    for (a, b, proto) in svc_ports(svc) {
+        match v.iter_mut().find(|x| x.1 == proto) {
+            Some(x) => x.0.push((a, b)),
+            None => v.push((vec![(a, b)], proto)),
+        }
+    }
+    if v.is_empty() { vec![(Vec::new(), String::new())] } else { v }
+}
+
+/// A rich rule that accepts (firewalld.richlanguage(5)): `rule [family=".."] [source address=".."]
+/// ELEMENT accept`, for the elements that open ports; without one it accepts everything. None when
+/// it can't be told what it opens.
+fn rich_rule(l: &str, svc_ports: &ServicePorts) -> Option<Vec<FwRule>> {
+    // name="value", after the word it belongs to: `port port="8080" protocol="tcp"`
+    let value = |k: &str| l.split_once(&format!("{k}=\"")).and_then(|(_, r)| r.split('"').next()).map(str::to_string);
+    let has = |w: &str| l.split_whitespace().any(|x| x == w);
+    let mut partly = Vec::new();
+    if let Some(d) = value("destination address").or_else(|| value("destination NOT address")) {
+        partly.push(format!("to {d}"));
+    }
+    let from = match (value("source address"), value("source NOT address"), has("source")) {
+        (Some(a), _, _) => a,
+        (_, Some(a), _) => format!("not {a}"),
+        (_, _, true) => "some hosts".into(),
+        _ => "Anywhere".into(),
+    };
+    let rule = |what: &str, ports: Vec<(u16, u16)>, proto: String| FwRule { what: format!("{what} (rich rule)").trim_start().into(), any_port: ports.is_empty(), ports, proto, allow: true, from: from.clone(), partly: partly.join(", ") };
+    if has("icmp-block") || l.contains(" icmp-type ") || has("masquerade") || has("forward-port") {
+        return if has("forward-port") { None } else { Some(Vec::new()) };
+    }
+    if let Some(p) = value(" port port") {
+        return Some(vec![rule(&p, Some(port_ranges(&p)).filter(|v| !v.is_empty())?, value("protocol").unwrap_or_default())]);
+    }
+    if let Some(s) = value("service name") {
+        let v: Vec<FwRule> = service_rules(&s, svc_ports).into_iter().filter(|(p, _)| !p.is_empty()).map(|(p, proto)| rule(&s, p, proto)).collect();
+        return (!v.is_empty()).then_some(v);
+    }
+    if let Some(p) = value("protocol value") {
+        return Some(vec![rule(&format!("protocol {p}"), Vec::new(), p.clone())]);
+    }
+    Some(vec![rule("", Vec::new(), String::new())])
+}
+
+/// `firewall-cmd --list-all-zones`: the default zone, and the other zones in use (an interface or a
+/// source leads to them), whose rules let in what arrives there. Zones for the bridges of containers
+/// and virtual machines here are left out: nothing from other hosts comes through those.
+pub fn parse_firewalld_zones(default: &str, out: &str, svc_ports: &ServicePorts) -> Fw {
+    let mut fw = Fw { tool: "firewalld".into(), active: Some(true), ..Fw::default() };
+    let mut others = Vec::new();
+    for block in out.split("\n\n") {
+        // "public (active)", or since firewalld 2.0 "public (default, active)"
+        let Some(head) = block.lines().find(|l| !l.trim().is_empty()) else { continue };
+        let name = head.split_whitespace().next().unwrap_or("");
+        let z = parse_firewalld(true, block, svc_ports);
+        if name == default {
+            fw = z;
+            continue;
+        }
+        let members: Vec<&str> = block.lines().filter_map(|l| l.trim().strip_prefix("interfaces:").or_else(|| l.trim().strip_prefix("sources:"))).flat_map(str::split_whitespace).collect();
+        if !head.contains("active") || members.iter().all(|m| reach::local_interface(m)) {
+            continue;
+        }
+        let at = format!("in zone {name} ({})", members.join(", "));
+        if z.default_in == "allow" {
+            others.push(FwRule { what: format!("zone {name}"), any_port: true, allow: true, from: "Anywhere".into(), partly: at.clone(), ..FwRule::default() });
+        }
+        others.extend(z.rules.into_iter().map(|r| FwRule { partly: if r.partly.is_empty() { at.clone() } else { format!("{at}, {}", r.partly) }, ..r }));
+        fw.unread.extend(z.unread);
+    }
+    fw.rules.extend(others);
+    fw
+}
+
+/// Whether a service's definition is only the ports [`firewalld_service_ports`] reads: not one that
+/// includes other services, or opens protocols or source ports.
+fn plain_service(name: &str) -> bool {
+    service_definition(name).is_some_and(|t| !["<include ", "<protocol ", "<source-port "].iter().any(|x| t.contains(x)))
+}
+
+/// A firewalld service's definition: /etc/firewalld/services wins over /usr/lib/firewalld/services.
+fn service_definition(name: &str) -> Option<String> {
     let safe = name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    let text = ["/etc/firewalld/services", "/usr/lib/firewalld/services"].iter().find_map(|d| if safe { std::fs::read_to_string(format!("{d}/{name}.xml")).ok() } else { None }).unwrap_or_default();
+    ["/etc/firewalld/services", "/usr/lib/firewalld/services"].iter().find_map(|d| if safe { std::fs::read_to_string(format!("{d}/{name}.xml")).ok() } else { None })
+}
+
+/// A firewalld service's ports from its definition: `<port protocol="tcp" port="22"/>`.
+fn firewalld_service_ports(name: &str) -> Vec<(u16, u16, String)> {
+    let text = service_definition(name).unwrap_or_default();
     let attr = |tag: &str, a: &str| tag.split(&format!("{a}=\"")).nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
     text.split("<port ")
         .skip(1)
@@ -190,17 +376,31 @@ pub fn firewall_now(family: Family) -> Fw {
     let st = sys::firewall::state(&ctx);
     let mut fw = match st.manager {
         Manager::Ufw => parse_ufw(&ctx.cmd(&["ufw", "status", "verbose"]).out),
-        Manager::Firewalld => parse_firewalld(true, &ctx.cmd(&["firewall-cmd", "--list-all"]).out, &firewalld_service_ports),
+        Manager::Firewalld => {
+            let default = ctx.cmd(&["firewall-cmd", "--get-default-zone"]).out.trim().to_string();
+            let mut fw = parse_firewalld_zones(&default, &ctx.cmd(&["firewall-cmd", "--list-all-zones"]).out, &firewalld_service_ports);
+            // (a service's name has none of what the other kinds of rules are called)
+            let odd: Vec<String> = fw.rules.iter().filter(|r| r.ports.is_empty() && !r.any_port && !plain_service(&r.what)).map(|r| format!("service {}", r.what)).collect();
+            fw.unread.extend(odd);
+            fw
+        }
         // a hand-written ruleset: its default is known, its rules aren't read port by port
         m @ (Manager::Nftables | Manager::Iptables) => Fw { tool: m.tool().into(), active: Some(true), default_in: if st.v4 { "drop".into() } else { "accept".into() }, ..Fw::default() },
         Manager::None => Fw { tool: "none".into(), active: Some(false), ..Fw::default() },
     };
+    if matches!(st.manager, Manager::Ufw | Manager::Firewalld) {
+        let s = sys::fwrules::read(&ctx);
+        fw.loaded = if s.sources.is_empty() { reach::Loaded::Unreadable } else { reach::Loaded::Chains(s.chains) };
+    }
     fw.summary = st.summary();
     fw.warnings = st.warnings.clone();
     fw
 }
 
-/// What happens to traffic from other hosts to `port`/`proto`, and whether it gets in.
+/// What happens to traffic from other hosts to `port`/`proto` by the rules the firewall's tool
+/// lists, and whether it gets in, or may (`reach` checks what is said to be blocked against the
+/// loaded rules). The first rule that covers the port decides, but one that denies only some hosts or
+/// interfaces leaves the rest to the rules after it.
 pub fn verdict(fw: &Fw, port: u16, proto: &str) -> (String, bool) {
     if fw.tool == "none" || fw.active == Some(false) {
         return ("open: no active firewall".into(), true);
@@ -209,17 +409,25 @@ pub fn verdict(fw: &Fw, port: u16, proto: &str) -> (String, bool) {
         return (format!("unknown: {} rules of your own (read them in Network > Firewall)", fw.tool), true);
     }
     let base = proto.trim_end_matches('6');
-    if let Some(r) = fw.rules.iter().find(|r| r.ports.iter().any(|(a, b)| (*a..=*b).contains(&port)) && (r.proto.is_empty() || r.proto == base)) {
-        return if r.allow {
-            (if r.from.starts_with("Anywhere") || r.from.is_empty() { format!("allowed by rule {}", r.what) } else { format!("allowed from {} (rule {})", r.from, r.what) }, true)
-        } else {
-            (format!("blocked by rule {}", r.what), false)
-        };
+    let mut denied: Option<&FwRule> = None;
+    for r in fw.rules.iter().filter(|r| (r.any_port || r.ports.iter().any(|(a, b)| (*a..=*b).contains(&port))) && (r.proto.is_empty() || r.proto == base)) {
+        let from = if r.from.starts_with("Anywhere") || r.from.is_empty() { String::new() } else { format!("from {}", r.from) };
+        let some = [from.as_str(), &r.partly].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(", ");
+        match (r.allow, some.is_empty()) {
+            (true, true) => return (format!("allowed by rule {}", r.what), true),
+            (true, false) => return (format!("allowed {some} (rule {})", r.what), true),
+            (false, true) => return (format!("blocked by rule {}", r.what), false),
+            (false, false) => denied = denied.or(Some(r)),
+        }
     }
     match fw.default_in.as_str() {
         "allow" | "accept" => ("open: the default policy allows it".into(), true),
         "" => ("no rule; default policy unknown".into(), true),
-        p => (format!("blocked by the default policy ({p})"), false),
+        _ if !fw.unread.is_empty() => (format!("unknown: {} has a rule this report can't read ({})", fw.tool, fw.unread[0]), true),
+        p => match denied {
+            Some(r) => (format!("blocked by rule {} for some, by the default policy ({p}) for the rest", r.what), false),
+            None => (format!("blocked by the default policy ({p})"), false),
+        },
     }
 }
 
@@ -243,14 +451,13 @@ pub fn firewall_diagram(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
         let who = if l.process.starts_with("? (") { "?".to_string() } else { holder(&l.process) };
         let label = format!("{}<br/>{} {}", mm(&who), mm(&l.proto), mm(&l.local));
         if l.exposed {
-            let (why, open) = verdict(fw, l.port, &l.proto);
-            let short = if fw.tool == "nftables" { "rules not interpreted" } else if open { "reaches it" } else { "blocked" };
+            let (why, open) = reach::reach(fw, l);
+            let short = if fw.tool == "nftables" { "rules not interpreted" } else if why.starts_with("unknown") { "unknown" } else if open { "reaches it" } else { "blocked" };
             if open {
                 let _ = writeln!(s, "  fw -->|\"{short}\"| p{i}[\"{label}\"]");
             } else {
                 let _ = writeln!(s, "  fw -. \"{short}\" .-> p{i}[\"{label}\"]");
             }
-            let _ = why;
         } else {
             if !local {
                 s.push_str("  lo([\"This host only\"])\n");
@@ -444,7 +651,8 @@ fn summary(a: &Audit, fw: &Fw, listeners: &[sys::net::Listener], upd: &Result<Ve
         let _ = writeln!(s, "```text\nHardening score  {} {sc}%\n```\n\n{}\n", bar(sc as f64 / 100.0, 30), score_method(a));
     }
     // each port once (IPv4 and IPv6 sockets of one service), in port order
-    let open: Vec<String> = listeners.iter().filter(|l| l.exposed && verdict(fw, l.port, &l.proto).1).map(|l| (l.port, l.proto.trim_end_matches('6').to_string(), holder_short(&l.process))).collect::<std::collections::BTreeSet<_>>().into_iter().map(|(p, pr, h)| format!("{p}/{pr} {h}")).collect();
+    let reached = listeners.iter().filter(|l| l.exposed).map(|l| (l, reach::reach(fw, l))).filter(|(_, (_, open))| *open);
+    let open: Vec<String> = reached.map(|(l, (why, _))| (l.port, l.proto.trim_end_matches('6').to_string(), holder_short(&l.process), if why.starts_with("unknown") { " (perhaps)" } else { "" })).collect::<std::collections::BTreeSet<_>>().into_iter().map(|(p, pr, h, perhaps)| format!("{p}/{pr} {h}{perhaps}")).collect();
     let failed = sys::systemd::units("service").map(|u| u.iter().filter(|x| x.active == "failed").map(|x| x.name.clone()).collect::<Vec<_>>());
     let high_fail = a.findings.iter().zip(&a.cat).filter(|(f, c)| f.status == Status::Fail && c.severity == security::Severity::High).count();
     let full: Vec<String> = disks.iter().filter(|r| r.pct >= 90.0).map(|r| format!("{} {:.0}%", r.target, r.pct)).collect();
@@ -584,7 +792,7 @@ fn firewall_section(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
     s.push('\n');
     if !fw.rules.is_empty() {
         s.push_str("### Incoming rules\n\n");
-        let rows: Vec<Vec<String>> = fw.rules.iter().map(|r| vec![r.what.clone(), if r.allow { "allow".into() } else { "deny".into() }, if r.proto.is_empty() { "any".into() } else { r.proto.clone() }, r.from.clone()]).collect();
+        let rows: Vec<Vec<String>> = fw.rules.iter().map(|r| vec![r.what.clone(), if r.allow { "allow".into() } else { "deny".into() }, if r.proto.is_empty() { "any".into() } else { r.proto.clone() }, if r.partly.is_empty() { r.from.clone() } else { format!("{} ({})", r.from, r.partly) }]).collect();
         s.push_str(&table(&["Rule", "Action", "Protocol", "From"], &rows));
         s.push('\n');
     }
@@ -592,7 +800,7 @@ fn firewall_section(fw: &Fw, listeners: &[sys::net::Listener]) -> String {
     let rows: Vec<Vec<String>> = listeners
         .iter()
         .map(|l| {
-            let (why, open) = if l.exposed { verdict(fw, l.port, &l.proto) } else { ("this host only (loopback)".into(), false) };
+            let (why, open) = if l.exposed { reach::reach(fw, l) } else { ("this host only (loopback)".into(), false) };
             let process = if l.process.starts_with("? (") { holder(&l.process) } else { l.process.clone() };
             vec![l.port.to_string(), l.proto.clone(), l.local.clone(), process, if l.exposed && open { format!("**{why}**") } else { why }]
         })
@@ -1318,6 +1526,55 @@ mod tests {
         assert!(verdict(&fw, 5432, "tcp").0.contains("from 192.168.1.0/24"));
         assert_eq!(verdict(&fw, 3306, "tcp"), ("blocked by the default policy (deny)".to_string(), false));
         assert!(!verdict(&fw, 53, "udp").1, "udp not covered by a tcp rule");
+    }
+
+    /// The lines ufw prints besides the plain ones, each with what it means for its port: application
+    /// profiles, interfaces, addresses, IPv6 alone, comments, routed traffic; one it can't read.
+    #[test]
+    fn ufw_lines() {
+        let one = |line: &str| parse_ufw(&format!("Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n\nTo                         Action      From\n--                         ------      ----\n{line}\n"));
+        for (line, port, proto, says) in [
+            ("22/tcp (OpenSSH)           ALLOW IN    Anywhere                  ", 22, "tcp", "allowed by rule 22/tcp (OpenSSH)"),
+            ("80,443/tcp (Nginx Full)    ALLOW IN    Anywhere                   # web", 443, "tcp6", "allowed by rule 80,443/tcp (Nginx Full)"),
+            ("8080/tcp on eth0           ALLOW IN    Anywhere                  ", 8080, "tcp", "allowed on eth0 (rule 8080/tcp on eth0)"),
+            ("6000:6007/tcp on a-long-if-name ALLOW IN    Anywhere                  ", 6001, "tcp", "allowed on a-long-if-name"),
+            ("10.0.0.5 8443/tcp          ALLOW IN    192.168.1.0/24            ", 8443, "tcp", "allowed from 192.168.1.0/24, to 10.0.0.5"),
+            ("Anywhere                   ALLOW IN    10.0.0.0/8                ", 5000, "udp", "allowed from 10.0.0.0/8"),
+            ("Anywhere on wg0            ALLOW IN    Anywhere                  ", 5000, "udp", "allowed on wg0"),
+            ("22/tcp (v6)                ALLOW IN    Anywhere (v6)             ", 22, "tcp6", "allowed over IPv6"),
+            ("2001:db8::1 22/tcp         ALLOW IN    2001:db8::/32             ", 22, "tcp6", "allowed from 2001:db8::/32"),
+            ("25/tcp                     ALLOW IN    Anywhere                   (log)", 25, "tcp", "allowed by rule 25/tcp"),
+            ("443/tcp                    DENY IN     10.9.0.0/16               \n443/tcp                    ALLOW IN    Anywhere                  ", 443, "tcp", "allowed by rule 443/tcp"),
+            ("Samba                      ALLOW IN    Anywhere                  ", 445, "tcp", "unknown"),
+            ("22/tcp                     LIMIT IN    Anywhere                  ", 22, "tcp", "allowed by rule 22/tcp"),
+        ] {
+            let (why, open) = verdict(&one(line), port, proto);
+            assert!(open && why.starts_with(says), "{line}: {why}");
+        }
+        for (line, port, proto, says) in [
+            ("22/tcp                     DENY FWD    Anywhere                  ", 22, "tcp", "blocked by the default policy (deny)"),
+            ("22/tcp                     ALLOW FWD   Anywhere                  ", 22, "tcp", "blocked by the default policy (deny)"),
+            ("22/tcp                     ALLOW OUT   Anywhere                  ", 22, "tcp", "blocked by the default policy (deny)"),
+            ("Anywhere/esp               ALLOW IN    Anywhere/esp              ", 22, "tcp", "blocked by the default policy (deny)"),
+            ("9300                       REJECT IN   Anywhere                  ", 9300, "udp", "blocked by rule 9300"),
+            ("443/tcp                    DENY IN     10.9.0.0/16               ", 443, "tcp", "blocked by rule 443/tcp"),
+        ] {
+            assert!(!verdict(&one(line), port, proto).1, "{line}");
+            assert!(verdict(&one(line), port, proto).0.starts_with(says), "{line}: {}", verdict(&one(line), port, proto).0);
+        }
+    }
+
+    /// A port firewalld sends on is open, whoever listens on it here: traffic to it goes to the other
+    /// port, or to another host. That port can only be reached through it.
+    #[test]
+    fn firewalld_forward_ports() {
+        let out = "public (active)\n  target: default\n  services: ssh\n  ports: \n  forward-ports: \n\tport=80:proto=tcp:toport=8081:toaddr=\n\tport=443:proto=tcp:toport=8443:toaddr=10.0.0.7\n\tport=25:proto=tcp:toport=:toaddr=2001:db8::7\n  source-ports: \n";
+        let fw = parse_firewalld(true, out, &|_: &str| vec![(22, 22, "tcp".to_string())]);
+        assert_eq!(verdict(&fw, 80, "tcp"), ("allowed by rule port 80 sent on to 8081".into(), true));
+        assert_eq!(verdict(&fw, 8081, "tcp"), ("allowed by rule port 80 sent on to 8081".into(), true));
+        assert_eq!(verdict(&fw, 443, "tcp"), ("allowed by rule port 443 sent on to 10.0.0.7 port 8443".into(), true));
+        assert_eq!(verdict(&fw, 25, "tcp"), ("allowed by rule port 25 sent on to 2001:db8::7".into(), true));
+        assert!(!verdict(&fw, 8443, "tcp").1 && !verdict(&fw, 80, "udp").1);
     }
 
     /// firewalld: the default target rejects; services take their ports from the definitions.

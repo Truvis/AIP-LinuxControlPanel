@@ -1,0 +1,24 @@
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), deny (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp (OpenSSH)           ALLOW IN    Anywhere                  
+8080/tcp on eth0           ALLOW IN    Anywhere                  
+2222/tcp                   LIMIT IN    Anywhere                  
+443/tcp                    DENY IN     10.9.0.0/16               
+172.17.0.99 8443/tcp       ALLOW IN    192.168.100.200           
+6000:6007/tcp on a-long-if-name ALLOW IN    Anywhere                  
+25/tcp                     ALLOW IN    Anywhere                   (log)
+53                         ALLOW IN    10.7.0.0/16               
+Anywhere/esp               ALLOW IN    Anywhere/esp              
+9300                       REJECT IN   Anywhere                  
+443/tcp                    ALLOW IN    Anywhere                   # web
+
+25/tcp                     DENY OUT    Anywhere                  
+
+9100/tcp                   ALLOW FWD   Anywhere                  
+443/tcp                    DENY FWD    Anywhere                  
+
