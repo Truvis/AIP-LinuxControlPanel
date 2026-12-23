@@ -320,6 +320,10 @@ fn scan_text(root: &Root, hits: &mut Vec<Hit>, path: &str, text: &str, system: b
     let mut env_files = Vec::new();
     let mut joined = String::new();
     for (i, raw) in text.lines().enumerate() {
+        // neither a shell nor systemd continues a comment line
+        if raw.trim_start().starts_with('#') {
+            continue;
+        }
         // systemd and shells continue a line ending in a backslash
         if let Some(head) = raw.strip_suffix('\\') {
             joined.push_str(head);
@@ -329,7 +333,7 @@ fn scan_text(root: &Root, hits: &mut Vec<Hit>, path: &str, text: &str, system: b
         joined.push_str(raw);
         let line = std::mem::take(&mut joined);
         let t = line.trim();
-        if t.starts_with('#') || t.starts_with(';') || t.is_empty() {
+        if t.starts_with(';') || t.is_empty() {
             continue;
         }
         // EnvironmentFile=-/path: the - means a missing file is fine (systemd.exec(5)); only absolute
@@ -1041,6 +1045,7 @@ mod tests {
             "settings",
             &[
                 ("/etc/profile.d/zz-hook.sh", "# set LD_PRELOAD here\nexport  LD_PRELOAD=/dev/shm/.x/libhook.so\n"),
+                ("/etc/profile.d/after-comment.sh", "# a note \\\nexport LD_PRELOAD=/dev/shm/.x/libhook.so\n"),
                 ("/etc/profile.d/cuda.sh", "export LD_LIBRARY_PATH=/opt/cuda/lib64:$LD_LIBRARY_PATH\n"),
                 ("/etc/fish/conf.d/x.fish", "set -gx LD_AUDIT /tmp/a.so\n"),
                 ("/etc/environment", "PATH=/usr/bin\nLANG=C\n"),
@@ -1062,6 +1067,7 @@ mod tests {
         let owned = if as_root() { Level::Review } else { Level::Alert };
         let at = |place: &str| hits.iter().find(|h| h.place.starts_with(place)).unwrap_or_else(|| panic!("nothing at {place}: {hits:#?}"));
         assert_eq!(at("/etc/profile.d/zz-hook.sh:2").level, Level::Alert, "temporary directory");
+        assert_eq!(at("/etc/profile.d/after-comment.sh:2").level, Level::Alert, "a comment's backslash continues nothing");
         assert_eq!(at("/etc/profile.d/cuda.sh:1").level, Level::Info, "LD_LIBRARY_PATH is shown, not flagged");
         assert_eq!(at("/etc/fish/conf.d/x.fish:1").level, Level::Alert);
         assert_eq!(at("/usr/lib/systemd/system/redis.service:2").level, owned, "an allocator in a unit is worth a look, not an alarm");
