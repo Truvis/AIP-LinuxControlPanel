@@ -289,10 +289,14 @@ pub fn observe(e: &mut Egress, conns: &[(Who, Out)], unnamed: usize, now: i64) -
     if baseline {
         e.started = now;
     }
+    // learned since a time that hasn't come (the clock was ahead then, and is set back): since now,
+    // or the rules would wait for that time and then for their days of learning
+    e.started = e.started.min(now);
     e.t = now;
     e.unnamed = unnamed as u32;
     for p in e.programs.values_mut() {
         p.now = 0;
+        p.seen.first = p.seen.first.min(now);
     }
     let mut news = Vec::new();
     // programs first seen in this sample: one Program item each, nothing more
@@ -543,6 +547,11 @@ tcp   SYN-SENT 0    1      192.0.2.2:41003   203.0.113.60:22 users:((\"ssh\",pid
         prune(&mut e, 280 + 86_400 * 2, 1);
         assert!(e.programs.is_empty());
         // round trip
+        let mut e2 = Egress::default();
+        observe(&mut e2, &[(who("/a"), out("1.2.3.4", 1))], 3, 9_000);
+        // the clock set back since: learned since now, not since a time still to come
+        observe(&mut e2, &[], 0, 5);
+        assert_eq!((e2.started, e2.programs["/a"].seen.first), (5, 5));
         let mut e2 = Egress::default();
         observe(&mut e2, &[(who("/a"), out("1.2.3.4", 1))], 3, 5);
         let back: Egress = serde_json::from_str(&serde_json::to_string(&e2).unwrap()).unwrap();

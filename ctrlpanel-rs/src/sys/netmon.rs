@@ -873,6 +873,22 @@ pub struct State {
     pub egress: EgressSummary,
 }
 
+impl State {
+    /// The clock went back to `now`: the last sample's time is ahead of it (taken before NTP set a
+    /// wrong clock right, say). Nothing can be measured against that sample, and what it dated in
+    /// the future would count as recent until the clock got there.
+    fn rewind(&mut self, now: i64) {
+        self.t = 0;
+        for v in self.flaps.values_mut() {
+            v.retain(|(t, _)| *t <= now);
+        }
+        for a in self.alerts.values_mut() {
+            a.since = a.since.min(now);
+            a.checked = a.checked.min(now);
+        }
+    }
+}
+
 /// The egress profile without its destinations.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EgressSummary {
@@ -1254,16 +1270,19 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
     let reads = read_ifaces(&p.sys, &cfg.settings.ignore);
     rep.read = reads.iter().map(|r| (r.name.clone(), r.state, r.speed)).collect();
     let secs = now - st.t;
-    if st.t > 0 && secs <= 0 {
+    if st.t > 0 && secs == 0 {
         return Err("a sample was taken this second already".into());
+    }
+    if st.t > 0 && secs < 0 {
+        rep.notes.push(format!("the clock went back {}: the figures start again at the next sample", crate::util::fmt_duration(secs.unsigned_abs())));
+        st.rewind(now);
+    } else if st.t == 0 {
+        rep.notes.push("first sample: the figures start at the next one".into());
     }
     for r in &reads {
         if let Some(prev) = st.last.get(&r.name).filter(|_| st.t > 0) {
             rep.rows.push(Row { t: now, iface: r.name.clone(), secs: secs.min(i64::from(u32::MAX)) as u32, d: r.c.since(prev), state: r.state, speed: r.speed });
         }
-    }
-    if st.t == 0 {
-        rep.notes.push("first sample: the figures start at the next one".into());
     }
     st.last = reads.iter().map(|r| (r.name.clone(), r.c)).collect();
     st.t = now;
@@ -1927,6 +1946,24 @@ mod tests {
         let r4 = sample_at(&p, t0 + 180, true, &mut probe).unwrap();
         assert_eq!(r4.events.len(), 1);
         assert_eq!(events(&data).len(), 1);
+        // the clock was two hours ahead for that one and is set right: sampling goes on, from a new
+        // baseline, instead of waiting for the time to come round again
+        let ahead = data.join("state.json");
+        let kept = std::fs::read_to_string(&ahead).unwrap();
+        let mut st = load_state(&data);
+        st.t += 7200;
+        st.flaps.insert("eth0".into(), vec![(t0 + 7300, 9)]);
+        st.alerts.values_mut().for_each(|a| (a.since, a.checked) = (a.since + 7200, a.checked + 7200));
+        std::fs::write(&ahead, serde_json::to_string(&st).unwrap()).unwrap();
+        let back = sample_at(&p, t0 + 190, true, &mut probe).unwrap();
+        assert!(back.rows.is_empty() && back.notes.iter().any(|n| n.contains("the clock went back 1h 59m")), "{:?}", back.notes);
+        let st = load_state(&data);
+        assert_eq!((st.t, st.flaps.len()), (t0 + 190, 0));
+        assert!(st.alerts.values().all(|a| a.since <= t0 + 190 && a.checked <= t0 + 190), "{:?}", st.alerts);
+        iface(&sys, "eth0", 4_000_000 + 30_000_000 + 1000, 0, "0x1003", Some("1"), 0, "1000");
+        let next = sample_at(&p, t0 + 200, false, &mut probe).unwrap();
+        assert_eq!((next.rows[0].d.rx, next.rows[0].secs), (1000, 10));
+        std::fs::write(&ahead, kept).unwrap();
         // the usage over the three minutes
         let u = usage(&load(&data, t0, t0 + 180), t0, t0 + 180, 3);
         let streamed = usage_from(&data, t0, t0 + 180, 3);
