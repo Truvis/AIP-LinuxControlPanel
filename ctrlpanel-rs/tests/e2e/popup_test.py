@@ -102,6 +102,16 @@ def close_all():
         key("\x1b", 0.3)
 
 
+def open_row(y):
+    """Double click the table row at y. A process can end between the list being read and the click
+    ("process N has exited"): the rows below are tried then."""
+    for dy in range(6):
+        click(40, y + dy, 1.5, double=True)
+        if "has exited" not in screen():
+            return
+        close_all()
+
+
 pump(4)
 
 # 1. The frame of the global popups: a setting's (, opens the Settings section, Enter the form of
@@ -133,7 +143,7 @@ for sec in "123456789-=+":
     # inside the table (the sidebar and gutter take the first 23 columns)
     browse = "Enter opens" in screen()  # Storage > Disk usage: a double click opens the folder
     before = screen()
-    click(40, hdr + 1, 1.5, double=True)
+    open_row(hdr + 1)
     opened = popup_open()
     if browse:
         check(f"{sec} {name}: double click opens the folder", screen() != before)
@@ -155,7 +165,7 @@ for sec in "123456789-=+":
 key("2", 2.5)
 for y, line in enumerate(scr.display):
     if "PID" in line and "USER" in line:
-        click(40, y + 1, 1.5, double=True)
+        open_row(y + 1)
         break
 btn = find("TERM  x")
 check("Processes popup: has the row's actions (TERM, KILL, HUP)", btn is not None and find("KILL  K") is not None)

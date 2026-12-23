@@ -247,7 +247,7 @@ sudo sh packaging/install.sh --bin target/release/ctrlpanel
 
 The fish lines are identical. A binary built this way needs the build machine's glibc or newer
 (2.39 for one built on Ubuntu 24.04); `sh packaging/release.sh` builds the glibc 2.17 one with
-cargo-zigbuild and refuses a binary that needs anything newer. The binary is about 15 MB. It calls
+cargo-zigbuild and refuses a binary that needs anything newer. The binary is about 17 MB. It calls
 tools a normal install has: systemctl, journalctl, ip, lsblk, sshd, ufw or firewall-cmd, and apt,
 dnf or pacman. Sockets come from `/proc/net`, so ss isn't needed. With systemd older than about
 version 240, some views have less detail, for example no sandboxing exposure scores.
