@@ -118,8 +118,11 @@ impl Cap {
         self.sess.lock().map(|s| s.running).unwrap_or(false)
     }
 
-    /// Start a capture (or a file's reading) on its own thread, the last one's results cleared.
+    /// Start a capture (or a file's reading) on its own thread, the last one's results cleared. One
+    /// still running is stopped: with its flag gone nothing could stop it any more, and one without
+    /// an end would go on, promiscuous mode and all, until the panel quits.
     fn begin(&mut self, source: String, job: Job) {
+        self.stop.store(true, Ordering::Relaxed);
         self.stop = Arc::new(AtomicBool::new(false));
         self.sess = Arc::new(Mutex::new(Session { running: true, seq: 1, ..Default::default() }));
         self.source = source;
@@ -194,6 +197,7 @@ impl Cap {
         // opened here first, so a wrong path is said at once
         crate::sys::pcapfile::Reader::open(&path)?;
         let name = path.display().to_string();
+        let capturing = self.running();
         self.begin(
             format!("{name}{}", if filter.trim().is_empty() { String::new() } else { format!(", {}", filter.trim()) }),
             Box::new(move |sess, stop| {
@@ -217,7 +221,7 @@ impl Cap {
                 }
             }),
         );
-        Ok(Act::None)
+        Ok(if capturing { Act::info("the capture is stopped, to read the file") } else { Act::None })
     }
 
     /// Take in what the capture added.
@@ -544,4 +548,38 @@ fn capture_file(iface: &str) -> Result<std::path::PathBuf, String> {
     unsafe { libc::localtime_r(&t, &mut tm) };
     let name: String = iface.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     Ok(dir.join(format!("capture-{name}-{:04}{:02}{:02}-{:02}{:02}{:02}.pcap", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opening a file while a capture runs stops the capture: its flag is the only way to.
+    #[test]
+    fn opening_a_file_stops_the_capture() {
+        let mut c = Cap::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.begin(
+            "every interface".into(),
+            Box::new(move |_, stop| {
+                let t = std::time::Instant::now();
+                while !stop.load(Ordering::Relaxed) && t.elapsed().as_secs() < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = tx.send(stop.load(Ordering::Relaxed));
+            }),
+        );
+        let running = c.stop.clone();
+        // a file that can't be read leaves it running
+        assert!(c.open("/nonexistent.pcap", "").is_err() && !running.load(Ordering::Relaxed));
+        let f = std::env::temp_dir().join(format!("cp-open-{}.pcap", std::process::id()));
+        std::fs::write(&f, [&0xa1b2_c3d4u32.to_ne_bytes()[..], &[0; 16], &1u32.to_ne_bytes()].concat()).unwrap();
+        assert!(matches!(c.open(&f.to_string_lossy(), "").unwrap(), Act::Status(..)));
+        assert!(rx.recv().unwrap(), "stopped, not left to run out");
+        assert!(!c.stop.load(Ordering::Relaxed), "the file's own reading goes on");
+        while c.running() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&f);
+    }
 }
