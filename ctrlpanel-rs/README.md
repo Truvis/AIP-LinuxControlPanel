@@ -1058,7 +1058,8 @@ be removed (unmounted first), mounted and unmounted (swap turned on and off), an
 Packages › Search finds packages by name (`apt-cache search --names-only`, `dnf search`,
 `pacman -Ss`); `i` installs and `x` removes, and the preview lists what the package manager's
 dry run (`apt-get -s`, `dnf --assumeno`, `pacman --print`) would pull in or take away with it,
-or says that the dry run fails. A rollback removes or reinstalls the package itself.
+or says that the dry run fails. A rollback removes or reinstalls the package itself; installing
+one that is there already upgrades it, which has no undo, or is refused when nothing is newer.
 
 Packages › Installed: `h` holds a package at its version or releases it (`apt-mark hold`, `dnf
 versionlock`, and on Arch `IgnorePkg` in pacman.conf's [options], which `pacman -Syu` then skips;

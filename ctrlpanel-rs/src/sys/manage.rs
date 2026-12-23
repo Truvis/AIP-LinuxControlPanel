@@ -588,7 +588,7 @@ fn pm(ctx: &Ctx) -> Option<Pm> {
     } else if ctx.have("dnf") {
         Some(Pm { search: vec!["dnf", "-q", "search"], install: vec!["dnf", "install", "-y"], remove: vec!["dnf", "remove", "-y"], sim_install: vec!["dnf", "install", "--assumeno"], sim_remove: vec!["dnf", "remove", "--assumeno"] })
     } else if ctx.have("pacman") {
-        Some(Pm { search: vec!["pacman", "-Ss"], install: vec!["pacman", "-S", "--noconfirm", "--needed", "--"], remove: vec!["pacman", "-R", "--noconfirm", "--"], sim_install: vec!["pacman", "-S", "--print", "--print-format", "%n %v", "--"], sim_remove: vec!["pacman", "-R", "--print", "--print-format", "%n %v", "--"] })
+        Some(Pm { search: vec!["pacman", "-Ss"], install: vec!["pacman", "-S", "--noconfirm", "--needed", "--"], remove: vec!["pacman", "-R", "--noconfirm", "--"], sim_install: vec!["pacman", "-S", "--print", "--needed", "--print-format", "%n %v", "--"], sim_remove: vec!["pacman", "-R", "--print", "--print-format", "%n %v", "--"] })
     } else {
         None
     }
@@ -712,10 +712,22 @@ pub fn package_file_kind(family: crate::distro::Family, path: &str) -> bool {
     }
 }
 
+/// Whether a package is installed, by the name the package manager gives it.
+fn is_installed(ctx: &Ctx, pkg: &str) -> bool {
+    match ctx.family {
+        // i in the second column: rc is a package removed with its configuration left
+        Family::Debian => ctx.cmd(&["dpkg-query", "-W", "-f=${db:Status-Abbrev}", "--", pkg]).out.chars().nth(1) == Some('i'),
+        // by what it provides too, as dnf takes a name: vim is vim-enhanced's
+        Family::Rhel => ctx.cmd(&["rpm", "-q", "--whatprovides", "--", pkg]).ok(),
+        Family::Arch => ctx.cmd(&["pacman", "-Q", "--", pkg]).ok(),
+        _ => false,
+    }
+}
+
 /// Plan installing a package from a file on this machine (a download, a vendor's package): the
 /// package manager installs it with what it depends on from the repositories (apt-get install
 /// FILE, dnf install FILE, pacman -U FILE), and the undo removes it by the name the file
-/// carries (dpkg-deb -f, rpm -qp, pacman -Qp).
+/// carries (dpkg-deb -f, rpm -qp, pacman -Qp), unless it was installed before.
 pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
     use crate::distro::Family;
     let path = path.trim();
@@ -762,7 +774,9 @@ pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
     };
     let mut rm = pm.remove.clone();
     rm.push(&name);
-    let mut plan = Plan::new(format!("Install {name} {version} from {path}"), "packages").step(Step::run_undo(&inst, &rm));
+    let had = is_installed(ctx, &name);
+    let step = if had { Step::run(&inst) } else { Step::run_undo(&inst, &rm) };
+    let mut plan = Plan::new(format!("{} {version} from {path}", if had { format!("Replace the installed {name} with") } else { format!("Install {name}") }), "packages").step(step);
     if ctx.family != Family::Arch {
         match simulated(ctx, &pm.sim_install, path, true) {
             Ok((pulled, removed)) => {
@@ -775,7 +789,7 @@ pub fn install_file(ctx: &Ctx, path: &str) -> Result<Plan, String> {
         }
     }
     plan.notes.push("a package from a file comes from outside the repositories: it gets no updates unless a repository carries it, and only its source vouches for it".into());
-    plan.notes.push("a rollback removes it again; what it pulled in stays until autoremove".into());
+    plan.notes.push(if had { REPLACES.into() } else { "a rollback removes it again; what it pulled in stays until autoremove".into() });
     Ok(plan)
 }
 
@@ -821,8 +835,13 @@ fn removes_note(plan: &mut Plan, removed: &[String]) {
     }
 }
 
+/// The note for a package that is installed already: removing it, which undoes an install, would undo what
+/// this change didn't do.
+const REPLACES: &str = "it is installed already: this replaces it, and a rollback can't bring the version it has now back";
+
 /// Plan installing a package. The preview lists what the dry run says comes with it, and what
-/// apt removes to make room; the undo removes the package again (what it pulled in stays).
+/// apt removes to make room; the undo removes the package again (what it pulled in stays). One that is
+/// installed already is upgraded, which has no undo, or left alone when there is nothing newer.
 pub fn install(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
     if !valid_package(pkg) {
         return Err(format!("{pkg:?} isn't a package name"));
@@ -832,19 +851,18 @@ pub fn install(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
     inst.push(pkg);
     let mut rm = pm.remove.clone();
     rm.push(pkg);
-    let mut plan = Plan::new(format!("Install {pkg}"), "packages").step(Step::run_undo(&inst, &rm));
+    let had = is_installed(ctx, pkg);
+    let step = if had { Step::run(&inst) } else { Step::run_undo(&inst, &rm) };
+    let mut plan = Plan::new(format!("{} {pkg}", if had { "Upgrade" } else { "Install" }), "packages").step(step);
     match simulated(ctx, &pm.sim_install, pkg, true) {
+        Ok((pulled, _)) if pulled.is_empty() => return Err(format!("{pkg} is installed already{}, and the repositories have nothing newer", if had { "" } else { ", maybe under another name" })),
         Ok((pulled, removed)) => {
             removes_note(&mut plan, &removed);
-            plan.notes.push(if pulled.is_empty() {
-                format!("the dry run installs nothing: {pkg} may be installed already, or unknown")
-            } else {
-                format!("installs {} package(s): {}", pulled.len(), pulled.join(" "))
-            });
+            plan.notes.push(format!("installs {} package(s): {}", pulled.len(), pulled.join(" ")));
         }
         Err(e) => plan.notes.insert(0, dry_run_failed(ctx, &e)),
     }
-    plan.notes.push("a rollback removes the package again; packages it pulled in stay until autoremove".into());
+    plan.notes.push(if had { REPLACES.into() } else { "a rollback removes the package again; packages it pulled in stay until autoremove".into() });
     Ok(plan)
 }
 
@@ -1515,6 +1533,35 @@ mod tests {
         for r in [&ctx.root, &root] {
             let _ = std::fs::remove_dir_all(&r.0);
         }
+    }
+
+    /// Installing what is installed already: refused where there is nothing newer, an upgrade that a
+    /// rollback doesn't touch where there is. (The undo removed the package: installing openssh-server to
+    /// get its update, then rolling that back, left no SSH server.)
+    #[test]
+    fn installing_what_is_installed_never_removes_it() {
+        let q = "dpkg-query -W -f=${db:Status-Abbrev} -- sshd";
+        let cmds = |status: &'static str, dry: &'static str| Ctx::fake(tree("inst", &[("/root/sshd.deb", "x")]), Family::Debian, &[("apt-get", 0, ""), (q, 0, status), ("apt-get -s install -- sshd", 0, dry), ("apt-get -s install -- /root/sshd.deb", 0, dry), ("dpkg-deb -f /root/sshd.deb Package Version", 0, "Package: sshd\nVersion: 2.0\n")]);
+        let run = |p: &Plan| if let Step::Run { undo, .. } = &p.steps[0] { undo.clone() } else { panic!("{:?}", p.steps) };
+        let none = cmds("ii ", "0 upgraded, 0 newly installed\n");
+        assert!(install(&none, "sshd").unwrap_err().contains("installed already"));
+        // a name another package answers to (dnf's vim is vim-enhanced): `dnf remove vim` would take that
+        assert!(install(&cmds("", "0 upgraded, 0 newly installed\n"), "sshd").unwrap_err().contains("installed already"));
+        let newer = cmds("ii ", "Inst sshd [1.0] (2.0 debian [amd64])\n");
+        let p = install(&newer, "sshd").unwrap();
+        assert!(run(&p).is_none() && p.title.starts_with("Upgrade") && p.notes.iter().any(|n| n.contains("can't")), "{p:?}");
+        let f = install_file(&newer, "/root/sshd.deb").unwrap();
+        assert!(run(&f).is_none() && !f.notes.iter().any(|n| n.contains("a rollback removes it")), "{f:?}");
+        // not installed (never, or removed with its configuration left): the rollback removes it
+        for s in ["", "rc "] {
+            let new = cmds(s, "Inst sshd (2.0 debian [amd64])\n");
+            assert_eq!(run(&install(&new, "sshd").unwrap()).unwrap().join(" "), "apt-get remove -y -- sshd");
+            assert_eq!(run(&install_file(&new, "/root/sshd.deb").unwrap()).unwrap().join(" "), "apt-get remove -y -- sshd");
+        }
+        let rpm = Ctx::fake(tree("inst-rpm", &[]), Family::Rhel, &[("dnf install --assumeno sshd", 1, "Installing:\n sshd x86_64 2.0 r 1 M\nTransaction Summary\n"), ("rpm -q --whatprovides -- sshd", 0, "sshd-1.0\n")]);
+        assert!(run(&install(&rpm, "sshd").unwrap()).is_none());
+        let arch = Ctx::fake(tree("inst-arch", &[]), Family::Arch, &[("pacman -S --print --needed --print-format %n %v -- sshd", 0, "sshd 2.0\n"), ("pacman -Q -- sshd", 0, "sshd 1.0\n")]);
+        assert!(run(&install(&arch, "sshd").unwrap()).is_none());
     }
 
     /// fstab parsing (\040, swap counted as mounted), an add with mkdir, check, reload and mount,
