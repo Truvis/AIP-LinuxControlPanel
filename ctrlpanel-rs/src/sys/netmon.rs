@@ -1248,13 +1248,18 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
     if write {
         ensure_dir(&p.data)?;
     }
-    // one sample at a time: a timer run and a manual one at the same moment
+    // one sample at a time: a timer run and a manual one at the same moment. The other takes
+    // milliseconds as a rule, so it is waited for a little.
     let _lock = if write {
         let f = std::fs::OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(p.data.join(".lock")).map_err(|e| format!("lock: {e}"))?;
         use std::os::fd::AsRawFd;
         // SAFETY: f is an open file.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("another sample is running".into());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::time::Instant::now() >= until {
+                return Err("another sample is running".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         Some(f)
     } else {
@@ -1905,6 +1910,39 @@ mod tests {
         st.flaps.insert("eth0".into(), vec![(150, 2), (170, 1)]);
         let ev = evaluate(&cfg, &[r(180, Some(10_000), 1)], &mut st, 180, &mut probe, None);
         assert!(ev.iter().any(|e| e.kind == "alert" && e.msg.contains("3 changes in 10 min")), "{ev:?}");
+    }
+
+    /// Two samples at the same moment, the timer's and one by hand: the second waits for the first, and
+    /// gives up on one that takes long.
+    #[test]
+    fn a_sample_waits_for_another() {
+        use std::os::fd::AsRawFd;
+        if !crate::util::is_root() {
+            return; // a data directory that isn't root's is refused
+        }
+        let root = tmp("lock");
+        let (sys, data) = (root.join("sys"), root.join("data"));
+        iface(&sys, "eth0", 1, 1, "0x1003", Some("1"), 1, "1000");
+        std::fs::create_dir_all(&data).unwrap();
+        let p = Paths { sys, data: data.clone(), rules: root.join("rules.conf"), proc: root.join("proc"), ss: Some(String::new()) };
+        let hold = |ms: u64| {
+            let f = std::fs::File::create(data.join(".lock")).unwrap();
+            // SAFETY: f is an open file.
+            assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                drop(f);
+            })
+        };
+        let mut probe = |_: &Kind| Cond::Unknown(String::new());
+        let t = hold(300);
+        let r = sample_at(&p, 1_798_000_000, true, &mut probe);
+        assert!(r.is_ok(), "{:?}", r.err());
+        t.join().unwrap();
+        let t = hold(3500);
+        assert_eq!(sample_at(&p, 1_798_000_060, true, &mut probe).unwrap_err(), "another sample is running");
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
