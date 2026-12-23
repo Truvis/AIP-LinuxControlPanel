@@ -1447,6 +1447,43 @@ fn sshd_installed(ctx: &Ctx) -> bool {
     ctx.exists("/etc/ssh/sshd_config") || ctx.exists("/usr/sbin/sshd")
 }
 
+/// A connection no Match block is likely to be about, for `sshd -T -C` (sshd(8)): addresses from
+/// the documentation range, a user there isn't.
+const NOBODY: &str = "user=ctrlpanel-nobody,host=ctrlpanel.invalid,addr=192.0.2.1,laddr=192.0.2.2,lport=1";
+
+/// The command that prints the settings in effect. `sshd -T` alone answers for no connection at
+/// all, and stops at a `Match LocalPort` or LocalAddress, which asks for one.
+fn sshd_test(ctx: &Ctx) -> Vec<String> {
+    let sshd = ctx.bin("sshd");
+    let o = ctx.cmd(&[&sshd, "-T"]);
+    if !o.ok() && o.err.contains("not in connection test specification") { owned(&[&sshd, "-T", "-C", NOBODY]) } else { owned(&[&sshd, "-T"]) }
+}
+
+/// The settings in `sshd -T`'s output, several lines of one keyword joined with commas.
+fn sshd_output(out: &str) -> HashMap<String, String> {
+    let mut values: HashMap<String, String> = HashMap::new();
+    for (k, v) in out.lines().filter_map(|l| l.trim().split_once(' ')) {
+        let add = |e: &mut String| {
+            e.push(',');
+            e.push_str(v.trim());
+        };
+        values.entry(k.to_ascii_lowercase()).and_modify(add).or_insert_with(|| v.trim().to_string());
+    }
+    values
+}
+
+/// The global section's settings read from the files, after the unit's -o options, which win.
+fn sshd_from_files(ctx: &Ctx) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    for o in sshd_unit_options(ctx).iter().filter(|o| *o != "-o") {
+        if let Some((k, v)) = sshd_setting(o) {
+            values.entry(k).or_insert(v);
+        }
+    }
+    parse_sshd_file(ctx, "/etc/ssh/sshd_config", &mut values, 0);
+    values
+}
+
 /// Prefer `sshd -T` (root only): the effective configuration, after Includes, defaults and
 /// compiled-in settings. Otherwise approximate it from the files plus SSHD_DEFAULTS, and say
 /// why it is approximate.
@@ -1463,30 +1500,34 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions("/run/sshd", std::fs::Permissions::from_mode(0o755));
         }
-        let sshd = ctx.bin("sshd");
         // with the options its unit gives it: -o on the command line wins over every file
-        let with = |test: &str| [vec![sshd.clone(), test.to_string()], sshd_unit_options(ctx)].concat();
-        let run = |test: &str| ctx.cmd(&with(test).iter().map(String::as_str).collect::<Vec<_>>());
-        let mut o = run("-T");
+        let run = |argv: Vec<String>| ctx.cmd(&[argv, sshd_unit_options(ctx)].concat().iter().map(String::as_str).collect::<Vec<_>>());
+        let test = sshd_test(ctx);
+        let made_up = test.len() > 2;
+        let mut o = run(test);
         // sshd -T loads the host keys and stops without them. Arch generates them when sshd
         // first starts (sshdgenkeys.service), so an sshd that hasn't run yet has none. sshd -G
         // (sshd(8): "Parse and print configuration file") prints the same configuration without
         // loading them, where this OpenSSH has it.
         let no_keys = |o: &Output| o.err.contains("no hostkeys available") || o.out.contains("no hostkeys available");
         if !o.ok() && no_keys(&o) {
-            let g = run("-G");
+            let g = run(vec![ctx.bin("sshd"), "-G".into()]);
             if g.ok() {
                 o = g;
             }
         }
         if o.ok() {
-            let mut values: HashMap<String, String> = HashMap::new();
-            for line in o.out.lines() {
-                if let Some((k, v)) = line.trim().split_once(' ') {
-                    values.entry(k.to_ascii_lowercase()).and_modify(|e| {
-                        e.push(',');
-                        e.push_str(v.trim());
-                    }).or_insert_with(|| v.trim().to_string());
+            let mut values = sshd_output(&o.out);
+            if made_up {
+                // a block may be about the made-up connection after all (`Match User *,!root`):
+                // what one sets is read from the global section
+                let files = sshd_from_files(ctx);
+                for m in sshd_matched(ctx) {
+                    let default = SSHD_DEFAULTS.iter().find(|(k, _)| *k == m.key).map(|(_, v)| v.to_string());
+                    match files.get(&m.key).cloned().or(default) {
+                        Some(v) => values.insert(m.key, v),
+                        None => values.remove(&m.key),
+                    };
                 }
             }
             return Ok(Sshd { values, approximate: None });
@@ -1498,13 +1539,7 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
         }
         why = format!("sshd -T failed: {}", o.reason());
     }
-    let mut values = HashMap::new();
-    for o in sshd_unit_options(ctx).iter().filter(|o| *o != "-o") {
-        if let Some((k, v)) = sshd_setting(o) {
-            values.entry(k).or_insert(v);
-        }
-    }
-    parse_sshd_file(ctx, "/etc/ssh/sshd_config", &mut values, 0);
+    let mut values = sshd_from_files(ctx);
     for (k, v) in SSHD_DEFAULTS {
         values.entry(k.to_string()).or_insert_with(|| v.to_string());
     }
@@ -1562,7 +1597,15 @@ fn sshd_setting(l: &str) -> Option<(String, String)> {
     }
     let i = l.find(|c: char| c.is_whitespace() || c == '=')?;
     let v = l[i + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-    let v = v.split_once(" #").map_or(v, |(v, _)| v).trim();
+    // a # starts a comment where a word would, outside quotes (argv_split in OpenSSH's misc.c)
+    let (mut quoted, mut blank) = (false, true);
+    let end = v.find(|c: char| {
+        let comment = c == '#' && blank && !quoted;
+        quoted ^= c == '"';
+        blank = c.is_whitespace();
+        comment
+    });
+    let v = v[..end.unwrap_or(v.len())].trim();
     Some((l[..i].to_ascii_lowercase(), v.trim_matches('"').to_string()))
 }
 
@@ -1839,7 +1882,7 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     // Each setting must then be the effective one: an earlier file or a Match block could still
     // win.
     for (k, v) in settings {
-        plan.steps.push(Step::Verify { argv: vec![sshd.clone(), "-T".into()], expect: format!("{} {v}", k.to_ascii_lowercase()) });
+        plan.steps.push(Step::Verify { argv: sshd_test(ctx), expect: format!("{} {v}", k.to_ascii_lowercase()) });
     }
     let unit = ssh_unit(ctx);
     plan.after.push(vec!["systemctl".into(), ssh_apply_verb(ctx, &unit).into(), unit]);

@@ -1527,6 +1527,67 @@ fn ipv6_settings_of_each_interface() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// `sshd -T` stops at a `Match LocalPort` unless it is told a connection's port. Then the settings
+/// come from the files, what they don't set from sshd -T for a made-up connection, and what only a
+/// Match block sets isn't taken for everybody's; the fix verifies with the same connection.
+#[test]
+fn sshd_with_a_match_on_the_local_port() {
+    let why = "'Match LocalPort' in configuration but 'lport' not in connection test specification.\n";
+    let run = |tag: &str, conf: &str, given: &str| {
+        let root = tree(tag, &[("/etc/ssh/sshd_config", conf)]);
+        let at = format!("sshd -T -C {}", super::NOBODY);
+        let mut ctx = Ctx::fake(root.clone(), Family::Debian, &[(at.as_str(), 0, given)]);
+        if let Some(f) = &mut ctx.fake {
+            f.insert("sshd -T".into(), crate::util::Output { code: 255, out: String::new(), err: why.into() });
+        }
+        (ctx, root)
+    };
+    let conf = "PermitRootLogin yes\nMatch LocalPort 22\n PermitEmptyPasswords yes\n X11Forwarding no\n";
+    let (ctx, root) = run("lport", conf, "permitrootlogin yes\npermitemptypasswords yes\nx11forwarding no\nmaxauthtries 3\nmaxstartups 10:30:100\nciphers aes128-cbc\n");
+    for (id, want) in [("ssh-root-login", Status::Fail), ("ssh-empty-passwords", Status::Warn), ("ssh-max-auth-tries", Status::Pass), ("ssh-ciphers", Status::Fail)] {
+        let f = evaluate(&ctx, &check(id));
+        assert_eq!(f.status, want, "{id}: {f:?}");
+    }
+    let p = plan_fix(&ctx, &[&check("ssh-max-startups")]).unwrap();
+    assert!(p.steps.iter().any(|s| matches!(s, Step::Verify { argv, .. } if argv.join(" ") == format!("sshd -T -C {}", super::NOBODY))), "{:?}", p.steps);
+    let _ = std::fs::remove_dir_all(&root.0);
+    // any other complaint is the configuration's
+    let (mut ctx, root) = run("lport-broken", "Nonsense yes\n", "");
+    if let Some(f) = &mut ctx.fake {
+        f.insert("sshd -T".into(), crate::util::Output { code: 255, out: String::new(), err: "/etc/ssh/sshd_config: line 1: Bad configuration option: Nonsense\n".into() });
+    }
+    assert_eq!(evaluate(&ctx, &check("ssh-root-login")).status, Status::Error);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Certificates let people in without a line in any authorized_keys (T1098.004): the CA sshd
+/// trusts, for everybody or in a Match block, a key marked cert-authority, and the program that
+/// says whom a certificate is for.
+#[test]
+fn ssh_certificates_are_keys_too() {
+    let run = |tag: &str, t: &str, more: &[(&str, &str)]| {
+        let mut files = vec![("/etc/passwd", "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"), ("/etc/ssh/sshd_config", "UsePAM yes\n"), ("/etc/ssh/.ca.pub", "# ours\nssh-ed25519 AAAA ca\nssh-ed25519 BBBB ca2\n"), ("/usr/local/bin/who", "")];
+        files.retain(|f| !more.iter().any(|m| m.0 == f.0));
+        files.extend(more);
+        let root = tree(tag, &files);
+        let f = evaluate(&Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, t)]), &check("ssh-keys-audit"));
+        let _ = std::fs::remove_dir_all(&root.0);
+        f
+    };
+    // the test's own files belong to whoever runs it, which is a finding of its own unless it's root
+    let review = if crate::util::is_root() { Status::Warn } else { Status::Fail };
+    let has = |f: &Finding, a: &str, b: &str| f.items.iter().any(|i| i.contains(a) && i.contains(b));
+    let f = run("ca", "trustedusercakeys /etc/ssh/.ca.pub\n", &[]);
+    assert!(f.status == review && has(&f, "/etc/ssh/.ca.pub", "2 key"), "{f:?}");
+    let f = run("ca-match", "trustedusercakeys none\n", &[("/etc/ssh/sshd_config", "Match Address 203.0.113.9\n TrustedUserCAKeys /etc/ssh/.ca.pub\n")]);
+    assert!(f.status == review && has(&f, "/etc/ssh/sshd_config:2", "any account"), "{f:?}");
+    let f = run("ca-key", "", &[("/home/alice/.ssh/authorized_keys", "cert-authority,principals=\"a\" ssh-ed25519 AAAA ca\n")]);
+    assert!(f.status == Status::Warn && has(&f, "/home/alice/.ssh/authorized_keys", "cert-authority"), "{f:?}");
+    let f = run("ca-command", "trustedusercakeys none\nauthorizedprincipalscommand /tmp/x %u\n", &[]);
+    assert!(f.status == Status::Fail && f.items[0].contains("AuthorizedPrincipalsCommand /tmp/x"), "{f:?}");
+    assert_eq!(run("ca-none", "trustedusercakeys none\nauthorizedprincipalscommand none\nauthorizedkeyscommand none\n", &[]).status, Status::Pass);
+}
+
 /// What a Match block or the unit's command line makes of a setting that is right in the global
 /// section: a failure for everyone, a warning for some; a block that tightens is quiet, and the
 /// fix, which writes the global section, says where to look instead.
@@ -1564,6 +1625,14 @@ fn sshd_settings_outside_the_global_section() {
     }
     let (f, e) = run("unit-opts", inc, "SSHD_OPTS=\"-o PermitRootLogin=yes\"\n", "ssh-root-login");
     assert!(f.status == Status::Fail && e.contains("command line"), "{f:?} {e}");
+
+    // a comment after a tab, a # in quotes and one in a word: the first is no part of a value
+    for (i, line) in ["X11Forwarding no\t# none", "X11Forwarding \"no\" # none", "X11Forwarding no #", "Banner \"/etc/a #b\" # x"].iter().enumerate() {
+        let (f, _) = run(&format!("match-comment-{i}"), &format!("{inc}Match User git\n  {line}\n"), "", "ssh-x11");
+        assert_eq!(f.status, Status::Pass, "{line}: {f:?}");
+    }
+    assert_eq!(super::sshd_setting("Banner \"/etc/a #b\"\t# x"), Some(("banner".into(), "/etc/a #b".into())));
+    assert_eq!(super::sshd_setting("DenyUsers a#b # x"), Some(("denyusers".into(), "a#b".into())));
 
     // without root: an included file's Match is its own; what follows the Include still counts
     let root = tree("match-files", &[("/etc/ssh/sshd_config", "Include /etc/ssh/sshd_config.d/*.conf\nX11Forwarding yes # wanted\nPermitEmptyPasswords yes\n"), ("/etc/ssh/sshd_config.d/10-backup.conf", "Match User backup\n  X11Forwarding no\n"), ("/etc/ssh/sshd_config.d/20-x.conf", "MaxAuthTries 3\n")]);

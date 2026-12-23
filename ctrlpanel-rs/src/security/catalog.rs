@@ -694,8 +694,8 @@ pub fn all() -> Vec<Check> {
             .refs(r("ensure_redhat_gpgkey_installed", "1.2.1.1", "", "1.2.1.1", "1.2.1.1", "RHEL-09-214010").also("ATT&CK T1195.002; sources.list(5) Signed-By; apt-key(8) (deprecated; /etc/apt/keyrings since APT 2.4); dnf.conf(5) gpgkey")),
         Check::new("ssh-keys-audit", "No SSH keys on system or no-login accounts", C::Ssh, High,
             Custom { detect: crate::security::extra::ssh_keys_detect, fix: None },
-            "A key on a system account or one with nologin still opens tunnels (ssh -N) unless restrict or a forced command limits it; intruders plant keys where nobody looks (Outlaw/Dota3 adds its own). Also flags authorized_keys2, environment= options, and an AuthorizedKeysCommand others can replace.")
-            .refs(r("", "", "", "", "", "").also("ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand; sshd(8) AUTHORIZED_KEYS FILE FORMAT")),
+            "A key on a system account or one with nologin still opens tunnels (ssh -N) unless restrict or a forced command limits it; intruders plant keys where nobody looks (Outlaw/Dota3 adds its own). Also flags authorized_keys2, environment= options, an AuthorizedKeysCommand or AuthorizedPrincipalsCommand others can replace, and, for review, every CA whose certificates let people in without a key on file.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand, TrustedUserCAKeys; sshd(8) AUTHORIZED_KEYS FILE FORMAT")),
         Check::new("acct-root-path", "root's PATH holds only root's directories", C::Accounts, High,
             Custom { detect: crate::security::extra::root_path_detect, fix: None },
             "A directory in root's PATH that another user can write (or the current directory, an empty entry) lets them plant a program root runs by name.")
