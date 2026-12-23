@@ -1072,15 +1072,20 @@ impl App {
                 dirty = true;
             }
             // the terminal panel's shell wrote something
-            if let Some(t) = &mut self.term
-                && t.pump()
-            {
-                if t.exited {
+            let mut behind = false;
+            if let Some(t) = &mut self.term {
+                let was = t.exited;
+                if t.pump() {
+                    dirty = self.term_open || dirty;
+                }
+                if t.exited && !was {
                     crate::term::journal("terminal panel: the shell ended");
                 }
-                dirty = self.term_open || dirty;
+                behind = t.behind;
             }
-            if dirty || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
+            // while its output comes faster than it can be shown, 30 frames a second are plenty: the
+            // time goes to taking it in
+            if (dirty && !(behind && last_draw.elapsed() < Duration::from_millis(33))) || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
                 t.draw(|f| {
                     self.draw(f);
                     crate::glyphs::apply(f.buffer_mut());
@@ -1089,8 +1094,9 @@ impl App {
                 dirty = false;
             }
             // Wait at most 80 ms for input, so spinners and countdowns keep moving; 16 ms while
-            // something slides or fades, so it moves smoothly and arrives quickly.
-            if event::poll(Duration::from_millis(if moving() { 16 } else { 80 }))? {
+            // something slides or fades, so it moves smoothly and arrives quickly; not at all while
+            // the terminal panel has more output waiting.
+            if event::poll(Duration::from_millis(if behind { 0 } else if moving() { 16 } else { 80 }))? {
                 dirty = true;
                 match event::read()? {
                     // Presses only: a terminal with keyboard enhancement turned on also reports releases and
