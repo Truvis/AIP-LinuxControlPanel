@@ -1721,9 +1721,16 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
 /// "was interrupted"), which is worse than waiting.
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 
-/// The time limit for a command: longer for package managers.
+/// How long a btrfs balance may take: it moves the file system's data, days of it on a big one, and
+/// stopping it is a failure where nothing failed.
+const BALANCE_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// The time limit for a command: longer for package managers and a balance.
 fn step_timeout(argv: &[String]) -> Duration {
     let prog = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("");
+    if prog == "btrfs" && argv.get(1).is_some_and(|a| a == "balance") {
+        return BALANCE_TIMEOUT;
+    }
     if matches!(prog, "apt-get" | "apt" | "aptitude" | "dpkg" | "unattended-upgrade" | "dnf" | "dnf5" | "yum" | "microdnf" | "pacman" | "zypper" | "flatpak" | "snap") { PACKAGE_TIMEOUT } else { STEP_TIMEOUT }
 }
 
@@ -1979,6 +1986,9 @@ mod tests {
         assert!(rollback_note(&[file, up], &["x: failed".into()]).ends_with("can't be undone (apt-get update); rollback problems: x: failed"));
         assert_eq!(step_timeout(&["/usr/bin/apt-get".into(), "upgrade".into()]), PACKAGE_TIMEOUT);
         assert_eq!(step_timeout(&["systemctl".into()]), STEP_TIMEOUT);
+        // a balance of a big file system takes days, and stopping it is reported as a failure
+        assert!(step_timeout(&owned(&["btrfs", "balance", "start", "-dusage=50", "/"])) >= Duration::from_secs(7 * 86_400));
+        assert_eq!(step_timeout(&owned(&["btrfs", "subvolume", "delete", "/x"])), STEP_TIMEOUT);
         // a 404 from out-of-date lists: refresh and run again (not for apt-get update itself)
         let out = |e: &str| crate::util::Output { code: 100, out: String::new(), err: e.into() };
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
