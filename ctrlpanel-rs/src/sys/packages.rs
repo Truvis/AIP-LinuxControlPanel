@@ -7,9 +7,12 @@
 //! is exercised against a real system in the test suite; dnf and pacman follow their docs.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::distro::Family;
-use crate::util::{run, run_timeout, sanitize, which};
+use crate::fsys::Root;
+use crate::util::{run, run_timeout, sanitize, which, Output};
 
 /// One pending update.
 #[derive(Clone, Debug, Default)]
@@ -211,10 +214,63 @@ pub fn dnf_advisories(out: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The updates apt offers, a line each: seconds of work, and both the Packages section and the
+/// audit want it when the panel starts.
+const APT_LIST: [&str; 3] = ["apt", "list", "--upgradable"];
+
+/// What an answer from apt was read from: each file's and directory's path, inode, size, and
+/// modification and change times.
+type AptState = Vec<(PathBuf, [i64; 6])>;
+
+/// What [`APT_LIST`] last printed for Packages, and from what, for the audit to take. Locked
+/// while apt runs, so an audit that asks meanwhile waits for that answer.
+static APT_LISTED: Mutex<Option<(AptState, Output)>> = Mutex::new(None);
+
+/// Everything [`APT_LIST`] answers from: dpkg's record of what is installed (and its journal), the
+/// package lists, and the sources, pins and settings in /etc/apt. A package installed, a list
+/// refreshed or a source turned off changes it, whoever does it, in the panel or outside it.
+fn apt_state(root: &Root) -> AptState {
+    use std::os::unix::fs::MetadataExt;
+    let mut v = Vec::new();
+    let mut todo: Vec<(PathBuf, usize)> = [("/var/lib/dpkg/status", 0), ("/var/lib/dpkg/updates", 0), ("/var/lib/dpkg/arch", 0), ("/var/lib/apt/lists", 0), ("/etc/apt", 2)].map(|(p, d)| (root.p(p), d)).into();
+    while let Some((p, depth)) = todo.pop() {
+        let Ok(m) = std::fs::metadata(&p) else { continue };
+        if depth > 0 {
+            todo.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| (e.path(), depth - 1)));
+        }
+        v.push((p, [m.ino() as i64, m.size() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()]));
+    }
+    v.sort();
+    v
+}
+
+/// Ask apt with `ask`, and keep a good answer in `kept` with what it was read from. What it is
+/// read from is noted first: a change while apt runs makes the answer one to ask for again.
+fn apt_ask(kept: &Mutex<Option<(AptState, Output)>>, root: &Root, ask: impl FnOnce() -> Output) -> Output {
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    let state = apt_state(root);
+    let o = ask();
+    *kept = o.ok().then(|| (state, o.clone()));
+    o
+}
+
+/// The answer in `kept`, once, if nothing it was read from has changed since.
+fn apt_kept(kept: &Mutex<Option<(AptState, Output)>>, root: &Root) -> Option<Output> {
+    let (state, o) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    (state == apt_state(root)).then_some(o)
+}
+
+/// [`APT_LIST`] for the audit: the answer Packages just had, where it still holds, else apt's own.
+/// Packages itself always asks apt.
+pub fn apt_upgradable(ctx: &crate::security::Ctx) -> Output {
+    let kept = if ctx.is_fake() { None } else { apt_kept(&APT_LISTED, &ctx.root) };
+    kept.unwrap_or_else(|| ctx.cmd(&APT_LIST))
+}
+
 pub fn updates(f: Family) -> Result<Vec<Update>, String> {
     match f {
         Family::Debian => {
-            let o = run(&["apt", "list", "--upgradable"]);
+            let o = apt_ask(&APT_LISTED, &Root::default(), || run(&APT_LIST));
             if !o.ok() {
                 return Err(o.reason());
             }
@@ -1039,6 +1095,44 @@ pub fn recent_changes(f: Family, n: usize) -> Vec<Change> {
 
 #[cfg(test)]
 mod tests {
+    /// The audit takes the answer Packages had from apt, once, and never one from before a change
+    /// to the packages, the lists or the sources, whether the panel made it or not.
+    #[test]
+    fn apts_answer_is_shared_until_something_changes() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-aptlist-{}", std::process::id())));
+        let write = |p: &str, t: &str| {
+            let p = root.p(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            // as dpkg and apt write: a new file renamed over the old one
+            std::fs::write(p.with_extension("new"), t).unwrap();
+            std::fs::rename(p.with_extension("new"), &p).unwrap();
+        };
+        write("/var/lib/dpkg/status", "Package: a\n");
+        write("/var/lib/apt/lists/x_InRelease", "Origin: x\n");
+        write("/etc/apt/sources.list.d/x.list", "deb x\n");
+        let kept = Mutex::new(None);
+        let ask = |code: i32, out: &str| apt_ask(&kept, &root, || Output { code, out: out.into(), err: String::new() }).out;
+        let take = || apt_kept(&kept, &root).map(|o| o.out);
+        assert_eq!(take(), None, "nothing asked yet");
+        assert_eq!(ask(0, "one"), "one");
+        assert_eq!((take().as_deref(), take()), (Some("one"), None), "taken once: the next audit asks again");
+        for (what, path) in [("a package changed", "/var/lib/dpkg/status"), ("the lists were refreshed", "/var/lib/apt/lists/x_InRelease"), ("a source was edited", "/etc/apt/sources.list.d/x.list"), ("a pin was added", "/etc/apt/preferences.d/p")] {
+            ask(0, "old");
+            // the same length and content: it is the file that was replaced
+            write(path, &std::fs::read_to_string(root.p(path)).unwrap_or_default());
+            assert_eq!(take(), None, "{what}");
+        }
+        // changed while apt was running
+        apt_ask(&kept, &root, || {
+            write("/var/lib/dpkg/status", "Package: b\n");
+            Output::default()
+        });
+        assert_eq!(take(), None);
+        ask(100, "E: broken");
+        assert_eq!(take(), None, "a failure is asked again");
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
     /// The repositories dnf couldn't reach (AlmaLinux 9's dnf 4, Fedora's dnf5, EL 7's yum).
     #[test]
     fn unavailable_repositories() {

@@ -1240,7 +1240,7 @@ fn dnf_query(ctx: &Ctx, args: &[&str]) -> (crate::util::Output, bool) {
 pub fn pending_sec_detect(ctx: &Ctx, _: &Check) -> Finding {
     match ctx.family {
         Family::Debian => {
-            let o = ctx.cmd(&["apt", "list", "--upgradable"]);
+            let o = packages::apt_upgradable(ctx);
             if !o.ok() {
                 return Finding::error(format!("apt list --upgradable: {}", o.reason()));
             }
