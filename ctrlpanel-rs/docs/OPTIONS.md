@@ -151,7 +151,8 @@ Tasks: `pkg-cache`, `orphans`, `old-kernels`, `journal` (older than 4 weeks), `t
 (systemd-tmpfiles), `crash-dumps`, `rotated-logs` (older than 30 days), `containers` (docker or
 podman prune; volumes and tagged images kept), `snap-revisions`, `journal-size` (journal over
 500 MB: vacuum to 500 MB), `dpkg-configs` (settings left by removed Debian packages: `dpkg
---purge`, the files backed up first), `flatpak-unused` (runtimes no app uses), `thumbnails`,
+--purge`, the files saved first; a package whose purge script could remove more than settings is
+left alone and named), `flatpak-unused` (runtimes no app uses), `thumbnails`,
 `dev-caches` (pip, npm, yarn, Go build, Cargo registry caches in each home) and `trash`.
 
 ### Startup

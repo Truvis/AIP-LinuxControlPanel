@@ -1854,7 +1854,8 @@ Details that matter:
 
 Each task measures first and lists its candidates. The plan runs the distribution's own
 tool; the only direct deletions are crash dumps and old rotated logs, and those are listed
-file by file in the preview. All clean-ups are one-way.
+file by file in the preview. Clean-ups are one-way, except that `dpkg-configs` saves the settings
+it removes, so a rollback puts them back.
 
 | Task | Debian / Ubuntu | RHEL family | Arch family |
 |---|---|---|---|
@@ -1867,6 +1868,7 @@ file by file in the preview. All clean-ups are one-way.
 | `rotated-logs` | compressed, numbered or dated logrotate files under /var/log older than 30 days | same | same |
 | `containers` | `docker system prune -f` or `podman system prune -f` (volumes and tagged images kept) | same | same |
 | `snap-revisions` | `snap remove NAME --revision=N` for disabled revisions | if snap is installed | if snap is installed |
+| `dpkg-configs` | `dpkg --purge` of packages removed without it, their configuration files saved first. A package whose own purge script does more than remove settings in /etc, or asks debconf (PostgreSQL's deletes its databases), is left alone and named | n/a | n/a |
 
 ## Distribution support
 
