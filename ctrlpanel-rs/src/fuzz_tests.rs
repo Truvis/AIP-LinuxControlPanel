@@ -168,7 +168,7 @@ fn parsers_never_panic() {
         for tool in ["ufw", "firewalld"] {
             let f: Vec<String> = (0..4).map(|_| text(&mut r, 3)).collect();
             if let Ok(rule) = mg::fw_rule(tool, &f[0], &f[1], &f[2], &f[3]) {
-                let _ = mg::fw_plan(&rule, seed % 2 == 0, true);
+                let _ = crate::sys::firewall::ufw_change(&crate::security::Ctx::fake(Root::default(), Family::Debian, &[]), &mg::ufw_rules(&t), std::slice::from_ref(&rule), std::slice::from_ref(&rule), seed % 2 == 0);
             }
         }
         let _ = mg::valid_name(&k);

@@ -152,6 +152,9 @@ pub struct NftRule {
     pub chain: String,
     pub handle: u64,
     pub comment: Option<String>,
+    /// The interface name it matches, a trailing * included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iifname: Option<String>,
 }
 
 /// The ruleset: its chains and rules.
@@ -176,6 +179,11 @@ fn unconditional_verdict(expr: &[Value]) -> Option<String> {
     let (last, before) = expr.split_last()?;
     let verdict = ["drop", "reject", "accept"].into_iter().find(|v| last.get(v).is_some())?;
     before.iter().all(|e| e.get("counter").is_some() || e.get("log").is_some()).then(|| verdict.to_string())
+}
+
+/// The interface a rule's `iifname` match names, if it has one.
+fn iifname_of(expr: &[Value]) -> Option<String> {
+    expr.iter().filter_map(|e| e.get("match")).find(|m| m.pointer("/left/meta/key").and_then(Value::as_str) == Some("iifname"))?.get("right")?.as_str().map(str::to_string)
 }
 
 /// Parse `nft -j list ruleset` (libnftables-json(5)): tables (with their dormant flag), chains
@@ -218,7 +226,7 @@ pub fn parse_nft(json: &str) -> Result<Ruleset, String> {
                     c.ufw_jumps += 1;
                 }
             }
-            set.rules.push(NftRule { family, table, chain, handle: r.get("handle").and_then(Value::as_u64).unwrap_or(0), comment: r.get("comment").and_then(Value::as_str).map(str::to_string) });
+            set.rules.push(NftRule { family, table, chain, handle: r.get("handle").and_then(Value::as_u64).unwrap_or(0), comment: r.get("comment").and_then(Value::as_str).map(str::to_string), iifname: iifname_of(&expr) });
         }
     }
     for c in &mut set.chains {
@@ -531,9 +539,11 @@ fn nft_name(s: &str) -> bool {
 }
 
 /// A comment of ours: the tag and the rule's text in ufw's words (so the form can read it back),
-/// only characters a shell line and nft's parser take as they are.
+/// only characters a single-quoted shell word and nft's quoted string take as they are. The rule
+/// is made again from it, so every character an interface may have (fw_iface_check: eth+, ppp*)
+/// has to be kept.
 fn comment_of(text: &str) -> String {
-    format!("{TAG}{text}").chars().filter(|c| c.is_ascii_alphanumeric() || " .:/-_,".contains(*c)).take(120).collect()
+    format!("{TAG}{text}").chars().filter(|c| c.is_ascii_alphanumeric() || " .:/-_,+*@".contains(*c)).take(120).collect()
 }
 
 /// The text of a rule on an interface, in ufw's words: `ACTION in on IF [from ADDR] to any port
@@ -630,11 +640,21 @@ pub fn nft_rules(st: &State) -> Vec<Rule> {
     rs.rules
         .iter()
         .filter(|r| (&r.family, &r.table, &r.chain) == (&chain.0, &chain.1, &chain.2))
-        .filter_map(|r| r.comment.as_deref()?.strip_prefix(TAG).map(str::to_string))
-        .filter_map(|text| {
+        .filter_map(|r| Some((r.comment.as_deref()?.strip_prefix(TAG)?.to_string(), r.iifname.clone())))
+        .filter_map(|(text, iifname)| {
             let (action, port, proto, from) = crate::sys::manage::fw_fields(&text)?;
-            let iface = crate::sys::manage::fw_iface(&text).unwrap_or_default();
-            nft_rule_on(chain, &action, &port, &proto, if from == "any" { "" } else { &from }, &iface).ok()
+            let mut iface = crate::sys::manage::fw_iface(&text).unwrap_or_default();
+            // an older ctrlpanel left the + of ppp+ out of the comment: the rule itself has it
+            if !iface.is_empty() && !iface.ends_with(['+', '*']) && iifname.as_deref() == Some(format!("{iface}*").as_str()) {
+                iface.push('+');
+            }
+            let mut r = nft_rule_on(chain, &action, &port, &proto, if from == "any" { "" } else { &from }, &iface).ok()?;
+            // found again by the comment it has now, not the one it would get today
+            let live = comment_of(&text);
+            if live == format!("{TAG}{text}") {
+                r.del = vec![nft_delete(chain, &live)];
+            }
+            Some(r)
         })
         .collect()
 }
@@ -761,11 +781,13 @@ pub fn ipt_saver(ctx: &Ctx) -> Option<Vec<String>> {
     None
 }
 
-/// The include file's lines for a set of our rules: each rule's add command, as nft reads it from
-/// a file (`insert rule ...`).
+/// The include file's lines for our rules, given in the chain's order (the first checked first):
+/// each rule's add command, as nft reads it from a file (`insert rule ...`). An insert puts its
+/// rule at the top, above the ones before it in the file, so the last rule is written first: the
+/// chain comes out of a reload in the order it had.
 pub fn include_text(rules: &[Rule]) -> String {
     let mut s = String::from("# ctrlpanel's own firewall rules, loaded last by the main nftables configuration.\n# Written by ctrlpanel: change them with ctrlpanel (Network > Rules) or by hand, then nft -c -f to check.\n");
-    for r in rules {
+    for r in rules.iter().rev() {
         if let Some(a) = r.add.first() {
             s.push_str(&a[1..].join(" "));
             s.push('\n');
@@ -958,67 +980,527 @@ pub fn replace_plan(ctx: &Ctx, st: &State, old: &Rule, new: &Rule, systemd: bool
     batch_plan(ctx, st, std::slice::from_ref(old), std::slice::from_ref(new), None, systemd)
 }
 
+/// One command of a change to the rules, and the one that takes it back. Undos run last to first,
+/// so each is written for the rules as they are right after its own command.
+type Cmd = (Vec<String>, Vec<String>);
+
+/// A change to the rules: its commands, the rules that were there already (nothing is run for
+/// them, and nothing may take them away on a rollback), and what the preview says about it.
+#[derive(Debug, Default)]
+pub(crate) struct Change {
+    pub(crate) cmds: Vec<Cmd>,
+    pub(crate) there: Vec<String>,
+    pub(crate) notes: Vec<String>,
+}
+
+/// `at`, which adds a rule at its place, or `plain`, which adds it where the tool puts a new one,
+/// when the tool refuses the place: by the time an undo runs there may be fewer rules.
+fn placed(at: &[String], plain: &[String]) -> Vec<String> {
+    crate::engine::owned(&["sh", "-c", &format!("{} 2>/dev/null || {}", crate::sys::keep::line(at), crate::sys::keep::line(plain))])
+}
+
+/// `argv` with `words` put in at `i`.
+fn with_words(argv: &[String], i: usize, words: &[&str]) -> Vec<String> {
+    let mut v = argv.to_vec();
+    v.splice(i..i, words.iter().map(|w| w.to_string()));
+    v
+}
+
+/// The number and the protocol of a service name, as ufw looks it up in /etc/services: any when
+/// it is there for both tcp and udp.
+fn service_port(ctx: &Ctx, name: &str) -> Option<(String, &'static str)> {
+    let text = ctx.file("/etc/services")?;
+    let (mut port, mut tcp, mut udp) = (None, false, false);
+    for l in text.lines() {
+        let w: Vec<&str> = l.split('#').next().unwrap_or("").split_whitespace().collect();
+        let Some((num, proto)) = w.get(1).and_then(|p| p.split_once('/')) else { continue };
+        if w[0] == name || w[2..].contains(&name) {
+            port.get_or_insert_with(|| num.to_string());
+            tcp |= proto == "tcp";
+            udp |= proto == "udp";
+        }
+    }
+    Some((port?, if tcp == udp { "any" } else if tcp { "tcp" } else { "udp" }))
+}
+
+/// A ufw rule taken apart: as `ufw show added` prints one, or as it was typed.
+#[derive(Debug, Default)]
+struct UfwRule {
+    route: bool,
+    action: String,
+    /// in or out (a route rule: in).
+    dir: String,
+    /// The interfaces after `in on` and `out on`.
+    ifs: [String; 2],
+    /// log or log-all.
+    log: String,
+    /// From and to: the address (any for none), `port` or `app`, and which.
+    addr: [String; 2],
+    what: [&'static str; 2],
+    port: [String; 2],
+    proto: String,
+    comment: String,
+}
+
+impl UfwRule {
+    fn parse(ctx: &Ctx, text: &str) -> UfwRule {
+        let words = shell_words(text);
+        let mut w = words.iter().map(String::as_str).peekable();
+        let mut r = UfwRule { route: w.next_if_eq(&"route").is_some(), dir: "in".into(), addr: ["any".into(), "any".into()], proto: "any".into(), ..Default::default() };
+        r.action = w.next().unwrap_or("").to_string();
+        let mut end = 1;
+        while let Some(x) = w.next() {
+            match x {
+                "in" | "out" => {
+                    if w.next_if_eq(&"on").is_some() {
+                        r.ifs[usize::from(x == "out")] = w.next().unwrap_or("").to_string();
+                    }
+                    if !r.route {
+                        r.dir = x.to_string();
+                    }
+                }
+                "log" | "log-all" => r.log = x.to_string(),
+                "comment" => r.comment = w.next().unwrap_or("").to_string(),
+                "from" | "to" => {
+                    end = usize::from(x == "to");
+                    r.addr[end] = network(w.next().unwrap_or("any"));
+                }
+                "proto" => r.proto = w.next().unwrap_or("any").to_string(),
+                // `app NAME`, `port P`, or the short form: P, P/PROTO, a service or an application
+                x => {
+                    let p = if matches!(x, "port" | "app") { w.next().unwrap_or("any") } else { x };
+                    let (num, proto) = p.split_once('/').map_or((p, None), |(a, b)| (a, Some(b)));
+                    let (what, port, proto) = if x == "app" {
+                        ("app", p.to_string(), None)
+                    } else if num.starts_with(|c: char| c.is_ascii_digit()) {
+                        let mut list: Vec<&str> = num.split(',').collect();
+                        list.sort_unstable();
+                        ("port", list.join(","), proto)
+                    } else if let Some((n, pr)) = service_port(ctx, num) {
+                        ("port", n, proto.or((r.proto == "any").then_some(pr)))
+                    } else {
+                        ("app", p.to_string(), None)
+                    };
+                    (r.what[end], r.port[end]) = (what, port);
+                    if let Some(proto) = proto {
+                        r.proto = proto.to_string();
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// What it applies to: all of it but the action, the logging and the comment. ufw keeps one rule
+    /// for each: `ufw allow 22/tcp` over `limit 22/tcp comment 'SSH'` replaces that rule where it
+    /// stands ("Rule updated"), and `ufw delete allow 22/tcp` then leaves none (UFWRule.match in its
+    /// common.py).
+    fn applies_to(&self) -> String {
+        format!("{} {} {:?} {:?} {:?} {:?} {}", self.route, self.dir, self.ifs, self.addr, self.what, self.port, self.proto)
+    }
+
+    /// Whether it names an address of the IPv6 (or IPv4) family: it is then a rule of that one only.
+    fn names(&self, v6: bool) -> bool {
+        self.addr.iter().any(|a| a.split('/').next().is_some_and(|a| if v6 { a.parse::<std::net::Ipv6Addr>().is_ok() } else { a.parse::<std::net::Ipv4Addr>().is_ok() }))
+    }
+
+    /// The command that adds the IPv6 (or IPv4) half of a rule of both families. ufw keeps the
+    /// halves as two rules, and `ufw show added` prints them as the one they came from.
+    fn half(&self, v6: bool) -> Vec<String> {
+        let mut v = vec!["ufw"];
+        if self.route {
+            v.push("route");
+        }
+        v.push(&self.action);
+        for (dir, i) in ["in", "out"].iter().zip(&self.ifs) {
+            if !i.is_empty() {
+                v.extend([dir, "on", i]);
+            } else if *dir == "out" && self.dir == "out" {
+                v.push(dir);
+            }
+        }
+        if !self.log.is_empty() {
+            v.push(&self.log);
+        }
+        for (n, end) in ["from", "to"].into_iter().enumerate() {
+            let any = if n == 1 { "any" } else if v6 { "::/0" } else { "0.0.0.0/0" };
+            if n == 0 || !self.port[n].is_empty() {
+                v.extend([end, any]);
+            }
+            if !self.port[n].is_empty() {
+                v.extend([self.what[n], &self.port[n]]);
+            }
+        }
+        if self.proto != "any" {
+            v.extend(["proto", &self.proto]);
+        }
+        if !self.comment.is_empty() {
+            v.extend(["comment", &self.comment]);
+        }
+        crate::engine::owned(&v)
+    }
+}
+
+/// An address or a network as ufw writes it: no /32 or /128, and an IPv4 network without host
+/// bits. Anything else as it is.
+fn network(a: &str) -> String {
+    use std::net::IpAddr;
+    let (ip, p) = a.split_once('/').unwrap_or((a, ""));
+    match (ip.parse::<IpAddr>(), p.parse::<u32>()) {
+        (Ok(IpAddr::V4(i)), Ok(p)) if p < 32 => format!("{}/{p}", std::net::Ipv4Addr::from(u32::from(i) & (u32::MAX.checked_shl(32 - p).unwrap_or(0)))),
+        (Ok(IpAddr::V6(i)), Ok(p)) if p < 128 => format!("{i}/{p}"),
+        (Ok(i), _) => i.to_string(),
+        _ => a.to_string(),
+    }
+}
+
+/// ufw's rules as its files keep them, IPv4's (user.rules) and IPv6's (user6.rules), one `### tuple
+/// ###` line each: for every line, which of the rules of `ufw show added` it belongs to. That
+/// listing has a rule of both families once, and an app profile of several port lists once.
+/// `ufw insert` counts these lines (see [`UfwPlace::put`]). None when they don't add up to the `n` rules listed.
+fn ufw_lists(ctx: &Ctx, n: usize) -> Option<[Vec<usize>; 2]> {
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    let lists = ["/etc/ufw/user.rules", "/etc/ufw/user6.rules"].map(|f| {
+        let text = ctx.file(f).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| l.strip_prefix("### tuple ### "))
+            .map(|l| {
+                // ACTION PROTO DPORT DST SPORT SRC [DAPP SAPP] DIRECTION [comment=HEX]
+                let mut t: Vec<String> = l.split_whitespace().map(|w| if w == "::/0" { "0.0.0.0/0".to_string() } else { w.to_string() }).collect();
+                if t.iter().filter(|w| !w.starts_with("comment=")).count() >= 8 {
+                    t[1].clear();
+                    for (app, port) in [(6, 2), (7, 4)] {
+                        if t[app] != "-" {
+                            t[port].clear();
+                        }
+                    }
+                }
+                seen.iter().position(|x| *x == t).unwrap_or_else(|| {
+                    seen.push(t);
+                    seen.len() - 1
+                })
+            })
+            .collect::<Vec<usize>>()
+    });
+    (seen.len() == n).then_some(lists)
+}
+
+/// The command that adds a rule (or a half of one) at its place, and the plain one, which adds it
+/// last; the same twice when last is its place.
+type AtPlace = (Vec<String>, Vec<String>);
+
+/// Where a rule taken out of ufw's lists stood: its line in each, and the lists without it.
+struct UfwPlace {
+    at: [Option<usize>; 2],
+    lists: [Vec<usize>; 2],
+}
+
+impl UfwPlace {
+    /// Take rule `id` out of the lists.
+    fn take(lists: &mut [Vec<usize>; 2], id: usize) -> UfwPlace {
+        let at = [0, 1].map(|f| lists[f].iter().position(|x| *x == id));
+        lists.iter_mut().for_each(|l| l.retain(|x| *x != id));
+        UfwPlace { at, lists: lists.clone() }
+    }
+
+    /// The commands that put `rule` there, and whether all of it goes to its place. `back`: it is the rule that was there, and comes back
+    /// only in the families it had.
+    ///
+    /// `ufw insert N` places a rule of both families by its IPv4 half; the IPv6 one goes before the
+    /// twin of the IPv4 rule that follows, or last where that rule has none. Where this isn't its
+    /// place, the halves go in one by one (IPv6's first: its number counts IPv4's rules too).
+    fn put(&self, rule: &Rule, r: &UfwRule, back: bool) -> (Vec<AtPlace>, bool) {
+        let [v4, v6] = &self.lists;
+        // ufw takes a number up to how many rules a list has, an app profile counted once, but then
+        // counts its lines: below a profile of several port lists the last places can't be named
+        let count = |l: &[usize]| l.iter().collect::<BTreeSet<_>>().len();
+        let at = |f: usize, add: Vec<String>| {
+            let Some(p) = self.at[f] else { return ((add.clone(), add), false) };
+            if p == self.lists[f].len() {
+                return ((add.clone(), add), true);
+            }
+            if p >= count(&self.lists[f]) {
+                return ((add.clone(), add), false);
+            }
+            let n = if f == 1 { count(v4) + p + 1 } else { p + 1 };
+            ((with_words(&add, if r.route { 2 } else { 1 }, &["insert", &n.to_string()]), add), true)
+        };
+        let whole = |f: usize| {
+            let (cmd, placed) = at(f, rule.add[0].clone());
+            (vec![cmd], placed)
+        };
+        if r.names(true) {
+            return whole(1);
+        }
+        if r.names(false) || (v6.is_empty() && self.at[1].is_none()) {
+            return whole(0);
+        }
+        // the IPv6 half's place is found by numbers that count such a profile twice
+        let twice = |p: usize| (1..p).any(|i| v4[..i].contains(&v4[i]));
+        if let [Some(p), Some(q)] = self.at
+            && v4.get(p) == v6.get(q)
+            && !twice(p)
+        {
+            return whole(0);
+        }
+        let halves: Vec<_> = [1, 0].into_iter().filter(|f| self.at[*f].is_some() || !back).map(|f| at(f, r.half(f == 1))).collect();
+        let placed = halves.iter().all(|h| h.1);
+        (halves.into_iter().map(|h| h.0).collect(), placed)
+    }
+}
+
+/// A change to ufw's rules, given the ones it has (`ufw show added`). A rule that would replace one
+/// (see [`UfwRule::applies_to`]) is undone by adding that one again, which puts it back in the same
+/// place; a deleted one goes back to its place, and an edited one (`edit`: the one in `old` becomes
+/// the one in `new`) keeps it.
+pub(crate) fn ufw_change(ctx: &Ctx, have: &[Rule], old: &[Rule], new: &[Rule], edit: bool) -> Result<Change, String> {
+    use crate::sys::{keep, manage::ufw_delete};
+    let mut c = Change::default();
+    let applies: Vec<String> = have.iter().map(|r| UfwRule::parse(ctx, &r.text).applies_to()).collect();
+    if edit && UfwRule::parse(ctx, &old[0].text).applies_to() == UfwRule::parse(ctx, &new[0].text).applies_to() {
+        c.cmds.push((new[0].add[0].clone(), old[0].add[0].clone()));
+        return Ok(c);
+    }
+    let mut lists = ufw_lists(ctx, have.len());
+    let mut left: Vec<usize> = (0..have.len()).collect();
+    let mut place = None;
+    for o in old {
+        let id = have.iter().position(|h| h.text == o.text);
+        if id.is_none() && !have.is_empty() {
+            continue; // gone already: an undo would add it
+        }
+        place = id.and_then(|id| {
+            left.retain(|x| *x != id);
+            lists.as_mut().map(|l| UfwPlace::take(l, id))
+        });
+        let (cmds, exact) = place.as_ref().map_or_else(Default::default, |p| p.put(o, &UfwRule::parse(ctx, &o.text), true));
+        let back = match cmds {
+            v if v.iter().any(|(at, plain)| at != plain) || v.len() > 1 => {
+                let each: Vec<String> = v.iter().map(|(at, plain)| if at == plain { keep::line(plain) } else { format!("{{ {} 2>/dev/null || {}; }}", keep::line(at), keep::line(plain)) }).collect();
+                crate::engine::owned(&["sh", "-c", &each.join(" && ")])
+            }
+            _ => o.add[0].clone(),
+        };
+        if !exact {
+            c.notes.push(format!("a rollback may put {} last, not in its place: check the order then with ufw status numbered", o.text));
+        }
+        c.cmds.push((o.del[0].clone(), back));
+    }
+    for n in new {
+        let r = UfwRule::parse(ctx, &n.text);
+        match left.iter().find(|i| applies[**i] == r.applies_to()).map(|i| &have[*i]) {
+            Some(h) if UfwRule::parse(ctx, &h.text).action == r.action => c.there.push(h.text.clone()),
+            Some(h) if edit => return Err(format!("ufw already has {} for the same traffic: change that rule, or delete it first", h.text)),
+            Some(h) => {
+                c.cmds.push((n.add[0].clone(), h.add[0].clone()));
+                c.notes.push(format!("ufw keeps one rule for the same traffic: {} takes the place of {} (a rollback puts it back)", n.text, h.text));
+            }
+            None if edit => {
+                let (cmds, placed) = place.as_ref().map_or_else(|| (vec![(n.add[0].clone(), n.add[0].clone())], false), |p| p.put(n, &r, false));
+                c.cmds.extend(cmds.into_iter().map(|(at, plain)| (at, ufw_delete(&plain))));
+                if !placed {
+                    c.notes.push(format!("{} (or its IPv6 half) goes last, not in the old rule's place: check the order with ufw status numbered", n.text));
+                }
+            }
+            None => c.cmds.push((n.add[0].clone(), n.del[0].clone())),
+        }
+    }
+    Ok(c)
+}
+
+/// The ports of a firewall-cmd `--add-port=LOW[-HIGH]/PROTOCOL`: (low, high, protocol).
+fn port_arg(argv: &[String]) -> Option<(u16, u16, &str)> {
+    let (range, proto) = argv.last()?.strip_prefix("--add-port=")?.split_once('/')?;
+    let (lo, hi) = range.split_once('-').unwrap_or((range, range));
+    Some((lo.parse().ok()?, hi.parse().ok()?, proto))
+}
+
+/// A change to firewalld's rules in the default zone. A rule is several commands (now and
+/// permanent, tcp and udp), and firewall-cmd says success for one that changes nothing
+/// (ALREADY_ENABLED), so only what isn't there is added: its undo would take away what was.
+fn firewalld_change(ctx: &Ctx, old: &[Rule], new: &[Rule]) -> Change {
+    let mut c = Change::default();
+    // the add commands of what each configuration has; None when it can't be read
+    let list = |permanent: bool| -> Option<Vec<Vec<String>>> {
+        let q = |what: &str| if permanent { ctx.cmd(&["firewall-cmd", "--permanent", what]) } else { ctx.cmd(&["firewall-cmd", what]) };
+        let ports = q("--list-ports");
+        let rules = crate::sys::manage::firewalld_rules(&ports.out, &q("--list-services").out, &q("--list-rich-rules").out);
+        ports.ok().then(|| rules.into_iter().map(|r| r.add[usize::from(permanent)].clone()).collect())
+    };
+    let mut have = [list(false), list(true)];
+    let which = |add: &[String]| usize::from(add.iter().any(|a| a == "--permanent"));
+    let covers = |list: &[Vec<String>], add: &[String]| list.iter().any(|h| h == add || port_arg(h).zip(port_arg(add)).is_some_and(|(h, a)| h.2 == a.2 && h.0 <= a.0 && a.1 <= h.1));
+    for o in old {
+        for (del, add) in o.del.iter().zip(&o.add) {
+            let there = &mut have[which(add)];
+            // what the new rule has too stays, with no moment without it
+            if new.iter().any(|n| n.add.contains(add)) || there.as_ref().is_some_and(|l| !covers(l, add)) {
+                continue;
+            }
+            c.cmds.push((del.clone(), add.clone()));
+            there.iter_mut().for_each(|l| l.retain(|h| h != add));
+        }
+    }
+    for n in new {
+        let before = c.cmds.len();
+        for (add, del) in n.add.iter().zip(&n.del) {
+            let there = have[which(add)].get_or_insert_with(Vec::new);
+            if covers(there, add) {
+                continue;
+            }
+            // firewalld joins overlapping ranges: taking the new one away again would cut a piece
+            // out of the old one, so that is added again after it
+            if let Some((lo, hi, proto)) = port_arg(add) {
+                for h in there.iter().filter(|h| port_arg(h).is_some_and(|h| h.2 == proto && h.0 <= hi && lo <= h.1)) {
+                    c.cmds.push((vec!["true".into()], h.clone()));
+                }
+            }
+            c.cmds.push((add.clone(), del.clone()));
+            there.push(add.clone());
+        }
+        if c.cmds.len() == before {
+            c.there.push(n.text.clone());
+        }
+    }
+    c
+}
+
+/// A change to our iptables rules: a new rule goes to the top of INPUT, an edited one where the old
+/// one was, and an undo puts a deleted one back at its line.
+fn ipt_change(ctx: &Ctx, have: &[Rule], old: &[Rule], new: &[Rule], edit: bool) -> Change {
+    let mut c = Change::default();
+    // INPUT's rules in each tool, the first checked first, as -S writes them after "-A "
+    let mut lines: std::collections::BTreeMap<String, Vec<Vec<String>>> = ["iptables", "ip6tables"].map(|b| (b.to_string(), ctx.cmd(&[b, "-S", "INPUT"]).out.lines().filter_map(|l| l.trim().strip_prefix("-A ")).map(shell_words).collect())).into();
+    let mut at: std::collections::BTreeMap<String, usize> = Default::default();
+    let insert = |add: &[String], i: usize| if i == 0 { add.to_vec() } else { with_words(add, 3, &[&(i + 1).to_string()]) };
+    for o in old {
+        for (del, add) in o.del.iter().zip(&o.add) {
+            let list = lines.entry(del[0].clone()).or_default();
+            let i = list.iter().position(|l| *l == del[2..]);
+            if let Some(i) = i {
+                list.remove(i);
+                at.entry(del[0].clone()).or_insert(i);
+            }
+            c.cmds.push((del.clone(), match i.unwrap_or(0) { 0 => add.clone(), i => placed(&insert(add, i), add) }));
+        }
+    }
+    for n in new {
+        if have.iter().any(|h| h.text == n.text) {
+            c.there.push(n.text.clone());
+            continue;
+        }
+        for (add, del) in n.add.iter().zip(&n.del) {
+            let i = if edit { at.get(&add[0]).copied().unwrap_or(0) } else { 0 };
+            c.cmds.push((insert(add, i), del.clone()));
+        }
+    }
+    c
+}
+
+/// The same for our rules in the nftables chain `chain`; and the chain's own rules of ours after
+/// it, the first checked first, for the include file.
+fn nft_change(st: &State, chain: &(String, String, String), old: &[Rule], new: &[Rule], edit: bool) -> (Change, Vec<Rule>) {
+    let mut c = Change::default();
+    let mut ours = nft_rules(st);
+    // each rule of the chain by the command that would delete it (ours are found by their comment)
+    let mut lines: Vec<Vec<String>> = st.ruleset.iter().flat_map(|rs| &rs.rules).filter(|r| (&r.family, &r.table, &r.chain) == (&chain.0, &chain.1, &chain.2)).map(|r| nft_delete(chain, r.comment.as_deref().unwrap_or(""))).collect();
+    // `insert rule ... index N` goes before the rule numbered N from 0; past the last, `add` appends
+    let insert = |add: &[String], i: usize, len: usize| match i {
+        0 => add.to_vec(),
+        i if i < len => with_words(add, 6, &["index", &i.to_string()]),
+        _ => with_words(&add[2..], 0, &["nft", "add"]),
+    };
+    let (mut at, mut slot) = (0, 0);
+    for o in old {
+        let i = lines.iter().position(|l| *l == o.del[0]);
+        lines.retain(|l| *l != o.del[0]);
+        at = i.unwrap_or(0);
+        slot = ours.iter().position(|r| r.text == o.text).unwrap_or(0);
+        ours.retain(|r| r.text != o.text);
+        c.cmds.push((o.del[0].clone(), if at == 0 { o.add[0].clone() } else { placed(&insert(&o.add[0], at, lines.len()), &o.add[0]) }));
+    }
+    if !edit {
+        (at, slot) = (0, 0);
+    }
+    for n in new {
+        if ours.iter().any(|r| r.text == n.text) {
+            c.there.push(n.text.clone());
+            continue;
+        }
+        c.cmds.push((insert(&n.add[0], at, lines.len()), n.del[0].clone()));
+        ours.insert(slot, n.clone());
+    }
+    (c, ours)
+}
+
+/// The files a plan's steps write, for the keep timer to put back: all of them, or a file the
+/// timer removes stays named in a configuration it left as the change made it.
+pub(crate) fn touched(ctx: &Ctx, steps: &[Step]) -> Vec<crate::sys::keep::Touched> {
+    steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Write { path, content, .. } => Some(crate::sys::keep::Touched { path: path.clone(), new: Some(content.clone()), existed: ctx.exists(path) }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Delete the `old` rules and add the `new` ones as one change behind one keep timer (a system
-/// profile adds several at once), titled `title` or after the rules.
+/// profile adds several at once), titled `title` or after the rules. A rule that is there already
+/// is left alone, and so stays when the change is undone.
 pub fn batch_plan(ctx: &Ctx, st: &State, old: &[Rule], new: &[Rule], title: Option<String>, systemd: bool) -> Result<Plan, String> {
     use crate::sys::keep;
     let tool = rule_tool(ctx, st)?;
     if old.is_empty() && new.is_empty() {
         return Err("nothing to change".into());
     }
-    // one rule at a time through ufw or firewalld: their own plans
-    if !matches!(tool, "nftables" | "iptables") && title.is_none() && old.len() + new.len() <= 2 && old.len() <= 1 && new.len() <= 1 {
-        return Ok(match (old.first(), new.first()) {
-            (Some(o), Some(n)) => crate::sys::manage::fw_replace_plan(o, n, systemd),
-            (None, Some(n)) => crate::sys::manage::fw_plan(n, true, systemd),
-            (Some(o), None) => crate::sys::manage::fw_plan(o, false, systemd),
-            (None, None) => unreachable!("checked above"),
-        });
-    }
+    // one rule becomes another, at the same place; a preset or a profile names its own change
+    let edit = title.is_none() && old.len() == 1 && new.len() == 1;
     let texts = |v: &[Rule]| v.iter().map(|r| r.text.clone()).collect::<Vec<_>>().join(", ");
+    // ufw's and firewalld's rules are theirs, and named as they name them
+    let with = if matches!(tool, "nftables" | "iptables") { format!(" ({tool})") } else { String::new() };
     let title = title.unwrap_or_else(|| match (old.is_empty(), new.is_empty()) {
         (false, false) => format!("Change the firewall rule {} to {}", texts(old), texts(new)),
-        (true, false) => format!("Add the firewall rule {} ({tool})", texts(new)),
-        _ => format!("Delete the firewall rule {} ({tool})", texts(old)),
+        (true, false) => format!("Add the firewall rule {}{with}", texts(new)),
+        _ => format!("Delete the firewall rule {}{with}", texts(old)),
     });
     let what = format!("the firewall rule change ({})", if new.is_empty() { texts(old) } else { texts(new) });
+    let mut ours = Vec::new();
+    let change = match tool {
+        "ufw" => ufw_change(ctx, &rules(ctx, st)?.1, old, new, edit)?,
+        "nftables" => {
+            let (c, after) = nft_change(st, st.input.as_ref().ok_or("no input chain of your own")?, old, new, edit);
+            ours = after;
+            c
+        }
+        "iptables" => ipt_change(ctx, &rules(ctx, st)?.1, old, new, edit),
+        _ => firewalld_change(ctx, old, new),
+    };
+    if change.cmds.is_empty() || (edit && !change.there.is_empty()) {
+        return Err(if change.there.is_empty() { "nothing to change".into() } else { format!("{tool} already has {}", change.there.join(", ")) });
+    }
     let mut plan = Plan::new(title, "firewall");
-    // the live change: delete the old rules, add the new ones, each undone by the opposite; the
-    // keep timer deletes the new ones and puts the old ones back
-    let mut revert: Vec<String> = Vec::new();
-    for o in old {
-        for (g, b) in o.del.iter().zip(&o.add) {
-            plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
-        }
+    // the live change, each command undone by its opposite; the keep timer runs the same undos in
+    // the same order, last to first
+    let mut revert: Vec<String> = change.cmds.iter().rev().map(|(_, back)| keep::line(back)).collect();
+    for (go, back) in change.cmds {
+        plan.steps.push(Step::Run { argv: go, undo: Some(back) });
     }
-    for n in new {
-        for (g, b) in n.add.iter().zip(&n.del) {
-            plan.steps.push(Step::Run { argv: g.clone(), undo: Some(b.clone()) });
-        }
-        revert.extend(n.del.iter().map(|a| keep::line(a)));
-    }
-    for o in old {
-        revert.extend(o.add.iter().map(|a| keep::line(a)));
+    plan.notes.extend(change.notes);
+    if !change.there.is_empty() {
+        plan.notes.push(format!("there already, so left as they are: {}", change.there.join(", ")));
     }
     match tool {
         "nftables" => {
             let chain = st.input.clone().ok_or("no input chain of your own")?;
-            let mut ours = nft_rules(st);
-            ours.retain(|r| !old.iter().any(|o| o.text == r.text));
-            for n in new {
-                if !ours.iter().any(|r| r.text == n.text) {
-                    ours.push(n.clone());
-                }
+            // a rule with an address is of that family anyway
+            if chain.0 != "inet" && new.iter().any(|r| !r.text.contains(" from ")) {
+                let (this, other) = if chain.0 == "ip" { ("IPv4", "IPv6") } else { ("IPv6", "IPv4") };
+                plan.notes.push(format!("{this} only: {} {} {} doesn't see {other}, which needs the same rule in its own chain (or one inet chain for both)", chain.0, chain.1, chain.2));
             }
             match nft_persist(ctx, &chain, &ours) {
                 Ok(steps) => {
-                    let touched: Vec<keep::Touched> = steps
-                        .iter()
-                        .filter_map(|s| match s {
-                            Step::Write { path, content, .. } => Some(keep::Touched { path: path.clone(), new: Some(content.clone()), existed: ctx.exists(path) }),
-                            _ => None,
-                        })
-                        .collect();
+                    let touched = touched(ctx, &steps);
                     plan.steps.extend(steps);
                     keep::files(&mut plan, "firewall", &touched, &revert, &what, systemd);
                     plan.notes.push(format!("kept across reboots in {NFT_INCLUDE}, which {} loads last", nft_main_conf(ctx.family)));
@@ -1258,5 +1740,185 @@ mod tests {
         assert_eq!(rs[0].text, "allow 8080/tcp");
         assert_eq!(rs[0].del[0].join(" "), "iptables -D INPUT -p tcp -m tcp --dport 8080 -m comment --comment ctrlpanel: allow 8080/tcp -j ACCEPT");
         assert_eq!(foreign_chains(out), vec!["DOCKER-USER".to_string(), "f2b-sshd".into()]);
+    }
+
+    /// A context with these files as well as the scripted commands.
+    fn ctx_with(tag: &str, files: &[(&str, &str)], cmds: &[(&str, i32, &str)]) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-fw-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = crate::fsys::Root(dir);
+        for (p, c) in files {
+            root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
+        }
+        Ctx::fake(root, Family::Debian, cmds)
+    }
+
+    /// Each command of a plan that changes the rules, and its undo.
+    fn cmds(p: &Plan) -> Vec<(String, String)> {
+        p.steps.iter().filter_map(|s| if let Step::Run { argv, undo } = s { Some((argv.join(" "), undo.clone().unwrap_or_default().join(" "))) } else { None }).filter(|(a, u)| !a.starts_with("cp ") && !u.contains("systemctl stop")).collect()
+    }
+
+    /// The keep timer's script.
+    fn timer(p: &Plan) -> String {
+        p.steps.iter().find_map(|s| if let Step::Guard { argv } = s { argv.last().cloned() } else { None }).unwrap_or_default()
+    }
+
+    const UFW_ADDED: &str = "Added user rules (see 'ufw status' for running firewall):\nufw limit 22/tcp comment 'SSH'\nufw allow 8080/tcp\nufw deny from 203.0.113.0/24 to any port 443 proto tcp\nufw allow 443/tcp\n";
+    const UFW_V4: &str = "*filter\n### RULES ###\n\n### tuple ### limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in comment=535348\n-A ufw-user-input -p tcp --dport 22 -j ufw-user-limit-accept\n\n### tuple ### allow tcp 8080 0.0.0.0/0 any 0.0.0.0/0 in\n\n### tuple ### deny tcp 443 0.0.0.0/0 any 203.0.113.0/24 in\n\n### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 in\n";
+    const UFW_V6: &str = "### tuple ### limit tcp 22 ::/0 any ::/0 in comment=535348\n### tuple ### allow tcp 8080 ::/0 any ::/0 in\n### tuple ### allow tcp 443 ::/0 any ::/0 in\n";
+
+    /// ufw replaces a rule for the same traffic, and `ufw delete` of the new one leaves none: the undo
+    /// and the keep timer put the old rule back. (They deleted the only rule for SSH.) A rule that is
+    /// there but for its comment is refused; one named by its service is the same rule.
+    #[test]
+    fn ufw_replaced_rules_come_back() {
+        let c = ctx_with("ufw-replaced", &[("/etc/services", "ssh\t22/tcp\t# SSH\ndomain 53/tcp\ndomain 53/udp\n")], &[("ufw show added", 0, UFW_ADDED)]);
+        let st = State { manager: Manager::Ufw, ..Default::default() };
+        let ssh = "ufw limit 22/tcp comment SSH";
+        for (action, port) in [("allow", "22"), ("deny", "22"), ("allow", "ssh")] {
+            let p = rule_plan(&c, &st, &rule(&c, &st, action, port, if port == "22" { "tcp" } else { "any" }, "any").unwrap(), true, true).unwrap();
+            let v = cmds(&p);
+            assert_eq!((v.len(), v[0].1.as_str()), (1, ssh), "{action} {port}: {v:?}");
+            assert_eq!(timer(&p), ssh);
+            assert!(p.notes.iter().any(|n| n.contains("takes the place of limit 22/tcp")), "{:?}", p.notes);
+        }
+        let same = rule(&c, &st, "limit", "22", "tcp", "any").unwrap();
+        assert_eq!(rule_plan(&c, &st, &same, true, true).unwrap_err(), "ufw already has limit 22/tcp comment 'SSH'");
+        // editing 8080 into SSH's rule: refused; SSH's own rule, limit to allow: in place
+        let have = rules(&c, &st).unwrap().1;
+        let allow = rule(&c, &st, "allow", "22", "tcp", "any").unwrap();
+        assert!(replace_plan(&c, &st, &have[1], &allow, true).unwrap_err().contains("already has limit 22/tcp"));
+        assert_eq!(cmds(&replace_plan(&c, &st, &have[0], &allow, true).unwrap()), [("ufw allow 22/tcp".to_string(), ssh.to_string())]);
+        // several at once (a profile): what is there already is left alone, by a rollback too
+        let p = batch_plan(&c, &st, &[], &[same, rule(&c, &st, "allow", "25", "tcp", "any").unwrap()], Some("t".into()), true).unwrap();
+        assert_eq!(cmds(&p), [("ufw allow 25/tcp".to_string(), "ufw delete allow 25/tcp".to_string())]);
+        assert!(p.notes.iter().any(|n| n.starts_with("there already") && n.contains("limit 22/tcp")), "{:?}", p.notes);
+        // the same traffic, however it is written
+        let same = |a: &str, b: &str| UfwRule::parse(&c, a).applies_to() == UfwRule::parse(&c, b).applies_to();
+        assert!(same("allow 53", "deny to any port domain") && same("allow 443,80/tcp", "deny proto tcp to any port 80,443") && same("allow in 25", "reject log 25"));
+        assert!(same("allow from 10.1.2.3/8", "deny from 10.0.0.0/8") && same("allow from 10.0.0.1/32", "deny from 10.0.0.1"));
+        assert!(!same("allow 53", "allow 53/tcp") && !same("allow in on eth0 to any port 53", "allow 53") && !same("allow 53", "route allow 53") && !same("allow 53", "allow out 53"));
+    }
+
+    /// ufw's order: a deleted rule goes back to its place, an edited one keeps it (they went last,
+    /// behind an allow that then won). In IPv6's list too, where `ufw insert` alone would misplace it.
+    #[test]
+    fn ufw_rules_keep_their_place() {
+        let st = State { manager: Manager::Ufw, ..Default::default() };
+        let v4 = ctx_with("ufw-place4", &[("/etc/ufw/user.rules", UFW_V4), ("/etc/ufw/user6.rules", "")], &[("ufw show added", 0, UFW_ADDED)]);
+        let have = rules(&v4, &st).unwrap().1;
+        let deny = "deny from 203.0.113.0/24 to any port 443 proto tcp";
+        let back = format!("sh -c {{ ufw insert 3 {deny} 2>/dev/null || ufw {deny}; }}");
+        let p = rule_plan(&v4, &st, &have[2], false, true).unwrap();
+        assert_eq!(cmds(&p), [(format!("ufw delete {deny}"), back.clone())]);
+        assert!(!p.notes.iter().any(|n| n.contains("status numbered")), "{:?}", p.notes);
+        let new = rule(&v4, &st, "deny", "443", "tcp", "203.0.113.0/25").unwrap();
+        let p = replace_plan(&v4, &st, &have[2], &new, true).unwrap();
+        assert_eq!(cmds(&p), [(format!("ufw delete {deny}"), back), ("ufw insert 3 deny from 203.0.113.0/25 to any port 443 proto tcp".into(), "ufw delete deny from 203.0.113.0/25 to any port 443 proto tcp".into())]);
+        // the timer undoes the last first
+        assert!(timer(&p).starts_with("ufw delete deny from 203.0.113.0/25 "), "{}", timer(&p));
+        // the last one goes last by itself
+        assert_eq!(cmds(&rule_plan(&v4, &st, &have[3], false, true).unwrap())[0].1, "ufw allow 443/tcp");
+        // both families: the rule after 8080 is IPv4's only, so each half is given its own number
+        let v6 = ctx_with("ufw-place6", &[("/etc/ufw/user.rules", UFW_V4), ("/etc/ufw/user6.rules", UFW_V6)], &[("ufw show added", 0, UFW_ADDED)]);
+        let u = &cmds(&rule_plan(&v6, &st, &have[1], false, true).unwrap())[0].1;
+        assert!(u.contains("ufw insert 5 allow from ::/0 to any port 8080 proto tcp 2>/dev/null") && u.contains("ufw insert 2 allow from 0.0.0.0/0 to any port 8080 proto tcp 2>/dev/null"), "{u}");
+        assert!(cmds(&rule_plan(&v6, &st, &have[0], false, true).unwrap())[0].1.contains("ufw insert 1 limit 22/tcp comment SSH 2>/dev/null"));
+        // its files say something else than its listing: no place is claimed
+        let odd = ctx_with("ufw-place-odd", &[("/etc/ufw/user.rules", "### tuple ### allow tcp 1 0.0.0.0/0 any 0.0.0.0/0 in\n")], &[("ufw show added", 0, UFW_ADDED)]);
+        let p = rule_plan(&odd, &st, &have[2], false, true).unwrap();
+        assert!(cmds(&p)[0].1 == format!("ufw {deny}") && p.notes.iter().any(|n| n.contains("ufw status numbered")), "{:?}", p.notes);
+        // an app profile of two port lists is one rule and two lines
+        let app = ctx_with("ufw-app", &[("/etc/ufw/user.rules", "### tuple ### allow udp 137,138 0.0.0.0/0 any 0.0.0.0/0 Samba - in\n### tuple ### allow tcp 139,445 0.0.0.0/0 any 0.0.0.0/0 Samba - in\n### tuple ### allow tcp 25 0.0.0.0/0 any 0.0.0.0/0 in\n")], &[]);
+        assert_eq!(ufw_lists(&app, 2), Some([vec![0, 0, 1], vec![]]));
+    }
+
+    /// firewalld: only what a configuration doesn't have is added, so a rollback doesn't close what was
+    /// open; a range joined with another is cut out of it no more; an edit leaves the shared half.
+    #[test]
+    fn firewalld_overlaps() {
+        let st = State { manager: Manager::Firewalld, ..Default::default() };
+        let c = ctx(&[("firewall-cmd --list-ports", 0, "2222/tcp 8000-8100/tcp\n"), ("firewall-cmd --permanent --list-ports", 0, "8000-8100/tcp\n")]);
+        let plan = |port: &str, proto: &str| rule_plan(&c, &st, &rule(&c, &st, "allow", port, proto, "any").unwrap(), true, true);
+        assert_eq!(cmds(&plan("2222", "any").unwrap()).iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["firewall-cmd --permanent --remove-port=2222/tcp", "firewall-cmd --remove-port=2222/udp", "firewall-cmd --permanent --remove-port=2222/udp"], "2222/tcp was open now");
+        assert!(plan("8080", "tcp").unwrap_err().contains("already has"), "inside the range");
+        let v = cmds(&plan("8050:8200", "tcp").unwrap());
+        assert_eq!(v[0], ("true".to_string(), "firewall-cmd --add-port=8000-8100/tcp".to_string()), "added again after the undo of the next one");
+        assert_eq!(v[1].1, "firewall-cmd --remove-port=8050-8200/tcp");
+        let have = rules(&c, &st).unwrap().1;
+        let v = cmds(&replace_plan(&c, &st, &have[0], &rule(&c, &st, "allow", "2222", "any", "any").unwrap(), true).unwrap());
+        assert!(!v.iter().any(|x| x.0 == "firewall-cmd --remove-port=2222/tcp"), "{v:?}");
+    }
+
+    /// A ruleset with these comments on the rules of `ip`/`inet` filter input, first to last.
+    fn nft_ctx(tag: &str, family: &str, rules: &[(&str, &str)]) -> Ctx {
+        let rules: String = rules.iter().enumerate().map(|(i, (c, ifname))| format!(r#", {{"rule": {{"family": "{family}", "table": "filter", "chain": "input", "handle": {}, "comment": "{c}", "expr": [{{"match": {{"op": "==", "left": {{"meta": {{"key": "iifname"}}}}, "right": "{ifname}"}}}}, {{"accept": null}}]}}}}"#, i + 2)).collect();
+        let json = format!(r#"{{"nftables": [{{"table": {{"family": "{family}", "name": "filter", "handle": 1}}}}, {{"chain": {{"family": "{family}", "table": "filter", "name": "input", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}}}}{rules}]}}"#);
+        ctx_with(tag, &[("/etc/nftables.conf", &format!("table {family} filter {{\n\tchain input {{ }}\n}}\n"))], &[("nft -j list ruleset", 0, &json)])
+    }
+
+    /// The include file a plan writes, without its comments.
+    fn include_of(p: &Plan) -> Vec<String> {
+        p.steps.iter().find_map(|s| if let Step::Write { path, content, .. } = s { (path == NFT_INCLUDE).then(|| content.lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect()) } else { None }).unwrap_or_default()
+    }
+
+    /// The include file puts the rules in the order they have now: each `insert` goes above the one
+    /// before it. (A reload turned the order round: a deny came out above the allow before it.) An
+    /// edited rule and a deleted one that comes back keep their place.
+    #[test]
+    fn nft_order() {
+        let c = nft_ctx("nft-order", "inet", &[("ctrlpanel: allow from 10.0.0.5 to any port 22 proto tcp", ""), ("ctrlpanel: deny from 10.0.0.0/8 to any port 22 proto tcp", ""), ("mine", "")]);
+        let st = state(&c);
+        let p = rule_plan(&c, &st, &rule(&c, &st, "allow", "443", "tcp", "any").unwrap(), true, true).unwrap();
+        let inc = include_of(&p);
+        assert!(inc.len() == 3 && inc[0].contains("10.0.0.0/8") && inc[1].contains("10.0.0.5") && inc[2].contains("443"), "{inc:?}");
+        let have = rules(&c, &st).unwrap().1;
+        let p = replace_plan(&c, &st, &have[1], &rule(&c, &st, "deny", "22", "tcp", "10.1.0.0/16").unwrap(), true).unwrap();
+        let (inc, v) = (include_of(&p), cmds(&p));
+        assert!(inc[0].contains("10.1.0.0/16") && inc[1].contains("10.0.0.5"), "{inc:?}");
+        assert!(v[0].1.contains("nft insert rule inet filter input index 1 ip saddr 10.0.0.0/8") && v[0].1.contains("|| nft insert rule inet filter input ip saddr"), "{v:?}");
+        assert!(v[1].0.starts_with("nft insert rule inet filter input index 1 ip saddr 10.1.0.0/16"), "{v:?}");
+        assert!(replace_plan(&c, &st, &have[1], &have[0], true).unwrap_err().contains("already has"));
+        // the last of the chain: past the end, `add`
+        let c = nft_ctx("nft-last", "inet", &[("ctrlpanel: allow 80/tcp", ""), ("ctrlpanel: allow 22/tcp", "")]);
+        let st = state(&c);
+        let u = &cmds(&rule_plan(&c, &st, &rules(&c, &st).unwrap().1[1], false, true).unwrap())[0].1;
+        assert!(u.starts_with("sh -c nft add rule inet filter input tcp dport 22 accept"), "{u}");
+    }
+
+    /// An interface pattern survives the comment the rule is made again from (ppp+ came back as ppp,
+    /// which matches no link), also for a rule an older version wrote; an ip chain is said to be
+    /// IPv4's only.
+    #[test]
+    fn nft_wildcards_and_families() {
+        let c = nft_ctx("nft-wild", "inet", &[("ctrlpanel: allow in on wg* to any port 53", "wg*"), ("ctrlpanel: allow in on ppp to any port 22 proto tcp", "ppp*"), ("ctrlpanel: allow in on tun to any port 25 proto tcp", "tun")]);
+        let st = state(&c);
+        let v = nft_rules(&st);
+        assert_eq!(v.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["allow in on wg* to any port 53", "allow in on ppp+ to any port 22 proto tcp", "allow in on tun to any port 25 proto tcp"]);
+        assert!(v[1].del[0][2].contains("comment \"ctrlpanel: allow in on ppp to any"), "found by the comment it has");
+        let r = rule_on(&c, &st, "allow", "8080", "tcp", "any", "eth+").unwrap();
+        assert!(r.add[0].last().unwrap() == "\"ctrlpanel: allow in on eth+ to any port 8080 proto tcp\"" && r.del[0][2].contains("in on eth+ to"), "{r:?}");
+        let p = rule_plan(&c, &st, &r, true, true).unwrap();
+        assert!(include_of(&p).iter().any(|l| l.contains("iifname \"ppp*\"")) && !p.notes.iter().any(|n| n.contains("only:")), "{:?}", include_of(&p));
+        let c = nft_ctx("nft-ip", "ip", &[]);
+        let st = state(&c);
+        let notes = |from: &str| rule_plan(&c, &st, &rule(&c, &st, "deny", "3306", "tcp", from).unwrap(), true, true).unwrap().notes;
+        assert!(notes("any").iter().any(|n| n.starts_with("IPv4 only: ip filter input")), "{:?}", notes("any"));
+        assert!(!notes("10.0.0.1").iter().any(|n| n.starts_with("IPv4 only")));
+    }
+
+    /// iptables: a deleted rule goes back to its line, an edited one keeps it.
+    #[test]
+    fn ipt_places() {
+        let line = |spec: &str, text: &str, target: &str| format!("-A INPUT {spec} -m comment --comment \"ctrlpanel: {text}\" -j {target}\n");
+        let s = format!("-P INPUT DROP\n{}{}-A INPUT -j LOG\n", line("-s 10.0.0.5/32 -p tcp -m tcp --dport 22", "allow from 10.0.0.5 to any port 22 proto tcp", "ACCEPT"), line("-s 10.0.0.0/8 -p tcp -m tcp --dport 22", "deny from 10.0.0.0/8 to any port 22 proto tcp", "DROP"));
+        let c = ctx(&[("iptables -S INPUT", 0, &s), ("iptables -S", 0, &s)]);
+        let st = State { manager: Manager::Iptables, ..Default::default() };
+        let have = rules(&c, &st).unwrap().1;
+        let u = cmds(&rule_plan(&c, &st, &have[1], false, true).unwrap())[0].1.clone();
+        assert!(u.starts_with("sh -c iptables -I INPUT 2 -s 10.0.0.0/8 ") && u.contains("|| iptables -I INPUT -s 10.0.0.0/8 "), "{u}");
+        assert!(cmds(&rule_plan(&c, &st, &have[0], false, true).unwrap())[0].1.starts_with("iptables -I INPUT -s 10.0.0.5/32 "));
+        let p = replace_plan(&c, &st, &have[1], &rule(&c, &st, "deny", "22", "tcp", "10.1.0.0/16").unwrap(), true).unwrap();
+        assert!(cmds(&p)[1].0.starts_with("iptables -I INPUT 2 -s 10.1.0.0/16 "), "{:?}", cmds(&p));
     }
 }
