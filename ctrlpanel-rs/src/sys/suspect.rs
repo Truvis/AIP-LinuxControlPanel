@@ -595,7 +595,9 @@ mod tests {
     /// What a process says it is against what it runs: argv[0] naming another file, or one that
     /// doesn't exist; a symlink to the program and an upgraded binary are fine; BPFDoor's
     /// disguises; the loader started directly; a directory named "...". The tree is under
-    /// target/, not /tmp, so the programs aren't in a temporary directory.
+    /// target/, so the programs aren't in a temporary directory, unless the sources are (makepkg with
+    /// BUILDDIR=/tmp/makepkg): the sign for that is left out then, and what makes the
+    /// others weigh more there is allowed for.
     #[test]
     fn masquerade_signs() {
         let dir = std::env::current_dir().unwrap().join(format!("target/suspect-masq-{}", std::process::id()));
@@ -624,20 +626,23 @@ mod tests {
             symlink(&dir, root.p(&format!("/proc/{pid}/root"))).unwrap();
         }
         let raw = BTreeMap::new();
-        let s = |pid: i32| signs(&root, pid, &raw);
+        let here = TEMP.iter().any(|t| dir.to_string_lossy().starts_with(t)).then(|| format!("temporary directory ({}", dir.display()));
+        let s = |pid: i32| signs(&root, pid, &raw).into_iter().filter(|x| here.as_ref().is_none_or(|h| !x.what.contains(h.as_str()))).collect::<Vec<Sign>>();
         let one = |pid: i32| {
             let v = s(pid);
             assert_eq!(v.len(), 1, "pid {pid}: {v:#?}");
             (v[0].level, v[0].what.clone())
         };
+        // a disguise is an alert, not for review, where the program runs from a temporary directory
+        let review = if here.is_some() { Level::Alert } else { Level::Review };
         let (l, w) = one(10);
-        assert!(l == Level::Review && w.contains("a different file"), "{w}");
+        assert!(l == review && w.contains("a different file"), "{w}");
         assert!(s(11).is_empty(), "argv[0] is the program");
         assert!(s(12).is_empty(), "argv[0] is a symlink to the program");
         let (l, w) = one(13);
         assert!(l == Level::Alert && w.contains("BPFDoor"), "{w}");
         let (l, w) = one(14);
-        assert!(l == Level::Review && w.contains("doesn't exist"), "{w}");
+        assert!(l == review && w.contains("doesn't exist"), "{w}");
         let (l, w) = one(15);
         assert!(l == Level::Review && w.contains("/dev/shm/x"), "{w}");
         assert!(s(16).is_empty(), "the real dbus-daemon");
