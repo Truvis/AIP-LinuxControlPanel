@@ -1084,14 +1084,14 @@ mod tests {
         assert_eq!(server_port("nfs", "[fd00::5]:/export"), Some(("fd00::5".into(), 2049)));
         assert_eq!(server_port("smb", "//files.example/team"), Some(("files.example".into(), 445)));
         assert_eq!(server_port("nfs", "nocolon"), None);
-        let mut st = State::default();
-        st.mounts = vec![
+        let mounts = vec![
             Mount { kind: "nfs".into(), source: "nas:/srv/a".into(), target: "/mnt/a".into(), options: "rw,_netdev".into(), mounted: true, fstab: true, ..Default::default() },
             Mount { kind: "nfs".into(), source: "nas:/srv/b".into(), target: "/mnt/b".into(), options: "soft".into(), mounted: true, fstab: true, ..Default::default() },
             Mount { kind: "smb".into(), source: "//files/t".into(), target: "/mnt/t".into(), mounted: true, fstab: true, ..Default::default() },
             Mount { kind: "nfs".into(), source: "old:/x".into(), target: "/mnt/hand".into(), mounted: true, ..Default::default() },
             Mount { kind: "nfs".into(), source: "nas:/srv/c".into(), target: "/mnt/c".into(), mounted: false, fstab: true, ..Default::default() },
         ];
+        let mut st = State { mounts, ..Default::default() };
         let h = vec![("/mnt/a".to_string(), Answer::No, Some(false)), ("/mnt/b".to_string(), Answer::No, Some(true)), ("/mnt/t".to_string(), Answer::Stale, None), ("/mnt/hand".to_string(), Answer::Yes, None)];
         apply_health(&mut st, &h);
         apply_health(&mut st, &h); // checked again: replaced, not added

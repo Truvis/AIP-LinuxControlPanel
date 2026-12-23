@@ -1314,6 +1314,7 @@ impl Known {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn k(id: &'static str, name: &'static str, distros: &'static [&'static str], origin: Origin, about: &'static str, warn: &'static str, ctl: Ctl, source: &'static str) -> Known {
     Known { id, name, distros, origin, default_in: &[], required: false, only: always, series: &[], about, warn, ctl, source }
 }

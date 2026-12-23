@@ -2408,7 +2408,8 @@ impl App {
         for (k, d) in [
             ("1-9 0 - = + * ! ,", "jump to a section (or click it)"),
             ("Tab / Shift-Tab", "next / previous section"),
-            ("Left Right", "previous / next tab of the section (or click a tab)"),
+            ("v", "next tab of the section (or click it in the sidebar)"),
+            ("Left Right", "Left: back to the sidebar, Right: into the section; in an app's section, its tabs"),
             ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
             ("Enter", "open the selected row (or double-click it): its details and a button for each action"),
             ("e (where offered)", "edit the file in the panel: Ctrl-S saves to a preview, F2 opens $EDITOR, Esc closes"),
@@ -5003,7 +5004,7 @@ mod tests {
         assert!(name.is_none());
         assert_eq!(t.len(), 6);
         assert_eq!(t.last().map(String::as_str), Some("close"));
-        assert!(rows.iter().all(|r| 1 + r.iter().map(BarItem::width).sum::<usize>() <= 56 || r.len() == 1));
+        assert!(rows.iter().all(|r| r.iter().map(BarItem::width).sum::<usize>() < 56 || r.len() == 1));
     }
 
     #[test]
