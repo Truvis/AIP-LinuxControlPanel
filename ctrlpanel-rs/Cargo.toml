@@ -41,7 +41,8 @@ lto = true
 strip = true
 codegen-units = 1
 
-# crossterm 0.29.0 with a small parser fix (vendor/crossterm-0.29.0, "ctrlpanel patch"): a
+# crossterm 0.29.0 with two small fixes (vendor/crossterm-0.29.0, "ctrlpanel patch"): it read a
+# terminal that has gone for ever, half a processor's worth, instead of ending; and a
 # malformed mouse or terminal report (ESC [ < or ESC [ ? followed by a byte that can't be in
 # it) held back every key that followed, so the panel stopped answering, q included. Upstream
 # master parses the same way; drop this when a release fixes it.

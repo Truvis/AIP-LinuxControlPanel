@@ -9,7 +9,25 @@ applied. To check that:
 diff -ru a/src/event/source/unix/mio.rs b/src/event/source/unix/mio.rs
 --- a/src/event/source/unix/mio.rs
 +++ b/src/event/source/unix/mio.rs
-@@ -214,6 +214,16 @@
+@@ -94,6 +94,9 @@
+                     TTY_TOKEN => {
+                         loop {
+                             match self.tty_fd.read(&mut self.tty_buffer) {
++                                // ctrlpanel patch: a terminal that has gone reads as the end of a
++                                // file, or an error, for ever; this loop then never ended.
++                                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                                 Ok(read_count) => {
+                                     if read_count > 0 {
+                                         self.parser.advance(
+@@ -111,6 +114,7 @@
+                                     else if e.kind() == io::ErrorKind::Interrupted {
+                                         continue;
+                                     }
++                                    return Err(e); // ctrlpanel patch, as above
+                                 }
+                             };
+ 
+@@ -214,6 +218,16 @@
                      // Event can't be parsed (not enough parameters, parameter is not a number, ...).
                      // Clear the buffer and continue with another sequence.
                      self.buffer.clear();

@@ -2265,6 +2265,8 @@ interfaces come from sysfs and getifaddrs.
     rolled back from Security, then help, the 60x17 minimum and quitting. Each step is checked on
     screen and on the system.
   - `tests/e2e/e2e-startup.sh` again: 113 checks (the systemd 255 rc.local part doesn't apply).
+- `tests/e2e/term_gone.py`, 4 checks: a panel started with SIGHUP ignored ends when its terminal
+  goes away, and so does a loop left in the shell of its terminal panel.
 - `tests/e2e/e2e-interrupt.py`, 28 checks on Ubuntu 24.04 and 26.10 and AlmaLinux 9 and 10: a
   change killed with SIGKILL during a slow `systemctl stop` is listed as interrupted, the panel
   warns at start, and the rollback undoes the finished step and names the cut-off one. Ctrl-C to
@@ -2335,9 +2337,11 @@ interfaces come from sysfs and getifaddrs.
   versions were checked instead). Signing used a throwaway key; publishing needs your own keys.
 - SELinux labels are kept across rewrites (tested with the `security.selinux` attribute on ext4),
   but no test ran under an enforcing SELinux policy.
-- crossterm 0.29.0 is vendored with a small parser fix (`vendor/crossterm-0.29.0`, every change
-  marked "ctrlpanel patch"; the diff is `vendor/crossterm-0.29.0.ctrlpanel.patch`). Upstream's
-  current code parses mouse reports the same way. Drop the patch when a release fixes it.
+- crossterm 0.29.0 is vendored with two small fixes (`vendor/crossterm-0.29.0`, every change
+  marked "ctrlpanel patch"; the diff is `vendor/crossterm-0.29.0.ctrlpanel.patch`): one to its
+  parser, and one that ends the panel when its terminal is gone (it read the end of the file for
+  ever). Upstream's current code parses mouse reports the same way. Drop the patch when a release
+  fixes both.
 - A dropped SSH session can't turn the terminal's mouse reporting off: the panel is gone
   before it could. The terminal window then keeps reporting, and the shell of the next session
   in that window prints sequences like `0;34;12M`. The panel asks only for clicks and the wheel

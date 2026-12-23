@@ -94,6 +94,9 @@ impl EventSource for UnixInternalEventSource {
                     TTY_TOKEN => {
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
+                                // ctrlpanel patch: a terminal that has gone reads as the end of a
+                                // file, or an error, for ever; this loop then never ended.
+                                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                                 Ok(read_count) => {
                                     if read_count > 0 {
                                         self.parser.advance(
@@ -111,6 +114,7 @@ impl EventSource for UnixInternalEventSource {
                                     else if e.kind() == io::ErrorKind::Interrupted {
                                         continue;
                                     }
+                                    return Err(e); // ctrlpanel patch, as above
                                 }
                             };
 
