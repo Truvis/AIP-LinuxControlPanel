@@ -1396,7 +1396,7 @@ mod tests {
         assert!(e.preview(&forget).iter().any(|l| l.text.contains("username=u,password=(hidden),nofail")) && e.preview(&forget).iter().any(|l| l.text.ends_with("nofail,pass=(hidden) 0 0")), "the rest of the line is");
         let rec = e.apply(&forget).unwrap();
         assert!(!r.exists("/etc/ctrlpanel/cifs/home-a"));
-        let told = format!("{}\n{}\n{}", serde_json::to_string(&e.history()).unwrap(), r.read_string("/var/lib/ctrlpanel/changes.log").unwrap(), crate::app::undo_lines(&rec).join("\n"));
+        let told = format!("{}\n{}\n{}", serde_json::to_string(&e.history()).unwrap(), r.read_string("/var/lib/ctrlpanel/changes.log").unwrap(), crate::app::undo_lines(&e, &rec).join("\n"));
         assert!(!told.contains("alicepw") && !told.contains("in-fstab"), "{told}");
         e.rollback(&rec.id).unwrap();
         assert_eq!(r.read_string("/etc/ctrlpanel/cifs/home-a").unwrap(), "username=alice\npassword=alicepw\n");

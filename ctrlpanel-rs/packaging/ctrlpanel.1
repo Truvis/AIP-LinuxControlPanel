@@ -60,7 +60,9 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 .BR rollback " " \fIID\fP | latest " [" \-\-yes ]
 Undo a recorded change.
 .B latest
-is the newest change that can still be undone.
+is the newest change that can still be undone. A file edited since keeps the later edits; where they can't
+be told from this change's lines, the preview says so, the old version replaces the file and the edited one
+is kept with the change.
 .SS System profiles
 .TP
 .B profile list
@@ -140,8 +142,10 @@ One setting: what it does, what each value means, the default, the file that set
 .BI "settings set " "NAME VALUE"
 Change one, for example
 .BR "settings set logind.HandleLidSwitch ignore" ;
-in a drop\-in of the panel's own where the program reads those. How people log in over SSH, and the
-encryption policy, have to be confirmed within 180 seconds, or the change is undone.
+in a drop\-in of the panel's own where the program reads those. Refused, with the place to change it, where
+something else decides. What can shut everybody out of SSH (root and password logins, MaxAuthTries,
+LoginGraceTime, MaxSessions), and the encryption policy, have to be confirmed within 180 seconds, or the
+change is undone.
 .TP
 .BI "settings default " NAME
 Take the panel's value back: another file's, or the default, applies.
@@ -1895,8 +1899,8 @@ With the panel, every change stops at its preview.
 .TP
 .BR \-y ", " \-\-yes
 Don't ask before applying.
-Firewall changes, and stopping the SSH server or networking, still need a confirmation
-within 180 seconds, or a timer rolls them back.
+Firewall changes, SSH and encryption settings that can shut people out, and stopping the SSH server
+or networking, still need a confirmation within 180 seconds, or a timer rolls them back.
 .TP
 .B \-\-now
 With
@@ -2591,9 +2595,13 @@ Kernel settings kept after reboot by Kernel > sysctl and Tuning.
 .TP
 .I /var/lib/ctrlpanel/changes/ID/
 One directory per change (mode 0700, root only): the undo manifest
-.I manifest.json
-and the originals of the files it changed
-.RI ( N .orig).
+.IR manifest.json ,
+the originals of the files it changed
+.RI ( N .orig),
+what it left of them
+.RI ( N .after),
+and later edits that a rollback replaced
+.RI ( N .later).
 They can hold secrets.
 .TP
 .I /var/lib/ctrlpanel/changes.log

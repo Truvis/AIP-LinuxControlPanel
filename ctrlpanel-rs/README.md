@@ -185,7 +185,9 @@ A change is a plan of steps. The engine runs it like this:
    confirmed is listed as undone by its safety timer, not as applied.
 4. **Roll back** any time from Security › history (`z`) or with `ctrlpanel rollback <id|latest>`.
    File backups are restored, modes, owners and sysctls reset, undo commands run, and reloads run
-   again. If a file changed after the fix, the rollback says so. Steps that are one-way by nature
+   again. A file edited since keeps the later edits, and only this change's own lines go; where they
+   can't be told apart, the preview says so, the backup replaces the file and the edited version is
+   kept with the change. Steps that are one-way by nature
    are marked in the preview, and a change made only of such steps can't be "rolled back":
    package upgrades, clean-up deletions, signals, and `kexec_load_disabled=1`.
 
@@ -1531,9 +1533,9 @@ Units that conflict (`Conflicts=`, as Ubuntu 22.04's ssh.socket has on ssh.servi
 systemd-timesyncd) are handled too: starting one now stops the running other as a step of its own,
 which rollback starts again, and enabling one disables the other where it also starts at boot, so
 boot isn't left with two units systemd won't run together.
-For ssh.socket all of these get the 180-second revert timer. Rollbacks and the revert timer clear a unit's
-start rate limit (`systemctl reset-failed`) before starting it again: quick apply-and-undo cycles
-hit systemd's default of five starts in ten seconds, which the Ubuntu 26.10 run showed.
+For ssh.socket all of these get the 180-second revert timer. Changes, rollbacks and the revert timer clear
+the start rate limit of a unit and of its sockets (`systemctl reset-failed`) before starting it again:
+quick apply-and-undo cycles hit systemd's default of five starts in ten seconds, which the Ubuntu 26.10 run showed.
 
 What ctrlpanel refuses, and why: disabling or masking journald, logind, D-Bus or udev; enabling
 or disabling static, generated, transient, alias and template units (systemctl can't do it

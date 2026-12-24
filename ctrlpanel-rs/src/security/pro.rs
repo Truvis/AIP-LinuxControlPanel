@@ -164,17 +164,109 @@ pub fn in_stack(ctx: &Ctx, typ: &str, module: &str) -> bool {
     stack(ctx, typ).iter().any(|(_, l)| l.module == module)
 }
 
+/// The first line of `module` in the shared stack of `typ` that has the option `name`, as (value, FILE:LINE).
+/// Such an option wins over the module's settings file, on every line that has it.
+pub fn on_line(ctx: &Ctx, typ: &str, module: &str, name: &str) -> Option<(String, String)> {
+    let (file, line) = stack(ctx, typ).into_iter().find(|(_, l)| l.module == module && pam_arg(l, name).is_some())?;
+    let has = |l: &str| !l.trim_start().starts_with('#') && l.contains(module) && l.split_whitespace().any(|w| w.split('=').next() == Some(name));
+    let no = ctx.file(&file).unwrap_or_default().lines().position(has).map(|n| format!(":{}", n + 1)).unwrap_or_default();
+    Some((pam_arg(&line, name).unwrap_or("").to_string(), format!("{file}{no}")))
+}
+
 /// What pwquality uses for `key` where something sets it, and which file (or PAM line) does.
 pub fn pwquality_set(ctx: &Ctx, key: &str) -> Option<(String, String)> {
-    let line = stack(ctx, "password").into_iter().find(|(_, l)| l.module == "pam_pwquality.so");
-    if let Some((f, l)) = &line
-        && let Some(v) = pam_arg(l, key)
-    {
-        return Some((v.to_string(), f.clone()));
+    if let Some(l) = on_line(ctx, "password", "pam_pwquality.so", key) {
+        return Some(l);
     }
     let v = get(&pwquality_values(ctx, None), key)?.to_string();
     let own = get(&conf_values(&ctx.file(PWQUALITY_CONF).unwrap_or_default()), key).is_some();
     Some((v, if own { PWQUALITY_CONF.into() } else { "/etc/security/pwquality.conf.d".into() }))
+}
+
+/// The panel's own file for shells, where /etc/profile sets a umask of its own.
+pub const UMASK_SHELLS: &str = "/etc/profile.d/60-ctrlpanel-umask.sh";
+/// The panel's own profile for pam-auth-update, where no session has pam_umask (Debian 11 and 12).
+const UMASK_PROFILE: &str = "/usr/share/pam-configs/ctrlpanel-umask";
+
+/// The umask people get, and where it comes from.
+#[derive(Default)]
+pub struct Umask {
+    /// In octal digits: `002 or 022` where /etc/profile gives accounts different ones.
+    pub value: String,
+    /// The file that sets it, empty for the kernel's own 022.
+    pub from: String,
+    /// Why that isn't what /etc/login.defs says, or needn't be.
+    pub note: String,
+    /// It stands on a PAM module's line, which wins over any file.
+    pub fixed: bool,
+}
+
+/// The files of the family's session stack, of which one applies UMASK: Debian's common-session, postlogin
+/// on the RHEL family, system-login on Arch.
+const SESSION_STACKS: [&str; 5] = ["/etc/pam.d/common-session", "/etc/pam.d/postlogin", "/etc/pam.d/system-login", "/etc/pam.d/system-auth", "/etc/pam.d/password-auth"];
+
+/// The first file of the session stack, where none of them has pam_umask.
+fn no_pam_umask(ctx: &Ctx) -> Option<&'static str> {
+    let here: Vec<&str> = SESSION_STACKS.into_iter().filter(|f| ctx.exists(f)).collect();
+    let has = |f: &&str| pam_lines(&ctx.file(f).unwrap_or_default()).iter().any(|l| l.typ == "session" && l.module == "pam_umask.so");
+    if here.iter().any(has) { None } else { here.first().copied() }
+}
+
+/// The umasks that /etc/profile and /etc/bashrc give whatever was set before them (RHEL 8: `umask 002`), and
+/// which of the two does. RHEL 9's `[ `umask` -eq 0 ] && umask 022` isn't one.
+fn shell_umasks(ctx: &Ctx) -> Option<(Vec<String>, &'static str)> {
+    ["/etc/profile", "/etc/bashrc"].into_iter().find_map(|f| {
+        let mut v: Vec<String> = ctx.file(f)?.lines().filter_map(|l| l.trim().strip_prefix("umask ")).map(|v| v.split(['#', ';']).next().unwrap_or("").trim().to_string()).filter(|v| (3..=4).contains(&v.len()) && v.chars().all(|c| c.is_digit(8))).collect();
+        v.dedup();
+        (!v.is_empty()).then_some((v, f))
+    })
+}
+
+/// The umask a login gets: from pam_umask's own line, from /etc/profile after it, or from UMASK in
+/// /etc/login.defs where a session applies that at all.
+pub fn umask(ctx: &Ctx) -> Umask {
+    let set = super::login_defs_value(ctx, "UMASK").unwrap_or_else(|| "022".into());
+    let line = SESSION_STACKS.into_iter().filter(|f| ctx.exists(f)).find_map(|f| pam_lines(&ctx.file(f).unwrap_or_default()).into_iter().find(|l| l.typ == "session" && l.module == "pam_umask.so").and_then(|l| Some((pam_arg(&l, "umask")?.to_string(), f))));
+    if let Some((v, f)) = shell_umasks(ctx) {
+        let own = ctx.file(UMASK_SHELLS).and_then(|t| t.lines().rev().find_map(|l| l.strip_prefix("umask ").map(|v| v.trim().to_string())));
+        return match own {
+            Some(v) => Umask { value: v, from: UMASK_SHELLS.into(), ..Default::default() },
+            None => Umask { value: v.join(" or "), from: f.into(), note: format!("{f} sets a umask of its own at every login, after /etc/login.defs (UMASK {set}): a value set here goes into {UMASK_SHELLS} as well, which is read later"), fixed: false },
+        };
+    }
+    if let Some((v, f)) = line {
+        return Umask { value: v, from: f.into(), note: format!("set on pam_umask's line in {f}, which wins over /etc/login.defs: change it there"), fixed: true };
+    }
+    if let Some(f) = no_pam_umask(ctx) {
+        return Umask { value: "022".into(), from: String::new(), note: format!("no session applies UMASK of /etc/login.defs ({set}) here, only useradd reads it: pam_umask isn't in {f}"), fixed: false };
+    }
+    let from = if super::login_defs_value(ctx, "UMASK").is_some() { "/etc/login.defs" } else { "" };
+    Umask { value: set, from: from.into(), ..Default::default() }
+}
+
+/// What a new UMASK in /etc/login.defs needs besides, so that sessions get it: pam_umask in the session stack,
+/// and a file for the shells whose /etc/profile sets another one after it.
+pub fn umask_steps(ctx: &Ctx, value: &str, plan: &mut Plan) -> Result<(), String> {
+    if let Umask { fixed: true, note, .. } = umask(ctx) {
+        return Err(note);
+    }
+    if let Some(f) = no_pam_umask(ctx) {
+        if ctx.family != Family::Debian || !ctx.have("pam-auth-update") {
+            return Err(format!("no session applies UMASK of /etc/login.defs here, as pam_umask isn't in {f}: add the line `session optional pam_umask.so` to it first"));
+        }
+        let name = UMASK_PROFILE.rsplit('/').next().unwrap_or("");
+        plan.steps.push(Step::Write { path: UMASK_PROFILE.into(), content: "Name: Set the umask from /etc/login.defs\nDefault: yes\nPriority: 0\nSession-Type: Additional\nSession:\n\toptional\tpam_umask.so\n".into(), mode: 0o644 });
+        plan.steps.push(Step::run_undo(&["pam-auth-update", "--enable", name], &["pam-auth-update", "--disable", name]));
+        // it leaves a file alone that somebody edited by hand
+        plan.steps.push(Step::check(&["grep", "-q", "pam_umask.so", f]));
+        plan.notes.push(format!("no session applies UMASK here yet, only useradd reads it: this adds pam_umask to {f}, with pam-auth-update"));
+    }
+    if let Some((_, f)) = shell_umasks(ctx) {
+        let content = format!("# Managed by ctrlpanel: {f} sets a umask of its own at every login, after\n# UMASK of /etc/login.defs, and reads this file later.\numask {value}\n");
+        plan.steps.push(Step::Write { path: UMASK_SHELLS.into(), content, mode: 0o644 });
+    }
+    plan.notes.push("applies to the next login; files that are there keep their rights".into());
+    Ok(())
 }
 
 /// A number, for the settings below.

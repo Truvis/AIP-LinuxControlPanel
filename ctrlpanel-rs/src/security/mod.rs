@@ -1037,13 +1037,9 @@ fn fix_one(ctx: &Ctx, c: &Check, f: &Finding) -> Result<Plan, String> {
     match c.kind {
         Kind::Sysctl { keys, want, set } => fix_sysctl(ctx, keys, want, set),
         Kind::Sshd { key, want, set } => {
-            // written in the global section, a value changes nothing where a Match block or the
-            // command line sets another
+            // written in the global section, a value changes nothing where a Match block sets another
             if let (true, Some(l)) = (ctx.sshd().as_ref().is_ok_and(|s| s.values.get(&key.to_ascii_lowercase()).is_some_and(|v| want.ok(v))), sshd_loosened(ctx, key, want).0.first()) {
                 return Err(format!("{l}: change it there"));
-            }
-            if sshd_unit_options(ctx).iter().filter_map(|o| sshd_setting(o)).any(|(k, v)| k.eq_ignore_ascii_case(key) && !want.ok(&v)) {
-                return Err(format!("the SSH server's unit sets {key} on its command line (systemctl cat {}), which wins over every file: change it there", ssh_unit(ctx)));
             }
             fix_sshd(ctx, &[(key, set.to_string())])
         }
@@ -1637,6 +1633,20 @@ fn sshd_unit_options(ctx: &Ctx) -> Vec<String> {
     out
 }
 
+/// Why nothing written for `key` counts, whatever the value: the SSH server's unit sets it on its command
+/// line, which wins over every file, or starts it with other files than /etc/ssh/sshd_config. With the
+/// value it sets there.
+pub(crate) fn sshd_unit_decides(ctx: &Ctx, key: &str) -> Option<(Option<String>, String)> {
+    let options = sshd_unit_options(ctx);
+    let cat = || format!("(systemctl cat {})", ssh_unit(ctx));
+    let set = options.iter().filter_map(|o| sshd_setting(o)).find(|(k, _)| k.eq_ignore_ascii_case(key));
+    if let Some((_, v)) = set {
+        return Some((Some(v), format!("the SSH server's unit sets {key} on its command line {}, which wins over every file: change it there", cat())));
+    }
+    let file = options.chunks(2).find_map(|o| if let [f, v] = o { (f == "-f" && v != "/etc/ssh/sshd_config").then_some(v) } else { None })?;
+    Some((None, format!("the SSH server's unit starts it with {} {}, so /etc/ssh/sshd_config doesn't count: change it there", crate::util::sanitize(file), cat())))
+}
+
 /// A keyword, in lower case, and its value: they are separated by whitespace or = (sshd_config(5)),
 /// a comment may follow, and quotes around the value are dropped. None for a line with neither.
 fn sshd_setting(l: &str) -> Option<(String, String)> {
@@ -1711,7 +1721,7 @@ pub(crate) struct Matched {
 impl Matched {
     /// The block applies to every connection: `Match all`, `Match User *`, `Match Address
     /// 0.0.0.0/0`. Every criterion must (they are combined with and).
-    fn everyone(&self) -> bool {
+    pub(crate) fn everyone(&self) -> bool {
         let c = self.criteria.to_ascii_lowercase().replace('=', " ");
         let w: Vec<&str> = c.split_whitespace().collect();
         w == ["all"] || (!w.is_empty() && w.len().is_multiple_of(2) && w.chunks(2).all(|p| !p[1].contains('!') && p[1].split(',').any(|v| matches!(v, "*" | "0.0.0.0/0" | "*.*.*.*"))))
@@ -1922,6 +1932,10 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     {
         return Err("the SSH server has no host keys yet, so its configuration can't be checked: start it once (it makes them), then change its settings".into());
     }
+    // (the value it has there already needs no file)
+    if let Some(why) = settings.iter().find_map(|(k, v)| sshd_unit_decides(ctx, k).filter(|(set, _)| set.as_ref() != Some(v)).map(|(_, why)| why)) {
+        return Err(why);
+    }
     // Limiting root logins first makes sure that somebody can still log in and become root.
     if let Some((_, v)) = settings.iter().find(|(k, _)| k.eq_ignore_ascii_case("PermitRootLogin")) {
         admins::root_guard(ctx, v)?;
@@ -1929,9 +1943,9 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     let (path, content, mode) = sshd_managed_content(ctx, settings)?;
     let mut plan = sshd_write_plan(ctx, Step::Write { path, content, mode });
     // Each setting must then be the effective one: an earlier file or a Match block could still
-    // win.
+    // win, or an option the unit starts the server with, so it is asked with those.
     for (k, v) in settings {
-        let mut argv = sshd_test(ctx);
+        let mut argv = [sshd_test(ctx), sshd_unit_options(ctx)].concat();
         if v.eq_ignore_ascii_case("prohibit-password") {
             // most releases still print the old name of this value (servconf.c), some the new one
             argv.splice(0..0, owned(&["sh", "-c", "\"$@\" | sed s/without-password/prohibit-password/", "sh"]));
@@ -1974,9 +1988,9 @@ pub fn unset_sshd(ctx: &Ctx, key: &str) -> Result<Plan, String> {
     Ok(sshd_write_plan(ctx, write))
 }
 
-/// The file whose value for `key` sshd uses: the first that has it, before any Match block; None for
-/// a default. The managed block at the top of sshd_config counts as the drop-in it stands for.
-pub fn sshd_set_in(ctx: &Ctx, key: &str) -> Option<String> {
+/// The file whose value for `key` sshd uses, and whether it is the panel's own setting, in its drop-in or
+/// its block at the top of sshd_config: the first that has it, before any Match block. None for a default.
+pub fn sshd_set_in(ctx: &Ctx, key: &str) -> Option<(String, bool)> {
     fn first(ctx: &Ctx, path: &str, key: &str, depth: usize) -> Option<String> {
         for l in ctx.file(path)?.lines() {
             let Some((k, v)) = sshd_setting(l) else { continue };
@@ -1994,9 +2008,9 @@ pub fn sshd_set_in(ctx: &Ctx, key: &str) -> Option<String> {
     }
     let key = key.to_ascii_lowercase();
     if ctx.file("/etc/ssh/sshd_config").is_some_and(|m| split_block(&m).0.lines().filter_map(sshd_setting).any(|(k, _)| k == key)) {
-        return Some(SSHD_DROPIN.into());
+        return Some(("/etc/ssh/sshd_config".into(), true));
     }
-    first(ctx, "/etc/ssh/sshd_config", &key, 0)
+    first(ctx, "/etc/ssh/sshd_config", &key, 0).map(|f| (f.clone(), f == SSHD_DROPIN))
 }
 
 /// Refuse to take passwords away from SSH unless somebody who can become root has a key that works.
@@ -2474,6 +2488,13 @@ fn detect_login_defs(ctx: &Ctx, key: &str, want: Want) -> Finding {
     if !ctx.exists("/etc/login.defs") {
         return Finding::na("/etc/login.defs not found");
     }
+    // the value in the file isn't the one people get where no session applies it, or their shell sets another
+    if key == "UMASK" && login_defs_value(ctx, key).is_some_and(|v| want.ok(&v)) {
+        let u = pro::umask(ctx);
+        if !want.ok(&u.value) {
+            return Finding::fail(format!("{key} in /etc/login.defs is right, but people get {} when they log in", u.value)).items(vec![u.note]);
+        }
+    }
     match login_defs_value(ctx, key) {
         Some(v) if want.ok(&v) => Finding::pass(format!("{key} {v}")),
         Some(v) => Finding::fail(format!("{key} {v}, want {}", want.describe())),
@@ -2488,9 +2509,18 @@ fn detect_login_defs(ctx: &Ctx, key: &str, want: Want) -> Finding {
     }
 }
 
+/// Set the key in /etc/login.defs, and for UMASK whatever makes sessions apply it.
+pub(crate) fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
+    let mut plan = login_defs_plan(ctx, key, set)?;
+    if key == "UMASK" {
+        pro::umask_steps(ctx, set, &mut plan)?;
+    }
+    Ok(plan)
+}
+
 /// Set the key on the first line that has it and take out any later one, which would win, or
 /// append it; the file keeps its mode.
-pub(crate) fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
+pub(crate) fn login_defs_plan(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
     let text = ctx.file("/etc/login.defs").ok_or("/etc/login.defs not found")?;
     let mut done = false;
     let mut out: Vec<String> = text

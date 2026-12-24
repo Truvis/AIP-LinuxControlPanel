@@ -880,7 +880,7 @@ Every change made with the panel: when, by whom, what exactly, and whether it st
 
 **Why.** It answers "what did we change last week?", and takes a change back without guessing what was there before.
 
-**Do.** Enter shows what a rollback would do and does it when you confirm. Files that were edited since are not overwritten blindly: the panel says so.
+**Do.** Enter shows what a rollback would do and does it when you confirm. Where a file was edited since, only this change's own lines go and the later edits stay. Where the two can't be told apart, the list says so in yellow: the old version then replaces the file, and the edited one is kept with the change's backups.
 
 **Careful.** The backups can hold secrets, so the history is readable by root only.
 
@@ -1128,11 +1128,11 @@ Settings of the system's own services, which otherwise live in a dozen files: th
 
 **Why.** Each file has its own syntax, its own order of precedence and its own way to be read again. Here each is one line that says what it does, what it is now and which file decides that.
 
-**Look for.** `c` shows what somebody changed. "Set by" in the details names the file, which matters when a value doesn't do what you expect: a drop-in may win over the file you edited.
+**Look for.** `c` shows what somebody changed. "Set by" in the details names the file, which matters when a value doesn't do what you expect: a drop-in may win over the file you edited. The note says what else keeps a value from working: an option on the SSH server's command line, a Match block, an option in PAM's own file, a timer that decides, a version that doesn't know the setting. What would have no effect is refused, with the place to change it.
 
 **Do.** Enter changes a setting, `i` explains its values, `x` takes the panel's value back, `a` lists also what this system doesn't have, with the reason. The values go into a file of the panel's own where the program reads such files, so a package update doesn't ask about them.
 
-**Careful.** A change to how people log in over SSH, or to the encryption policy, has to be confirmed within three minutes, or it is undone: log in from a second terminal first. Password logins can't be turned off before somebody who can become root has a key that works.
+**Careful.** A change that can shut everybody out of SSH (root and password logins, tries, time to log in, sessions), or one to the encryption policy, has to be confirmed within three minutes, or it is undone: log in from a second terminal first. Password logins can't be turned off before somebody who can become root has a key that works.
 
 **More.** sshd_config(5), logind.conf(5), journald.conf(5), resolved.conf(5), login.defs(5), SP 800-63B, https://wiki.debian.org/UnattendedUpgrades
 

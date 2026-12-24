@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use super::{is_enabled, sudoers, unit_states, Check, Ctx, Finding, Status};
 use crate::distro::Family;
 use crate::engine::{owned, Keep, Plan, Step};
-use crate::sys::{packages, systemd};
+use crate::sys::{packages, sysset, systemd};
 use crate::sys::storage::parse_mountinfo;
 use crate::util::now_epoch;
 
@@ -55,10 +55,24 @@ pub fn guard_azure(ctx: &Ctx) -> Option<String> {
 
 // ------------------------------------------------------------------------------- systemd config
 
-/// Effective `key` in a systemd config file's `section`: the main file, then drop-ins
-/// (`<name>.d/*.conf` across /etc, /run, /usr/local/lib, /usr/lib; first directory wins per
-/// filename, sorted by name), last assignment wins. Returns (value, file).
+/// Effective `key` in a systemd config file's `section`: the last assignment wins. Returns (value, file).
 pub fn systemd_conf_value(ctx: &Ctx, name: &str, section: &str, key: &str) -> Option<(String, String)> {
+    systemd_conf_all(ctx, name, section, key).pop()
+}
+
+/// The effective value of a key whose assignments add up across the files (DNS= of resolved.conf, NTP= of
+/// timesyncd.conf), and the last file that adds to it: an empty one takes back what came before it.
+pub fn systemd_conf_list(ctx: &Ctx, name: &str, section: &str, key: &str) -> Option<(String, String)> {
+    let all = systemd_conf_all(ctx, name, section, key);
+    let from = all.last()?.1.clone();
+    let since = all.iter().rposition(|(v, _)| v.is_empty()).map_or(0, |i| i + 1);
+    Some((all[since..].iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(" "), from))
+}
+
+/// Every assignment of `key` in a systemd config file's `section`, in the order systemd reads them: the main
+/// file, then drop-ins (`<name>.d/*.conf` across /etc, /run, /usr/local/lib, /usr/lib; first directory wins
+/// per filename, sorted by name). As (value, file).
+fn systemd_conf_all(ctx: &Ctx, name: &str, section: &str, key: &str) -> Vec<(String, String)> {
     // The main file: the copy in the first of these directories that has one.
     let mut files = Vec::new();
     if let Some(main) = ["/etc", "/run", "/usr/local/lib", "/usr/lib"].iter().map(|d| format!("{d}/{name}")).find(|p| ctx.exists(p)) {
@@ -72,8 +86,7 @@ pub fn systemd_conf_value(ctx: &Ctx, name: &str, section: &str, key: &str) -> Op
         }
     }
     files.extend(drop.into_values());
-    // Later files override earlier ones, so the last assignment found wins.
-    let mut found = None;
+    let mut found = Vec::new();
     for f in files {
         let Some(text) = ctx.file(&f) else { continue };
         let mut in_section = false;
@@ -85,7 +98,7 @@ pub fn systemd_conf_value(ctx: &Ctx, name: &str, section: &str, key: &str) -> Op
                 && let Some((k, v)) = l.split_once('=')
                 && k.trim() == key
             {
-                found = Some((v.trim().to_string(), f.clone()));
+                found.push((v.trim().to_string(), f.clone()));
             }
         }
     }
@@ -93,7 +106,8 @@ pub fn systemd_conf_value(ctx: &Ctx, name: &str, section: &str, key: &str) -> Op
 }
 
 /// Our drop-in for a systemd config file, merged with what it already holds.
-/// The keys it already held are kept; `sets` replaces or adds keys. One section only.
+/// The keys it already held are kept; `sets` replaces or adds keys, a key given twice (an empty line that
+/// resets a list, then the list) in both lines. One section only.
 pub fn systemd_dropin(ctx: &Ctx, path: &str, section: &str, sets: &[(&str, &str)]) -> String {
     let mut kv: Vec<(String, String)> = ctx
         .file(path)
@@ -103,11 +117,11 @@ pub fn systemd_dropin(ctx: &Ctx, path: &str, section: &str, sets: &[(&str, &str)
         .filter(|l| !l.starts_with('#') && !l.starts_with('['))
         .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
         .collect();
-    for (k, v) in sets {
-        match kv.iter_mut().find(|(ek, _)| ek == k) {
-            Some(e) => e.1 = v.to_string(),
-            None => kv.push((k.to_string(), v.to_string())),
-        }
+    for (k, _) in sets {
+        // (a key given twice is done twice, with the same result)
+        let at = kv.iter().position(|(ek, _)| ek == k).unwrap_or(kv.len());
+        kv.retain(|(ek, _)| ek != k);
+        kv.splice(at..at, sets.iter().filter(|(same, _)| same == k).map(|(k, v)| (k.to_string(), v.to_string())));
     }
     let mut s = format!("# Managed by ctrlpanel (hardening fixes and system settings).\n[{section}]\n");
     for (k, v) in kv {
@@ -119,13 +133,45 @@ pub fn systemd_dropin(ctx: &Ctx, path: &str, section: &str, sets: &[(&str, &str)
 /// ctrlpanel's drop-in for /etc/systemd/NAME.conf in which `key` is set so that it counts: systemd
 /// reads drop-ins in the order of their names, whatever directory they are in, and the last one wins.
 /// Ubuntu's journald.conf.d/syslog.conf comes after 60-ctrlpanel.conf: a value for a key that it sets
-/// goes into a file that comes last.
-pub fn own_dropin(ctx: &Ctx, name: &str, section: &str, key: &str) -> String {
+/// goes into a file that comes last. Err where even that one doesn't.
+pub fn own_dropin(ctx: &Ctx, name: &str, section: &str, key: &str) -> Result<String, String> {
     let dir = format!("/etc/systemd/{name}.conf.d");
-    let (usual, last) = (format!("{dir}/60-ctrlpanel.conf"), format!("{dir}/zz-ctrlpanel.conf"));
-    let winner = systemd_conf_value(ctx, &format!("systemd/{name}.conf"), section, key).map(|(_, f)| f).unwrap_or_default();
-    let file = winner.rsplit('/').next().unwrap_or("");
-    if winner.contains(".conf.d/") && file > "60-ctrlpanel.conf" { last } else { usual }
+    let winner = systemd_conf_value(ctx, &format!("systemd/{name}.conf"), section, key).map(|(_, f)| f).filter(|f| f.contains(".conf.d/"));
+    own_file(["60-ctrlpanel.conf", "zz-ctrlpanel.conf"], winner, key).map(|n| format!("{dir}/{n}"))
+}
+
+/// Which of the panel's own files for a directory a setting counts in, where files are read in the order of
+/// their names and the last one wins: the usual one, or the other where `winner`, the last file that has the
+/// setting, comes after it. Err where that comes after both.
+pub(crate) fn own_file(own: [&'static str; 2], winner: Option<String>, what: &str) -> Result<&'static str, String> {
+    let name = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
+    let after = |f: &&'static str| winner.as_ref().is_none_or(|w| name(w) <= name(f));
+    own.into_iter().find(after).ok_or_else(|| format!("{} sets {what}, and is read after every file of the panel's: change it there", winner.as_deref().unwrap_or_default()))
+}
+
+/// Settings and the values they get; None takes the panel's own out.
+pub(crate) type Sets<'a> = [(&'a str, Option<&'a str>)];
+
+/// The steps that give settings a value in the panel's own files, `own` of one directory: each in the file
+/// that `which` says, and in that one alone. `edit` writes them into a file's text.
+pub(crate) fn own_steps(ctx: &Ctx, own: [&'static str; 2], sets: &Sets, which: &dyn Fn(&str) -> Result<&'static str, String>, edit: &dyn Fn(&str, &Sets) -> String) -> Result<Vec<Step>, String> {
+    let at = sets.iter().map(|(k, v)| if v.is_some() { which(k) } else { Ok("") }).collect::<Result<Vec<_>, _>>()?;
+    let mut steps = Vec::new();
+    for f in own {
+        let old = ctx.file(f);
+        let here: Vec<(&str, Option<&str>)> = sets.iter().zip(&at).map(|((k, v), at)| (*k, v.filter(|_| *at == f))).collect();
+        let new = edit(old.as_deref().unwrap_or_default(), &here);
+        // the last one out takes the file along
+        let empty = new.lines().all(|l| l.trim().is_empty() || l.starts_with("//") || l.starts_with(['#', '[']));
+        match old {
+            None if empty => {}
+            Some(_) if empty => steps.push(Step::Remove { path: f.into() }),
+            // (nothing in it is about these)
+            Some(old) if old == new && here.iter().all(|(_, v)| v.is_none()) => {}
+            _ => steps.push(Step::Write { path: f.into(), content: new, mode: 0o644 }),
+        }
+    }
+    Ok(steps)
 }
 
 /// The usual spellings of true in systemd configuration files.
@@ -394,7 +440,7 @@ pub fn journald_compress_detect(ctx: &Ctx, _: &Check) -> Finding {
 
 /// Set a key in ctrlpanel's journald drop-in, then restart journald so it takes effect.
 fn journald_fix(ctx: &Ctx, key: &str, value: &str) -> Result<Plan, String> {
-    let path = own_dropin(ctx, "journald", "Journal", key);
+    let path = own_dropin(ctx, "journald", "Journal", key)?;
     let content = systemd_dropin(ctx, &path, "Journal", &[(key, value)]);
     let mut plan = Plan::default().step(Step::Write { path, content, mode: 0o644 });
     plan.after.push(owned(&["systemctl", "restart", "systemd-journald.service"]));
@@ -559,7 +605,7 @@ pub fn coredump_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         plan.notes.push("the core limit applies to sessions started after this change".into());
     }
     if coredump_in_use(ctx) {
-        let path = own_dropin(ctx, "coredump", "Coredump", "Storage");
+        let path = own_dropin(ctx, "coredump", "Coredump", "Storage")?;
         let content = systemd_dropin(ctx, &path, "Coredump", &[("Storage", "none"), ("ProcessSizeMax", "0")]);
         plan.steps.push(Step::Write { path, content, mode: 0o644 });
     }
@@ -1116,8 +1162,57 @@ pub fn timesync_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
 /// later files win, so 52 comes after 20auto-upgrades and 50unattended-upgrades.
 pub const AUTO_UPGRADES_FILE: &str = "/etc/apt/apt.conf.d/52ctrlpanel-auto-upgrades";
 
+/// The same for a value that a file with a later name sets, such as the 52unattended-upgrades-local that the
+/// README of unattended-upgrades recommends.
+pub const AUTO_UPGRADES_LAST: &str = "/etc/apt/apt.conf.d/zz-ctrlpanel";
+
+/// Read after all of apt.conf.d (apt.conf(5)), so nothing in there wins over it.
+const APT_CONF: &str = "/etc/apt/apt.conf";
+
+/// The files apt reads, in its order. It leaves out those with a dot in the name but for .conf, and those
+/// with other characters (apt.conf(5)).
+fn apt_files(ctx: &Ctx) -> Vec<String> {
+    let read = |f: &String| f.rsplit('/').next().is_some_and(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && (!n.contains('.') || n.ends_with(".conf")));
+    let mut v: Vec<String> = ctx.glob("/etc/apt/apt.conf.d/*").into_iter().filter(read).collect();
+    v.extend(ctx.exists(APT_CONF).then(|| APT_CONF.to_string()));
+    v
+}
+
+/// Whether a file of apt's configuration gives `name` (APT::Periodic::Enable) a value: written out, or by its
+/// last part within the braces of its scope.
+fn apt_sets(text: &str, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let last = name.rsplit("::").next().unwrap_or(&name);
+    text.lines().map(|l| l.split("//").next().unwrap_or("").trim().to_ascii_lowercase()).filter(|l| !l.starts_with('#')).any(|l| {
+        l.match_indices(last).any(|(i, _)| {
+            let (head, tail) = (&l[..i], &l[i + last.len()..]);
+            let word = l[..i + last.len()].rsplit([' ', '\t', '{', ';']).next().unwrap_or("");
+            let value = tail.trim_start();
+            tail.starts_with([' ', '\t']) && !value.is_empty() && !value.starts_with(['{', ':']) && (word == name || word == last && !head.ends_with(':'))
+        })
+    })
+}
+
+/// The file whose value for `name` apt uses.
+pub fn apt_set_in(ctx: &Ctx, name: &str) -> Option<String> {
+    apt_files(ctx).into_iter().rev().find(|f| ctx.file(f).is_some_and(|t| apt_sets(&t, name)))
+}
+
+/// The steps that give these keys of apt's configuration a value, or with None take the panel's out. apt has
+/// to report the values then.
+pub(crate) fn apt_steps(ctx: &Ctx, sets: &Sets) -> Result<Vec<Step>, String> {
+    let own = [AUTO_UPGRADES_FILE, AUTO_UPGRADES_LAST];
+    let which = |name: &str| match apt_files(ctx).into_iter().rev().find(|f| !own.contains(&f.as_str()) && ctx.file(f).is_some_and(|t| apt_sets(&t, name))) {
+        Some(f) if f == APT_CONF => Err(format!("{f} sets {name}, and apt reads it after every file of the panel's: change it there")),
+        f => own_file(own, f, name),
+    };
+    let mut steps = own_steps(ctx, own, sets, &which, &apt_set)?;
+    steps.extend(sets.iter().filter_map(|(k, v)| v.map(|v| Step::Verify { argv: owned(&["apt-config", "dump", k]), expect: format!("{k} \"{v}\";") })));
+    Ok(steps)
+}
+
 /// ctrlpanel's apt configuration with these keys set, or with None taken out, and the others kept.
-pub fn apt_set(text: &str, sets: &[(&str, Option<&str>)]) -> String {
+pub(crate) fn apt_set(text: &str, sets: &Sets) -> String {
     let mut out: Vec<String> = text.lines().filter(|l| !sets.iter().any(|(k, _)| l.trim_start().strip_prefix(k).is_some_and(|r| r.starts_with(' ')))).map(str::to_string).collect();
     if out.is_empty() {
         out.push("// Managed by ctrlpanel: automatic updates.".into());
@@ -1205,8 +1300,7 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
                 plan.steps.push(Step::run_undo(&["apt-get", "-y", "install", "unattended-upgrades"], &["apt-get", "-y", "remove", "unattended-upgrades"]));
             }
             // what System settings keeps in the same file (restarts, clean-up) stays
-            let content = apt_set(&ctx.file(AUTO_UPGRADES_FILE).unwrap_or_default(), &["Enable", "Update-Package-Lists", "Unattended-Upgrade"].map(|k| format!("APT::Periodic::{k}")).iter().map(|k| (k.as_str(), Some("1"))).collect::<Vec<_>>());
-            plan.steps.push(Step::Write { path: AUTO_UPGRADES_FILE.into(), content, mode: 0o644 });
+            plan.steps.extend(apt_steps(ctx, &["APT::Periodic::Enable", "APT::Periodic::Update-Package-Lists", "APT::Periodic::Unattended-Upgrade"].map(|k| (k, Some("1"))))?);
             if let Some((load, file, active)) = apt_upgrade_timer(ctx) {
                 // each step only for what isn't so yet: its undo then restores what was
                 if load == "masked" {
@@ -1229,11 +1323,21 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
                 if !ctx.installed().contains("dnf5-plugin-automatic") {
                     plan.steps.push(Step::run_undo(&["dnf", "-y", "install", "dnf5-plugin-automatic"], &["dnf", "-y", "remove", "dnf5-plugin-automatic"]));
                 }
+                // what System settings keeps in the same file (restarts, which updates) stays
+                let (kind, reboot) = (sysset::dnf_value(ctx, "upgrade_type"), sysset::dnf_value(ctx, "reboot"));
+                let mut sets = vec![("apply_updates", Some("yes"))];
+                if kind.is_none() {
+                    sets.push(("upgrade_type", Some("security")));
+                }
                 plan.steps.push(Step::Mkdir { path: "/etc/dnf/automatic.conf.d".into(), mode: 0o755 });
-                plan.steps.push(Step::Write { path: DNF5_AUTOMATIC_DROPIN.into(), content: "# Managed by ctrlpanel: install security updates automatically (dnf5-automatic.timer).\n[commands]\napply_updates = yes\nupgrade_type = security\n".into(), mode: 0o644 });
+                plan.steps.extend(sysset::dnf5_steps(ctx, &sets)?);
                 plan.steps.push(Step::run_undo(&["systemctl", "enable", "dnf5-automatic.timer"], &["systemctl", "disable", "dnf5-automatic.timer"]));
                 plan.steps.push(Step::run_undo(&["systemctl", "start", "dnf5-automatic.timer"], &["systemctl", "stop", "dnf5-automatic.timer"]));
-                plan.notes.push(format!("security updates only (upgrade_type = security in {DNF5_AUTOMATIC_DROPIN}); set default there for every update. Reboots stay manual (reboot = never)"));
+                plan.notes.push(match kind {
+                    None => "security updates only (upgrade_type = security): Tuning › System settings has a setting for every update".into(),
+                    Some((v, f)) => format!("which updates: upgrade_type = {v}, as {f} says"),
+                });
+                plan.notes.push(reboot.map_or("reboots stay manual (reboot = never)".into(), |(v, f)| format!("restarts: reboot = {v}, as {f} says")));
                 return Ok(plan);
             }
             if !ctx.installed().contains("dnf-automatic") {

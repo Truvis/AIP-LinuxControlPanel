@@ -14,7 +14,7 @@ CP=${1:?usage: e2e-settings.sh CTRLPANEL}
 pass=0; fail=0
 ok() { pass=$((pass + 1)); echo "ok    $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL  $1"; [ -s /tmp/set.out ] && sed 's/^/      /' /tmp/set.out | tail -12; }
-etc() { (cd /etc && find . -xdev \( -type f -exec sha256sum {} + \) -o -type l -printf '%p -> %l\n' -o -type d -printf '%p/\n' | grep -v 'resolv.conf\|ssh_host_\|\./\(passwd\|shadow\|group\|gshadow\|subuid\|subgid\)-\{0,1\}$\|adjtime\|\.updated\|ld.so.cache' | sort); }
+etc() { (cd /etc && find . -xdev \( -type f -exec sha256sum {} + \) -o -type l -printf '%p -> %l\n' -o -type d -printf '%p/\n' | grep -v 'resolv.conf\|ssh_host_\|\./\(passwd\|shadow\|group\|gshadow\|subuid\|subgid\)-\{0,1\}$\|adjtime\|\.updated\|ld.so.cache\|crypto-policies/state/CURRENT.pol' | sort); }
 value() { "$CP" settings show "$1" --json 2>/dev/null </dev/null | sed -n 's/^  "value": "\(.*\)",\{0,1\}$/\1/p'; }
 
 # the services these settings belong to, each as systemd says it is: a change and its rollback, twice a
@@ -70,6 +70,10 @@ while read -r name new <&3; do
     # the program itself says so
     key=${name#*.}
     case $name in
+        # what a login shell of somebody gets, not what the file says
+        login.UMASK)
+            id setadm >/dev/null 2>&1 && grep -q pam_umask /etc/pam.d/common-session /etc/pam.d/postlogin /etc/pam.d/system-login 2>/dev/null && { got=$(su -l setadm -c umask </dev/null 2>/dev/null); case $got in *27|*07) ;; *) bad "UMASK $new, and setadm's shell has $got"; continue ;; esac; } ;;
+        resolved.DNS) systemctl is-active --quiet systemd-resolved && { resolvectl dns 2>/dev/null | grep -q "^Global: $new\$" || { bad "systemd-resolved has $(resolvectl dns 2>&1 | head -n1)"; continue; }; } ;;
         sshd.*)
             sshd=$(command -v sshd || echo /usr/sbin/sshd)
             "$sshd" -T 2>/dev/null | sed 's/without-password/prohibit-password/' | grep -ix "$key $new" >/dev/null || { bad "sshd -T doesn't report $key $new"; continue; } ;;
@@ -163,18 +167,68 @@ if [ -n "$(value logind.HandleLidSwitch)" ]; then
     rmdir /etc/systemd/logind.conf.d 2>/dev/null
 fi
 
+# two in one file, and the change that made the file is rolled back: the other one stays, then the file goes
+if [ -n "$(value logind.HandleLidSwitch)" ]; then
+    f=/etc/systemd/logind.conf.d/60-ctrlpanel.conf
+    latest() { "$CP" history --json | sed -n 's/^    "id": "\(.*\)",$/\1/p' | head -n1; }
+    "$CP" settings set logind.HandleLidSwitch ignore --yes > /tmp/set.out 2>&1; one=$(latest)
+    "$CP" settings set logind.IdleActionSec 25min --yes >> /tmp/set.out 2>&1; two=$(latest)
+    "$CP" rollback "$one" --dry-run >> /tmp/set.out 2>&1; "$CP" rollback "$one" --yes >> /tmp/set.out 2>&1
+    { grep -q '^IdleActionSec=25min$' $f && ! grep -q HandleLid $f && grep -q 'what was edited since stays' /tmp/set.out; } && ok "a rollback leaves the setting that came later" || bad "a rollback leaves the setting that came later"
+    "$CP" rollback "$two" --yes > /tmp/set.out 2>&1 && [ ! -e $f ] && ok "and the last one takes the file along" || bad "and the last one takes the file along"
+    # edited in the same line since: overwritten, and kept
+    "$CP" settings set logind.HandleLidSwitch ignore --yes > /tmp/set.out 2>&1; one=$(latest)
+    sed -i 's/ignore/lock/' $f
+    if ! "$CP" rollback "$one" --yes > /tmp/set.out 2>&1 && [ ! -e $f ] && grep -q '^HandleLidSwitch=lock$' "/var/lib/ctrlpanel/changes/$one"/*.later && grep -q '! .*was edited since' /tmp/set.out; then ok "an edit that is lost is told, and kept"; else bad "an edit that is lost is told, and kept"; fi
+    rmdir /etc/systemd/logind.conf.d 2>/dev/null
+fi
+
+# ten restarts of the journal in a row and their rollbacks: systemd refuses the sixth within ten seconds, and
+# until that is noticed the journal and its sockets are down; what talks to them (dbus-broker) stays confused.
+# The journal can't tell of it, so systemd is asked all the time
+if [ -n "$(value journald.SystemMaxUse)" ] && systemctl is-active --quiet systemd-journald; then
+    ( while :; do systemctl show -p Result --value systemd-journald.service systemd-journald.socket; sleep 0.02; done ) > /tmp/set.res 2>/dev/null & poll=$!
+    for i in 1 2 3 4 5 6 7 8 9 10; do "$CP" settings set journald.SystemMaxUse 3${i}0M --yes && "$CP" rollback latest --yes; done > /tmp/set.out 2>&1 </dev/null
+    kill $poll; wait $poll 2>/dev/null; n=$(grep -c '^rolled back$' /tmp/set.out)
+    [ "$n" = 10 ] && ! grep -q start-limit /tmp/set.res && ok "ten quick changes of the journal and their rollbacks: no start limit" || bad "ten quick changes of the journal: $n rolled back, start limit met $(grep -c start-limit /tmp/set.res) times"
+    rm -f /tmp/set.res
+    if systemctl is-active --quiet systemd-logind; then
+        timeout 3 busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager ListSessions > /tmp/set.out 2>&1 && ok "logind answers at once after that" || bad "logind doesn't answer after that"
+    fi
+fi
+
+# a file that apt reads after the panel's usual one, as the README of unattended-upgrades recommends it
+if [ -n "$(value apt.Automatic-Reboot)" ]; then
+    f=/etc/apt/apt.conf.d/52unattended-upgrades-local
+    echo 'Unattended-Upgrade::Automatic-Reboot "true";' > $f
+    "$CP" settings set apt.Automatic-Reboot false --yes > /tmp/set.out 2>&1 && apt-config dump Unattended-Upgrade::Automatic-Reboot | grep -q '"false"' && ok "apt: the panel's value wins over a later file" || bad "apt: the panel's value wins over a later file"
+    "$CP" rollback latest --yes > /tmp/set.out 2>&1
+    echo 'Unattended-Upgrade::Automatic-Reboot "true";' > /etc/apt/apt.conf
+    "$CP" settings set apt.Automatic-Reboot false --yes > /tmp/set.out 2>&1 && bad "apt.conf wins, and the value was called applied" || { grep -q '/etc/apt/apt.conf sets' /tmp/set.out && ok "apt.conf wins over every file: refused" || bad "apt.conf wins over every file: refused"; }
+    rm -f $f /etc/apt/apt.conf
+fi
+
+# an option on the module's line in PAM wins over its settings file
+if [ -n "$(value pwquality.minlen)" ]; then
+    f=$(grep -l pam_pwquality.so /etc/pam.d/common-password /etc/pam.d/system-auth 2>/dev/null | head -n1); cp -aL "$f" /tmp/set.pam
+    sed -i --follow-symlinks 's/\(pam_pwquality.so.*\)/\1 minlen=9/' "$f"
+    [ "$(value pwquality.minlen)" = 9 ] && ! "$CP" settings set pwquality.minlen 20 --yes > /tmp/set.out 2>&1 && grep -q "$f:" /tmp/set.out && ok "a value on PAM's line is shown, and not written past" || bad "a value on PAM's line is shown, and not written past"
+    cat /tmp/set.pam > "$f"; rm -f /tmp/set.pam
+fi
+
 # not kept: the safety timer or the panel undoes it
 if [ -n "$(value sshd.PermitRootLogin)" ]; then
     old=$(value sshd.PasswordAuthentication); new=$([ "$old" = yes ] && echo no || echo yes)
+    "$CP" settings set sshd.MaxSessions 0 --dry-run > /tmp/set.out 2>&1; grep -q '180s to confirm' /tmp/set.out && grep -q 'nobody gets a shell' /tmp/set.out && ok "MaxSessions 0 has to be confirmed" || bad "MaxSessions 0 has to be confirmed"
     echo no | "$CP" settings set sshd.PasswordAuthentication $new --yes > /tmp/set.out 2>&1 && bad "a refused change ended well" || { [ "$(value sshd.PasswordAuthentication)" = "$old" ] && ok "not kept: undone" || bad "not kept, and still there"; }
 fi
 
-# where sshd's socket listens, sshd is restarted for a change, not reloaded: eight changes in a few
-# seconds meet systemd's start limit, and the server has to answer all the same
+# where sshd's socket listens, sshd is restarted for a change, not reloaded: eight changes in a few seconds,
+# each kept and rolled back, meet systemd's start limit, and the server has to answer all the same
 if systemctl cat ssh.socket >/dev/null 2>&1 && [ -n "$(value sshd.MaxAuthTries)" ]; then
     was=$(systemctl is-enabled ssh.socket 2>/dev/null) act=$(systemctl is-active ssh.socket) sact=$(systemctl is-active ssh.service)
     systemctl stop ssh.service 2>/dev/null; systemctl start ssh.socket ssh.service; sleep 11
-    for i in 2 3 4 5; do "$CP" settings set sshd.MaxAuthTries $i --yes; "$CP" rollback latest --yes; done > /tmp/set.out 2>&1 </dev/null
+    for i in 2 3 4 5; do echo keep | "$CP" settings set sshd.MaxAuthTries $i --yes; "$CP" rollback latest --yes </dev/null; done > /tmp/set.out 2>&1
     python3 -c 'import socket,sys; sys.exit(not socket.create_connection(("127.0.0.1", 22), 5).recv(40).startswith(b"SSH-"))' 2>>/tmp/set.out && ok "eight quick changes with the socket listening: SSH still answers" || bad "eight quick changes with the socket listening: SSH is down"
     systemctl reset-failed ssh.service ssh.socket 2>/dev/null
     [ "$sact" = active ] && systemctl start ssh.service || systemctl stop ssh.service 2>/dev/null

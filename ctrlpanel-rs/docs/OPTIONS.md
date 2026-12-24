@@ -47,7 +47,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | Command | What it does | Options | Root |
 |---|---|---|---|
 | `history` | Recorded changes, newest first: applied, rolled back, interrupted, being applied now; a guarded change (firewall, SSH or network stop) also confirmed, waiting for confirmation, or undone by its safety timer | `--json` | yes (the backups can hold secrets) |
-| `rollback ID` | Undo one change | `--yes`, `--dry-run` | yes |
+| `rollback ID` | Undo one change. A file edited since keeps the later edits; where they can't be told from this change's lines, the preview says so, the old version replaces the file and the edited one is kept with the change | `--yes`, `--dry-run` | yes |
 | `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
 
 ### System profiles
@@ -72,7 +72,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 |---|---|---|---|
 | `settings` | Settings of the system's own services: the SSH server, passwords and lockouts, the journal, lid and power key, sleep, DNS and time, crash dumps, time-outs, automatic updates, the system-wide encryption policy; each with its value now. `--all`: also those this system doesn't have, with why | `--all`, `--json` | to read everything |
 | `settings show NAME` | One setting: what it does, what each value means, the default, the file that sets it, the manual | `--json` | to read everything |
-| `settings set NAME VALUE` | Change one (`logind.HandleLidSwitch ignore`, `resolved.DNS 9.9.9.9 149.112.112.112`), in a drop-in of the panel's own where the program reads those. How people log in over SSH, and the encryption policy, have to be confirmed within 180 seconds, or the change is undone | `--yes`, `--dry-run` | yes |
+| `settings set NAME VALUE` | Change one (`logind.HandleLidSwitch ignore`, `resolved.DNS 9.9.9.9 149.112.112.112`), in a drop-in of the panel's own where the program reads those; refused, with the place to change it, where something else decides. What can shut everybody out of SSH (root and password logins, `MaxAuthTries`, `LoginGraceTime`, `MaxSessions`), and the encryption policy, have to be confirmed within 180 seconds, or the change is undone | `--yes`, `--dry-run` | yes |
 | `settings default NAME` | Take the panel's value back: another file's, or the default, applies | `--yes`, `--dry-run` | yes |
 | `tune` | Kernel settings: the value now, the documented default, what boot sets (a disk's settings per disk) | `--json` | no |
 | `tune suggest` | Suggestions for this machine, with the evidence and whose advice each follows | `--json` | no |
@@ -432,7 +432,7 @@ root or systemd).
 | Option | Short | With | Effect |
 |---|---|---|---|
 | `--dry-run` | `-n` | the panel, every change | show previews, change nothing |
-| `--yes` | `-y` | every change | don't ask before applying. Firewall changes, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
+| `--yes` | `-y` | every change | don't ask before applying. Firewall changes, SSH and encryption settings that can shut people out, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
 | `--now` | | `startup enable`, `startup disable`, `modules add`, `fstab add` | also start or stop the unit now; load the module now; mount it now |
 | `--boot` | | `modules add`, `disk mount` | load the module at every boot; add an `/etc/fstab` line |
 | `--wake` | | `smart` | read a spun-down drive too (it spins up) |
@@ -600,6 +600,8 @@ The commands ctrlpanel runs get `LC_ALL=C.UTF-8`, `SYSTEMD_COLORS=0`, `PAGER=cat
 | `/var/lib/ctrlpanel/` | state, mode 0700, root only |
 | `/var/lib/ctrlpanel/changes/ID/manifest.json` | the undo manifest of one change, saved before each step |
 | `/var/lib/ctrlpanel/changes/ID/N.orig` | the original of each file the change replaced (can hold secrets) |
+| `/var/lib/ctrlpanel/changes/ID/N.after` | the file as the change left it, so that a rollback can tell later edits from this change's; not of private keys and passwords |
+| `/var/lib/ctrlpanel/changes/ID/N.later` | a file with later edits as it was when a rollback replaced or removed it |
 | `/var/lib/ctrlpanel/changes.log` | one JSON line per applied, kept, failed or rolled back change |
 | `/var/lib/ctrlpanel/lock` | held while a change is applied or rolled back; a second ctrlpanel waits 15 seconds, then refuses |
 | `ctrlpanel-fw-revert-*`, `ctrlpanel-startup-revert-*`, `ctrlpanel-keep-*` | transient systemd timers that undo a firewall change, a stopped SSH server or network service, or a change to an interface, to NAT or to sshd's or PAM's configuration, unless it is kept |
