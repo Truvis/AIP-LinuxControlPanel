@@ -329,9 +329,10 @@ pub fn mysql(e: &Env) -> Option<Setup> {
 }
 
 /// Redis Open Source from Redis's repository (its install pages for apt and rpm; the rpm
-/// repository is built on Rocky Linux 8 and 9).
+/// repository is built on Rocky Linux 8 and 9). Since 16 December 2026 each has a key of its own, and every
+/// version was signed again with it; the one they shared (packages.redis.io/gpg) is gone.
 pub fn redis(e: &Env) -> Option<Setup> {
-    let url = "https://packages.redis.io/gpg";
+    let url = if e.family == Family::Debian { "https://packages.redis.io/keys/deb" } else { "https://packages.redis.io/keys/rpm" };
     if e.family == Family::Debian {
         apt_dist(e, DEBIAN, &["jammy", "noble", "resolute"], &["amd64", "arm64"])?;
         return Some(apt("Redis", "/etc/apt/sources.list.d/redis.sources", "/etc/apt/keyrings/redis.asc", url.into(), "https://packages.redis.io/deb", &e.codename, "main", &e.arch));
