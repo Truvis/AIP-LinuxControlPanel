@@ -1242,6 +1242,14 @@ fn sudo_rules_wherever_sudo_reads_them() {
 /// settings are those of the file the sudo here reads.
 #[test]
 fn the_file_sudo_rs_reads() {
+    // no log file of its own, and no fix offered that visudo would refuse
+    let root = tree("sudo-rs-log", &[("/etc/sudoers", "Defaults use_pty\n")]);
+    let na = Ctx::fake(root.clone(), Family::Debian, &[("sudo -V", 0, "sudo-rs 0.2.13\n")]);
+    assert_eq!(evaluate(&na, &check("log-sudo-logfile")).status, Status::Na);
+    let old = Ctx::fake(root.clone(), Family::Debian, &[("sudo -V", 0, "Sudo version 1.9.15p5\n")]);
+    assert_eq!(evaluate(&old, &check("log-sudo-logfile")).status, Status::Fail);
+    let _ = std::fs::remove_dir_all(&root.0);
+
     const RS: (&str, i32, &str) = ("sudo -V", 0, "sudo-rs 0.2.13-0ubuntu1.3\n");
     const SUDO: (&str, i32, &str) = ("sudo -V", 0, "Sudo version 1.9.17p2\n");
     let run = |tag: &str, files: &[(&str, &str)], sudo: (&str, i32, &str), id: &str| {

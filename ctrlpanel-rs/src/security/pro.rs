@@ -455,14 +455,14 @@ pub fn aide_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     if aide_scheduled(ctx).is_none()
         && let Some(u) = &shipped
     {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", &u.name], &["systemctl", "disable", "--now", &u.name]));
+        plan.steps.push(crate::sys::systemd::start_step(&u.name, crate::sys::systemd::now(ctx, &u.name)));
     } else if aide_scheduled(ctx).is_none() && ctx.family != Family::Debian {
         let svc = "# Managed by ctrlpanel: daily AIDE file integrity check (results in the journal).\n[Unit]\nDescription=AIDE file integrity check\n\n[Service]\nType=oneshot\nExecStart=/usr/sbin/aide --check\nNice=19\nIOSchedulingClass=idle\n";
         let timer = "# Managed by ctrlpanel.\n[Unit]\nDescription=Daily AIDE file integrity check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
         plan.steps.push(Step::Write { path: AIDE_UNIT.into(), content: svc.into(), mode: 0o644 });
         plan.steps.push(Step::Write { path: AIDE_TIMER.into(), content: timer.into(), mode: 0o644 });
         plan.steps.push(Step::run(&["systemctl", "daemon-reload"]));
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "ctrlpanel-aidecheck.timer"], &["systemctl", "disable", "--now", "ctrlpanel-aidecheck.timer"]));
+        plan.steps.push(crate::sys::systemd::start_step("ctrlpanel-aidecheck.timer", crate::sys::systemd::now(ctx, "ctrlpanel-aidecheck.timer")));
     }
     if plan.steps.is_empty() {
         return Err("nothing to change".into());
@@ -1031,7 +1031,7 @@ pub fn usbguard_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     if !installed {
         plan.steps.push(Step::run(&["systemctl", "unmask", "usbguard.service"]));
     }
-    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "usbguard.service"], &["systemctl", "disable", "--now", "usbguard.service"]));
+    plan.steps.push(crate::sys::systemd::start_step("usbguard.service", crate::sys::systemd::now(ctx, "usbguard.service")));
     plan.steps.push(Step::run(&["systemctl", "try-restart", "usbguard.service"]));
     plan.notes.push("the policy allows the devices plugged in now; list others with `usbguard list-devices` and allow one with `usbguard allow-device ID`".into());
     Ok(plan)
@@ -1088,7 +1088,7 @@ pub fn bluetooth_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> 
     if let Some(u) = unit_states(ctx, &["bluetooth.service"]).first()
         && u.enabled != "masked"
     {
-        plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", "bluetooth.service"], &["systemctl", "enable", "--now", "bluetooth.service"]));
+        plan.steps.push(crate::sys::systemd::stop_step("bluetooth.service", crate::sys::systemd::now(ctx, "bluetooth.service")));
         plan.steps.push(Step::run_undo(&["systemctl", "mask", "bluetooth.service"], &["systemctl", "unmask", "bluetooth.service"]));
     }
     if plan.steps.is_empty() {

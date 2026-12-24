@@ -2268,9 +2268,10 @@ fn fix_services_off(ctx: &Ctx, units: &[&str]) -> Result<Plan, String> {
     // sockets and paths first, so they can't start the service again
     st.sort_by_key(|u| !(u.name.ends_with(".socket") || u.name.ends_with(".path")));
     for u in st {
+        let active = matches!(u.active.as_str(), "active" | "activating" | "reloading");
         if is_enabled(&u.enabled) {
-            plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", &u.name], &["systemctl", "enable", "--now", &u.name]));
-        } else if matches!(u.active.as_str(), "active" | "activating" | "reloading") {
+            plan.steps.push(crate::sys::systemd::stop_step(&u.name, crate::sys::systemd::Now { enabled: true, active }));
+        } else if active {
             plan.steps.push(Step::run_undo(&["systemctl", "stop", &u.name], &["systemctl", "start", &u.name]));
         }
     }

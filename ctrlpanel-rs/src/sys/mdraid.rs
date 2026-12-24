@@ -708,7 +708,7 @@ pub fn monitor_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
         // Debian's unit is static (udev starts it); the RHEL family's is enabled by its preset
         let enabled = ctx.cmd(&["systemctl", "is-enabled", "mdmonitor.service"]).out.trim().to_string();
         if enabled == "disabled" {
-            p.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "mdmonitor.service"], &["systemctl", "disable", "--now", "mdmonitor.service"]));
+            p.steps.push(crate::sys::systemd::start_step("mdmonitor.service", crate::sys::systemd::now(ctx, "mdmonitor.service")));
         } else {
             p.steps.push(Step::run_undo(&["systemctl", "start", "mdmonitor.service"], &["systemctl", "stop", "mdmonitor.service"]));
         }
@@ -763,7 +763,7 @@ pub fn scrub_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
             p.notes.push("checkarray then checks every array the first Sunday of the month (/etc/cron.d/mdadm)".into());
         }
         Family::Debian if unit("mdcheck_start.timer") => {
-            p.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "mdcheck_start.timer", "mdcheck_continue.timer"], &["systemctl", "disable", "--now", "mdcheck_start.timer", "mdcheck_continue.timer"]));
+            p.steps.extend(["mdcheck_start.timer", "mdcheck_continue.timer"].map(|t| crate::sys::systemd::start_step(t, crate::sys::systemd::now(ctx, t))));
             p.notes.push("mdcheck checks for up to 6 hours from the first Sunday of the month, and carries on each night until done".into());
         }
         Family::Rhel if unit("raid-check.timer") => {
@@ -772,7 +772,7 @@ pub fn scrub_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
                 p.steps.push(Step::Write { path: path.into(), content: set(&ctx.file(path).unwrap_or_default(), "ENABLED", "yes"), mode: 0o644 });
             }
             if ctx.cmd(&["systemctl", "is-enabled", "raid-check.timer"]).out.trim() != "enabled" {
-                p.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "raid-check.timer"], &["systemctl", "disable", "--now", "raid-check.timer"]));
+                p.steps.push(crate::sys::systemd::start_step("raid-check.timer", crate::sys::systemd::now(ctx, "raid-check.timer")));
             }
             p.notes.push("raid-check checks every array each Sunday at 01:00 (CHECK=check in /etc/sysconfig/raid-check: it counts mismatches, repair would rewrite them)".into());
         }

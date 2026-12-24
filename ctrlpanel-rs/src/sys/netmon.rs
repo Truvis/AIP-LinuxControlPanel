@@ -1612,7 +1612,7 @@ pub fn on_plan(ctx: &Ctx, st: &Status) -> Result<Plan, String> {
         plan.steps.push(Step::Write { path: SERVICE.into(), content: service_text(&exe, st.config.settings.textfile.as_deref()), mode: 0o644 });
         plan.steps.push(Step::Write { path: TIMER.into(), content: TIMER_TEXT.into(), mode: 0o644 });
         plan.steps.push(Step::Run { argv: owned(&["systemctl", "daemon-reload"]), undo: None });
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", TIMER_UNIT], &["systemctl", "disable", "--now", TIMER_UNIT]));
+        plan.steps.push(crate::sys::systemd::start_step(TIMER_UNIT, crate::sys::systemd::Now { enabled: st.enabled, active: st.active }));
         plan.after.push(owned(&["systemctl", "daemon-reload"]));
     } else {
         if !ctx.exists("/etc/cron.d") || !["cron", "crond", "cronie"].iter().any(|b| ctx.have(b)) {
@@ -1633,7 +1633,7 @@ pub fn off_plan(st: &Status) -> Result<Plan, String> {
     match st.via.as_str() {
         "timer" => {
             if st.systemd && (st.enabled || st.active) {
-                plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", TIMER_UNIT], &["systemctl", "enable", "--now", TIMER_UNIT]));
+                plan.steps.push(crate::sys::systemd::stop_step(TIMER_UNIT, crate::sys::systemd::Now { enabled: st.enabled, active: st.active }));
             }
             plan.steps.push(Step::Remove { path: TIMER.into() });
             plan.steps.push(Step::Remove { path: SERVICE.into() });

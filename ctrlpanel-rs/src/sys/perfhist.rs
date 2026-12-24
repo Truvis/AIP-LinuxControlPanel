@@ -693,7 +693,7 @@ pub fn enable_plan(ctx: &Ctx, st: &Status) -> Result<Plan, String> {
         }
         for u in timers(st) {
             if !u.enabled {
-                plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", &u.name], &["systemctl", "disable", "--now", &u.name]));
+                plan.steps.push(crate::sys::systemd::start_step(&u.name, crate::sys::systemd::Now { enabled: false, active: u.active }));
             } else if !u.active {
                 plan.steps.push(Step::run_undo(&["systemctl", "start", &u.name], &["systemctl", "stop", &u.name]));
             }
@@ -717,7 +717,7 @@ pub fn disable_plan(ctx: &Ctx, st: &Status) -> Result<Plan, String> {
     if st.systemd {
         for u in timers(st) {
             if u.enabled {
-                plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", &u.name], &["systemctl", "enable", "--now", &u.name]));
+                plan.steps.push(crate::sys::systemd::stop_step(&u.name, crate::sys::systemd::Now { enabled: true, active: u.active }));
             } else if u.active {
                 plan.steps.push(Step::run_undo(&["systemctl", "stop", &u.name], &["systemctl", "start", &u.name]));
             }

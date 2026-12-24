@@ -614,6 +614,11 @@ pub fn unit_now(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Now {
     Now { enabled: is("UnitFileState=", &["enabled"]), active: is("ActiveState=", &["active", "reloading"]) }
 }
 
+/// [`unit_now`] through a [`crate::security::Ctx`].
+pub fn now(ctx: &crate::security::Ctx, unit: &str) -> Now {
+    unit_now(&|a| ctx.cmd(a), unit)
+}
+
 /// `systemctl enable --now UNIT`, undone as far as it did something: a unit that started at boot already
 /// is only stopped again, one that ran already only disabled.
 pub fn start_step(unit: &str, now: Now) -> crate::engine::Step {
@@ -708,6 +713,33 @@ mod tests {
         assert!(valid_unit("nginx.service") && valid_unit("getty@tty1.service"));
         assert!(!valid_unit("-x.service") && !valid_unit("a b.service") && !valid_unit("noext"));
         assert!(valid_hostname("edge-02.lab") && !valid_hostname("bad_host!") && !valid_hostname("-x"));
+    }
+
+    /// Every plan in the panel that turns a unit on or off with --now takes its undo from what the unit
+    /// was: written out as a pair, the undo also turned off one that had started at boot before.
+    #[test]
+    fn no_plan_undoes_more_than_it_did() {
+        fn rs(d: &std::path::Path, v: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()) {
+                if e.is_dir() { rs(&e, v) } else if e.extension().is_some_and(|x| x == "rs") { v.push(e) }
+            }
+        }
+        let mut files = Vec::new();
+        rs(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut files);
+        let mut bad = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            // the plans only: tests may write a pair out
+            for l in text.split("\nmod tests {").next().unwrap_or("").lines() {
+                let l = l.trim_start();
+                if !l.starts_with("//") && !l.contains("assert") && l.contains("run_undo(&[\"systemctl\"") && l.matches("\"--now\"").count() == 2 {
+                    bad.push(format!("{}: {l}", f.display()));
+                }
+            }
+        }
+        // the scheduled job's unit is new, made by the same plan
+        bad.retain(|b| !b.contains("sys/schedule.rs"));
+        assert!(bad.is_empty(), "use systemd::start_step or stop_step:\n{}", bad.join("\n"));
     }
 
     /// A plan's undo reverses what its step did, and that alone: starting what runs, stopping what doesn't

@@ -316,7 +316,7 @@ pub fn endpoint_plan(ctx: &Ctx, listen: &str, allow: &[String]) -> Result<Plan, 
     if cur.active {
         plan.steps.push(Step::run_undo(&["systemctl", "restart", SOCKET_UNIT], &["systemctl", "restart", SOCKET_UNIT]));
     } else {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", SOCKET_UNIT], &["systemctl", "disable", "--now", SOCKET_UNIT]));
+        plan.steps.push(crate::sys::systemd::start_step(SOCKET_UNIT, crate::sys::systemd::Now { enabled: cur.enabled, active: false }));
     }
     plan.after.push(owned(&["systemctl", "daemon-reload"]));
     plan.notes.push(format!("each scrape starts `{exe} net metrics --http` as a dynamic user with no capabilities; no program stays running"));
@@ -340,7 +340,7 @@ pub fn endpoint_off_plan(ctx: &Ctx) -> Result<Plan, String> {
     }
     let mut plan = Plan::new("Stop serving the network metrics for Prometheus", "netmon");
     if cur.enabled || cur.active {
-        plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", SOCKET_UNIT], &["systemctl", "enable", "--now", SOCKET_UNIT]));
+        plan.steps.push(crate::sys::systemd::stop_step(SOCKET_UNIT, crate::sys::systemd::Now { enabled: cur.enabled, active: cur.active }));
     }
     plan.steps.push(Step::Remove { path: SOCKET.into() });
     plan.steps.push(Step::Remove { path: SERVICE.into() });

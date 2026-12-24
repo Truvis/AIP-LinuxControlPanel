@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::{is_enabled, sudoers, unit_states, Check, Ctx, Finding, Status};
 use crate::distro::Family;
 use crate::engine::{owned, Keep, Plan, Step};
-use crate::sys::packages;
+use crate::sys::{packages, systemd};
 use crate::sys::storage::parse_mountinfo;
 use crate::util::now_epoch;
 
@@ -147,9 +147,10 @@ pub fn auditd_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         let rm = packages::remove_argv(ctx.family, &[pkg]).ok_or("no supported package manager")?;
         plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
     }
+    let now = systemd::now(ctx, "auditd.service");
     // RHEL's auditd.service refuses manual stops (RefuseManualStop=yes), so undo only disables it there.
-    let undo: &[&str] = if ctx.family == Family::Rhel { &["systemctl", "disable", "auditd.service"] } else { &["systemctl", "disable", "--now", "auditd.service"] };
-    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "auditd.service"], undo));
+    let now = if ctx.family == Family::Rhel { systemd::Now { active: true, ..now } } else { now };
+    plan.steps.push(systemd::start_step("auditd.service", now));
     Ok(plan)
 }
 
@@ -450,6 +451,10 @@ pub fn sudo_pty_detect(ctx: &Ctx, _: &Check) -> Finding {
 pub fn sudo_log_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !sudoers::installed(ctx) {
         return Finding::na("sudo is not installed");
+    }
+    // its visudo refuses the option, so the fix could never hold
+    if ctx.cmd(&["sudo", "-V"]).out.starts_with("sudo-rs") {
+        return Finding::na("sudo-rs has no log file of its own: it writes to the system log");
     }
     let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read the sudoers file (needs root)") };
     match d.iter().find_map(|o| o.strip_prefix("logfile=")) {
@@ -964,7 +969,9 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         }
         Some("firewall-cmd") => {
             let systemctl = ctx.bin("systemctl");
-            let mut plan = Plan::default().step(Step::Guard { argv: revert_timer(ctx, &unit, &[&systemctl, "disable", "--now", "firewalld.service"]) });
+            // as the rollback does: one that started at boot already, and was only stopped, stays so
+            let back: &[&str] = if systemd::now(ctx, "firewalld.service").enabled { &["stop"] } else { &["disable", "--now"] };
+            let mut plan = Plan::default().step(Step::Guard { argv: revert_timer(ctx, &unit, &[&[systemctl.as_str()], back, &["firewalld.service"]].concat()) });
             // The default zone decides for interfaces no other zone claims. Fedora's and RHEL's
             // public zone allows the ssh service (port 22), but an administrator may have chosen
             // drop or block, or removed ssh: each SSH port the zone doesn't allow goes into its
@@ -998,7 +1005,7 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
                 argv: vec!["true".into()],
                 undo: Some(owned(&["sh", "-c", "systemctl is-active --quiet firewalld.service || nft delete table inet firewalld 2>/dev/null; true"])),
             });
-            plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "firewalld.service"], &["systemctl", "disable", "--now", "firewalld.service"]));
+            plan.steps.push(systemd::start_step("firewalld.service", systemd::now(ctx, "firewalld.service")));
             // firewall-cmd answers once firewalld has finished starting, so a stop after this
             // removes its rules; it also proves firewalld came up
             plan.steps.push(Step::Check { argv: owned(&["firewall-cmd", "--state"]) });
@@ -1083,7 +1090,7 @@ pub fn timesync_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
             unit
         }
     };
-    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", unit], &["systemctl", "disable", "--now", unit]));
+    plan.steps.push(systemd::start_step(unit, systemd::now(ctx, unit)));
     Ok(plan)
 }
 
@@ -1206,7 +1213,7 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
             if !ctx.installed().contains("dnf-automatic") {
                 plan.steps.push(Step::run_undo(&["dnf", "-y", "install", "dnf-automatic"], &["dnf", "-y", "remove", "dnf-automatic"]));
             }
-            plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "dnf-automatic-install.timer"], &["systemctl", "disable", "--now", "dnf-automatic-install.timer"]));
+            plan.steps.push(systemd::start_step("dnf-automatic-install.timer", systemd::now(ctx, "dnf-automatic-install.timer")));
             plan.notes.push("dnf-automatic-install.timer applies every available update, not only security ones; set upgrade_type = security in /etc/dnf/automatic.conf to narrow it".into());
         }
         _ => return Err("no automatic updates on this family".into()),
